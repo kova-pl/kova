@@ -37,6 +37,10 @@ int32_t keel_rt_gzip_decompress(const uint8_t* in, size_t in_len, size_t max_out
     (void)in; (void)in_len; (void)max_out;
     return compress_wasm_unavailable(out_ptr, out_len);
 }
+int32_t keel_rt_gzip_decompress_limited(const uint8_t* in, size_t in_len, size_t max_out, size_t max_members, uint8_t** out_ptr, size_t* out_len) {
+    (void)in; (void)in_len; (void)max_out; (void)max_members;
+    return compress_wasm_unavailable(out_ptr, out_len);
+}
 int32_t keel_rt_zlib_compress(const uint8_t* in, size_t in_len, int32_t level, uint8_t** out_ptr, size_t* out_len) {
     (void)in; (void)in_len; (void)level;
     return compress_wasm_unavailable(out_ptr, out_len);
@@ -85,19 +89,19 @@ typedef pthread_once_t keel_once_t;
 #define KEEL_ONCE_INIT PTHREAD_ONCE_INIT
 #endif
 
-#if defined(KEEL_HAS_LIBZSTD)
+#if KEEL_HAS_LIBZSTD
 #include <zstd.h>
 #endif
 
-#if defined(KEEL_HAS_ZLIB)
+#if KEEL_HAS_ZLIB
 #include <zlib.h>
 #endif
 
-#if defined(KEEL_HAS_LZ4)
+#if KEEL_HAS_LZ4
 #include <lz4frame.h>
 #endif
 
-#if defined(KEEL_HAS_LIBZSTD) || defined(KEEL_HAS_ZLIB) || defined(KEEL_HAS_LZ4)
+#if KEEL_HAS_LIBZSTD || KEEL_HAS_ZLIB || KEEL_HAS_LZ4
 enum {
     KEEL_COMPRESS_SCRATCH_BYTES = 16384u,
     KEEL_ZLIB_MAX_CHUNK         = 0x40000000u, /* 1 GiB safe uInt chunk */
@@ -202,9 +206,9 @@ void keel_rt_compress_copy_to_offset(
 /* Dynamic Library Loader Helpers (zero extra linker flags on user binaries)  */
 /* ========================================================================== */
 
-#if (defined(KEEL_HAS_LIBZSTD) && !defined(KEEL_COMPRESS_STATIC_ZSTD)) || \
-    (defined(KEEL_HAS_ZLIB)    && !defined(KEEL_COMPRESS_STATIC_ZLIB)) || \
-    (defined(KEEL_HAS_LZ4)     && !defined(KEEL_COMPRESS_STATIC_LZ4))
+#if (KEEL_HAS_LIBZSTD && !defined(KEEL_COMPRESS_STATIC_ZSTD)) || \
+    (KEEL_HAS_ZLIB    && !defined(KEEL_COMPRESS_STATIC_ZLIB)) || \
+    (KEEL_HAS_LZ4     && !defined(KEEL_COMPRESS_STATIC_LZ4))
 
 static keel_dyn_lib_t keel_dyn_open_candidates(const char* env_var, const char* const* candidates) {
     if (env_var) {
@@ -258,7 +262,7 @@ static void keel_dyn_close(keel_dyn_lib_t lib) {
 /* Backend 1: libzstd (RFC 8878)                                              */
 /* ========================================================================== */
 
-#if defined(KEEL_HAS_LIBZSTD)
+#if KEEL_HAS_LIBZSTD
 
 #if defined(KEEL_COMPRESS_STATIC_ZSTD)
 #define ZSTD_FN(name) name
@@ -493,7 +497,7 @@ int32_t keel_rt_zstd_decompress(
 /* Backend 2: zlib (RFC 1952 Gzip, RFC 1950 Zlib, RFC 1951 raw Deflate)       */
 /* ========================================================================== */
 
-#if defined(KEEL_HAS_ZLIB)
+#if KEEL_HAS_ZLIB
 
 #if defined(KEEL_COMPRESS_STATIC_ZLIB)
 static bool keel_zlib_ready(void) { return !keel_native_disabled(); }
@@ -654,7 +658,7 @@ static int32_t keel_zlib_compress_window(
 
 static int32_t keel_zlib_decompress_window(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
-    int window_bits, bool allow_multi_member,
+    int window_bits, bool allow_multi_member, size_t max_members,
     uint8_t** out_ptr, size_t* out_len) {
     if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
     if (!keel_zlib_ready()) return KEEL_COMPRESS_UNAVAILABLE;
@@ -670,6 +674,7 @@ static int32_t keel_zlib_decompress_window(
     uint8_t scratch[KEEL_COMPRESS_SCRATCH_BYTES];
 
     size_t in_off = 0;
+    size_t members = 1u;
     int32_t status = KEEL_COMPRESS_OK;
     bool done = false;
 
@@ -708,6 +713,11 @@ static int32_t keel_zlib_decompress_window(
                 break;
             }
             if (allow_multi_member) {
+                if (max_members > 0u && members >= max_members) {
+                    status = KEEL_COMPRESS_LIMIT_EXCEEDED;
+                    break;
+                }
+                members += 1u;
                 if (KEEL_Z_inflateReset(&zs) != Z_OK) {
                     status = KEEL_COMPRESS_SYSTEM;
                     break;
@@ -758,7 +768,14 @@ int32_t keel_rt_gzip_compress(
 int32_t keel_rt_gzip_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, 0u, out_ptr, out_len);
+}
+
+int32_t keel_rt_gzip_decompress_limited(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    size_t max_members,
+    uint8_t** out_ptr, size_t* out_len) {
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15 + 16, true, max_members, out_ptr, out_len);
 }
 
 int32_t keel_rt_zlib_compress(
@@ -770,7 +787,7 @@ int32_t keel_rt_zlib_compress(
 int32_t keel_rt_zlib_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15, false, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, 15, false, 0u, out_ptr, out_len);
 }
 
 int32_t keel_rt_deflate_compress(
@@ -782,7 +799,7 @@ int32_t keel_rt_deflate_compress(
 int32_t keel_rt_deflate_decompress(
     const uint8_t* in, size_t in_len, size_t max_output_bytes,
     uint8_t** out_ptr, size_t* out_len) {
-    return keel_zlib_decompress_window(in, in_len, max_output_bytes, -15, false, out_ptr, out_len);
+    return keel_zlib_decompress_window(in, in_len, max_output_bytes, -15, false, 0u, out_ptr, out_len);
 }
 
 #else
@@ -796,6 +813,12 @@ int32_t keel_rt_gzip_compress(const uint8_t* in, size_t in_len, int32_t level, u
 }
 int32_t keel_rt_gzip_decompress(const uint8_t* in, size_t in_len, size_t max_out, uint8_t** out_ptr, size_t* out_len) {
     (void)max_out;
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    return KEEL_COMPRESS_UNAVAILABLE;
+}
+int32_t keel_rt_gzip_decompress_limited(const uint8_t* in, size_t in_len, size_t max_out, size_t max_members, uint8_t** out_ptr, size_t* out_len) {
+    (void)max_out;
+    (void)max_members;
     if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
     return KEEL_COMPRESS_UNAVAILABLE;
 }
@@ -826,7 +849,7 @@ int32_t keel_rt_deflate_decompress(const uint8_t* in, size_t in_len, size_t max_
 /* Backend 3: liblz4 (LZ4 Frame Format v1.6+, magic 0x184D2204)               */
 /* ========================================================================== */
 
-#if defined(KEEL_HAS_LZ4)
+#if KEEL_HAS_LZ4
 
 #if defined(KEEL_COMPRESS_STATIC_LZ4)
 static bool keel_lz4_ready(void) { return !keel_native_disabled(); }

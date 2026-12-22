@@ -35,9 +35,11 @@
 #include <windows.h>
 #else
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -688,7 +690,7 @@ static void send_body_trickle(void* arg) {
     char bytes[1024];
     memset(bytes, 0, sizeof(bytes));
     for (int i = 0; i < trickle->rounds; ++i) {
-        sleep_us(20000);
+        if (i > 0 || trickle->size <= 1) sleep_us(20000);
         if (keel_tcp_send_bytes(trickle->fd, bytes, trickle->size) != trickle->size) return;
     }
 #ifdef _WIN32
@@ -733,14 +735,18 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
         free((void*)bytes);
     }
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
-    if (fast && !exchange_timeout) {
+    if (fast) {
         require(count == 0 && total == trickle.size * trickle.rounds,
                 "consumed bytes retain their rate credit across reads");
+        if (exchange_timeout) {
+            require(elapsed >= 15 * second,
+                    "progressing body exceeding 15s is not cut off by a hardcoded exchange limit");
+        }
     } else {
         require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
                 "streaming body preserves progress timeout");
-        require(exchange_timeout ? elapsed >= 14 * second && elapsed < 17 * second : elapsed < 2 * second,
-                "body fails at the exchange or rate deadline rather than the idle timeout");
+        require(elapsed < 2 * second,
+                "body fails at the rate deadline rather than the idle timeout");
         require(keel_http_wire_buffer_capacity(wire) == 0, "stream timeout releases its buffer");
     }
     keel_http_wire_destroy(wire);
@@ -1430,16 +1436,23 @@ typedef struct {
     size_t read_chunk;
     long initial_delay_us;
     long step_delay_us;
+    size_t sleep_every_reads;
     bool stall_only;
     const char* expected_head;
     size_t expected_head_len;
     char expected_fill;
     tls_send_gate_t* release_gate;
+    volatile int server_error_status;
+    volatile size_t server_bytes_read;
+    volatile size_t server_read_calls;
+    volatile uint64_t server_last_read_ns;
+    volatile uint64_t server_first_read_ns;
 } https_send_server_t;
 
 static void serve_https_send_test(void* arg) {
-    const https_send_server_t* server = arg;
+    https_send_server_t* server = arg;
     const int64_t tls = keel_tls_accept_fd(*server->fd, server->certs->cert, server->certs->key, server->deadline);
+    if (tls <= 0) server->server_error_status = 1;
     require(tls > 0, "TLS send test server handshake");
     *server->fd = -1;
 
@@ -1454,64 +1467,142 @@ static void serve_https_send_test(void* arg) {
     }
 
     char* chunk = malloc(server->read_chunk);
+    if (!chunk) server->server_error_status = 2;
     require(chunk != NULL, "allocate TLS send test receive buffer");
     size_t received = 0;
+    size_t reads_since_sleep = 0;
     while (received < server->expected_total) {
         size_t want = server->expected_total - received;
         if (want > server->read_chunk) want = server->read_chunk;
         const int64_t count = keel_tls_read(tls, chunk, (int64_t)want, server->deadline);
+        server->server_read_calls++;
+        const uint64_t read_ns = keel_monotonic_now_ns();
+        if (!server->server_first_read_ns) server->server_first_read_ns = read_ns;
+        server->server_last_read_ns = read_ns;
+        if (count <= 0) server->server_error_status = 3;
         require(count > 0, "read TLS partial-write payload");
         for (int64_t i = 0; i < count; ++i) {
             const size_t pos = received + (size_t)i;
             const char expected = pos < server->expected_head_len
                                       ? server->expected_head[pos]
                                       : server->expected_fill;
+            if (chunk[i] != expected) server->server_error_status = 4;
             require(chunk[i] == expected, "TLS partial-write payload byte matches");
         }
         received += (size_t)count;
-        if (received < server->expected_total && server->step_delay_us > 0) {
+        server->server_bytes_read = received;
+        reads_since_sleep++;
+        if (received < server->expected_total && server->step_delay_us > 0 &&
+            (server->sleep_every_reads == 0 ||
+             reads_since_sleep >= server->sleep_every_reads)) {
             sleep_us(server->step_delay_us);
+            reads_since_sleep = 0;
         }
     }
     free(chunk);
     (void)keel_tls_close(tls, server->deadline);
 }
 
+static void require_https_send(bool condition, const char* message, bool use_step,
+                               int64_t sent, int64_t expected_total, uint64_t elapsed_ns,
+                               const https_send_server_t* server, int64_t raw_client_fd,
+                               uint64_t start_ns) {
+    if (condition) return;
+    fprintf(stderr,
+            "FAIL: %s (use_step=%s sent=%lld expected_total=%lld elapsed_ns=%llu "
+            "server_error_status=%d server_bytes_read=%zu server_read_calls=%zu "
+            "first_read_offset_ms=%.3f last_read_offset_ms=%.3f now_offset_ms=%.3f)\n",
+            message, use_step ? "true" : "false", (long long)sent,
+            (long long)expected_total, (unsigned long long)elapsed_ns,
+            server->server_error_status, server->server_bytes_read, server->server_read_calls,
+            server->server_first_read_ns
+                ? (double)(server->server_first_read_ns - start_ns) / 1000000.0
+                : -1.0,
+            server->server_last_read_ns
+                ? (double)(server->server_last_read_ns - start_ns) / 1000000.0
+                : -1.0,
+            (double)(keel_monotonic_now_ns() - start_ns) / 1000000.0);
+#ifndef _WIN32
+    int sndbuf = 0;
+    int rcvbuf = 0;
+    int sndlowat = 0;
+    int so_error = 0;
+    socklen_t option_len = sizeof(int);
+    const int sndbuf_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_SNDBUF,
+                                         &sndbuf, &option_len);
+    option_len = sizeof(int);
+    const int rcvbuf_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_RCVBUF,
+                                         &rcvbuf, &option_len);
+    option_len = sizeof(int);
+    const int sndlowat_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_SNDLOWAT,
+                                           &sndlowat, &option_len);
+    option_len = sizeof(int);
+    const int so_error_status = getsockopt((int)raw_client_fd, SOL_SOCKET, SO_ERROR,
+                                           &so_error, &option_len);
+    struct pollfd pfd = {.fd = (int)raw_client_fd, .events = POLLIN | POLLOUT, .revents = 0};
+    const int poll_status = poll(&pfd, 1, 0);
+    int fionread = -1;
+    int fionread_status = -1;
+#ifdef FIONREAD
+    fionread_status = ioctl((int)raw_client_fd, FIONREAD, &fionread);
+#endif
+    fprintf(stderr,
+            "TLS failure socket (fd=%lld sndbuf=%d/%d rcvbuf=%d/%d sndlowat=%d/%d "
+            "so_error=%d/%d poll=%d revents=0x%x fionread=%d/%d)\n",
+            (long long)raw_client_fd, sndbuf, sndbuf_status, rcvbuf, rcvbuf_status,
+            sndlowat, sndlowat_status, so_error, so_error_status, poll_status,
+            pfd.revents, fionread, fionread_status);
+#endif
+    exit(EXIT_FAILURE);
+}
+
 static void test_https_send_partial_write_refresh(const certs_t* certs, bool use_step) {
     const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n";
     const size_t head_len = sizeof(head) - 1;
     const size_t body_size = 4 * 1024 * 1024;
+    // Leave scheduling slack around Darwin's small-buffer TLS backpressure
+    // while keeping the paced transfer longer than twice the idle window.
     const int64_t expected_total = (int64_t)(head_len + body_size);
-    const uint64_t idle_ns = 450 * 1000000ULL;
+    const uint64_t idle_ns = 1000 * 1000000ULL;
     char* body = malloc(body_size);
     require(body != NULL, "allocate TLS partial-write body");
     memset(body, 't', body_size);
 
     peers_t peers = open_peers();
-    // Allow a full TLS record plus framing while keeping the 4 MiB send
-    // backpressured. Smaller windows can stall a single record on Darwin.
+    // Linux doubles SO_SNDBUF, while Darwin keeps the requested size. Use the
+    // same effective lower bound on both platforms for TLS record framing.
     set_socket_buffer(peers.client, SO_SNDBUF, 32768);
-    set_socket_buffer(peers.server, SO_RCVBUF, 131072);
-    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    set_socket_buffer(peers.server, SO_RCVBUF, 16384);
+    const uint64_t deadline = keel_monotonic_now_ns() + 30 * second;
     https_send_server_t server = {
         .fd = &peers.server,
         .certs = certs,
         .deadline = deadline,
         .expected_total = (size_t)expected_total,
-        .read_chunk = 16384,
+        // Keep each receive request within one TLS application record. OpenSSL
+        // can otherwise wait for the next record after returning a partial
+        // record, which couples the reader to the writer's backpressure.
+        .read_chunk = 8192,
         .initial_delay_us = 0,
-        .step_delay_us = 6000,
+        .step_delay_us = 80000,
+        .sleep_every_reads = 16,
         .stall_only = false,
         .expected_head = head,
         .expected_head_len = head_len,
         .expected_fill = 't',
         .release_gate = NULL,
+        .server_error_status = 0,
+        .server_bytes_read = 0,
+        .server_read_calls = 0,
+        .server_last_read_ns = 0,
+        .server_first_read_ns = 0,
     };
     worker_t worker;
     start_worker(&worker, serve_https_send_test, &server);
 
     const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
     require(tls > 0, "verified TLS client handshake for partial-write refresh test");
+    const int64_t raw_client_fd = peers.client;
     const int64_t wire = open_wire(&peers.client, tls);
     keel_http_wire_timeouts(wire, second, idle_ns);
 
@@ -1528,8 +1619,12 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size);
     }
     const uint64_t elapsed_ns = keel_monotonic_now_ns() - start_ns;
-    require(sent == expected_total, "TLS partial writes refresh idle deadline and send full payload");
-    require(elapsed_ns > 2 * idle_ns, "TLS partial-write transfer exceeded 2x idle timeout");
+    require_https_send(sent == expected_total,
+                       "TLS partial writes refresh idle deadline and send full payload",
+                       use_step, sent, expected_total, elapsed_ns, &server, raw_client_fd, start_ns);
+    require_https_send(elapsed_ns > 2 * idle_ns,
+                       "TLS partial-write transfer exceeded 2x idle timeout",
+                       use_step, sent, expected_total, elapsed_ns, &server, raw_client_fd, start_ns);
 
     join_worker(&worker);
     keel_http_wire_destroy(wire);
@@ -1988,8 +2083,22 @@ int main(void) {
         test_https(&certs, "localhost", certs.ca, true);
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
+#ifdef _WIN32
+        require(_putenv_s("KOVA_TLS_DEBUG_TIMEOUT", "1") == 0,
+                "enable TLS timeout diagnostics");
+#else
+        require(setenv("KOVA_TLS_DEBUG_TIMEOUT", "1", 1) == 0,
+                "enable TLS timeout diagnostics");
+#endif
         test_https_send_partial_write_refresh(&certs, false);
         test_https_send_partial_write_refresh(&certs, true);
+#ifdef _WIN32
+        require(_putenv_s("KOVA_TLS_DEBUG_TIMEOUT", "") == 0,
+                "disable TLS timeout diagnostics");
+#else
+        require(unsetenv("KOVA_TLS_DEBUG_TIMEOUT") == 0,
+                "disable TLS timeout diagnostics");
+#endif
         test_https_send_stalled_timeout(&certs);
         test_https_send_idle_disabled(&certs);
         test_https_send_empty_parts(&certs);

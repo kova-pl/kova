@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Iterable
 
@@ -95,6 +96,147 @@ WASM_ARCHIVE = re.compile(r"^libkeel_rt_.*(?:wasm|wasip2).*\.a$")
 
 class CacheError(ValueError):
     """A user-facing cache helper failure."""
+
+
+GHCR_CACHE_REPOSITORY = "ghcr.io/kova-pl/kova-ci-cache"
+GHCR_MEDIA_TYPE = "application/vnd.kova.ci-cache.v1.tar+zst"
+GHCR_DIGEST = re.compile(r"\bsha256:[0-9a-fA-F]{64}\b")
+
+
+def sanitize_oci_tag(value: str, *, max_length: int = 128) -> str:
+    """Convert a cache identity into a deterministic OCI tag."""
+    normalized = re.sub(r"[^a-z0-9._-]+", "-", value.lower()).strip(".-") or "cache"
+    if len(normalized) <= max_length:
+        return normalized
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    return f"{normalized[:max_length - len(digest) - 1].rstrip('.-')}-{digest}"
+
+
+def _ghcr_warn_or_raise(message: str, *, strict: bool) -> int:
+    if strict:
+        raise CacheError(message)
+    print(f"GHCR cache warning: {message}", file=sys.stderr)
+    return 0
+
+
+def _ghcr_output(path: Path | None, hit: bool) -> None:
+    if path is not None:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f"hit={'true' if hit else 'false'}\n")
+
+
+def _run_oras(arguments: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["oras", *arguments], cwd=cwd, text=True, capture_output=True, check=False,
+    )
+
+
+def _ghcr_failure(result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout or "oras failed").strip()
+    return f"oras {' '.join(result.args[1:])} failed: {detail}"
+
+
+def _ghcr_push_report(reference: str, output: str) -> None:
+    digest = GHCR_DIGEST.search(output or "")
+    print(f"ghcr_push reference={reference} digest={digest.group(0) if digest else 'unknown'}")
+
+
+def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | None) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    listing = subprocess.run(
+        ["tar", "--zstd", "-tf", str(archive)], text=True, capture_output=True, check=True,
+    ).stdout.splitlines()
+    prefix = restore_prefix.rstrip("/") + "/" if restore_prefix else None
+    normalized = [entry[2:] if entry.startswith("./") else entry for entry in listing]
+    selected = [
+        entry for entry in normalized
+        if entry and (not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix))
+    ]
+    if not selected:
+        raise CacheError(f"archive has no entries under restore prefix: {restore_prefix}")
+    for entry in selected:
+        path = Path(entry)
+        if path.is_absolute() or ".." in path.parts:
+            raise CacheError(f"unsafe archive member: {entry}")
+    subprocess.run(
+        ["tar", "--zstd", "-xf", str(archive), "-C", str(destination), *selected],
+        text=True, capture_output=True, check=True,
+    )
+
+
+def _archive_directory(source: Path, archive: Path) -> None:
+    ensure_dir(source, "GHCR cache source directory")
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["tar", "--zstd", "-cf", str(archive), "-C", str(source), "."],
+        text=True, capture_output=True, check=True,
+    )
+
+
+def command_ghcr_restore(args: argparse.Namespace) -> int:
+    """Pull and safely extract a GHCR cache archive."""
+    if shutil.which("oras") is None:
+        _ghcr_output(args.github_output, False)
+        return _ghcr_warn_or_raise("oras is not installed", strict=args.strict)
+    with tempfile.TemporaryDirectory(prefix="kova-ghcr-restore-") as temporary:
+        output_dir = Path(temporary)
+        tags = [args.tag]
+        if args.fallback_tag and args.fallback_tag != args.tag:
+            tags.append(args.fallback_tag)
+        for tag in tags:
+            result = _run_oras(["pull", f"{args.repo}:{sanitize_oci_tag(tag)}", "-o", str(output_dir)])
+            if result.returncode != 0:
+                continue
+            archives = sorted(output_dir.glob("*.tar.zst"))
+            if not archives:
+                _ghcr_output(args.github_output, False)
+                return _ghcr_warn_or_raise("oras pull produced no .tar.zst archive", strict=args.strict)
+            try:
+                _extract_tar_zst(archives[0], args.target_dir, restore_prefix=args.restore_prefix)
+            except (OSError, subprocess.CalledProcessError, CacheError) as error:
+                _ghcr_output(args.github_output, False)
+                return _ghcr_warn_or_raise(str(error), strict=args.strict)
+            _ghcr_output(args.github_output, True)
+            return 0
+    _ghcr_output(args.github_output, False)
+    return _ghcr_warn_or_raise("cache artifact was unavailable", strict=args.strict)
+
+
+def command_ghcr_save(args: argparse.Namespace) -> int:
+    """Pack and push a GHCR cache archive."""
+    if shutil.which("oras") is None:
+        return _ghcr_warn_or_raise("oras is not installed", strict=args.strict)
+    archive = args.archive
+    temporary = None
+    try:
+        if archive is None:
+            temporary = tempfile.TemporaryDirectory(prefix="kova-ghcr-save-")
+            archive = Path(temporary.name) / "cache.tar.zst"
+            _archive_directory(args.source_dir, archive)
+        else:
+            regular_file(archive, "GHCR cache archive")
+        tags = [args.tag]
+        if args.fallback_tag and args.fallback_tag != args.tag:
+            tags.append(args.fallback_tag)
+        for tag in tags:
+            reference = f"{args.repo}:{sanitize_oci_tag(tag)}"
+            repo_slug = os.environ.get("GITHUB_REPOSITORY") or "kova-pl/kova"
+            result = _run_oras([
+                "push",
+                "--annotation", f"org.opencontainers.image.source=https://github.com/{repo_slug}",
+                "--annotation", "org.opencontainers.image.description=Kova CI build cache",
+                reference,
+                f"{archive.name}:{GHCR_MEDIA_TYPE}",
+            ], cwd=archive.parent)
+            if result.returncode != 0:
+                return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
+            _ghcr_push_report(reference, result.stdout)
+        return 0
+    except (OSError, subprocess.CalledProcessError, CacheError) as error:
+        return _ghcr_warn_or_raise(str(error), strict=args.strict)
+    finally:
+        if temporary is not None:
+            temporary.cleanup()
 
 
 def sha256_file(path: Path) -> str:
@@ -388,21 +530,44 @@ def native_sdk_identity(
     metadata_path = regular_file(
         sdk_root / "sdk-metadata.json", "SDK metadata"
     )
-    marker_path = regular_file(
-        sdk_root / ".kova-sdk-sha256", "SDK marker"
-    )
+    marker_path = sdk_root / ".kova-sdk-sha256"
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise CacheError(f"cannot read {metadata_path}: {error}") from error
     if not isinstance(metadata, dict):
         raise CacheError(f"{metadata_path} must contain a JSON object")
-    try:
-        marker = marker_path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as error:
-        raise CacheError(f"cannot read {marker_path}: {error}") from error
-    if not marker:
-        raise CacheError(f"{marker_path} is empty")
+    if marker_path.is_file():
+        try:
+            marker = marker_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as error:
+            raise CacheError(f"cannot read {marker_path}: {error}") from error
+        if not marker:
+            raise CacheError(f"{marker_path} is empty")
+    else:
+        marker = environment.get("KOVA_SDK_SHA256", "").strip()
+        if not marker:
+            try:
+                lock = json.loads(lockfile.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise CacheError(f"cannot read {lockfile}: {error}") from error
+            targets = lock.get("targets", {})
+            metadata_target = metadata.get("target")
+            candidates = [metadata_target]
+            if isinstance(metadata_target, str):
+                candidates.append({
+                    "linux-x64": "linux-x86_64",
+                    "linux-arm64": "linux-aarch64",
+                    "windows-x64": "windows-x86_64",
+                }.get(metadata_target, metadata_target))
+            if isinstance(targets, dict):
+                for candidate in candidates:
+                    record = targets.get(candidate)
+                    if isinstance(record, dict) and str(record.get("sha256", "")).strip():
+                        marker = str(record["sha256"]).strip()
+                        break
+        if not marker:
+            raise CacheError(f"missing SDK marker: {marker_path}")
     return {
         "kind": "pinned-sdk",
         "lock_sha256": sha256_file(lockfile),
@@ -724,7 +889,7 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
         "runtime_cache_key": runtime_key,
         "native_bridge_key": bridge_key,
         "compiler_action_key": f"kova-compiler-v1-{platform}-{compiler_key[:24]}",
-        "runtime_action_key": f"kova-runtime-v1-{platform}-{runtime_key[:24]}",
+        "runtime_action_key": f"kova-runtime-v2-{platform}-{runtime_key[:24]}",
         "bridge_action_key": f"kova-bridge-v1-{platform}-{bridge_key[:24]}",
         # v2 snapshots contain compiler data only. Embedded workers live outside the CAS.
         "cas_action_key": f"{cas_prefix}{compiler_key[:16]}-{runtime_key[:16]}-{bridge_key[:16]}",
@@ -770,14 +935,17 @@ def stage1_keys(
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
-    runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
+    # libkova_rt_core.a is assembled from every generated Kova runtime root,
+    # including runtime/http. Hash the complete runtime source set so a change
+    # to an exported transport helper cannot restore a stale archive.
+    runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
-        "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
+        "runtime_core_action_key": f"kova-runtime-core-v2-{platform}-{host}-{compiler}-{runtime_core[:24]}-{tree_hash(root, (), ('CMakeLists.txt',))[:16]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
@@ -829,7 +997,8 @@ def stage1_keys(
                 "bootstrap/seed_causal_stubs.c", "bootstrap/seed_cold_stubs.c", "bootstrap/seed_cancel_stubs.c",
                 "bootstrap/seed_mem_stubs.c", "bootstrap/seed_io_stubs.c", "bootstrap/seed_fs_cache_stubs.c",
                 "bootstrap/seed_debug_os_stubs.c",
-                "bootstrap/seed_context_compat.c", "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
+                "bootstrap/seed_context_compat.c", "bootstrap/seed_rt_core_compat.c",
+                "bootstrap/seed_core_compat.c", "bootstrap/seed_sim_stubs.c",
                 *stage0_std_inputs, "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
@@ -1610,14 +1779,89 @@ def cache_stats_root(command: list[str]) -> str:
     return str(Path(os.environ.get("TMPDIR") or "/tmp") / "kova-cache")
 
 
+_ARCHIVE_MAGIC = b"!<arch>\n"
+_ARCHIVE_SPECIAL_MEMBERS = {b"/", b"/SYM64/", b"__.SYMDEF", b"__.SYMDEF SORTED"}
+
+
+def _archive_member_name(header: bytes) -> bytes:
+    return header[:16].rstrip(b" ")
+
+
+def _archive_member_payload(member: bytes, header: bytes) -> bytes:
+    size = int(header[48:58].strip() or b"0")
+    payload = member[60:60 + size]
+    name = _archive_member_name(header)
+    if name.startswith(b"#1/"):
+        name_size = int(name[3:] or b"0")
+        return payload[name_size:]
+    return payload
+
+
+def _archive_member_is_special(member: bytes, header: bytes) -> bool:
+    name = _archive_member_name(header)
+    if name.startswith(b"#1/"):
+        name_size = int(name[3:] or b"0")
+        size = int(header[48:58].strip() or b"0")
+        name = member[60:60 + min(name_size, size)].rstrip(b"\0")
+    return name in _ARCHIVE_SPECIAL_MEMBERS
+
+
+def _strip_nested_archives(path: Path) -> bool:
+    data = path.read_bytes()
+    if not data.startswith(_ARCHIVE_MAGIC):
+        return False
+
+    members: list[bytes] = []
+    nested = False
+    offset = len(_ARCHIVE_MAGIC)
+    while offset < len(data):
+        if offset + 60 > len(data):
+            raise CacheError(f"truncated archive member in {path}")
+        header = data[offset:offset + 60]
+        if header[58:60] != b"`\n":
+            raise CacheError(f"invalid archive member header in {path}")
+        size = int(header[48:58].strip() or b"0")
+        end = offset + 60 + size
+        if end > len(data):
+            raise CacheError(f"truncated archive member payload in {path}")
+        member = data[offset:end]
+        payload = _archive_member_payload(member, header)
+        if not _archive_member_is_special(member, header) and payload.startswith(_ARCHIVE_MAGIC):
+            nested = True
+        else:
+            members.append(member)
+        offset = end + (size & 1)
+    if not nested:
+        return False
+
+    rewritten = _ARCHIVE_MAGIC + b"".join(
+        member + (b"\n" if len(member) % 2 else b"")
+        for member in members
+        if not _archive_member_is_special(member, member[:60])
+    )
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(rewritten)
+        stream.flush()
+        os.fsync(stream.fileno())
+    try:
+        os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return True
+
+
 def command_cache_stats(args: argparse.Namespace) -> int:
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise CacheError("cache-stats requires a build command")
     if (link_input := args.bootstrap_link_input) is not None:
-        with Path(link_input).open("rb") as stream:
-            archive = stream.read(8) == b"!<arch>\n"
+        link_path = Path(link_input)
+        archive = link_path.read_bytes().startswith(_ARCHIVE_MAGIC)
         if archive:
+            if _strip_nested_archives(link_path):
+                print("Stripped nested archives from Stage-1 link input", flush=True)
             index = command.index(link_input)
             if sys.platform == "darwin":
                 flags = ["-force_load", link_input]
@@ -1756,6 +2000,23 @@ def build_parser() -> argparse.ArgumentParser:
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
     prune.add_argument("--cas-dir", type=Path, required=True)
     prune.add_argument("--max-mb", type=parse_max_mb, default=512)
+
+    ghcr_restore = subparsers.add_parser("ghcr-restore", help="restore a cache layer from GHCR OCI")
+    ghcr_restore.add_argument("--repo", default=GHCR_CACHE_REPOSITORY)
+    ghcr_restore.add_argument("--tag", required=True)
+    ghcr_restore.add_argument("--target-dir", type=Path, required=True)
+    ghcr_restore.add_argument("--fallback-tag")
+    ghcr_restore.add_argument("--restore-prefix")
+    ghcr_restore.add_argument("--github-output", type=Path)
+    ghcr_restore.add_argument("--strict", action="store_true")
+
+    ghcr_save = subparsers.add_parser("ghcr-save", help="save a cache layer as a GHCR OCI artifact")
+    ghcr_save.add_argument("--repo", default=GHCR_CACHE_REPOSITORY)
+    ghcr_save.add_argument("--tag", required=True)
+    ghcr_save.add_argument("--source-dir", type=Path, required=True)
+    ghcr_save.add_argument("--archive", type=Path)
+    ghcr_save.add_argument("--fallback-tag")
+    ghcr_save.add_argument("--strict", action="store_true")
     return parser
 
 
@@ -1768,6 +2029,8 @@ def main(argv: list[str] | None = None) -> int:
         "restore": command_restore,
         "cache-stats": command_cache_stats,
         "prune-cas": command_prune,
+        "ghcr-restore": command_ghcr_restore,
+        "ghcr-save": command_ghcr_save,
     }
     return handlers[args.command](args)
 

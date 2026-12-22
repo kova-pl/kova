@@ -27,11 +27,11 @@ class FetchSeedsTests(unittest.TestCase):
         self.assets.mkdir()
         self.manifest = self.root / "manifest" / "SEED_MANIFEST.txt"
         self.manifest.parent.mkdir()
-        self.data = {"stage1_seed.kir": b"seed-kir", "stage1_seed.bc": b"seed-bc"}
+        self.data = {"stage1_seed.cbpir": b"seed-cbpir", "stage1_seed.bc": b"seed-bc"}
         for name, data in self.data.items():
             (self.assets / name).write_bytes(data)
         self.manifest.write_text("seed_tag=test-v1\nseed_url_template=https://example.invalid/{tag}/{filename}\n" +
-                                 metadata("seed", "stage1_seed.kir", self.data["stage1_seed.kir"]) +
+                                 metadata("cbpir", "stage1_seed.cbpir", self.data["stage1_seed.cbpir"]) +
                                  metadata("bitcode", "stage1_seed.bc", self.data["stage1_seed.bc"]))
         self.env = os.environ.copy()
         for key in ("KOVA_SEED_DIR", "KOVA_SEED_BASE_URL", "KEEL_GLOBAL_CACHE_DIR"):
@@ -53,17 +53,17 @@ class FetchSeedsTests(unittest.TestCase):
 
     def test_corrupt_cached_seed_fails_without_redownload(self):
         directory = Path(self.run_fetch().stdout.strip())
-        (directory / "stage1_seed.kir").write_bytes(b"corrupt")
+        (directory / "stage1_seed.cbpir").write_bytes(b"corrupt")
         self.assertIn("verification failed", self.run_fetch(ok=False).stderr)
-        self.assertEqual((directory / "stage1_seed.kir").read_bytes(), b"corrupt")
+        self.assertEqual((directory / "stage1_seed.cbpir").read_bytes(), b"corrupt")
 
     def test_bad_digest_does_not_poison_cache(self):
-        (self.assets / "stage1_seed.kir").write_bytes(b"x" * len(self.data["stage1_seed.kir"]))
+        (self.assets / "stage1_seed.cbpir").write_bytes(b"x" * len(self.data["stage1_seed.cbpir"]))
         self.assertIn("verification failed", self.run_fetch(ok=False).stderr)
         self.assertEqual(list((self.root / "cache/seeds/test-v1").iterdir()), [])
 
     def test_bad_size_does_not_poison_cache(self):
-        (self.assets / "stage1_seed.kir").write_bytes(b"wrong size")
+        (self.assets / "stage1_seed.cbpir").write_bytes(b"wrong size")
         self.assertIn("verification failed", self.run_fetch(ok=False).stderr)
         self.assertEqual(list((self.root / "cache/seeds/test-v1").iterdir()), [])
 
@@ -96,13 +96,19 @@ class FetchSeedsTests(unittest.TestCase):
         self.run_fetch("--seed-dir", str(self.assets), "--verify-only", ok=False)
 
     def test_renamed_manifest_assets_are_returned(self):
-        for old, new in (("stage1_seed.kir", "renamed.kir"), ("stage1_seed.bc", "renamed.bc")):
+        for old, new in (("stage1_seed.cbpir", "renamed.cbpir"), ("stage1_seed.bc", "renamed.bc")):
             (self.assets / old).rename(self.assets / new)
             self.manifest.write_text(self.manifest.read_text().replace(old, new))
         (self.assets / "stage1_seed.bc").write_bytes(b"stale")
         paths = json.loads(self.run_fetch("--seed-dir", str(self.assets), "--format", "json").stdout)
         self.assertEqual(paths, {"bitcode": str((self.assets / "renamed.bc").resolve()),
-                                 "kir": str((self.assets / "renamed.kir").resolve())})
+                                 "cbpir": str((self.assets / "renamed.cbpir").resolve())})
+
+    def test_legacy_seed_manifest_falls_back_to_cbpir_output(self):
+        manifest = self.manifest.read_text().replace("cbpir_", "seed_")
+        self.manifest.write_text(manifest)
+        paths = json.loads(self.run_fetch("--seed-dir", str(self.assets), "--format", "json").stdout)
+        self.assertEqual(paths["cbpir"], str((self.assets / "stage1_seed.cbpir").resolve()))
 
     def test_verify_file_snapshot_rejects_tampering(self):
         source = self.assets / "stage1_seed.bc"
@@ -124,7 +130,7 @@ class FetchSeedsTests(unittest.TestCase):
             "--verify-file", str(candidate), "--output", str(snapshot), ok=False).stderr)
         self.manifest.write_text(
             "seed_tag=test-v1\n" +
-            metadata("seed", "stage1_seed.kir", self.data["stage1_seed.kir"]) +
+            metadata("cbpir", "stage1_seed.cbpir", self.data["stage1_seed.cbpir"]) +
             metadata("bitcode", "stage1_seed.bc", data))
         self.run_fetch("--verify-file", str(candidate), "--output", str(snapshot))
         self.assertEqual(snapshot.read_bytes(), data)

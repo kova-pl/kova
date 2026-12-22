@@ -1,0 +1,206 @@
+//! Regression tests for HttpClientConn host normalization and Drop resource cleanup (R35 PR-03).
+
+package tests.http.r35_http_client_regression_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpErr, HttpLimits, HttpTimeouts, parse_http_request, header_value}
+import std.io.{write_buffer}
+import std.net.{TcpListener, TcpStream, tcp_listen_loopback}
+import std.text.{contains}
+import std.tls.{TlsClientConfig}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn send_raw_text(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn assert_connect_malformed(host: String) -> void {
+    match HttpClientConn.connect(host, 80) {
+        Err(HttpErr.Malformed) => {},
+        Ok(conn) => {
+            conn.close()
+            assert(false)
+        },
+        Err(_) => assert(false),
+    }
+}
+
+fn assert_connect_tls_malformed(host: String, sni_host: String) -> void {
+    match HttpClientConn.connect_tls(host, 443, TlsClientConfig.new(sni_host)) {
+        Err(HttpErr.Malformed) => {},
+        Ok(conn) => {
+            conn.close()
+            assert(false)
+        },
+        Err(_) => assert(false),
+    }
+}
+
+fn verify_ipv6_exchange(connect_host: String) -> Result[void, HttpErr] {
+    let mut listener = TcpListener.bind("::1", 0) catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let port = listener.port
+
+    let client = HttpClientConn.connect(connect_host, port)?
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    send_raw_text(mut peer, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok")?
+    let resp = client.get("/ipv6")?
+    assert_eq(resp.status, 200)
+    assert_eq(resp.body_text()?, "ok")
+
+    let raw_req = peer.recv_bounded(ByteSize.b(4096)) catch error { return Err(HttpErr.Network(error)) }
+    let parsed = parse_http_request(raw_req)?
+    let expected_host = "[::1]:" + fmt_i64(builtin.to[i64](port))
+    assert(header_value(parsed.headers, "Host") == Some(expected_host))
+    assert(!contains(raw_req, "[[::1]]"))
+    return Ok(void)
+}
+
+@test("HttpClientConn accepts unbracketed ::1 and formats Host as [::1]:port")
+fn ipv6_unbracketed_host_exchange() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    match verify_ipv6_exchange("::1") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+@test("HttpClientConn normalizes single-bracketed [::1] and formats Host as [::1]:port")
+fn ipv6_bracketed_host_exchange() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    match verify_ipv6_exchange("[::1]") {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+@test("HttpClientConn rejects host strings with ports, double brackets, or invalid colons")
+fn reject_host_with_port_and_malformed_hosts() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+
+    assert_connect_malformed("example.com:80")
+    assert_connect_malformed("127.0.0.1:8080")
+    assert_connect_malformed("localhost:443")
+    assert_connect_malformed("example.com:")
+    assert_connect_malformed(":80")
+    assert_connect_malformed("foo:bar")
+    assert_connect_malformed("[::1]:80")
+    assert_connect_malformed("[[::1]]")
+    assert_connect_malformed("[::1")
+    assert_connect_malformed("::1]")
+    assert_connect_malformed("[]")
+    assert_connect_malformed("[example.com]")
+    assert_connect_malformed("[fe80::1%eth0]")
+    assert_connect_malformed("fe80::1%eth0")
+    assert_connect_malformed("")
+    assert_connect_malformed("example.com\r\nX-Inject: 1")
+
+    assert_connect_tls_malformed("example.com:80", "example.com")
+    assert_connect_tls_malformed("example.com", "example.com:443")
+    assert_connect_tls_malformed("[::1]:443", "::1")
+    assert_connect_tls_malformed("[[::1]]", "::1")
+    assert_connect_tls_malformed("::1", "[[::1]]")
+
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn error_path_without_explicit_close() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    send_raw_text(mut peer, "NOT_A_VALID_HTTP_RESPONSE\r\n\r\n")?
+    let _ = client.get("/malformed")?
+    return Ok(void)
+}
+
+fn error_path_with_limits_without_explicit_close() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = (HttpClientConn.connect_loopback(listener.port)?).with_limits(HttpLimits { body_bytes: 2 })
+    client.set_timeouts(test_timeouts())
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    send_raw_text(mut peer, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789")?
+    let _ = client.get("/too-large")?
+    return Ok(void)
+}
+
+fn idempotent_explicit_close_then_drop() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let client = HttpClientConn.connect_loopback(listener.port)?
+    let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    defer peer.close()
+
+    client.close()
+    client.close()
+    return Ok(void)
+}
+
+fn tls_handshake_failure_releases_resources() -> Result[void, HttpErr] {
+    let mut listener = TcpListener.bind("::1", 0) catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let port = listener.port
+
+    let mut cfg = TlsClientConfig.new("[::1]")
+    cfg.deadline_ns = 1
+    let res = HttpClientConn.connect_tls("[::1]", port, cfg)
+    match res {
+        Err(HttpErr.Malformed) => assert(false),
+        Err(_) => {},
+        Ok(conn) => {
+            conn.close()
+            assert(false)
+        },
+    }
+    return Ok(void)
+}
+
+@test("HttpClientConn releases handles automatically on error paths and supports idempotent close")
+fn drop_and_idempotent_close_release_handles() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+
+    match error_path_without_explicit_close() {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+
+    match error_path_with_limits_without_explicit_close() {
+        Err(HttpErr.MessageTooLarge) => {},
+        _ => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+
+    match idempotent_explicit_close_then_drop() {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+
+    match tls_handshake_failure_releases_resources() {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}

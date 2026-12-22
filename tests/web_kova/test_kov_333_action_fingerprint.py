@@ -4,10 +4,9 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
-import re
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +22,7 @@ from kova_action_fingerprint import (  # noqa: E402
     compute_query_identity,
     explain_miss,
     record_module_search_with_negatives,
+    remap_anchored_to_worktree,
 )
 
 
@@ -93,8 +93,8 @@ class TestKov333ActionFingerprint(unittest.TestCase):
             qid_b = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
             self.assertEqual(qid_a, qid_b)
 
-            key_a, _ = compute_action_key(env_a)
-            key_b, _ = compute_action_key(env_b)
+            key_a, _ = compute_action_key(env_a, query_identity=qid_a)
+            key_b, _ = compute_action_key(env_b, query_identity=qid_b)
             self.assertEqual(key_a, key_b)
 
             self.assertIsNone(cas.lookup(key_a, roots_a))
@@ -117,6 +117,7 @@ class TestKov333ActionFingerprint(unittest.TestCase):
                 sourcemap={"version": 3, "anchoredSources": ["$WORKSPACE_ROOT/src/main.kova"]},
             )
             self.assertFalse(committed["hit"])
+            self.assertEqual(committed["action_key"], key_a)
 
             # Worktree B hits shared CAS directly despite living at a different absolute path and having extra unrelated files!
             hit_b = cas.lookup(key_b, roots_b)
@@ -147,9 +148,10 @@ class TestKov333ActionFingerprint(unittest.TestCase):
                 wt / "assets" / "version.txt",
                 [wt / "override_search", wt / "fallback_search"],
             )
-            key_before, _ = compute_action_key(env_before)
+            qid = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+            key_before, _ = compute_action_key(env_before, query_identity=qid)
             cas.commit_verified(
-                query_identity=compute_query_identity("app.web", "wasm32", "release", "emit_esm"),
+                query_identity=qid,
                 raw_envelope=env_before,
                 tracked_files_pre_sha={},
                 artifact_bytes=b"v1",
@@ -173,10 +175,41 @@ class TestKov333ActionFingerprint(unittest.TestCase):
                 wt / "assets" / "version.txt",
                 [wt / "override_search", wt / "fallback_search"],
             )
-            diff = explain_miss(env_before, env_after)
+            diff = explain_miss(env_before, env_after, prev_query_identity=qid, curr_query_identity=qid)
             self.assertFalse(diff["hit"])
             self.assertIn("source_inputs", diff["changed_domains"])
             self.assertIn("negative_lookups", diff["changed_domains"])
+
+    def test_lookup_rejects_tampered_negative_lookups_metadata(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov333-tampered-neg-") as tmp:
+            base = pathlib.Path(tmp)
+            (base / "shared_sysroot").mkdir()
+            (base / "shared_deps").mkdir()
+            cas = SharedBuildCasActionCache(base / "shared_cas")
+            wt, roots = self._setup_worktree(base, "wt_alpha")
+            env = _make_base_envelope(
+                roots,
+                wt / "src" / "main.kova",
+                wt / "assets" / "version.txt",
+                [wt / "override_search", wt / "fallback_search"],
+            )
+            qid = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+            committed = cas.commit_verified(
+                query_identity=qid,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"v1",
+                observable_literals=[],
+                diagnostics=[],
+                sourcemap={"version": 3, "anchoredSources": []},
+            )
+
+            meta_path = cas.actions_dir / f"{committed['action_key'].split(':', 1)[1]}.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["canonical_envelope"]["negative_lookups"] = []
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            self.assertIsNone(cas.lookup(committed["action_key"], roots))
 
     def test_rejects_raw_cwd_global_snapshot_and_edit_race(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kov333-guard-") as tmp:
@@ -216,6 +249,214 @@ class TestKov333ActionFingerprint(unittest.TestCase):
                 )
             self.assertEqual(ctx3.exception.code, "KBC1_EDIT_RACE_DETECTED")
             self.assertEqual(list(cas.actions_dir.glob("*.json")), [])
+
+    def test_query_identity_isolates_action_keys_and_cas_entries(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov333-qid-") as tmp:
+            base = pathlib.Path(tmp)
+            (base / "shared_sysroot").mkdir()
+            (base / "shared_deps").mkdir()
+            cas = SharedBuildCasActionCache(base / "shared_cas")
+            wt, roots = self._setup_worktree(base, "wt_alpha")
+            env = _make_base_envelope(
+                roots,
+                wt / "src" / "main.kova",
+                wt / "assets" / "version.txt",
+                [wt / "override_search", wt / "fallback_search"],
+            )
+
+            qid_esm = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+            qid_dts = compute_query_identity("app.web", "wasm32", "release", "emit_dts")
+            qid_pkg = compute_query_identity("app.admin", "wasm32", "release", "emit_esm")
+            qid_tgt = compute_query_identity("app.web", "x86_64-unknown-linux-gnu", "release", "emit_esm")
+            qid_prof = compute_query_identity("app.web", "wasm32", "debug", "emit_esm")
+
+            key_esm, can_esm = compute_action_key(env, query_identity=qid_esm)
+            key_dts, _ = compute_action_key(env, query_identity=qid_dts)
+            key_pkg, _ = compute_action_key(env, query_identity=qid_pkg)
+            key_tgt, _ = compute_action_key(env, query_identity=qid_tgt)
+            key_prof, _ = compute_action_key(env, query_identity=qid_prof)
+
+            self.assertEqual(can_esm["query_identity"], qid_esm)
+            self.assertEqual(len({key_esm, key_dts, key_pkg, key_tgt, key_prof}), 5)
+
+            # Normalized query_identity matches regardless of surrounding whitespace or uppercase hex/prefix
+            noisy_qid = f"  QID:{qid_esm.split(':', 1)[1].upper()}  "
+            key_noisy, _ = compute_action_key(env, query_identity=noisy_qid)
+            key_in_env, _ = compute_action_key({**env, "query_identity": noisy_qid})
+            self.assertEqual(key_esm, key_noisy)
+            self.assertEqual(key_esm, key_in_env)
+
+            # Conflicting envelope vs argument query_identity is rejected
+            with self.assertRaises(ActionFingerprintError) as conflict_ctx:
+                compute_action_key({**env, "query_identity": qid_esm}, query_identity=qid_dts)
+            self.assertEqual(conflict_ctx.exception.code, "KBC1_QUERY_IDENTITY_MISMATCH")
+
+            # Identical envelope with different query_kind must not collide in BuildCas
+            cas.commit_verified(
+                query_identity=qid_esm,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"export const kind = 'esm';\n",
+                observable_literals=["esm"],
+                diagnostics=[],
+                sourcemap={"version": 3, "anchoredSources": []},
+            )
+            cas.commit_verified(
+                query_identity=qid_dts,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"export declare const kind: 'dts';\n",
+                observable_literals=["dts"],
+                diagnostics=[],
+                sourcemap={"version": 3, "anchoredSources": []},
+            )
+
+            hit_esm = cas.lookup(key_esm, roots)
+            hit_dts = cas.lookup(key_dts, roots)
+            self.assertIsNotNone(hit_esm)
+            self.assertIsNotNone(hit_dts)
+            assert hit_esm is not None and hit_dts is not None
+            self.assertEqual(hit_esm["artifact_bytes"], b"export const kind = 'esm';\n")
+            self.assertEqual(hit_dts["artifact_bytes"], b"export declare const kind: 'dts';\n")
+            self.assertIsNone(cas.lookup(key_esm, roots, query_identity=qid_dts))
+
+            diff = explain_miss(env, env, prev_query_identity=qid_esm, curr_query_identity=qid_dts)
+            self.assertFalse(diff["hit"])
+            self.assertEqual(diff["changed_domains"], ["query_identity"])
+
+    def test_lookup_detects_corrupted_cas_blob_bit_flip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov333-bitflip-") as tmp:
+            base = pathlib.Path(tmp)
+            (base / "shared_sysroot").mkdir()
+            (base / "shared_deps").mkdir()
+            cas = SharedBuildCasActionCache(base / "shared_cas")
+            wt, roots = self._setup_worktree(base, "wt_alpha")
+            env = _make_base_envelope(
+                roots,
+                wt / "src" / "main.kova",
+                wt / "assets" / "version.txt",
+                [wt / "override_search", wt / "fallback_search"],
+            )
+            qid = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+            committed = cas.commit_verified(
+                query_identity=qid,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"export const ok = 42;\n",
+                observable_literals=["42"],
+                diagnostics=[],
+                sourcemap={"version": 3, "anchoredSources": []},
+            )
+            action_key = committed["action_key"]
+            self.assertIsNotNone(cas.lookup(action_key, roots))
+
+            # Flip a single bit in the stored CAS blob
+            blob_hex = committed["content_digest"].split(":", 1)[1]
+            blob_path = cas.blobs_dir / blob_hex
+            raw = bytearray(blob_path.read_bytes())
+            raw[0] ^= 0x01
+            blob_path.write_bytes(bytes(raw))
+
+            self.assertIsNone(cas.lookup(action_key, roots))
+
+    def test_rejects_absolute_rel_traversal_and_symlink_escape_uniformly(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov333-pathsec-") as tmp:
+            base = pathlib.Path(tmp)
+            (base / "shared_sysroot").mkdir()
+            (base / "shared_deps").mkdir()
+            outside = base / "outside_secret.txt"
+            outside.write_text("top-secret\n", encoding="utf-8")
+            cas = SharedBuildCasActionCache(base / "shared_cas")
+            wt, roots = self._setup_worktree(base, "wt_alpha")
+            env = _make_base_envelope(
+                roots,
+                wt / "src" / "main.kova",
+                wt / "assets" / "version.txt",
+                [wt / "override_search", wt / "fallback_search"],
+            )
+            qid = compute_query_identity("app.web", "wasm32", "release", "emit_esm")
+
+            # 1. remap_anchored_to_worktree rejects absolute rel, .. traversal, and unanchored absolute paths
+            for bad_path, expected_code in (
+                ("$WORKSPACE_ROOT//etc/passwd", "KBC1_INVALID_ANCHORED_PATH"),
+                ("$WORKSPACE_ROOT/../outside_secret.txt", "KBC1_PATH_TRAVERSAL"),
+                ("$WORKSPACE_ROOT/src/../../outside_secret.txt", "KBC1_PATH_TRAVERSAL"),
+                ("/etc/passwd", "KBC1_UNANCHORED_ABS_PATH"),
+                ("relative/without/anchor.kova", "KBC1_UNANCHORED_ABS_PATH"),
+            ):
+                with self.assertRaises(ActionFingerprintError) as ctx:
+                    remap_anchored_to_worktree(bad_path, roots)
+                self.assertEqual(ctx.exception.code, expected_code, msg=f"failed for {bad_path}")
+
+            # 2. Symlink inside worktree escaping base_root is blocked by resolved.is_relative_to(base_root)
+            escape_link = wt / "src" / "escape_link.kova"
+            try:
+                os.symlink(outside, escape_link)
+            except OSError as exc:
+                self.skipTest(f"symlink creation is unavailable: {exc}")
+            with self.assertRaises(ActionFingerprintError) as sym_ctx:
+                remap_anchored_to_worktree("$WORKSPACE_ROOT/src/escape_link.kova", roots)
+            self.assertEqual(sym_ctx.exception.code, "KBC1_PATH_TRAVERSAL")
+
+            # 3. Same security rules apply to envelope anchored paths (source_inputs, comptime_files, negative_lookups)
+            for domain in ("source_inputs", "comptime_files", "negative_lookups"):
+                for bad_path, expected_code in (
+                    ("$WORKSPACE_ROOT//etc/passwd", "KBC1_INVALID_ANCHORED_PATH"),
+                    ("$WORKSPACE_ROOT/../outside_secret.txt", "KBC1_PATH_TRAVERSAL"),
+                    ("/etc/passwd", "KBC1_UNANCHORED_ABS_PATH"),
+                ):
+                    mutated_env = {**env, domain: [{"anchored_path": bad_path, "status": "ABSENT"}]}
+                    with self.assertRaises(ActionFingerprintError) as env_ctx:
+                        compute_action_key(mutated_env, query_identity=qid)
+                    self.assertEqual(env_ctx.exception.code, expected_code, msg=f"failed for {domain}:{bad_path}")
+
+            # 4. Same security rules apply to diagnostics and sourcemap on commit_verified
+            for bad_path, expected_code in (
+                ("$WORKSPACE_ROOT//etc/passwd", "KBC1_INVALID_ANCHORED_PATH"),
+                ("$WORKSPACE_ROOT/../outside_secret.txt", "KBC1_PATH_TRAVERSAL"),
+                ("/etc/passwd", "KBC1_UNANCHORED_ABS_PATH"),
+            ):
+                with self.assertRaises(ActionFingerprintError) as diag_ctx:
+                    cas.commit_verified(
+                        query_identity=qid,
+                        raw_envelope=env,
+                        tracked_files_pre_sha={},
+                        artifact_bytes=b"bad",
+                        observable_literals=[],
+                        diagnostics=[{"code": "KW_ERR", "anchored_file": bad_path, "line": 1, "col": 1}],
+                        sourcemap={"version": 3, "anchoredSources": []},
+                    )
+                self.assertEqual(diag_ctx.exception.code, expected_code, msg=f"diag failed for {bad_path}")
+
+                with self.assertRaises(ActionFingerprintError) as smap_ctx:
+                    cas.commit_verified(
+                        query_identity=qid,
+                        raw_envelope=env,
+                        tracked_files_pre_sha={},
+                        artifact_bytes=b"bad",
+                        observable_literals=[],
+                        diagnostics=[],
+                        sourcemap={"version": 3, "anchoredSources": [bad_path]},
+                    )
+                self.assertEqual(smap_ctx.exception.code, expected_code, msg=f"sourcemap failed for {bad_path}")
+
+            # 5. Tampered CAS metadata on disk with traversal in diagnostics/sourcemap is also rejected on lookup
+            committed = cas.commit_verified(
+                query_identity=qid,
+                raw_envelope=env,
+                tracked_files_pre_sha={},
+                artifact_bytes=b"clean",
+                observable_literals=[],
+                diagnostics=[{"code": "KW_INFO", "anchored_file": "$WORKSPACE_ROOT/src/main.kova", "line": 1, "col": 1}],
+                sourcemap={"version": 3, "anchoredSources": ["$WORKSPACE_ROOT/src/main.kova"]},
+            )
+            meta_path = cas.actions_dir / f"{committed['action_key'].split(':', 1)[1]}.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["diagnostics"][0]["anchored_file"] = "$WORKSPACE_ROOT/../outside_secret.txt"
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            with self.assertRaises(ActionFingerprintError) as tampered_ctx:
+                cas.lookup(committed["action_key"], roots)
+            self.assertEqual(tampered_ctx.exception.code, "KBC1_PATH_TRAVERSAL")
 
 
 if __name__ == "__main__":

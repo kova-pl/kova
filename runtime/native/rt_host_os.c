@@ -385,6 +385,28 @@ void keel_os_exit(int64_t code) {
     exit((int)code);
 }
 
+#if !defined(_WIN32)
+int64_t keel_rt_wall_timespec_to_ns(struct timespec ts) {
+    const uint64_t ns_per_sec = UINT64_C(1000000000);
+    const uint64_t max_ns = (uint64_t)INT64_MAX;
+    if (ts.tv_sec < 0) return 0;
+    const uint64_t sec = (uint64_t)ts.tv_sec;
+    if (ts.tv_nsec < 0) {
+        const uint64_t neg_nsec = (uint64_t)0 - (uint64_t)ts.tv_nsec;
+        const uint64_t borrow_sec = (neg_nsec + ns_per_sec - 1) / ns_per_sec;
+        if (borrow_sec > sec) return 0;
+        const uint64_t adj_sec = sec - borrow_sec;
+        const uint64_t adj_nsec = borrow_sec * ns_per_sec - neg_nsec;
+        if (adj_sec > (max_ns - adj_nsec) / ns_per_sec) return INT64_MAX;
+        return (int64_t)(adj_sec * ns_per_sec + adj_nsec);
+    }
+    const uint64_t nsec = (uint64_t)ts.tv_nsec;
+    if (nsec >= max_ns) return INT64_MAX;
+    if (sec > (max_ns - nsec) / ns_per_sec) return INT64_MAX;
+    return (int64_t)(sec * ns_per_sec + nsec);
+}
+#endif
+
 int64_t keel_wall_now_ns(void) {
 #if defined(_WIN32)
     FILETIME file_time;
@@ -397,8 +419,7 @@ int64_t keel_wall_now_ns(void) {
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
-    if (ts.tv_sec < 0 || ts.tv_sec > (time_t)(INT64_MAX / 1000000000)) return INT64_MAX;
-    return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+    return keel_rt_wall_timespec_to_ns(ts);
 #endif
 }
 

@@ -5,7 +5,7 @@ import std.fs.{OsFs, ScopedTempDir, path_join}
 import std.fs.capability.{FileKind, FsErr}
 import std.os.{cpu_count, home_dir, host_arch, host_os, temp_dir}
 import std.process.{Cmd, ProcessErr, env_get, env_or}
-import std.time.{Duration}
+import std.time.{Duration, Instant}
 
 @repr(.c)
 struct CapMask {
@@ -254,7 +254,7 @@ fn test_process_cmd_extensions() {
     // 1. stdin_str piping via echo script (and cat on POSIX).
     let mut pipe_cmd = Cmd.new(python) catch { assert(false); return }
     pipe_cmd.push_arg("-c")
-    pipe_cmd.push_arg("import sys; data = sys.stdin.read(); sys.stdout.write('GOT:' + data)")
+    pipe_cmd.push_arg("import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(b'GOT:' + data)")
     pipe_cmd.stdin_str("hello stdin\nsecond line\n")
     let pipe_out = pipe_cmd.output_checked() catch { assert(false); return }
     defer pipe_out.drop()
@@ -363,4 +363,123 @@ fn test_process_cmd_extensions() {
         Err(e) => assert(e == ProcessErr.PermissionDenied),
         Ok(move out) => { out.drop(); assert(false) },
     }
+}
+
+fn make_large_stdin_payload() -> String {
+    let mut payload = "0123456789abcdef"
+    let mut round = 0
+    while round < 13 {
+        payload = payload + payload
+        round += 1
+    }
+    // 16 * 2^13 = 131072 bytes (128 KiB), exceeding both Windows and POSIX pipe buffers.
+    return payload
+}
+
+@test("std.process Cmd large stdin with concurrent stdout and stderr")
+fn test_process_ext_large_stdin_concurrent_stdout_stderr() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    let payload = make_large_stdin_payload()
+    let started = Instant.now()
+
+    let mut cmd = Cmd.new(python) catch { assert(false); return }
+    cmd.push_arg("-c")
+    cmd.push_arg("import sys\nout = sys.stdout.buffer\nerr = sys.stderr.buffer\ninp = sys.stdin.buffer\nbuf = b\"\"\nwhile True:\n    chunk = inp.read(4096)\n    if not chunk:\n        break\n    out.write(chunk)\n    out.flush()\n    buf += chunk\n    while len(buf) >= 4096:\n        err.write(buf[:512])\n        err.flush()\n        buf = buf[4096:]\n")
+    cmd.stdin_bytes(payload.as_bytes())
+    cmd.set_max_output_bytes(524288)
+    cmd.set_timeout(Duration.from_secs(15))
+
+    let out = cmd.output_checked() catch { assert(false); return }
+    defer out.drop()
+    assert(!out.timed_out)
+    assert_eq(out.stdout_len(), 131072)
+    assert_eq(out.stderr_len(), 16384)
+    assert_eq(out.stdout_str() catch { "" }, payload)
+    assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
+}
+
+@test("std.process Cmd timeout fires when child ignores large stdin")
+fn test_process_ext_timeout_with_unconsumed_large_stdin() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    let payload = make_large_stdin_payload()
+
+    let started1 = Instant.now()
+    let mut cmd1 = Cmd.new(python) catch { assert(false); return }
+    cmd1.push_arg("-c")
+    cmd1.push_arg("import time; time.sleep(30)")
+    cmd1.stdin_bytes(payload.as_bytes())
+    cmd1.set_timeout(Duration.from_millis(400))
+    let out1 = cmd1.output() catch { assert(false); return }
+    defer out1.drop()
+    assert(out1.timed_out)
+    assert(!out1.success())
+    assert(started1.elapsed().as_ns() < Duration.from_secs(10).as_ns())
+
+    let started2 = Instant.now()
+    let mut cmd2 = Cmd.new(python) catch { assert(false); return }
+    cmd2.push_arg("-c")
+    cmd2.push_arg("import time; time.sleep(30)")
+    cmd2.stdin_bytes(payload.as_bytes())
+    cmd2.set_timeout(Duration.from_millis(400))
+    match cmd2.output_checked() {
+        Err(e) => assert(e == ProcessErr.TimedOut),
+        Ok(move out) => { out.drop(); assert(false) },
+    }
+    assert(started2.elapsed().as_ns() < Duration.from_secs(10).as_ns())
+}
+
+@test("std.process Cmd handles child closing stdin early")
+fn test_process_ext_child_closes_stdin_early() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    let payload = make_large_stdin_payload()
+    let started = Instant.now()
+
+    let mut cmd = Cmd.new(python) catch { assert(false); return }
+    cmd.push_arg("-c")
+    cmd.push_arg("import sys; sys.stdin.close(); sys.stdout.write('closed-early')")
+    cmd.stdin_bytes(payload.as_bytes())
+    cmd.set_timeout(Duration.from_secs(15))
+
+    let out = cmd.output_checked() catch { assert(false); return }
+    defer out.drop()
+    assert(!out.timed_out)
+    assert_eq(out.stdout_str() catch { "" }, "closed-early")
+    assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
+}
+
+@test("std.process Cmd empty stdin delivers EOF cleanly")
+fn test_process_ext_empty_stdin_eof() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    let started = Instant.now()
+
+    let mut cmd = Cmd.new(python) catch { assert(false); return }
+    cmd.push_arg("-c")
+    cmd.push_arg("import sys; data = sys.stdin.read(); sys.stdout.write('EOF:' + str(len(data)))")
+    cmd.stdin_str("")
+    cmd.set_timeout(Duration.from_secs(15))
+
+    let out = cmd.output_checked() catch { assert(false); return }
+    defer out.drop()
+    assert(!out.timed_out)
+    assert_eq(out.stdout_str() catch { "" }, "EOF:0")
+    assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
+}
+
+@test("std.process Cmd completes when output exceeds max_output_bytes")
+fn test_process_ext_output_exceeds_max_output_bytes() {
+    let python = env_or("KOVA_TEST_PYTHON", "python3")
+    let started = Instant.now()
+
+    let mut cmd = Cmd.new(python) catch { assert(false); return }
+    cmd.push_arg("-c")
+    cmd.push_arg("import sys\nsys.stdout.write('O' * 40000)\nsys.stdout.flush()\nsys.stderr.write('E' * 40000)\nsys.stderr.flush()\n")
+    cmd.stdin_str("")
+    cmd.set_max_output_bytes(1024)
+    cmd.set_timeout(Duration.from_secs(15))
+
+    let out = cmd.output_checked() catch { assert(false); return }
+    defer out.drop()
+    assert(!out.timed_out)
+    assert_eq(out.stdout_len() + out.stderr_len(), 1024)
+    assert(started.elapsed().as_ns() < Duration.from_secs(15).as_ns())
 }

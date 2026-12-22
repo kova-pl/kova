@@ -1,0 +1,367 @@
+//! Regression tests for streaming HTTP/1.1 chunk framing overhead budgets
+//! in `HttpBodyReader`.
+
+package tests.http.r38_chunk_overhead_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
+import std.http.{HttpClientConn, HttpErr, HttpKeepAliveConn, HttpLimits, HttpMethod, HttpTimeouts}
+import std.net.{TcpListener, TcpStream}
+import std.task.{TaskMgr}
+import std.text.{byte_len}
+
+const CHUNKED_REQ_HEAD: String = "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+const NEXT_REQ_FRAME: String = "GET /next HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+const CHUNKED_RESP_HEAD: String = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+const NEXT_RESP_FRAME: String = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+const MAX_HEAD: i64 = 32768
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn repeat_octet(ch: u8, count: i64) -> String {
+    let mut out = Bytes.with_capacity(count)
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        out.push_byte(ch) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+// Build a chunk header line `<hex>;ext=aaa...\r\n` of exact total byte length.
+fn chunk_header_of_len(hex_size: String, total_len: i64) -> String {
+    let prefix = hex_size + ";ext="
+    let pad = total_len - byte_len(prefix) - 2
+    assert(pad >= 0)
+    return prefix + repeat_octet(97, pad) + "\r\n"
+}
+
+// Build `count` short trailer lines (`X: 123\r\n`, 8 bytes each).
+fn repeated_short_trailers(count: i64) -> String {
+    let line = "X: 123\r\n"
+    let mut out = Bytes.with_capacity(count * byte_len(line))
+    defer out.drop()
+    let mut i = 0
+    while i < count {
+        out.append_str(line) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn send_all(mut stream: TcpStream, payload: String) -> void {
+    let total = byte_len(payload)
+    let mut sent_total = 0
+    let mut raw = Bytes.with_capacity(total)
+    defer raw.drop()
+    raw.append_str(payload) catch { return }
+    while sent_total < total {
+        let mut slice = raw.slice_copy(sent_total, total) catch { return }
+        defer slice.drop()
+        let n = stream.send_bytes(mut slice) catch { return }
+        if n <= 0 { return }
+        sent_total += n
+    }
+}
+
+fn wait_peer_close(stream: TcpStream) -> void {
+    match stream.recv_bytes(ByteSize.b(16)) {
+        Ok(b) => { b.drop() },
+        Err(_) => {},
+    }
+}
+
+fn run_single_request(wire_data: String, limits: HttpLimits) -> Result[String, HttpErr] {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(HttpErr.Malformed) }
+    defer listener.close()
+    let port = listener.port
+
+    assert(runner.spawn(move || {
+        let mut sender = TcpStream.connect("127.0.0.1", port) catch { return }
+        defer sender.close()
+        send_all(mut sender, wire_data)
+    }).is_ok())
+
+    let receiver = listener.accept() catch { return Err(HttpErr.Malformed) }
+    let conn = HttpKeepAliveConn.from_stream(receiver).with_limits(limits)
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+
+    let Some(req) = conn.next_request()? else { return Err(HttpErr.Incomplete) }
+    defer req.body.drop()
+    return req.body_text()
+}
+
+fn is_too_large(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    }
+}
+
+fn is_malformed(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+fn is_incomplete(result: Result[String, HttpErr]) -> bool {
+    return match result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }
+}
+
+@test("multiple 1-byte chunks with long valid extensions fail with MessageTooLarge before body limit and disconnect")
+fn streaming_chunk_extensions_hit_overhead_budget_and_disconnect() {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer listener.close()
+    let port = listener.port
+
+    // 4 chunks of 1-byte payload, each with a 30008-byte valid extension line
+    // (< 32768 single-line limit) plus 2-byte chunk-end CRLF = 30010 bytes framing/chunk.
+    // Total payload is 4 bytes (well under body_bytes = 64), while chunk 3 exceeds
+    // the 65536-byte chunk framing overhead budget.
+    let one_chunk = chunk_header_of_len("1", 30008) + "a\r\n"
+    let wire_data = CHUNKED_REQ_HEAD + one_chunk + one_chunk + one_chunk + one_chunk +
+    "0\r\n\r\n" + NEXT_REQ_FRAME
+
+    assert(runner.spawn(move || {
+        let mut sender = TcpStream.connect("127.0.0.1", port) catch { return }
+        defer sender.close()
+        send_all(mut sender, wire_data)
+    }).is_ok())
+
+    let receiver = listener.accept() catch { assert(false); return }
+    let conn = HttpKeepAliveConn.from_stream(receiver).with_limits(HttpLimits { body_bytes: 64 })
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+
+    let Some(mut incoming) = (conn.next_request_stream() catch { assert_msg(
+        false,
+        "next_request_stream err",
+    ); return }) else {
+        assert(false)
+        return
+    }
+    let mut collected = Bytes.new()
+    defer collected.drop()
+    let mut hit_too_large = false
+    while true {
+        let res = incoming.body.read_block(mut collected, ByteSize.b(16))
+        match res {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(HttpErr.MessageTooLarge) => {
+                hit_too_large = true
+                break
+            },
+            Err(_) => {
+                assert_msg(false, "unexpected read_block err");
+                return
+            },
+        }
+    }
+    assert_msg(hit_too_large, "expected MessageTooLarge")
+    // Failed after 2 bytes of payload, well before the 64-byte body limit.
+    assert_eq(collected.len(), 2)
+
+    // Connection must be disconnected so the pipelined NEXT_REQ_FRAME cannot be reused.
+    let next = conn.next_request_stream()
+    let disconnected = match next {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(_) => true,
+    }
+    assert_msg(disconnected, "expected disconnected")
+}
+
+@test("chunk overhead budget is exact and accounted separately from payload budget")
+fn chunk_overhead_boundary_and_separate_payload_budget() {
+    let payload64 = repeat_octet(120, 64)
+
+    // Exact 65536 bytes of total chunk framing overhead:
+    //   chunk 1 header (32765) + chunk 1 CRLF (2)
+    // + chunk 2 header (32762) + chunk 2 CRLF (2)
+    // + terminal 0\r\n (3) + final \r\n (2) = 65536.
+    // Payload is 128 bytes == HttpLimits.body_bytes, proving payload and overhead budgets are separate.
+    let exact_wire = CHUNKED_REQ_HEAD +
+    chunk_header_of_len("40", 32765) + payload64 + "\r\n" +
+    chunk_header_of_len("40", 32762) + payload64 + "\r\n" +
+    "0\r\n\r\n"
+    let ok_body = run_single_request(exact_wire, HttpLimits { body_bytes: 128 }) catch {
+        assert(false)
+        return
+    }
+    assert_eq(byte_len(ok_body), 128)
+
+    // One byte over the 65536-byte framing overhead budget fails with MessageTooLarge.
+    let over_wire = CHUNKED_REQ_HEAD +
+    chunk_header_of_len("40", 32765) + payload64 + "\r\n" +
+    chunk_header_of_len("40", 32763) + payload64 + "\r\n" +
+    "0\r\n\r\n"
+    assert(is_too_large(run_single_request(over_wire, HttpLimits { body_bytes: 128 })))
+
+    // Payload budget still enforces HttpLimits.body_bytes even with minimal framing overhead.
+    let over_payload = CHUNKED_REQ_HEAD + "9\r\n123456789\r\n0\r\n\r\n"
+    assert(is_too_large(run_single_request(over_payload, HttpLimits { body_bytes: 8 })))
+}
+
+@test("single-line max_head_bytes and trailer invariants remain intact")
+fn single_line_and_trailer_invariants() {
+    // Single chunk header line of 32769 bytes (> max_head_bytes) fails with MessageTooLarge.
+    let over_single_line = CHUNKED_REQ_HEAD + chunk_header_of_len(
+        "1",
+        MAX_HEAD + 1,
+    ) + "a\r\n0\r\n\r\n"
+    assert(is_too_large(run_single_request(over_single_line, HttpLimits { body_bytes: 64 })))
+
+    // Exact 32768-byte trailers after a normal chunk still succeed.
+    let exact_trailers = CHUNKED_REQ_HEAD + "2\r\nok\r\n0\r\n" + repeated_short_trailers(4096) + "\r\n"
+    let body = run_single_request(exact_trailers, HttpLimits { body_bytes: 64 }) catch {
+        assert(false)
+        return
+    }
+    assert_eq(body, "ok")
+
+    // 32769-byte trailers fail with MessageTooLarge.
+    let over_trailers = CHUNKED_REQ_HEAD + "0\r\n" + repeated_short_trailers(4095) + "X-T: ab\r\n\r\n"
+    assert(is_too_large(run_single_request(over_trailers, HttpLimits { body_bytes: 64 })))
+
+    // Forbidden trailer field still fails with Malformed.
+    let forbidden_trailer = CHUNKED_REQ_HEAD + "0\r\nHost: example.com\r\n\r\n"
+    assert(is_malformed(run_single_request(forbidden_trailer, HttpLimits { body_bytes: 64 })))
+}
+
+@test("unterminated over-budget chunk line fails immediately with MessageTooLarge")
+fn unterminated_over_budget_chunk_line_fails_immediately() {
+    // Consume 65534 bytes of framing overhead (2 bytes remaining):
+    //   2 * (32765-byte header + 2-byte CRLF) = 65534.
+    let chunk_32767 = chunk_header_of_len("1", 32765) + "a\r\n"
+    let unterminated_ext = "1;ext=" + repeat_octet(97, 19994)
+    let wire_data = CHUNKED_REQ_HEAD + chunk_32767 + chunk_32767 + unterminated_ext
+
+    // Case 1: Peer keeps connection open (no LF, no EOF). Reader must fail
+    // immediately with MessageTooLarge instead of blocking until timeout.
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer listener.close()
+    let port = listener.port
+
+    let open_wire = wire_data
+    assert(runner.spawn(move || {
+        let mut sender = TcpStream.connect("127.0.0.1", port) catch { return }
+        defer sender.close()
+        send_all(mut sender, open_wire)
+        wait_peer_close(sender)
+    }).is_ok())
+
+    let receiver = listener.accept() catch { assert(false); return }
+    let conn = HttpKeepAliveConn.from_stream(receiver).with_limits(HttpLimits { body_bytes: 64 })
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+
+    let Some(mut incoming) = (conn.next_request_stream() catch { assert(false); return }) else {
+        assert(false)
+        return
+    }
+    let mut collected = Bytes.new()
+    defer collected.drop()
+    let mut hit_too_large = false
+    while true {
+        let res = incoming.body.read_block(mut collected, ByteSize.b(16))
+        match res {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(HttpErr.MessageTooLarge) => {
+                hit_too_large = true
+                break
+            },
+            Err(_) => {
+                assert_msg(false, "expected MessageTooLarge without timeout or Incomplete")
+                return
+            },
+        }
+    }
+    assert_msg(hit_too_large, "expected MessageTooLarge on open unterminated line")
+    assert_eq(collected.len(), 2)
+
+    // Case 2: Peer closes immediately after sending unterminated over-budget bytes.
+    // Must still classify as MessageTooLarge rather than Incomplete.
+    assert(is_too_large(run_single_request(wire_data, HttpLimits { body_bytes: 64 })))
+
+    // Case 3: Exact 65536 bytes consumed (0 budget left):
+    //   - trailing non-LF byte before EOF => MessageTooLarge
+    //   - immediate EOF with 0 extra bytes => Incomplete
+    let chunk_32768 = chunk_header_of_len("1", 32766) + "a\r\n"
+    let exhausted_prefix = CHUNKED_REQ_HEAD + chunk_32768 + chunk_32768
+    assert(is_too_large(run_single_request(exhausted_prefix + "0", HttpLimits { body_bytes: 64 })))
+    assert(is_incomplete(run_single_request(exhausted_prefix, HttpLimits { body_bytes: 64 })))
+}
+
+@test("client receive_stream enforces chunk overhead budget and disconnects")
+fn client_receive_stream_enforces_chunk_overhead_and_disconnects() {
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer listener.close()
+    let port = listener.port
+
+    let one_chunk = chunk_header_of_len("1", 30008) + "a\r\n"
+    let wire_resp = CHUNKED_RESP_HEAD + one_chunk + one_chunk + one_chunk + one_chunk +
+    "0\r\n\r\n" + NEXT_RESP_FRAME
+
+    assert(runner.spawn(move || {
+        let mut peer = listener.accept() catch { return }
+        defer peer.close()
+        send_all(mut peer, wire_resp)
+    }).is_ok())
+
+    let client = (HttpClientConn.connect_loopback(port) catch { assert(false); return })
+    .with_limits(HttpLimits { body_bytes: 64 })
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+
+    let mut incoming = client.receive_stream(HttpMethod.Get) catch {
+        assert_msg(false, "receive_stream err")
+        return
+    }
+    assert_eq(incoming.status, 200)
+
+    let mut collected = Bytes.new()
+    defer collected.drop()
+    let mut hit_too_large = false
+    while true {
+        let res = incoming.body.read_block(mut collected, ByteSize.b(16))
+        match res {
+            Ok(0) => { break },
+            Ok(_) => {},
+            Err(HttpErr.MessageTooLarge) => {
+                hit_too_large = true
+                break
+            },
+            Err(_) => {
+                assert_msg(false, "unexpected client read_block err")
+                return
+            },
+        }
+    }
+    assert_msg(hit_too_large, "expected client MessageTooLarge")
+    assert_eq(collected.len(), 2)
+
+    // Connection must be disconnected so NEXT_RESP_FRAME cannot be reused.
+    let reused = match client.receive_stream(HttpMethod.Get) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    assert_msg(!reused, "expected client connection disconnected")
+}

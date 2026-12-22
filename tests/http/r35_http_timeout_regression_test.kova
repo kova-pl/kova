@@ -1,0 +1,405 @@
+//! Regression tests for HTTP reused-connection and streaming-body deadlines.
+//! Verifies that:
+//! - reused connections idle for >15s with idle_ns == 0 are not cut off by a hardcoded 15s deadline,
+//! - slow-but-progressing uploads lasting >15s complete without hitting a hardcoded 15s cap,
+//! - read_header_ns starts from the first byte of a reused connection and returns HttpErr.Timeout,
+//! - non-zero idle_ns still times out with HttpErr.Timeout,
+//! - stackless kova_http_step_scan_begin matches synchronous scan_begin deadline semantics.
+
+package tests.http.r35_http_timeout_regression_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpErr, HttpResponse, HttpServer, HttpTimeouts, parse_http_response}
+import std.io.{Reactor}
+import std.mem.{ArenaMgr}
+import std.net.{tcp_connect_loopback, tcp_listen_loopback}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline, Duration}
+
+extern "C" fn calloc(count: i64, size: i64) -> i64
+extern "C" fn free(address: i64) -> void
+extern "C" fn keel_tcp_accept(fd: i64) -> i64
+extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
+extern "C" fn keel_http_wire_destroy(handle: i64) -> void
+extern "C" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
+extern "C" fn keel_http_wire_scan_take(handle: i64, length: i64) -> i64
+extern "C" fn kova_http_step_scan_begin(
+    handle: i64,
+    track_progress: i32,
+    limit: i64,
+    out_fd: usize,
+    out_events: usize,
+    out_deadline: usize,
+) -> i64
+extern "C" fn kova_http_step_scan_next(
+    handle: i64,
+    header: i32,
+    limit: i64,
+    out_fd: usize,
+    out_events: usize,
+    out_deadline: usize,
+) -> i64
+
+const LONG_JOIN_TIMEOUT_NS: i64 = 40000000000
+const SHORT_JOIN_TIMEOUT_NS: i64 = 10000000000
+const READ_PENDING: i64 = -8
+
+fn sleep_ms(ms: i64) {
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    assert(reactor.sleep(Duration.from_ms(ms)).is_ok())
+}
+
+fn check_reused_conn_idle_over_15s() -> Result[void, HttpErr] {
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+
+    assert(manager.spawn(move || {
+        defer server.close()
+        let conn = server.accept_conn() catch { assert_msg(false, "accept idle reuse"); return }
+        defer conn.close()
+        // idle_ns == 0 disables the idle wait limit; read_header_ns still bounds headers after first byte.
+        conn.set_timeouts(HttpTimeouts { read_header_ns: 2000000000, idle_ns: 0 })
+
+        let first = conn.next_request() catch { assert_msg(false, "first request failed"); return }
+        let Some(req1) = first else { assert_msg(false, "expected first request"); return }
+        assert_eq(req1.path, "/first")
+        let mut res1 = HttpResponse.ok("first")
+        assert(conn.respond(mut res1, true).is_ok())
+
+        let second = conn.next_request() catch { assert_msg(false, "second request timed out after >15s idle"); return }
+        let Some(req2) = second else { assert_msg(false, "expected second request"); return }
+        assert_eq(req2.path, "/after-idle")
+        let mut res2 = HttpResponse.ok("after-idle")
+        assert(conn.respond(mut res2, false).is_ok())
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 })
+
+    let res1 = client.get("/first")?
+    assert_eq(res1.status, 200)
+    assert_eq(res1.body_text()?, "first")
+
+    let idle_start = monotonic_now_ns()
+    sleep_ms(15500)
+    let idle_elapsed = monotonic_now_ns() - idle_start
+    assert_msg(idle_elapsed >= 15000000000, "idle pause must exceed 15s")
+
+    let res2 = client.get("/after-idle")?
+    assert_eq(res2.status, 200)
+    assert_eq(res2.body_text()?, "after-idle")
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + LONG_JOIN_TIMEOUT_NS)))
+    return Ok(void)
+}
+
+@test("reused keep-alive connection survives >15s idle when idle_ns == 0")
+fn test_reused_conn_idle_over_15s() {
+    assert_msg(check_reused_conn_idle_over_15s().is_ok(), "reused connection idle >15s")
+}
+
+fn check_slow_progressing_upload_over_15s() -> Result[void, HttpErr] {
+    let chunk_size: i64 = 1024
+    let chunk_count: i64 = 160
+    let total_size: i64 = chunk_size * chunk_count
+
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+
+    assert(manager.spawn(move || {
+        defer server.close()
+        let conn = server.accept_conn() catch { assert_msg(false, "accept slow upload"); return }
+        defer conn.close()
+        conn.set_timeouts(HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 })
+
+        let req_opt = conn.next_request() catch { assert_msg(false, "slow progressing upload failed"); return }
+        let Some(req) = req_opt else { assert_msg(false, "expected upload request"); return }
+        assert_eq(req.path, "/slow-upload")
+        assert_eq(req.body.len(), total_size)
+        assert_eq(req.body.at(0) ?? 0, 65)
+        assert_eq(req.body.at(total_size - 1) ?? 0, 65)
+        let mut res = HttpResponse.ok("uploaded")
+        assert(conn.respond(mut res, false).is_ok())
+    }).is_ok())
+
+    let mut stream = tcp_connect_loopback(port) catch error { return Err(HttpErr.Network(error)) }
+    defer stream.close()
+
+    let head = "POST /slow-upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + fmt_i64(total_size) + "\r\nConnection: close\r\n\r\n"
+    let _ = stream.send(head) catch error { return Err(HttpErr.Network(error)) }
+
+    let mut chunk = Bytes.try_with_capacity(chunk_size) catch { return Err(HttpErr.OutOfMemory) }
+    defer chunk.drop()
+    let mut b = 0
+    while b < chunk_size {
+        chunk.push_byte(65) catch { return Err(HttpErr.OutOfMemory) }
+        b += 1
+    }
+
+    let upload_start = monotonic_now_ns()
+    let mut i = 0
+    while i < chunk_count {
+        let sent = stream.send_bytes(mut chunk) catch error { return Err(HttpErr.Network(error)) }
+        assert_eq(sent, chunk_size)
+        i += 1
+        if i < chunk_count {
+            sleep_ms(100)
+        }
+    }
+    let upload_elapsed = monotonic_now_ns() - upload_start
+    assert_msg(upload_elapsed >= 15000000000, "upload duration must exceed 15s")
+
+    let mut response = Bytes.new()
+    defer response.drop()
+    while true {
+        let part = stream.recv_bytes(ByteSize.b(512)) catch error { return Err(HttpErr.Network(error)) }
+        let n = part.len()
+        let appended = response.append_bytes(part.as_slice())
+        part.drop()
+        if appended.is_err() { return Err(HttpErr.OutOfMemory) }
+        if n == 0 { break }
+    }
+    let text = response.to_str() catch { return Err(HttpErr.Malformed) }
+    let parsed = parse_http_response(text)?
+    assert_eq(parsed.status, 200)
+    assert_eq(parsed.body_text()?, "uploaded")
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + LONG_JOIN_TIMEOUT_NS)))
+    return Ok(void)
+}
+
+@test("slow but steadily progressing body upload over 15s succeeds")
+fn test_slow_progressing_upload_over_15s() {
+    assert_msg(check_slow_progressing_upload_over_15s().is_ok(), "slow progressing upload >15s")
+}
+
+fn check_reused_header_timeout_from_first_byte() -> Result[void, HttpErr] {
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+
+    assert(manager.spawn(move || {
+        defer server.close()
+        let conn = server.accept_conn() catch { assert_msg(false, "accept header timeout"); return }
+        defer conn.close()
+        // Use 80ms (< RATE_GRACE_NS = 200ms) so timeout is triggered solely by read_header_ns.
+        conn.set_timeouts(HttpTimeouts { read_header_ns: 80000000, idle_ns: 0 })
+
+        let first = conn.next_request() catch { assert_msg(false, "first request failed"); return }
+        let Some(req1) = first else { assert_msg(false, "expected first request"); return }
+        assert_eq(req1.path, "/one")
+        let mut res1 = HttpResponse.ok("one")
+        assert(conn.respond(mut res1, true).is_ok())
+
+        assert_msg(match conn.next_request() {
+            Err(HttpErr.Timeout) => true,
+            _ => false,
+        }, "stalled reused request headers must return HttpErr.Timeout")
+    }).is_ok())
+
+    let mut stream = tcp_connect_loopback(port) catch error { return Err(HttpErr.Network(error)) }
+    defer stream.close()
+
+    let _ = stream.send("GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n") catch error { return Err(HttpErr.Network(error)) }
+
+    let reply = stream.recv_bytes(ByteSize.b(512)) catch error { return Err(HttpErr.Network(error)) }
+    defer reply.drop()
+    assert_msg(reply.len() > 0, "expected response to first request")
+
+    // Idle longer than read_header_ns (80ms) while idle_ns == 0: must not time out yet.
+    sleep_ms(250)
+
+    // Send >= 2048 bytes of incomplete headers so rate budget (>= 500ms) cannot alias read_header_ns (80ms).
+    let mut partial_head = Bytes.try_with_capacity(2176) catch { return Err(HttpErr.OutOfMemory) }
+    defer partial_head.drop()
+    partial_head.append_str("GET /two HTTP/1.1\r\nX-Pad: ") catch { return Err(HttpErr.OutOfMemory) }
+    let mut pad = 0
+    while pad < 2048 {
+        partial_head.push_byte(97) catch { return Err(HttpErr.OutOfMemory) }
+        pad += 1
+    }
+    partial_head.append_str("\r\n") catch { return Err(HttpErr.OutOfMemory) }
+    let _ = stream.send_bytes(mut partial_head) catch error { return Err(HttpErr.Network(error)) }
+    // Stall longer than read_header_ns (80ms) but shorter than rate budget (>= 500ms).
+    sleep_ms(250)
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + SHORT_JOIN_TIMEOUT_NS)))
+    return Ok(void)
+}
+
+@test("reused connection read_header_ns starts at first byte and returns HttpErr.Timeout")
+fn test_reused_header_timeout_from_first_byte() {
+    assert_msg(check_reused_header_timeout_from_first_byte().is_ok(), "reused header timeout")
+}
+
+fn check_reused_idle_timeout_enforced() -> Result[void, HttpErr] {
+    let mut server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+
+    assert(manager.spawn(move || {
+        defer server.close()
+        let conn = server.accept_conn() catch { assert_msg(false, "accept idle timeout"); return }
+        defer conn.close()
+        conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 200000000 })
+
+        let first = conn.next_request() catch { assert_msg(false, "first request failed"); return }
+        let Some(_) = first else { assert_msg(false, "expected first request"); return }
+        let mut res1 = HttpResponse.ok("ok")
+        assert(conn.respond(mut res1, true).is_ok())
+
+        assert_msg(match conn.next_request() {
+            Err(HttpErr.Timeout) => true,
+            _ => false,
+        }, "configured idle_ns on reused connection must return HttpErr.Timeout")
+    }).is_ok())
+
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    client.set_timeouts(HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 })
+
+    let res1 = client.get("/first")?
+    assert_eq(res1.status, 200)
+    sleep_ms(400)
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + SHORT_JOIN_TIMEOUT_NS)))
+    return Ok(void)
+}
+
+@test("configured non-zero idle_ns on reused connection still returns HttpErr.Timeout")
+fn test_reused_idle_timeout_enforced() {
+    assert_msg(check_reused_idle_timeout_enforced().is_ok(), "reused idle timeout")
+}
+
+fn read_u64(addr: usize) -> u64 {
+    return unsafe { *ptr.from_addr[*const u64](addr) }
+}
+
+fn write_u64(addr: usize, value: u64) {
+    unsafe {
+        let target = ptr.from_addr[*mut u64](addr)
+        *target = value
+    }
+}
+
+fn check_step_scan_begin_parity() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let server_fd = unsafe { keel_tcp_accept(listener.fd) }
+    assert_msg(server_fd >= 0, "accept raw fd")
+
+    let wire = unsafe { keel_http_wire_open(server_fd, 0, "127.0.0.1") }
+    assert_msg(wire > 0, "wire open")
+    defer unsafe { keel_http_wire_destroy(wire) }
+
+    let scratch = unsafe { calloc(3, 8) }
+    assert_msg(scratch != 0, "alloc scratch")
+    defer unsafe { free(scratch) }
+    let base = builtin.lossy_to[usize](scratch)
+    let out_fd = base
+    let out_events = base + 8
+    let out_deadline = base + 16
+
+    // Consume an initial request so the wire is marked as reused (state.received == true).
+    let req1 = "GET /init HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let sent1 = client.send(req1) catch error { return Err(HttpErr.Network(error)) }
+
+    write_u64(out_deadline, 999)
+    let mut n = unsafe {
+        kova_http_step_scan_begin(wire, 1, 4096, out_fd, out_events, out_deadline)
+    }
+    let mut spins = 0
+    while n == READ_PENDING && spins < 50 {
+        sleep_ms(10)
+        n = unsafe {
+            kova_http_step_scan_begin(wire, 3, 4096, out_fd, out_events, out_deadline)
+        }
+        spins += 1
+    }
+    assert_eq(n, sent1)
+    let Some(take_arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](n + 4096))) else {
+        return Err(HttpErr.OutOfMemory)
+    }
+    defer take_arena.destroy()
+    with (mem: take_arena) {
+        let taken = unsafe { keel_http_wire_scan_take(wire, n) }
+        assert_msg(taken != 0, "scan_take must mark wire received")
+    }
+
+    // 1. Reused wire with idle_ns == 0 must not fabricate any idle or 15s deadline.
+    unsafe { keel_http_wire_timeouts(wire, 80000000, 0) }
+    write_u64(out_deadline, 999)
+    let pending_unlimited = unsafe {
+        kova_http_step_scan_begin(wire, 1, 4096, out_fd, out_events, out_deadline)
+    }
+    assert_eq(pending_unlimited, READ_PENDING)
+    assert_eq(read_u64(out_deadline), 0)
+
+    // 2. Reused wire with header_ns == 80ms and idle_ns == 25s must honor 25s before first byte
+    //    and preserve the anchored deadline across retry calls without drifting forward.
+    unsafe { keel_http_wire_timeouts(wire, 80000000, 25000000000) }
+    let before_25s = builtin.lossy_to[u64](monotonic_now_ns())
+    write_u64(out_deadline, 0)
+    let pending_25s = unsafe {
+        kova_http_step_scan_begin(wire, 1, 4096, out_fd, out_events, out_deadline)
+    }
+    assert_eq(pending_25s, READ_PENDING)
+    let first_dl = read_u64(out_deadline)
+    assert_msg(first_dl >= before_25s + 24000000000, "step_scan_begin must honor idle_ns > 15s")
+
+    sleep_ms(50)
+    write_u64(out_deadline, 0)
+    let retry_25s = unsafe {
+        kova_http_step_scan_begin(wire, 3, 4096, out_fd, out_events, out_deadline)
+    }
+    assert_eq(retry_25s, READ_PENDING)
+    assert_eq(read_u64(out_deadline), first_dl)
+
+    // 3. Once the first byte arrives on the reused wire, read_header_ns (80ms < RATE_GRACE_NS 200ms)
+    //    is anchored precisely at scan_first_byte rather than aliased by RATE_GRACE_NS.
+    let partial = "GET /next"
+    let sent2 = client.send(partial) catch error { return Err(HttpErr.Network(error)) }
+
+    let before_first_byte = builtin.lossy_to[u64](monotonic_now_ns())
+    let mut second = unsafe {
+        kova_http_step_scan_begin(wire, 3, 4096, out_fd, out_events, out_deadline)
+    }
+    spins = 0
+    while second == READ_PENDING && spins < 50 {
+        sleep_ms(10)
+        second = unsafe {
+            kova_http_step_scan_begin(wire, 3, 4096, out_fd, out_events, out_deadline)
+        }
+        spins += 1
+    }
+    assert_eq(second, sent2)
+
+    let after_first_byte = builtin.lossy_to[u64](monotonic_now_ns())
+    write_u64(out_deadline, 0)
+    let next_pending = unsafe {
+        kova_http_step_scan_next(wire, 1, 4096, out_fd, out_events, out_deadline)
+    }
+    assert_eq(next_pending, READ_PENDING)
+    let next_dl = read_u64(out_deadline)
+    assert_msg(next_dl >= before_first_byte + 80000000 && next_dl <= after_first_byte + 80000000,
+        "step_scan_next must anchor read_header_ns (80ms) at scan_first_byte")
+
+    return Ok(void)
+}
+
+@test("stackless http_step_scan_begin matches synchronous scan_begin deadline semantics")
+fn test_step_scan_begin_parity() {
+    assert_msg(check_step_scan_begin_parity().is_ok(), "step_scan_begin parity")
+}

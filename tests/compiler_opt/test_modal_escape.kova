@@ -12,8 +12,8 @@ fn modal_escape_selects_scalar_and_stack_lowerings() {
     let instructions = DomainVec[ModalInst].new()
     defer instructions.drop()
     instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1000000, byte_size: 64 })
-    instructions.push(ModalInst { op: ModalOp.FieldStore, src: 1000000 })
-    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 1024 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: -1, src: 1000000 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 1016 })
     instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 3, byte_size: 4 })
     instructions.push(ModalInst { op: ModalOp.CallNoCapture, src: 3, requires_address: true })
     instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 4, byte_size: 4, fixed_scalar_fields: false })
@@ -64,5 +64,347 @@ fn modal_escape_requires_an_allocation_to_elide_the_scope() {
     let report = analyze_modal_escape(instructions)
     defer report.destroy()
     assert_eq(report.allocations.len(), 0)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_propagates_field_store_escape_when_holder_is_returned")
+fn modal_escape_propagates_field_store_escape_when_holder_is_returned() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // 0: allocate A
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 })
+    // 1: allocate B
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 })
+    // 2: B.field = A
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 2, src: 1 })
+    // 3: return B
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 2 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    let alloc_a = report.allocations.index_get(0)
+    let alloc_b = report.allocations.index_get(1)
+    assert_eq(alloc_a.escape_bits, MODAL_ESCAPE_RETURN)
+    assert_eq(alloc_a.last_use, 3)
+    assert(alloc_a.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_b.escape_bits, MODAL_ESCAPE_RETURN)
+    assert(alloc_b.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.kept_heap_arena_count, 2)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_propagates_field_store_through_alias_chain_and_address_req")
+fn modal_escape_propagates_field_store_through_alias_chain_and_address_req() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // 0: allocate A, alias A -> A1
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 10, byte_size: 16 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 11, src: 10 })
+    // 2: allocate B, alias B -> B1
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 20, byte_size: 16 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 21, src: 20 })
+    // 4: B1.field = A1
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 21, src: 11 })
+    // 5: allocate C, C.field = B
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 30, byte_size: 16 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 30, src: 20 })
+    // 7: alias C -> C1 -> C2, then escape C2
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 31, src: 30 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 32, src: 31 })
+    instructions.push(ModalInst { op: ModalOp.StoreOuterRegion, src: 32 })
+
+    // 10: non-escaping pair D -> E where D requires address
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 40, byte_size: 16 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 50, byte_size: 16 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 50, src: 40 })
+    instructions.push(ModalInst { op: ModalOp.CallNoCapture, src: 50, requires_address: true })
+
+    // 14: unrelated non-escaping scalarizable object F
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 60, byte_size: 16 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    let alloc_a = report.allocations.index_get(0)
+    let alloc_b = report.allocations.index_get(1)
+    let alloc_c = report.allocations.index_get(2)
+    let alloc_e = report.allocations.index_get(3)
+    let alloc_d = report.allocations.index_get(4)
+    let alloc_f = report.allocations.index_get(5)
+
+    assert_eq(alloc_a.escape_bits, MODAL_ESCAPE_OUTER)
+    assert_eq(alloc_a.last_use, 9)
+    assert(alloc_a.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_b.escape_bits, MODAL_ESCAPE_OUTER)
+    assert_eq(alloc_b.last_use, 9)
+    assert(alloc_b.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_c.escape_bits, MODAL_ESCAPE_OUTER)
+    assert_eq(alloc_c.last_use, 9)
+    assert(alloc_c.lowering == ModalLowering.KeepHeapArena)
+
+    // E is held by D which requires address, so neither can scalarize to SSA.
+    assert_eq(alloc_e.escape_bits, 0)
+    assert_eq(alloc_e.last_use, 13)
+    assert(alloc_e.lowering == ModalLowering.PromoteToStackAlloca)
+    assert(alloc_d.lowering == ModalLowering.PromoteToStackAlloca)
+
+    // Unrelated non-escaping small object remains scalarizable.
+    assert(alloc_f.lowering == ModalLowering.ScalarizeToSsa)
+
+    assert_eq(report.scalarized_count, 1)
+    assert_eq(report.stack_alloca_count, 2)
+    assert_eq(report.kept_heap_arena_count, 3)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_conservatively_escapes_unresolved_field_store_operands")
+fn modal_escape_conservatively_escapes_unresolved_field_store_operands() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // 0: A stored into unresolved destination 999
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 999, src: 1 })
+    // 2: C held by B, then unresolved source 998 stored into B
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 3, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 3, src: 998 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert_eq(report.allocations.index_get(0).escape_bits, MODAL_ESCAPE_OUTER)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(1).escape_bits, MODAL_ESCAPE_OPAQUE)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(2).escape_bits, MODAL_ESCAPE_OPAQUE)
+    assert(report.allocations.index_get(2).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.kept_heap_arena_count, 3)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_enforces_function_level_cumulative_stack_budget")
+fn modal_escape_enforces_function_level_cumulative_stack_budget() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // 0: 400 bytes -> stack (cumulative 400 <= 1024)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 400 })
+    // 1: 64 bytes scalarizable -> SSA (does not consume stack budget)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 64 })
+    // 2: 400 bytes -> stack (cumulative 800 <= 1024)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 3, byte_size: 400 })
+    // 3: 400 bytes -> exceeds cumulative budget (800 + 400 = 1200 > 1024) -> KeepHeapArena
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 4, byte_size: 400 })
+    // 4: 224 bytes -> still fits remaining stack budget (800 + 224 = 1024 <= 1024) -> stack
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 5, byte_size: 224 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert(report.allocations.index_get(0).lowering == ModalLowering.PromoteToStackAlloca)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.ScalarizeToSsa)
+    assert(report.allocations.index_get(2).lowering == ModalLowering.PromoteToStackAlloca)
+    assert_eq(report.allocations.index_get(3).escape_bits, MODAL_ESCAPE_STACK_BUDGET)
+    assert(report.allocations.index_get(3).lowering == ModalLowering.KeepHeapArena)
+    assert(report.allocations.index_get(4).lowering == ModalLowering.PromoteToStackAlloca)
+    assert_eq(report.scalarized_count, 1)
+    assert_eq(report.stack_alloca_count, 3)
+    assert_eq(report.kept_heap_arena_count, 1)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_fixed_point_converges_on_cyclic_field_stores")
+fn modal_escape_fixed_point_converges_on_cyclic_field_stores() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 1, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 2, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 2 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert_eq(report.allocations.index_get(0).escape_bits, MODAL_ESCAPE_RETURN)
+    assert_eq(report.allocations.index_get(0).last_use, 4)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(1).escape_bits, MODAL_ESCAPE_RETURN)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.kept_heap_arena_count, 2)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_propagates_field_load_direct_indirect_self_and_suspend")
+fn modal_escape_propagates_field_load_direct_indirect_self_and_suspend() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // Direct escape via FieldLoad: B.field = A -> t = FieldLoad(B) -> ReturnArenaPtr(t)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 }) // slot 0 (A)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 }) // slot 1 (B)
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 2, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 3 })
+
+    // Indirect escape via FieldLoad + FieldStore: B2.field = A2 -> t2 = FieldLoad(B2) -> C.field = t2 -> ReturnArenaPtr(C)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 10, byte_size: 32 }) // slot 2 (A2)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 11, byte_size: 32 }) // slot 3 (B2)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 12, byte_size: 32 }) // slot 4 (C)
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 11, src: 10 })
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 13, src: 11 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 12, src: 13 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 12 })
+
+    // Self-loop FieldStore + FieldLoad: S.self = S -> ts = FieldLoad(S) -> ReturnArenaPtr(ts)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 20, byte_size: 32 }) // slot 5 (S)
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 20, src: 20 })
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 21, src: 20 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 21 })
+
+    // Cross-suspend use via FieldLoad: B3.field = A3 -> t3 = FieldLoad(B3) -> SuspendPoint -> CallNoCapture(t3, requires_address: true)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 30, byte_size: 32 }) // slot 6 (A3)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 31, byte_size: 32 }) // slot 7 (B3)
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 31, src: 30 })
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 32, src: 31 })
+    instructions.push(ModalInst { op: ModalOp.SuspendPoint })
+    instructions.push(ModalInst { op: ModalOp.CallNoCapture, src: 32, requires_address: true })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+
+    // Direct: A escapes via ReturnArenaPtr(t), B remains local.
+    let alloc_a = report.allocations.index_get(0)
+    assert_eq(alloc_a.escape_bits, MODAL_ESCAPE_RETURN)
+    assert(alloc_a.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_a.last_use, 4)
+
+    // Indirect: A2 and C both escape via ReturnArenaPtr(C).
+    let alloc_a2 = report.allocations.index_get(2)
+    let alloc_c = report.allocations.index_get(4)
+    assert_eq(alloc_a2.escape_bits, MODAL_ESCAPE_RETURN)
+    assert(alloc_a2.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_c.escape_bits, MODAL_ESCAPE_RETURN)
+    assert(alloc_c.lowering == ModalLowering.KeepHeapArena)
+
+    // Self-loop: S escapes via FieldLoad of its own self-edge.
+    let alloc_s = report.allocations.index_get(5)
+    assert_eq(alloc_s.escape_bits, MODAL_ESCAPE_RETURN)
+    assert(alloc_s.lowering == ModalLowering.KeepHeapArena)
+
+    // Cross-suspend: A3 escapes via SuspendPoint before CallNoCapture(t3).
+    let alloc_a3 = report.allocations.index_get(6)
+    assert_eq(alloc_a3.escape_bits, MODAL_ESCAPE_SUSPEND)
+    assert_eq(alloc_a3.last_use, 21)
+    assert(alloc_a3.lowering == ModalLowering.KeepHeapArena)
+
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_field_load_to_return_scalar_does_not_escape")
+fn modal_escape_field_load_to_return_scalar_does_not_escape() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 2, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.ReturnScalar, src: 3 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert_eq(report.allocations.index_get(0).escape_bits, 0)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.ScalarizeToSsa)
+    assert_eq(report.allocations.index_get(1).escape_bits, 0)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.ScalarizeToSsa)
+    assert_eq(report.scalarized_count, 2)
+    assert_eq(report.kept_heap_arena_count, 0)
+    assert(report.can_elide_arena_scope)
+}
+
+@test("modal_escape_cumulative_stack_budget_cascades_through_field_edges")
+fn modal_escape_cumulative_stack_budget_cascades_through_field_edges() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // 0: A (128B) -> initially fits stack
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 128 })
+    // 1: Small (32B) -> initially scalarizable to SSA
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 })
+    // 2: Pad (800B) -> fits stack
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 3, byte_size: 800 })
+    // 3: B (200B) holding A and Small -> overflows cumulative budget (128 + 800 + 200 = 1128 > 1024)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 4, byte_size: 200 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 4, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 4, src: 2 })
+    // 4: D (200B) -> fits remaining stack budget once A's 128B is freed (800 + 200 = 1000 <= 1024)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 5, byte_size: 200 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+
+    let alloc_a = report.allocations.index_get(0)
+    let alloc_small = report.allocations.index_get(1)
+    let alloc_pad = report.allocations.index_get(2)
+    let alloc_b = report.allocations.index_get(3)
+    let alloc_d = report.allocations.index_get(4)
+
+    assert_eq(alloc_a.escape_bits, MODAL_ESCAPE_STACK_BUDGET)
+    assert(alloc_a.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_small.escape_bits, MODAL_ESCAPE_STACK_BUDGET)
+    assert(alloc_small.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_pad.escape_bits, 0)
+    assert(alloc_pad.lowering == ModalLowering.PromoteToStackAlloca)
+    assert_eq(alloc_b.escape_bits, MODAL_ESCAPE_STACK_BUDGET)
+    assert(alloc_b.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(alloc_d.escape_bits, 0)
+    assert(alloc_d.lowering == ModalLowering.PromoteToStackAlloca)
+
+    assert_eq(report.scalarized_count, 0)
+    assert_eq(report.stack_alloca_count, 2)
+    assert_eq(report.kept_heap_arena_count, 3)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_alias_copy_merges_multiple_and_unresolved_sources")
+fn modal_escape_alias_copy_merges_multiple_and_unresolved_sources() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    // Branch merge: dst 3 may alias either slot 0 (1) or slot 1 (2), then escapes.
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 }) // slot 0
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 }) // slot 1
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 3, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 3 })
+
+    // Merge with unresolved external value 999: dst 12 must NOT stay solely bound to slot 2 (10).
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 10, byte_size: 32 }) // slot 2
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 12, src: 10 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 12, src: 999 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 13, byte_size: 32 }) // slot 3 (C)
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 12, src: 13 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+
+    assert_eq(report.allocations.index_get(0).escape_bits, MODAL_ESCAPE_RETURN)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(1).escape_bits, MODAL_ESCAPE_RETURN)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(3).escape_bits, MODAL_ESCAPE_OUTER)
+    assert(report.allocations.index_get(3).lowering == ModalLowering.KeepHeapArena)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_field_load_before_field_store_in_loop_trace")
+fn modal_escape_field_load_before_field_store_in_loop_trace() {
+    let instructions = DomainVec[ModalInst].new()
+    defer instructions.drop()
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 }) // slot 0 (A)
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 32 }) // slot 1 (B)
+    // FieldLoad appears before FieldStore (e.g. loop back-edge)
+    instructions.push(ModalInst { op: ModalOp.FieldLoad, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 3 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, dst: 2, src: 1 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+
+    assert_eq(report.allocations.index_get(0).escape_bits, MODAL_ESCAPE_RETURN)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.KeepHeapArena)
     assert(!report.can_elide_arena_scope)
 }

@@ -256,6 +256,7 @@ pub struct HirImplDef {
     pub trait_arg_type_id: TypeId,
     pub target_type_id: TypeId,
     pub is_no_suspend: bool,
+    pub is_imported: bool,
     pub method_start: u32,
     pub method_len: u32,
     pub span: AstSpan,
@@ -271,6 +272,7 @@ pub struct HirGlobal {
     pub is_tls: bool,
     pub has_const_int: bool,
     pub const_int: i64,
+    pub is_unsigned_hi: bool,
     pub const_str_sym: SymId,
     pub init_expr: ExprId,
     pub span: AstSpan,
@@ -597,6 +599,8 @@ pub struct TypedHir {
     pub type_param_bounds: DomainVec[HirTypeParamBound],
     pub mono_sites: DomainVec[HirMonoCallSite],
     pub impls: DomainVec[HirImplDef],
+    pub impl_head_types: DomainMap[i64, TypeId],
+    pub impl_trait_ids: DomainMap[i64, DefId],
     pub globals: DomainVec[HirGlobal],
     pub funcs: DomainVec[HirFunc],
     pub params: DomainVec[HirParam],
@@ -650,6 +654,8 @@ impl TypedHir {
             type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(16),
             mono_sites: DomainVec[HirMonoCallSite].with_capacity(16),
             impls: DomainVec[HirImplDef].with_capacity(8),
+            impl_head_types: DomainMap[i64, TypeId].with_capacity(8),
+            impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
             globals: DomainVec[HirGlobal].with_capacity(8),
             funcs: DomainVec[HirFunc].with_capacity(32),
             params: DomainVec[HirParam].with_capacity(64),
@@ -693,6 +699,8 @@ impl TypedHir {
         self.type_param_bounds.destroy()
         self.mono_sites.destroy()
         self.impls.destroy()
+        self.impl_head_types.destroy()
+        self.impl_trait_ids.destroy()
         self.globals.destroy()
         self.funcs.destroy()
         self.params.destroy()
@@ -781,13 +789,125 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
+        let mut fallback: DefId = HIR_NONE
         let mut i: i64 = 0
         while i < self.funcs.len() {
             let f = self.funcs.index_get(i)
             if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
-                return f.def_id
+                let mut is_inherent = true
+                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
+                    if self.impls.index_get(hir_i64(f.impl_id)).trait_sym != HIR_NONE {
+                        is_inherent = false
+                    }
+                }
+                if is_inherent { return f.def_id }
+                if fallback == HIR_NONE { fallback = f.def_id }
             }
             i += 1
+        }
+        return fallback
+    }
+
+    pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
+        if im.trait_sym == HIR_NONE || trait_id == HIR_NONE { return false }
+        if let Some(resolved_tid) = self.impl_trait_ids.get(hir_i64(im.def_id)) {
+            if resolved_tid != HIR_NONE {
+                return resolved_tid == trait_id
+            }
+        }
+        let tidx = hir_i64(trait_id)
+        if tidx < 0 || tidx >= self.traits.len() { return false }
+        let tr = self.traits.index_get(tidx)
+        if im.trait_sym == tr.name_sym { return true }
+        let im_name = self.pool.sym_text(im.trait_sym)
+        let tr_name = self.pool.sym_text(tr.name_sym)
+        if str_eq(im_name, tr_name) { return true }
+        let ilen = str_len(im_name)
+        let tlen = str_len(tr_name)
+        if ilen > tlen && str_at(im_name, ilen - tlen - 1) == 46 {
+            if str_eq(str_slice(im_name, ilen - tlen, ilen), tr_name) { return true }
+        }
+        if tlen > ilen && str_at(tr_name, tlen - ilen - 1) == 46 {
+            if str_eq(str_slice(tr_name, tlen - ilen, tlen), im_name) { return true }
+        }
+        return false
+    }
+
+    fn find_trait_impl_method_exact_ty(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+        if trait_id == HIR_NONE || type_id == HIR_NONE { return HIR_NONE }
+        let trow = self.pool.type_row(type_id)
+        let base_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
+            self.types.index_get(hir_i64(trow.def_id)).type_id
+        } else { type_id }
+        let mut generic_match: DefId = HIR_NONE
+        let mut i: i64 = 0
+        while i < self.impls.len() {
+            let im = self.impls.index_get(i)
+            if !self.impl_matches_trait(im, trait_id) || im.method_len == 0 {
+                i += 1
+                continue
+            }
+            let mut is_exact = false
+            let mut is_gen = false
+            if let Some(head_tid) = self.impl_head_types.get(hir_i64(im.def_id)) {
+                if head_tid == type_id ||
+                   str_eq(self.pool.canonical_type_key(head_tid), self.pool.canonical_type_key(type_id)) {
+                    is_exact = true
+                } else if hir_type_contains_param(self.pool, head_tid) {
+                    let bindings = DomainMap[i64, TypeId].with_capacity(4)
+                    if hir_match_impl_head_rec(self.pool, head_tid, type_id, bindings) {
+                        is_gen = true
+                    }
+                    bindings.destroy()
+                }
+            } else {
+                if im.target_type_id == type_id ||
+                   str_eq(self.pool.canonical_type_key(im.target_type_id), self.pool.canonical_type_key(type_id)) {
+                    is_exact = true
+                } else if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
+                    let td = self.types.index_get(hir_i64(trow.def_id))
+                    if td.type_param_len > 0 &&
+                       (im.target_type_id == base_tid || self.pool.type_row(im.target_type_id).def_id == trow.def_id) {
+                        is_gen = true
+                    }
+                }
+            }
+            if is_exact || is_gen {
+                let mut mi: i64 = 0
+                while mi < hir_i64(im.method_len) {
+                    let fid = self.extra_u32.index_get(hir_i64(im.method_start) + mi)
+                    if fid != HIR_NONE && hir_i64(fid) < self.funcs.len() {
+                        let f = self.funcs.index_get(hir_i64(fid))
+                        if str_eq(self.pool.sym_text(f.name_sym), method_name) {
+                            if is_exact { return f.def_id }
+                            if generic_match == HIR_NONE { generic_match = f.def_id }
+                            break
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            i += 1
+        }
+        return generic_match
+    }
+
+    pub fn find_trait_impl_method(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+        if trait_id == HIR_NONE || type_id == HIR_NONE { return HIR_NONE }
+        let direct = self.find_trait_impl_method_exact_ty(trait_id, type_id, method_name)
+        if direct != HIR_NONE { return direct }
+        let mut cur = type_id
+        let mut depth: i64 = 0
+        while depth < 4 && cur != HIR_NONE {
+            let r = self.pool.type_row(cur)
+            if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+                cur = r.first
+                let hit = self.find_trait_impl_method_exact_ty(trait_id, cur, method_name)
+                if hit != HIR_NONE { return hit }
+                depth += 1
+            } else {
+                break
+            }
         }
         return HIR_NONE
     }
@@ -957,6 +1077,22 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
         }
         return hir.pool.intern_generic_inst(base_tid, new_args)
     }
+    if r.kind == HIR_TY_FIELD_PROJ {
+        return hir.pool.intern_field_proj(
+            hir_subst_type_list(hir, r.first, targs),
+            hir_subst_type_list(hir, r.second, targs),
+        )
+    }
+    if r.kind == HIR_TY_ERRUNION && r.extra_len > 0 {
+        let members = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+        defer members.destroy()
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            members.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
+            i += 1
+        }
+        return hir.pool.intern_errunion(members)
+    }
     if r.kind == HIR_TY_FNPTR {
         let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
         defer ps.destroy()
@@ -968,4 +1104,124 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
         return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_list(hir, r.first, targs))
     }
     return tid
+}
+
+pub fn hir_subst_closure_type(hir: TypedHir, tid: TypeId, new_closure_id: u32, targs: DomainVec[u32],
+                              is_send: bool, is_sync: bool) -> TypeId {
+    if tid == HIR_NONE { return tid }
+    let r = hir.pool.type_row(tid)
+    if r.kind != HIR_TY_CLOSURE {
+        return hir_subst_type_list(hir, tid, targs)
+    }
+    let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+    defer ps.destroy()
+    let mut i: i64 = 0
+    while i < hir_i64(r.extra_len) {
+        ps.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
+        i += 1
+    }
+    let ret_ty = hir_subst_type_list(hir, r.first, targs)
+    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync)
+}
+
+pub fn hir_type_contains_param(pool: HirInternPool, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return false }
+    let r = pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind <= HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return false }
+    if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY {
+        return hir_type_contains_param(pool, r.first)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_param(pool, r.first) || hir_type_contains_param(pool, r.second)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_param(pool, pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if hir_type_contains_param(pool, r.first) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_param(pool, pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
+pub fn hir_match_impl_head_rec(pool: HirInternPool, pat_tid: TypeId, concrete_tid: TypeId,
+                               bindings: DomainMap[i64, TypeId]) -> bool {
+    if pat_tid == HIR_NONE || concrete_tid == HIR_NONE { return false }
+    let pr = pool.type_row(pat_tid)
+    if pr.kind == HIR_TY_PARAM {
+        let key = hir_i64(pr.first)
+        if let Some(prev) = bindings.get(key) {
+            return prev == concrete_tid || str_eq(pool.canonical_type_key(prev), pool.canonical_type_key(concrete_tid))
+        }
+        let _ = bindings.insert(key, concrete_tid)
+        return true
+    }
+    if pat_tid == concrete_tid { return true }
+    let cr = pool.type_row(concrete_tid)
+    if pr.kind != cr.kind { return false }
+    if pr.kind <= HIR_TY_UNKNOWN { return pat_tid == concrete_tid }
+    if pr.kind == HIR_TY_PTR || pr.kind == HIR_TY_PTR_MUT || pr.kind == HIR_TY_SLICE ||
+       pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_OPT || pr.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_match_impl_head_rec(pool, pr.first, cr.first, bindings)
+    }
+    if pr.kind == HIR_TY_REF {
+        if pr.tag_bits != cr.tag_bits { return false }
+        return hir_match_impl_head_rec(pool, pr.first, cr.first, bindings)
+    }
+    if pr.kind == HIR_TY_ARRAY {
+        if pr.second != cr.second { return false }
+        return hir_match_impl_head_rec(pool, pr.first, cr.first, bindings)
+    }
+    if pr.kind == HIR_TY_RES {
+        return hir_match_impl_head_rec(pool, pr.first, cr.first, bindings) &&
+               hir_match_impl_head_rec(pool, pr.second, cr.second, bindings)
+    }
+    if pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM {
+        if pr.def_id != cr.def_id || pr.extra_len != cr.extra_len { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(pr.extra_len) {
+            let pa = pool.extra_at(pr.extra_start + hir_u32(i))
+            let ca = pool.extra_at(cr.extra_start + hir_u32(i))
+            if !hir_match_impl_head_rec(pool, pa, ca, bindings) { return false }
+            i += 1
+        }
+        return true
+    }
+    if pr.kind == HIR_TY_TUPLE {
+        if pr.extra_len != cr.extra_len { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(pr.extra_len) {
+            let pa = pool.extra_at(pr.extra_start + hir_u32(i))
+            let ca = pool.extra_at(cr.extra_start + hir_u32(i))
+            if !hir_match_impl_head_rec(pool, pa, ca, bindings) { return false }
+            i += 1
+        }
+        return true
+    }
+    if pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE {
+        if pr.tag_bits != cr.tag_bits || pr.extra_len != cr.extra_len { return false }
+        if !hir_match_impl_head_rec(pool, pr.first, cr.first, bindings) { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(pr.extra_len) {
+            let pa = pool.extra_at(pr.extra_start + hir_u32(i))
+            let ca = pool.extra_at(cr.extra_start + hir_u32(i))
+            if !hir_match_impl_head_rec(pool, pa, ca, bindings) { return false }
+            i += 1
+        }
+        return true
+    }
+    return str_eq(pool.canonical_type_key(pat_tid), pool.canonical_type_key(concrete_tid))
 }

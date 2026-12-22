@@ -12,7 +12,7 @@ import rt.sync.cancel_registry.{kova_cancel_attach, kova_cancel_detach, kova_can
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete}
 import rt.sync.storage.{WaitSource}
 import rt.err.cold_layout.{KOVA_COLD_OOM}
-import rt.sync.waiters.{WaitLimits, WAIT_READY, WAIT_PENDING, WAIT_TIMED_OUT, WAIT_CANCELED,
+import rt.sync.waiters.{WaitLimits, WAIT_READY, WAIT_PENDING, WAIT_TIMED_OUT, WAIT_CANCELED, WAIT_CLOSED,
                         NO_ARM, WAITER_OWNER, read, write, source_lock, source_unlock, pump_unlock}
 
 type GroupTask = extern "C" fn(usize, usize, usize) -> i32
@@ -416,6 +416,7 @@ fn scope_cancel_native(scope: usize) { kova_cancel_trigger(read[usize](scope + G
 
 @export("keel_vthread_scope_record_error")
 fn scope_record_error(scope: usize, error: i64, fail_fast: bool) {
+    if scope == 0 || error == 0 { return }
     source_lock(scope)
     if error == KOVA_COLD_OOM {
         // The shared sentinel has no writable link. Append it once at join.
@@ -600,6 +601,23 @@ fn vscope_child_context(group: usize, out_cancel: usize, out_deadline: usize, ou
     if out_detached != 0 { write[bool](out_detached, detached) }
 }
 
+@export("kova_vscope_child_subscribe")
+fn vscope_child_subscribe(cancel: usize, notify: usize, arg: usize) -> usize {
+    if cancel == 0 || notify == 0 { return 0 }
+    let sub = unsafe { calloc(7, sizeof[usize]() as usize) }
+    if sub == 0 { unsafe { abort() } }
+    if kova_cancel_attach(sub, cancel, 0, notify, arg) { return sub }
+    unsafe { free(sub) }
+    return 0
+}
+
+@export("kova_vscope_child_unsubscribe")
+fn vscope_child_unsubscribe(sub: usize) {
+    if sub == 0 { return }
+    kova_cancel_detach(sub)
+    unsafe { free(sub) }
+}
+
 @export("kova_vscope_release_stackless_child")
 fn vscope_release_sl_child(group: usize) {
     if group != 0 { group_release(group) }
@@ -679,6 +697,33 @@ fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) ->
     return status
 }
 
+extern "C" fn keel_sl_sched_spawn_frame(sched: usize, init_fn: usize, arg: usize, out: usize) -> i32
+
+@export("kova_vscope_spawn_stackless_sched")
+fn vscope_spawn_stackless_sched(scope: i64, sched: usize, init_fn: usize, arg: usize, out: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
+    if init_fn == 0 || sched == 0 {
+        group_release(group)
+        return SPAWN_SHUTTING_DOWN
+    }
+    let child = unsafe { calloc(1, sizeof[SlScopeChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out, ledger: ledger })
+    let status = unsafe { keel_sl_sched_spawn_frame(sched, kova_sl_scope_child_init_addr(), child, out) }
+    if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
+        unsafe { free(child) }
+        group_release(group)
+    }
+    return status
+}
+
 fn vscope_join_code(group: usize, cancel: usize, expired: bool) -> i32 {
     let first = read[i32](group + GROUP_FIRST_STATUS)
     if first != 0 { return first }
@@ -690,6 +735,10 @@ fn vscope_join_code(group: usize, cancel: usize, expired: bool) -> i32 {
 
 fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
                          out_deadline: usize, out_phase: usize, drain_phase: i32) -> i32 {
+    if op == 0 || ctx == 0 {
+        group_wait(group)
+        return WAIT_READY
+    }
     let apply: WaitApply = |arg: usize| { return group_drained(arg) }
     let register: WaitRegister = |arg: usize| { register_waiter(arg) }
     initialize_waiter(state, group, group, apply, 0, NO_ARM)
@@ -698,6 +747,10 @@ fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
     if out_phase != 0 { write[i32](out_phase, drain_phase) }
     let drain_st = kova_obs_arm_drain(group, state, unint, op, ctx, register, out_deadline)
     if drain_st == WAIT_PENDING { return WAIT_PENDING }
+    if drain_st == WAIT_CLOSED {
+        group_wait(group)
+        return WAIT_READY
+    }
     if drain_st != WAIT_READY { unsafe { abort() } }
     return WAIT_READY
 }
@@ -759,6 +812,19 @@ fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize
         return WAIT_READY
     }
     let cancel = read[usize](group + GROUP_CANCEL)
+    if phase < 0 {
+        let obs_gen = read[u64](state + WAITER_OBSERVER)
+        if obs_gen != 0 {
+            write[u64](state + WAITER_OBSERVER, 0)
+            kova_obs_drain(group, obs_gen, false, WAIT_CANCELED)
+        }
+        let _closed = group_close(group)
+        if cancel != 0 { kova_cancel_trigger(cancel, 0) }
+        let drain_st = vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, 1)
+        if drain_st == WAIT_PENDING { return WAIT_PENDING }
+        if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, false)) }
+        return WAIT_READY
+    }
     let deadline = kova_cancel_deadline(cancel)
     kova_obs_drain(group, read[u64](state + WAITER_OBSERVER), false, status)
     let expired = if phase == 0 {

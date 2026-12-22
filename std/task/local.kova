@@ -5,7 +5,7 @@ package std.task
 import std.time.{Deadline}
 import std.fmt.{fmt_i64}
 import std.mem.{__alloc_state, __free_state}
-import std.text.{parse_i64}
+import std.text.{byte_at, byte_len, parse_i64}
 import std.internal.rt.{keel_task_local_pop}
 
 @no_suspend
@@ -51,8 +51,20 @@ pub struct Local[T] {
 }
 
 impl[T: LocalValue] Local[T] {
-    @internal
-    pub fn reserved(id: i64) -> Local[T] { return Local[T] { id: id } }
+    /// Returns the deterministic slot identified by a module-independent key.
+    /// Named slots occupy the negative range and cannot overlap runtime slots.
+    pub fn named(key: String) -> Local[T] {
+        assert_msg(byte_len(key) > 0, "task-local key must not be empty")
+        let domain = "kova.local.v1:" + key
+        let mut hash: u64 = 0
+        let mut index = 0
+        while index < byte_len(domain) {
+            hash = (hash ^ builtin.to[u64](byte_at(domain, index))).wrapping_mul(1099511628211)
+            index += 1
+        }
+        let id = -1025 - builtin.bitcast[i64](hash & 4611686018427387903)
+        return Local[T] { id: id }
+    }
 
     /// Allocates a fresh identity independent of other slots of the same type.
     pub fn new() -> Local[T] {
@@ -76,6 +88,20 @@ impl[T: LocalValue] Local[T] {
         return self.get() ?? fallback
     }
 
+    @internal
+    pub fn __push(self, value: T) -> i64 {
+        let encoded = value.encode_local()
+        let address = __alloc_state(sizeof[String]())
+        assert_msg(address != 0, "cannot allocate task-local binding storage")
+        unsafe { ptr_store[String](address, 0, encoded) }
+        let binding = unsafe { keel_task_local_push(self.id, address) }
+        __free_state(address)
+        return binding
+    }
+
+    @internal
+    pub fn __pop(binding: i64) -> void { unsafe { keel_task_local_pop(binding) } }
+
     /// Shadows this slot for the duration of body. A child spawned by body
     /// inherits the binding even if it begins running after body returns.
     pub fn with[R](self, value: T, body: fn() -> R) -> R {
@@ -95,13 +121,27 @@ impl[T: LocalValue] Local[T] {
 }
 
 /// Standard slots share their identity across modules and tasks.
-pub fn request_id() -> Local[String] { return Local[String] { id: 2 } }
-pub fn locale() -> Local[String] { return Local[String] { id: 3 } }
+const SLOT_TRACE_ID: i64 = 1
+const SLOT_REQUEST_ID: i64 = 2
+const SLOT_LOCALE: i64 = 3
+const SLOT_CACHE_CALLBACK_OWNER: i64 = 4
+const SLOT_SPAN_ID: i64 = 5
+const SLOT_LOG_FIELDS: i64 = 6
+
+@internal
+pub fn __trace_id_slot() -> Local[String] { return Local[String] { id: SLOT_TRACE_ID } }
+@internal
+pub fn __span_id_slot() -> Local[String] { return Local[String] { id: SLOT_SPAN_ID } }
+pub fn request_id() -> Local[String] { return Local[String] { id: SLOT_REQUEST_ID } }
+pub fn locale() -> Local[String] { return Local[String] { id: SLOT_LOCALE } }
 
 // Internal single-flight reentrancy marker. The owner comparison keeps
 // inherited markers from affecting a child that runs its own callback.
 @internal
 pub fn __cache_callback_owner() -> Local[i64] { return Local[i64] { id: 4 } }
+
+@internal
+pub fn __log_fields_slot() -> Local[String] { return Local[String] { id: SLOT_LOG_FIELDS } }
 
 /// The effective absolute monotonic deadline, including shields.
 pub fn deadline() -> Option[Deadline] {

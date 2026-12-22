@@ -15,8 +15,59 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
+import std.text.{starts_with}
 
 // ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
+
+fn qdb_vec_contains_u32(v: DomainVec[u32], needle: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+fn qdb_u32_set_eq(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
+    let mut i: i64 = 0
+    while i < a.len() {
+        if !qdb_vec_contains_u32(b, a.index_get(i)) { return false }
+        i += 1
+    }
+    i = 0
+    while i < b.len() {
+        if !qdb_vec_contains_u32(a, b.index_get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn qdb_dedup_u32_vec(src: DomainVec[u32]) -> DomainVec[u32] {
+    let out = DomainVec[u32].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        let v = src.index_get(i)
+        if !qdb_vec_contains_u32(out, v) {
+            out.push(v)
+        }
+        i += 1
+    }
+    return out
+}
+
+fn qdb_dedup_deps_u32_vec(src: DomainVec[u32], self_pkg_id: u32) -> DomainVec[u32] {
+    let out = DomainVec[u32].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        let dep = src.index_get(i)
+        if dep != self_pkg_id && !qdb_vec_contains_u32(out, dep) {
+            out.push(dep)
+        }
+        i += 1
+    }
+    return out
+}
+
 
 struct QueryDbState {
     revision: u64,
@@ -30,11 +81,23 @@ pub struct QueryDb {
     pub files: DomainVec[FileTextEntry],
     pub file_by_path: DomainMap[String, u32],
     pub asts: DomainVec[FileAstEntry],
+    ast_pin_counts: DomainVec[i64],
     pub pkgs: DomainVec[PkgRecord],
     pub pkg_by_name: DomainMap[String, u32],
     pub pkg_exports: DomainVec[PkgExportsEntry],
     pub pkg_hirs: DomainVec[PkgHirEntry],
     pub pkg_artifacts: DomainVec[PkgArtifactEntry],
+    pkg_visiting: DomainVec[bool],
+}
+
+fn qdb_u32_vecs_equal_ordered(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a.index_get(i) != b.index_get(i) { return false }
+        i += 1
+    }
+    return true
 }
 
 impl QueryDb {
@@ -55,11 +118,13 @@ impl QueryDb {
             files: DomainVec[FileTextEntry].with_capacity(32),
             file_by_path: DomainMap[String, u32].with_capacity(32),
             asts: DomainVec[FileAstEntry].with_capacity(32),
+            ast_pin_counts: DomainVec[i64].with_capacity(32),
             pkgs: DomainVec[PkgRecord].with_capacity(16),
             pkg_by_name: DomainMap[String, u32].with_capacity(16),
             pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
             pkg_hirs: DomainVec[PkgHirEntry].with_capacity(16),
             pkg_artifacts: DomainVec[PkgArtifactEntry].with_capacity(16),
+            pkg_visiting: DomainVec[bool].with_capacity(16),
         }
     }
 
@@ -104,11 +169,13 @@ impl QueryDb {
         self.files.destroy()
         self.file_by_path.destroy()
         self.asts.destroy()
+        self.ast_pin_counts.destroy()
         self.pkgs.destroy()
         self.pkg_by_name.destroy()
         self.pkg_exports.destroy()
         self.pkg_hirs.destroy()
         self.pkg_artifacts.destroy()
+        self.pkg_visiting.destroy()
         self.state.destroy()
     }
 
@@ -170,6 +237,7 @@ impl QueryDb {
     // ── FileText Input Queries ────────────────────────────────────────────────
 
     pub fn register_file(self, path: String, content: String, mtime_ns: i64, size: i64) -> u32 {
+        let path = scan_normalize_path(path)
         if let Some(existing) = self.file_by_path.get(path) {
             let _changed = self.update_file_text(existing, content, mtime_ns, size)
             return existing
@@ -203,11 +271,7 @@ impl QueryDb {
             arena: AstArena.new(builtin.truncate[u16](qdb_i64(fid))),
             meta: QueryMeta.empty(),
         })
-        // Destroy placeholder arena immediately so empty slot holds zero allocations
-        let mut ast_slot = self.asts.index_get(qdb_i64(fid))
-        ast_slot.arena.destroy()
-        let mut asts_mut = self.asts
-        asts_mut.index_set(qdb_i64(fid), ast_slot)
+        self.ast_pin_counts.push(0)
 
         let _old = self.file_by_path.insert(path, fid)
         return fid
@@ -307,81 +371,189 @@ impl QueryDb {
 
     // ── Package Graph Registration ────────────────────────────────────────────
 
+    pub fn clear_pkg_hir(self, pkg_id: u32) -> void {
+        let pid = qdb_i64(pkg_id)
+        if pid < 0 || pid >= self.pkg_hirs.len() { return }
+        let mut he = self.pkg_hirs.index_get(pid)
+        if he.has_hir {
+            he.hir.destroy()
+            he.has_hir = false
+            he.error_count = 0
+            he.meta.approx_bytes = 0
+        }
+        he.meta.verified_at = 0
+        let mut hm = self.pkg_hirs
+        hm.index_set(pid, he)
+    }
+
+    fn invalidate_pkg_meta(self, pkg_id: u32) -> void {
+        let pid = qdb_i64(pkg_id)
+        if pid < 0 || pid >= self.pkgs.len() { return }
+        let mut ee = self.pkg_exports.index_get(pid)
+        ee.meta.verified_at = 0
+        ee.meta.deps.clear()
+        let mut em = self.pkg_exports
+        em.index_set(pid, ee)
+
+        let mut he = self.pkg_hirs.index_get(pid)
+        if he.has_hir {
+            he.hir.destroy()
+            he.has_hir = false
+            he.error_count = 0
+            he.meta.approx_bytes = 0
+        }
+        he.meta.verified_at = 0
+        he.meta.deps.clear()
+        let mut hm = self.pkg_hirs
+        hm.index_set(pid, he)
+
+        let mut ae = self.pkg_artifacts.index_get(pid)
+        ae.meta.verified_at = 0
+        ae.meta.deps.clear()
+        let mut am = self.pkg_artifacts
+        am.index_set(pid, ae)
+    }
+
     pub fn register_package(self, pkg_name: String, file_ids: DomainVec[u32], dep_pkg_ids: DomainVec[u32]) -> u32 {
         if let Some(existing) = self.pkg_by_name.get(pkg_name) {
             let idx = qdb_i64(existing)
             let mut rec = self.pkgs.index_get(idx)
+            let fcopy = qdb_dedup_u32_vec(file_ids)
+            let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, existing)
+            let files_same_set = qdb_u32_set_eq(rec.file_ids, fcopy)
+            let files_changed = !files_same_set
+            let file_order_changed = files_same_set && !qdb_u32_vecs_equal_ordered(rec.file_ids, fcopy)
+            let deps_changed = !qdb_u32_set_eq(rec.dep_pkg_ids, dcopy)
             rec.file_ids.destroy()
             rec.dep_pkg_ids.destroy()
-            let fcopy = DomainVec[u32].with_capacity(file_ids.len())
-            let mut i: i64 = 0
-            while i < file_ids.len() { fcopy.push(file_ids.index_get(i)); i += 1 }
-            let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
-            i = 0
-            while i < dep_pkg_ids.len() { dcopy.push(dep_pkg_ids.index_get(i)); i += 1 }
             rec.file_ids = fcopy
+            rec.file_order_changed = file_order_changed
             rec.dep_pkg_ids = dcopy
             let mut pm = self.pkgs
             pm.index_set(idx, rec)
+            if deps_changed {
+                self.rebuild_reverse_deps()
+            }
+            if files_changed || deps_changed {
+                let _rev = self.bump_revision()
+                self.invalidate_pkg_meta(existing)
+                if file_ids.len() == 0 {
+                    let mut ee = self.pkg_exports.index_get(idx)
+                    if ee.has_exports {
+                        ee.exports.destroy()
+                        ee.has_exports = false
+                        ee.meta.approx_bytes = 0
+                    }
+                    let mut em = self.pkg_exports
+                    em.index_set(idx, ee)
+
+                    let mut ae = self.pkg_artifacts.index_get(idx)
+                    if ae.has_artifact {
+                        ae.cbpir_bytes.drop()
+                        ae.has_artifact = false
+                        ae.cbpir_digest = 0
+                        ae.meta.approx_bytes = 0
+                    }
+                    let mut am = self.pkg_artifacts
+                    am.index_set(idx, ae)
+                }
+                let _inv = self.invalidate_transitive_dependents(existing)
+            }
             return existing
         }
         let pid = qdb_u32(self.pkgs.len())
-        let fcopy = DomainVec[u32].with_capacity(file_ids.len())
-        let mut i: i64 = 0
-        while i < file_ids.len() { fcopy.push(file_ids.index_get(i)); i += 1 }
-        let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
-        i = 0
-        while i < dep_pkg_ids.len() { dcopy.push(dep_pkg_ids.index_get(i)); i += 1 }
+        let fcopy = qdb_dedup_u32_vec(file_ids)
+        let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, pid)
+        let has_deps = dcopy.len() > 0
         self.pkgs.push(PkgRecord {
             pkg_id: pid,
             pkg_name: pkg_name,
             file_ids: fcopy,
+            file_order_changed: false,
             dep_pkg_ids: dcopy,
             rdep_pkg_ids: DomainVec[u32].new(),
         })
         let _old = self.pkg_by_name.insert(pkg_name, pid)
 
-        // Allocate empty placeholder slots (zero live payload allocations)
-        let empty_exp = PkgExports.empty()
-        empty_exp.destroy()
         self.pkg_exports.push(PkgExportsEntry {
             pkg_id: pid,
             has_exports: false,
-            exports: empty_exp,
+            exports: PkgExports.empty(),
             meta: QueryMeta.empty(),
         })
-        let empty_hir = TypedHir.new("")
-        empty_hir.destroy()
         self.pkg_hirs.push(PkgHirEntry {
             pkg_id: pid,
             has_hir: false,
-            hir: empty_hir,
+            hir: TypedHir.new(""),
             error_count: 0,
             meta: QueryMeta.empty(),
         })
-        let empty_bytes = DomainBytes.new()
-        empty_bytes.drop()
         self.pkg_artifacts.push(PkgArtifactEntry {
             pkg_id: pid,
             has_artifact: false,
-            cbpir_bytes: empty_bytes,
+            cbpir_bytes: DomainBytes.new(),
             cbpir_digest: 0,
             cgu_handles: DomainVec[CguObjectHandle].new(),
             meta: QueryMeta.empty(),
         })
+        self.pkg_visiting.push(false)
+        let mut has_forward_rdep = false
+        let mut prev_i: i64 = 0
+        while prev_i < qdb_i64(pid) {
+            let prec = self.pkgs.index_get(prev_i)
+            let mut di: i64 = 0
+            while di < prec.dep_pkg_ids.len() {
+                if prec.dep_pkg_ids.index_get(di) == pid {
+                    has_forward_rdep = true
+                    break
+                }
+                di += 1
+            }
+            if has_forward_rdep { break }
+            prev_i += 1
+        }
+        if dep_pkg_ids.len() > 0 || has_forward_rdep {
+            self.rebuild_reverse_deps()
+        }
+        if has_forward_rdep {
+            let _rev = self.bump_revision()
+            let _inv = self.invalidate_transitive_dependents(pid)
+        }
         return pid
     }
 
     pub fn set_package_deps(self, pkg_id: u32, dep_pkg_ids: DomainVec[u32]) -> void {
         let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return }
         let mut rec = self.pkgs.index_get(idx)
-        rec.dep_pkg_ids.destroy()
-        let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
-        let mut i: i64 = 0
-        while i < dep_pkg_ids.len() {
-            dcopy.push(dep_pkg_ids.index_get(i))
-            i += 1
+        let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, pkg_id)
+        let deps_changed = !qdb_u32_set_eq(rec.dep_pkg_ids, dcopy)
+        if !deps_changed {
+            dcopy.destroy()
+            return
         }
+        rec.dep_pkg_ids.destroy()
+        rec.dep_pkg_ids = dcopy
+        let mut pm = self.pkgs
+        pm.index_set(idx, rec)
+        self.rebuild_reverse_deps()
+        let _rev = self.bump_revision()
+        self.invalidate_pkg_meta(pkg_id)
+        let _inv = self.invalidate_transitive_dependents(pkg_id)
+    }
+
+    // Package discovery installs the complete graph before any query has run.
+    // Keep that initial wiring out of the edit revision and invalidation flow.
+    pub fn set_package_deps_for_scan(self, pkg_id: u32, dep_pkg_ids: DomainVec[u32]) -> void {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return }
+        let mut rec = self.pkgs.index_get(idx)
+        let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, pkg_id)
+        if qdb_u32_set_eq(rec.dep_pkg_ids, dcopy) {
+            dcopy.destroy()
+            return
+        }
+        rec.dep_pkg_ids.destroy()
         rec.dep_pkg_ids = dcopy
         let mut pm = self.pkgs
         pm.index_set(idx, rec)
@@ -451,24 +623,81 @@ impl QueryDb {
         return out
     }
 
+    pub fn collect_upstream_packages(self, root_pkg_id: u32) -> DomainVec[u32] {
+        let n = self.pkgs.len()
+        let out = DomainVec[u32].new()
+        let ridx = qdb_i64(root_pkg_id)
+        if ridx < 0 || ridx >= n { return out }
+        let visited = DomainVec[bool].with_capacity(n)
+        defer visited.destroy()
+        let mut i: i64 = 0
+        while i < n { visited.push(false); i += 1 }
+        let mut vm = visited
+        vm.index_set(ridx, true)
+        let mut current = root_pkg_id
+        let mut head: i64 = 0
+        while true {
+            let rec = self.pkgs.index_get(qdb_i64(current))
+            let mut j: i64 = 0
+            while j < rec.dep_pkg_ids.len() {
+                let dep = rec.dep_pkg_ids.index_get(j)
+                let di = qdb_i64(dep)
+                if di >= 0 && di < n && !visited.index_get(di) {
+                    vm.index_set(di, true)
+                    out.push(dep)
+                }
+                j += 1
+            }
+            if head == out.len() { break }
+            current = out.index_get(head)
+            head += 1
+        }
+        return out
+    }
+
+    fn invalidate_pkg_entry(self, pkg_id: u32) -> void {
+        let pid = qdb_i64(pkg_id)
+        if pid < 0 || pid >= self.pkgs.len() { return }
+        let mut he = self.pkg_hirs.index_get(pid)
+        he.meta.verified_at = 0
+        let mut hm = self.pkg_hirs
+        hm.index_set(pid, he)
+        let mut ae = self.pkg_artifacts.index_get(pid)
+        ae.meta.verified_at = 0
+        let mut am = self.pkg_artifacts
+        am.index_set(pid, ae)
+        let mut ee = self.pkg_exports.index_get(pid)
+        ee.meta.verified_at = 0
+        let mut em = self.pkg_exports
+        em.index_set(pid, ee)
+    }
+
+    fn clear_pkg_artifact(self, idx: i64) -> void {
+        if idx < 0 || idx >= self.pkg_artifacts.len() { return }
+        let mut ae = self.pkg_artifacts.index_get(idx)
+        if ae.has_artifact {
+            ae.cbpir_bytes.drop()
+            ae.has_artifact = false
+            ae.cbpir_digest = 0
+            ae.meta.verified_at = 0
+            ae.meta.value_digest = 0
+            ae.meta.approx_bytes = 0
+            let mut am = self.pkg_artifacts
+            am.index_set(idx, ae)
+        }
+    }
+
+    pub fn invalidate_pkg_and_dependents(self, root_pkg_id: u32) -> i64 {
+        self.invalidate_pkg_entry(root_pkg_id)
+        return self.invalidate_transitive_dependents(root_pkg_id)
+    }
+
     pub fn invalidate_transitive_dependents(self, root_pkg_id: u32) -> i64 {
         let rdeps = self.collect_transitive_dependents(root_pkg_id)
         defer rdeps.destroy()
         let mut i: i64 = 0
         while i < rdeps.len() {
-            let pid = qdb_i64(rdeps.index_get(i))
-            let mut he = self.pkg_hirs.index_get(pid)
-            he.meta.verified_at = 0
-            let mut hm = self.pkg_hirs
-            hm.index_set(pid, he)
-            let mut ae = self.pkg_artifacts.index_get(pid)
-            ae.meta.verified_at = 0
-            let mut am = self.pkg_artifacts
-            am.index_set(pid, ae)
-            let mut ee = self.pkg_exports.index_get(pid)
-            ee.meta.verified_at = 0
-            let mut em = self.pkg_exports
-            em.index_set(pid, ee)
+            self.invalidate_pkg_entry(rdeps.index_get(i))
             i += 1
         }
         return rdeps.len()
@@ -516,6 +745,64 @@ impl QueryDb {
             let Some(cur) = self.current_dep_digest(dep.key) else { return false }
             if cur != dep.digest { return false }
             i += 1
+        }
+        return true
+    }
+
+    pub fn verify_pkg_deps_green(self, pkg_id: u32, deps: DomainVec[QueryDep]) -> bool {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() || deps.len() == 0 { return false }
+        let rec = self.pkgs.index_get(idx)
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+
+        let mut i: i64 = 0
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            if dep.key.kind == QK_FILE_TEXT {
+                if !qdb_vec_contains_u32(rec.file_ids, dep.key.id) { return false }
+            } else if dep.key.kind == QK_PKG_EXPORTS {
+                if !qdb_vec_contains_u32(upstream, dep.key.id) { return false }
+            } else {
+                return false
+            }
+            let Some(cur) = self.current_dep_digest(dep.key) else { return false }
+            if cur != dep.digest { return false }
+            i += 1
+        }
+
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            let mut found = false
+            let mut di: i64 = 0
+            while di < deps.len() {
+                let dep = deps.index_get(di)
+                if dep.key.kind == QK_FILE_TEXT && dep.key.id == fid {
+                    found = true
+                    break
+                }
+                di += 1
+            }
+            if !found { return false }
+            fi += 1
+        }
+
+        let mut ui: i64 = 0
+        while ui < upstream.len() {
+            let dep_pid = upstream.index_get(ui)
+            let mut found = false
+            let mut di: i64 = 0
+            while di < deps.len() {
+                let dep = deps.index_get(di)
+                if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
+                    found = true
+                    break
+                }
+                di += 1
+            }
+            if !found { return false }
+            ui += 1
         }
         return true
     }
@@ -573,64 +860,190 @@ impl QueryDb {
         return new_digest
     }
 
-    pub fn build_merged_dep_exports(self, pkg_id: u32) -> PkgExports {
-        let rec = self.pkgs.index_get(qdb_i64(pkg_id))
-        let merged = PkgExports.new("")
+    fn is_pkg_visiting(self, pkg_id: u32) -> bool {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkg_visiting.len() { return false }
+        return self.pkg_visiting.index_get(idx)
+    }
+
+    fn set_pkg_visiting(self, pkg_id: u32, visiting: bool) -> void {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkg_visiting.len() { return }
+        let mut vm = self.pkg_visiting
+        vm.index_set(idx, visiting)
+    }
+
+    fn pkg_has_self_dep(self, pkg_id: u32) -> bool {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return false }
+        let rec = self.pkgs.index_get(idx)
         let mut i: i64 = 0
         while i < rec.dep_pkg_ids.len() {
-            let dep_id = rec.dep_pkg_ids.index_get(i)
-            let _d = self.query_pkg_exports(dep_id)
+            if rec.dep_pkg_ids.index_get(i) == pkg_id { return true }
+            i += 1
+        }
+        return false
+    }
+
+    // Breadth-first transitive upstream closure matching `query_upstream_packages`.
+    pub fn collect_upstream_packages(self, pkg_id: u32) -> DomainVec[u32] {
+        let n = self.pkgs.len()
+        let queue = DomainVec[u32].new()
+        let pidx = qdb_i64(pkg_id)
+        if pidx < 0 || pidx >= n { return queue }
+        let mut seen = DomainVec[bool].with_capacity(n)
+        defer seen.destroy()
+        while seen.len() < n { seen.push(false) }
+        seen.index_set(pidx, true)
+        let mut current = pkg_id
+        let mut head: i64 = 0
+        while true {
+            let rec = self.pkgs.index_get(qdb_i64(current))
+            let mut di: i64 = 0
+            while di < rec.dep_pkg_ids.len() {
+                let dep = rec.dep_pkg_ids.index_get(di)
+                let idx = qdb_i64(dep)
+                if idx >= 0 && idx < n && !seen.index_get(idx) {
+                    seen.index_set(idx, true)
+                    queue.push(dep)
+                }
+                di += 1
+            }
+            if head == queue.len() { break }
+            current = queue.index_get(head)
+            head += 1
+        }
+        return queue
+    }
+
+    pub fn build_merged_dep_exports(self, pkg_id: u32) -> PkgExports {
+        let merged = PkgExports.new("")
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return merged }
+        if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
+            return merged
+        }
+        self.set_pkg_visiting(pkg_id, true)
+        defer self.set_pkg_visiting(pkg_id, false)
+
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let mut ui = upstream.len()
+        while ui > 0 {
+            ui -= 1
+            let dep_id = upstream.index_get(ui)
+            let Some(_d) = self.query_pkg_exports_checked(dep_id) else {
+                return merged
+            }
+        }
+        // Merge deepest transitive dependencies first, then direct dependencies (each once)
+        let mut mi = upstream.len()
+        while mi > 0 {
+            mi -= 1
+            let dep_id = upstream.index_get(mi)
             let de = self.pkg_exports.index_get(qdb_i64(dep_id))
             if de.has_exports {
                 merged.merge_from(de.exports)
             }
-            i += 1
         }
         return merged
     }
 
-    pub fn query_pkg_exports(self, pkg_id: u32) -> u64 {
+    fn query_pkg_exports_checked(self, pkg_id: u32) -> Option[u64] {
         let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return None }
+        if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
+            return None
+        }
         let rev = self.revision()
         let mut ee = self.pkg_exports.index_get(idx)
         if ee.has_exports && ee.meta.verified_at == rev {
             ee.meta.last_access = self.next_access_tick()
             let mut em = self.pkg_exports
             em.index_set(idx, ee)
-            return ee.meta.value_digest
+            return Some(ee.meta.value_digest)
         }
-        // First ensure direct dependency exports are verified at current revision
-        let rec = self.pkgs.index_get(idx)
-        let mut di: i64 = 0
-        while di < rec.dep_pkg_ids.len() {
-            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
-            di += 1
+        self.set_pkg_visiting(pkg_id, true)
+        defer self.set_pkg_visiting(pkg_id, false)
+
+        // Ensure all transitive upstream exports are verified at current revision
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let mut ui = upstream.len()
+        while ui > 0 {
+            ui -= 1
+            let Some(_dd) = self.query_pkg_exports_checked(upstream.index_get(ui)) else {
+                return None
+            }
         }
-        // Check O(deps) Red-Green fast path (without re-parsing if FileText hashes match!)
-        if ee.has_exports && ee.meta.deps.len() > 0 && self.verify_deps_green(ee.meta.deps) {
+        // Check O(deps) Red-Green fast path (without re-parsing if files & transitive upstream match!)
+        ee = self.pkg_exports.index_get(idx)
+        if ee.has_exports && self.verify_pkg_deps_green(pkg_id, ee.meta.deps) {
             ee.meta.verified_at = rev
             ee.meta.last_access = self.next_access_tick()
             let mut em = self.pkg_exports
             em.index_set(idx, ee)
             self.add_stats(0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0)
-            return ee.meta.value_digest
+            return Some(ee.meta.value_digest)
         }
-        // Compute via `query_pkg_hir` (which updates both PkgHir and PkgExports with Red-Green cutoff!)
-        let _ok = self.query_pkg_hir(pkg_id)
-        return self.pkg_exports.index_get(idx).meta.value_digest
+        // Compute via `query_pkg_hir_with_upstream` (which updates both PkgHir and PkgExports with Red-Green cutoff!)
+        let _ok = self.query_pkg_hir_with_upstream(pkg_id, upstream)
+        return Some(self.pkg_exports.index_get(idx).meta.value_digest)
+    }
+
+    pub fn query_pkg_exports(self, pkg_id: u32) -> u64 {
+        if let Some(d) = self.query_pkg_exports_checked(pkg_id) {
+            return d
+        }
+        return 0
     }
 
     pub fn query_pkg_hir(self, pkg_id: u32) -> bool {
         let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkgs.len() { return false }
+        let rec = self.pkgs.index_get(idx)
+        if rec.file_order_changed {
+            let mut updated = rec
+            updated.file_order_changed = false
+            let mut pm = self.pkgs
+            pm.index_set(idx, updated)
+            let _rev = self.bump_revision()
+            self.invalidate_pkg_meta(pkg_id)
+        }
+        if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
+            self.clear_pkg_hir(pkg_id)
+            return false
+        }
+        let rev = self.revision()
+        let mut he = self.pkg_hirs.index_get(idx)
+        if he.has_hir && he.meta.verified_at == rev {
+            he.meta.last_access = self.next_access_tick()
+            let mut hm = self.pkg_hirs
+            hm.index_set(idx, he)
+            self.add_stats(0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+            return he.error_count == 0
+        }
+        self.set_pkg_visiting(pkg_id, true)
+        defer self.set_pkg_visiting(pkg_id, false)
+
+        // Ensure all transitive upstream PkgExports are verified first
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let mut ui = upstream.len()
+        while ui > 0 {
+            ui -= 1
+            let Some(_dd) = self.query_pkg_exports_checked(upstream.index_get(ui)) else {
+                self.clear_pkg_hir(pkg_id)
+                return false
+            }
+        }
+        return self.query_pkg_hir_with_upstream(pkg_id, upstream)
+    }
+
+    fn query_pkg_hir_with_upstream(self, pkg_id: u32, upstream: DomainVec[u32]) -> bool {
+        let idx = qdb_i64(pkg_id)
         let rev = self.revision()
         let rec = self.pkgs.index_get(idx)
-
-        // Ensure direct deps' PkgExports are verified first
-        let mut di: i64 = 0
-        while di < rec.dep_pkg_ids.len() {
-            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
-            di += 1
-        }
 
         let mut he = self.pkg_hirs.index_get(idx)
         if he.has_hir && he.meta.verified_at == rev {
@@ -640,7 +1053,7 @@ impl QueryDb {
             self.add_stats(0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
             return he.error_count == 0
         }
-        if he.has_hir && he.meta.deps.len() > 0 && self.verify_deps_green(he.meta.deps) {
+        if he.has_hir && self.verify_pkg_deps_green(pkg_id, he.meta.deps) {
             he.meta.verified_at = rev
             he.meta.last_access = self.next_access_tick()
             let mut hm = self.pkg_hirs
@@ -657,13 +1070,30 @@ impl QueryDb {
         }
 
         // RED: parse any dirty files + lower to TypedHir
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
         let asts = DomainVec[AstArena].with_capacity(rec.file_ids.len())
         defer asts.destroy()
         let ast_digests = DomainVec[u64].with_capacity(rec.file_ids.len())
         defer ast_digests.destroy()
-        let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + rec.dep_pkg_ids.len())
+        let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
+
+        // Pin all ASTs for this package across collection and HIR lowering so
+        // LRU eviction during `query_file_ast` cannot free an `AstArena` still
+        // borrowed by `asts`.
+        let pinned_fids = DomainVec[u32].with_capacity(rec.file_ids.len())
+        defer pinned_fids.destroy()
+        defer self.release_pinned_file_asts(pinned_fids)
 
         let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            self.pin_file_ast(fid)
+            pinned_fids.push(fid)
+            fi += 1
+        }
+
+        fi = 0
         while fi < rec.file_ids.len() {
             let fid = rec.file_ids.index_get(fi)
             let ad = self.query_file_ast(fid)
@@ -676,23 +1106,34 @@ impl QueryDb {
             fi += 1
         }
 
-        let merged_deps = PkgExports.new("")
-        defer merged_deps.destroy()
-        di = 0
-        while di < rec.dep_pkg_ids.len() {
-            let dep_id = rec.dep_pkg_ids.index_get(di)
+        let mut ui: i64 = 0
+        while ui < upstream.len() {
+            let dep_id = upstream.index_get(ui)
             let dep_entry = self.pkg_exports.index_get(qdb_i64(dep_id))
             if dep_entry.has_exports {
-                merged_deps.merge_from(dep_entry.exports)
                 deps.push(QueryDep {
                     key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
                     digest: dep_entry.meta.value_digest,
                 })
             }
-            di += 1
+            ui += 1
+        }
+
+        // Merge deepest transitive dependencies first, then direct dependencies (each once)
+        let merged_deps = PkgExports.new("")
+        defer merged_deps.destroy()
+        let mut mi = upstream.len()
+        while mi > 0 {
+            mi -= 1
+            let dep_id = upstream.index_get(mi)
+            let dep_entry = self.pkg_exports.index_get(qdb_i64(dep_id))
+            if dep_entry.has_exports {
+                merged_deps.merge_from(dep_entry.exports)
+            }
         }
 
         let hir = lower_ast_to_hir(asts, merged_deps, self.config().target)
+        self.release_pinned_file_asts(pinned_fids)
         let hir_digest = query_compute_hir_digest(hir, ast_digests)
         let exp_clone = query_clone_pkg_exports(hir.exports)
         let new_exp_digest = exp_clone.exports_digest
@@ -736,6 +1177,7 @@ impl QueryDb {
         }
         let mut hm = self.pkg_hirs
         hm.index_set(idx, he)
+        self.clear_pkg_artifact(idx)
 
         if exp_unchanged {
             self.add_stats(0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0)
@@ -748,14 +1190,11 @@ impl QueryDb {
 
     pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {
         let idx = qdb_i64(pkg_id)
-        let rev = self.revision()
-        // First ensure PkgExports / PkgHir are verified at rev
-        let rec = self.pkgs.index_get(idx)
-        let mut di: i64 = 0
-        while di < rec.dep_pkg_ids.len() {
-            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
-            di += 1
+        if idx < 0 || idx >= self.pkgs.len() { return Err("invalid package id") }
+        if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
+            return Err("cyclic package dependency detected")
         }
+        let rev = self.revision()
         let mut ae = self.pkg_artifacts.index_get(idx)
         if ae.has_artifact && ae.meta.verified_at == rev {
             ae.meta.last_access = self.next_access_tick()
@@ -764,7 +1203,22 @@ impl QueryDb {
             self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0)
             return Ok(ae.cbpir_digest)
         }
-        if ae.has_artifact && ae.meta.deps.len() > 0 && self.verify_deps_green(ae.meta.deps) {
+        self.set_pkg_visiting(pkg_id, true)
+        defer self.set_pkg_visiting(pkg_id, false)
+
+        // First ensure transitive upstream PkgExports are verified at rev
+        let rec = self.pkgs.index_get(idx)
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let mut ui = upstream.len()
+        while ui > 0 {
+            ui -= 1
+            let Some(_dd) = self.query_pkg_exports_checked(upstream.index_get(ui)) else {
+                return Err("cyclic package dependency detected")
+            }
+        }
+        ae = self.pkg_artifacts.index_get(idx)
+        if ae.has_artifact && self.verify_pkg_deps_green(pkg_id, ae.meta.deps) {
             ae.meta.verified_at = rev
             ae.meta.last_access = self.next_access_tick()
             let mut am = self.pkg_artifacts
@@ -774,8 +1228,12 @@ impl QueryDb {
         }
 
         // Ensure HIR is materialized before encoding CBPIR
-        let _ok = self.query_pkg_hir(pkg_id)
+        let _ok = self.query_pkg_hir_with_upstream(pkg_id, upstream)
+        // HIR materialization clears stale artifacts. Reload the entry so the
+        // replacement path does not drop a buffer that was already released.
+        ae = self.pkg_artifacts.index_get(idx)
         let he = self.pkg_hirs.index_get(idx)
+        if !he.has_hir { return Err("package HIR unavailable") }
         let fpaths = DomainVec[String].with_capacity(rec.file_ids.len())
         defer fpaths.destroy()
         let mut fi: i64 = 0
@@ -944,6 +1402,7 @@ impl QueryDb {
             let mut am = self.pkg_artifacts
             am.index_set(idx, ae)
         } else {
+            self.clear_pkg_artifact(idx)
             deps.destroy()
             cgus.destroy()
         }
@@ -957,6 +1416,44 @@ impl QueryDb {
         let rev = self.revision()
         let tick = self.next_access_tick()
 
+        // Sysroot hydration passes only direct `std.*` deps; normalize sentinel packages to
+        // full transitive upstream closure so strict bijection GREEN checks stay sound.
+        let mut norm_deps = deps
+        if idx >= 0 && idx < self.pkgs.len() {
+            let rec = self.pkgs.index_get(idx)
+            if rec.file_ids.len() == 1 {
+                let f0 = qdb_i64(rec.file_ids.index_get(0))
+                if f0 >= 0 && f0 < self.files.len() &&
+                    starts_with(self.files.index_get(f0).path, "<sysroot>:") {
+                    let upstream = self.collect_upstream_packages(pkg_id)
+                    if norm_deps.len() != rec.file_ids.len() + upstream.len() {
+                        let rebuilt = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
+                        let mut fi: i64 = 0
+                        while fi < rec.file_ids.len() {
+                            let fid = rec.file_ids.index_get(fi)
+                            rebuilt.push(QueryDep {
+                                key: DepKey { kind: QK_FILE_TEXT, id: fid },
+                                digest: self.files.index_get(qdb_i64(fid)).content_hash,
+                            })
+                            fi += 1
+                        }
+                        let mut ui: i64 = 0
+                        while ui < upstream.len() {
+                            let dep_id = upstream.index_get(ui)
+                            rebuilt.push(QueryDep {
+                                key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
+                                digest: self.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,
+                            })
+                            ui += 1
+                        }
+                        norm_deps.destroy()
+                        norm_deps = rebuilt
+                    }
+                    upstream.destroy()
+                }
+            }
+        }
+
         // Hydrate PkgExports (ZERO parse!)
         let mut ee = self.pkg_exports.index_get(idx)
         if ee.has_exports { ee.exports.destroy() }
@@ -967,7 +1464,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: exports.exports_digest,
-            deps: query_clone_deps(deps),
+            deps: query_clone_deps(norm_deps),
             last_access: tick,
             approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
         }
@@ -984,7 +1481,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: hir_digest,
-            deps: query_clone_deps(deps),
+            deps: query_clone_deps(norm_deps),
             last_access: tick,
             approx_bytes: 0,
         }
@@ -1004,7 +1501,7 @@ impl QueryDb {
             revision: rev,
             verified_at: rev,
             value_digest: cbpir_digest,
-            deps: deps,
+            deps: norm_deps,
             last_access: tick,
             approx_bytes: cbpir_bytes.len() + cgus.len() * 48 + 256,
         }
@@ -1068,15 +1565,49 @@ impl QueryDb {
         return n
     }
 
+    fn is_ast_pinned(self, idx: i64) -> bool {
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return false }
+        return self.ast_pin_counts.index_get(idx) > 0
+    }
+
+    fn pin_file_ast(self, file_id: u32) -> void {
+        let idx = qdb_i64(file_id)
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return }
+        let cur = self.ast_pin_counts.index_get(idx)
+        let mut pm = self.ast_pin_counts
+        pm.index_set(idx, cur + 1)
+    }
+
+    fn unpin_file_ast(self, file_id: u32) -> void {
+        let idx = qdb_i64(file_id)
+        if idx < 0 || idx >= self.ast_pin_counts.len() { return }
+        let cur = self.ast_pin_counts.index_get(idx)
+        if cur > 0 {
+            let mut pm = self.ast_pin_counts
+            pm.index_set(idx, cur - 1)
+        }
+    }
+
+    fn release_pinned_file_asts(self, pinned_fids: DomainVec[u32]) -> void {
+        let mut i: i64 = 0
+        while i < pinned_fids.len() {
+            self.unpin_file_ast(pinned_fids.index_get(i))
+            i += 1
+        }
+        pinned_fids.clear()
+    }
+
     fn evict_oldest_ast(self) -> bool {
         let mut best: i64 = -1
         let mut best_tick: u64 = 18446744073709551615
         let mut i: i64 = 0
         while i < self.asts.len() {
-            let e = self.asts.index_get(i)
-            if e.has_arena && e.meta.last_access < best_tick {
-                best_tick = e.meta.last_access
-                best = i
+            if !self.is_ast_pinned(i) {
+                let e = self.asts.index_get(i)
+                if e.has_arena && e.meta.last_access < best_tick {
+                    best_tick = e.meta.last_access
+                    best = i
+                }
             }
             i += 1
         }

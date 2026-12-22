@@ -12,11 +12,13 @@ import stage1.driver_lsp_query.{
     LspQueryEngine, LspQueryDiag, LspQueryHover, LspQueryLocation,
     LspQueryCompletionItem, LspQueryMetrics,
     lsp_query_diagnostics, lsp_query_hover, lsp_query_definition, lsp_query_completions,
+    lspq_span_bytes,
 }
+import stage1.kova_syntax_arena.{lex_syntax_source, ast_span}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor, json_get_raw, json_get_i64, json_get_string}
 import std.mem.{ByteSize, ArenaMgr}
-import std.text.{byte_len, byte_slice, contains, find_byte_offset}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset}
 import std.fmt.{fmt_i64}
 import std.testing.{TestDomain}
 
@@ -24,6 +26,11 @@ extern "C" fn keel_eprintln(s: String)
 extern "C" fn keel_monotonic_now_ns() -> i64
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_byte_r(h: i64, ch: i64) -> i64
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> String
+extern "C" fn keel_buf_free(h: i64)
 
 fn fmt_two_digit(n: i64) -> String {
     if n < 10 { return "0" + fmt_i64(n) }
@@ -77,6 +84,19 @@ fn has_diag_code(diags: DomainVec[LspQueryDiag], code: String) -> bool {
         i += 1
     }
     return false
+}
+
+fn assert_diag_span(diags: DomainVec[LspQueryDiag], offset: i64, length: i64, label: String) -> void {
+    let mut i: i64 = 0
+    while i < diags.len() {
+        let d = diags.index_get(i)
+        if d.code == "E0001" && d.offset == offset {
+            assert_eq(d.length, length)
+            return
+        }
+        i += 1
+    }
+    assert_msg(false, label)
 }
 
 fn has_completion(items: DomainVec[LspQueryCompletionItem], label: String) -> bool {
@@ -509,5 +529,99 @@ fn test_rich_ide_features_over_query_db() {
 
         let _shut = lsp_req(mut server, "shutdown", "{}")
         let _ex = lsp_notif(mut server, "exit", "{}")
+    }
+}
+
+// ── Test 6: UTF-8 Token Boundaries & Source Spans in LSP Query Engine ────────
+
+@test("6. LSP source spans preserve UTF-8 boundaries for literals, underscores, templates, and invalid bytes")
+fn test_lsp_utf8_source_spans_and_invalid_bytes() {
+    // Direct `lspq_span_bytes` verification using `offsets + lengths` instead of normalized text length.
+    let s_str = "let s = \"🚀\""
+    let st_str = lex_syntax_source(s_str, "lsp_str.kova", 60)
+    defer st_str.destroy()
+    let (str_off, str_len) = lspq_span_bytes(st_str, ast_span(3, 4, 60), byte_len(s_str))
+    assert_eq(str_off, 8)
+    assert_eq(str_len, 6)
+    assert_eq(byte_slice(s_str, str_off, str_off + str_len), "\"🚀\"")
+
+    let s_chr = "let c = 'é'"
+    let st_chr = lex_syntax_source(s_chr, "lsp_chr.kova", 61)
+    defer st_chr.destroy()
+    let (chr_off, chr_len) = lspq_span_bytes(st_chr, ast_span(3, 4, 61), byte_len(s_chr))
+    assert_eq(chr_off, 8)
+    assert_eq(chr_len, 4)
+    assert_eq(byte_slice(s_chr, chr_off, chr_off + chr_len), "'é'")
+
+    let s_num = "let n = 1_000"
+    let st_num = lex_syntax_source(s_num, "lsp_num.kova", 62)
+    defer st_num.destroy()
+    let (num_off, num_len) = lspq_span_bytes(st_num, ast_span(3, 4, 62), byte_len(s_num))
+    assert_eq(num_off, 8)
+    assert_eq(num_len, 5)
+    assert_eq(byte_slice(s_num, num_off, num_off + num_len), "1_000")
+
+    let s_tpl = "let t = f\"} {x}\""
+    let st_tpl = lex_syntax_source(s_tpl, "lsp_tpl.kova", 63)
+    defer st_tpl.destroy()
+    let (tpl_off, tpl_len) = lspq_span_bytes(st_tpl, ast_span(3, 10, 63), byte_len(s_tpl))
+    assert_eq(tpl_off, 8)
+    assert_eq(tpl_len, 8)
+    assert_eq(byte_slice(s_tpl, tpl_off, tpl_off + tpl_len), "f\"} {x}\"")
+
+    // End-to-end LSP diagnostics with BOM, DEL, bare `🚀`, `"🚀"`, `'é'`, `1_000`, and `f"} {x}"`.
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let _b0 = unsafe { keel_buf_push_byte_r(b, 239) }
+    let _b1 = unsafe { keel_buf_push_byte_r(b, 187) }
+    let _b2 = unsafe { keel_buf_push_byte_r(b, 191) }
+    let _b3 = unsafe { keel_buf_push_str_r(b, "package demo.utf8\n") }
+    let _b4 = unsafe { keel_buf_push_str_r(b, "pub fn demo(x: i64) -> i64 {\n") }
+    let _b5 = unsafe { keel_buf_push_str_r(b, "    let s = \"🚀\"\n") }
+    let _b6 = unsafe { keel_buf_push_str_r(b, "    let c = 'é'\n") }
+    let _b7 = unsafe { keel_buf_push_str_r(b, "    let n = 1_000\n") }
+    let _b8 = unsafe { keel_buf_push_str_r(b, "    let t = f\"} {x}\"\n") }
+    let _b9 = unsafe { keel_buf_push_str_r(b, "    let bad = ") }
+    let _b10 = unsafe { keel_buf_push_byte_r(b, 127) }
+    let _b11 = unsafe { keel_buf_push_str_r(b, " 🚀 1\n") }
+    let _b12 = unsafe { keel_buf_push_str_r(b, "    return x + n\n}\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+    let total_len = byte_len(src)
+
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+    let path = "/__lsp_utf8__/bounds.kova"
+    engine.did_open(path, "file://" + path, 1, src)
+    let diags = lsp_query_diagnostics(engine, path)
+    defer diags.destroy()
+    assert_msg(has_diag_code(diags, "E0001"), "expected E0001 for BOM/DEL/bare emoji")
+    assert_msg(has_diag_code(diags, "E0830"), "expected E0830 for stray `}` in template")
+    let mut del_offset: i64 = -1
+    let mut emoji_offset: i64 = -1
+    let mut si: i64 = 0
+    while si < total_len {
+        let b = byte_at(src, si)
+        if b == 127 { del_offset = si }
+        if b == 240 && emoji_offset < 0 { emoji_offset = si }
+        si += 1
+    }
+    assert_diag_span(diags, 0, 3, "BOM diagnostic must cover its three source bytes")
+    assert_diag_span(diags, del_offset, 1, "DEL diagnostic must cover its source byte")
+    assert_diag_span(diags, emoji_offset, 4, "bare scalar diagnostic must cover its four source bytes")
+    let mut i: i64 = 0
+    while i < diags.len() {
+        let d = diags.index_get(i)
+        assert_msg(d.offset >= 0 && d.length >= 0 && d.offset + d.length <= total_len,
+            "diagnostic span must stay within source bounds")
+        if d.offset < total_len {
+            assert_msg((byte_at(src, d.offset) & 192) != 128,
+                "diagnostic start offset must not split UTF-8 scalar")
+        }
+        let end_off = d.offset + d.length
+        if end_off < total_len {
+            assert_msg((byte_at(src, end_off) & 192) != 128,
+                "diagnostic end offset must not split UTF-8 scalar")
+        }
+        i += 1
     }
 }

@@ -67,7 +67,7 @@ static void carrier_flight_init(void) {
 
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
-#define WORKER_STACK_BYTES (8u * 1024u * 1024u)
+#define WORKER_STACK_BYTES (32u * 1024u * 1024u)
 
 typedef struct {
     keel_os_thread_fn_t fn;
@@ -607,6 +607,7 @@ keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec) { return &
 static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
     if (rec) {
         keel_scope_stacks_t* scopes = rec->scopes;
+        keel_trap_info_clear(&rec->isolation);
         memset(rec, 0, offsetof(keel_exec_rec_t, step_gate));
         rec->scopes = scopes;
         if (scopes) memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
@@ -668,6 +669,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     keel_task_local_release(rec->task_local);
     keel_task_causal_clear_admissions(&rec->causal);
     keel_task_envelope_release(&rec->envelope);
+    keel_trap_info_clear(&rec->isolation);
     keel_task_aligned_free(rec);
 }
 

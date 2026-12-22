@@ -109,6 +109,12 @@ fn is_type_recovery_stop_token(p: SyntaxParser) -> bool {
 }
 
 fn parse_type_const_expr(p: SyntaxParser) -> u32 {
+    if p.peek_kind() == TOK_INT {
+        let start = p.pos()
+        let value = p.arena.intern_str(p.peek_text())
+        p.advance()
+        return p.arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, p.span_from(start), value, 0, 0, 0)
+    }
     if let Some(hook) = p.expr_hook {
         return hook(p, 1, false, false)
     }
@@ -178,25 +184,220 @@ fn parse_type_const_expr(p: SyntaxParser) -> u32 {
 
 // ── Lookahead Helpers ─────────────────────────────────────────────────────────
 
-fn array_type_has_semi(p: SyntaxParser) -> bool {
-    let mut offset: i64 = 0
-    let mut depth: i64 = 0
-    while true {
-        let k = p.peek_kind_at(offset)
-        if k == TOK_EOF { return false }
-        if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE {
-            depth += 1
-        } else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE {
-            if depth == 0 {
+// Persistent bracket lookahead cache stored in `SyntaxParser.state` slots 5..
+// (slots 0..4 are owned by `SyntaxParser` for cursor & nesting depths).
+// Layout:
+//   [5]: c_start   (inner_pos of outermost cached `[`)
+//   [6]: c_end     (exclusive token index reached by scan)
+//   [7]: count     (number of sorted 3-word entries starting at slot 8)
+//   [8 + i*3 + 0]: inner_pos  (`lbracket_idx + 1`, strictly increasing)
+//   [8 + i*3 + 1]: has_semi   (1 if a top-level `;` was seen at this bracket level, else 0)
+//   [8 + i*3 + 2]: close_next (`matching_rbracket_idx + 1`, or -1 if unclosed/mismatched/stopped)
+const BCACHE_START: i64 = 5
+const BCACHE_END: i64 = 6
+const BCACHE_COUNT: i64 = 7
+const BCACHE_ENTRIES: i64 = 8
+const BCACHE_STRIDE: i64 = 3
+
+pub fn is_bracket_lookahead_decl_sync_kw_at(p: SyntaxParser, idx: i64) -> bool {
+    if p.token_kind_at(idx) != TOK_IDENT { return false }
+    let text = p.token_text_at(idx)
+    if !syntax_is_decl_sync_kw(text) { return false }
+    if idx > 0 {
+        let prev = p.token_kind_at(idx - 1)
+        if prev == TOK_DOT || prev == TOK_QUESTION_DOT || prev == TOK_COLON_COLON {
+            return false
+        }
+    }
+    if p.token_kind_at(idx + 1) == TOK_COLON {
+        return false
+    }
+    if str_eq(text, "test") || str_eq(text, "bench") {
+        return p.token_kind_at(idx + 1) == TOK_STR
+    }
+    if str_eq(text, "fn") {
+        return p.token_kind_at(idx + 1) != TOK_LPAREN
+    }
+    if str_eq(text, "const") {
+        return idx <= 0 || p.token_kind_at(idx - 1) != TOK_STAR
+    }
+    if str_eq(text, "let") {
+        if idx > 0 && p.token_kind_at(idx - 1) == TOK_IDENT {
+            let prev_text = p.token_text_at(idx - 1)
+            if str_eq(prev_text, "if") || str_eq(prev_text, "while") {
                 return false
             }
-            depth -= 1
-        } else if depth == 0 && k == TOK_SEMI {
-            return true
         }
-        offset += 1
+        return true
     }
-    return false
+    if str_eq(text, "comptime") {
+        return p.token_kind_at(idx + 1) == TOK_IDENT &&
+            str_eq(p.token_text_at(idx + 1), "fn") &&
+            p.token_kind_at(idx + 2) != TOK_LPAREN
+    }
+    if str_eq(text, "extern") {
+        let mut next = idx + 1
+        if p.token_kind_at(next) == TOK_STR {
+            next += 1
+        }
+        while p.token_kind_at(next) == TOK_AT {
+            next += 1
+            if p.token_kind_at(next) != TOK_IDENT { break }
+            next += 1
+            while p.token_kind_at(next) == TOK_DOT && p.token_kind_at(next + 1) == TOK_IDENT {
+                next += 2
+            }
+            if p.token_kind_at(next) == TOK_LPAREN {
+                next += 1
+                let mut pdepth: i64 = 1
+                while pdepth > 0 {
+                    let pk = p.token_kind_at(next)
+                    if pk == TOK_EOF { return true }
+                    if pk == TOK_LPAREN { pdepth += 1 }
+                    else if pk == TOK_RPAREN { pdepth -= 1 }
+                    next += 1
+                }
+            }
+        }
+        if p.token_kind_at(next) == TOK_IDENT &&
+            (str_eq(p.token_text_at(next), "mut") || str_eq(p.token_text_at(next), "once")) {
+            next += 1
+        }
+        if p.token_kind_at(next) == TOK_IDENT && str_eq(p.token_text_at(next), "fn") &&
+            p.token_kind_at(next + 1) == TOK_LPAREN {
+            return false
+        }
+        return true
+    }
+    return true
+}
+
+fn bcache_ensure_header(p: SyntaxParser) -> void {
+    while p.state.len() < BCACHE_ENTRIES {
+        p.state.push(0)
+    }
+}
+
+fn bcache_write_entry(p: SyntaxParser, entry_idx: i64, inner_pos: i64, has_semi: i64, close_next: i64) -> void {
+    let base = BCACHE_ENTRIES + entry_idx * BCACHE_STRIDE
+    while p.state.len() < base + BCACHE_STRIDE {
+        p.state.push(0)
+    }
+    let _o0 = p.state.set(base, inner_pos)
+    let _o1 = p.state.set(base + 1, has_semi)
+    let _o2 = p.state.set(base + 2, close_next)
+}
+
+fn bcache_find_entry(p: SyntaxParser, inner_pos: i64) -> i64 {
+    if p.state.len() < BCACHE_ENTRIES { return -1 }
+    let count = p.state.index_get(BCACHE_COUNT)
+    if count <= 0 { return -1 }
+    let c_start = p.state.index_get(BCACHE_START)
+    let c_end = p.state.index_get(BCACHE_END)
+    if inner_pos < c_start || (inner_pos > c_start && inner_pos >= c_end) {
+        return -1
+    }
+    let mut lo: i64 = 0
+    let mut hi: i64 = count - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let key = p.state.index_get(BCACHE_ENTRIES + mid * BCACHE_STRIDE)
+        if key == inner_pos {
+            return mid
+        }
+        if key < inner_pos {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+fn bcache_scan_from(p: SyntaxParser, start_pos: i64) -> i64 {
+    bcache_ensure_header(p)
+    let mut count: i64 = 1
+    bcache_write_entry(p, 0, start_pos, 0, -1)
+
+    let delim_stack = DomainVec[i64].with_capacity(16)
+    defer delim_stack.destroy()
+    let entry_stack = DomainVec[i64].with_capacity(16)
+    defer entry_stack.destroy()
+    delim_stack.push(TOK_RBRACKET)
+    entry_stack.push(0)
+
+    let mut brace_depth: i64 = 0
+    let mut cur = start_pos
+    while delim_stack.len() > 0 {
+        let k = p.token_kind_at(cur)
+        if k == TOK_EOF { break }
+        if brace_depth == 0 && is_bracket_lookahead_decl_sync_kw_at(p, cur) {
+            break
+        }
+        if k == TOK_LBRACKET {
+            delim_stack.push(TOK_RBRACKET)
+            if brace_depth == 0 {
+                let idx = count
+                count += 1
+                bcache_write_entry(p, idx, cur + 1, 0, -1)
+                entry_stack.push(idx)
+            } else {
+                entry_stack.push(-1)
+            }
+        } else if k == TOK_LPAREN {
+            delim_stack.push(TOK_RPAREN)
+            entry_stack.push(-1)
+        } else if k == TOK_LBRACE {
+            delim_stack.push(TOK_RBRACE)
+            entry_stack.push(-1)
+            brace_depth += 1
+        } else if k == TOK_RBRACKET || k == TOK_RPAREN || k == TOK_RBRACE {
+            let Some(expected) = delim_stack.pop() else { break }
+            let Some(entry_idx) = entry_stack.pop() else { break }
+            if expected != k {
+                break
+            }
+            if k == TOK_RBRACE && brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if k == TOK_RBRACKET && entry_idx >= 0 {
+                let _ok = p.state.set(BCACHE_ENTRIES + entry_idx * BCACHE_STRIDE + 2, cur + 1)
+            }
+            if delim_stack.len() == 0 {
+                cur += 1
+                break
+            }
+        } else if k == TOK_SEMI {
+            let top_entry = entry_stack.index_get(entry_stack.len() - 1)
+            if top_entry >= 0 {
+                let _ok = p.state.set(BCACHE_ENTRIES + top_entry * BCACHE_STRIDE + 1, 1)
+            }
+        }
+        cur += 1
+    }
+    let _s0 = p.state.set(BCACHE_START, start_pos)
+    let _s1 = p.state.set(BCACHE_END, cur)
+    let _s2 = p.state.set(BCACHE_COUNT, count)
+    return 0
+}
+
+fn array_type_has_semi(p: SyntaxParser) -> bool {
+    let start_pos = p.pos()
+    let mut idx = bcache_find_entry(p, start_pos)
+    if idx < 0 {
+        idx = bcache_scan_from(p, start_pos)
+    }
+    return p.state.index_get(BCACHE_ENTRIES + idx * BCACHE_STRIDE + 1) != 0
+}
+
+pub fn bracket_lookahead_matching_end(p: SyntaxParser, lbracket_idx: i64) -> i64 {
+    if p.token_kind_at(lbracket_idx) != TOK_LBRACKET { return -1 }
+    let inner_pos = lbracket_idx + 1
+    let mut idx = bcache_find_entry(p, inner_pos)
+    if idx < 0 {
+        idx = bcache_scan_from(p, inner_pos)
+    }
+    return p.state.index_get(BCACHE_ENTRIES + idx * BCACHE_STRIDE + 2)
 }
 
 fn is_fn_type_modifier_start(p: SyntaxParser) -> bool {
@@ -460,6 +661,9 @@ pub fn syn_parse_primary_type(p: SyntaxParser) -> u32 {
     // Named / qualified / `Field[Root, Leaf]` type
     if p.peek_kind() != TOK_IDENT {
         p.error_at(start, "E0120", "expected a type")
+        if !is_type_recovery_stop_token(p) {
+            p.advance()
+        }
         return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
     }
     let mut name = p.peek_text()

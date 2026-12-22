@@ -84,10 +84,46 @@ fn hpb_link_text(link: HpbLink, user_libraries: String, archive: bool) -> Result
     return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
 }
 
+fn hpb_digits_or_dots(text: String, start: i64) -> bool {
+    if start >= text.len() { return false }
+    let mut i = start
+    while i < text.len() {
+        let c = build_text_at(text, i)
+        if !((c >= 48 && c <= 57) || c == 46) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn hpb_target_is_macos(os: String) -> bool {
+    if os == "macos" || os == "darwin" { return true }
+    if build_text_starts(os, "darwin") { return hpb_digits_or_dots(os, 6) }
+    if build_text_starts(os, "macos") { return hpb_digits_or_dots(os, 5) }
+    return false
+}
+
+fn hpb_normalize_native_os(os: String) -> String {
+    return if hpb_target_is_macos(os) { "macos" } else { os }
+}
+
+fn hpb_normalize_native_abi(os: String, abi: String) -> String {
+    if os == "macos" && (abi == "none" || abi == "gnu") { return "none" }
+    return abi
+}
+
+pub fn hpb_native_target_matches(target: String, host_target: String) -> bool {
+    let effective = if target == "" { host_target } else { target }
+    let t = build_target_parse(effective) catch { return false }
+    let host = build_target_parse(host_target) catch { return false }
+    let t_os = hpb_normalize_native_os(t.os)
+    let host_os = hpb_normalize_native_os(host.os)
+    let t_abi = hpb_normalize_native_abi(t_os, t.abi)
+    let host_abi = hpb_normalize_native_abi(host_os, host.abi)
+    return t.arch == host.arch && t_os == host_os && t_abi == host_abi
+}
+
 fn hpb_native_target(target: String) -> bool {
-    let t = build_target_parse(if target == "" { hpb_host_target() } else { target }) catch { return false }
-    let host = build_target_parse(hpb_host_target()) catch { return false }
-    return t.arch == host.arch && t.os == host.os && t.abi == host.abi
+    return hpb_native_target_matches(target, hpb_host_target())
 }
 
 fn hpb_trim_lines(text: String) -> String {
@@ -144,6 +180,19 @@ fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, 
     return hpb_library(link, "m")
 }
 
+fn hpb_cxx_supports_no_typed_new_delete(tool: String, root: String) -> bool {
+    let probe = DomainVec[String].new()
+    defer probe.drop()
+    probe.push(tool)
+    probe.push("-fno-typed-cxx-new-delete")
+    probe.push("-x")
+    probe.push("c++")
+    probe.push("-fsyntax-only")
+    probe.push("/dev/null")
+    hpb_run(probe, root, false) catch { return false }
+    return true
+}
+
 fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[String], root: String,
     cache: String, scratch: String, link: HpbLink) -> Result[void, String] {
     let cxx = build_text_ends(source, ".cpp") || build_text_ends(source, ".cc") || build_text_ends(source, ".mm")
@@ -167,6 +216,9 @@ fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[S
             else { "dll" }
         args.push("-fms-runtime-lib=" + runtime)
     } else { args.push("-fPIC") }
+    if cxx && hpb_os() == "macos" && hpb_cxx_supports_no_typed_new_delete(tool, root) {
+        args.push("-fno-typed-cxx-new-delete")
+    }
     if link.musl_libdir != "" {
         let sysroot = host_path_dirname(link.musl_libdir)
         args.push("--target=" + hpb_arch() + "-unknown-linux-musl")
@@ -862,7 +914,7 @@ fn host_std_sdk_open(directory: String) -> Option[HpbStdSdk] {
     if host_content_sha256(text) != host_path_basename(directory) ||
         build_json_raw(text, "abi") != STD_SDK_ABI ||
         build_json_text(text, "target") != target ||
-        build_json_text(text, "compiler") != "kova " + stage1_version() + " (stage1 self-hosted)" { return None }
+        build_json_text(text, "compiler") != "kova " + stage1_version_shared() + " (stage1 self-hosted)" { return None }
     return Some(HpbStdSdk { directory: directory, packages: build_json_raw(text, "packages") })
 }
 

@@ -3,7 +3,7 @@ package mcp_test
 import protocol
 import transport
 import std.json.{json_get_bool, json_get_i64, json_get_raw, json_get_string}
-import std.text.{byte_len}
+import std.text.{byte_len, byte_slice}
 
 fn rpc_reply(body: String) -> String {
     return match mcp_dispatch(body) {
@@ -28,6 +28,54 @@ fn test_content_length_bytes() {
     assert_eq(frame.consumed, byte_len(wire))
 }
 
+@test("MCP Content-Length rejects splits inside UTF-8 code points and preserves valid boundaries")
+fn test_content_length_utf8_boundaries() {
+    // 3-byte UTF-8 scalar ("中"): lengths 1 and 2 split the code point.
+    let zh_split1 = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 1\r\n\r\n中")
+    assert(match zh_split1 { Err(_) => true, _ => false })
+    let zh_split2 = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 2\r\n\r\n中")
+    assert(match zh_split2 { Err(_) => true, _ => false })
+    let Some(zh_exact) = (mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 3\r\n\r\n中") catch { None }) else { assert(false); return }
+    assert_eq(zh_exact.body, "中")
+    assert_eq(zh_exact.consumed, byte_len("Content-Length: 3\r\n\r\n中"))
+
+    // 4-byte UTF-8 scalar ("🚀"): lengths 1, 2, and 3 split the code point.
+    let rocket_split1 = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 1\r\n\r\n🚀")
+    assert(match rocket_split1 { Err(_) => true, _ => false })
+    let rocket_split2 = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 2\r\n\r\n🚀")
+    assert(match rocket_split2 { Err(_) => true, _ => false })
+    let rocket_split3 = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 3\r\n\r\n🚀")
+    assert(match rocket_split3 { Err(_) => true, _ => false })
+    let Some(rocket_exact) = (mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 4\r\n\r\n🚀") catch { None }) else { assert(false); return }
+    assert_eq(rocket_exact.body, "🚀")
+    assert_eq(rocket_exact.consumed, byte_len("Content-Length: 4\r\n\r\n🚀"))
+
+    // Valid UTF-8 boundary followed immediately by another multi-byte lead byte.
+    let Some(zh_before_rocket) = (mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 3\r\n\r\n中🚀") catch { None }) else { assert(false); return }
+    assert_eq(zh_before_rocket.body, "中")
+    let Some(rocket_before_zh) = (mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 4\r\n\r\n🚀中") catch { None }) else { assert(false); return }
+    assert_eq(rocket_before_zh.body, "🚀")
+
+    // Multi-frame stream with valid multi-byte bodies decodes both frames cleanly.
+    let wire1 = mcp_encode_frame(McpFraming.ContentLength, "中") catch { "" }
+    let wire2 = mcp_encode_frame(McpFraming.ContentLength, "🚀") catch { "" }
+    let stream = wire1 + wire2
+    let Some(first) = (mcp_decode_frame(McpFraming.ContentLength, stream) catch { None }) else { assert(false); return }
+    assert_eq(first.body, "中")
+    assert_eq(first.consumed, byte_len(wire1))
+    let rest = byte_slice(stream, first.consumed, byte_len(stream))
+    let Some(second) = (mcp_decode_frame(McpFraming.ContentLength, rest) catch { None }) else { assert(false); return }
+    assert_eq(second.body, "🚀")
+    assert_eq(second.consumed, byte_len(wire2))
+}
+
+@test("MCP Content-Length rejects a truncated UTF-8 sequence at end of input")
+fn test_content_length_truncated_utf8_at_end() {
+    let truncated = byte_slice("中", 0, 1)
+    let result = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 1\r\n\r\n" + truncated)
+    assert(match result { Err(_) => true, _ => false })
+}
+
 @test("MCP line JSON and malformed length headers")
 fn test_line_and_invalid_headers() {
     let framing = McpFraming.LineJson
@@ -36,6 +84,9 @@ fn test_line_and_invalid_headers() {
     let Some(frame) = (mcp_decode_frame(framing, "{}\r\nnull\n") catch { None }) else { assert(false); return }
     assert_eq(frame.body, "{}")
     assert_eq(frame.consumed, 4)
+    let Some(utf8_line) = (mcp_decode_frame(framing, "中\r\n🚀\n") catch { None }) else { assert(false); return }
+    assert_eq(utf8_line.body, "中")
+    assert_eq(utf8_line.consumed, byte_len("中\r\n"))
     assert_eq(mcp_encode_frame(framing, "{}") catch { "" }, "{}\n")
     let duplicate = mcp_decode_frame(McpFraming.ContentLength, "Content-Length: 0\r\ncontent-length: 0\r\n\r\n")
     assert(match duplicate { Err(_) => true, _ => false })

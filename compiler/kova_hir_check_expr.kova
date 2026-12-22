@@ -19,6 +19,38 @@ import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
+fn hir_type_has_unknown(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE { return true }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_has_unknown(hir, r.first)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return hir_type_has_unknown(hir, r.first) || hir_type_has_unknown(hir, r.second)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_unknown(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if hir_type_has_unknown(hir, r.first) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_has_unknown(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
 fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
     if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
@@ -27,6 +59,22 @@ fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
     if hir_i64(last_sid) >= hir.stmts.len() { return false }
     let kind = hir.stmts.index_get(hir_i64(last_sid)).kind
     return kind == HIR_STMT_RETURN || kind == HIR_STMT_BREAK || kind == HIR_STMT_CONTINUE
+}
+
+fn hir_debug_e0204(hir: TypedHir, td: HirTypeDef, fname: String) -> void {
+    if unsafe { keel_env_get("KOVA_DEBUG_E0204") } != "1" { return }
+    let mut seen: i64 = 0
+    for item in hir.diags.items {
+        if item.code == "E0204" { seen += 1 }
+    }
+    if seen >= 5 { return }
+    let _ = stage1_stderr("[E0204-diag] pkg=" + hir.pool.sym_text(td.pkg_sym) +
+        " struct=" + hir.pool.sym_text(td.name_sym) + " field=" + fname +
+        " def_id=" + i64_text(hir_i64(td.def_id)) +
+        " field_start=" + i64_text(hir_i64(td.field_start)) +
+        " field_len=" + i64_text(hir_i64(td.field_len)) +
+        " fields_total=" + i64_text(hir.fields.len()) +
+        " is_imported=" + (if td.is_imported { "1" } else { "0" }) + "\n")
 }
 
 // Both meta.fields(comptime T) and meta.fields[T]() carry a type operand.
@@ -948,6 +996,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let eid = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, fty, node.span, recv, fd.name_sym, 0, 0)
                 return (eid, st1)
             }
+            hir_debug_e0204(hir, td, fname)
             hir.diags.error("E0204", node.span, "struct `" + hir.pool.sym_text(td.name_sym) + "` has no field `" + fname + "`")
         }
         let eid = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, recv, hir.pool.intern_sym(fname), 0, 0)
@@ -1007,7 +1056,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         let mut stid: TypeId = HIR_TID_ERROR
         let mut def_id: DefId = HIR_NONE
-        if let Some(did) = ctx.type_by_name.get(sname) {
+        let lookup_sname = ctx.resolve_import_alias(arena.file_id, sname)
+        let struct_def = if let Some(did) = ctx.type_by_name.get(lookup_sname) {
+            Some(did)
+        } else if let Some(did2) = ctx.type_by_name.get(sname) {
+            Some(did2)
+        } else {
+            ctx.type_by_name.get(hir_last_dot_segment(lookup_sname))
+        }
+        if let Some(did) = struct_def {
             def_id = did
             stid = hir.types.index_get(hir_i64(did)).type_id
         } else if !str_eq(sname, "") {
@@ -1145,10 +1202,37 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (val_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, val_ast, exp_elem)
             let elem_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
             let mut rep_count: u32 = 0
-            if let Some(cv) = hir_eval_const_int(arena, ctx, cnt_ast) {
-                if cv >= 0 { rep_count = hir_u32(cv) }
-            } else if is_exp_arr {
-                rep_count = exp_row.second
+            let cnt_span = if cnt_ast != AST_NONE { arena.node(cnt_ast).span } else { node.span }
+            let cnt_res = hir_eval_const_int_checked(arena, ctx, cnt_ast)
+            if cnt_res.status == HIR_CONST_EVAL_OK {
+                if cnt_res.is_unsigned_hi || cnt_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
+                    hir.diags.error("E0202", cnt_span, "array repeat count exceeds maximum supported length (2147483647)")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
+                if cnt_res.value < 0 {
+                    hir.diags.error("E0202", cnt_span, "array repeat count cannot be negative")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
+                rep_count = hir_u32(cnt_res.value)
+            } else if cnt_res.status == HIR_CONST_EVAL_INVALID {
+                hir.diags.error("E0202", cnt_res.span, cnt_res.message)
+                return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+            } else {
+                let mut resolved_param = false
+                if cnt_ast != AST_NONE && arena.node(cnt_ast).kind == AST_EXPR_IDENT {
+                    let cname = arena.str_at(arena.node(cnt_ast).data0)
+                    if let Some(tp_tid) = st1.tparams.get(cname) {
+                        let tp_row = hir.pool.type_row(tp_tid)
+                        if tp_row.kind == HIR_TY_PARAM {
+                            rep_count = 2147483648 | tp_row.first
+                            resolved_param = true
+                        }
+                    }
+                }
+                if !resolved_param {
+                    hir.diags.error("E0202", cnt_span, "array repeat count must be a constant or const parameter")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+                }
             }
             let arr_ty = hir.pool.intern_array(elem_ty, rep_count)
             let elems = DomainVec[u32].with_capacity(2)
@@ -1160,20 +1244,74 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             return (eid, st1)
         }
 
+        let exp_elem_has_param = exp_elem != HIR_NONE && hir_type_has_param(hir, exp_elem)
+        let exp_elem_fallback: TypeId = if exp_elem_has_param {
+            let erow = hir.pool.type_row(exp_elem)
+            if erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT {
+                hir.pool.intern_slice(HIR_TID_UNKNOWN, erow.kind == HIR_TY_SLICE_MUT)
+            } else {
+                HIR_NONE
+            }
+        } else {
+            HIR_NONE
+        }
         let mut cur_st = st
         let elems = DomainVec[u32].with_capacity(len)
         defer elems.destroy()
-        let mut elem_ty: TypeId = if exp_elem != HIR_NONE { exp_elem } else { HIR_TID_UNKNOWN }
+        let mut elem_ty: TypeId = if exp_elem != HIR_NONE && !exp_elem_has_param { exp_elem } else { HIR_TID_UNKNOWN }
         let mut i: i64 = 0
         while i < len {
-            let eexp = if exp_elem != HIR_NONE { exp_elem } else if i == 0 { HIR_NONE } else { elem_ty }
+            let eexp = if exp_elem != HIR_NONE && !exp_elem_has_param {
+                exp_elem
+            } else if elem_ty != HIR_TID_UNKNOWN && !hir_type_has_unknown(hir, elem_ty) {
+                elem_ty
+            } else {
+                exp_elem_fallback
+            }
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
             cur_st = next_st
-            if i == 0 && exp_elem == HIR_NONE { elem_ty = hir.exprs.index_get(hir_i64(e)).type_id }
+            let act_ty = hir.exprs.index_get(hir_i64(e)).type_id
+            if act_ty != HIR_NONE && !hir.pool.is_error_or_unknown(act_ty) {
+                if elem_ty == HIR_TID_UNKNOWN {
+                    elem_ty = act_ty
+                } else if hir_type_has_unknown(hir, elem_ty) && !hir_type_has_unknown(hir, act_ty) &&
+                          hir.pool.types_compatible(elem_ty, act_ty) {
+                    elem_ty = act_ty
+                } else if !hir.pool.types_compatible(elem_ty, act_ty) {
+                    hir.diags.error("E0202", hir.exprs.index_get(hir_i64(e)).span,
+                        "array element type mismatch: expected `" + hir.pool.canonical_type_key(elem_ty) +
+                        "`, got `" + hir.pool.canonical_type_key(act_ty) + "`")
+                }
+            }
             elems.push(e)
             i += 1
         }
-        let res_ty = if is_exp_slice { expected } else { hir.pool.intern_array(elem_ty, hir_u32(elems.len())) }
+        if elem_ty != HIR_TID_UNKNOWN && !hir_type_has_unknown(hir, elem_ty) {
+            let mut bi: i64 = 0
+            while bi < elems.len() {
+                let beid = elems.index_get(bi)
+                let mut bex = hir.exprs.index_get(hir_i64(beid))
+                if bex.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(bex.type_id) &&
+                   hir_type_has_unknown(hir, bex.type_id) && hir.pool.types_compatible(elem_ty, bex.type_id) {
+                    bex.type_id = elem_ty
+                    let mut es_ref = hir.exprs
+                    es_ref.index_set(hir_i64(beid), bex)
+                }
+                bi += 1
+            }
+        }
+        if elem_ty == HIR_TID_UNKNOWN && exp_elem != HIR_NONE && !exp_elem_has_param {
+            elem_ty = exp_elem
+        }
+        let res_ty = if is_exp_slice {
+            if exp_elem_has_param {
+                hir.pool.intern_slice(elem_ty, exp_row.kind == HIR_TY_SLICE_MUT)
+            } else {
+                expected
+            }
+        } else {
+            hir.pool.intern_array(elem_ty, hir_u32(elems.len()))
+        }
         let efl: u16 = if is_exp_slice { HIR_EFLAG_SLICE_LIT } else { HIR_EFLAG_NONE }
         let es = hir.push_extra_vec(elems)
         let eid = hir.alloc_expr(HIR_EXPR_ARRAY_LIT, efl, res_ty, node.span, es, hir_u32(elems.len()), 0, 0)
@@ -1528,6 +1666,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     let (me, st_m) = check_expr(arena, stream_opt, hir, ctx, cur_st, bn.data1, HIR_TID_UNKNOWN)
                     mem_expr_id = me
                     cur_st = st_m
+                }
+            } else if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && str_eq(arena.str_at(bn.data0), "task") {
+                let task_value = arena.node(bn.data1)
+                let mut is_local_slot = false
+                if task_value.kind == AST_EXPR_IDENT {
+                    if let Some(entry) = st.lookup_local(arena.str_at(task_value.data0)) {
+                        let key = hir.pool.canonical_type_key(hir.locals.index_get(hir_i64(entry.local_id)).type_id)
+                        is_local_slot = key == "std.task.Local" || str_starts_with(key, "std.task.Local[") ||
+                            key == "Local" || str_starts_with(key, "Local[")
+                    }
+                }
+                if !is_local_slot {
+                    hir.diags.error("E0202", bn.span,
+                        "ambient `with (task: ...)` is retired; pass TaskMgr, TaskScope, or LimitMgr explicitly")
                 }
             }
             bi += 1

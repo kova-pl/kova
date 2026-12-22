@@ -116,6 +116,7 @@ void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
+    if (!keel_trap_unwinding()) keel_trap_info_clear(&ctx->isolation);
     keel_async_slab_destroy(&ctx->arena);
     free(ctx->scopes);
     ctx->scopes = NULL;
@@ -341,6 +342,7 @@ void kova_sl_task_free(sl_task_view_t* view) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
+    keel_trap_info_clear(&ctx->isolation);
     keel_async_slab_destroy(&ctx->arena);
     free(ctx->scopes);
     ctx->scopes = NULL;
@@ -411,8 +413,10 @@ int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
     return keel_sl_trampoline_run(ctx);
 }
 
-void kova_sl_task_cancel_m23(sl_task_view_t* view) {
-    if (!view) return;
+extern bool kova_sl_scope_child_abort_unstarted(keel_sl_init_fn_t init_fn, void* raw_desc);
+
+int32_t kova_sl_task_cancel_m23(sl_task_view_t* view) {
+    if (!view) return KEEL_POLL_READY;
     keel_task_ctx_t* ctx = &view->platform->ctx;
     if (ctx->park_cancel_fn) {
         void (*cancel_fn)(void*) = ctx->park_cancel_fn;
@@ -421,9 +425,21 @@ void kova_sl_task_cancel_m23(sl_task_view_t* view) {
         ctx->park_cancel_arg = NULL;
         cancel_fn(cancel_arg);
     }
-    if (ctx->is_m23_frame) {
-        (void)keel_sl_trampoline_cancel(ctx);
+    if (!ctx->is_m23_frame) return KEEL_POLL_READY;
+    if (!ctx->m23_started) {
+        ctx->m23_started = 1;
+        keel_sl_init_fn_t init_fn = ctx->init_fn;
+        void* init_arg = ctx->init_arg;
+        ctx->init_fn = NULL;
+        ctx->init_arg = NULL;
+        (void)kova_sl_scope_child_abort_unstarted(init_fn, init_arg);
     }
+    const int32_t status = keel_sl_trampoline_cancel(ctx);
+    if (status == KEEL_POLL_PENDING &&
+        ctx->park_kind == KEEL_SL_PARK_NONE) {
+        ctx->park_kind = KEEL_SL_PARK_YIELD;
+    }
+    return status;
 }
 
 uint32_t kova_sl_task_park_kind(sl_task_view_t* view) {
@@ -650,18 +666,27 @@ void* kova_sync_share_storage(void) {
 
 size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
 
-/* Native mutex storage follows the Kova manager in the same allocation. */
+/* Native mutex storage (CPU pool gate and stackless admission gate) follows
+ * the Kova manager in the same allocation. Preserves offsets 0, 24, 49 and
+ * writes the per-manager stackless admission gate pointer at offset 104. */
 void* kova_vthread_alloc(size_t bytes) {
+    if (bytes < 112) return NULL;
     const size_t alignment = _Alignof(keel_os_mutex_t);
     const size_t offset = (bytes + alignment - 1) & ~(alignment - 1);
-    char* manager = calloc(1, offset + sizeof(keel_os_mutex_t));
+    char* manager = calloc(1, offset + 2 * sizeof(keel_os_mutex_t));
     if (!manager) return NULL;
-    keel_os_mutex_t* gate = (void*)(manager + offset);
-    if (!keel_os_mutex_init(gate)) {
+    keel_os_mutex_t* gates = (void*)(manager + offset);
+    if (!keel_os_mutex_init(&gates[0])) {
         free(manager);
         return NULL;
     }
-    *(keel_os_mutex_t**)manager = gate;
+    if (!keel_os_mutex_init(&gates[1])) {
+        keel_os_mutex_destroy(&gates[0]);
+        free(manager);
+        return NULL;
+    }
+    *(keel_os_mutex_t**)(manager + 0) = &gates[0];
+    *(keel_os_mutex_t**)(manager + 104) = &gates[1];
     atomic_init((_Atomic uintptr_t*)(manager + 24), 0);
     atomic_init((_Atomic bool*)(manager + 49), false);
     return manager;

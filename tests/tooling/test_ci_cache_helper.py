@@ -49,7 +49,7 @@ class RepositoryFixture(unittest.TestCase):
             "toolchain-sdk.lock.json",
             json.dumps({
                 "schema_version": 1,
-                "tag": "llvm-23.1.6-sdk-v2",
+                "tag": "llvm-23.1.6-sdk-v3",
                 "llvm_version": "23.1.6",
                 "targets": {},
             }),
@@ -120,7 +120,7 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
         sdk.mkdir(parents=True, exist_ok=True)
         document = {
             "schema_version": 2,
-            "tag": "llvm-23.1.6-sdk-v2",
+            "tag": "llvm-23.1.6-sdk-v3",
             "target": "macos-arm64",
             "llvm_version": "23.1.6",
         }
@@ -349,7 +349,7 @@ lazy import std . bytes . { Bytes as Buffer }
         )
         self.assertEqual(
             keys["runtime_action_key"],
-            "kova-runtime-v1-macos-aarch64-Release-"
+            "kova-runtime-v2-macos-aarch64-Release-"
             + keys["runtime_cache_key"][:24],
         )
         self.assertEqual(
@@ -418,6 +418,39 @@ class NativeKeysTests(RepositoryFixture):
         }
         environment.update(changes)
         return environment
+
+    def test_macos_native_keys_track_host_identity_for_all_cpp_cache_layers(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
+        environment = self.environment(
+            CXX="clang++", CMAKE_OSX_DEPLOYMENT_TARGET="14.0",
+        )
+        baseline = self.native_keys(*arguments, environment=environment)
+        identity = helper.native_host_identity("macos", environment)
+        for field in (
+            "cxx_version", "host_clang_sha256", "host_clang_version",
+            "macos_sdk_version", "macos_deployment_target",
+        ):
+            with self.subTest(field=field):
+                self.assertTrue(identity[field], field)
+
+        mutations = (
+            {"HOST_CLANG_SHA256": "b" * 64},
+            {"HOST_CLANG_VERSION": "23.1.7"},
+            {"MACOSX_SDK_VERSION": "26.0"},
+            {"CMAKE_OSX_DEPLOYMENT_TARGET": "15.0"},
+            {"CXX": "/usr/bin/clang++"},
+        )
+        for changes in mutations:
+            with self.subTest(changes=changes):
+                changed = self.native_keys(
+                    *arguments, environment={**environment, **changes},
+                )
+                for key in (
+                    "object_action_key", "bridge_shared_action_key",
+                    "stage1_exe_action_key",
+                ):
+                    self.assertNotEqual(baseline[key], changed[key], key)
 
     def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
         sdk = self.make_sdk()
@@ -808,8 +841,75 @@ class NativeKeysTests(RepositoryFixture):
                 self.assertIn("missing", error.getvalue())
                 path.write_bytes(original)
 
+    def test_missing_sdk_marker_uses_environment_digest(self):
+        sdk = self.make_sdk()
+        marker = sdk / ".kova-sdk-sha256"
+        marker.unlink()
+        digest = "2" * 64
+        result = helper.native_sdk_identity(
+            self.root, sdk, {"KOVA_SDK_SHA256": digest}, None
+        )
+        self.assertEqual(result["marker"], digest)
+
+    def test_missing_sdk_marker_uses_matching_lockfile_digest(self):
+        sdk = self.make_sdk()
+        (sdk / ".kova-sdk-sha256").unlink()
+        document = json.loads((self.root / "toolchain-sdk.lock.json").read_text())
+        document["targets"] = {"macos-arm64": {"sha256": "3" * 64}}
+        self.write("toolchain-sdk.lock.json", json.dumps(document))
+        result = helper.native_sdk_identity(self.root, sdk, {}, None)
+        self.assertEqual(result["marker"], "3" * 64)
+
 
 class CacheStatsTests(unittest.TestCase):
+    @staticmethod
+    def archive_member(name: bytes, payload: bytes) -> bytes:
+        header_name = name[:16].ljust(16, b" ")
+        header = (header_name + b"0           " + b"0     " + b"0     " +
+                  b"100644  " + f"{len(payload):<10}".encode() + b"`\n")
+        return header + payload + (b"\n" if len(payload) & 1 else b"")
+
+    @classmethod
+    def archive(cls, members: list[tuple[bytes, bytes]]) -> bytes:
+        return b"!<arch>\n" + b"".join(cls.archive_member(name, payload) for name, payload in members)
+
+    @classmethod
+    def bsd_member(cls, name: bytes, payload: bytes) -> bytes:
+        return cls.archive_member(b"#1/" + str(len(name)).encode(), name + payload)
+
+    def test_strip_nested_archives_handles_bsd_and_gnu_members(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = (
+                (self.archive([
+                    (b"__.SYMDEF", b"stale-symbols"),
+                    (b"#1/5", b"first" + b"object-one"),
+                    (b"#1/6", b"nested" + b"!<arch>\ninner"),
+                ]), b"object-one"),
+                (self.archive([
+                    (b"/", b"stale-symbols"),
+                    (b"//", b"long-name/\n"),
+                    (b"/0", b"object-two"),
+                    (b"/1", b"!<arch>\ninner"),
+                ]), b"object-two"),
+            )
+            for archive, object_payload in cases:
+                path = root / f"archive-{len(list(root.iterdir()))}.a"
+                path.write_bytes(archive)
+                self.assertTrue(helper._strip_nested_archives(path))
+                rewritten = path.read_bytes()
+                self.assertNotIn(b"!<arch>\ninner", rewritten)
+                self.assertIn(object_payload, rewritten)
+                self.assertNotIn(b"__.SYMDEF", rewritten)
+                self.assertNotIn(b"/SYM64/", rewritten)
+                self.assertNotIn(b"stale-symbols", rewritten)
+
+            untouched = root / "untouched.a"
+            original = self.archive([(b"/", b"index"), (b"/0", b"object")])
+            untouched.write_bytes(original)
+            self.assertFalse(helper._strip_nested_archives(untouched))
+            self.assertEqual(untouched.read_bytes(), original)
+
     def test_prelink_hit_reports_link_time_and_leaves_the_command_unchanged(self):
         command = [
             sys.executable, str(ROOT / "scripts/ci_cache_helper.py"), "cache-stats",
@@ -1299,6 +1399,129 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("removed_files", output.getvalue())
         self.assertEqual(sum(path.stat().st_size for path in self.cas.iterdir()), 1024 * 1024)
+
+
+class GhcrCacheTests(unittest.TestCase):
+    def test_oci_tag_is_safe_and_bounded(self):
+        tag = helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200)
+        self.assertLessEqual(len(tag), 128)
+        self.assertRegex(tag, r"^[a-z0-9._-]+$")
+        self.assertEqual(tag, helper.sanitize_oci_tag("Key With/Unsafe:Characters" + "x" * 200))
+
+    def test_restore_without_oras_is_a_clean_miss(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            output = Path(temp) / "github-output"
+            code = helper.main([
+                "ghcr-restore", "--tag", "key", "--target-dir", str(Path(temp) / "dest"),
+                "--github-output", str(output),
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(), "hit=false\n")
+
+    def test_save_without_oras_is_strict_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
+            arguments = [
+                "ghcr-save", "--tag", "key", "--source-dir", temp,
+            ]
+            self.assertEqual(helper.main(arguments), 0)
+            with self.assertRaises(helper.CacheError):
+                helper.main([*arguments, "--strict"])
+
+    def test_save_pushes_archive_from_its_parent_with_a_relative_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "nested" / "cache.tar.zst"
+            archive.parent.mkdir()
+            archive.write_bytes(b"archive")
+            calls = []
+
+            def run_oras(arguments, *, cwd=None):
+                calls.append((arguments, cwd))
+                return subprocess.CompletedProcess(
+                    ["oras", *arguments], 0, "Digest: sha256:" + "a" * 64, "",
+                )
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}), \
+                    redirect_stdout(io.StringIO()) as output:
+                code = helper.main([
+                    "ghcr-save", "--tag", "key", "--source-dir", temp,
+                    "--archive", str(archive),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 1)
+            arguments, cwd = calls[0]
+            self.assertEqual(cwd, archive.parent)
+            self.assertEqual(arguments[0], "push")
+            self.assertIn(
+                "org.opencontainers.image.source=https://github.com/example/project",
+                arguments,
+            )
+            self.assertIn(
+                "org.opencontainers.image.description=Kova CI build cache", arguments,
+            )
+            self.assertEqual(arguments[-2], "ghcr.io/kova-pl/kova-ci-cache:key")
+            self.assertEqual(arguments[-1], f"cache.tar.zst:{helper.GHCR_MEDIA_TYPE}")
+            self.assertFalse(Path(arguments[-1].split(":", 1)[0]).is_absolute())
+            self.assertIn(
+                "ghcr_push reference=ghcr.io/kova-pl/kova-ci-cache:key "
+                "digest=sha256:" + "a" * 64,
+                output.getvalue(),
+            )
+
+    def test_restore_pulls_archive_into_temporary_directory_before_extracting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            download_dir = Path(temp) / "download"
+            download_dir.mkdir()
+            archive = download_dir / "cache.tar.zst"
+            archive.write_bytes(b"archive")
+            destination = Path(temp) / "dest"
+            pulls = []
+
+            class TemporaryDownload:
+                def __enter__(self):
+                    return str(download_dir)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            def run_oras(arguments, *, cwd=None):
+                pulls.append((arguments, cwd))
+                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper.tempfile, "TemporaryDirectory", return_value=TemporaryDownload()), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.object(helper, "_extract_tar_zst") as extract:
+                code = helper.main([
+                    "ghcr-restore", "--tag", "key", "--target-dir", str(destination),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual(pulls, [([
+                "pull", "ghcr.io/kova-pl/kova-ci-cache:key", "-o", str(download_dir),
+            ], None)])
+            extract.assert_called_once_with(archive, destination, restore_prefix=None)
+
+    def test_archive_directory_round_trips_with_tar_zstd(self):
+        if shutil.which("tar") is None or shutil.which("zstd") is None:
+            self.skipTest("tar and zstd are required for archive interoperability")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            (source / "nested").mkdir(parents=True)
+            (source / "nested" / "payload.txt").write_text("payload\n", encoding="utf-8")
+            archive = root / "cache.tar.zst"
+            destination = root / "destination"
+
+            helper._archive_directory(source, archive)
+            helper._extract_tar_zst(archive, destination, restore_prefix=None)
+
+            self.assertEqual(
+                (destination / "nested" / "payload.txt").read_text(encoding="utf-8"),
+                "payload\n",
+            )
 
 
 if __name__ == "__main__":

@@ -247,6 +247,21 @@ pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow 
     }
 }
 
+fn hir_normalize_sema_flags(sema_flags: u32, cbpir_flags: u8) -> u32 {
+    let mut sema = sema_flags
+    if (sema & HIR_TSEMA_UNIQUE) != 0 {
+        sema = sema & ~HIR_TSEMA_COPY
+    }
+    if (sema & HIR_TSEMA_THREAD_BOUND) != 0 || (cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0 {
+        sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
+    }
+    return sema
+}
+
+fn hir_is_placeholder_type_kind(kind: u8) -> bool {
+    return kind == HIR_TY_PARAM || kind == HIR_TY_INFER || kind == HIR_TY_UNKNOWN || kind == HIR_TY_ERROR
+}
+
 impl HirInternPool {
     pub fn new() -> HirInternPool {
         let pool = HirInternPool {
@@ -344,11 +359,216 @@ impl HirInternPool {
         return self.types.index_get(idx)
     }
 
+    pub fn type_uses_tparam(self, tid: TypeId) -> bool {
+        let row = self.type_row(tid)
+        if row.kind == HIR_TY_PARAM || (row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 { return true }
+        if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT ||
+           row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+           row.kind == HIR_TY_REF {
+            return self.type_uses_tparam(row.first)
+        }
+        if row.kind == HIR_TY_RES {
+            return self.type_uses_tparam(row.first) || self.type_uses_tparam(row.second)
+        }
+        if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION {
+            let mut i: i64 = 0
+            while i < hir_i64(row.extra_len) {
+                if self.type_uses_tparam(self.extra_at(row.extra_start + hir_u32(i))) { return true }
+                i += 1
+            }
+        }
+        if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT) &&
+           row.extra_len > 0 && row.first != HIR_NONE && row.first != tid {
+            let mut i: i64 = 0
+            while i < hir_i64(row.extra_len) {
+                if self.type_uses_tparam(self.extra_at(row.extra_start + hir_u32(i))) { return true }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    fn compute_slice_sema(self, elem: TypeId) -> u32 {
+        let er = self.type_row(elem)
+        let inner_sema = hir_normalize_sema_flags(er.sema_flags, er.cbpir_flags)
+        let mut sema = HIR_TSEMA_NONE
+        if (inner_sema & HIR_TSEMA_THREAD_BOUND) != 0 {
+            sema = sema | HIR_TSEMA_THREAD_BOUND
+        } else {
+            if (inner_sema & HIR_TSEMA_SEND) != 0 { sema = sema | HIR_TSEMA_SEND }
+            if (inner_sema & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SYNC }
+        }
+        return sema
+    }
+
+    fn compute_ref_sema(self, inner: TypeId, ref_kind: u16) -> u32 {
+        let ir = self.type_row(inner)
+        let inner_sema = hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags)
+        let mut sema = HIR_TSEMA_NONE
+        if ref_kind == HIR_REF_FROZEN || ref_kind == HIR_REF_SHARED {
+            if (inner_sema & HIR_TSEMA_THREAD_BOUND) == 0 && (inner_sema & HIR_TSEMA_SYNC) != 0 {
+                sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
+            }
+        }
+        return sema
+    }
+
+    fn compute_unary_composite_sema(self, inner: TypeId) -> u32 {
+        let ir = self.type_row(inner)
+        return hir_normalize_sema_flags(ir.sema_flags, ir.cbpir_flags)
+    }
+
+    fn compute_res_sema(self, ok_ty: TypeId, err_ty: TypeId) -> u32 {
+        let orow = self.type_row(ok_ty)
+        let erow = self.type_row(err_ty)
+        let osema = hir_normalize_sema_flags(orow.sema_flags, orow.cbpir_flags)
+        let esema = hir_normalize_sema_flags(erow.sema_flags, erow.cbpir_flags)
+        let mut sema = HIR_TSEMA_NONE
+        if (osema & HIR_TSEMA_UNIQUE) != 0 || (esema & HIR_TSEMA_UNIQUE) != 0 {
+            sema = sema | HIR_TSEMA_UNIQUE
+        } else if (osema & HIR_TSEMA_COPY) != 0 && (esema & HIR_TSEMA_COPY) != 0 {
+            sema = sema | HIR_TSEMA_COPY
+        }
+        if (osema & HIR_TSEMA_THREAD_BOUND) != 0 || (esema & HIR_TSEMA_THREAD_BOUND) != 0 {
+            sema = sema | HIR_TSEMA_THREAD_BOUND
+        } else {
+            if (osema & HIR_TSEMA_SEND) != 0 && (esema & HIR_TSEMA_SEND) != 0 {
+                sema = sema | HIR_TSEMA_SEND
+            }
+            if (osema & HIR_TSEMA_SYNC) != 0 && (esema & HIR_TSEMA_SYNC) != 0 {
+                sema = sema | HIR_TSEMA_SYNC
+            }
+        }
+        return sema
+    }
+
+    fn compute_nary_composite_sema(self, extra_start: u32, extra_len: u32) -> u32 {
+        let mut sema = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
+        let mut i: i64 = 0
+        while i < hir_i64(extra_len) {
+            let er = self.type_row(self.extra_at(extra_start + hir_u32(i)))
+            let esema = hir_normalize_sema_flags(er.sema_flags, er.cbpir_flags)
+            if (esema & HIR_TSEMA_UNIQUE) != 0 {
+                sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+            }
+            if (esema & HIR_TSEMA_COPY) == 0 {
+                sema = sema & ~HIR_TSEMA_COPY
+            }
+            if (esema & HIR_TSEMA_THREAD_BOUND) != 0 {
+                sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
+            } else {
+                if (esema & HIR_TSEMA_SEND) == 0 { sema = sema & ~HIR_TSEMA_SEND }
+                if (esema & HIR_TSEMA_SYNC) == 0 { sema = sema & ~HIR_TSEMA_SYNC }
+            }
+            i += 1
+        }
+        return hir_normalize_sema_flags(sema, 0)
+    }
+
+    fn compute_generic_inst_sema(self, base_tid: TypeId, extra_start: u32, extra_len: u32, row_cbpir_flags: u8) -> u32 {
+        let base = self.type_row(base_tid)
+        let mut sema = hir_normalize_sema_flags(base.sema_flags, base.cbpir_flags)
+        let base_stores_tparam = (base.sema_flags & HIR_TSEMA_USES_TPARAM) != 0
+        if base_stores_tparam {
+            let mut i: i64 = 0
+            while i < hir_i64(extra_len) {
+                let ar = self.type_row(self.extra_at(extra_start + hir_u32(i)))
+                if !hir_is_placeholder_type_kind(ar.kind) {
+                    let asema = hir_normalize_sema_flags(ar.sema_flags, ar.cbpir_flags)
+                    if (asema & HIR_TSEMA_UNIQUE) != 0 {
+                        sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                    }
+                    if (asema & HIR_TSEMA_COPY) == 0 {
+                        sema = sema & ~HIR_TSEMA_COPY
+                    }
+                    if (asema & HIR_TSEMA_THREAD_BOUND) != 0 {
+                        sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
+                    } else {
+                        if (asema & HIR_TSEMA_SEND) == 0 { sema = sema & ~HIR_TSEMA_SEND }
+                        if (asema & HIR_TSEMA_SYNC) == 0 { sema = sema & ~HIR_TSEMA_SYNC }
+                    }
+                }
+                i += 1
+            }
+        }
+        return hir_normalize_sema_flags(sema, row_cbpir_flags | base.cbpir_flags)
+    }
+
+    fn is_derived_sema_row(self, tid: TypeId, row: HirTypeRow) -> bool {
+        if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT || row.kind == HIR_TY_RES ||
+           row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
+           row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+           row.kind == HIR_TY_REF {
+            return true
+        }
+        if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT) &&
+           row.extra_len > 0 && row.first != HIR_NONE && row.first != tid {
+            return true
+        }
+        return false
+    }
+
+    fn compute_derived_sema_flags(self, tid: TypeId, row: HirTypeRow) -> u32 {
+        if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT {
+            if row.first == tid { return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags) }
+            return self.compute_unary_composite_sema(row.first)
+        }
+        if row.kind == HIR_TY_RES {
+            return self.compute_res_sema(row.first, row.second)
+        }
+        if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION {
+            return self.compute_nary_composite_sema(row.extra_start, row.extra_len)
+        }
+        if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT {
+            return self.compute_slice_sema(row.first)
+        }
+        if row.kind == HIR_TY_REF {
+            return self.compute_ref_sema(row.first, row.tag_bits)
+        }
+        if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT) &&
+           row.extra_len > 0 && row.first != HIR_NONE && row.first != tid {
+            return self.compute_generic_inst_sema(row.first, row.extra_start, row.extra_len, row.cbpir_flags)
+        }
+        return hir_normalize_sema_flags(row.sema_flags, row.cbpir_flags)
+    }
+
+    pub fn refresh_composite_sema_flags(self) -> void {
+        let n = self.types.len()
+        let mut changed = true
+        let mut iter_cap: i64 = 0
+        while changed && iter_cap < 32 {
+            changed = false
+            iter_cap += 1
+            let mut i: i64 = 0
+            while i < n {
+                let row = self.types.index_get(i)
+                let tid = hir_u32(i)
+                if self.is_derived_sema_row(tid, row) {
+                    let new_sema = self.compute_derived_sema_flags(tid, row)
+                    if new_sema != row.sema_flags {
+                        let mut updated = row
+                        updated.sema_flags = new_sema
+                        let mut ts = self.types
+                        ts.index_set(i, updated)
+                        changed = true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+
     pub fn update_type_row(self, id: TypeId, row: HirTypeRow) -> void {
         let idx = hir_i64(id)
         if id == HIR_NONE || idx < 0 || idx >= self.types.len() { return }
+        let prev = self.types.index_get(idx)
+        let mut updated = row
+        updated.sema_flags = hir_normalize_sema_flags(updated.sema_flags, updated.cbpir_flags)
         let mut ts = self.types
-        ts.index_set(idx, row)
+        ts.index_set(idx, updated)
+        if prev.sema_flags != updated.sema_flags || prev.cbpir_flags != updated.cbpir_flags {
+            self.refresh_composite_sema_flags()
+        }
     }
 
     pub fn extra_at(self, idx: u32) -> u32 {
@@ -426,10 +646,7 @@ impl HirInternPool {
     pub fn intern_slice(self, elem: TypeId, is_mut: bool) -> TypeId {
         let kind: u8 = if is_mut { HIR_TY_SLICE_MUT } else { HIR_TY_SLICE }
         let key = (if is_mut { "slicem:" } else { "slice:" }) + hir_fmt_u32(elem)
-        let inner_sema = self.type_row(elem).sema_flags
-        let mut sema = HIR_TSEMA_NONE
-        if (inner_sema & HIR_TSEMA_SEND) != 0 { sema = sema | HIR_TSEMA_SEND }
-        if (inner_sema & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SYNC }
+        let sema = self.compute_slice_sema(elem)
         return self.intern_raw(key, HirTypeRow {
             kind: kind,
             cbpir_flags: 0,
@@ -464,7 +681,7 @@ impl HirInternPool {
             cbpir_flags: 0,
             tag_bits: 0,
             align: er.align,
-            sema_flags: er.sema_flags,
+            sema_flags: self.compute_unary_composite_sema(elem),
             name_sym: HIR_NONE,
             pkg_sym: HIR_NONE,
             def_id: HIR_NONE,
@@ -477,13 +694,7 @@ impl HirInternPool {
 
     pub fn intern_ref(self, inner: TypeId, ref_kind: u16) -> TypeId {
         let key = "ref:" + hir_fmt_i64(builtin.to[i64](ref_kind)) + ":" + hir_fmt_u32(inner)
-        let ir = self.type_row(inner)
-        let mut sema = HIR_TSEMA_NONE
-        if ref_kind == HIR_REF_FROZEN {
-            if (ir.sema_flags & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC }
-        } else if ref_kind == HIR_REF_SHARED {
-            if (ir.sema_flags & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC }
-        }
+        let sema = self.compute_ref_sema(inner, ref_kind)
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_REF,
             cbpir_flags: 0,
@@ -508,7 +719,7 @@ impl HirInternPool {
             cbpir_flags: 0,
             tag_bits: 0,
             align: ir.align,
-            sema_flags: ir.sema_flags,
+            sema_flags: self.compute_unary_composite_sema(inner),
             name_sym: self.intern_sym("Option"),
             pkg_sym: HIR_NONE,
             def_id: HIR_NONE,
@@ -523,18 +734,7 @@ impl HirInternPool {
         let key = "res:" + hir_fmt_u32(ok_ty) + ":" + hir_fmt_u32(err_ty)
         let orow = self.type_row(ok_ty)
         let erow = self.type_row(err_ty)
-        let mut sema = HIR_TSEMA_NONE
-        if (orow.sema_flags & HIR_TSEMA_UNIQUE) != 0 || (erow.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
-            sema = sema | HIR_TSEMA_UNIQUE
-        } else if (orow.sema_flags & HIR_TSEMA_COPY) != 0 && (erow.sema_flags & HIR_TSEMA_COPY) != 0 {
-            sema = sema | HIR_TSEMA_COPY
-        }
-        if (orow.sema_flags & HIR_TSEMA_SEND) != 0 && (erow.sema_flags & HIR_TSEMA_SEND) != 0 {
-            sema = sema | HIR_TSEMA_SEND
-        }
-        if (orow.sema_flags & HIR_TSEMA_SYNC) != 0 && (erow.sema_flags & HIR_TSEMA_SYNC) != 0 {
-            sema = sema | HIR_TSEMA_SYNC
-        }
+        let sema = self.compute_res_sema(ok_ty, err_ty)
         let al = if orow.align >= erow.align { orow.align } else { erow.align }
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_RES,
@@ -555,24 +755,17 @@ impl HirInternPool {
     pub fn intern_errunion(self, members: DomainVec[u32]) -> TypeId {
         let mut key = "union:"
         let mut i: i64 = 0
-        let mut sema = HIR_TSEMA_SEND | HIR_TSEMA_SYNC | HIR_TSEMA_COPY
         while i < members.len() {
             let m = members.index_get(i)
             if i > 0 { key = key + "|" }
             key = key + hir_fmt_u32(m)
-            let mr = self.type_row(m)
-            if (mr.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
-                sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
-            }
-            if (mr.sema_flags & HIR_TSEMA_COPY) == 0 { sema = sema & ~HIR_TSEMA_COPY }
-            if (mr.sema_flags & HIR_TSEMA_SEND) == 0 { sema = sema & ~HIR_TSEMA_SEND }
-            if (mr.sema_flags & HIR_TSEMA_SYNC) == 0 { sema = sema & ~HIR_TSEMA_SYNC }
             i += 1
         }
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
         let start = self.push_extra_vec(members)
+        let sema = self.compute_nary_composite_sema(start, hir_u32(members.len()))
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_ERRUNION,
             cbpir_flags: 0,
@@ -593,24 +786,17 @@ impl HirInternPool {
         if elems.len() == 0 { return HIR_TID_VOID }
         let mut key = "tup:"
         let mut i: i64 = 0
-        let mut sema = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
         while i < elems.len() {
             let e = elems.index_get(i)
             if i > 0 { key = key + "," }
             key = key + hir_fmt_u32(e)
-            let er = self.type_row(e)
-            if (er.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
-                sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
-            }
-            if (er.sema_flags & HIR_TSEMA_COPY) == 0 { sema = sema & ~HIR_TSEMA_COPY }
-            if (er.sema_flags & HIR_TSEMA_SEND) == 0 { sema = sema & ~HIR_TSEMA_SEND }
-            if (er.sema_flags & HIR_TSEMA_SYNC) == 0 { sema = sema & ~HIR_TSEMA_SYNC }
             i += 1
         }
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
         let start = self.push_extra_vec(elems)
+        let sema = self.compute_nary_composite_sema(start, hir_u32(elems.len()))
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_TUPLE,
             cbpir_flags: 0,
@@ -773,7 +959,7 @@ impl HirInternPool {
             cbpir_flags: cbpir_flags,
             tag_bits: 0,
             align: align,
-            sema_flags: sema_flags,
+            sema_flags: hir_normalize_sema_flags(sema_flags, cbpir_flags),
             name_sym: self.intern_sym(name),
             pkg_sym: self.intern_sym_opt(pkg_name),
             def_id: def_id,
@@ -799,19 +985,7 @@ impl HirInternPool {
             return existing
         }
         let start = self.push_extra_vec(args)
-        let mut sema = base.sema_flags
-        let base_stores_tparam = (base.sema_flags & HIR_TSEMA_USES_TPARAM) != 0
-        i = 0
-        while i < args.len() {
-            let ar = self.type_row(args.index_get(i))
-            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
-                sema = (sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
-            }
-            if base_stores_tparam && (ar.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 {
-                sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
-            }
-            i += 1
-        }
+        let sema = self.compute_generic_inst_sema(base_tid, start, hir_u32(args.len()), base.cbpir_flags)
         return self.intern_raw(key, HirTypeRow {
             kind: base.kind,
             cbpir_flags: base.cbpir_flags,
@@ -826,6 +1000,20 @@ impl HirInternPool {
             extra_start: start,
             extra_len: hir_u32(args.len()),
         })
+    }
+
+    // Const arguments are represented as `$const$N` type rows so they cannot
+    // collide with TypeId values or participate in ownership propagation.
+    pub fn intern_generic_const_inst(self, base_tid: TypeId, values: DomainVec[u32]) -> TypeId {
+        let args = DomainVec[u32].with_capacity(values.len())
+        defer args.destroy()
+        let mut i: i64 = 0
+        while i < values.len() {
+            let value = values.index_get(i)
+            args.push(self.intern_type_param("$const$" + hir_fmt_u32(value), value))
+            i += 1
+        }
+        return self.intern_generic_inst(base_tid, args)
     }
 
     // ── Type Predicates & Canonical Formatting ────────────────────────────────
@@ -873,11 +1061,127 @@ impl HirInternPool {
         return k == HIR_TY_ERROR || k == HIR_TY_UNKNOWN || k == HIR_TY_INFER
     }
 
+    fn const_generic_param_val(self, tid: TypeId) -> (bool, u32) {
+        if tid == HIR_NONE { return (false, 0) }
+        let idx = hir_i64(tid)
+        if idx < 0 || idx >= self.types.len() { return (false, 0) }
+        let r = self.types.index_get(idx)
+        if r.kind == HIR_TY_PARAM && str_starts_with(self.sym_text(r.name_sym), "$const$") {
+            return (true, r.first)
+        }
+        return (false, 0)
+    }
+
+    fn is_unresolved_or_param(self, tid: TypeId) -> bool {
+        if tid == HIR_NONE { return true }
+        let idx = hir_i64(tid)
+        if idx < 0 || idx >= self.types.len() { return false }
+        let r = self.types.index_get(idx)
+        let k = r.kind
+        if k == HIR_TY_PARAM {
+            return !str_starts_with(self.sym_text(r.name_sym), "$const$")
+        }
+        return k == HIR_TY_ERROR || k == HIR_TY_UNKNOWN || k == HIR_TY_INFER
+    }
+
+    // Invariant type-identity check for generic arguments (no value coercions/subtyping).
+    // Preserves unresolved/error/type-param wildcards, reconciles `$const$<N>` expression-position
+    // const generics against both `$const$<M>` and type-position bare `u32` values, and treats
+    // out-of-range u32 entries strictly by value equality instead of falling back to HIR_TID_ERROR.
+    fn types_invariant_compatible(self, a: TypeId, b: TypeId) -> bool {
+        if a == b { return true }
+        if self.is_unresolved_or_param(a) || self.is_unresolved_or_param(b) { return true }
+        let (a_const, a_val) = self.const_generic_param_val(a)
+        let (b_const, b_val) = self.const_generic_param_val(b)
+        if a_const && b_const { return a_val == b_val }
+        if a_const { return a_val == b }
+        if b_const { return a == b_val }
+        let a_idx = hir_i64(a)
+        let b_idx = hir_i64(b)
+        if a_idx < 0 || a_idx >= self.types.len() || b_idx < 0 || b_idx >= self.types.len() {
+            return false
+        }
+        let ar = self.types.index_get(a_idx)
+        let br = self.types.index_get(b_idx)
+        if ar.kind != br.kind { return false }
+        if ar.kind == HIR_TY_STRUCT || ar.kind == HIR_TY_ENUM {
+            if ar.def_id == HIR_NONE || ar.def_id != br.def_id { return false }
+            if ar.extra_len == 0 || br.extra_len == 0 { return true }
+            if ar.extra_len != br.extra_len { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_OPT || ar.kind == HIR_TY_MAYBE_UNINIT ||
+           ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT ||
+           ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT {
+            return self.types_invariant_compatible(ar.first, br.first)
+        }
+        if ar.kind == HIR_TY_RES || ar.kind == HIR_TY_FIELD_PROJ {
+            return self.types_invariant_compatible(ar.first, br.first) &&
+                   self.types_invariant_compatible(ar.second, br.second)
+        }
+        if ar.kind == HIR_TY_ARRAY {
+            let len_wild = ar.second == 0 || br.second == 0 ||
+                (ar.second & 0x80000000) != 0 || (br.second & 0x80000000) != 0
+            if ar.second == br.second || len_wild {
+                return self.types_invariant_compatible(ar.first, br.first)
+            }
+            return false
+        }
+        if ar.kind == HIR_TY_REF {
+            if ar.tag_bits != br.tag_bits { return false }
+            return self.types_invariant_compatible(ar.first, br.first)
+        }
+        if ar.kind == HIR_TY_TUPLE || ar.kind == HIR_TY_ERRUNION {
+            if ar.extra_len != br.extra_len { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_FNPTR {
+            if ar.tag_bits != br.tag_bits || ar.extra_len != br.extra_len { return false }
+            if !self.types_invariant_compatible(ar.first, br.first) { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(ar.extra_len) {
+                let aa = self.extra_at(ar.extra_start + hir_u32(i))
+                let ba = self.extra_at(br.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(aa, ba) { return false }
+                i += 1
+            }
+            return true
+        }
+        if ar.kind == HIR_TY_DYN || ar.kind == HIR_TY_TRAIT {
+            if ar.def_id != HIR_NONE && br.def_id != HIR_NONE {
+                return ar.def_id == br.def_id
+            }
+            return ar.name_sym == br.name_sym
+        }
+        return false
+    }
+
     pub fn types_compatible(self, expected: TypeId, actual: TypeId) -> bool {
         if expected == actual { return true }
         if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return true }
         let er = self.type_row(expected)
         let ar = self.type_row(actual)
+        let (e_const, e_cval) = self.const_generic_param_val(expected)
+        let (a_const, a_cval) = self.const_generic_param_val(actual)
+        if e_const || a_const {
+            if e_const && a_const { return e_cval == a_cval }
+            if e_const { return ar.kind == HIR_TY_PARAM }
+            return er.kind == HIR_TY_PARAM
+        }
         if er.kind == HIR_TY_PARAM || ar.kind == HIR_TY_PARAM { return true }
         // Closure can coerce to matching fn/mut fn/once fn signature
         if er.kind == HIR_TY_FNPTR && ar.kind == HIR_TY_CLOSURE {
@@ -887,7 +1191,7 @@ impl HirInternPool {
             while i < hir_i64(er.extra_len) {
                 let ep = self.extra_at(er.extra_start + hir_u32(i))
                 let ap = self.extra_at(ar.extra_start + hir_u32(i))
-                if !self.types_compatible(ep, ap) { return false }
+                if !self.types_invariant_compatible(ep, ap) { return false }
                 i += 1
             }
             // Capability subtyping: shared `fn` <: `mut fn` <: `once fn`.
@@ -908,7 +1212,7 @@ impl HirInternPool {
             while i < hir_i64(er.extra_len) {
                 let ep = self.extra_at(er.extra_start + hir_u32(i))
                 let ap = self.extra_at(ar.extra_start + hir_u32(i))
-                if !self.types_compatible(ep, ap) { return false }
+                if !self.types_invariant_compatible(ep, ap) { return false }
                 i += 1
             }
             let exp_once = (er.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
@@ -919,9 +1223,13 @@ impl HirInternPool {
             if act_mut && !exp_mut && !exp_once { return false }
             return true
         }
-        // Field[Root, Leaf] structural match
+        // Field[Root, Leaf] structural match (invariant in both Root and Leaf)
         if er.kind == HIR_TY_FIELD_PROJ && ar.kind == HIR_TY_FIELD_PROJ {
-            return self.types_compatible(er.first, ar.first) && self.types_compatible(er.second, ar.second)
+            return self.types_invariant_compatible(er.first, ar.first) &&
+                   self.types_invariant_compatible(er.second, ar.second)
+        }
+        if er.kind == HIR_TY_MAYBE_UNINIT && ar.kind == HIR_TY_MAYBE_UNINIT {
+            return self.types_invariant_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
             return self.types_compatible(er.first, ar.first)
@@ -931,17 +1239,41 @@ impl HirInternPool {
         }
         if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
            (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
+            if er.kind == HIR_TY_SLICE_MUT {
+                if ar.kind == HIR_TY_SLICE {
+                    return false
+                }
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
-            if er.second == ar.second || er.second == 0 || ar.second == 0 {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 ||
+               (er.second & 0x80000000) != 0 || (ar.second & 0x80000000) != 0 {
                 return self.types_compatible(er.first, ar.first)
             }
         }
         if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            if er.kind == HIR_TY_PTR_MUT {
+                if ar.kind == HIR_TY_PTR {
+                    return false
+                }
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            let exp_mut = er.tag_bits == HIR_REF_MUT || er.tag_bits == HIR_REF_SCOPED_MUT
+            let act_mut = ar.tag_bits == HIR_REF_MUT || ar.tag_bits == HIR_REF_SCOPED_MUT
+            if exp_mut && !act_mut {
+                return false
+            }
+            if er.tag_bits == HIR_REF_FROZEN && ar.tag_bits == HIR_REF_SHARED {
+                return false
+            }
+            if exp_mut {
+                return self.types_invariant_compatible(er.first, ar.first)
+            }
             return self.types_compatible(er.first, ar.first)
         }
         if er.kind == HIR_TY_DYN || er.kind == HIR_TY_ERRUNION {
@@ -958,6 +1290,21 @@ impl HirInternPool {
             return true
         }
         if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind && er.def_id != HIR_NONE && er.def_id == ar.def_id {
+            if er.extra_len == 0 || ar.extra_len == 0 {
+                return true
+            }
+            if er.extra_len != ar.extra_len {
+                return false
+            }
+            let mut gi: i64 = 0
+            while gi < hir_i64(er.extra_len) {
+                let ea = self.extra_at(er.extra_start + hir_u32(gi))
+                let aa = self.extra_at(ar.extra_start + hir_u32(gi))
+                if !self.types_invariant_compatible(ea, aa) {
+                    return false
+                }
+                gi += 1
+            }
             return true
         }
         return false
@@ -1072,6 +1419,8 @@ pub struct ExportedFunc {
     pub effect_flags: u64,
     pub effects_of_mask: u64,
     pub type_param_count: u32,
+    pub bound_start: u32,
+    pub bound_len: u32,
     pub template_off: u32,
     pub template_len: u32,
 }
@@ -1096,6 +1445,7 @@ pub struct ExportedConst {
     pub type_key: String,
     pub has_int_val: bool,
     pub int_val: i64,
+    pub is_unsigned_hi: bool,
     pub str_val: String,
 }
 
@@ -1170,7 +1520,7 @@ impl PkgExports {
 
     pub fn compute_digest(self) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325
-        h = fnv_mix_str(h, "KOVA_PKG_EXPORTS_V1")
+        h = fnv_mix_str(h, "KOVA_PKG_EXPORTS_V2")
         h = fnv_mix_str(h, self.pkg_name)
         // Hash exported types + their ABI flags + fields + variants
         h = fnv_mix_u64(h, builtin.bitcast[u64](self.types.len()))
@@ -1220,10 +1570,16 @@ impl PkgExports {
             h = fnv_mix_u64(h, f.effect_flags)
             h = fnv_mix_u64(h, f.effects_of_mask)
             h = fnv_mix_u64(h, hir_u64(f.type_param_count))
+            h = fnv_mix_u64(h, hir_u64(f.bound_len))
             h = fnv_mix_u64(h, hir_u64(f.param_len))
             let mut j: i64 = 0
             while j < hir_i64(f.param_len) {
                 h = fnv_mix_str(h, self.str_pool.index_get(hir_i64(f.param_start) + j))
+                j += 1
+            }
+            j = 0
+            while j < hir_i64(f.bound_len) {
+                h = fnv_mix_str(h, self.str_pool.index_get(hir_i64(f.bound_start) + j))
                 j += 1
             }
             h = fnv_mix_u64(h, hir_u64(f.template_len))
@@ -1267,6 +1623,7 @@ impl PkgExports {
             h = fnv_mix_str(h, "C:" + c.pkg_name + "." + c.name + ":" + c.type_key)
             h = fnv_mix_u64(h, if c.has_int_val { 1 } else { 0 })
             h = fnv_mix_u64(h, builtin.bitcast[u64](c.int_val))
+            h = fnv_mix_u64(h, if c.is_unsigned_hi { 1 } else { 0 })
             h = fnv_mix_str(h, c.str_val)
             i += 1
         }
@@ -1332,6 +1689,12 @@ impl PkgExports {
                 self.str_pool.push(other.str_pool.index_get(hir_i64(f.param_start) + j))
                 j += 1
             }
+            let b_start = hir_u32(self.str_pool.len())
+            j = 0
+            while j < hir_i64(f.bound_len) {
+                self.str_pool.push(other.str_pool.index_get(hir_i64(f.bound_start) + j))
+                j += 1
+            }
             let mut t_off: u32 = 0
             let mut t_len: u32 = 0
             if f.template_len > 0 && hir_i64(f.template_off) + hir_i64(f.template_len) <= other.generic_templates.len() {
@@ -1357,6 +1720,8 @@ impl PkgExports {
                 effect_flags: f.effect_flags,
                 effects_of_mask: f.effects_of_mask,
                 type_param_count: f.type_param_count,
+                bound_start: b_start,
+                bound_len: f.bound_len,
                 template_off: t_off,
                 template_len: t_len,
             })

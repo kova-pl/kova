@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_builtin
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
-    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_mangle_fn_link,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, HIR_EXPR_UNARY, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
     HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
@@ -35,18 +35,18 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV,
-    CBPIR_OP_EQ, CBPIR_OP_EXTRACT, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
+    CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
     CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SPAWN_CLOSURE,
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
     CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
-    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
     CBPIR_ORD_RELEASE, CBPIR_ORD_SEQ_CST,
     CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR,
     CBPIR_RMW_SUB, CBPIR_RMW_XCHG, CBPIR_RMW_XOR,
-    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_I128,
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
@@ -62,8 +62,135 @@ import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
 
 import stage1.pir.hir_to_cbpir_agg.{
-    H2cCtx, PodBuilder, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
+    H2cCtx, H2C_TOK_MINUS, PodBuilder, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
     h2c_numeric_flags, h2c_parse_int_u64, h2c_u32,
+}
+
+pub fn h2c_is_unreachable_inst(ctx: H2cCtx, pb: PodBuilder, inst_id: u32) -> bool {
+    if inst_id == CBPIR_NONE || h2c_i64(inst_id) >= pb.insts.len() { return false }
+    let ins = pb.insts.index_get(h2c_i64(inst_id))
+    if ins.opcode == CBPIR_OP_UNREACHABLE { return true }
+    if ins.opcode == CBPIR_OP_WITH_EXPR {
+        let estart = h2c_i64(ins.op0)
+        let elen = h2c_i64(ins.op1)
+        let mut i: i64 = 0
+        while i + 1 < elen {
+            let tag = ctx.pool.extra_u32.index_get(estart + i)
+            let payload = ctx.pool.extra_u32.index_get(estart + i + 1)
+            if tag == CBPIR_XTAG_BLOCK && payload != CBPIR_NONE && h2c_i64(payload) < pb.blocks.len() {
+                let blk = pb.blocks.index_get(h2c_i64(payload))
+                if blk.tail_inst != CBPIR_NONE && h2c_is_unreachable_inst(ctx, pb, blk.tail_inst) {
+                    return true
+                }
+                let mut si: i64 = 0
+                while si < h2c_i64(blk.insts_len) {
+                    let sid = ctx.pool.extra_u32.index_get(h2c_i64(blk.insts_start) + si)
+                    if h2c_is_unreachable_inst(ctx, pb, sid) {
+                        return true
+                    }
+                    if sid != CBPIR_NONE && h2c_i64(sid) < pb.insts.len() {
+                        let sins = pb.insts.index_get(h2c_i64(sid))
+                        if sins.opcode == CBPIR_OP_EXPR_STMT && sins.op1 >= 2 {
+                            let xtag = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0))
+                            let xval = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0) + 1)
+                            if xtag == CBPIR_XTAG_VALUE && h2c_is_unreachable_inst(ctx, pb, xval) {
+                                return true
+                            }
+                        }
+                    }
+                    si += 1
+                }
+            }
+            i += 2
+        }
+    }
+    return false
+}
+
+pub fn h2c_seq_before_unreachable(mut ctx: H2cCtx, mut pb: PodBuilder, prefix_vals: DomainVec[u32],
+                                  unreach_id: u32, cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let mut has_prefix = false
+    let mut pi: i64 = 0
+    while pi < prefix_vals.len() {
+        if prefix_vals.index_get(pi) != CBPIR_NONE {
+            has_prefix = true
+            break
+        }
+        pi += 1
+    }
+    if !has_prefix {
+        return Ok((unreach_id, pb))
+    }
+    let ubid = pb.reserve_block(0)
+    let stmts = DomainVec[u32].with_capacity(prefix_vals.len() + 2)
+    defer stmts.drop()
+    pi = 0
+    while pi < prefix_vals.len() {
+        let pv = prefix_vals.index_get(pi)
+        if pv != CBPIR_NONE {
+            let xstart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(pv)?
+            stmts.push(pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xstart, 2, 0, span))
+        }
+        pi += 1
+    }
+    if unreach_id != CBPIR_NONE && h2c_i64(unreach_id) < pb.insts.len() {
+        let uins = pb.insts.index_get(h2c_i64(unreach_id))
+        if uins.opcode == CBPIR_OP_WITH_EXPR {
+            let xstart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(unreach_id)?
+            stmts.push(pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xstart, 2, 0, span))
+        }
+    }
+    stmts.push(pb.emit_stmt(CBPIR_OP_UNREACHABLE, 0, ctx.void_tid, 0, 0, 0, span))
+    let sstart = h2c_u32(ctx.pool.extra_u32.len())
+    let mut si: i64 = 0
+    while si < stmts.len() {
+        let _ = ctx.pool.push_extra(stmts.index_get(si))?
+        si += 1
+    }
+    pb.patch_block(ubid, CbpirBlock {
+        insts_start: sstart,
+        insts_len: h2c_u32(stmts.len()),
+        tail_inst: CBPIR_NONE,
+        cleanups_start: 0,
+        cleanups_len: 0,
+        flags: 0,
+    })
+    let estart = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = ctx.pool.push_extra(ubid)?
+    let out = pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, 2, 0, span)
+    return Ok((out, pb))
+}
+
+pub fn h2c_seq1_before_unreachable(mut ctx: H2cCtx, mut pb: PodBuilder, v0: u32,
+                                   unreach_id: u32, cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let vals = DomainVec[u32].with_capacity(1)
+    defer vals.drop()
+    vals.push(v0)
+    return h2c_seq_before_unreachable(mut ctx, pb, vals, unreach_id, cb_ty, span)
+}
+
+pub fn h2c_seq2_before_unreachable(mut ctx: H2cCtx, mut pb: PodBuilder, v0: u32, v1: u32,
+                                   unreach_id: u32, cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let vals = DomainVec[u32].with_capacity(2)
+    defer vals.drop()
+    vals.push(v0)
+    vals.push(v1)
+    return h2c_seq_before_unreachable(mut ctx, pb, vals, unreach_id, cb_ty, span)
+}
+
+pub fn h2c_seq3_before_unreachable(mut ctx: H2cCtx, mut pb: PodBuilder, v0: u32, v1: u32, v2: u32,
+                                   unreach_id: u32, cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let vals = DomainVec[u32].with_capacity(3)
+    defer vals.drop()
+    vals.push(v0)
+    vals.push(v1)
+    vals.push(v2)
+    return h2c_seq_before_unreachable(mut ctx, pb, vals, unreach_id, cb_ty, span)
 }
 
 pub fn h2c_atomic_ord_from_arg(hir: TypedHir, arg_eid: u32) -> u16 {
@@ -120,6 +247,7 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
                 let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
                 let addr_id = r0.0
                 pb = r0.1
+                if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
                 let ord = if args_len >= 2 {
                     h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 1))
                 } else { CBPIR_ORD_SEQ_CST }
@@ -132,9 +260,14 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
                 let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
                 let addr_id = r0.0
                 pb = r0.1
+                if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
                 let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
                 let val_id = r1.0
                 pb = r1.1
+                if h2c_is_unreachable_inst(ctx, pb, val_id) {
+                    let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, val_id, ctx.void_tid, span)?
+                    return Ok((true, ru.0, ru.1))
+                }
                 let ord = if args_len >= 3 {
                     h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 2))
                 } else { CBPIR_ORD_SEQ_CST }
@@ -147,15 +280,28 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
                 let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
                 let addr_id = r0.0
                 pb = r0.1
+                if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
                 let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
                 let exp_id = r1.0
                 pb = r1.1
+                if h2c_is_unreachable_inst(ctx, pb, exp_id) {
+                    let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, exp_id, ret_cb_ty, span)?
+                    return Ok((true, ru.0, ru.1))
+                }
                 let r2 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 2))?
                 let des_id = r2.0
                 pb = r2.1
+                if h2c_is_unreachable_inst(ctx, pb, des_id) {
+                    let ru = h2c_seq2_before_unreachable(mut ctx, pb, addr_id, exp_id, des_id, ret_cb_ty, span)?
+                    return Ok((true, ru.0, ru.1))
+                }
                 let r3 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 3))?
                 let out_id = r3.0
                 pb = r3.1
+                if h2c_is_unreachable_inst(ctx, pb, out_id) {
+                    let ru = h2c_seq3_before_unreachable(mut ctx, pb, addr_id, exp_id, des_id, out_id, ret_cb_ty, span)?
+                    return Ok((true, ru.0, ru.1))
+                }
                 let succ_ord = if args_len >= 5 {
                     h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 4))
                 } else { CBPIR_ORD_ACQ_REL }
@@ -186,9 +332,14 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
                 let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
                 let addr_id = r0.0
                 pb = r0.1
+                if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
                 let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
                 let val_id = r1.0
                 pb = r1.1
+                if h2c_is_unreachable_inst(ctx, pb, val_id) {
+                    let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, val_id, ret_cb_ty, span)?
+                    return Ok((true, ru.0, ru.1))
+                }
                 let ord = if args_len >= 3 {
                     h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 2))
                 } else { CBPIR_ORD_SEQ_CST }
@@ -223,6 +374,7 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
         let r0 = pb.invoke_lower_expr(mut ctx, a0_e)?
         let addr_id = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
         let ord = if args_len >= 2 {
             h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 1))
         } else { CBPIR_ORD_SEQ_CST }
@@ -236,9 +388,14 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let addr_id = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let val_id = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, val_id) {
+            let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, val_id, ctx.void_tid, span)?
+            return Ok((true, ru.0, ru.1))
+        }
         let ord = if args_len >= 3 {
             h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 2))
         } else { CBPIR_ORD_SEQ_CST }
@@ -253,18 +410,31 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let addr_id = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let exp_id = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, exp_id) {
+            let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, exp_id, ret_cb_ty, span)?
+            return Ok((true, ru.0, ru.1))
+        }
         let r2 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 2))?
         let des_id = r2.0
         pb = r2.1
+        if h2c_is_unreachable_inst(ctx, pb, des_id) {
+            let ru = h2c_seq2_before_unreachable(mut ctx, pb, addr_id, exp_id, des_id, ret_cb_ty, span)?
+            return Ok((true, ru.0, ru.1))
+        }
         let is_raw = name == "atomic_cmpxchg_u64_raw" || name == "atomic_cmpxchg_i64_raw" || name == "atomic_cmpxchg_u32_raw"
         let mut out_id = CBPIR_NONE
         if is_raw && args_len >= 4 {
             let r3 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 3))?
             out_id = r3.0
             pb = r3.1
+            if h2c_is_unreachable_inst(ctx, pb, out_id) {
+                let ru = h2c_seq3_before_unreachable(mut ctx, pb, addr_id, exp_id, des_id, out_id, ret_cb_ty, span)?
+                return Ok((true, ru.0, ru.1))
+            }
         }
         let succ_ord = if !is_raw && args_len >= 4 {
             h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 3))
@@ -297,9 +467,14 @@ pub fn h2c_try_lower_atomic_call(mut ctx: H2cCtx, mut pb: PodBuilder, name: Stri
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let addr_id = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_id) { return Ok((true, addr_id, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let val_id = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, val_id) {
+            let ru = h2c_seq1_before_unreachable(mut ctx, pb, addr_id, val_id, ret_cb_ty, span)?
+            return Ok((true, ru.0, ru.1))
+        }
         let ord = if args_len >= 3 {
             h2c_atomic_ord_from_arg(ctx.hir, ctx.hir.extra_u32.index_get(args_start + 2))
         } else { CBPIR_ORD_SEQ_CST }
@@ -320,6 +495,38 @@ pub fn h2c_find_proj_id(hir: TypedHir, expr_id: u32) -> u32 {
     return HIR_NONE
 }
 
+fn h2c_lower_wrapping_arg(mut ctx: H2cCtx, mut pb: PodBuilder, ae_id: u32,
+                          ret_cb_ty: u32, fl: u16, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let ae = ctx.hir.exprs.index_get(hir_i64(ae_id))
+    let ae_cb_ty = h2c_map_ty(ctx, ae.type_id)
+    if ae_cb_ty != ret_cb_ty && ae.type_id == HIR_TID_I64 {
+        if ae.kind == HIR_EXPR_INT {
+            let bits = h2c_parse_int_u64(ctx.hir.pool.sym_text(ae.data0))
+            let cid = ctx.pool.intern_const_scalar(bits, CBPIR_CONST_INT, ret_cb_ty)?
+            return Ok((pb.emit_val(CBPIR_OP_CONST, 0, ret_cb_ty, cid, 0, 0, ae.span), pb))
+        }
+        if ret_cb_ty != builtin.to[u32](CBPIR_TY_I128) && (fl & CBPIR_IF_UNSIGNED) == 0 && ae.kind == HIR_EXPR_UNARY && hir_i64(ae.data0) == H2C_TOK_MINUS && ae.data1 != HIR_NONE {
+            let inner = ctx.hir.exprs.index_get(hir_i64(ae.data1))
+            if inner.kind == HIR_EXPR_INT && inner.type_id == HIR_TID_I64 {
+                let mag = h2c_parse_int_u64(ctx.hir.pool.sym_text(inner.data0))
+                if mag <= 0x8000000000000000 {
+                    let zero: u64 = 0
+                    let bits = zero.wrapping_sub(mag)
+                    let cid = ctx.pool.intern_const_scalar(bits, CBPIR_CONST_INT, ret_cb_ty)?
+                    return Ok((pb.emit_val(CBPIR_OP_CONST, 0, ret_cb_ty, cid, 0, 0, ae.span), pb))
+                }
+            }
+        }
+    }
+    let r = pb.invoke_lower_expr(mut ctx, ae_id)?
+    let mut v = r.0
+    pb = r.1
+    if ae_cb_ty != ret_cb_ty {
+        v = pb.emit_val(CBPIR_OP_CAST, fl, ret_cb_ty, v, 0, 0, span)
+    }
+    return Ok((v, pb))
+}
+
 pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String,
                               args_start: i64, args_len: i64, has_targ: bool,
                               ret_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
@@ -329,6 +536,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if bname == "keel_typed_alloc_raw" && args_len == 1 && has_targ {
         let count = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = count.1
+        if h2c_is_unreachable_inst(ctx, pb, count.0) { return Ok((count.0, pb)) }
         let start = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?
         let _ = ctx.pool.push_extra(targ_cb)?
@@ -342,12 +550,20 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if bname == "alignof" || bname == "builtin.alignof" || bname == "builtin.align_of" {
         return Ok((pb.emit_val(CBPIR_OP_ALIGNOF, 0, ctx.i64_tid, targ_cb, 0, 0, span), pb))
     }
-    if bname == "drop" || bname == "builtin.drop_in_place" || bname == "builtin.forget" || bname == "builtin.unreachable" {
+    if bname == "builtin.forget" {
         if args_len >= 1 {
             let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
             pb = r0.1
+            if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(r0.0)?
+            return Ok((pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, estart, 2, 0, span), pb))
         }
         return Ok((pb.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, span), pb))
+    }
+    if bname == "builtin.unreachable" || bname == "unreachable" {
+        return Ok((pb.emit_stmt(CBPIR_OP_UNREACHABLE, 0, ctx.void_tid, 0, 0, 0, span), pb))
     }
     if starts_with(bname, "atomic_") {
         let ar = h2c_try_lower_atomic_call(mut ctx, pb, bname, args_start, args_len, ret_cb_ty, span)?
@@ -360,6 +576,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let sv = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, sv) { return Ok((sv, pb)) }
         let lstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(sv)?
@@ -378,6 +595,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if bname == "$prim.arena_evacuate" && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(r0.0)?
         let ev_sym = ctx.pool.intern_sym("$kir.arena.evacuate")?
@@ -386,6 +604,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if bname == "$prim.len" && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(r0.0)?
@@ -394,6 +613,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if bname == "$prim.is_empty" && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(r0.0)?
@@ -405,12 +625,14 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if (bname == "$prim.slice_as_ptr" || bname == "$prim.slice_as_mut_ptr") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         return Ok((pb.emit_val(CBPIR_OP_EXTRACT, 0, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
     if bname == "$prim.arr_as_slice" && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let av = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, av) { return Ok((av, pb)) }
         let lstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(av)?
@@ -430,6 +652,7 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         bname == "$prim.res_is_ok" || bname == "$prim.res_is_err") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let tag_v = pb.emit_val(CBPIR_OP_EXTRACT, 0, ctx.bool_tid, r0.0, 0, 0, span)
         if bname == "$prim.opt_is_none" || bname == "$prim.res_is_err" {
             return Ok((pb.emit_val(CBPIR_OP_NOT, 0, ctx.bool_tid, tag_v, 0, 0, span), pb))
@@ -446,9 +669,13 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, a0_e)?
         let v0 = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, v0) { return Ok((v0, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let v1 = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, v1) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, v0, v1, ret_cb_ty, span)
+        }
         let kind: u32 = if bname == "$intop.checked_add" { CBPIR_INTOP_CHECKED_ADD }
             else if bname == "$intop.checked_sub" { CBPIR_INTOP_CHECKED_SUB }
             else if bname == "$intop.checked_mul" { CBPIR_INTOP_CHECKED_MUL }
@@ -468,24 +695,33 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     if (bname == "builtin.bitcast" || bname == "builtin.ptr_cast") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let op: u16 = if bname == "builtin.ptr_cast" { CBPIR_OP_CAST } else { CBPIR_OP_BITCAST }
         return Ok((pb.emit_val(op, 0, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
     if (bname == "builtin.wrapping_add" || bname == "builtin.wrapping_sub" || bname == "builtin.wrapping_mul") && args_len >= 2 {
-        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let a0_e = ctx.hir.extra_u32.index_get(args_start)
+        let a1_e = ctx.hir.extra_u32.index_get(args_start + 1)
+        let fl = h2c_numeric_flags(ctx, ret_cb_ty)
+        let r0 = h2c_lower_wrapping_arg(mut ctx, pb, a0_e, ret_cb_ty, fl, span)?
         let v0 = r0.0
         pb = r0.1
-        let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        if h2c_is_unreachable_inst(ctx, pb, v0) { return Ok((v0, pb)) }
+        let r1 = h2c_lower_wrapping_arg(mut ctx, pb, a1_e, ret_cb_ty, fl, span)?
         let v1 = r1.0
         pb = r1.1
-        let wop: u16 = if bname == "builtin.wrapping_add" { CBPIR_OP_ADD }
-            else if bname == "builtin.wrapping_sub" { CBPIR_OP_SUB }
-            else { CBPIR_OP_MUL }
-        return Ok((pb.emit_val(wop, h2c_numeric_flags(ctx, ret_cb_ty), ret_cb_ty, v0, v1, 0, span), pb))
+        if h2c_is_unreachable_inst(ctx, pb, v1) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, v0, v1, ret_cb_ty, span)
+        }
+        let kind: u32 = if bname == "builtin.wrapping_add" { CBPIR_INTOP_WRAPPING_ADD }
+            else if bname == "builtin.wrapping_sub" { CBPIR_INTOP_WRAPPING_SUB }
+            else { CBPIR_INTOP_WRAPPING_MUL }
+        return Ok((pb.emit_val(CBPIR_OP_INTOP, fl, ret_cb_ty, v0, v1, kind, span), pb))
     }
     if (bname == "builtin.try_to" || bname == "builtin.narrow") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let fl = h2c_numeric_flags(ctx, targ_cb)
         let source = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(args_start))).type_id
         if ctx.hir.pool.is_int(source) && ctx.hir.pool.is_int(targ_hir) {
@@ -529,9 +765,13 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let v0 = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, v0) { return Ok((v0, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let v1 = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, v1) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, v0, v1, ret_cb_ty, span)
+        }
         let rkind: u32 = if bname == "builtin.rotl" { CBPIR_INTOP_ROTL } else { CBPIR_INTOP_ROTR }
         return Ok((pb.emit_val(CBPIR_OP_INTOP, h2c_numeric_flags(ctx, ret_cb_ty), ret_cb_ty, v0, v1, rkind, span), pb))
     }
@@ -545,12 +785,14 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         }
         let r0 = pb.invoke_lower_expr(mut ctx, a0_eid)?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         return Ok((pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ret_cb_ty, r0.0, 1, 0, span), pb))
     }
     if (bname == "builtin.to" || bname == "builtin.lossy_to" || bname == "builtin.truncate" ||
         bname == "builtin.addr" || bname == "ptr.from_addr") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
         let fl = h2c_numeric_flags(ctx, ret_cb_ty)
         return Ok((pb.emit_val(CBPIR_OP_CAST, fl, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
@@ -563,9 +805,13 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let addr_v = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_v) { return Ok((addr_v, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let idx_v = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, idx_v) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, addr_v, idx_v, targ_cb, span)
+        }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?
         let _ = ctx.pool.push_extra(targ_cb)?
@@ -579,12 +825,19 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let addr_v = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, addr_v) { return Ok((addr_v, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let idx_v = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, idx_v) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, addr_v, idx_v, ctx.void_tid, span)
+        }
         let r2 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 2))?
         let val_v = r2.0
         pb = r2.1
+        if h2c_is_unreachable_inst(ctx, pb, val_v) {
+            return h2c_seq2_before_unreachable(mut ctx, pb, addr_v, idx_v, val_v, ctx.void_tid, span)
+        }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?
         let _ = ctx.pool.push_extra(targ_cb)?
@@ -604,8 +857,11 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let mut ai: i64 = 0
         while ai < args_len {
             let ra = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + ai))?
-            arg_vals.push(ra.0)
             pb = ra.1
+            if h2c_is_unreachable_inst(ctx, pb, ra.0) {
+                return h2c_seq_before_unreachable(mut ctx, pb, arg_vals, ra.0, ret_cb_ty, span)
+            }
+            arg_vals.push(ra.0)
             ai += 1
         }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -621,9 +877,13 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let lhs_v = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, lhs_v) { return Ok((lhs_v, pb)) }
         let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
         let rhs_v = r1.0
         pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, rhs_v) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, lhs_v, rhs_v, ctx.void_tid, span)
+        }
         let eq_v = pb.emit_val(CBPIR_OP_EQ, 0, ctx.bool_tid, lhs_v, rhs_v, 0, span)
         let mcid = ctx.pool.intern_const_str("assert_eq failed", ctx.str_tid)?
         let msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
@@ -638,11 +898,15 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         let cond_v = r0.0
         pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, cond_v) { return Ok((cond_v, pb)) }
         let mut msg_v = CBPIR_NONE
         if args_len >= 2 {
             let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
             msg_v = r1.0
             pb = r1.1
+            if h2c_is_unreachable_inst(ctx, pb, msg_v) {
+                return h2c_seq1_before_unreachable(mut ctx, pb, cond_v, msg_v, ctx.void_tid, span)
+            }
         } else {
             let mcid = ctx.pool.intern_const_str("assertion failed", ctx.str_tid)?
             msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
@@ -661,8 +925,11 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     let mut ai: i64 = 0
     while ai < args_len {
         let ra = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + ai))?
-        arg_vals.push(ra.0)
         pb = ra.1
+        if h2c_is_unreachable_inst(ctx, pb, ra.0) {
+            return h2c_seq_before_unreachable(mut ctx, pb, arg_vals, ra.0, ret_cb_ty, span)
+        }
+        arg_vals.push(ra.0)
         ai += 1
     }
     let mut rt_sym = bname

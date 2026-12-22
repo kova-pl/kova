@@ -145,6 +145,29 @@ impl[T] SlotMap[T] {
     }
 
     @no_suspend
+    pub fn reserve_total_observed(
+        mut self,
+        capacity: i64,
+        observer: CollectionObserver,
+    ) -> Result[void, CollectionErrorKind] {
+        if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        if capacity <= self.len() { return Ok(void) }
+        let fresh = capacity - self.len() - self.free.len()
+        if fresh > 4294967296 - self.generations.len() {
+            observer.reject(CollectionResourceOp.CapacityRejected)
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        if fresh > 0 {
+            let slots = self.generations.len() + fresh
+            self.generations.reserve_total_observed(slots, observer)?
+            self.occupied.reserve_total_observed(slots, observer)?
+            self.free.reserve_total_observed(slots, observer)?
+        }
+        self.owners.reserve_total_observed(capacity, observer)?
+        return self.values.reserve_total_observed(capacity, observer)
+    }
+
+    @no_suspend
     pub fn instance_tag(self) -> u64 {
         return self.tag
     }
@@ -202,12 +225,19 @@ impl[T] SlotMap[T] {
         }
     }
 
-    pub fn insert_observed(mut self, move value: T, observer: CollectionObserver) -> Result[SlotKey, CapacityRejected[T]] {
+    pub fn insert_observed(
+        mut self,
+        move value: T,
+        observer: CollectionObserver,
+    ) -> Result[SlotKey, CapacityRejected[T]] {
         if self.free.len() == 0 {
             let index = self.generations.len()
             if index >= 4294967296 {
                 observer.reject(CollectionResourceOp.CapacityRejected)
-                return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
+                return Err(CapacityRejected[T] {
+                    kind: CollectionErrorKind.CapacityExceeded,
+                    value: move value,
+                })
             }
             let target = if index == 0 && self.values.capacity() == 0 { 8 } else { index + 1 }
             self.reserve_fresh_observed(target, observer) catch kind {
@@ -218,7 +248,11 @@ impl[T] SlotMap[T] {
     }
 
     @no_suspend
-    fn reserve_fresh_observed(mut self, target: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    fn reserve_fresh_observed(
+        mut self,
+        target: i64,
+        observer: CollectionObserver,
+    ) -> Result[void, CollectionErrorKind] {
         self.free.reserve_total_observed(target, observer)?
         self.owners.reserve_total_observed(target, observer)?
         self.values.reserve_total_observed(target, observer)?
@@ -234,10 +268,13 @@ impl[T] SlotMap[T] {
     pub fn insert_reserved(mut self, move value: T) -> Result[SlotKey, CapacityRejected[T]] {
         let fresh = self.generations.len()
         if self.len() >= self.values.capacity() || self.len() >= self.owners.capacity() ||
-            (self.free.is_empty() && (fresh >= 4294967296 || fresh >= self.generations.capacity() ||
+        (self.free.is_empty() && (fresh >= 4294967296 || fresh >= self.generations.capacity() ||
             fresh >= self.occupied.capacity() || fresh >= self.free.capacity())) {
-            return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
-        }
+                return Err(CapacityRejected[T] {
+                    kind: CollectionErrorKind.CapacityExceeded,
+                    value: move value,
+                })
+            }
         let slot = self.free.pop() ?? {
             self.generations.push(1)
             self.occupied.push(0)
@@ -250,7 +287,11 @@ impl[T] SlotMap[T] {
         return Ok(key)
     }
 
-    pub fn insert_reserved_observed(mut self, move value: T, observer: CollectionObserver) -> Result[SlotKey, CapacityRejected[T]] {
+    pub fn insert_reserved_observed(
+        mut self,
+        move value: T,
+        observer: CollectionObserver,
+    ) -> Result[SlotKey, CapacityRejected[T]] {
         let outcome = self.insert_reserved(move value)
         if outcome.is_err() { observer.reject(CollectionResourceOp.CapacityRejected) }
         return outcome
@@ -335,7 +376,10 @@ impl[T] SlotMap[T] {
     @no_suspend
     fn remove_live(mut self, index: i64, dense: i64) -> Option[T] {
         let _ = self.owners.swap_remove(dense)
-        if dense < self.owners.len() { self.occupied.index_set(self.owners.index_get(dense), dense + 1) }
+        if dense < self.owners.len() { self.occupied.index_set(
+            self.owners.index_get(dense),
+            dense + 1,
+        ) }
         let _ = self.occupied.set(index, 0)
         if self.bump(index) {
             self.free.push(index)
@@ -354,7 +398,11 @@ impl[T] SlotMap[T] {
     }
 
     @no_suspend
-    pub fn remove_observed(mut self, key: SlotKey, observer: CollectionObserver) -> Result[Option[T], CollectionErrorKind] {
+    pub fn remove_observed(
+        mut self,
+        key: SlotKey,
+        observer: CollectionObserver,
+    ) -> Result[Option[T], CollectionErrorKind] {
         let dense = self.resolve_dense(key)
         if dense < 0 {
             observer.reject(CollectionResourceOp.StaleHandleRejected)
@@ -365,14 +413,24 @@ impl[T] SlotMap[T] {
     }
 
     @no_suspend
-    pub fn replace_observed(mut self, key: SlotKey, move value: T, observer: CollectionObserver) -> Result[T, ReplaceRejected[T]] {
+    pub fn replace_observed(
+        mut self,
+        key: SlotKey,
+        move value: T,
+        observer: CollectionObserver,
+    ) -> Result[T, ReplaceRejected[T]] {
         let outcome = self.replace(key, move value)
         if outcome.is_err() { observer.reject(CollectionResourceOp.StaleHandleRejected) }
         return outcome
     }
 
     @no_suspend
-    pub fn set_observed(mut self, key: SlotKey, move value: T, observer: CollectionObserver) -> bool {
+    pub fn set_observed(
+        mut self,
+        key: SlotKey,
+        move value: T,
+        observer: CollectionObserver,
+    ) -> bool {
         let updated = self.set(key, move value)
         if !updated { observer.reject(CollectionResourceOp.StaleHandleRejected) }
         return updated
@@ -435,7 +493,8 @@ impl[T] SlotMap[T] {
 impl[T] Drop for SlotMap[T] {
     fn drop(move self) -> void {
         let SlotMap { values: move values, generations: move generations, occupied: move occupied,
-            free: move free, owners: move owners, .. } = move self
+            free: move free, owners: move owners,..,
+        } = move self
     }
 }
 
@@ -536,15 +595,38 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
         return self.slots.make_key(builtin.to[i64](key.idx), key.generation)
     }
 
-    pub fn contains(self, key: Handle[Tag]) -> bool { return self.slots.contains(self.scoped_key(key)) }
-    pub fn contains_key(self, key: Handle[Tag]) -> bool { return self.slots.contains_key(self.scoped_key(key)) }
-    pub fn get(self, key: Handle[Tag]) -> Option[[]T] { return self.slots.get(self.scoped_key(key)) }
-    pub fn replace(mut self, key: Handle[Tag], move value: T) -> Result[T, ReplaceRejected[T]] { return self.slots.replace(self.scoped_key(key), move value) }
-    pub fn set(mut self, key: Handle[Tag], move value: T) -> bool { return self.slots.set(self.scoped_key(key), move value) }
-    pub fn remove(mut self, key: Handle[Tag]) -> Option[T] { return self.slots.remove(self.scoped_key(key)) }
+    pub fn contains(
+        self,
+        key: Handle[Tag],
+    ) -> bool { return self.slots.contains(self.scoped_key(key)) }
+    pub fn contains_key(
+        self,
+        key: Handle[Tag],
+    ) -> bool { return self.slots.contains_key(self.scoped_key(key)) }
+    pub fn get(
+        self,
+        key: Handle[Tag],
+    ) -> Option[[]T] { return self.slots.get(self.scoped_key(key)) }
+    pub fn replace(
+        mut self,
+        key: Handle[Tag],
+        move value: T,
+    ) -> Result[
+        T,
+        ReplaceRejected[T],
+    ] { return self.slots.replace(self.scoped_key(key), move value) }
+    pub fn set(
+        mut self,
+        key: Handle[Tag],
+        move value: T,
+    ) -> bool { return self.slots.set(self.scoped_key(key), move value) }
+    pub fn remove(
+        mut self,
+        key: Handle[Tag],
+    ) -> Option[T] { return self.slots.remove(self.scoped_key(key)) }
     pub fn clear(mut self) -> void { self.slots.clear() }
 }
 
 impl[Tag, T] Drop for TaggedSlotMap[Tag, T] {
-    fn drop(move self) -> void { let TaggedSlotMap { slots: move slots, .. } = move self }
+    fn drop(move self) -> void { let TaggedSlotMap { slots: move slots,..} = move self }
 }

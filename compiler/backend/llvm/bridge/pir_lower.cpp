@@ -674,6 +674,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
         llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::ExternalLinkage;
         llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
+        const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+        const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                     package_name == "core" || package_name.starts_with("core.");
         if (defined) {
             if (config_.export_only()) {
                 if (config_.package_object()) {
@@ -690,6 +693,13 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
+            } else if (runtime_package && config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() &&
+                       logical_name != "main" &&
+                       logical_name != "keel_vthread_entry" &&
+                       logical_name != "keel_vthread_entry$sl_init" &&
+                       f.export_sym == CBPIR_NONE) {
+                linkage = llvm::GlobalValue::WeakODRLinkage;
+                vis = llvm::GlobalValue::HiddenVisibility;
             } else if (config_.coff_exe() && logical_name != "main" &&
                        logical_name != "keel_vthread_entry" &&
                        logical_name != "keel_vthread_entry$sl_init" &&
@@ -932,9 +942,11 @@ bool PirLowerer::emit_globals(std::string& err) {
                 llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::InternalLinkage;
                 llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
                 if (config_.has_shard) {
-                    linkage = starts_with(gname, "$vtable.import.")
-                                  ? llvm::GlobalValue::WeakODRLinkage
-                                  : llvm::GlobalValue::ExternalLinkage;
+                    // Canonical vtable names can be encountered in more than
+                    // one package object during bootstrap. Coalesce every
+                    // shard definition by ODR identity instead of requiring a
+                    // single strong owner.
+                    linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
                 auto* gv = new llvm::GlobalVariable(
@@ -1090,7 +1102,13 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
             wrapper = nullptr;
         }
     }
-    const auto exp_linkage = (config_.export_only() && config_.package_object())
+    const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
+    const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
+                                 package_name == "core" || package_name.starts_with("core.");
+    const bool coff_comdat_wrapper = mod_.getTargetTriple().isOSBinFormatCOFF() &&
+        (runtime_package || (config_.export_only() && config_.package_object()));
+    const auto exp_linkage = (coff_comdat_wrapper ||
+                              (config_.export_only() && config_.package_object()))
         ? llvm::GlobalValue::WeakODRLinkage
         : llvm::GlobalValue::ExternalLinkage;
     if (!wrapper) {
@@ -1098,6 +1116,10 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     } else {
         wrapper->setLinkage(exp_linkage);
         wrapper->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    }
+    if (exp_linkage == llvm::GlobalValue::WeakODRLinkage &&
+        !config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO()) {
+        wrapper->setComdat(mod_.getOrInsertComdat(wrapper->getName()));
     }
     apply_c_abi_fn_attrs(wrapper, ret_abi, param_abis);
     if (config_.export_only() && !config_.is_wasm) {
@@ -1259,12 +1281,21 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
     const uint16_t prev_op = fctx.cur_opcode;
     const uint32_t prev_loc = fctx.cur_inst_local;
+    const llvm::DebugLoc prev_dl = builder_.getCurrentDebugLocation();
     fctx.cur_opcode = ins.opcode;
     fctx.cur_inst_local = inst_local;
     struct OpcodeGuard {
-        FnCtx& ctx; uint16_t op; uint32_t loc;
-        ~OpcodeGuard() { ctx.cur_opcode = op; ctx.cur_inst_local = loc; }
-    } op_guard{fctx, prev_op, prev_loc};
+        FnCtx& ctx;
+        llvm::IRBuilder<>& builder;
+        uint16_t op;
+        uint32_t loc;
+        llvm::DebugLoc dl;
+        ~OpcodeGuard() {
+            ctx.cur_opcode = op;
+            ctx.cur_inst_local = loc;
+            builder.SetCurrentDebugLocation(dl);
+        }
+    } op_guard{fctx, builder_, prev_op, prev_loc, prev_dl};
     dwarf_.set_span_location(builder_, fctx.sp, fctx.fn_file_id, *fctx.pod, ins.span_id);
 
     auto record_ssa = [&](const PirVal& v) {
@@ -1391,6 +1422,9 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         CbpirInst bin = ins;
         bin.opcode = bin_op;
         bin.type_id = pl.type_id;
+        if (bin.opcode == CBPIR_OP_ADD && types_.is_text(pl.type_id)) {
+            bin.opcode = CBPIR_OP_STR_CONCAT;
+        }
         PirVal updated{};
         if (!emit_binary(fctx, bin, lhs, rhs, updated, err)) return false;
         auto* st = builder_.CreateAlignedStore(updated.v, pl.ptr, llvm::Align(pl.align));

@@ -1,0 +1,60 @@
+package tests.std_units.obs.obs_purification_test
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.obs.{
+    LogFields, ObsEvent, emit, poll_event, set_log_manual_polling, with_log_fields,
+}
+
+fn with_test_arena(check: fn() -> void) {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) { check() }
+}
+
+@test("poll_event preserves trace anchor correlation fields")
+fn test_poll_event_preserves_anchor() { with_test_arena(assert_poll_event_preserves_anchor) }
+
+fn assert_poll_event_preserves_anchor() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let mut event = ObsEvent.new("anchor.test").with_site(17)
+    event.trace_id_hi = 1234605616436508552
+    event.trace_id_lo = 9833440827789222417
+    event.span_id = 1311768467463790320
+    let receipt = emit(event)
+    assert(receipt.admitted)
+
+    let Some(record) = poll_event() else { assert(false); return }
+    assert(record.name == "anchor.test")
+    assert(record.site_id == 17)
+    assert(record.trace_id_hi == 1234605616436508552)
+    assert(record.trace_id_lo == 9833440827789222417)
+    assert(record.span_id == 1311768467463790320)
+    assert(poll_event().is_none())
+}
+
+@test("emit merges scoped fields without changing the event anchor")
+fn test_emit_scoped_fields() { with_test_arena(assert_emit_scoped_fields) }
+
+fn assert_emit_scoped_fields() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    with_log_fields(LogFields.empty().str("env", "test"), || {
+        let mut event = ObsEvent.new("scoped.test")
+        event.trace_id_hi = 7
+        event.trace_id_lo = 9
+        event.span_id = 11
+        let receipt = emit(event)
+        assert(receipt.admitted)
+    })
+
+    let Some(record) = poll_event() else { assert(false); return }
+    assert((record.fields.get_str("env") ?? "") == "test")
+    assert(record.trace_id_hi == 7)
+    assert(record.trace_id_lo == 9)
+    assert(record.span_id == 11)
+}

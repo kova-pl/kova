@@ -93,20 +93,24 @@ impl UdpSocket {
         if bytes == 0 || bytes > 65535 { return Err(NetErr.FrameTooLarge) }
         // Read a full UDP datagram before applying the caller's bound. This
         // also avoids platform-specific errors on a truncated datagram.
-        let mut data = Bytes.try_with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
+        let mut scratch = Bytes.try_with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
+        defer scratch.drop()
         let count = unsafe { keel_tcp_recv_bytes(
             self.fd,
-            net_bytes_address(data.as_mut_ptr()),
+            net_bytes_address(scratch.as_mut_ptr()),
             65535,
             0,
         ) }
         if count < 0 {
-            data.drop()
             return Err(net_interruption() ?? NetErr.IoFailed)
         }
         let limit = builtin.bitcast[i64](bytes)
-        data.set_len(if count < limit { count } else { limit })
-        return Ok(data)
+        if count > limit {
+            return Err(NetErr.FrameTooLarge)
+        }
+        scratch.set_len(count)
+        let out = scratch.slice_copy(0, count) catch { return Err(NetErr.OutOfMemory) }
+        return Ok(out)
     }
 
     pub fn close(move self) -> void { self.drop() }

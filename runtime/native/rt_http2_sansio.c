@@ -182,6 +182,17 @@ struct keel_h2_session {
 };
 typedef keel_h2_session_t H;
 #define BUDGET (16u * 1024 * 1024)
+#define TX_RECLAIM_THRESHOLD (16u * 1024)
+static void reclaim_tx_buf(H *s) {
+  if (s->tx_buf) {
+    free(s->tx_buf);
+    s->tx_buf = NULL;
+  }
+  s->used -= s->tx_cap;
+  s->tx_cap = 0;
+  s->tx_pos = 0;
+  s->tx_len = 0;
+}
 static block *alloc_block(H *s, int kind, int32_t id, uint32_t detail,
                           size_t len) {
   if (len > BUDGET - sizeof(block) || s->used > BUDGET - sizeof(block) - len)
@@ -301,11 +312,12 @@ void keel_rt_h2_destroy(H *s) {
   while (s->first) {
     block *b = s->first;
     s->first = b->next;
-    free(b);
+    release(s, b);
   }
+  s->last = NULL;
   while (s->pending)
     unlink_body(s, s->pending);
-  free(s->tx_buf);
+  reclaim_tx_buf(s);
   free(s);
 #else
   (void)s;
@@ -393,6 +405,8 @@ int64_t keel_rt_h2_drain_bytes(H *s, uint8_t *out, size_t cap) {
     if (s->tx_pos == s->tx_len) {
       s->tx_pos = 0;
       s->tx_len = 0;
+      if (s->tx_cap > TX_RECLAIM_THRESHOLD)
+        reclaim_tx_buf(s);
     }
     return (int64_t)take;
   }

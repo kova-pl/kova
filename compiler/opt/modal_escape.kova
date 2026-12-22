@@ -65,6 +65,16 @@ impl ModalReport {
     }
 }
 
+struct FieldEdge {
+    dst_slot: i64,
+    src_slot: i64,
+}
+
+struct ValSlotEdge {
+    val_idx: i64,
+    slot: i64,
+}
+
 fn escape_at(op: ModalOp) -> i64 {
     return match op {
         ModalOp.ReturnArenaPtr => MODAL_ESCAPE_RETURN,
@@ -74,12 +84,176 @@ fn escape_at(op: ModalOp) -> i64 {
     }
 }
 
+fn intern_val(
+    val_ids: DomainMap[i64, i64],
+    val_unresolved: DomainVec[bool],
+    val_defined: DomainVec[bool],
+    ssa_val: i64,
+) -> i64 {
+    if let Some(idx) = val_ids.get(ssa_val) {
+        return idx
+    }
+    let idx = val_unresolved.len()
+    let _inserted = val_ids.insert(ssa_val, idx)
+    val_unresolved.push(false)
+    val_defined.push(false)
+    return idx
+}
+
+fn add_val_slot(val_pts: DomainVec[ValSlotEdge], val_idx: i64, slot: i64) -> bool {
+    let mut i = 0
+    while i < val_pts.len() {
+        let pair = val_pts.index_get(i)
+        if pair.val_idx == val_idx && pair.slot == slot {
+            return false
+        }
+        i += 1
+    }
+    val_pts.push(ValSlotEdge { val_idx: val_idx, slot: slot })
+    return true
+}
+
+fn add_field_edge(edges: DomainVec[FieldEdge], dst_slot: i64, src_slot: i64) -> bool {
+    let mut i = 0
+    while i < edges.len() {
+        let edge = edges.index_get(i)
+        if edge.dst_slot == dst_slot && edge.src_slot == src_slot {
+            return false
+        }
+        i += 1
+    }
+    edges.push(FieldEdge { dst_slot: dst_slot, src_slot: src_slot })
+    return true
+}
+
+fn val_has_pts(val_pts: DomainVec[ValSlotEdge], val_idx: i64) -> bool {
+    let mut i = 0
+    while i < val_pts.len() {
+        if val_pts.index_get(i).val_idx == val_idx {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn val_may_be_unresolved(
+    val_ids: DomainMap[i64, i64],
+    val_pts: DomainVec[ValSlotEdge],
+    val_unresolved: DomainVec[bool],
+    ssa_val: i64,
+) -> bool {
+    if ssa_val < 0 {
+        return true
+    }
+    if let Some(idx) = val_ids.get(ssa_val) {
+        return val_unresolved.index_get(idx) || !val_has_pts(val_pts, idx)
+    }
+    return true
+}
+
+fn record_use(
+    allocations: DomainVec[ModalAllocation],
+    slot: i64,
+    inst_idx: i64,
+    suspension: i64,
+    extra_escape: i64,
+    requires_address: bool,
+) {
+    let mut allocation = allocations.index_get(slot)
+    if inst_idx > allocation.last_use {
+        allocation.last_use = inst_idx
+    }
+    allocation.escape_bits = allocation.escape_bits | extra_escape
+    if suspension != allocation.suspension_at_definition {
+        allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_SUSPEND
+    }
+    allocation.requires_address = allocation.requires_address || requires_address
+    let _updated = allocations.set(slot, allocation)
+}
+
+fn record_uses_for_value(
+    allocations: DomainVec[ModalAllocation],
+    val_ids: DomainMap[i64, i64],
+    val_pts: DomainVec[ValSlotEdge],
+    ssa_val: i64,
+    inst_idx: i64,
+    suspension: i64,
+    extra_escape: i64,
+    requires_address: bool,
+) {
+    if ssa_val < 0 {
+        return
+    }
+    if let Some(val_idx) = val_ids.get(ssa_val) {
+        let mut p = 0
+        while p < val_pts.len() {
+            let pair = val_pts.index_get(p)
+            if pair.val_idx == val_idx {
+                record_use(allocations, pair.slot, inst_idx, suspension, extra_escape, requires_address)
+            }
+            p += 1
+        }
+    }
+}
+
+fn propagate_field_edges(
+    allocations: DomainVec[ModalAllocation],
+    edges: DomainVec[FieldEdge],
+) {
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut e = 0
+        while e < edges.len() {
+            let edge = edges.index_get(e)
+            let dst_alloc = allocations.index_get(edge.dst_slot)
+            let mut src_alloc = allocations.index_get(edge.src_slot)
+            let mut updated = false
+
+            let merged_escape = src_alloc.escape_bits | dst_alloc.escape_bits
+            if merged_escape != src_alloc.escape_bits {
+                src_alloc.escape_bits = merged_escape
+                updated = true
+            }
+
+            if dst_alloc.requires_address && !src_alloc.requires_address {
+                src_alloc.requires_address = true
+                updated = true
+            }
+
+            if dst_alloc.last_use > src_alloc.last_use {
+                src_alloc.last_use = dst_alloc.last_use
+                updated = true
+            }
+
+            if updated {
+                let _set = allocations.set(edge.src_slot, src_alloc)
+                changed = true
+            }
+            e += 1
+        }
+    }
+}
+
 // The input is an ordered, single-definition modal HIR trace. A caller with
 // control flow must account for every possible use and suspension in the trace.
 pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
-    let aliases = DomainMap[i64, i64].new()
-    defer aliases.drop()
+    let val_ids = DomainMap[i64, i64].new()
+    defer val_ids.drop()
+    let val_defined = DomainVec[bool].new()
+    defer val_defined.drop()
+    let val_unresolved = DomainVec[bool].new()
+    defer val_unresolved.drop()
+    let val_pts = DomainVec[ValSlotEdge].new()
+    defer val_pts.drop()
+    let slot_unresolved_field = DomainVec[bool].new()
+    defer slot_unresolved_field.drop()
+    let edges = DomainVec[FieldEdge].new()
+    defer edges.drop()
     let allocations = DomainVec[ModalAllocation].new()
+
+    // Pass 1: Collect allocations and intern referenced SSA value IDs.
     let mut suspension = 0
     let mut i = 0
     while i < instructions.len() {
@@ -89,7 +263,7 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
         }
 
         if inst.op == ModalOp.AllocArenaObj {
-            let _inserted = aliases.insert(inst.dst, allocations.len())
+            let slot = allocations.len()
             let invalid_size = inst.byte_size < 0 || inst.byte_size > MODAL_MAX_STACK_BYTES
             allocations.push(ModalAllocation {
                 value: inst.dst, definition: i, last_use: i,
@@ -97,43 +271,296 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
                 lowering: ModalLowering.KeepHeapArena,
                 suspension_at_definition: suspension,
             })
-        } else if inst.src >= 0 && inst.op != ModalOp.ReturnScalar && inst.op != ModalOp.SuspendPoint {
-            if let Some(slot) = aliases.get(inst.src) {
-                let mut allocation = allocations.index_get(slot)
-                allocation.last_use = i
-                allocation.escape_bits = allocation.escape_bits | escape_at(inst.op)
-                if suspension != allocation.suspension_at_definition {
-                    allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_SUSPEND
-                }
-                allocation.requires_address = allocation.requires_address || inst.requires_address
-                let _updated = allocations.set(slot, allocation)
-                if inst.op == ModalOp.AliasCopy {
-                    let _inserted = aliases.insert(inst.dst, slot)
-                }
+            slot_unresolved_field.push(false)
+            if inst.dst >= 0 {
+                let v = intern_val(val_ids, val_unresolved, val_defined, inst.dst)
+                let _d = val_defined.set(v, true)
+                let _a = add_val_slot(val_pts, v, slot)
+            }
+        } else if inst.op == ModalOp.AliasCopy || inst.op == ModalOp.FieldLoad {
+            if inst.dst >= 0 {
+                let v = intern_val(val_ids, val_unresolved, val_defined, inst.dst)
+                let _d = val_defined.set(v, true)
+            }
+            if inst.src >= 0 {
+                let _s = intern_val(val_ids, val_unresolved, val_defined, inst.src)
+            }
+        } else if inst.op == ModalOp.FieldStore {
+            if inst.dst >= 0 {
+                let _d = intern_val(val_ids, val_unresolved, val_defined, inst.dst)
+            }
+            if inst.src >= 0 {
+                let _s = intern_val(val_ids, val_unresolved, val_defined, inst.src)
+            }
+        } else if inst.op != ModalOp.ReturnScalar && inst.op != ModalOp.SuspendPoint {
+            if inst.src >= 0 {
+                let _s = intern_val(val_ids, val_unresolved, val_defined, inst.src)
             }
         }
         i += 1
     }
 
+    // Any SSA value ID not defined by AllocArenaObj / AliasCopy / FieldLoad is an external input.
+    i = 0
+    while i < val_defined.len() {
+        if !val_defined.index_get(i) {
+            let _u = val_unresolved.set(i, true)
+        }
+        i += 1
+    }
+
+    // Pass 2a: Monotonic points-to and field-edge fixed point across the full trace.
+    let mut pts_changed = true
+    while pts_changed {
+        pts_changed = false
+        i = 0
+        while i < instructions.len() {
+            let inst = instructions.index_get(i)
+            if inst.op == ModalOp.AliasCopy && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    if inst.src < 0 {
+                        if !val_unresolved.index_get(dst_v) {
+                            let _u = val_unresolved.set(dst_v, true)
+                            pts_changed = true
+                        }
+                    } else if let Some(src_v) = val_ids.get(inst.src) {
+                        let pts_len = val_pts.len()
+                        let mut p = 0
+                        while p < pts_len {
+                            let pair = val_pts.index_get(p)
+                            if pair.val_idx == src_v {
+                                if add_val_slot(val_pts, dst_v, pair.slot) {
+                                    pts_changed = true
+                                }
+                            }
+                            p += 1
+                        }
+                        if val_unresolved.index_get(src_v) && !val_unresolved.index_get(dst_v) {
+                            let _u = val_unresolved.set(dst_v, true)
+                            pts_changed = true
+                        }
+                    }
+                }
+            } else if inst.op == ModalOp.FieldStore && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    let src_unres = if inst.src < 0 {
+                        true
+                    } else if let Some(src_v) = val_ids.get(inst.src) {
+                        val_unresolved.index_get(src_v)
+                    } else {
+                        true
+                    }
+                    let pts_len = val_pts.len()
+                    let mut p = 0
+                    while p < pts_len {
+                        let d_pair = val_pts.index_get(p)
+                        if d_pair.val_idx == dst_v {
+                            let d_slot = d_pair.slot
+                            if inst.src >= 0 {
+                                if let Some(src_v) = val_ids.get(inst.src) {
+                                    let mut q = 0
+                                    while q < pts_len {
+                                        let s_pair = val_pts.index_get(q)
+                                        if s_pair.val_idx == src_v {
+                                            // Preserve self-edges (d_slot == s_pair.slot) so FieldLoad resolves them.
+                                            if add_field_edge(edges, d_slot, s_pair.slot) {
+                                                pts_changed = true
+                                            }
+                                        }
+                                        q += 1
+                                    }
+                                }
+                            }
+                            if src_unres && !slot_unresolved_field.index_get(d_slot) {
+                                let _u = slot_unresolved_field.set(d_slot, true)
+                                pts_changed = true
+                            }
+                        }
+                        p += 1
+                    }
+                }
+            } else if inst.op == ModalOp.FieldLoad && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    if inst.src < 0 {
+                        if !val_unresolved.index_get(dst_v) {
+                            let _u = val_unresolved.set(dst_v, true)
+                            pts_changed = true
+                        }
+                    } else if let Some(src_v) = val_ids.get(inst.src) {
+                        if val_unresolved.index_get(src_v) && !val_unresolved.index_get(dst_v) {
+                            let _u = val_unresolved.set(dst_v, true)
+                            pts_changed = true
+                        }
+                        let pts_len = val_pts.len()
+                        let edges_len = edges.len()
+                        let mut p = 0
+                        while p < pts_len {
+                            let d_pair = val_pts.index_get(p)
+                            if d_pair.val_idx == src_v {
+                                let d_slot = d_pair.slot
+                                let mut e = 0
+                                while e < edges_len {
+                                    let edge = edges.index_get(e)
+                                    if edge.dst_slot == d_slot {
+                                        if add_val_slot(val_pts, dst_v, edge.src_slot) {
+                                            pts_changed = true
+                                        }
+                                    }
+                                    e += 1
+                                }
+                                if slot_unresolved_field.index_get(d_slot) && !val_unresolved.index_get(dst_v) {
+                                    let _u = val_unresolved.set(dst_v, true)
+                                    pts_changed = true
+                                }
+                            }
+                            p += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Pass 2b: Propagate unresolved status from empty converged points-to sets.
+    let mut unres_changed = true
+    while unres_changed {
+        unres_changed = false
+        i = 0
+        while i < instructions.len() {
+            let inst = instructions.index_get(i)
+            if inst.op == ModalOp.AliasCopy && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    if inst.src >= 0 {
+                        if let Some(src_v) = val_ids.get(inst.src) {
+                            if val_unresolved.index_get(src_v) && !val_unresolved.index_get(dst_v) {
+                                let _u = val_unresolved.set(dst_v, true)
+                                unres_changed = true
+                            }
+                        }
+                    }
+                }
+            } else if inst.op == ModalOp.FieldStore && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    if val_may_be_unresolved(val_ids, val_pts, val_unresolved, inst.src) {
+                        let mut p = 0
+                        while p < val_pts.len() {
+                            let d_pair = val_pts.index_get(p)
+                            if d_pair.val_idx == dst_v && !slot_unresolved_field.index_get(d_pair.slot) {
+                                let _u = slot_unresolved_field.set(d_pair.slot, true)
+                                unres_changed = true
+                            }
+                            p += 1
+                        }
+                    }
+                }
+            } else if inst.op == ModalOp.FieldLoad && inst.dst >= 0 {
+                if let Some(dst_v) = val_ids.get(inst.dst) {
+                    if val_may_be_unresolved(val_ids, val_pts, val_unresolved, inst.src) {
+                        if !val_unresolved.index_get(dst_v) {
+                            let _u = val_unresolved.set(dst_v, true)
+                            unres_changed = true
+                        }
+                    } else if let Some(src_v) = val_ids.get(inst.src) {
+                        let mut p = 0
+                        while p < val_pts.len() {
+                            let d_pair = val_pts.index_get(p)
+                            if d_pair.val_idx == src_v && slot_unresolved_field.index_get(d_pair.slot) {
+                                if !val_unresolved.index_get(dst_v) {
+                                    let _u = val_unresolved.set(dst_v, true)
+                                    unres_changed = true
+                                }
+                            }
+                            p += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Pass 3: Ordered trace scan to record uses, suspensions, address requirements, and escapes.
+    suspension = 0
+    i = 0
+    while i < instructions.len() {
+        let inst = instructions.index_get(i)
+        if inst.op == ModalOp.SuspendPoint || inst.op == ModalOp.CallMaySuspend {
+            suspension += 1
+        }
+
+        if inst.op == ModalOp.AllocArenaObj {
+            // Already recorded in Pass 1.
+        } else if inst.op == ModalOp.FieldStore {
+            if inst.dst >= 0 {
+                let dst_unres = val_may_be_unresolved(val_ids, val_pts, val_unresolved, inst.dst)
+                let src_unres = val_may_be_unresolved(val_ids, val_pts, val_unresolved, inst.src)
+                let dst_extra = if src_unres { MODAL_ESCAPE_OPAQUE } else { 0 }
+                record_uses_for_value(
+                    allocations, val_ids, val_pts, inst.dst, i, suspension, dst_extra, inst.requires_address,
+                )
+                if inst.src >= 0 {
+                    let src_extra = if dst_unres { MODAL_ESCAPE_OUTER } else { 0 }
+                    record_uses_for_value(
+                        allocations, val_ids, val_pts, inst.src, i, suspension, src_extra, inst.requires_address,
+                    )
+                }
+            } else if inst.src >= 0 {
+                // Single-operand scalar field store on inst.src (dst == -1).
+                record_uses_for_value(
+                    allocations, val_ids, val_pts, inst.src, i, suspension, 0, inst.requires_address,
+                )
+            }
+        } else if inst.src >= 0 && inst.op != ModalOp.ReturnScalar && inst.op != ModalOp.SuspendPoint {
+            record_uses_for_value(
+                allocations, val_ids, val_pts, inst.src, i, suspension, escape_at(inst.op), inst.requires_address,
+            )
+        }
+        i += 1
+    }
+
+    // Pass 4: Fixed-point propagation across FieldStore points-to edges (dst -> src).
+    propagate_field_edges(allocations, edges)
+
+    // Pass 5: Lowering selection with cumulative function-level stack budget and cascading fallback.
     let mut scalarized = 0
     let mut stack = 0
     let mut heap = 0
-    i = 0
-    while i < allocations.len() {
-        let mut allocation = allocations.index_get(i)
-        let definition = instructions.index_get(allocation.definition)
-        if allocation.escape_bits != 0 {
-            heap += 1
-        } else if definition.fixed_scalar_fields && definition.byte_size <= MODAL_MAX_SSA_BYTES &&
-                  !allocation.requires_address {
-            allocation.lowering = ModalLowering.ScalarizeToSsa
-            scalarized += 1
-        } else {
-            allocation.lowering = ModalLowering.PromoteToStackAlloca
-            stack += 1
+    let mut budget_settled = false
+    while !budget_settled {
+        budget_settled = true
+        scalarized = 0
+        stack = 0
+        heap = 0
+        let mut stack_bytes = 0
+        i = 0
+        while i < allocations.len() {
+            let mut allocation = allocations.index_get(i)
+            let definition = instructions.index_get(allocation.definition)
+            if allocation.escape_bits != 0 {
+                allocation.lowering = ModalLowering.KeepHeapArena
+                heap += 1
+                let _updated = allocations.set(i, allocation)
+            } else if definition.fixed_scalar_fields && definition.byte_size <= MODAL_MAX_SSA_BYTES &&
+                      !allocation.requires_address {
+                allocation.lowering = ModalLowering.ScalarizeToSsa
+                scalarized += 1
+                let _updated = allocations.set(i, allocation)
+            } else if stack_bytes + definition.byte_size <= MODAL_MAX_STACK_BYTES {
+                allocation.lowering = ModalLowering.PromoteToStackAlloca
+                stack_bytes += definition.byte_size
+                stack += 1
+                let _updated = allocations.set(i, allocation)
+            } else {
+                allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_STACK_BUDGET
+                allocation.lowering = ModalLowering.KeepHeapArena
+                let _updated = allocations.set(i, allocation)
+                propagate_field_edges(allocations, edges)
+                budget_settled = false
+                break
+            }
+            i += 1
         }
-        let _updated = allocations.set(i, allocation)
-        i += 1
     }
 
     return ModalReport {

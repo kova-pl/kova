@@ -134,6 +134,7 @@ typedef struct keel_isolation_frame {
     struct keel_isolation_frame* prev;
     keel_cleanup_node_t cleanup_mark;
     keel_chunk_mgr_t* mem_mgr;
+    uintptr_t mem_ledger;
     keel_cancel_shield_state_t shield;
     keel_trap_handler_fn on_trap;
     keel_trap_decide_fn decide;
@@ -271,10 +272,16 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
 const char* keel_rt_last_trap_message(void) { return current_isolation_state()->last_trap; }
 
 static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
+    const char* text = msg ? msg : "unknown trap";
     size_t size = 0;
-    while (size + 1 < sizeof(state->last_trap) && msg[size]) ++size;
-    memmove(state->last_trap, msg, size);
+    while (size + 1 < sizeof(state->last_trap) && text[size]) ++size;
+    memmove(state->last_trap, text, size);
     state->last_trap[size] = '\0';
+}
+
+void keel_trap_info_clear(keel_isolation_state_t* state) {
+    if (!state) return;
+    state->last_trap[0] = '\0';
 }
 
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
@@ -297,6 +304,7 @@ static bool isolate_call(keel_isolated_fn fn, void* arg, keel_trap_handler_fn le
     keel_isolation_frame_t frame;
     frame.prev = state->isolation_top;
     frame.mem_mgr = keel_current_frame()->mem_mgr;
+    frame.mem_ledger = keel_current_frame()->mem_ledger;
     frame.shield = keel_task_shield_state();
     frame.on_trap = legacy;
     frame.decide = decide;
@@ -451,40 +459,29 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
     return info->holding_shared_lock ? KEEL_TRAP_DECISION_POISON_AND_ABORT : decision;
 }
 
-void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
-    const char* text = msg ? msg : "unknown trap";
+static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
     if (state->in_trap_handler || state->unwinding_trap) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested())
-            capture_trap_summary(&summary, kind, keel_current_frame()->shared_write_lock_depth > 0);
+            capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
 #endif
-        fatal_trap(trap_kind_name(kind), text, NULL, default_domain_id(), 0, &summary);
+        fatal_trap(trap_kind_name(info.kind), info.message, NULL, default_domain_id(), 0, &summary);
     }
 
     const keel_context_frame_t* context = keel_current_frame();
     uint64_t domain_id = context->domain ? context->domain->domain_id : default_domain_id();
     uint64_t task_id = (uintptr_t)keel_carrier_bound();
-    keel_trap_info_t info = {
-        .kind = kind, .message = text,
-        .holding_shared_lock = context->shared_write_lock_depth > 0,
-    };
-#if defined(__GNUC__) || defined(__clang__)
-    keel_trap_capture_pcs(&info, (uintptr_t)__builtin_frame_address(0),
-                          (uintptr_t)__builtin_return_address(0));
-#elif defined(_MSC_VER)
-    keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
-#endif
     /* Policy may replace storage backing text. Save recovery data first,
        while still passing the full, untruncated message to the policy. */
-    remember_trap_message(state, text);
+    remember_trap_message(state, info.message);
     keel_trap_decision_t decision = decide_trap(state, &info);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     if (!recover && keel_debug_crash_output_requested())
-        capture_trap_summary(&summary, kind, info.holding_shared_lock);
+        capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
 #endif
     info.message = state->last_trap;
 
@@ -500,6 +497,7 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     state->unwinding_trap = false;
     if (recover) {
         keel_current_frame()->mem_mgr = target->mem_mgr;
+        keel_current_frame()->mem_ledger = target->mem_ledger;
         keel_task_restore_shield(target->shield);
         if (target->trap_out) *target->trap_out = info;
         if (target->unwind) {
@@ -515,7 +513,27 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #endif
         keel_trap_restore_regs(&target->regs);
     }
-    fatal_trap(trap_kind_name(kind), info.message, &info, domain_id, task_id, &summary);
+    fatal_trap(trap_kind_name(info.kind), info.message, &info, domain_id, task_id, &summary);
+}
+
+void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
+    keel_trap_info_t info = {
+        .kind = kind,
+        .message = msg ? msg : "unknown trap",
+        .holding_shared_lock = keel_current_frame()->shared_write_lock_depth > 0,
+    };
+#if defined(__GNUC__) || defined(__clang__)
+    keel_trap_capture_pcs(&info, (uintptr_t)__builtin_frame_address(0),
+                          (uintptr_t)__builtin_return_address(0));
+#elif defined(_MSC_VER)
+    keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
+#endif
+    raise_trap_info(info);
+}
+
+void keel_trap_rethrow(const keel_trap_info_t* info) {
+    if (!info) keel_rt_fatal_trap("missing trap info for rethrow");
+    raise_trap_info(*info);
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }

@@ -36,6 +36,7 @@
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
 #include <inttypes.h>
@@ -45,8 +46,6 @@
 #include <string.h>
 
 #if !defined(_WIN32)
-#include "keel/runtime/rt_internal.h"
-
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
@@ -534,6 +533,496 @@ static void test_scheduler_destroy_drains_ready_and_timer_tasks(void) {
             "destroying ready and timer tasks must restore the global active counter");
     require(after.frame_bytes_live == before.frame_bytes_live,
             "destroying ready and timer tasks must release their frame slabs");
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    keel_cancel_state_t* token;
+    int64_t ns;
+    bool release_on_destroy;
+    bool pin_on_arm;
+    keel_reactor_timer_t* timer;
+    keel_atomic_i64_t* armed;
+    keel_atomic_i64_t* destroyed;
+} immediate_destroy_sleep_coro;
+
+static void immediate_destroy_sleep_resume(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    if (task->pin_on_arm && task->timer == NULL) {
+        keel_sl_pin_current();
+    }
+    const int32_t status = task->timer
+        ? keel_sl_reactor_sleep_poll(&task->timer)
+        : keel_sl_reactor_sleep_arm((intptr_t)task->reactor, task->ns,
+                                    (intptr_t)task->token, &task->timer);
+    if (status == KEEL_SL_PENDING) {
+        if (task->armed != NULL) {
+            keel_atomic_i64_fetch_add(task->armed, 1, KEEL_MEM_RELEASE);
+        }
+        return;
+    }
+    task->resume = NULL;
+}
+
+static void immediate_destroy_sleep_destroy(void* handle) {
+    immediate_destroy_sleep_coro* task = handle;
+    if (task->release_on_destroy) {
+        require(task->timer == NULL,
+                "scheduler destroy must clear pending reactor timer slot before coro destroy");
+        keel_reactor_timer_release(task->timer);
+    }
+    keel_atomic_i64_fetch_add(task->destroyed, 1, KEEL_MEM_RELEASE);
+    free(task);
+}
+
+static immediate_destroy_sleep_coro* make_immediate_destroy_sleep_coro(
+    keel_reactor_t* reactor, keel_cancel_state_t* token, int64_t ns,
+    bool release_on_destroy, bool pin_on_arm, keel_atomic_i64_t* armed,
+    keel_atomic_i64_t* destroyed) {
+    immediate_destroy_sleep_coro* task = malloc(sizeof(*task));
+    require(task != NULL, "immediate destroy sleep coroutine allocation failed");
+    *task = (immediate_destroy_sleep_coro){
+        immediate_destroy_sleep_resume,
+        immediate_destroy_sleep_destroy,
+        reactor,
+        token,
+        ns,
+        release_on_destroy,
+        pin_on_arm,
+        NULL,
+        armed,
+        destroyed,
+    };
+    return task;
+}
+
+static void test_scheduler_destroy_drains_reactor_sleep_immediately(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    for (int iter = 0; iter < 64; ++iter) {
+        keel_cancel_state_t token;
+        keel_cancel_init(&token, NULL, 0);
+        keel_atomic_i64_t armed = {0};
+        keel_atomic_i64_t destroyed = {0};
+
+        /* Local scheduler: park both no-release and release-in-destroy coroutines,
+         * then destroy the scheduler immediately before reactor cancellation. */
+        keel_sl_sched_t* local = keel_sl_sched_create_local(0);
+        require(local != NULL, "local scheduler creation failed");
+        immediate_destroy_sleep_coro* t0 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), false, false, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t1 = make_immediate_destroy_sleep_coro(
+            reactor, &token, INT64_C(5000000000), true, true, &armed, &destroyed);
+        immediate_destroy_sleep_coro* t2 = make_immediate_destroy_sleep_coro(
+            reactor, NULL, INT64_C(100000), false, false, &armed, &destroyed);
+        require(keel_sl_sched_spawn(local, coro_entry, t0) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t1) == KEEL_SPAWN_OK &&
+                    keel_sl_sched_spawn(local, coro_entry, t2) == KEEL_SPAWN_OK,
+                "local immediate-destroy sleep spawn failed");
+        /* Step just enough for all three tasks to arm their reactor sleeps, then
+         * destroy immediately while timers are pending or racing completion. */
+        for (int step = 0; step < 3; ++step) {
+            (void)kova_sl_local_step(local);
+        }
+        keel_sl_sched_destroy(local);
+        keel_cancel_trigger(&token);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 3,
+                "local immediate destroy must destroy all started sleepers");
+
+        /* Multi-worker scheduler: race immediate destroy against short & long
+         * reactor sleeps, covering both pinned (worker retirement) and unpinned tasks. */
+        keel_cancel_state_t mt_token;
+        keel_cancel_init(&mt_token, NULL, 0);
+        keel_atomic_i64_t mt_armed = {0};
+        keel_atomic_i64_t mt_destroyed[4] = {{0}, {0}, {0}, {0}};
+        immediate_destroy_sleep_coro* mt_tasks[4] = {NULL, NULL, NULL, NULL};
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+        require(sched != NULL, "multi-worker scheduler creation failed");
+        for (int j = 0; j < 4; ++j) {
+            const int64_t ns = (j % 2 == 0) ? INT64_C(1) : INT64_C(5000000000);
+            const bool release_in_destroy = (j >= 2);
+            const bool pin_on_arm = (((j + iter) & 1) == 1);
+            mt_tasks[j] = make_immediate_destroy_sleep_coro(
+                reactor, (j % 2 == 1) ? &mt_token : NULL, ns, release_in_destroy,
+                pin_on_arm, &mt_armed, &mt_destroyed[j]);
+            require(keel_sl_sched_spawn(sched, coro_entry, mt_tasks[j]) == KEEL_SPAWN_OK,
+                    "multi-worker immediate-destroy sleep spawn failed");
+        }
+        if ((iter & 1) == 1) {
+            const uint64_t spin_limit = keel_monotonic_now_ns() + UINT64_C(5000000);
+            while (keel_atomic_i64_load(&mt_armed, KEEL_MEM_ACQUIRE) < 2 &&
+                   keel_monotonic_now_ns() < spin_limit) {
+                /* Wait briefly so workers arm sleeps before destroy. */
+            }
+        }
+        keel_sl_sched_destroy(sched);
+        keel_cancel_trigger(&mt_token);
+        for (int j = 0; j < 4; ++j) {
+            const int64_t count = keel_atomic_i64_load(&mt_destroyed[j], KEEL_MEM_ACQUIRE);
+            require(count == 0 || count == 1,
+                    "multi-worker task destroyed unexpected count: %" PRId64, count);
+            if (count == 0) free(mt_tasks[j]);
+        }
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "immediate reactor-sleep destroy must restore the global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "immediate reactor-sleep destroy must release all frame slabs");
+}
+
+typedef enum {
+    MANUAL_RELEASE_FINISH = 0,
+    MANUAL_RELEASE_THEN_PARK_DESTROY = 1,
+    MANUAL_RELEASE_REARM_SAME_SLOT = 2,
+    OVERWRITE_PENDING_SAME_SLOT = 3,
+} manual_release_mode_t;
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    manual_release_mode_t mode;
+    int step;
+    keel_reactor_timer_t* timer;
+    keel_reactor_timer_t* backup_timer;
+    int32_t final_status;
+    int* destroyed;
+} manual_release_coro;
+
+static void manual_release_coro_resume(void* handle) {
+    manual_release_coro* task = handle;
+    if (task->step == 0) {
+        const int32_t st = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, INT64_C(5000000000), 0, &task->timer);
+        require(st == KEEL_SL_PENDING && task->timer != NULL,
+                "initial long reactor sleep must arm");
+        task->step = 1;
+        /* Yield so we resume immediately while the timer is still pending. */
+        require(keel_sl_yield_arm() == KEEL_SL_PENDING, "yield arm must pend");
+        return;
+    }
+    if (task->step == 1) {
+        if (task->mode == MANUAL_RELEASE_FINISH) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            task->final_status = KEEL_IO_OK;
+            task->resume = NULL;
+            return;
+        }
+        if (task->mode == MANUAL_RELEASE_THEN_PARK_DESTROY) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            const int32_t st = keel_sl_reactor_sleep_arm(
+                (intptr_t)task->reactor, INT64_C(5000000000), 0, &task->backup_timer);
+            require(st == KEEL_SL_PENDING && task->backup_timer != NULL,
+                    "backup long reactor sleep must arm");
+            task->step = 2;
+            return;
+        }
+        if (task->mode == MANUAL_RELEASE_REARM_SAME_SLOT) {
+            keel_reactor_timer_release(task->timer);
+            task->timer = NULL;
+            require(keel_sl_reactor_sleep_arm((intptr_t)task->reactor, -1, 0, &task->timer) ==
+                        KEEL_IO_OTHER &&
+                        task->timer == NULL,
+                    "re-arm with negative ns after manual release must fail cleanly");
+            const int32_t st = keel_sl_reactor_sleep_arm(
+                (intptr_t)task->reactor, INT64_C(1000000), 0, &task->timer);
+            if (st == KEEL_SL_PENDING) {
+                task->step = 2;
+                return;
+            }
+            task->final_status = st;
+            task->resume = NULL;
+            return;
+        }
+        /* OVERWRITE_PENDING_SAME_SLOT: re-arm the same slot without manual release. */
+        require(keel_sl_reactor_sleep_arm((intptr_t)task->reactor, -1, 0, &task->timer) ==
+                    KEEL_IO_OTHER &&
+                    task->timer == NULL,
+                "negative re-arm on pending slot must drain old timer and clear slot");
+        const int32_t st = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, INT64_C(1000000), 0, &task->timer);
+        if (st == KEEL_SL_PENDING) {
+            task->step = 2;
+            return;
+        }
+        task->final_status = st;
+        task->resume = NULL;
+        return;
+    }
+    const int32_t st = keel_sl_reactor_sleep_poll(&task->timer);
+    if (st == KEEL_SL_PENDING) return;
+    task->final_status = st;
+    task->resume = NULL;
+}
+
+static void manual_release_coro_destroy(void* handle) {
+    manual_release_coro* task = handle;
+    require(task->timer == NULL && task->backup_timer == NULL,
+            "manual release coro must have cleared timer slots before destroy");
+    if (task->mode != MANUAL_RELEASE_THEN_PARK_DESTROY) {
+        require(task->final_status == KEEL_IO_OK,
+                "manual release coro expected KEEL_IO_OK, got %" PRId32, task->final_status);
+    }
+    ++*task->destroyed;
+    free(task);
+}
+
+static void test_reactor_sleep_manual_release_single_owner(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    /* 1. Manual release + normal finish, re-arm same slot, and overwrite pending slot. */
+    const manual_release_mode_t finish_modes[3] = {
+        MANUAL_RELEASE_FINISH,
+        MANUAL_RELEASE_REARM_SAME_SLOT,
+        OVERWRITE_PENDING_SAME_SLOT,
+    };
+    for (int i = 0; i < 3; ++i) {
+        int destroyed = 0;
+        manual_release_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "manual release coro alloc failed");
+        *task = (manual_release_coro){
+            manual_release_coro_resume, manual_release_coro_destroy, reactor,
+            finish_modes[i], 0, NULL, NULL, -1, &destroyed};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(sched != NULL, "local scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "manual release task spawn failed");
+        const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(2000000000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+                "manual release task must complete cleanly");
+        keel_sl_sched_destroy(sched);
+        require(destroyed == 1, "manual release task must be destroyed once");
+    }
+
+    /* 2. Manual release of first timer, then park on second timer and immediate destroy. */
+    {
+        int destroyed = 0;
+        manual_release_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "manual release park-destroy coro alloc failed");
+        *task = (manual_release_coro){
+            manual_release_coro_resume, manual_release_coro_destroy, reactor,
+            MANUAL_RELEASE_THEN_PARK_DESTROY, 0, NULL, NULL, -1, &destroyed};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+        require(sched != NULL, "local scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "manual release park-destroy task spawn failed");
+        require(kova_sl_local_step(sched) == 1, "step 1 arm+yield");
+        require(kova_sl_local_step(sched) == 1, "step 2 manual release + park backup");
+        keel_sl_sched_destroy(sched);
+        require(destroyed == 1, "park-destroy task must be destroyed once");
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "manual release tests must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "manual release tests must release all frame slabs");
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    int64_t ns1;
+    int64_t ns2;
+    bool pin_on_arm;
+    bool yield_after_both;
+    bool yielded;
+    bool armed_both;
+    bool done1;
+    bool done2;
+    int32_t status1;
+    int32_t status2;
+    int resumes;
+    keel_reactor_timer_t* timer1;
+    keel_reactor_timer_t* timer2;
+    keel_atomic_i64_t* armed_counter;
+    keel_atomic_i64_t* destroyed;
+} dual_timer_coro;
+
+static void dual_timer_coro_resume(void* handle) {
+    dual_timer_coro* task = handle;
+    ++task->resumes;
+    if (!task->armed_both) {
+        if (task->pin_on_arm) {
+            keel_sl_pin_current();
+        }
+        const int32_t s1 = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, task->ns1, 0, &task->timer1);
+        if (s1 != KEEL_SL_PENDING) {
+            task->done1 = true;
+            task->status1 = s1;
+        }
+        const int32_t s2 = keel_sl_reactor_sleep_arm(
+            (intptr_t)task->reactor, task->ns2, 0, &task->timer2);
+        if (s2 != KEEL_SL_PENDING) {
+            task->done2 = true;
+            task->status2 = s2;
+        }
+        task->armed_both = true;
+        if (task->armed_counter != NULL) {
+            keel_atomic_i64_fetch_add(task->armed_counter, 1, KEEL_MEM_RELEASE);
+        }
+        if (!task->done1 || !task->done2) {
+            return;
+        }
+    }
+    if (!task->done1) {
+        const int32_t s1 = keel_sl_reactor_sleep_poll(&task->timer1);
+        require(s1 != KEEL_IO_OTHER,
+                "first timer slot must not be clobbered by second timer arm");
+        if (s1 != KEEL_SL_PENDING) {
+            task->done1 = true;
+            task->status1 = s1;
+        }
+    }
+    if (!task->done2) {
+        const int32_t s2 = keel_sl_reactor_sleep_poll(&task->timer2);
+        require(s2 != KEEL_IO_OTHER,
+                "second timer slot must remain valid during concurrent sleep");
+        if (s2 != KEEL_SL_PENDING) {
+            task->done2 = true;
+            task->status2 = s2;
+        }
+    }
+    if (!task->done1 || !task->done2) {
+        return;
+    }
+    if (task->yield_after_both && !task->yielded) {
+        task->yielded = true;
+        require(keel_sl_yield_arm() == KEEL_SL_PENDING, "post-dual yield must pend");
+        return;
+    }
+    task->resume = NULL;
+}
+
+static void dual_timer_coro_destroy(void* handle) {
+    dual_timer_coro* task = handle;
+    require(task->timer1 == NULL && task->timer2 == NULL,
+            "dual timer coro must have both timer slots cleared before destroy");
+    if (task->yield_after_both) {
+        require(task->done1 && task->done2, "dual timer coro did not complete both timers");
+        require(task->status1 == KEEL_IO_OK && task->status2 == KEEL_IO_OK,
+                "dual timer coro expected KEEL_IO_OK for both slots, got %" PRId32 "/%" PRId32,
+                task->status1, task->status2);
+        require(task->yielded, "dual timer coro did not complete post-timer yield");
+        require(task->resumes < 64,
+                "dual timer coro busy-spun instead of parking: %d resumes", task->resumes);
+    }
+    keel_atomic_i64_fetch_add(task->destroyed, 1, KEEL_MEM_RELEASE);
+    free(task);
+}
+
+static void test_reactor_sleep_multiple_slots_same_task(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+
+    /* 1. Single task arms two concurrent timers (short + longer), polls both to KEEL_IO_OK
+     *    without busy-spinning, and verifies post-completion yield works cleanly. */
+    for (int mode = 0; mode < 2; ++mode) {
+        keel_atomic_i64_t destroyed = {0};
+        dual_timer_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "dual timer coro alloc failed");
+        *task = (dual_timer_coro){
+            dual_timer_coro_resume,
+            dual_timer_coro_destroy,
+            reactor,
+            INT64_C(2000000),
+            (mode == 0) ? INT64_C(15000000) : INT64_C(2000000),
+            (mode == 1),
+            true,
+            false,
+            false,
+            false,
+            false,
+            -1,
+            -1,
+            0,
+            NULL,
+            NULL,
+            NULL,
+            &destroyed,
+        };
+        keel_sl_sched_t* sched = (mode == 0)
+            ? keel_sl_sched_create_local(0)
+            : keel_sl_sched_create(2, 0);
+        require(sched != NULL, "dual timer scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "dual timer spawn failed");
+        const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(2000000000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+                "dual timer task must complete within deadline");
+        keel_sl_sched_destroy(sched);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "dual timer task must be destroyed once");
+    }
+
+    /* 2. Immediate scheduler destroy while both timer slots are pending (local + multi-worker). */
+    for (int iter = 0; iter < 16; ++iter) {
+        const bool multi = ((iter & 1) == 1);
+        keel_atomic_i64_t armed = {0};
+        keel_atomic_i64_t destroyed = {0};
+        dual_timer_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "dual timer immediate-destroy alloc failed");
+        *task = (dual_timer_coro){
+            dual_timer_coro_resume,
+            dual_timer_coro_destroy,
+            reactor,
+            INT64_C(5000000000),
+            INT64_C(5000000000),
+            multi,
+            false,
+            false,
+            false,
+            false,
+            false,
+            -1,
+            -1,
+            0,
+            NULL,
+            NULL,
+            &armed,
+            &destroyed,
+        };
+        keel_sl_sched_t* sched = multi
+            ? keel_sl_sched_create(2, 0)
+            : keel_sl_sched_create_local(0);
+        require(sched != NULL, "dual timer destroy scheduler creation failed");
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "dual timer destroy spawn failed");
+        if (!multi) {
+            require(kova_sl_local_step(sched) == 1, "local step dual timer arm");
+        } else {
+            const uint64_t spin_limit = keel_monotonic_now_ns() + UINT64_C(5000000);
+            while (keel_atomic_i64_load(&armed, KEEL_MEM_ACQUIRE) < 1 &&
+                   keel_monotonic_now_ns() < spin_limit) {
+            }
+        }
+        keel_sl_sched_destroy(sched);
+        const int64_t count = keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE);
+        require(count == 0 || count == 1, "dual timer destroy unexpected count");
+        if (count == 0) free(task);
+    }
+
+    keel_reactor_destroy(reactor);
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active,
+            "dual timer tests must restore global active counter");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "dual timer tests must release all frame slabs");
 }
 
 typedef struct {
@@ -1537,38 +2026,478 @@ typedef struct {
     int64_t manager;
     keel_atomic_i64_t start;
     int64_t spawn_status;
-    int completed;
+    keel_atomic_i64_t completed;
+    bool use_frame;
 } manager_spawn_race;
 
 static void* complete_manager_stackless_task(void* arg) {
     manager_spawn_race* race = arg;
-    ++race->completed;
+    keel_atomic_i64_fetch_add(&race->completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* complete_manager_stackless_frame(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)ctx;
+    (void)out;
+    manager_spawn_race* race = arg;
+    keel_atomic_i64_fetch_add(&race->completed, 1, KEEL_MEM_RELEASE);
     return NULL;
 }
 
 static void spawn_first_manager_stackless_task(void* arg) {
     manager_spawn_race* race = arg;
     while (!keel_atomic_i64_load(&race->start, KEEL_MEM_ACQUIRE)) sched_yield();
-    race->spawn_status = keel_vthread_spawn_stackless(
-        race->manager, complete_manager_stackless_task, race);
+    if (race->use_frame) {
+        race->spawn_status = (int64_t)keel_vthread_spawn_stackless_frame(
+            race->manager, complete_manager_stackless_frame, race, NULL);
+    } else {
+        race->spawn_status = keel_vthread_spawn_stackless(
+            race->manager, complete_manager_stackless_task, race);
+    }
 }
 
 static void test_manager_destroy_races_first_stackless_spawn(void) {
     const int64_t active = keel_sl_global_stats().active;
-    for (int i = 0; i < 64; ++i) {
-        manager_spawn_race race = {.manager = keel_vthread_isolated_create(1, 0), .spawn_status = -1};
-        require(race.manager != 0, "spawn race manager creation failed");
-        /* This managed task keeps the manager alive until the spawn returns. */
-        require(keel_vthread_spawn_native(race.manager, spawn_first_manager_stackless_task, &race)
-                    == KEEL_SPAWN_OK, "spawn race native task");
-        keel_atomic_i64_store(&race.start, 1, KEEL_MEM_RELEASE);
-        keel_vthread_destroy(race.manager);
-        require((race.spawn_status == KEEL_SPAWN_OK && race.completed == 1) ||
-                (race.spawn_status == KEEL_SPAWN_SHUTTING_DOWN && race.completed == 0),
-                "first stackless spawn must drain or reject at shutdown (status=%" PRId64 ", completed=%d)",
-                race.spawn_status, race.completed);
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int i = 0; i < 64; ++i) {
+            manager_spawn_race race = {
+                .manager = keel_vthread_isolated_create(1, 0),
+                .spawn_status = -1,
+                .use_frame = (mode == 1),
+            };
+            require(race.manager != 0, "spawn race manager creation failed");
+            /* This managed task keeps the manager alive until the spawn returns. */
+            require(keel_vthread_spawn_native(race.manager, spawn_first_manager_stackless_task, &race)
+                        == KEEL_SPAWN_OK, "spawn race native task");
+            keel_atomic_i64_store(&race.start, 1, KEEL_MEM_RELEASE);
+            keel_vthread_destroy(race.manager);
+            const int64_t completed = keel_atomic_i64_load(&race.completed, KEEL_MEM_ACQUIRE);
+            require((race.spawn_status == KEEL_SPAWN_OK && completed == 1) ||
+                    (race.spawn_status == KEEL_SPAWN_SHUTTING_DOWN && completed == 0),
+                    "first stackless %s spawn must drain or reject at shutdown (status=%" PRId64 ", completed=%" PRId64 ")",
+                    race.use_frame ? "frame" : "entry", race.spawn_status, completed);
+        }
     }
     require(keel_sl_global_stats().active == active, "first stackless spawn leaked an active task");
+}
+
+typedef struct {
+    keel_atomic_i64_t* shared_completed;
+    keel_atomic_i64_t slot_hits;
+} manager_slot_task;
+
+static void* manager_slot_entry(void* arg) {
+    manager_slot_task* slot = arg;
+    keel_atomic_i64_fetch_add(&slot->slot_hits, 1, KEEL_MEM_RELAXED);
+    keel_atomic_i64_fetch_add(slot->shared_completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* manager_slot_frame_init(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)ctx;
+    (void)out;
+    manager_slot_task* slot = arg;
+    keel_atomic_i64_fetch_add(&slot->slot_hits, 1, KEEL_MEM_RELAXED);
+    keel_atomic_i64_fetch_add(slot->shared_completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+enum {
+    FIRST_SPAWN_THREADS = 4,
+    FIRST_SPAWN_PER_THREAD = 32,
+};
+
+typedef struct {
+    int64_t manager;
+    keel_atomic_i64_t* ready;
+    keel_atomic_i64_t* go;
+    keel_atomic_i64_t* completed;
+    manager_slot_task* slots;
+    bool use_frame;
+} first_spawn_worker_ctx;
+
+static void* first_spawn_worker(void* arg) {
+    first_spawn_worker_ctx* ctx = arg;
+    keel_atomic_i64_fetch_add(ctx->ready, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(ctx->go, KEEL_MEM_ACQUIRE)) sched_yield();
+    for (int i = 0; i < FIRST_SPAWN_PER_THREAD; ++i) {
+        ctx->slots[i].shared_completed = ctx->completed;
+        int64_t status = ctx->use_frame
+            ? (int64_t)keel_vthread_spawn_stackless_frame(
+                  ctx->manager, manager_slot_frame_init, &ctx->slots[i], NULL)
+            : keel_vthread_spawn_stackless(
+                  ctx->manager, manager_slot_entry, &ctx->slots[i]);
+        require(status == KEEL_SPAWN_OK,
+                "concurrent first stackless spawn failed (status=%" PRId64 ")", status);
+    }
+    return NULL;
+}
+
+static void test_manager_concurrent_first_stackless_spawn(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    const int total = FIRST_SPAWN_THREADS * FIRST_SPAWN_PER_THREAD;
+    for (int round = 0; round < 16; ++round) {
+        int64_t manager = keel_vthread_isolated_create(2, 0);
+        require(manager != 0, "concurrent first spawn manager creation failed");
+        keel_atomic_i64_t ready = {0};
+        keel_atomic_i64_t go = {0};
+        keel_atomic_i64_t completed = {0};
+        manager_slot_task slots[FIRST_SPAWN_THREADS * FIRST_SPAWN_PER_THREAD];
+        memset(slots, 0, sizeof(slots));
+        first_spawn_worker_ctx workers[FIRST_SPAWN_THREADS];
+        pthread_t threads[FIRST_SPAWN_THREADS];
+        for (int t = 0; t < FIRST_SPAWN_THREADS; ++t) {
+            workers[t] = (first_spawn_worker_ctx){
+                .manager = manager,
+                .ready = &ready,
+                .go = &go,
+                .completed = &completed,
+                .slots = &slots[t * FIRST_SPAWN_PER_THREAD],
+                .use_frame = ((t + round) & 1) != 0,
+            };
+            require(pthread_create(&threads[t], NULL, first_spawn_worker, &workers[t]) == 0,
+                    "start concurrent first spawn thread");
+        }
+        while (keel_atomic_i64_load(&ready, KEEL_MEM_ACQUIRE) < FIRST_SPAWN_THREADS) sched_yield();
+        keel_atomic_i64_store(&go, 1, KEEL_MEM_RELEASE);
+        for (int t = 0; t < FIRST_SPAWN_THREADS; ++t) {
+            require(pthread_join(threads[t], NULL) == 0, "join concurrent first spawn thread");
+        }
+        require(keel_vthread_join(manager, 0) == 1, "concurrent first spawn join failed");
+        require(keel_atomic_i64_load(&completed, KEEL_MEM_ACQUIRE) == total,
+                "concurrent first spawn completed mismatch (got %" PRId64 ", expected %d)",
+                keel_atomic_i64_load(&completed, KEEL_MEM_ACQUIRE), total);
+        for (int i = 0; i < total; ++i) {
+            require(keel_atomic_i64_load(&slots[i].slot_hits, KEEL_MEM_ACQUIRE) == 1,
+                    "task %d must execute exactly once", i);
+        }
+        require(keel_vthread_spawned(manager) == total &&
+                keel_vthread_completed(manager) == total &&
+                keel_vthread_active(manager) == 0,
+                "single scheduler publication accounting mismatch");
+        require(keel_vthread_destroy_checked(manager) == 0, "concurrent first spawn destroy failed");
+    }
+    require(keel_sl_global_stats().active == active,
+            "concurrent first stackless spawn leaked active tasks");
+}
+
+typedef struct {
+    int64_t manager;
+    keel_atomic_i64_t ready;
+    keel_atomic_i64_t go;
+    keel_atomic_i64_t submitted;
+    keel_atomic_i64_t completed;
+} shutdown_race_ctx;
+
+typedef struct {
+    shutdown_race_ctx* shared;
+    bool use_frame;
+} shutdown_race_submitter_arg;
+
+static void* shutdown_race_entry(void* arg) {
+    shutdown_race_ctx* ctx = arg;
+    keel_atomic_i64_fetch_add(&ctx->completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* shutdown_race_frame_init(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)ctx;
+    (void)out;
+    shutdown_race_ctx* shared = arg;
+    keel_atomic_i64_fetch_add(&shared->completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void* shutdown_race_submitter(void* arg) {
+    shutdown_race_submitter_arg* sub = arg;
+    shutdown_race_ctx* ctx = sub->shared;
+    keel_atomic_i64_fetch_add(&ctx->ready, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(&ctx->go, KEEL_MEM_ACQUIRE)) sched_yield();
+    for (int i = 0; i < 64; ++i) {
+        int64_t status = sub->use_frame
+            ? (int64_t)keel_vthread_spawn_stackless_frame(
+                  ctx->manager, shutdown_race_frame_init, ctx, NULL)
+            : keel_vthread_spawn_stackless(
+                  ctx->manager, shutdown_race_entry, ctx);
+        if (status == KEEL_SPAWN_OK) {
+            keel_atomic_i64_fetch_add(&ctx->submitted, 1, KEEL_MEM_RELEASE);
+        } else {
+            require(status == KEEL_SPAWN_SHUTTING_DOWN,
+                    "shutdown race must reject with SHUTTING_DOWN (got %" PRId64 ")", status);
+            break;
+        }
+        if ((i & 3) == 3) sched_yield();
+    }
+    return NULL;
+}
+
+static void test_manager_stackless_spawn_races_close_join_cleanup_destroy(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    for (int round = 0; round < 30; ++round) {
+        const int mode = round % 3;
+        shutdown_race_ctx ctx = {.manager = keel_vthread_isolated_create(2, 0)};
+        require(ctx.manager != 0, "shutdown race manager creation failed");
+        shutdown_race_submitter_arg args[3] = {
+            {.shared = &ctx, .use_frame = false},
+            {.shared = &ctx, .use_frame = true},
+            {.shared = &ctx, .use_frame = ((round & 1) != 0)},
+        };
+        pthread_t threads[3];
+        for (int t = 0; t < 3; ++t) {
+            require(pthread_create(&threads[t], NULL, shutdown_race_submitter, &args[t]) == 0,
+                    "start shutdown race submitter");
+        }
+        while (keel_atomic_i64_load(&ctx.ready, KEEL_MEM_ACQUIRE) < 3) sched_yield();
+        keel_atomic_i64_store(&ctx.go, 1, KEEL_MEM_RELEASE);
+        for (int y = 0; y < (round & 3); ++y) sched_yield();
+
+        if (mode == 0) {
+            keel_vthread_close(ctx.manager);
+            require(keel_vthread_join_cleanup(ctx.manager, 0) == 0, "close + join_cleanup failed");
+            const int64_t at_drain = keel_atomic_i64_load(&ctx.completed, KEEL_MEM_ACQUIRE);
+            require(keel_vthread_active(ctx.manager) == 0, "active nonzero after join_cleanup");
+            for (int t = 0; t < 3; ++t) require(pthread_join(threads[t], NULL) == 0, "join race submitter");
+            require(keel_atomic_i64_load(&ctx.completed, KEEL_MEM_ACQUIRE) == at_drain &&
+                    at_drain == keel_atomic_i64_load(&ctx.submitted, KEEL_MEM_ACQUIRE),
+                    "late task published after close + join_cleanup drain");
+            require(keel_vthread_destroy_checked(ctx.manager) == 0, "destroy after close + join_cleanup");
+        } else if (mode == 1) {
+            require(keel_vthread_join_cleanup(ctx.manager, 0) == 0, "direct join_cleanup failed");
+            const int64_t at_drain = keel_atomic_i64_load(&ctx.completed, KEEL_MEM_ACQUIRE);
+            require(keel_vthread_active(ctx.manager) == 0, "active nonzero after direct join_cleanup");
+            for (int t = 0; t < 3; ++t) require(pthread_join(threads[t], NULL) == 0, "join race submitter");
+            require(keel_atomic_i64_load(&ctx.completed, KEEL_MEM_ACQUIRE) == at_drain &&
+                    at_drain == keel_atomic_i64_load(&ctx.submitted, KEEL_MEM_ACQUIRE),
+                    "late task published after direct join_cleanup drain");
+            require(keel_vthread_destroy_checked(ctx.manager) == 0, "destroy after direct join_cleanup");
+        } else {
+            keel_vthread_close(ctx.manager);
+            require(keel_vthread_destroy_checked(ctx.manager) == 0, "close + destroy failed");
+            for (int t = 0; t < 3; ++t) require(pthread_join(threads[t], NULL) == 0, "join race submitter");
+            require(keel_atomic_i64_load(&ctx.completed, KEEL_MEM_ACQUIRE) ==
+                    keel_atomic_i64_load(&ctx.submitted, KEEL_MEM_ACQUIRE),
+                    "admitted task missed by destroy drain");
+        }
+    }
+    require(keel_sl_global_stats().active == active,
+            "shutdown race leaked active tasks");
+}
+
+enum {
+    INDEP_MANAGERS = 4,
+    INDEP_TASKS_PER_MANAGER = 128,
+};
+
+typedef struct {
+    int64_t manager;
+    keel_atomic_i64_t* ready;
+    keel_atomic_i64_t* go;
+    keel_atomic_i64_t completed;
+} independent_mgr_ctx;
+
+static void* independent_mgr_entry(void* arg) {
+    independent_mgr_ctx* ctx = arg;
+    keel_atomic_i64_fetch_add(&ctx->completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* independent_mgr_frame_init(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)ctx;
+    (void)out;
+    independent_mgr_ctx* m = arg;
+    keel_atomic_i64_fetch_add(&m->completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void* independent_mgr_worker(void* arg) {
+    independent_mgr_ctx* ctx = arg;
+    keel_atomic_i64_fetch_add(ctx->ready, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(ctx->go, KEEL_MEM_ACQUIRE)) sched_yield();
+    for (int i = 0; i < INDEP_TASKS_PER_MANAGER; ++i) {
+        int64_t status = (i & 1)
+            ? (int64_t)keel_vthread_spawn_stackless_frame(
+                  ctx->manager, independent_mgr_frame_init, ctx, NULL)
+            : keel_vthread_spawn_stackless(
+                  ctx->manager, independent_mgr_entry, ctx);
+        require(status == KEEL_SPAWN_OK,
+                "independent manager spawn failed (status=%" PRId64 ")", status);
+    }
+    require(keel_vthread_join_cleanup(ctx->manager, 0) == 0, "independent manager join_cleanup");
+    require(keel_atomic_i64_load(&ctx->completed, KEEL_MEM_ACQUIRE) == INDEP_TASKS_PER_MANAGER,
+            "independent manager completion count mismatch");
+    require(keel_vthread_destroy_checked(ctx->manager) == 0, "independent manager destroy");
+    return NULL;
+}
+
+static void test_manager_independent_concurrent_init_and_spawn(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    keel_atomic_i64_t ready = {0};
+    keel_atomic_i64_t go = {0};
+    independent_mgr_ctx managers[INDEP_MANAGERS];
+    pthread_t threads[INDEP_MANAGERS];
+    for (int i = 0; i < INDEP_MANAGERS; ++i) {
+        managers[i] = (independent_mgr_ctx){
+            .manager = keel_vthread_isolated_create(1, 0),
+            .ready = &ready,
+            .go = &go,
+        };
+        require(managers[i].manager != 0, "independent manager create failed");
+        require(pthread_create(&threads[i], NULL, independent_mgr_worker, &managers[i]) == 0,
+                "start independent manager worker");
+    }
+    while (keel_atomic_i64_load(&ready, KEEL_MEM_ACQUIRE) < INDEP_MANAGERS) sched_yield();
+    keel_atomic_i64_store(&go, 1, KEEL_MEM_RELEASE);
+    for (int i = 0; i < INDEP_MANAGERS; ++i) {
+        require(pthread_join(threads[i], NULL) == 0, "join independent manager worker");
+    }
+    require(keel_sl_global_stats().active == active,
+            "independent concurrent managers leaked active tasks");
+}
+
+typedef struct {
+    int64_t manager;
+    pthread_t owner;
+    keel_atomic_i64_t owner_hits;
+    keel_atomic_i64_t foreign_hits;
+} local_foreign_ctx;
+
+static void* local_foreign_entry(void* arg) {
+    local_foreign_ctx* ctx = arg;
+    if (pthread_equal(pthread_self(), ctx->owner)) {
+        keel_atomic_i64_fetch_add(&ctx->owner_hits, 1, KEEL_MEM_RELEASE);
+    } else {
+        keel_atomic_i64_fetch_add(&ctx->foreign_hits, 1, KEEL_MEM_RELEASE);
+    }
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* local_foreign_frame_init(
+    keel_task_ctx_t* task_ctx, void* arg, void* out) {
+    (void)task_ctx;
+    (void)out;
+    local_foreign_ctx* ctx = arg;
+    if (pthread_equal(pthread_self(), ctx->owner)) {
+        keel_atomic_i64_fetch_add(&ctx->owner_hits, 1, KEEL_MEM_RELEASE);
+    } else {
+        keel_atomic_i64_fetch_add(&ctx->foreign_hits, 1, KEEL_MEM_RELEASE);
+    }
+    return NULL;
+}
+
+static void* local_foreign_submitter(void* arg) {
+    local_foreign_ctx* ctx = arg;
+    for (int i = 0; i < 8; ++i) {
+        require(keel_vthread_spawn_stackless(ctx->manager, local_foreign_entry, ctx) == KEEL_SPAWN_OK,
+                "foreign local stackless spawn failed");
+        require(keel_vthread_spawn_stackless_frame(ctx->manager, local_foreign_frame_init, ctx, NULL) ==
+                    KEEL_SPAWN_OK,
+                "foreign local stackless frame spawn failed");
+    }
+    require(keel_vthread_join(ctx->manager, 0) == 0, "foreign local join must fail");
+    require(keel_vthread_pump(ctx->manager, 1) == -1, "foreign local pump must fail");
+    require(keel_vthread_join_cleanup(ctx->manager, 0) == -1, "foreign local join_cleanup must fail");
+    require(keel_vthread_destroy_checked(ctx->manager) == -1, "foreign local destroy must fail");
+    return NULL;
+}
+
+static void test_local_manager_foreign_stackless_spawn_and_owner_drain(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    local_foreign_ctx ctx = {
+        .manager = keel_vthread_local_create(0),
+        .owner = pthread_self(),
+    };
+    require(ctx.manager != 0, "local foreign test manager creation failed");
+    pthread_t t1, t2;
+    require(pthread_create(&t1, NULL, local_foreign_submitter, &ctx) == 0 &&
+            pthread_create(&t2, NULL, local_foreign_submitter, &ctx) == 0,
+            "start foreign local submitters");
+    require(pthread_join(t1, NULL) == 0 && pthread_join(t2, NULL) == 0,
+            "join foreign local submitters");
+    require(keel_atomic_i64_load(&ctx.owner_hits, KEEL_MEM_ACQUIRE) == 0 &&
+            keel_atomic_i64_load(&ctx.foreign_hits, KEEL_MEM_ACQUIRE) == 0,
+            "local tasks must not execute before owner drains");
+    require(keel_vthread_join_cleanup(ctx.manager, 0) == 0, "owner join_cleanup failed");
+    require(keel_atomic_i64_load(&ctx.owner_hits, KEEL_MEM_ACQUIRE) == 32 &&
+            keel_atomic_i64_load(&ctx.foreign_hits, KEEL_MEM_ACQUIRE) == 0,
+            "all 32 foreign-submitted local tasks must run on owner thread");
+    require(keel_vthread_destroy_checked(ctx.manager) == 0, "owner local destroy failed");
+    require(keel_sl_global_stats().active == active,
+            "local foreign stackless spawn leaked active tasks");
+}
+
+static void* status_contract_entry(void* arg) {
+    keel_atomic_i64_t* completed = arg;
+    keel_atomic_i64_fetch_add(completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static keel_coro_frame_hdr_t* status_contract_frame_init(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)ctx;
+    (void)out;
+    keel_atomic_i64_t* completed = arg;
+    keel_atomic_i64_fetch_add(completed, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void test_manager_stackless_admission_status_contracts(void) {
+    const int64_t active = keel_sl_global_stats().active;
+    int64_t manager = keel_vthread_local_create(2);
+    require(manager != 0, "status contract manager creation failed");
+    keel_atomic_i64_t completed = {0};
+
+    /* Success up to capacity across both entry points. */
+    require(keel_vthread_spawn_stackless(manager, status_contract_entry, &completed) == KEEL_SPAWN_OK,
+            "first stackless entry spawn should succeed");
+    require(keel_vthread_spawn_stackless_frame(manager, status_contract_frame_init, &completed, NULL) ==
+                KEEL_SPAWN_OK,
+            "second stackless frame spawn should succeed");
+
+    /* Overloaded at capacity across both entry points. */
+    require(keel_vthread_spawn_stackless(manager, status_contract_entry, &completed) ==
+                KEEL_SPAWN_OVERLOADED,
+            "entry spawn past capacity must return OVERLOADED");
+    require(keel_vthread_spawn_stackless_frame(manager, status_contract_frame_init, &completed, NULL) ==
+                KEEL_SPAWN_OVERLOADED,
+            "frame spawn past capacity must return OVERLOADED");
+
+    /* Invalid null entry/init_fn returns SHUTTING_DOWN. */
+    require(keel_vthread_spawn_stackless(manager, NULL, &completed) == KEEL_SPAWN_SHUTTING_DOWN,
+            "null entry must return SHUTTING_DOWN");
+    require(keel_vthread_spawn_stackless_frame(manager, NULL, &completed, NULL) ==
+                KEEL_SPAWN_SHUTTING_DOWN,
+            "null init_fn must return SHUTTING_DOWN");
+
+    /* After close, both entry points return SHUTTING_DOWN. */
+    keel_vthread_close(manager);
+    require(keel_vthread_spawn_stackless(manager, status_contract_entry, &completed) ==
+                KEEL_SPAWN_SHUTTING_DOWN,
+            "closed manager entry spawn must return SHUTTING_DOWN");
+    require(keel_vthread_spawn_stackless_frame(manager, status_contract_frame_init, &completed, NULL) ==
+                KEEL_SPAWN_SHUTTING_DOWN,
+            "closed manager frame spawn must return SHUTTING_DOWN");
+
+    /* Drain and verify both admitted tasks completed. */
+    require(keel_vthread_join_cleanup(manager, 0) == 0, "status contract join_cleanup failed");
+    require(keel_atomic_i64_load(&completed, KEEL_MEM_ACQUIRE) == 2,
+            "both admitted tasks must complete during drain");
+    require(keel_vthread_active(manager) == 0, "active count must be zero after drain");
+    require(keel_vthread_destroy_checked(manager) == 0, "status contract destroy failed");
+
+    /* After destroy, both entry points still return SHUTTING_DOWN. */
+    require(keel_vthread_spawn_stackless(manager, status_contract_entry, &completed) ==
+                KEEL_SPAWN_SHUTTING_DOWN,
+            "destroyed manager entry spawn must return SHUTTING_DOWN");
+    require(keel_vthread_spawn_stackless_frame(manager, status_contract_frame_init, &completed, NULL) ==
+                KEEL_SPAWN_SHUTTING_DOWN,
+            "destroyed manager frame spawn must return SHUTTING_DOWN");
+
+    require(keel_sl_global_stats().active == active,
+            "status contract test leaked active tasks");
 }
 
 static void* trigger_cancel(void* token) {
@@ -1720,6 +2649,26 @@ static void remove_temp_source(temp_source source) {
     require(rmdir(source.directory) == 0, "cannot remove source directory: %s", source.directory);
     free(source.path);
     free(source.directory);
+}
+
+static bool compiler_supports_taskmgr(char* compiler) {
+    const temp_source source = write_temp_source("taskmgr-probe",
+        "package taskmgr_probe\n"
+        "import std.task.{TaskMgr}\n"
+        "fn main() -> i64 {\n"
+        "    let mgr = TaskMgr.isolated(1, 1)\n"
+        "    defer mgr.destroy()\n"
+        "    return 0\n"
+        "}\n");
+    char* const args[] = {compiler, "check", source.path, NULL};
+    process_result result = run_process(args);
+    remove_temp_source(source);
+    const bool supported = result.status == 0;
+    const bool missing = !supported && strstr(result.err, "unresolved identifier `TaskMgr`") != NULL;
+    require(supported || missing, "TaskMgr capability probe failed unexpectedly:\n%s%s",
+            result.out, result.err);
+    free_process_result(result);
+    return supported;
 }
 
 static void require_stackless_stats(const process_result* result) {
@@ -1979,6 +2928,719 @@ static void test_nested_child_cleanup_ir(char* compiler) {
 }
 #endif
 
+
+/* ============================================================
+ * PR-01: Stackless scope cancellation & drain-safe destroy tests
+ * ============================================================ */
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* saw_canceled;
+    keel_atomic_i64_t* sleep_status;
+    keel_atomic_i64_t* exited;
+    int64_t sleep_ns;
+    int32_t out_status;
+} scope_sleep_child_frame_t;
+
+static int32_t scope_sleep_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    scope_sleep_child_frame_t* f = (scope_sleep_child_frame_t*)h;
+    if (h->state == 0) {
+        if (f->started) keel_atomic_i64_fetch_add(f->started, 1, KEEL_MEM_RELEASE);
+        keel_coro_frame_hdr_t* child = keel_sl_sleep_init(ctx, f->sleep_ns, &f->out_status);
+        if (child) {
+            h->state = 1;
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    if (f->saw_canceled && keel_task_is_canceled()) {
+        keel_atomic_i64_store(f->saw_canceled, 1, KEEL_MEM_RELEASE);
+    }
+    if (f->sleep_status) {
+        keel_atomic_i64_store(f->sleep_status, f->out_status, KEEL_MEM_RELEASE);
+    }
+    if (f->exited) keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t scope_sleep_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    scope_sleep_child_frame_t* f = (scope_sleep_child_frame_t*)h;
+    if (f->exited && (h->flags & KEEL_CORO_HDR_COMPLETED) == 0) {
+        keel_atomic_i64_fetch_add(f->exited, 1, KEEL_MEM_RELEASE);
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    keel_atomic_i64_t* started;
+    keel_atomic_i64_t* saw_canceled;
+    keel_atomic_i64_t* sleep_status;
+    keel_atomic_i64_t* exited;
+    int64_t sleep_ns;
+} scope_sleep_child_arg_t;
+
+static keel_coro_frame_hdr_t* scope_sleep_child_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    scope_sleep_child_arg_t* arg = (scope_sleep_child_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    scope_sleep_child_frame_t* f = (scope_sleep_child_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "scope_sleep_child_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->started = arg->started;
+    f->saw_canceled = arg->saw_canceled;
+    f->sleep_status = arg->sleep_status;
+    f->exited = arg->exited;
+    f->sleep_ns = arg->sleep_ns;
+    f->out_status = 0;
+    keel_coro_frame_link(ctx, &f->hdr, scope_sleep_child_resume, scope_sleep_child_destroy,
+                         "test.scope_sleep_child", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_scope_child_long_sleep_fail_fast_cancel(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(2, 64);
+    require(mgr != 0, "vthread manager create failed");
+    int64_t scope = keel_vthread_scope_create(mgr, 0);
+    require(scope != 0, "vthread scope create failed");
+
+    keel_atomic_i64_t started = {0};
+    keel_atomic_i64_t saw_canceled = {0};
+    keel_atomic_i64_t sleep_status = {0};
+    keel_atomic_i64_t exited = {0};
+    scope_sleep_child_arg_t arg = {
+        .started = &started,
+        .saw_canceled = &saw_canceled,
+        .sleep_status = &sleep_status,
+        .exited = &exited,
+        .sleep_ns = INT64_C(10000000000), /* 10s */
+    };
+    int32_t child_out = 0;
+    require(keel_vscope_spawn_stackless(scope, scope_sleep_child_init, &arg, &child_out) == KEEL_SPAWN_OK,
+            "spawn long-sleeping scope child failed");
+
+    const uint64_t wait_start = keel_monotonic_now_ns();
+    while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {
+        require(keel_monotonic_now_ns() - wait_start < UINT64_C(2000000000),
+                "scope child never started");
+        keel_wait_spin_yield();
+    }
+    const uint64_t cancel_t0 = keel_monotonic_now_ns();
+    keel_vthread_scope_cancel(scope);
+    (void)keel_vthread_scope_join(scope);
+    const uint64_t elapsed_ns = keel_monotonic_now_ns() - cancel_t0;
+    require(elapsed_ns < UINT64_C(2000000000),
+            "long-sleeping scope child did not exit promptly on cancel");
+    require(keel_atomic_i64_load(&exited, KEEL_MEM_ACQUIRE) == 1,
+            "long-sleeping scope child did not exit");
+    require(keel_atomic_i64_load(&saw_canceled, KEEL_MEM_ACQUIRE) == 1,
+            "scope child did not observe keel_task_is_canceled()");
+    require(keel_atomic_i64_load(&sleep_status, KEEL_MEM_ACQUIRE) == KEEL_IO_CANCELED,
+            "cancelled scope child sleep did not return KEEL_IO_CANCELED");
+
+    keel_vthread_scope_destroy(scope);
+    require(keel_vthread_destroy_checked(mgr) == 0, "vthread destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "scope child cancel leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "scope child cancel leaked frame slab bytes");
+}
+
+extern int32_t kova_vscope_spawn_stackless_sched(
+    int64_t scope, keel_sl_sched_t* sched, keel_sl_init_fn_t init_fn, void* arg, void* out);
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t scope;
+    keel_atomic_i64_t* join_armed;
+    keel_atomic_i64_t* child_exited;
+    keel_atomic_i64_t* parent_destroyed;
+    keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* join_parked;
+    int32_t join_out;
+} scope_join_parent_frame_t;
+
+static int32_t scope_join_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    scope_join_parent_frame_t* f = (scope_join_parent_frame_t*)h;
+    if (h->state == 0) {
+        keel_coro_frame_hdr_t* child = keel_sl_vscope_join_init(ctx, f->scope, &f->join_out);
+        if (child) {
+            h->state = 1;
+            if (f->join_parked) {
+                keel_atomic_i64_store(f->join_parked, 1, KEEL_MEM_RELEASE);
+            }
+            if (f->join_armed) {
+                keel_atomic_i64_store(f->join_armed, 1, KEEL_MEM_RELEASE);
+            }
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t scope_join_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    scope_join_parent_frame_t* f = (scope_join_parent_frame_t*)h;
+    if (f->child_exited && f->child_exited_before_parent_destroy &&
+        keel_atomic_i64_load(f->child_exited, KEEL_MEM_ACQUIRE) == 1) {
+        keel_atomic_i64_store(f->child_exited_before_parent_destroy, 1, KEEL_MEM_RELEASE);
+    }
+    if (f->parent_destroyed) {
+        keel_atomic_i64_store(f->parent_destroyed, 1, KEEL_MEM_RELEASE);
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    int64_t scope;
+    keel_atomic_i64_t* join_armed;
+    keel_atomic_i64_t* child_exited;
+    keel_atomic_i64_t* parent_destroyed;
+    keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* join_parked;
+} scope_join_parent_arg_t;
+
+static keel_coro_frame_hdr_t* scope_join_parent_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    scope_join_parent_arg_t* arg = (scope_join_parent_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    scope_join_parent_frame_t* f = (scope_join_parent_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "scope_join_parent_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->scope = arg->scope;
+    f->join_armed = arg->join_armed;
+    f->child_exited = arg->child_exited;
+    f->parent_destroyed = arg->parent_destroyed;
+    f->child_exited_before_parent_destroy = arg->child_exited_before_parent_destroy;
+    f->join_parked = arg->join_parked;
+    keel_coro_frame_link(ctx, &f->hdr, scope_join_parent_resume, scope_join_parent_destroy,
+                         "test.scope_join_parent", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_scope_join_external_destroy_cancels_and_drains(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t child_mgr = keel_vthread_isolated_create(2, 64);
+    keel_sl_sched_t* parent_sched = keel_sl_sched_create(2, 64);
+    require(child_mgr != 0 && parent_sched != NULL, "manager/sched create failed");
+    int64_t scope = keel_vthread_scope_create(child_mgr, 0);
+    require(scope != 0, "scope create failed");
+
+    keel_atomic_i64_t started = {0};
+    keel_atomic_i64_t saw_canceled = {0};
+    keel_atomic_i64_t sleep_status = {0};
+    keel_atomic_i64_t child_exited = {0};
+    scope_sleep_child_arg_t child_arg = {
+        .started = &started,
+        .saw_canceled = &saw_canceled,
+        .sleep_status = &sleep_status,
+        .exited = &child_exited,
+        .sleep_ns = INT64_C(10000000000),
+    };
+    int32_t child_out = 0;
+    require(keel_vscope_spawn_stackless(scope, scope_sleep_child_init, &child_arg, &child_out) == KEEL_SPAWN_OK,
+            "spawn child failed");
+
+    const uint64_t t0 = keel_monotonic_now_ns();
+    while (keel_atomic_i64_load(&started, KEEL_MEM_ACQUIRE) == 0) {
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000), "child did not start");
+        keel_wait_spin_yield();
+    }
+
+    keel_atomic_i64_t join_armed = {0};
+    keel_atomic_i64_t parent_destroyed = {0};
+    keel_atomic_i64_t child_exited_before_parent_destroy = {0};
+    keel_atomic_i64_t join_parked = {0};
+    scope_join_parent_arg_t parent_arg = {
+        .scope = scope,
+        .join_armed = &join_armed,
+        .child_exited = &child_exited,
+        .parent_destroyed = &parent_destroyed,
+        .child_exited_before_parent_destroy = &child_exited_before_parent_destroy,
+        .join_parked = &join_parked,
+    };
+    require(keel_sl_sched_spawn_frame(parent_sched, scope_join_parent_init, &parent_arg, NULL) == KEEL_SPAWN_OK,
+            "spawn parent join task failed");
+
+    /* Wait for the join operation and confirm the parent remains parked. */
+    const uint64_t join_wait_start = keel_monotonic_now_ns();
+    while (keel_atomic_i64_load(&join_armed, KEEL_MEM_ACQUIRE) == 0 ||
+           keel_atomic_i64_load(&join_parked, KEEL_MEM_ACQUIRE) == 0) {
+        require(keel_monotonic_now_ns() - join_wait_start < UINT64_C(2000000000),
+                "parent did not park in scope join");
+        keel_wait_spin_yield();
+    }
+    const int64_t park_confirm_deadline =
+        (int64_t)keel_monotonic_now_ns() + INT64_C(5000000);
+    require(keel_sl_sched_wait_idle(parent_sched, park_confirm_deadline) == 0,
+            "scope join parent drained before external destroy");
+
+    /* Externally destroy parent scheduler while parent is parked in scope join. */
+    keel_sl_sched_destroy(parent_sched);
+
+    require(keel_atomic_i64_load(&child_exited, KEEL_MEM_ACQUIRE) == 1,
+            "external destroy of scope join must cancel and drain active child");
+    require(keel_atomic_i64_load(&parent_destroyed, KEEL_MEM_ACQUIRE) == 1,
+            "parent frame destroy_fn must run");
+    require(keel_atomic_i64_load(&child_exited_before_parent_destroy, KEEL_MEM_ACQUIRE) == 1,
+            "parent frame must remain alive until child releases scope");
+
+    keel_vthread_scope_destroy(scope);
+    require(keel_vthread_destroy_checked(child_mgr) == 0, "child manager destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "scope join external destroy leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "scope join external destroy leaked frame slab bytes");
+}
+
+static void test_scope_join_shared_sched_unstarted_child_destroy(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(1, 64);
+    require(mgr != 0, "backing manager create failed");
+
+    /* Subcase 1: local scheduler with parked join parent + unstarted (m23_started == 0) scope children. */
+    {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        keel_sl_sched_t* local = keel_sl_sched_create_local(64);
+        require(scope != 0 && local != NULL, "local unstarted child setup failed");
+
+        keel_atomic_i64_t join_armed = {0};
+        keel_atomic_i64_t parent_destroyed = {0};
+        keel_atomic_i64_t child_started = {0};
+        scope_join_parent_arg_t parent_arg = {
+            .scope = scope,
+            .join_armed = &join_armed,
+            .child_exited = NULL,
+            .parent_destroyed = &parent_destroyed,
+            .child_exited_before_parent_destroy = NULL,
+        };
+        scope_sleep_child_arg_t child_arg = {
+            .started = &child_started,
+            .saw_canceled = NULL,
+            .sleep_status = NULL,
+            .exited = NULL,
+            .sleep_ns = INT64_C(10000000000),
+        };
+        int32_t out0 = 0, out1 = 0;
+        require(keel_sl_sched_spawn_frame(local, scope_join_parent_init, &parent_arg, NULL) == KEEL_SPAWN_OK,
+                "spawn local parent failed");
+        require(kova_vscope_spawn_stackless_sched(scope, local, scope_sleep_child_init, &child_arg, &out0) ==
+                    KEEL_SPAWN_OK,
+                "spawn local unstarted child 0 failed");
+        require(kova_vscope_spawn_stackless_sched(scope, local, scope_sleep_child_init, &child_arg, &out1) ==
+                    KEEL_SPAWN_OK,
+                "spawn local unstarted child 1 failed");
+
+        /* Step once: parent enters SL_WAITOP_VSCOPE_JOIN and parks; both children stay unstarted in S_READY. */
+        require(kova_sl_local_step(local) == 1, "local step for parent join failed");
+        require(keel_atomic_i64_load(&join_armed, KEEL_MEM_ACQUIRE) == 1,
+                "local parent did not arm scope join");
+        require(keel_atomic_i64_load(&child_started, KEEL_MEM_ACQUIRE) == 0,
+                "local children should still be unstarted before destroy");
+
+        keel_sl_sched_destroy(local);
+        require(keel_atomic_i64_load(&parent_destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "local parent frame must be destroyed");
+        require(keel_atomic_i64_load(&child_started, KEEL_MEM_ACQUIRE) == 0,
+                "unstarted local scope children must be aborted without running");
+        const uint64_t t0 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(1000000000),
+                "scope join hung after local destroy of unstarted children");
+        keel_vthread_scope_destroy(scope);
+    }
+
+    /* Subcase 2: multi-worker scheduler sharing join parent, running child, and unstarted child. */
+    {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 64);
+        require(scope != 0 && sched != NULL, "multi-worker shared sched setup failed");
+
+        keel_atomic_i64_t running_started = {0};
+        keel_atomic_i64_t running_exited = {0};
+        scope_sleep_child_arg_t running_arg = {
+            .started = &running_started,
+            .saw_canceled = NULL,
+            .sleep_status = NULL,
+            .exited = &running_exited,
+            .sleep_ns = INT64_C(10000000000),
+        };
+        int32_t out_run = 0;
+        require(kova_vscope_spawn_stackless_sched(scope, sched, scope_sleep_child_init, &running_arg, &out_run) ==
+                    KEEL_SPAWN_OK,
+                "spawn shared running child failed");
+        const uint64_t t0 = keel_monotonic_now_ns();
+        while (keel_atomic_i64_load(&running_started, KEEL_MEM_ACQUIRE) == 0) {
+            require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                    "shared running child did not start");
+            keel_wait_spin_yield();
+        }
+
+        keel_atomic_i64_t join_armed = {0};
+        keel_atomic_i64_t parent_destroyed = {0};
+        scope_join_parent_arg_t parent_arg = {
+            .scope = scope,
+            .join_armed = &join_armed,
+            .child_exited = NULL,
+            .parent_destroyed = &parent_destroyed,
+            .child_exited_before_parent_destroy = NULL,
+        };
+        require(keel_sl_sched_spawn_frame(sched, scope_join_parent_init, &parent_arg, NULL) == KEEL_SPAWN_OK,
+                "spawn shared parent join failed");
+        const uint64_t t1 = keel_monotonic_now_ns();
+        while (keel_atomic_i64_load(&join_armed, KEEL_MEM_ACQUIRE) == 0) {
+            require(keel_monotonic_now_ns() - t1 < UINT64_C(2000000000),
+                    "shared parent did not arm scope join");
+            keel_wait_spin_yield();
+        }
+        spin_until_ns(keel_monotonic_now_ns() + UINT64_C(2000000));
+
+        scope_sleep_child_arg_t late_arg = {
+            .started = NULL,
+            .saw_canceled = NULL,
+            .sleep_status = NULL,
+            .exited = NULL,
+            .sleep_ns = INT64_C(10000000000),
+        };
+        int32_t out_late = 0;
+        (void)kova_vscope_spawn_stackless_sched(scope, sched, scope_sleep_child_init, &late_arg, &out_late);
+        keel_sl_sched_destroy(sched);
+
+        require(keel_atomic_i64_load(&parent_destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "shared multi-worker parent frame must be destroyed");
+        const uint64_t t2 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t2 < UINT64_C(1000000000),
+                "scope join hung after multi-worker shared scheduler destroy");
+        keel_vthread_scope_destroy(scope);
+    }
+
+    require(keel_vthread_destroy_checked(mgr) == 0, "backing manager destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "shared sched unstarted child destroy leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "shared sched unstarted child destroy leaked frame slab bytes");
+}
+
+static void test_scope_cancel_concurrent_with_child_init(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+    int64_t mgr = keel_vthread_isolated_create(2, 128);
+    require(mgr != 0, "manager create failed");
+
+    for (int iter = 0; iter < 64; ++iter) {
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        require(scope != 0, "scope create failed");
+        keel_atomic_i64_t exited = {0};
+        scope_sleep_child_arg_t arg = {
+            .started = NULL,
+            .saw_canceled = NULL,
+            .sleep_status = NULL,
+            .exited = &exited,
+            .sleep_ns = INT64_C(5000000000),
+        };
+        int32_t out0 = 0, out1 = 0;
+        int64_t admitted = 0;
+        if (keel_vscope_spawn_stackless(scope, scope_sleep_child_init, &arg, &out0) == KEEL_SPAWN_OK) {
+            ++admitted;
+        }
+        if ((iter & 1) == 0) {
+            keel_vthread_scope_cancel(scope);
+        }
+        if (keel_vscope_spawn_stackless(scope, scope_sleep_child_init, &arg, &out1) == KEEL_SPAWN_OK) {
+            ++admitted;
+        }
+        if ((iter & 1) != 0) {
+            keel_vthread_scope_cancel(scope);
+        }
+        const uint64_t t0 = keel_monotonic_now_ns();
+        (void)keel_vthread_scope_join(scope);
+        require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                "concurrent cancel + child init hung in scope join");
+        require(keel_atomic_i64_load(&exited, KEEL_MEM_ACQUIRE) == admitted,
+                "all admitted scope children must exit before scope join returns");
+        keel_vthread_scope_destroy(scope);
+    }
+
+    require(keel_vthread_destroy_checked(mgr) == 0, "manager destroy failed");
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "concurrent cancel/init leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "concurrent cancel/init leaked frame slab bytes");
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_atomic_i64_t* pinned_ready;
+    keel_atomic_i64_t* owner_tid;
+    keel_atomic_i64_t* destroy_tid;
+    keel_atomic_i64_t* destroyed;
+    int32_t sleep_out;
+    bool yield_loop;
+} pinned_destroy_frame_t;
+
+static int32_t pinned_destroy_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    pinned_destroy_frame_t* f = (pinned_destroy_frame_t*)h;
+    if (h->state == 0) {
+        keel_sl_pin_current();
+        keel_atomic_i64_store(f->owner_tid, (int64_t)(uintptr_t)pthread_self(), KEEL_MEM_RELEASE);
+        keel_atomic_i64_store(f->pinned_ready, 1, KEEL_MEM_RELEASE);
+        if (f->yield_loop) {
+            keel_coro_frame_hdr_t* child = keel_sl_yield_init(ctx, NULL);
+            if (child) {
+                h->state = 1;
+                return KEEL_POLL_TAILCALL;
+            }
+        } else {
+            keel_coro_frame_hdr_t* child = keel_sl_sleep_init(ctx, INT64_C(5000000), &f->sleep_out);
+            if (child) {
+                h->state = 1;
+                return KEEL_POLL_TAILCALL;
+            }
+        }
+    }
+    if (f->yield_loop) {
+        keel_coro_frame_hdr_t* child = keel_sl_yield_init(ctx, NULL);
+        if (child) {
+            h->state = 1;
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    /* Re-park so scheduler destroy catches it either waking or ready. */
+    keel_coro_frame_hdr_t* child = keel_sl_sleep_init(ctx, INT64_C(5000000000), &f->sleep_out);
+    if (child) {
+        h->state = 2;
+        return KEEL_POLL_TAILCALL;
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t pinned_destroy_fn(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    pinned_destroy_frame_t* f = (pinned_destroy_frame_t*)h;
+    keel_atomic_i64_store(f->destroy_tid, (int64_t)(uintptr_t)pthread_self(), KEEL_MEM_RELEASE);
+    keel_atomic_i64_fetch_add(f->destroyed, 1, KEEL_MEM_RELEASE);
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    keel_atomic_i64_t* pinned_ready;
+    keel_atomic_i64_t* owner_tid;
+    keel_atomic_i64_t* destroy_tid;
+    keel_atomic_i64_t* destroyed;
+    bool yield_loop;
+} pinned_destroy_arg_t;
+
+static keel_coro_frame_hdr_t* pinned_destroy_init(keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    pinned_destroy_arg_t* arg = (pinned_destroy_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    pinned_destroy_frame_t* f = (pinned_destroy_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "pinned_destroy_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->pinned_ready = arg->pinned_ready;
+    f->owner_tid = arg->owner_tid;
+    f->destroy_tid = arg->destroy_tid;
+    f->destroyed = arg->destroyed;
+    f->yield_loop = arg->yield_loop;
+    keel_coro_frame_link(ctx, &f->hdr, pinned_destroy_resume, pinned_destroy_fn,
+                         "test.pinned_destroy", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t scope;
+    keel_atomic_i64_t* join_armed;
+    keel_atomic_i64_t* owner_tid;
+    keel_atomic_i64_t* destroy_tid;
+    keel_atomic_i64_t* child_exited;
+    keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* destroyed;
+    int32_t join_out;
+} pinned_scope_join_frame_t;
+
+static int32_t pinned_scope_join_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    pinned_scope_join_frame_t* f = (pinned_scope_join_frame_t*)h;
+    if (h->state == 0) {
+        keel_sl_pin_current();
+        keel_atomic_i64_store(f->owner_tid, (int64_t)(uintptr_t)pthread_self(), KEEL_MEM_RELEASE);
+        keel_coro_frame_hdr_t* child = keel_sl_vscope_join_init(ctx, f->scope, &f->join_out);
+        if (child) {
+            h->state = 1;
+            keel_atomic_i64_store(f->join_armed, 1, KEEL_MEM_RELEASE);
+            return KEEL_POLL_TAILCALL;
+        }
+    }
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t pinned_scope_join_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    pinned_scope_join_frame_t* f = (pinned_scope_join_frame_t*)h;
+    if (keel_atomic_i64_load(f->child_exited, KEEL_MEM_ACQUIRE) == 1) {
+        keel_atomic_i64_store(f->child_exited_before_parent_destroy, 1, KEEL_MEM_RELEASE);
+    }
+    keel_atomic_i64_store(f->destroy_tid, (int64_t)(uintptr_t)pthread_self(), KEEL_MEM_RELEASE);
+    keel_atomic_i64_fetch_add(f->destroyed, 1, KEEL_MEM_RELEASE);
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+typedef struct {
+    int64_t scope;
+    keel_atomic_i64_t* join_armed;
+    keel_atomic_i64_t* owner_tid;
+    keel_atomic_i64_t* destroy_tid;
+    keel_atomic_i64_t* child_exited;
+    keel_atomic_i64_t* child_exited_before_parent_destroy;
+    keel_atomic_i64_t* destroyed;
+} pinned_scope_join_arg_t;
+
+static keel_coro_frame_hdr_t* pinned_scope_join_init(
+    keel_task_ctx_t* ctx, void* arg_ptr, void* out_ptr) {
+    (void)out_ptr;
+    pinned_scope_join_arg_t* arg = (pinned_scope_join_arg_t*)arg_ptr;
+    uint32_t flags = 0;
+    pinned_scope_join_frame_t* f = (pinned_scope_join_frame_t*)keel_task_frame_alloc(
+        ctx, sizeof(*f), &flags);
+    require(f != NULL, "pinned_scope_join_frame_t alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->scope = arg->scope;
+    f->join_armed = arg->join_armed;
+    f->owner_tid = arg->owner_tid;
+    f->destroy_tid = arg->destroy_tid;
+    f->child_exited = arg->child_exited;
+    f->child_exited_before_parent_destroy = arg->child_exited_before_parent_destroy;
+    f->destroyed = arg->destroyed;
+    keel_coro_frame_link(ctx, &f->hdr, pinned_scope_join_resume, pinned_scope_join_destroy,
+                         "test.pinned_scope_join", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_pinned_task_woken_into_scheduler_destroy(void) {
+    const keel_sl_stats_t before = keel_sl_global_stats();
+
+    /* Subcase 1: pinned task already in S_READY / waking when scheduler destroy hits. */
+    for (int iter = 0; iter < 16; ++iter) {
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 64);
+        require(sched != NULL, "pinned destroy sched create failed");
+        keel_atomic_i64_t pinned_ready = {0};
+        keel_atomic_i64_t owner_tid = {0};
+        keel_atomic_i64_t destroy_tid = {0};
+        keel_atomic_i64_t destroyed = {0};
+        pinned_destroy_arg_t arg = {
+            .pinned_ready = &pinned_ready,
+            .owner_tid = &owner_tid,
+            .destroy_tid = &destroy_tid,
+            .destroyed = &destroyed,
+            .yield_loop = (iter & 1) == 0,
+        };
+        require(keel_sl_sched_spawn_frame(sched, pinned_destroy_init, &arg, NULL) == KEEL_SPAWN_OK,
+                "spawn pinned task failed");
+        const uint64_t t0 = keel_monotonic_now_ns();
+        while (keel_atomic_i64_load(&pinned_ready, KEEL_MEM_ACQUIRE) == 0) {
+            require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                    "pinned task did not start");
+            keel_wait_spin_yield();
+        }
+        if ((iter & 1) != 0) {
+            spin_until_ns(keel_monotonic_now_ns() + UINT64_C(5000000));
+        }
+        keel_sl_sched_destroy(sched);
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "pinned task destroy_fn must run exactly once");
+        require(keel_atomic_i64_load(&destroy_tid, KEEL_MEM_ACQUIRE) ==
+                keel_atomic_i64_load(&owner_tid, KEEL_MEM_ACQUIRE),
+                "pinned task destroy_fn must run on its bound owner worker");
+    }
+
+    /* Subcase 2: pinned parent in DESTROY_PARKED scope drain wakes and destroys on bound owner worker. */
+    for (int iter = 0; iter < 4; ++iter) {
+        int64_t child_mgr = keel_vthread_isolated_create(2, 64);
+        keel_sl_sched_t* parent_sched = keel_sl_sched_create(2, 64);
+        require(child_mgr != 0 && parent_sched != NULL, "pinned drain setup failed");
+        int64_t scope = keel_vthread_scope_create(child_mgr, 0);
+        require(scope != 0, "pinned drain scope create failed");
+
+        keel_atomic_i64_t child_started = {0};
+        keel_atomic_i64_t child_exited = {0};
+        scope_sleep_child_arg_t child_arg = {
+            .started = &child_started,
+            .saw_canceled = NULL,
+            .sleep_status = NULL,
+            .exited = &child_exited,
+            .sleep_ns = INT64_C(10000000000),
+        };
+        int32_t child_out = 0;
+        require(keel_vscope_spawn_stackless(scope, scope_sleep_child_init, &child_arg, &child_out) ==
+                    KEEL_SPAWN_OK,
+                "spawn pinned drain child failed");
+        const uint64_t t0 = keel_monotonic_now_ns();
+        while (keel_atomic_i64_load(&child_started, KEEL_MEM_ACQUIRE) == 0) {
+            require(keel_monotonic_now_ns() - t0 < UINT64_C(2000000000),
+                    "pinned drain child did not start");
+            keel_wait_spin_yield();
+        }
+
+        keel_atomic_i64_t join_armed = {0};
+        keel_atomic_i64_t owner_tid = {0};
+        keel_atomic_i64_t destroy_tid = {0};
+        keel_atomic_i64_t child_exited_before_parent_destroy = {0};
+        keel_atomic_i64_t destroyed = {0};
+        pinned_scope_join_arg_t parent_arg = {
+            .scope = scope,
+            .join_armed = &join_armed,
+            .owner_tid = &owner_tid,
+            .destroy_tid = &destroy_tid,
+            .child_exited = &child_exited,
+            .child_exited_before_parent_destroy = &child_exited_before_parent_destroy,
+            .destroyed = &destroyed,
+        };
+        require(keel_sl_sched_spawn_frame(parent_sched, pinned_scope_join_init, &parent_arg, NULL) ==
+                    KEEL_SPAWN_OK,
+                "spawn pinned drain parent failed");
+        const uint64_t t1 = keel_monotonic_now_ns();
+        while (keel_atomic_i64_load(&join_armed, KEEL_MEM_ACQUIRE) == 0) {
+            require(keel_monotonic_now_ns() - t1 < UINT64_C(2000000000),
+                    "pinned drain parent did not arm scope join");
+            keel_wait_spin_yield();
+        }
+        spin_until_ns(keel_monotonic_now_ns() + UINT64_C(2000000));
+
+        keel_sl_sched_destroy(parent_sched);
+        require(keel_atomic_i64_load(&child_exited, KEEL_MEM_ACQUIRE) == 1,
+                "pinned drain must cancel and drain active child");
+        require(keel_atomic_i64_load(&child_exited_before_parent_destroy, KEEL_MEM_ACQUIRE) == 1,
+                "pinned parent frame must stay alive until child exits");
+        require(keel_atomic_i64_load(&destroyed, KEEL_MEM_ACQUIRE) == 1,
+                "pinned drain parent destroy_fn must run exactly once");
+        require(keel_atomic_i64_load(&destroy_tid, KEEL_MEM_ACQUIRE) ==
+                keel_atomic_i64_load(&owner_tid, KEEL_MEM_ACQUIRE),
+                "pinned drain parent destroy_fn must run on bound owner worker");
+
+        keel_vthread_scope_destroy(scope);
+        require(keel_vthread_destroy_checked(child_mgr) == 0, "pinned drain child manager destroy failed");
+    }
+
+    const keel_sl_stats_t after = keel_sl_global_stats();
+    require(after.active == before.active, "pinned task destroy leaked active tasks");
+    require(after.frame_bytes_live == before.frame_bytes_live,
+            "pinned task destroy leaked frame slab bytes");
+}
+#endif
+
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
@@ -1990,6 +3652,9 @@ int main(int argc, char** argv) {
     test_buffered_close_drains_and_wakes();
     test_scheduler_destroy_releases_parked_task();
     test_scheduler_destroy_drains_ready_and_timer_tasks();
+    test_scheduler_destroy_drains_reactor_sleep_immediately();
+    test_reactor_sleep_manual_release_single_owner();
+    test_reactor_sleep_multiple_slots_same_task();
     test_scheduler_destroy_cancels_channel_wait();
     test_m23_wait_deadline_shutdown_local();
     test_m23_wait_deadline_shutdown_multiworker();
@@ -2008,21 +3673,37 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_waits_for_claimed_channel_wake();
     test_consecutive_await_drains_claimed_wake();
     test_manager_destroy_races_first_stackless_spawn();
+    test_manager_concurrent_first_stackless_spawn();
+    test_manager_stackless_spawn_races_close_join_cleanup_destroy();
+    test_manager_independent_concurrent_init_and_spawn();
+    test_local_manager_foreign_stackless_spawn_and_owner_drain();
+    test_manager_stackless_admission_status_contracts();
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
 #endif
 #if !defined(_WIN32)
     if (argc >= 3) {
-        test_end_to_end_parity(argv[1], argv[2]);
-        test_erased_capture_rejected(argv[1]);
-        test_conservative_fallback(argv[1]);
-        test_nested_child_cleanup_ir(argv[1]);
+        if (compiler_supports_taskmgr(argv[1])) {
+            test_end_to_end_parity(argv[1], argv[2]);
+            test_erased_capture_rejected(argv[1]);
+            test_conservative_fallback(argv[1]);
+            test_nested_child_cleanup_ir(argv[1]);
+        } else {
+            fprintf(stderr, "stackless e2e checks skipped: compiler lacks std.task.TaskMgr\n");
+        }
     } else {
         fprintf(stderr, "stackless e2e parity skipped: expected <kova> <fixture>\n");
     }
 #else
     (void)argc;
     (void)argv;
+#endif
+    test_scope_child_long_sleep_fail_fast_cancel();
+    test_scope_join_external_destroy_cancels_and_drains();
+    test_scope_join_shared_sched_unstarted_child_destroy();
+    test_scope_cancel_concurrent_with_child_init();
+#if !defined(_WIN32)
+    test_pinned_task_woken_into_scheduler_destroy();
 #endif
     puts("stackless coroutine tests passed");
     return 0;

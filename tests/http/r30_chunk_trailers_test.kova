@@ -165,16 +165,55 @@ fn decode_chunk_trailer_budget() {
     assert(is_trailing_data(decode_http_chunks("2\r\nok\r\n0\r\n" + multi_32768 + "\r\nextra", 0)))
 }
 
-@test("parse_http_request and parse_http_response preserve existing error classification")
+@test("parse_http_request and parse_http_response classify incomplete and invalid chunked bodies")
 fn parse_message_trailer_invariants() {
-    // Existing empty chunked request body classification remains UnsupportedTransferEncoding.
-    let req_err = match parse_http_request(
-        "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+    let chunked_req_head = "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    // Missing chunked request body after headers is Incomplete, matching response parsing.
+    let req_incomplete = match parse_http_request(chunked_req_head) {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }
+    assert(req_incomplete)
+
+    let res_incomplete = match parse_http_response(CHUNKED_RESPONSE_HEAD) {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }
+    assert(res_incomplete)
+
+    // Complete empty chunked request body (0\r\n\r\n) parses cleanly.
+    let ok_req = parse_http_request(chunked_req_head + "0\r\n\r\n") catch { assert(false); return }
+    let ok_req_body = ok_req.body_text() catch { assert(false); return }
+    assert_eq(ok_req_body, "")
+
+    // Non-chunked Transfer-Encoding still returns UnsupportedTransferEncoding.
+    let req_unsupported_te = match parse_http_request(
+        "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: gzip\r\n\r\n",
     ) {
         Err(HttpErr.UnsupportedTransferEncoding) => true,
         _ => false,
     }
-    assert(req_err)
+    assert(req_unsupported_te)
+
+    // Truncated chunk, invalid chunk-size, and trailing data classifications remain unchanged.
+    let req_truncated_chunk = match parse_http_request(chunked_req_head + "5\r\nhel") {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }
+    assert(req_truncated_chunk)
+
+    let req_bad_size = match parse_http_request(chunked_req_head + "zz\r\n") {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }
+    assert(req_bad_size)
+
+    let req_trailing = match parse_http_request(chunked_req_head + "2\r\nok\r\n0\r\n\r\nextra") {
+        Err(HttpErr.TrailingData) => true,
+        _ => false,
+    }
+    assert(req_trailing)
 
     // Full response parsing enforces aggregate trailer budget and TrailingData.
     let multi_32768 = repeated_short_trailers(4096)

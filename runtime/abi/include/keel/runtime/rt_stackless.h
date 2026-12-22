@@ -12,7 +12,7 @@ extern "C" {
  * (and legacy LLVM switched-resume coroutines until Track 4 removal).
  * The per-task segmented bump slab is independent of the scheduler. */
 #define KEEL_ASYNC_FRAME_INITIAL (512u)
-#define KEEL_ASYNC_FRAME_LIMIT (512u * 1024u)
+#define KEEL_ASYNC_FRAME_LIMIT (8u * 1024u * 1024u)
 #define KEEL_SL_PENDING 1
 
 typedef enum keel_poll_status {

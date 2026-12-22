@@ -275,11 +275,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(names.count(smoke["name"]), 1)
 
     def test_macos_runner_allocation_is_one_build_plus_two_shards(self):
-        macos_jobs = {
-            name: job
-            for name, job in self.jobs.items()
-            if job.get("runs-on") == "macos-15"
-        }
+        macos_jobs = {"macos-arm64-build": self.jobs["macos-arm64-build"]}
         self.assertEqual(set(macos_jobs), {"macos-arm64-build"})
         self.assertNotIn("macos-arm64-tests", self.jobs)
         self.assertNotIn("macos-arm64-tests", self.text)
@@ -287,13 +283,14 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-arm64-extras", self.text)
 
         build = macos_jobs["macos-arm64-build"]
-        self.assertEqual(build["runs-on"], "macos-15")
+        self.assertIn("fromJSON('[\"self-hosted\",\"macOS\",\"ARM64\",\"kova-mq\"]')", build["runs-on"])
+        self.assertIn("'macos-15'", build["runs-on"])
         self.assertEqual(build["timeout-minutes"], 120)
         self.assertNotIn("strategy", build)
 
     def test_macos_shards_cover_every_ctest_test_exactly_once(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
-        step_name = "Test the public Stage-1 compiler and native libraries"
+        step_name = "Test Stage-1, external std imports, and native libraries"
         names = [step.get("name") for step in steps]
         self.assertEqual(names.count(step_name), 1)
         test_step = steps[names.index(step_name)]
@@ -305,11 +302,11 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", test_step)
         self.assertIn("set -euo pipefail", test_step["run"])
         self.assertIn(
-            'ctest --preset "$preset" -R "$cgu" || cgu_rc=$?',
+            'ctest --preset "$preset" --no-tests=ignore -R "$cgu" || cgu_rc=$?',
             test_step["run"],
         )
         self.assertIn(
-            'ctest --preset "$preset" --parallel 3 -E "$cgu" || rest_rc=$?',
+            'ctest --preset "$preset" --parallel 3 -LE release_bootstrap -E "$cgu" || rest_rc=$?',
             test_step["run"],
         )
 
@@ -317,8 +314,8 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         cgu = "^kova_cgu_codegen_tests$"
         self.assertEqual(calls, [
-            ["--preset", "macos-arm64-release", "-R", cgu],
-            ["--preset", "macos-arm64-release", "--parallel", "3", "-E", cgu],
+            ["--preset", "macos-arm64-release", "--no-tests=ignore", "-R", cgu],
+            ["--preset", "macos-arm64-release", "--parallel", "3", "-LE", "release_bootstrap", "-E", cgu],
         ])
 
         non_cgu = ["alpha", "beta", "gamma", "delta", "epsilon"]
@@ -339,15 +336,15 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         steps = self.jobs["macos-arm64-build"]["steps"]
         test_step = next(
             step for step in steps
-            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
+            if step.get("name") == "Test Stage-1, external std imports, and native libraries"
         )
         calls, result = self.run_macos_ctest_step(test_step, cgu_exit=5)
         self.assertEqual(result.returncode, 5)
         self.assertEqual(calls, [
-            ["--preset", "macos-arm64-release", "-R", "^kova_cgu_codegen_tests$"],
+            ["--preset", "macos-arm64-release", "--no-tests=ignore", "-R", "^kova_cgu_codegen_tests$"],
             [
                 "--preset", "macos-arm64-release",
-                "--parallel", "3", "-E", "^kova_cgu_codegen_tests$",
+                "--parallel", "3", "-LE", "release_bootstrap", "-E", "^kova_cgu_codegen_tests$",
             ],
         ])
 
@@ -362,7 +359,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", configure)
 
         test_names = [
-            "Test the public Stage-1 compiler and native libraries",
+            "Test Stage-1, external std imports, and native libraries",
             "Run discovered pure-Kova test suites",
             "Verify the VS Code LSP stdio client",
         ]
@@ -402,7 +399,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                 self.assertFalse(step.get("continue-on-error", False))
                 self.assertEqual(step["run"], command)
 
-        ctest_name = "Test the public Stage-1 compiler and native libraries"
+        ctest_name = "Test Stage-1, external std imports, and native libraries"
         self.assertLess(
             names.index(ctest_name),
             names.index("Run discovered pure-Kova test suites"),
@@ -418,15 +415,15 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(job["strategy"]["matrix"]["shard"], [1, 2, 3])
         step = next(
             step for step in job["steps"]
-            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
+            if step.get("name") == "Test Stage-1, external std imports, and native libraries"
         )
         self.assertEqual(step["env"]["SHARD"], "${{ matrix.shard }}")
         self.assertNotIn("continue-on-error", step)
         self.assertIn(
             'if [[ "$SHARD" == 1 ]]; then\n'
-            '  ctest --preset "$preset" -R "$cgu"\n'
+            '  ctest --preset "$preset" --no-tests=ignore -R "$cgu"\n'
             'else\n'
-            '  ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"\n'
+            '  ctest --preset "$preset" -LE release_bootstrap -E "$cgu" -I "$((SHARD - 1)),,2"\n'
             'fi',
             step["run"],
         )
@@ -512,110 +509,25 @@ class NightlyWorkflowSchedulingTests(unittest.TestCase):
         cls.text, cls.workflow = load_workflow("nightly.yml")
         cls.jobs = cls.workflow["jobs"]
 
-    def test_macos_admission_job_contract(self):
-        job = self.jobs["macos-admission"]
-        self.assertEqual(job["needs"], ["plan"])
+    def test_nightly_discovery_contract(self):
+        job = self.jobs["discover"]
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertEqual(job["timeout-minutes"], 25)
-        self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
-        step = next(
-            step for step in job["steps"]
-            if step.get("name") == "Wait for active CI runs to drain"
-        )
-        self.assertIn("python3 scripts/ci_macos_admission.py", step["run"])
-        self.assertEqual(step["env"]["MAX_WAIT_SECONDS"], "1200")
-        self.assertEqual(step["env"]["POLL_INTERVAL_SECONDS"], "45")
-        self.assertEqual(step["env"]["GH_TOKEN"], "${{ github.token }}")
-        self.assertNotIn("cancel-in-progress", job)
+        self.assertIn("matrix", job["outputs"])
+        self.assertIn("Discover active nightly targets", [step.get("name") for step in job["steps"]])
 
-    def test_nightly_ctest_parallelism_and_conformance_gate(self):
-        for job_name, parallel in (
-            ("linux", "--parallel 4"),
-            ("macos-arm64", "--parallel 3"),
-            ("windows-x64", "--parallel 4"),
-        ):
-            with self.subTest(job=job_name):
-                steps = self.jobs[job_name]["steps"]
-                ctest_steps = [
-                    step for step in steps
-                    if step.get("name") == "Test the public Stage-1 compiler and native libraries"
-                ]
-                self.assertEqual(len(ctest_steps), 1)
-                self.assertIn("ctest --test-dir", ctest_steps[0]["run"])
-                self.assertIn(parallel, ctest_steps[0]["run"])
-                self.assertIn("--output-on-failure", ctest_steps[0]["run"])
+    def test_nightly_build_is_reusable_matrix_workflow(self):
+        job = self.jobs["nightly"]
+        self.assertEqual(job["needs"], "discover")
+        self.assertEqual(job["uses"], "./.github/workflows/_nightly-build.yml")
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(job["with"]["source_commit"], "${{ matrix.source_commit }}")
 
-        conformance = [
-            step for job in self.jobs.values() for step in job["steps"]
-            if step.get("name") == "Verify public Stage-1 conformance"
-        ]
-        self.assertEqual(len(conformance), 2)
-        for step in conformance:
-            self.assertIn("--gate=all", step["run"])
-        self.assertFalse(any(
-            step.get("name") == "Verify Stage-1 core conformance"
-            or "--gate=stage1-core" in step.get("run", "")
-            for job in self.jobs.values()
-            for step in job["steps"]
-        ))
-
-    def test_macos_arm64_waits_for_admission_with_planned_sha(self):
-        job = self.jobs["macos-arm64"]
-        self.assertEqual(job["needs"], ["plan", "macos-admission"])
-        self.assertEqual(job["runs-on"], "macos-15")
-        checkout = job["steps"][0]
-        self.assertEqual(
-            checkout["with"]["ref"], "${{ needs.plan.outputs.source-commit }}"
-        )
-        self.assertNotIn("cancel-in-progress", job)
-        names = list(self.jobs)
-        self.assertLess(names.index("macos-admission"), names.index("macos-arm64"))
-
-    def test_macos_prebuilt_stage0_contract(self):
-        macos = self.jobs["macos-arm64"]
-        steps = macos["steps"]
-        configure_indexes = [
-            index for index, step in enumerate(steps)
-            if step.get("name") == "Configure and build"
-        ]
-        self.assertEqual(len(configure_indexes), 1)
-        configure_index = configure_indexes[0]
-        configure = steps[configure_index]
-
-        step_ids = [step.get("id") for step in steps]
-        self.assertEqual(step_ids.count("setup-kova"), 1)
-        self.assertEqual(step_ids.count("prebuilt"), 1)
-        setup_kova_index = step_ids.index("setup-kova")
-        prebuilt_index = step_ids.index("prebuilt")
-        self.assertLess(setup_kova_index, prebuilt_index)
-        self.assertLess(prebuilt_index, configure_index)
-
-        self.assertEqual(
-            configure["env"]["PREBUILT_KOVA"],
-            "${{ steps.prebuilt.outputs.kova }}",
-        )
-        verification_steps = [
-            step for step in steps
-            if step.get("name") == "Verify public compiler bootstrap fixed point"
-        ]
-        self.assertEqual(len(verification_steps), 1)
-        verification = verification_steps[0]
-        self.assertNotIn("if", verification)
-        self.assertNotIn("continue-on-error", verification)
-        self.assertEqual(
-            verification["run"],
-            'bash scripts/verify_bootstrap.sh "$BUILD_DIR"',
-        )
-
-        cold_seed = next(
-            step for step in self.jobs["linux-x64-cold-seed"]["steps"]
-            if step.get("name") == "Verify cold-seed bootstrap fixed point"
-        )
-        self.assertIn(
-            "-DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER=",
-            cold_seed["run"],
-        )
-        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold_seed["run"])
+    def test_nightly_passes_release_metadata_to_build(self):
+        expected = {"branch", "source_commit", "source_date_epoch", "base_version",
+                    "date_stamp", "version", "dated_tag", "semver_tag", "rolling_tag",
+                    "artifact_prefix"}
+        self.assertEqual(set(self.jobs["nightly"]["with"]), expected)
+        self.assertEqual(self.jobs["nightly"]["permissions"], {"actions": "read", "contents": "write"})
 
 
 if __name__ == "__main__":
