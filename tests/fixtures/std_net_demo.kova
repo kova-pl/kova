@@ -257,6 +257,56 @@ fn pool_checks() -> Result[void, NetErr] {
     return Ok(void)
 }
 
+fn udp_checks() -> Result[void, NetErr] {
+    let sender = UdpSocket.bind_loopback(0)?
+    defer sender.close()
+    let receiver = UdpSocket.bind_loopback(0)?
+    defer receiver.close()
+
+    require("UDP rejects zero max_bytes", match receiver.recv_from(ByteSize.b(0)) {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    })
+    require("UDP rejects max_bytes above 65535", match receiver.recv_from(ByteSize.b(65536)) {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    })
+
+    let payload = "hello"
+    assert_eq(sender.send_to_loopback(receiver.local_port(), payload.as_bytes())?, 5)
+    require("UDP rejects datagram larger than max_bytes", match receiver.recv_from(ByteSize.b(4)) {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    })
+
+    assert_eq(sender.send_to_loopback(receiver.local_port(), payload.as_bytes())?, 5)
+    let exact = receiver.recv_from(ByteSize.b(5))?
+    defer exact.drop()
+    require(
+        "UDP exact-limit datagram returns compact Bytes",
+        exact.eq(payload.as_bytes()) && exact.len() == 5 && exact.capacity() == 5,
+    )
+
+    let short_payload = "abc"
+    assert_eq(sender.send_to_loopback(receiver.local_port(), short_payload.as_bytes())?, 3)
+    let compact = receiver.recv_from(ByteSize.b(1024))?
+    defer compact.drop()
+    require(
+        "UDP normal receive avoids 64 KiB capacity amplification",
+        compact.eq(short_payload.as_bytes()) && compact.len() == 3 && compact.capacity() == 3,
+    )
+
+    let empty_payload = ""
+    assert_eq(sender.send_to_loopback(receiver.local_port(), empty_payload.as_bytes())?, 0)
+    let empty = receiver.recv_from(ByteSize.b(8))?
+    defer empty.drop()
+    require(
+        "UDP preserves empty datagram semantics with zero capacity",
+        empty.len() == 0 && empty.capacity() == 0,
+    )
+    return Ok(void)
+}
+
 fn main() -> i64 {
     dns_checks() catch { println("DNS wire codec failed"); return 1 }
     println("DNS wire codec PASS")
@@ -264,5 +314,6 @@ fn main() -> i64 {
     println("TCP frames PASS")
     pool_checks() catch { println("TCP connection pool failed"); return 1 }
     println("TCP connection pool PASS")
+    udp_checks() catch { println("UDP datagrams failed"); return 1 }
     return 0
 }

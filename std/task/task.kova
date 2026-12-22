@@ -456,6 +456,8 @@ struct LimitState {
     rejected: i64,
     inflight: i64,
     max_concurrent: i64,
+    users: i64,
+    retiring: bool,
 }
 
 fn limit_state(address: i64) -> LimitState {
@@ -464,6 +466,68 @@ fn limit_state(address: i64) -> LimitState {
 
 fn limit_store(address: i64, state: LimitState) -> void {
     unsafe { ptr_store[LimitState](address, 0, state) }
+}
+
+// Every limiter operation holds a state lease. Spawn leases remain held until
+// the runtime invokes the completion callback, including failed reservations.
+fn limit_enter(address: i64) -> bool {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    if state.retiring {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return false
+    }
+    state.users += 1
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return true
+}
+
+fn limit_exit(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    state.users -= 1
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+// A successful reservation keeps one lease for the submitting operation and
+// one lease for the runtime callback. The callback lease prevents a fast task
+// from freeing state before record_admission() finishes.
+fn limit_retain(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    state.users += 1
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+fn limit_retire(address: i64) -> bool {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    if state.retiring {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return false
+    }
+    state.retiring = true
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return true
+}
+
+fn limit_unretire(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    state.retiring = false
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+fn limit_users(address: i64) -> i64 {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let users = limit_state(address).users
+    unsafe { keel_sync_resource_unlock(gate) }
+    return users
 }
 
 // Concurrency-capped TaskManager. Each admitted task owns one slot until its
@@ -484,6 +548,8 @@ impl LimitMgr {
             rejected: 0,
             inflight: 0,
             max_concurrent: limit,
+            users: 0,
+            retiring: false,
         })
         return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
     }
@@ -496,21 +562,30 @@ impl LimitMgr {
     }
 
     pub fn admitted_count(self) -> i64 {
+        if !limit_enter(self.state.raw()) { return 0 }
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        return limit_state(self.state.raw()).admitted
+        let admitted = limit_state(self.state.raw()).admitted
+        unsafe { keel_sync_resource_unlock(gate) }
+        limit_exit(self.state.raw())
+        return admitted
     }
 
     pub fn rejected_count(self) -> i64 {
+        if !limit_enter(self.state.raw()) { return 0 }
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        return limit_state(self.state.raw()).rejected
+        let rejected = limit_state(self.state.raw()).rejected
+        unsafe { keel_sync_resource_unlock(gate) }
+        limit_exit(self.state.raw())
+        return rejected
     }
 
     pub fn max_concurrent(self) -> i64 {
+        if !limit_enter(self.state.raw()) { return 0 }
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        return limit_state(self.state.raw()).max_concurrent
+        let max_concurrent = limit_state(self.state.raw()).max_concurrent
+        unsafe { keel_sync_resource_unlock(gate) }
+        limit_exit(self.state.raw())
+        return max_concurrent
     }
 
     pub fn inner(self) -> TaskMgr {
@@ -519,8 +594,15 @@ impl LimitMgr {
 
     pub fn destroy(self) -> void {
         let state = self.state.raw()
+        if unsafe { !keel_vthread_is_registered(self.inner.handle) } { return }
+        if !limit_retire(state) { return }
         self.inner.destroy()
-        __free_state(state)
+        if unsafe { keel_vthread_is_retired(self.inner.handle) } {
+            while limit_users(state) != 0 {}
+            __free_state(state)
+            return
+        }
+        limit_unretire(state)
     }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
@@ -529,26 +611,42 @@ impl LimitMgr {
         return Err(SpawnErr.Other)
     }
 
+    @internal
+    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        let permit = limit_spawn_prepare(self, size, alignment)
+        if permit <= 0 { return spawn_result(permit) }
+        let storage = unsafe { keel_vthread_spawn_permit_storage(permit) }
+        buffer_copy(storage, env, size)
+        let discard: NativeEntry = |_address: i64| {}
+        unsafe { keel_vthread_spawn_permit_commit(permit, run, discard) }
+        return Ok(void)
+    }
+
     fn reserve_slot(self) -> Result[void, SpawnErr] {
+        if !limit_enter(self.state.raw()) { return Err(SpawnErr.Overloaded) }
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
         let mut state = limit_state(self.state.raw())
         if state.inflight >= state.max_concurrent {
             state.rejected += 1
             limit_store(self.state.raw(), state)
+            unsafe { keel_sync_resource_unlock(gate) }
+            limit_exit(self.state.raw())
             return Err(SpawnErr.Overloaded)
         }
         state.inflight += 1
         limit_store(self.state.raw(), state)
+        unsafe { keel_sync_resource_unlock(gate) }
         return Ok(void)
     }
 
+    // reserve_slot holds the state lease while the scheduler publishes the
+    // permit. Keep that lease through this update and the done callback.
     fn record_admission(self) -> void {
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
         let mut state = limit_state(self.state.raw())
         state.admitted += 1
         limit_store(self.state.raw(), state)
+        unsafe { keel_sync_resource_unlock(gate) }
     }
 
     fn release_slot(self) -> void {
@@ -558,10 +656,11 @@ impl LimitMgr {
 
 fn limit_release_slot(address: i64) -> void {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    defer { unsafe { keel_sync_resource_unlock(gate) } }
     let mut state = limit_state(address)
     state.inflight -= 1
     limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    limit_exit(address)
 }
 
 // limit_spawn_prepare owns one limiter slot until the runtime has either
@@ -572,6 +671,7 @@ extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, align
 
 fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
     if manager.reserve_slot().is_err() { return -1 }
+    limit_retain(manager.state.raw())
     let done: extern "C" fn(i64) -> void = |address: i64| {
         limit_release_slot(address)
     }
@@ -580,23 +680,28 @@ fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
     }
     if permit <= 0 {
         manager.release_slot()
+        limit_exit(manager.state.raw())
         return permit
     }
     manager.record_admission()
+    limit_exit(manager.state.raw())
     return permit
 }
 
 // Compatibility entry for compilers that still box plain closures.
 fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
     manager.reserve_slot()?
+    limit_retain(manager.state.raw())
     manager.inner.spawn(move || {
         defer manager.release_slot()
         unsafe { run(env) }
     }) catch error {
         manager.release_slot()
+        limit_exit(manager.state.raw())
         return Err(error)
     }
     manager.record_admission()
+    limit_exit(manager.state.raw())
     return Ok(void)
 }
 
@@ -610,9 +715,12 @@ impl TaskManager for LimitMgr {
     }
 
     pub fn active_count(self) -> i64 {
+        if !limit_enter(self.state.raw()) { return 0 }
         let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        return limit_state(self.state.raw()).inflight
+        let active = limit_state(self.state.raw()).inflight
+        unsafe { keel_sync_resource_unlock(gate) }
+        limit_exit(self.state.raw())
+        return active
     }
 }
 
@@ -958,3 +1066,8 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
     let _joined = par_pair[A, B, E](mgr, first, second, a, b, false)?
     return Ok((par_output[A, E](a), par_output[B, E](b)))
 }
+
+@no_suspend
+extern "C" fn keel_vthread_is_retired(manager: i64) -> bool
+@no_suspend
+extern "C" fn keel_vthread_is_registered(manager: i64) -> bool

@@ -152,6 +152,38 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn('apt_prefix=(sudo)', run)
         self.assertIn('"${apt_prefix[@]}" apt-get update', run)
 
+    def test_ghcr_jobs_install_oras_before_authentication(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        authenticated_jobs = []
+        for job_name, job in jobs.items():
+            steps = job.get("steps", [])
+            for index, step in enumerate(steps):
+                if step.get("name") != "Authenticate oras with GHCR when available":
+                    continue
+                authenticated_jobs.append(job_name)
+                setup = steps[index - 1]
+                self.assertEqual(setup.get("uses"), "oras-project/setup-oras@v1")
+                self.assertEqual(setup.get("if"), "runner.os == 'Windows' || runner.os == 'macOS'")
+        self.assertEqual(set(authenticated_jobs), {
+            "linux-x64-build", "macos-arm64-build", "windows-x64-build",
+            "linux-x64-tests", "linux-x64-extras",
+        })
+
+    def test_non_linux_cache_jobs_have_zstd_available_for_tar_zst_archives(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        mac_dependencies = next(
+            step["run"] for step in jobs["macos-arm64-build"]["steps"]
+            if step.get("name") == "Install macOS build dependencies"
+        )
+        self.assertIn("command -v zstd >/dev/null || brew install zstd", mac_dependencies)
+        windows_tools_index = next(
+            index for index, step in enumerate(jobs["windows-x64-build"]["steps"])
+            if step.get("name") == "Fetch the pinned Windows toolchain SDK"
+        )
+        archive_tools = jobs["windows-x64-build"]["steps"][windows_tools_index + 1]
+        self.assertEqual(archive_tools.get("name"), "Verify Windows archive tools")
+        self.assertIn("zstd --version", archive_tools.get("run", ""))
+
     def test_linux_jobs_guard_apt_get_for_z3_in_containers(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         linux_jobs = {name: job for name, job in jobs.items() if name.startswith("linux-")}
@@ -205,7 +237,14 @@ class WorkflowCacheTests(unittest.TestCase):
             "group": "ci-cache-warm-${{ github.ref }}",
             "cancel-in-progress": True,
         })
-        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read"})
+        permission_rank = {"none": 0, "read": 1, "write": 2}
+        for permission, required_level in ci["permissions"].items():
+            with self.subTest(permission=permission):
+                self.assertIn(permission, workflow["permissions"])
+                self.assertGreaterEqual(
+                    permission_rank[workflow["permissions"][permission]],
+                    permission_rank[required_level],
+                )
         self.assertEqual(workflow["jobs"], {"warm": {
             "if": MAIN_REF,
             "uses": "./.github/workflows/ci.yml",

@@ -13,6 +13,7 @@ import kova_hir_share_generics
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_TLS,
     CBPIR_GLOBAL_TLS,
+    CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_EXTERN, CBPIR_FN_BORROW_MUT_SELF,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI,
 }
@@ -247,6 +248,49 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     return def_id
 }
 
+// Propagate uniqueness through interned owning type shapes. A Drop impl can mark
+// a definition after a wrapper was interned, so pool row flags alone are
+// insufficient here.
+fn hir_type_is_unique(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return false }
+    let r = hir.pool.type_row(tid)
+    if (r.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY {
+        return hir_type_is_unique(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_is_unique(hir, r.first, depth + 1) ||
+            hir_type_is_unique(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_is_unique(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.first != HIR_NONE {
+        let base_row = hir.pool.type_row(r.first)
+        if hir_type_is_unique(hir, r.first, depth + 1) {
+            return true
+        }
+        if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                if hir_type_is_unique(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+        }
+    }
+    return false
+}
+
+
 pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                               mut hir: TypedHir, mut ctx: HirResolveContext, imports: PkgExports) -> TypedHir {
     hir.module.file_count = hir_u32(asts.len())
@@ -302,11 +346,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let it = arena.node(arena.extra_at(hir_u32(item_start + j)))
                         let orig = arena.str_at(it.data0)
                         let local_name = if it.data1 != AST_NONE { arena.str_at(it.data1) } else { orig }
-                        let _old = ctx.import_aliases.insert(local_name, ipath + "." + orig)
+                        ctx.insert_import_alias(arena.file_id, local_name, ipath + "." + orig)
                         j += 1
                     }
                 } else if !str_eq(alias, "") {
-                    let _old = ctx.import_aliases.insert(alias, ipath)
+                    ctx.insert_import_alias(arena.file_id, alias, ipath)
                 }
             } else if decl.kind == AST_STRUCT_DECL {
                 let sname = arena.str_at(decl.data0)
@@ -362,6 +406,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         trait_arg_type_id: HIR_NONE,
                         target_type_id: tid,
                         is_no_suspend: false,
+                        is_imported: false,
                         method_start: 0,
                         method_len: 0,
                         span: decl.span,
@@ -416,6 +461,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         trait_arg_type_id: HIR_NONE,
                         target_type_id: tid,
                         is_no_suspend: false,
+                        is_imported: false,
                         method_start: 0,
                         method_len: 0,
                         span: decl.span,
@@ -514,13 +560,18 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 let mut has_int = false
                 let mut int_val: i64 = 0
+                let mut is_unsigned_hi = false
                 let mut str_sym: SymId = HIR_NONE
                 let mut is_invalid_const = false
                 let eval_res = hir_eval_const_int_checked(arena, ctx, decl.data2)
                 if eval_res.status == HIR_CONST_EVAL_OK {
                     has_int = true
                     int_val = eval_res.value
-                    let _oldc = ctx.const_ints.insert(gname, eval_res.value)
+                    is_unsigned_hi = eval_res.is_unsigned_hi
+                    let _oldc = ctx.const_ints.insert(gname, HirConstInt {
+                        value: eval_res.value,
+                        is_unsigned_hi: eval_res.is_unsigned_hi,
+                    })
                 } else if eval_res.status == HIR_CONST_EVAL_INVALID {
                     is_invalid_const = true
                     hir.diags.error("E0202", eval_res.span, eval_res.message)
@@ -546,6 +597,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     is_tls: ann.is_tls,
                     has_const_int: has_int,
                     const_int: int_val,
+                    is_unsigned_hi: is_unsigned_hi,
                     const_str_sym: str_sym,
                     init_expr: HIR_NONE,
                     span: decl.span,
@@ -604,9 +656,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     total_abi += fann.abi_count
                     let fty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, fn_ast.data1)
                     if hir.pool.is_unique(fty) { any_unique = true }
-                    if hir.pool.type_uses_tparam(fty) { any_tparam_field = true }
-                    if !hir.pool.is_send(fty) && hir.pool.type_row(fty).kind != HIR_TY_PARAM { all_send = false }
-                    if !hir.pool.is_sync(fty) && hir.pool.type_row(fty).kind != HIR_TY_PARAM { all_sync = false }
+                    if hir_type_uses_tparam(hir, fty, 0) { any_tparam_field = true }
+                    if !hir_type_preserves_send(hir, fty, 0) { all_send = false }
+                    if !hir_type_preserves_sync(hir, fty, 0) { all_sync = false }
                     hir.fields.push(HirFieldDef {
                         name_sym: hir.pool.intern_sym(fname),
                         type_id: fty,
@@ -724,6 +776,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let (tp_s, tp_l) = collect_type_params_into_map(arena, hir, tparams_node, tmap)
                 let v_start = hir_u32(hir.variants.len())
                 let mut v_count: u32 = 0
+                let mut any_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
+                let mut any_tparam_field = false
+                let mut all_send = (td.sema_flags & HIR_TSEMA_SEND) != 0
+                let mut all_sync = (td.sema_flags & HIR_TSEMA_SYNC) != 0
                 let mut j: i64 = 0
                 while j < v_ast_len {
                     let vn = arena.node(arena.extra_at(hir_u32(v_ast_start + j)))
@@ -741,13 +797,18 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     while k < p_ast_len {
                         let pnode_id = arena.extra_at(hir_u32(p_ast_start + k))
                         let pnode = arena.node(pnode_id)
-                        if is_struct_p && pnode.kind == AST_FIELD_DECL {
+                        let pty = if is_struct_p && pnode.kind == AST_FIELD_DECL {
                             let key = hir_attr_prefix(hir, td, vname) + "=payload." + hir_fmt_i64(k)
                             let _ = hir.attributes.insert(key, arena.str_at(pnode.data0))
-                            payloads.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, pnode.data1))
+                            hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, pnode.data1)
                         } else {
-                            payloads.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, pnode_id))
+                            hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, pnode_id)
                         }
+                        if hir.pool.is_unique(pty) { any_unique = true }
+                        if hir_type_uses_tparam(hir, pty, 0) { any_tparam_field = true }
+                        if !hir_type_preserves_send(hir, pty, 0) { all_send = false }
+                        if !hir_type_preserves_sync(hir, pty, 0) { all_sync = false }
+                        payloads.push(pty)
                         k += 1
                     }
                     let ps = hir.push_extra_vec(payloads)
@@ -768,8 +829,15 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 td.type_param_len = tp_l
                 td.variant_start = v_start
                 td.variant_len = v_count
+                if any_unique { td.sema_flags = (td.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE }
+                if any_tparam_field { td.sema_flags = td.sema_flags | HIR_TSEMA_USES_TPARAM }
+                if !all_send { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SEND }
+                if !all_sync { td.sema_flags = td.sema_flags & ~HIR_TSEMA_SYNC }
                 let mut ts = hir.types
                 ts.index_set(hir_i64(def_id), td)
+                let mut trow = hir.pool.type_row(td.type_id)
+                trow.sema_flags = td.sema_flags
+                hir.pool.update_type_row(td.type_id, trow)
             } else if decl.kind == AST_TRAIT_DECL {
                 let tname = arena.str_at(decl.data0)
                 let Some(tr_def_id) = ctx.trait_by_name.get(tname) else { i += 1; continue }
@@ -930,7 +998,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
 
                 let impl_id = hir_u32(hir.impls.len())
-                let impl_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
+                let impl_trait_lookup = if !str_eq(trait_name, "") { ctx.resolve_import_alias(arena.file_id, trait_name) } else { "" }
+                let mut impl_trait_id = if !str_eq(impl_trait_lookup, "") { ctx.trait_by_name.get(impl_trait_lookup) ?? HIR_NONE } else { HIR_NONE }
+                if impl_trait_id == HIR_NONE && !str_eq(impl_trait_lookup, "") {
+                    impl_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(impl_trait_lookup)) ?? HIR_NONE
+                }
                 let method_ids = DomainVec[u32].with_capacity(m_len)
                 let mut j: i64 = 0
                 while j < m_len {
@@ -979,15 +1051,16 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ms = hir.push_extra_vec(method_ids)
                 hir.impls.push(HirImplDef {
                     def_id: impl_id,
-                    trait_sym: hir.pool.intern_sym_opt(trait_name),
+                    trait_sym: hir.pool.intern_sym_opt(impl_trait_lookup),
                     trait_arg_type_id: trait_arg_tid,
                     target_type_id: owner_tid,
                     is_no_suspend: impl_no_susp,
+                    is_imported: false,
                     method_start: ms,
                     method_len: hir_u32(method_ids.len()),
                     span: decl.span,
                 })
-                if str_eq(trait_name, "Drop") && target_row.def_id != HIR_NONE {
+                if (str_eq(trait_name, "Drop") || str_eq(hir_last_dot_segment(impl_trait_lookup), "Drop")) && target_row.def_id != HIR_NONE {
                     let mut dtd = hir.types.index_get(hir_i64(target_row.def_id))
                     dtd.sema_flags = (dtd.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
                     let mut ts = hir.types
@@ -1004,7 +1077,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         fi += 1
     }
 
-    // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE across struct fields and enum variants.
+    // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE, HIR_TSEMA_USES_TPARAM,
+    // and Send/Sync across struct fields and enum variants.
     let mut changed = true
     let mut iter_cap: i64 = 0
     while changed && iter_cap < 32 {
@@ -1013,14 +1087,32 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
         let mut ti: i64 = 0
         while ti < hir.types.len() {
             let mut td = hir.types.index_get(ti)
-            if (td.sema_flags & HIR_TSEMA_UNIQUE) == 0 {
+            let check_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) == 0
+            let check_tparam = td.type_param_len > 0 && (td.sema_flags & HIR_TSEMA_USES_TPARAM) == 0
+            let check_send = (td.sema_flags & HIR_TSEMA_SEND) != 0
+            let check_sync = (td.sema_flags & HIR_TSEMA_SYNC) != 0
+            if (check_unique || check_tparam || check_send || check_sync) && (td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM) {
                 let mut found_unique = false
+                let mut found_tparam = false
+                let mut clear_send = false
+                let mut clear_sync = false
                 if td.kind == HIR_TY_STRUCT {
                     let mut fk: i64 = 0
                     while fk < hir_i64(td.field_len) {
                         let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
-                        if hir.pool.is_unique(fd.type_id) {
+                        if check_unique && hir_type_is_unique(hir, fd.type_id, 0) {
                             found_unique = true
+                        }
+                        if check_tparam && hir_type_uses_tparam(hir, fd.type_id, 0) {
+                            found_tparam = true
+                        }
+                        if check_send && !hir_type_preserves_send(hir, fd.type_id, 0) {
+                            clear_send = true
+                        }
+                        if check_sync && !hir_type_preserves_sync(hir, fd.type_id, 0) {
+                            clear_sync = true
+                        }
+                        if (!check_unique || found_unique) && (!check_tparam || found_tparam) && (!check_send || clear_send) && (!check_sync || clear_sync) {
                             break
                         }
                         fk += 1
@@ -1032,18 +1124,36 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let mut pk: i64 = 0
                         while pk < hir_i64(vd.payload_len) {
                             let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pk)
-                            if hir.pool.is_unique(pty) {
+                            if check_unique && hir_type_is_unique(hir, pty, 0) {
                                 found_unique = true
+                            }
+                            if check_tparam && hir_type_uses_tparam(hir, pty, 0) {
+                                found_tparam = true
+                            }
+                            if check_send && !hir_type_preserves_send(hir, pty, 0) {
+                                clear_send = true
+                            }
+                            if check_sync && !hir_type_preserves_sync(hir, pty, 0) {
+                                clear_sync = true
+                            }
+                            if (!check_unique || found_unique) && (!check_tparam || found_tparam) && (!check_send || clear_send) && (!check_sync || clear_sync) {
                                 break
                             }
                             pk += 1
                         }
-                        if found_unique { break }
+                        if (!check_unique || found_unique) && (!check_tparam || found_tparam) && (!check_send || clear_send) && (!check_sync || clear_sync) {
+                            break
+                        }
                         vk += 1
                     }
                 }
-                if found_unique {
-                    td.sema_flags = (td.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                let mut next_sema = td.sema_flags
+                if found_unique { next_sema = (next_sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE }
+                if found_tparam { next_sema = next_sema | HIR_TSEMA_USES_TPARAM }
+                if clear_send { next_sema = next_sema & ~HIR_TSEMA_SEND }
+                if clear_sync { next_sema = next_sema & ~HIR_TSEMA_SYNC }
+                if next_sema != td.sema_flags {
+                    td.sema_flags = next_sema
                     let mut ts = hir.types
                     ts.index_set(ti, td)
                     let mut trow = hir.pool.type_row(td.type_id)
@@ -1054,6 +1164,30 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             }
             ti += 1
         }
+    }
+
+    // Sync derived HirTypePool rows (wrappers & generic instantiations) after
+    // fixed-point propagation and late Drop markings.
+    let pool_n = hir.pool.type_count()
+    let mut pi: i64 = 0
+    while pi < pool_n {
+        let ptid = hir_u32(pi)
+        let mut prow = hir.pool.type_row(ptid)
+        let mut next_p_sema = prow.sema_flags
+        if hir_type_is_unique(hir, ptid, 0) {
+            next_p_sema = (next_p_sema & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+        }
+        if (next_p_sema & HIR_TSEMA_SEND) != 0 && !hir_type_preserves_send(hir, ptid, 0) {
+            next_p_sema = next_p_sema & ~HIR_TSEMA_SEND
+        }
+        if (next_p_sema & HIR_TSEMA_SYNC) != 0 && !hir_type_preserves_sync(hir, ptid, 0) {
+            next_p_sema = next_p_sema & ~HIR_TSEMA_SYNC
+        }
+        if next_p_sema != prow.sema_flags {
+            prow.sema_flags = next_p_sema
+            hir.pool.update_type_row(ptid, prow)
+        }
+        pi += 1
     }
 
     if sg_provider_enabled(hir.module.pkg_name) {
@@ -1176,6 +1310,17 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             let (tmpl_off, tmpl_len) = if f.is_generic && !f.is_method && f.body_id != HIR_NONE && sg_provider_enabled(hir.module.pkg_name) {
                 hir_encode_exported_generic_body(hir, f.def_id, exp.generic_templates)
             } else { (hir_u32(0), hir_u32(0)) }
+            let bound_start = hir_u32(exp.str_pool.len())
+            let mut bound_len: u32 = 0
+            let mut bound_i: i64 = 0
+            while bound_i < hir.type_param_bounds.len() {
+                let bound = hir.type_param_bounds.index_get(bound_i)
+                if bound.owner_fn_id == f.def_id {
+                    exp.str_pool.push(hir_fmt_u32(bound.param_idx) + "|" + hir.pool.sym_text(bound.trait_sym))
+                    bound_len += 1
+                }
+                bound_i += 1
+            }
             exp.funcs.push(ExportedFunc {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(f.name_sym),
@@ -1187,6 +1332,8 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 effect_flags: f.effect_flags,
                 effects_of_mask: f.effects_of_param_mask,
                 type_param_count: f.type_param_len,
+                bound_start: bound_start,
+                bound_len: bound_len,
                 template_off: tmpl_off,
                 template_len: tmpl_len,
             })
@@ -1258,6 +1405,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 type_key: hir.pool.canonical_type_key(g.type_id),
                 has_int_val: g.has_const_int,
                 int_val: g.const_int,
+                is_unsigned_hi: g.is_unsigned_hi,
                 str_val: hir.pool.sym_text(g.const_str_sym),
             })
         }
@@ -1272,4 +1420,133 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir.exports = exp
     hir.module.exports_digest = digest
     return hir
+}
+
+fn hir_type_uses_tparam(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF {
+        return hir_type_uses_tparam(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_uses_tparam(hir, r.first, depth + 1) ||
+            hir_type_uses_tparam(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let elem = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            if hir_type_uses_tparam(hir, elem, depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.first != HIR_NONE {
+        let base_row = hir.pool.type_row(r.first)
+        if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+                if hir_type_uses_tparam(hir, arg, depth + 1) { return true }
+                i += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return true }
+    let r = hir.pool.type_row(tid)
+    if (r.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 || (r.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0 {
+        return false
+    }
+    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
+        return hir_type_preserves_send(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_preserves_send(hir, r.first, depth + 1) &&
+            hir_type_preserves_send(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let elem = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            if !hir_type_preserves_send(hir, elem, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_SHARED || r.tag_bits == HIR_REF_FROZEN {
+            return hir_type_preserves_sync(hir, r.first, depth + 1)
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.first != HIR_NONE {
+        if !hir_type_preserves_send(hir, r.first, depth + 1) { return false }
+        let base_row = hir.pool.type_row(r.first)
+        if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+                if !hir_type_preserves_send(hir, arg, depth + 1) { return false }
+                i += 1
+            }
+        }
+        return true
+    }
+    return hir.pool.is_send(tid)
+}
+
+fn hir_type_preserves_sync(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 16 { return true }
+    let r = hir.pool.type_row(tid)
+    if (r.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 || (r.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0 {
+        return false
+    }
+    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
+        return hir_type_preserves_sync(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_preserves_sync(hir, r.first, depth + 1) &&
+            hir_type_preserves_sync(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let elem = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            if !hir_type_preserves_sync(hir, elem, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_SHARED || r.tag_bits == HIR_REF_FROZEN {
+            return hir_type_preserves_sync(hir, r.first, depth + 1)
+        }
+        return false
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.first != HIR_NONE {
+        if !hir_type_preserves_sync(hir, r.first, depth + 1) { return false }
+        let base_row = hir.pool.type_row(r.first)
+        if (base_row.sema_flags & HIR_TSEMA_USES_TPARAM) != 0 {
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+                if !hir_type_preserves_sync(hir, arg, depth + 1) { return false }
+                i += 1
+            }
+        }
+        return true
+    }
+    return hir.pool.is_sync(tid)
 }

@@ -1,0 +1,502 @@
+//! Regression tests for PR-03 (R37-B F5): enforce generic trait bounds at
+//! direct and resolved method call sites via exact `(trait_id, target_type_id)`
+//! impl lookup, while preserving `dyn Trait` dispatch and unknown/error propagation.
+
+import std.fs.{OsFs}
+import std.mem.{
+    AnyBitPatternProof, Be64, BitwiseCopyProof, NoPaddingProof,
+    any_bit_pattern_proof, bitwise_copy_proof, no_padding_proof,
+}
+import std.process.{Cmd, current_pid, env_get}
+import std.text.scan.{byte_len, byte_slice, contains, ends_with}
+
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct Adder {
+    delta: i64,
+}
+
+impl Step for Adder {
+    fn step(self, x: i64) -> i64 {
+        return x + self.delta
+    }
+}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl[T: Step] Step for Wrapper[T] {
+    fn step(self, x: i64) -> i64 {
+        return self.inner.step(x)
+    }
+}
+
+struct Runner {}
+
+impl Runner {
+    fn run_step[T: Step](self, op: T, x: i64) -> i64 {
+        return op.step(x)
+    }
+
+    fn run_static[T: Step](op: T, x: i64) -> i64 {
+        return op.step(x)
+    }
+}
+
+struct Holder[T] {
+    op: T,
+}
+
+impl[T: Step] Holder[T] {
+    fn apply(self, x: i64) -> i64 {
+        return self.op.step(x)
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn forward_step[U: Step](op: U, x: i64) -> i64 {
+    return apply_step(op, x)
+}
+
+fn dispatch_dyn_step(op: dyn Step, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn kova_compiler_path() -> String {
+    if let Some(bin) = env_get("KOVA") {
+        if bin != "" { return bin }
+    }
+    if let Some(bin) = env_get("KOVA_BIN") {
+        if bin != "" { return bin }
+    }
+    return "kova"
+}
+
+fn trim_trailing_sep(path: String) -> String {
+    let mut cur = path
+    while byte_len(cur) > 1 && (ends_with(cur, "/") || ends_with(cur, "\\")) {
+        cur = byte_slice(cur, 0, byte_len(cur) - 1)
+    }
+    return cur
+}
+
+fn temp_root_dir() -> String {
+    if let Some(dir) = env_get("TMPDIR") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    if let Some(dir) = env_get("TEMP") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    if let Some(dir) = env_get("TMP") {
+        if dir != "" { return trim_trailing_sep(dir) }
+    }
+    return "/tmp"
+}
+
+fn run_check_snippet(tag: String, source: String) -> (bool, String) {
+    let tmp_root = temp_root_dir()
+    let fs = OsFs.open(tmp_root) catch {
+        assert_msg(false, "failed to open temp root: " + tmp_root)
+        return (false, "")
+    }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch {
+        assert_msg(false, "failed to create temp dir for: " + tag)
+        return (false, "")
+    }
+    defer {
+        let _ = fs.remove_all(dir)
+    }
+    let rel_path = f"{dir}/kova_r37_b_f5_{current_pid()}_{tag}.kova"
+    let full_path = f"{tmp_root}/{rel_path}"
+    fs.write_all(rel_path, source) catch {
+        assert_msg(false, "failed to write temp fixture: " + tag)
+        return (false, "")
+    }
+    let cmd = Cmd.new(kova_compiler_path()) catch {
+        assert_msg(false, "failed to construct kova Cmd")
+        return (false, "")
+    }
+    let out = cmd.arg("check").arg(full_path).output() catch {
+        assert_msg(false, "failed to execute kova check for " + tag)
+        return (false, "")
+    }
+    defer out.drop()
+    let ok = out.success()
+    let stdout_text = out.stdout_str() catch { "" }
+    let stderr_text = out.stderr_str() catch { "" }
+    return (ok, stdout_text + "\n" + stderr_text)
+}
+
+fn assert_check_missing_trait(tag: String, source: String, expected_trait: String, expected_type: String) -> void {
+    let (ok, output) = run_check_snippet(tag, source)
+    assert_msg(!ok, "expected trait bound failure for " + tag + ", but check succeeded")
+    assert_msg(contains(output, "E0210"), "expected E0210 in output for " + tag + ", got: " + output)
+    assert_msg(contains(output, expected_trait), "expected trait `" + expected_trait + "` in output for " + tag + ", got: " + output)
+    assert_msg(contains(output, expected_type), "expected type `" + expected_type + "` in output for " + tag + ", got: " + output)
+}
+
+@test
+fn valid_trait_bound_calls_and_dyn_dispatch_succeed() -> void {
+    let adder = Adder { delta: 5 }
+    assert_eq(apply_step(adder, 10), 15)
+    assert_eq(forward_step(Adder { delta: 2 }, 8), 10)
+
+    let wrapped = Wrapper[Adder] { inner: Adder { delta: 6 } }
+    assert_eq(apply_step(wrapped, 4), 10)
+
+    let runner = Runner {}
+    assert_eq(runner.run_step(Adder { delta: 3 }, 7), 10)
+    assert_eq(Runner.run_static(Adder { delta: 4 }, 6), 10)
+
+    let holder = Holder[Adder] { op: Adder { delta: 9 } }
+    assert_eq(holder.apply(11), 20)
+
+    let erased: dyn Step = Adder { delta: 7 }
+    assert_eq(dispatch_dyn_step(erased, 5), 12)
+
+    let _: BitwiseCopyProof[u8] = bitwise_copy_proof[u8]()
+    let _: BitwiseCopyProof[[4]u8] = bitwise_copy_proof[[4]u8]()
+    let _: BitwiseCopyProof[(u8, i64)] = bitwise_copy_proof[(u8, i64)]()
+    let _: BitwiseCopyProof[Option[i64]] = bitwise_copy_proof[Option[i64]]()
+    let _: AnyBitPatternProof[u64] = any_bit_pattern_proof[u64]()
+    let _: NoPaddingProof[Be64] = no_padding_proof[Be64]()
+}
+
+@test
+fn direct_call_rejects_type_not_implementing_step() -> void {
+    assert_check_missing_trait("direct_missing", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct NoStep {
+    val: i64,
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    return apply_step(NoStep { val: 1 }, 10)
+}
+""", "Step", "NoStep")
+}
+
+@test
+fn conditional_generic_and_specialized_impl_reject_unsatisfied_type_arg() -> void {
+    assert_check_missing_trait("conditional_impl_missing", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct NoStep {}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl[T: Step] Step for Wrapper[T] {
+    fn step(self, x: i64) -> i64 {
+        return self.inner.step(x)
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    let w = Wrapper[NoStep] { inner: NoStep {} }
+    return apply_step(w, 10)
+}
+""", "Step", "Wrapper")
+
+    assert_check_missing_trait("specialized_impl_mismatch", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct Adder {
+    delta: i64,
+}
+
+struct NoStep {}
+
+struct Wrapper[T] {
+    inner: T,
+}
+
+impl Step for Wrapper[Adder] {
+    fn step(self, x: i64) -> i64 {
+        return x + self.inner.delta
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    let w = Wrapper[NoStep] { inner: NoStep {} }
+    return apply_step(w, 10)
+}
+""", "Step", "Wrapper")
+}
+
+@test
+fn layout_witness_bounds_reject_invalid_builtin_and_compound_types() -> void {
+    assert_check_missing_trait("witness_string_not_bitwise_copy", """
+import std.mem.{bitwise_copy_proof}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[String]()
+    return 0
+}
+""", "BitwiseCopy", "String")
+
+    assert_check_missing_trait("witness_bool_not_any_bit_pattern", """
+import std.mem.{any_bit_pattern_proof}
+
+fn main() -> i64 {
+    let _ = any_bit_pattern_proof[bool]()
+    return 0
+}
+""", "AnyBitPattern", "bool")
+
+    assert_check_missing_trait("witness_array_missing_local_derive", """
+import std.mem.{bitwise_copy_proof}
+
+struct MissingWitness {
+    x: i64,
+}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[[2]MissingWitness]()
+    return 0
+}
+""", "BitwiseCopy", "MissingWitness")
+
+    assert_check_missing_trait("witness_tuple_missing_local_derive", """
+import std.mem.{bitwise_copy_proof}
+
+struct MissingWitness {
+    x: i64,
+}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[(MissingWitness, i64)]()
+    return 0
+}
+""", "BitwiseCopy", "MissingWitness")
+}
+
+@test
+fn imported_trait_bound_rejects_primitive_without_impl_evidence() -> void {
+    assert_check_missing_trait("imported_iterator_missing_for_i64", """
+import std.iter.generic.{Iterator}
+
+fn requires_iterator[T: Iterator](value: T) -> i64 {
+    return 0
+}
+
+fn main() -> i64 {
+    return requires_iterator(1)
+}
+""", "Iterator", "i64")
+}
+
+@test
+fn bitwise_copy_recursion_limit_rejects_deep_invalid_layout() -> void {
+    assert_check_missing_trait("witness_deep_array_missing_copy", """
+import std.mem.{bitwise_copy_proof}
+
+type Layer1 = [String; 1]
+type Layer2 = [Layer1; 1]
+type Layer3 = [Layer2; 1]
+type Layer4 = [Layer3; 1]
+type Layer5 = [Layer4; 1]
+type Layer6 = [Layer5; 1]
+type Layer7 = [Layer6; 1]
+type Layer8 = [Layer7; 1]
+type Layer9 = [Layer8; 1]
+type Layer10 = [Layer9; 1]
+type Layer11 = [Layer10; 1]
+type Layer12 = [Layer11; 1]
+type Layer13 = [Layer12; 1]
+type Layer14 = [Layer13; 1]
+type Layer15 = [Layer14; 1]
+type Layer16 = [Layer15; 1]
+type Layer17 = [Layer16; 1]
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[Layer17]()
+    return 0
+}
+""", "BitwiseCopy", "String")
+}
+
+@test
+fn imported_generic_function_bound_is_checked() -> void {
+    assert_check_missing_trait("imported_bitwise_copy_missing", """
+import std.mem.{bitwise_copy_proof}
+
+fn main() -> i64 {
+    let _ = bitwise_copy_proof[String]()
+    return 0
+}
+""", "BitwiseCopy", "String")
+}
+
+@test
+fn same_method_name_on_different_trait_does_not_satisfy_bound() -> void {
+    assert_check_missing_trait("different_trait_same_method", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+trait OtherStep {
+    fn step(self, x: i64) -> i64
+}
+
+struct Impostor {}
+
+impl OtherStep for Impostor {
+    fn step(self, x: i64) -> i64 {
+        return x + 1
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    return apply_step(Impostor {}, 10)
+}
+""", "Step", "Impostor")
+}
+
+@test
+fn inherent_method_with_same_name_does_not_satisfy_trait_bound() -> void {
+    assert_check_missing_trait("inherent_same_method", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct InherentOnly {}
+
+impl InherentOnly {
+    fn step(self, x: i64) -> i64 {
+        return x + 1
+    }
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    return apply_step(InherentOnly {}, 10)
+}
+""", "Step", "InherentOnly")
+}
+
+@test
+fn resolved_method_call_and_bounded_impl_reject_missing_step() -> void {
+    assert_check_missing_trait("method_missing", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct NoStep {}
+
+struct Runner {}
+
+impl Runner {
+    fn run_step[T: Step](self, op: T, x: i64) -> i64 {
+        return op.step(x)
+    }
+}
+
+fn main() -> i64 {
+    let r = Runner {}
+    return r.run_step(NoStep {}, 10)
+}
+""", "Step", "NoStep")
+
+    assert_check_missing_trait("impl_bound_missing", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+struct NoStep {}
+
+struct Holder[T] {
+    op: T,
+}
+
+impl[T: Step] Holder[T] {
+    fn apply(self, x: i64) -> i64 {
+        return self.op.step(x)
+    }
+}
+
+fn main() -> i64 {
+    let h = Holder[NoStep] { op: NoStep {} }
+    return h.apply(10)
+}
+""", "Step", "NoStep")
+}
+
+@test
+fn unbounded_type_param_forwarding_is_rejected() -> void {
+    let (ok, output) = run_check_snippet("unbounded_param_forward", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn bad_forward[U](op: U, x: i64) -> i64 {
+    return apply_step(op, x)
+}
+
+fn main() -> i64 {
+    return 0
+}
+""")
+    assert_msg(!ok, "expected E0913 failure for unbounded_param_forward, but check succeeded")
+    assert_msg(contains(output, "E0913"), "expected E0913 in output for unbounded_param_forward, got: " + output)
+    assert_msg(contains(output, "Step"), "expected trait `Step` in output for unbounded_param_forward, got: " + output)
+    assert_msg(contains(output, "`U`"), "expected readable type param `U` in output, got: " + output)
+    assert_msg(!contains(output, "T$0$U"), "did not expect internal pool key T$0$U in output, got: " + output)
+}
+
+@test
+fn unknown_or_error_type_arg_does_not_emit_spurious_trait_bound_error() -> void {
+    let (ok, output) = run_check_snippet("unknown_arg_no_spurious_e0210", """
+trait Step {
+    fn step(self, x: i64) -> i64
+}
+
+fn apply_step[T: Step](op: T, x: i64) -> i64 {
+    return op.step(x)
+}
+
+fn main() -> i64 {
+    return apply_step(undefined_step_value, 10)
+}
+""")
+    assert_msg(!ok, "expected check failure for undefined_step_value")
+    assert_msg(!contains(output, "E0210"), "did not expect spurious E0210 for unknown type arg, got: " + output)
+}

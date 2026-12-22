@@ -1,0 +1,41 @@
+package tests.conformance.http_peer_addr
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.net.{TcpListener, TcpStream, NetErr, tcp_connect_loopback}
+import std.net.address.{AddrPort, Ipv6Addr}
+import std.http
+
+
+fn endpoints(host: String) -> Result[void, NetErr] {
+    let mut listener = TcpListener.bind(host, 0)?
+    defer listener.close()
+    let mut client = TcpStream.connect(host, listener.port)?
+    defer client.close()
+    let accepted = listener.accept()?
+    let local = client.local_addr()?
+    assert(local.port() != 0)
+    assert(local.addr().to_string() == host)
+    assert((accepted.peer_addr()?).eq(local))
+    assert((client.peer_addr()?).port() == listener.port)
+    if host == "::1" {
+        assert(match (client.peer_addr()?).addr().zone_id() { None => true, _ => false })
+        let Some(ipv6) = (client.peer_addr()?).addr().to_ipv6() else { assert(false); return Err(NetErr.IoFailed) }
+        assert(ipv6.scope_id() == 0)
+    }
+    let conn = HttpKeepAliveConn.from_stream(accepted)
+    defer conn.close()
+    let Some(remote) = conn.peer_addr() else { return Err(NetErr.IoFailed) }
+    assert(remote.eq(local))
+    return Ok(void)
+}
+
+@test("TCP and HTTP endpoints retain IPv4 and IPv6 addresses and ports")
+fn test_endpoints() {
+    let scoped = Ipv6Addr.new([builtin.truncate[u16](0); 8]).with_scope_id(7)
+    assert(scoped.scope_id() == 7)
+    assert(endpoints("127.0.0.1").is_ok())
+    assert(endpoints("::1").is_ok())
+    let request = HttpRequest { method: "GET", path: "/", query: "", headers: "", body: Bytes.new() }
+    if let Some(_) = request.peer_addr() { assert(false) }
+}

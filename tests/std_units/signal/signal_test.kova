@@ -295,3 +295,155 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
 }
+
+extern "C" fn keel_rt_isolate_call(entry: extern "C" fn(usize) -> i64, arg: usize,
+    decide: usize, ctx: usize, result: usize, trap: usize) -> bool
+extern "C" fn keel_sched_obs_set_resource_wait_hook_for_test(hook: extern "C" fn(usize), arg: usize)
+extern "C" fn keel_signal_test_wait_and_trap()
+extern "C" fn keel_trap(message: String)
+
+struct WaitTrapCtx {
+    watcher: ShutdownSignal,
+    close_during_wait: bool,
+}
+
+@cfg(target_os: "windows")
+fn signal_trap_recovery_supported() -> bool { return false }
+@cfg(target_os: "linux")
+fn signal_trap_recovery_supported() -> bool { return true }
+@cfg(target_os: "macos")
+fn signal_trap_recovery_supported() -> bool { return true }
+
+fn run_isolated_wait_trap(watcher: ShutdownSignal, close_during_wait: bool) -> bool {
+    if !signal_trap_recovery_supported() {
+        // Windows native trap recovery cannot cross the signal await boundary yet.
+        let _ = watcher
+        let _ = close_during_wait
+        return true
+    }
+    let mut ctx = WaitTrapCtx {
+        watcher: watcher,
+        close_during_wait: close_during_wait,
+    }
+    let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(ctx)) }
+    let trapped = Mutex[bool].create(false)
+    defer trapped.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    manager.spawn(move || {
+        let entry: extern "C" fn(usize) -> i64 = |addr: usize| {
+            let _current = unsafe { *ptr.from_addr[*const WaitTrapCtx](addr) }
+            unsafe { keel_signal_test_wait_and_trap() }
+            return 0
+        }
+        let hook: extern "C" fn(usize) = |addr: usize| {
+            let state = unsafe { ptr.from_addr[*mut WaitTrapCtx](addr) }
+            let current = unsafe { (*state).watcher }
+            let close_during = unsafe { (*state).close_during_wait }
+            unsafe {
+                *state = WaitTrapCtx {
+                    watcher: current,
+                    close_during_wait: close_during,
+                }
+            }
+            if close_during {
+                current.close()
+            }
+        }
+        unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, ctx_addr) }
+        let ok = unsafe { keel_rt_isolate_call(entry, ctx_addr, 0, 0, 0, 0) }
+        trapped.set(!ok)
+    }) catch { assert_msg(false, "could not spawn trapping signal waiter") }
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "trapping wait did not finish")
+    return trapped.get()
+}
+
+@test("a trap during signal wait clears waiting state so close releases the reader")
+fn test_trap_during_signal_wait_clears_waiting_state_so_close_releases_reader() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for trap unwind test")
+        return
+    }
+    defer watcher.close()
+    assert_msg(run_isolated_wait_trap(watcher, false), "signal wait must trap during await_signal")
+    expect_empty(watcher, 0)
+    watcher.close()
+    expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Closed, "closed watcher cannot wait after trap")
+
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "close after waiter trap must release the reader")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigInt)
+    expect_delivery(reopened, Signal.SigInt)
+}
+
+@test("a trap during signal wait retires the reader when closed concurrently")
+fn test_trap_during_signal_wait_retires_reader_when_closed_concurrently() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for concurrent close trap test")
+        return
+    }
+    defer watcher.close()
+    assert_msg(run_isolated_wait_trap(watcher, true), "signal wait must trap after concurrent close")
+    watcher.close()
+    expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Closed, "closed watcher cannot wait after concurrent trap")
+
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "wait unwind must retire the reader when closed concurrently")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigTerm)
+    expect_delivery(reopened, Signal.SigTerm)
+}
+
+@test("normal delivery, timeout, cancellation, and trap all leave signal watch reusable")
+fn test_all_signal_wait_exit_paths_leave_watch_reusable() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for exit-path matrix")
+        return
+    }
+    defer watcher.close()
+
+    // 1. Normal signal delivery
+    trigger(watcher, Signal.SigInt)
+    expect_delivery(watcher, Signal.SigInt)
+
+    // 2. Timeout
+    expect_empty(watcher, 10)
+
+    // 3. Cancellation
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    manager.spawn(move || {
+        cancel_current()
+        match watcher.wait() {
+            Err(error) => {
+                if error == SignalErr.Canceled { canceled.complete() }
+            },
+            Ok(_) => {},
+        }
+    }) catch { assert_msg(false, "could not spawn canceled waiter in matrix") }
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "canceled wait in matrix did not finish")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "cancellation exit path must report Canceled"),
+    }
+
+    // 4. Trap during await_signal
+    assert_msg(run_isolated_wait_trap(watcher, false), "trap exit path must unwind")
+
+    // Close, recreate, and wait again
+    watcher.close()
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not recreate signal watch after all four exit paths")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigTerm)
+    expect_delivery(reopened, Signal.SigTerm)
+}

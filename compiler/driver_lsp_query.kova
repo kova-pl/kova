@@ -172,6 +172,8 @@ pub struct LspQueryEngine {
     file_metas: DomainVec[LspFileMetaSlot],
     graph_dirty: DomainVec[bool], // 1-element mutable flag box
     last_metrics_box: DomainVec[LspQueryMetrics], // 1-element mutable box
+    pkg_in_cycle: DomainVec[bool],
+    pkg_cycle_msg: DomainVec[String],
 }
 
 impl LspQueryEngine {
@@ -186,6 +188,8 @@ impl LspQueryEngine {
             file_metas: DomainVec[LspFileMetaSlot].with_capacity(16),
             graph_dirty: dirty,
             last_metrics_box: mbox,
+            pkg_in_cycle: DomainVec[bool].with_capacity(16),
+            pkg_cycle_msg: DomainVec[String].with_capacity(16),
         }
     }
 
@@ -208,6 +212,8 @@ impl LspQueryEngine {
         self.file_metas.destroy()
         self.graph_dirty.destroy()
         self.last_metrics_box.destroy()
+        self.pkg_in_cycle.destroy()
+        self.pkg_cycle_msg.destroy()
         self.db.destroy()
     }
 
@@ -235,6 +241,20 @@ impl LspQueryEngine {
     fn set_graph_dirty(self, dirty: bool) -> void {
         let mut gd = self.graph_dirty
         gd.index_set(0, dirty)
+    }
+
+    fn is_pkg_in_cycle(self, pkg_id: u32) -> bool {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkg_in_cycle.len() { return false }
+        return self.pkg_in_cycle.index_get(idx)
+    }
+
+    fn pkg_cycle_message(self, pkg_id: u32) -> String {
+        let idx = qdb_i64(pkg_id)
+        if idx < 0 || idx >= self.pkg_cycle_msg.len() { return "cyclic package import detected" }
+        let msg = self.pkg_cycle_msg.index_get(idx)
+        if str_eq(msg, "") { return "cyclic package import detected" }
+        return msg
     }
 
     pub fn revision(self) -> u64 {
@@ -552,7 +572,11 @@ impl LspQueryEngine {
         while gi < pkg_names.len() {
             let pname = pkg_names.index_get(gi)
             let fids = pkg_files.index_get(gi)
-            let pid = self.db.register_package(pname, fids, empty_deps)
+            let pid = if let Some(ex_pid) = self.db.pkg_by_name.get(pname) {
+                ex_pid
+            } else {
+                self.db.register_package(pname, fids, empty_deps)
+            }
             let _old = active_pkg_ids.insert(pname, pid)
             let mut k: i64 = 0
             while k < fids.len() {
@@ -588,13 +612,16 @@ impl LspQueryEngine {
                                 dep_ids.push(target_pid)
                             }
                             let trec = self.db.pkgs.index_get(qdb_i64(target_pid))
-                            let mut tf: i64 = 0
-                            while tf < trec.file_ids.len() {
-                                let tp = self.db.files.index_get(qdb_i64(trec.file_ids.index_get(tf))).path
-                                if !lspq_vec_has_str(fmeta.resolved_import_paths, tp) {
-                                    fmeta.resolved_import_paths.push(tp)
+                            if let Some(tgidx) = pkg_idx_map.get(trec.pkg_name) {
+                                let tfids = pkg_files.index_get(tgidx)
+                                let mut tf: i64 = 0
+                                while tf < tfids.len() {
+                                    let tp = self.db.files.index_get(qdb_i64(tfids.index_get(tf))).path
+                                    if !lspq_vec_has_str(fmeta.resolved_import_paths, tp) {
+                                        fmeta.resolved_import_paths.push(tp)
+                                    }
+                                    tf += 1
                                 }
-                                tf += 1
                             }
                         }
                     } else if !lspq_is_external_or_stdlib_import(imp) {
@@ -604,7 +631,7 @@ impl LspQueryEngine {
                 }
                 k += 1
             }
-            self.db.set_package_deps(pid, dep_ids)
+            let _updated = self.db.register_package(pname, fids, dep_ids)
             dep_ids.destroy()
             gi += 1
         }
@@ -622,6 +649,184 @@ impl LspQueryEngine {
         }
 
         self.db.rebuild_reverse_deps()
+
+        // Step 5: Deterministic cycle detection (reusing `find_deterministic_cycle`,
+        // followed by full-subgraph BFS for overlapping/shared-hub SCC cycles)
+        let n_pkgs = self.db.pkgs.len()
+        self.pkg_in_cycle.clear()
+        self.pkg_cycle_msg.clear()
+        let mut ci: i64 = 0
+        while ci < n_pkgs {
+            self.pkg_in_cycle.push(false)
+            self.pkg_cycle_msg.push("")
+            ci += 1
+        }
+        let all_active = DomainVec[bool].with_capacity(n_pkgs)
+        defer all_active.destroy()
+        let remaining_active = DomainVec[bool].with_capacity(n_pkgs)
+        defer remaining_active.destroy()
+        ci = 0
+        while ci < n_pkgs {
+            let is_act = self.db.pkgs.index_get(ci).file_ids.len() > 0
+            all_active.push(is_act)
+            remaining_active.push(is_act)
+            ci += 1
+        }
+        let mut cyc_mut = self.pkg_in_cycle
+        let mut msg_mut = self.pkg_cycle_msg
+        let mut rem_mut = remaining_active
+        while true {
+            let cyc = find_deterministic_cycle(n_pkgs, self.db, remaining_active)
+            if cyc.len() == 0 {
+                cyc.destroy()
+                break
+            }
+            let mb = unsafe { keel_buf_new() }
+            buf_push_str(mb, "cyclic package import detected: ")
+            let mut k: i64 = 0
+            while k < cyc.len() {
+                let cpid = qdb_i64(cyc.index_get(k))
+                let cname = self.db.pkgs.index_get(cpid).pkg_name
+                if k > 0 { buf_push_str(mb, " -> ") }
+                buf_push_str(mb, cname)
+                k += 1
+            }
+            let msg = copy_string(buf_as_str(mb))
+            unsafe { keel_buf_free(mb) }
+            k = 0
+            while k < cyc.len() {
+                let cpid = qdb_i64(cyc.index_get(k))
+                if cpid >= 0 && cpid < n_pkgs {
+                    cyc_mut.index_set(cpid, true)
+                    msg_mut.index_set(cpid, msg)
+                    rem_mut.index_set(cpid, false)
+                    self.db.clear_pkg_hir(qdb_u32(cpid))
+                }
+                k += 1
+            }
+            cyc.destroy()
+        }
+
+        // Catch remaining nodes in overlapping/multi-cycle SCCs (e.g. A <-> B and B <-> C)
+        // by deterministic ascending-pkg_id BFS on the full `all_active` subgraph.
+        let mut u: i64 = 0
+        while u < n_pkgs {
+            if all_active.index_get(u) && !self.pkg_in_cycle.index_get(u) {
+                let visited = DomainVec[bool].with_capacity(n_pkgs)
+                let parent = DomainVec[i64].with_capacity(n_pkgs)
+                let queue = DomainVec[i64].with_capacity(n_pkgs)
+                let nbrs = DomainVec[i64].with_capacity(8)
+                let mut vi: i64 = 0
+                while vi < n_pkgs {
+                    visited.push(false)
+                    parent.push(-1)
+                    vi += 1
+                }
+                let mut vis_mut = visited
+                let mut par_mut = parent
+                let mut found_end: i64 = -1
+
+                // Seed BFS with active neighbors of `u` in ascending pkg_id order
+                let rec_u = self.db.pkgs.index_get(u)
+                lspq_collect_sorted_active_deps(rec_u.dep_pkg_ids, all_active, n_pkgs, nbrs)
+                let mut ni: i64 = 0
+                while ni < nbrs.len() {
+                    let v = nbrs.index_get(ni)
+                    if v == u {
+                        found_end = u
+                        break
+                    }
+                    if !visited.index_get(v) {
+                        vis_mut.index_set(v, true)
+                        par_mut.index_set(v, u)
+                        queue.push(v)
+                    }
+                    ni += 1
+                }
+
+                let mut head: i64 = 0
+                while found_end < 0 && head < queue.len() {
+                    let cur = queue.index_get(head)
+                    head += 1
+                    let rec_cur = self.db.pkgs.index_get(cur)
+                    lspq_collect_sorted_active_deps(rec_cur.dep_pkg_ids, all_active, n_pkgs, nbrs)
+                    ni = 0
+                    while ni < nbrs.len() {
+                        let v = nbrs.index_get(ni)
+                        if v == u {
+                            found_end = cur
+                            break
+                        }
+                        if !visited.index_get(v) {
+                            vis_mut.index_set(v, true)
+                            par_mut.index_set(v, cur)
+                            queue.push(v)
+                        }
+                        ni += 1
+                    }
+                }
+
+                if found_end >= 0 {
+                    let ring = DomainVec[i64].with_capacity(8)
+                    if found_end == u {
+                        ring.push(u)
+                    } else {
+                        let rev = DomainVec[i64].with_capacity(8)
+                        let mut cur = found_end
+                        while cur >= 0 && cur != u {
+                            rev.push(cur)
+                            cur = parent.index_get(cur)
+                        }
+                        rev.push(u)
+                        let mut rk = rev.len() - 1
+                        while rk >= 0 {
+                            ring.push(rev.index_get(rk))
+                            rk -= 1
+                        }
+                        rev.destroy()
+                    }
+                    // Rotate ring to start at minimum pkg_id for deterministic diagnostic text
+                    let rlen = ring.len()
+                    let mut min_pos: i64 = 0
+                    let mut ri: i64 = 1
+                    while ri < rlen {
+                        if ring.index_get(ri) < ring.index_get(min_pos) {
+                            min_pos = ri
+                        }
+                        ri += 1
+                    }
+                    let mb = unsafe { keel_buf_new() }
+                    buf_push_str(mb, "cyclic package import detected: ")
+                    ri = 0
+                    while ri <= rlen {
+                        let cpid = ring.index_get((min_pos + ri) % rlen)
+                        let cname = self.db.pkgs.index_get(cpid).pkg_name
+                        if ri > 0 { buf_push_str(mb, " -> ") }
+                        buf_push_str(mb, cname)
+                        ri += 1
+                    }
+                    let msg = copy_string(buf_as_str(mb))
+                    unsafe { keel_buf_free(mb) }
+                    ri = 0
+                    while ri < rlen {
+                        let cpid = ring.index_get(ri)
+                        if cpid >= 0 && cpid < n_pkgs && !self.pkg_in_cycle.index_get(cpid) {
+                            cyc_mut.index_set(cpid, true)
+                            msg_mut.index_set(cpid, msg)
+                            self.db.clear_pkg_hir(qdb_u32(cpid))
+                        }
+                        ri += 1
+                    }
+                    ring.destroy()
+                }
+                nbrs.destroy()
+                queue.destroy()
+                parent.destroy()
+                visited.destroy()
+            }
+            u += 1
+        }
+
         // Bump revision when graph topology changed so importers re-verify deps
         let _rev = self.db.bump_revision()
         self.set_graph_dirty(false)
@@ -657,7 +862,14 @@ impl LspQueryEngine {
         if idx < 0 || idx >= self.file_metas.len() { return None }
         let fmeta = self.file_metas.index_get(idx)
         if !fmeta.active || fmeta.pkg_id == QDB_NONE { return None }
-        let _ok = self.db.query_pkg_hir(fmeta.pkg_id)
+        if !self.is_pkg_in_cycle(fmeta.pkg_id) {
+            let _ok = self.db.query_pkg_hir(fmeta.pkg_id)
+            if self.db.pkg_hirs.index_get(qdb_i64(fmeta.pkg_id)).meta.verified_at != self.db.revision() {
+                let _ad = self.db.query_file_ast(fid)
+            }
+        } else {
+            let _ad = self.db.query_file_ast(fid)
+        }
         return Some((fid, fmeta.pkg_id))
     }
 
@@ -673,20 +885,36 @@ impl LspQueryEngine {
         while i < self.db.pkgs.len() {
             let rec = self.db.pkgs.index_get(i)
             if rec.file_ids.len() > 0 {
-                let _ok = self.db.query_pkg_hir(rec.pkg_id)
-                let he = self.db.pkg_hirs.index_get(i)
-                let mut f_syn: i64 = 0
-                let mut fi: i64 = 0
-                while fi < rec.file_ids.len() {
-                    let fid = rec.file_ids.index_get(fi)
-                    let ae = self.db.asts.index_get(qdb_i64(fid))
-                    if ae.has_arena { f_syn += ae.arena.diagnostics.len() }
-                    fi += 1
-                }
-                syn_errs += f_syn
-                if he.has_hir {
-                    let total_e = he.hir.error_count()
-                    if total_e > f_syn { sem_errs += total_e - f_syn }
+                if self.is_pkg_in_cycle(rec.pkg_id) {
+                    sem_errs += rec.file_ids.len()
+                    let mut fi: i64 = 0
+                    while fi < rec.file_ids.len() {
+                        let fid = rec.file_ids.index_get(fi)
+                        let _ad = self.db.query_file_ast(fid)
+                        let ae = self.db.asts.index_get(qdb_i64(fid))
+                        if ae.has_arena { syn_errs += ae.arena.diagnostics.len() }
+                        fi += 1
+                    }
+                } else {
+                    let _ok = self.db.query_pkg_hir(rec.pkg_id)
+                    let he = self.db.pkg_hirs.index_get(i)
+                    let hir_fresh = he.has_hir && he.meta.verified_at == self.db.revision()
+                    let mut f_syn: i64 = 0
+                    let mut fi: i64 = 0
+                    while fi < rec.file_ids.len() {
+                        let fid = rec.file_ids.index_get(fi)
+                        if !hir_fresh {
+                            let _ad = self.db.query_file_ast(fid)
+                        }
+                        let ae = self.db.asts.index_get(qdb_i64(fid))
+                        if ae.has_arena { f_syn += ae.arena.diagnostics.len() }
+                        fi += 1
+                    }
+                    syn_errs += f_syn
+                    if hir_fresh {
+                        let total_e = he.hir.error_count()
+                        if total_e > f_syn { sem_errs += total_e - f_syn }
+                    }
                 }
             }
             i += 1
@@ -804,6 +1032,63 @@ pub fn lspq_vec_has_str(v: DomainVec[String], s: String) -> bool {
     return false
 }
 
+fn lspq_collect_sorted_active_deps(dep_ids: DomainVec[u32], all_active: DomainVec[bool],
+                                   n_pkgs: i64, out: DomainVec[i64]) -> void {
+    out.clear()
+    let mut di: i64 = 0
+    while di < dep_ids.len() {
+        let v = qdb_i64(dep_ids.index_get(di))
+        if v >= 0 && v < n_pkgs && all_active.index_get(v) {
+            out.push(v)
+        }
+        di += 1
+    }
+    let mut i: i64 = 1
+    while i < out.len() {
+        let key = out.index_get(i)
+        let mut j = i - 1
+        let mut om = out
+        while j >= 0 && out.index_get(j) > key {
+            om.index_set(j + 1, out.index_get(j))
+            j -= 1
+        }
+        om.index_set(j + 1, key)
+        i += 1
+    }
+}
+
+fn lspq_import_targets_cycle(engine: LspQueryEngine, imp: String) -> bool {
+    if let Some(pid) = engine.db.pkg_by_name.get(imp) {
+        if engine.is_pkg_in_cycle(pid) { return true }
+    }
+    let mut cur = imp
+    while true {
+        let n = byte_len(cur)
+        let mut last_dot: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(cur, i) == 46 { last_dot = i }
+            i += 1
+        }
+        if last_dot <= 0 { break }
+        cur = byte_slice(cur, 0, last_dot)
+        if let Some(pid) = engine.db.pkg_by_name.get(cur) {
+            if engine.is_pkg_in_cycle(pid) { return true }
+        }
+    }
+    // Check file-stem matches for active files whose package is in a cycle
+    let mut fi: i64 = 0
+    while fi < engine.file_metas.len() {
+        let fm = engine.file_metas.index_get(fi)
+        if fm.active && fm.pkg_id != QDB_NONE && engine.is_pkg_in_cycle(fm.pkg_id) {
+            let stem = lspq_stem_from_path(engine.db.files.index_get(fi).path)
+            if str_eq(stem, imp) { return true }
+        }
+        fi += 1
+    }
+    return false
+}
+
 pub fn lspq_resolve_import_pkg(imp: String, active_pkgs: DomainMap[String, u32],
                            stem_to_pkg: DomainMap[String, String]) -> Option[u32] {
     if let Some(pid) = active_pkgs.get(imp) {
@@ -840,6 +1125,22 @@ pub fn lspq_is_ident_char(ch: i64) -> bool {
 
 // ── Span-to-Byte Mapping & Doc Comment Extraction ─────────────────────────────
 
+fn lspq_tok_len(stream: SyntaxTokenStream, idx: i64) -> i64 {
+    if idx >= 0 && idx < stream.lengths.len() {
+        let n = stream.lengths.index_get(idx)
+        return if n > 0 { n } else { 0 }
+    }
+    let tw = byte_len(stream.texts.index_get(idx))
+    return if tw > 0 { tw } else { 0 }
+}
+
+fn lspq_diag_bytes(diag: AstDiagnostic, src_len: i64) -> (i64, i64) {
+    let start = if diag.byte_offset < 0 { 0 } else if diag.byte_offset > src_len { src_len } else { diag.byte_offset }
+    let raw_end = diag.byte_offset + if diag.byte_length > 0 { diag.byte_length } else { 0 }
+    let end = if raw_end < start { start } else if raw_end > src_len { src_len } else { raw_end }
+    return (start, end - start)
+}
+
 pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -> (i64, i64) {
     let count = stream.len()
     if count == 0 { return (0, 0) }
@@ -850,8 +1151,8 @@ pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -
     let start_off = stream.offsets.index_get(ts)
     let mut end_off = start_off
     if te <= ts {
-        let tw = byte_len(stream.texts.index_get(ts))
-        end_off = start_off + (if tw > 0 { tw } else { 0 })
+        let tw = lspq_tok_len(stream, ts)
+        end_off = start_off + tw
     } else {
         let mut last = te - 1
         if last >= count { last = count - 1 }
@@ -860,7 +1161,7 @@ pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -
         if last > ts && stream.kinds.index_get(last) == TOK_EOF {
             last -= 1
         }
-        end_off = stream.offsets.index_get(last) + byte_len(stream.texts.index_get(last))
+        end_off = stream.offsets.index_get(last) + lspq_tok_len(stream, last)
     }
     let clamped_start = if start_off < 0 { 0 } else if start_off > src_len { src_len } else { start_off }
     let clamped_end = if end_off < clamped_start { clamped_start } else if end_off > src_len { src_len } else { end_off }
@@ -1043,13 +1344,68 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
         }
     }
 
+    // 1.5. Cyclic package import diagnostics (E0152)
+    let in_cycle = engine.is_pkg_in_cycle(pkg_id)
+    if in_cycle {
+        let ae_cyc = engine.db.asts.index_get(fidx)
+        let mut off: i64 = 0
+        let mut len: i64 = 0
+        if ae_cyc.has_arena {
+            let mut has_fallback = false
+            let mut fb_off: i64 = 0
+            let mut fb_len: i64 = 0
+            let mut ni: i64 = 0
+            while ni < ae_cyc.arena.nodes.len() {
+                let nd = ae_cyc.arena.nodes.index_get(ni)
+                if nd.kind == AST_IMPORT_DECL {
+                    let (so, sl) = lspq_span_bytes(st, nd.span, src_len)
+                    if !has_fallback {
+                        fb_off = so
+                        fb_len = sl
+                        has_fallback = true
+                    }
+                    if lspq_import_targets_cycle(engine, ae_cyc.arena.str_at(nd.data0)) {
+                        off = so
+                        len = sl
+                        has_fallback = false
+                        break
+                    }
+                }
+                ni += 1
+            }
+            if has_fallback {
+                off = fb_off
+                len = fb_len
+            }
+        }
+        let msg = engine.pkg_cycle_message(pkg_id)
+        let key = "E0152:" + fmt_i64(off) + ":" + msg
+        if !seen.contains(key) {
+            let _old = seen.insert(key, true)
+            out.push(LspQueryDiag {
+                file: ft.path,
+                code: "E0152",
+                severity: 1,
+                message: msg,
+                offset: off,
+                length: len,
+                is_syntax: false,
+            })
+            sem_count += 1
+        }
+    }
+
     // 2. Syntax diagnostics directly from `kova_syntax` (`AstArena`)
     let ae = engine.db.asts.index_get(fidx)
     if ae.has_arena {
         let mut i: i64 = 0
         while i < ae.arena.diagnostics.len() {
             let sd = ae.arena.diagnostics.index_get(i)
-            let (off, len) = lspq_span_bytes(st, sd.span, src_len)
+            let (off, len) = if sd.byte_offset >= 0 {
+                lspq_diag_bytes(sd, src_len)
+            } else {
+                lspq_span_bytes(st, sd.span, src_len)
+            }
             let hint = diagnostic_hint_suffix(d3_repair_hint(sd.code, ""))
             let msg = sd.msg + hint
             let key = sd.code + ":" + fmt_i64(off) + ":" + sd.msg
@@ -1072,7 +1428,7 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
 
     // 3. Semantic diagnostics from `kova_hir` (`TypedHir`) for this file
     let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
-    if he.has_hir {
+    if !in_cycle && he.has_hir && he.meta.verified_at == engine.db.revision() {
         let mut i: i64 = 0
         while i < he.hir.diags.items.len() {
             let hd = he.hir.diags.items.index_get(i)

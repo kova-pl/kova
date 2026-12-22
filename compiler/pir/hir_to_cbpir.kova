@@ -29,7 +29,7 @@ import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, PodBuilder,
     h2c_canonical_fn_name, h2c_commit_pod, h2c_emit_types_and_traits,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
-    h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_u32,
+    h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32,
 }
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
@@ -39,7 +39,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
-import std.text.{contains, starts_with}
+import std.text.{contains, ends_with, starts_with}
 
 fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
     let mut entry_fn_id: u32 = CBPIR_NONE
@@ -214,8 +214,15 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                     let mut mi: i64 = 0
                     while mi < hir_i64(tr.method_len) {
                         let tm = ctx.hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
-                        if tm.is_no_suspend && mi < 16 {
-                            no_susp_bits = no_susp_bits | builtin.truncate[u16](1 << builtin.bitcast[u64](mi))
+                        let mname = ctx.hir.pool.sym_text(tm.name_sym)
+                        let m_no_suspend = tr.is_no_suspend || tm.is_no_suspend
+                        if m_no_suspend {
+                            if mi < 16 {
+                                no_susp_bits = no_susp_bits | builtin.truncate[u16](1 << builtin.bitcast[u64](mi))
+                            } else if tm.param_len == 0 {
+                                return Err("hir_to_cbpir: @no_suspend trait method `" + tname + "." + mname +
+                                    "` at index " + fmt_i64(mi) + " has no receiver parameter to encode no_suspend beyond 16 methods")
+                            }
                         }
                         let pstart = h2c_u32(ctx.pool.fields.len())
                         let mut pi: i64 = 0
@@ -225,7 +232,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                             let mut pflags: u32 = 0
                             if pm.is_self && pm.is_mut { pflags = pflags | CBPIR_FIELDF_BORROW_MUT_SELF }
                             else if !pm.is_self && pm.is_mut && !pm.is_move { pflags = pflags | CBPIR_FIELDF_SCOPED_MUT }
-                            if pi == 0 && tm.is_no_suspend { pflags = pflags | H2C_FIELDF_TRAIT_NO_SUSPEND }
+                            if pi == 0 && m_no_suspend { pflags = pflags | H2C_FIELDF_TRAIT_NO_SUSPEND }
                             ctx.pool.fields.try_push(CbpirField {
                                 name_sym: psym,
                                 type_id: h2c_map_ty(ctx, pm.type_id),
@@ -234,7 +241,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                             }) catch { return Err("hir_to_cbpir: oom trait method params") }
                             pi += 1
                         }
-                        let mname_sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(tm.name_sym))?
+                        let mname_sym = ctx.pool.intern_sym(mname)?
                         ctx.pool.variants.try_push(CbpirVariant {
                             name_sym: mname_sym,
                             params_start: pstart,
@@ -259,6 +266,27 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
     while i < ctx.hir.impls.len() {
         let im = ctx.hir.impls.index_get(i)
         if im.trait_sym == HIR_NONE { i += 1; continue }
+        // Imported and marker-only traits have no dispatch slots and do not
+        // need a runtime vtable global.
+        if im.is_imported || im.method_len == 0 { i += 1; continue }
+        let initial_trait_name = ctx.hir.pool.sym_text(im.trait_sym)
+        if initial_trait_name == "BitwiseCopy" || initial_trait_name == "AnyBitPattern" || initial_trait_name == "NoPadding" {
+            i += 1
+            continue
+        }
+        // Skip Pass-1 `@derive(...)` placeholder impl entries whose span matches the target type declaration.
+        if im.method_start == 0 && im.target_type_id != HIR_NONE {
+            let trow = ctx.hir.pool.type_row(im.target_type_id)
+            if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+                if im.span.file_id == td.span.file_id &&
+                   im.span.tok_start == td.span.tok_start &&
+                   im.span.tok_end == td.span.tok_end {
+                    i += 1
+                    continue
+                }
+            }
+        }
         let mut has_generic_m = false
         let mut gci: i64 = 0
         while gci < hir_i64(im.method_len) {
@@ -271,40 +299,207 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         }
         if has_generic_m { i += 1; continue }
         let trait_name = ctx.hir.pool.sym_text(im.trait_sym)
+
+        // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
+        // have no HirTraitDef and no `dyn Trait` vtable.
+        let mut trait_def_idx: i64 = -1
+        let mut ti: i64 = 0
+        while ti < ctx.hir.traits.len() {
+            let tr = ctx.hir.traits.index_get(ti)
+            if tr.name_sym == im.trait_sym || ctx.hir.pool.sym_text(tr.name_sym) == trait_name {
+                trait_def_idx = ti
+                break
+            }
+            ti += 1
+        }
+        if trait_def_idx < 0 && trait_name != "" {
+            let mut suffix_matches: i64 = 0
+            let mut suffix_idx: i64 = -1
+            ti = 0
+            while ti < ctx.hir.traits.len() {
+                let tr = ctx.hir.traits.index_get(ti)
+                let tr_name = ctx.hir.pool.sym_text(tr.name_sym)
+                if tr_name != "" && (ends_with(trait_name, "." + tr_name) || ends_with(tr_name, "." + trait_name)) {
+                    suffix_idx = ti
+                    suffix_matches += 1
+                }
+                ti += 1
+            }
+            if suffix_matches == 1 {
+                trait_def_idx = suffix_idx
+            }
+        }
+        if trait_def_idx < 0 { i += 1; continue }
+        let trait_def = ctx.hir.traits.index_get(trait_def_idx)
+        let trait_def_name = ctx.hir.pool.sym_text(trait_def.name_sym)
+        let mut trait_cb_tid = CBPIR_NONE
+        if let Some(found_tr_tid) = ctx.trait_type_map.get(trait_def_name) {
+            trait_cb_tid = found_tr_tid
+        }
+        if trait_cb_tid == CBPIR_NONE { i += 1; continue }
+
         let concrete_cb_tid = h2c_map_ty(ctx, im.target_type_id)
         let concrete_name = ctx.hir.pool.sym_text(ctx.hir.pool.type_row(im.target_type_id).name_sym)
         let vtable_name = "$vtable$" + trait_name + "$" + concrete_name
         let vtable_sym = ctx.pool.intern_sym(vtable_name)?
         let target_sym = ctx.pool.intern_sym(trait_name)?
 
-        // M23 Dual-Slot VTable: 2*M slots [sync_m0, sl_vinit_m0, sync_m1, sl_vinit_m1, ...]
-        // Collect all FuncIds BEFORE pushing to extra_u32 so `$sl_sync_thunk` pod emission never interleaves!
-        let vt_slots = DomainVec[u32].with_capacity(hir_i64(im.method_len) * 2 + 1)
+        // Map impl methods by name, rejecting unresolved or duplicate methods.
+        let impl_by_name = DomainMap[String, u32].with_capacity(hir_i64(im.method_len) + 4)
         let mut mi: i64 = 0
         while mi < hir_i64(im.method_len) {
             let m_hir_fid = ctx.hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
-            let m_cb_fid = if hir_i64(m_hir_fid) < ctx.fn_map.len() {
-                ctx.fn_map.index_get(hir_i64(m_hir_fid))
-            } else { CBPIR_NONE }
+            if hir_i64(m_hir_fid) >= ctx.hir.funcs.len() || hir_i64(m_hir_fid) >= ctx.fn_map.len() {
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: unresolved impl method in trait `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let m_cb_fid = ctx.fn_map.index_get(hir_i64(m_hir_fid))
+            if m_cb_fid == CBPIR_NONE || h2c_i64(m_cb_fid) >= ctx.pool.funcs.len() {
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: unresolved CBPIR function for impl method in trait `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let mf = ctx.hir.funcs.index_get(hir_i64(m_hir_fid))
+            let mname = ctx.hir.pool.sym_text(mf.name_sym)
+            if impl_by_name.contains(mname) {
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: duplicate impl method `" + mname + "` in trait `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let _ = impl_by_name.insert(mname, m_hir_fid)
+            mi += 1
+        }
+
+        // M23 Dual-Slot VTable: 2*M slots [sync_m0, sl_vinit_m0, sync_m1, sl_vinit_m1, ...]
+        // Strictly ordered by trait declaration order `trait_def.method_start .. + method_len`.
+        // Collect all FuncIds BEFORE pushing to extra_u32 so `$sl_sync_thunk` pod emission never interleaves!
+        let vt_slots = DomainVec[u32].with_capacity(hir_i64(trait_def.method_len) * 2 + 1)
+        let seen_trait_methods = DomainMap[String, u32].with_capacity(hir_i64(trait_def.method_len) + 4)
+        let mut tmi: i64 = 0
+        while tmi < hir_i64(trait_def.method_len) {
+            let tm_idx = hir_i64(trait_def.method_start) + tmi
+            if tm_idx >= ctx.hir.trait_methods.len() {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: trait `" + trait_name + "` method index out of range")
+            }
+            let tm = ctx.hir.trait_methods.index_get(tm_idx)
+            let tm_name = ctx.hir.pool.sym_text(tm.name_sym)
+            if seen_trait_methods.contains(tm_name) {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: duplicate trait method `" + tm_name + "` in trait `" + trait_name + "`")
+            }
+            let _ = seen_trait_methods.insert(tm_name, h2c_u32(tmi))
+
+            let mut m_hir_fid = HIR_NONE
+            if let Some(found_fid) = impl_by_name.get(tm_name) {
+                m_hir_fid = found_fid
+            }
+            if m_hir_fid == HIR_NONE {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: missing method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let mf = ctx.hir.funcs.index_get(hir_i64(m_hir_fid))
+            if mf.param_len != tm.param_len {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: signature arity mismatch for method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let mut pi: i64 = 0
+            while pi < hir_i64(tm.param_len) {
+                let tm_pidx = hir_i64(tm.param_start) + pi
+                let mf_pidx = hir_i64(mf.param_start) + pi
+                if tm_pidx >= ctx.hir.params.len() || mf_pidx >= ctx.hir.params.len() {
+                    seen_trait_methods.drop()
+                    vt_slots.drop()
+                    impl_by_name.drop()
+                    return Err("hir_to_cbpir: parameter metadata out of range for method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+                }
+                let pm_tr = ctx.hir.params.index_get(tm_pidx)
+                let pm_im = ctx.hir.params.index_get(mf_pidx)
+                if !trait_def.is_imported {
+                    let tr_scoped_mut = pm_tr.is_mut && !pm_tr.is_move
+                    let im_scoped_mut = pm_im.is_mut && !pm_im.is_move
+                    if pm_im.is_self != pm_tr.is_self ||
+                       (pm_im.is_self && pm_im.is_mut != pm_tr.is_mut) ||
+                       (!pm_im.is_self && im_scoped_mut != tr_scoped_mut) {
+                        seen_trait_methods.drop()
+                        vt_slots.drop()
+                        impl_by_name.drop()
+                        return Err("hir_to_cbpir: parameter modifier mismatch at arg " + fmt_i64(pi) +
+                            " for method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+                    }
+                }
+                if !pm_tr.is_self && !pm_im.is_self {
+                    if !ctx.hir.pool.types_compatible(pm_tr.type_id, pm_im.type_id) {
+                        seen_trait_methods.drop()
+                        vt_slots.drop()
+                        impl_by_name.drop()
+                        return Err("hir_to_cbpir: parameter type mismatch at arg " + fmt_i64(pi) +
+                            " for method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+                    }
+                }
+                pi += 1
+            }
+            if !ctx.hir.pool.types_compatible(tm.ret_type, mf.ret_type) {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: return type mismatch for method `" + tm_name + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+            }
+            let m_cb_fid = ctx.fn_map.index_get(hir_i64(m_hir_fid))
+            let m_decl = ctx.pool.funcs.index_get(h2c_i64(m_cb_fid))
+            let req_no_suspend = trait_def.is_no_suspend || tm.is_no_suspend ||
+                h2c_trait_method_is_no_suspend(ctx, trait_cb_tid, tmi)
+            if req_no_suspend && (m_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: @no_suspend contract violation for method `" + tm_name +
+                    "` in impl `" + trait_name + "` for `" + concrete_name + "` (impl method may suspend)")
+            }
             let mut m_sl_vinit_fid = CBPIR_NONE
-            if m_cb_fid != CBPIR_NONE {
-                let m_decl = ctx.pool.funcs.index_get(h2c_i64(m_cb_fid))
-                if (m_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
-                    m_sl_vinit_fid = h2c_get_or_emit_sl_vinit_decl(mut ctx, m_cb_fid, true) catch err {
-                        vt_slots.drop()
-                        return Err(err)
-                    }
-                } else {
-                    m_sl_vinit_fid = h2c_get_or_emit_sl_sync_thunk(mut ctx, m_cb_fid, true) catch err {
-                        vt_slots.drop()
-                        return Err(err)
-                    }
+            if (m_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                m_sl_vinit_fid = h2c_get_or_emit_sl_vinit_decl(mut ctx, m_cb_fid, true) catch err {
+                    seen_trait_methods.drop()
+                    vt_slots.drop()
+                    impl_by_name.drop()
+                    return Err(err)
+                }
+            } else {
+                m_sl_vinit_fid = h2c_get_or_emit_sl_sync_thunk(mut ctx, m_cb_fid, true) catch err {
+                    seen_trait_methods.drop()
+                    vt_slots.drop()
+                    impl_by_name.drop()
+                    return Err(err)
                 }
             }
             vt_slots.push(m_cb_fid)
             vt_slots.push(m_sl_vinit_fid)
+            tmi += 1
+        }
+
+        // Reject any extra/unresolved impl method not declared in trait_def.
+        mi = 0
+        while mi < hir_i64(im.method_len) {
+            let m_hir_fid = ctx.hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
+            let mf = ctx.hir.funcs.index_get(hir_i64(m_hir_fid))
+            let mname = ctx.hir.pool.sym_text(mf.name_sym)
+            if !seen_trait_methods.contains(mname) {
+                seen_trait_methods.drop()
+                vt_slots.drop()
+                impl_by_name.drop()
+                return Err("hir_to_cbpir: unresolved method `" + mname + "` in impl `" + trait_name + "` for `" + concrete_name + "`")
+            }
             mi += 1
         }
+        seen_trait_methods.drop()
+        impl_by_name.drop()
+
         let extra_start = h2c_u32(ctx.pool.extra_u32.len())
         mi = 0
         while mi < vt_slots.len() {
@@ -330,38 +525,8 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             context_id: 0,
         }) catch { return Err("hir_to_cbpir: oom vtable global") }
 
-        let vkey = trait_name + "$" + hir_fmt_u32(concrete_cb_tid)
+        let vkey = hir_fmt_u32(trait_cb_tid) + "$" + hir_fmt_u32(concrete_cb_tid)
         let _ = ctx.vtable_by_key.insert(vkey, gid)
-        if !ctx.vtable_by_trait.contains(trait_name) {
-            let _ = ctx.vtable_by_trait.insert(trait_name, gid)
-        }
-
-        // Also populate the CBPIR_TY_TRAIT's VariantTab method signatures if empty.
-        if let Some(tr_tid) = ctx.trait_type_map.get(trait_name) {
-            let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
-            if tr_row.extra_len == 0 && im.method_len > 0 {
-                let vstart = h2c_u32(ctx.pool.variants.len())
-                mi = 0
-                while mi < hir_i64(im.method_len) {
-                    let m_hir_fid = ctx.hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
-                    let mf = ctx.hir.funcs.index_get(hir_i64(m_hir_fid))
-                    let m_cb_fid = ctx.fn_map.index_get(hir_i64(m_hir_fid))
-                    let m_cb_decl = ctx.pool.funcs.index_get(h2c_i64(m_cb_fid))
-                    let mname_sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(mf.name_sym))?
-                    ctx.pool.variants.try_push(CbpirVariant {
-                        name_sym: mname_sym,
-                        params_start: m_cb_decl.params_start,
-                        params_len: m_cb_decl.params_len,
-                        tag: m_cb_decl.ret_type,
-                    }) catch { return Err("hir_to_cbpir: oom trait method variant") }
-                    mi += 1
-                }
-                let mut upd = tr_row
-                upd.extra_start = vstart
-                upd.extra_len = im.method_len
-                ctx.pool.patch_type(tr_tid, upd)?
-            }
-        }
 
         i += 1
     }
@@ -618,7 +783,6 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         fn_by_name: DomainMap[String, u32].with_capacity(hir.funcs.len() + 8),
         trait_type_map: DomainMap[String, u32].with_capacity(hir.traits.len() + 4),
         vtable_by_key: DomainMap[String, u32].with_capacity(hir.impls.len() + 4),
-        vtable_by_trait: DomainMap[String, u32].with_capacity(hir.traits.len() + 4),
         global_map: DomainVec[u32].with_capacity(hir.globals.len() + 4),
         closure_body_exprs: DomainMap[i64, u32].with_capacity(hir.closures.len() + 4),
         sl_thunk_cache: DomainMap[i64, u32].with_capacity(8),
@@ -640,7 +804,6 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         ctx.fn_by_name.drop()
         ctx.trait_type_map.drop()
         ctx.vtable_by_key.drop()
-        ctx.vtable_by_trait.drop()
         ctx.global_map.drop()
         ctx.closure_body_exprs.drop()
         ctx.sl_thunk_cache.drop()

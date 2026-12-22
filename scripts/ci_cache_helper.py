@@ -100,6 +100,7 @@ class CacheError(ValueError):
 
 GHCR_CACHE_REPOSITORY = "ghcr.io/kova-pl/kova-ci-cache"
 GHCR_MEDIA_TYPE = "application/vnd.kova.ci-cache.v1.tar+zst"
+GHCR_DIGEST = re.compile(r"\bsha256:[0-9a-fA-F]{64}\b")
 
 
 def sanitize_oci_tag(value: str, *, max_length: int = 128) -> str:
@@ -135,13 +136,22 @@ def _ghcr_failure(result: subprocess.CompletedProcess[str]) -> str:
     return f"oras {' '.join(result.args[1:])} failed: {detail}"
 
 
+def _ghcr_push_report(reference: str, output: str) -> None:
+    digest = GHCR_DIGEST.search(output or "")
+    print(f"ghcr_push reference={reference} digest={digest.group(0) if digest else 'unknown'}")
+
+
 def _extract_tar_zst(archive: Path, destination: Path, *, restore_prefix: str | None) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     listing = subprocess.run(
         ["tar", "--zstd", "-tf", str(archive)], text=True, capture_output=True, check=True,
     ).stdout.splitlines()
     prefix = restore_prefix.rstrip("/") + "/" if restore_prefix else None
-    selected = [entry for entry in listing if not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix)]
+    normalized = [entry[2:] if entry.startswith("./") else entry for entry in listing]
+    selected = [
+        entry for entry in normalized
+        if entry and (not prefix or entry == prefix.rstrip("/") or entry.startswith(prefix))
+    ]
     if not selected:
         raise CacheError(f"archive has no entries under restore prefix: {restore_prefix}")
     for entry in selected:
@@ -209,12 +219,18 @@ def command_ghcr_save(args: argparse.Namespace) -> int:
         if args.fallback_tag and args.fallback_tag != args.tag:
             tags.append(args.fallback_tag)
         for tag in tags:
+            reference = f"{args.repo}:{sanitize_oci_tag(tag)}"
+            repo_slug = os.environ.get("GITHUB_REPOSITORY") or "kova-pl/kova"
             result = _run_oras([
-                "push", f"{args.repo}:{sanitize_oci_tag(tag)}",
-                f"{archive}:{GHCR_MEDIA_TYPE}",
-            ])
+                "push",
+                "--annotation", f"org.opencontainers.image.source=https://github.com/{repo_slug}",
+                "--annotation", "org.opencontainers.image.description=Kova CI build cache",
+                reference,
+                f"{archive.name}:{GHCR_MEDIA_TYPE}",
+            ], cwd=archive.parent)
             if result.returncode != 0:
                 return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
+            _ghcr_push_report(reference, result.stdout)
         return 0
     except (OSError, subprocess.CalledProcessError, CacheError) as error:
         return _ghcr_warn_or_raise(str(error), strict=args.strict)

@@ -942,9 +942,11 @@ bool PirLowerer::emit_globals(std::string& err) {
                 llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::InternalLinkage;
                 llvm::GlobalValue::VisibilityTypes vis = llvm::GlobalValue::DefaultVisibility;
                 if (config_.has_shard) {
-                    linkage = starts_with(gname, "$vtable.import.")
-                                  ? llvm::GlobalValue::WeakODRLinkage
-                                  : llvm::GlobalValue::ExternalLinkage;
+                    // Canonical vtable names can be encountered in more than
+                    // one package object during bootstrap. Coalesce every
+                    // shard definition by ODR identity instead of requiring a
+                    // single strong owner.
+                    linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
                 auto* gv = new llvm::GlobalVariable(
@@ -1279,12 +1281,21 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
     const uint16_t prev_op = fctx.cur_opcode;
     const uint32_t prev_loc = fctx.cur_inst_local;
+    const llvm::DebugLoc prev_dl = builder_.getCurrentDebugLocation();
     fctx.cur_opcode = ins.opcode;
     fctx.cur_inst_local = inst_local;
     struct OpcodeGuard {
-        FnCtx& ctx; uint16_t op; uint32_t loc;
-        ~OpcodeGuard() { ctx.cur_opcode = op; ctx.cur_inst_local = loc; }
-    } op_guard{fctx, prev_op, prev_loc};
+        FnCtx& ctx;
+        llvm::IRBuilder<>& builder;
+        uint16_t op;
+        uint32_t loc;
+        llvm::DebugLoc dl;
+        ~OpcodeGuard() {
+            ctx.cur_opcode = op;
+            ctx.cur_inst_local = loc;
+            builder.SetCurrentDebugLocation(dl);
+        }
+    } op_guard{fctx, builder_, prev_op, prev_loc, prev_dl};
     dwarf_.set_span_location(builder_, fctx.sp, fctx.fn_file_id, *fctx.pod, ins.span_id);
 
     auto record_ssa = [&](const PirVal& v) {

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """Action input fingerprint, cross-worktree path canonicalizer, edit-race guard,
 and shared BuildCas lookup/commit adapter (KOV-333).
+
+verify_cmd: python3 -m unittest tests/web_kova/test_kov_333_action_fingerprint.py
 """
 
 from __future__ import annotations

@@ -7,7 +7,8 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
     add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+        COMMAND ${_keel_stage1_bootstrap_env}
+                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1"
                 "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
                 "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

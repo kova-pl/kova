@@ -26,6 +26,10 @@ _PARTIAL_RE = re.compile(
 )
 
 
+def _core(version: SemVer) -> tuple[int, int, int]:
+    return (version.major, version.minor, version.patch)
+
+
 def _compare(left: SemVer, right: SemVer) -> int:
     if left.precedence_key < right.precedence_key:
         return -1
@@ -78,8 +82,8 @@ class Comparator:
             return False
 
         if self.wildcard:
-            prefix = (self.version.major, self.version.minor, self.version.patch)
-            candidate_core = (candidate.major, candidate.minor, candidate.patch)
+            prefix = _core(self.version)
+            candidate_core = _core(candidate)
             return candidate_core[:self.precision] == prefix[:self.precision]
 
         if self.operator in ("", "="):
@@ -87,27 +91,19 @@ class Comparator:
                 return _compare(candidate, self.version) == 0
             return (
                 _compare(candidate, self.version) >= 0
-                and _compare(candidate, _bump(self.version, self.precision)) < 0
+                and _core(candidate) < _core(_bump(self.version, self.precision))
             )
 
         if self.operator == "^":
             return (
                 _compare(candidate, self.version) >= 0
-                and _compare(
-                    candidate,
-                    _caret_upper(self.version, self.precision),
-                )
-                < 0
+                and _core(candidate) < _core(_caret_upper(self.version, self.precision))
             )
 
         if self.operator == "~":
             return (
                 _compare(candidate, self.version) >= 0
-                and _compare(
-                    candidate,
-                    _tilde_upper(self.version, self.precision),
-                )
-                < 0
+                and _core(candidate) < _core(_tilde_upper(self.version, self.precision))
             )
 
         if self.operator == ">=":
@@ -122,14 +118,13 @@ class Comparator:
             return _compare(candidate, self.version) > 0
 
         if self.operator == "<":
+            if self.precision < 3:
+                return _core(candidate) < _core(self.version)
             return _compare(candidate, self.version) < 0
 
         if self.operator == "<=":
             if self.precision < 3:
-                return _compare(
-                    candidate,
-                    _bump(self.version, self.precision),
-                ) < 0
+                return _core(candidate) < _core(_bump(self.version, self.precision))
             return _compare(candidate, self.version) <= 0
 
         raise AssertionError(f"unhandled comparator {self.operator!r}")
@@ -139,8 +134,20 @@ class Comparator:
 class RequirementClause:
     comparators: tuple[Comparator, ...]
 
+    def _allows_prerelease(self, candidate: SemVer) -> bool:
+        candidate_core = _core(candidate)
+        return any(
+            comparator.explicit_prerelease
+            and _core(comparator.version) == candidate_core
+            for comparator in self.comparators
+        )
+
     def matches(self, candidate: SemVer) -> bool:
-        return all(comparator.matches(candidate) for comparator in self.comparators)
+        if not all(comparator.matches(candidate) for comparator in self.comparators):
+            return False
+        if candidate.prerelease and not self._allows_prerelease(candidate):
+            return False
+        return True
 
 
 @dataclass(frozen=True, slots=True)
