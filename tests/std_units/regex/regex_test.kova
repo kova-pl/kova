@@ -529,14 +529,18 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     let baf = byte_slice("¯", 1, 2) // 0xAF
     let bf0 = byte_slice("💡", 0, 1) // 0xF0
     let bf4 = byte_slice("􀀀", 0, 1) // 0xF4
+    let overlong_2 = "\xC0\xAF" // 0xC0 0xAF
     let overlong_3 = byte_slice("ࠀ", 0, 1) + b80 + baf // 0xE0 0x80 0xAF
     let overlong_4 = bf0 + b80 + b80 + baf // 0xF0 0x80 0x80 0xAF
     let surrogate = byte_slice("퀀", 0, 1) + byte_slice(" ", 1, 2) + b80 // 0xED 0xA0 0x80
     let out_of_range = bf4 + byte_slice("А", 1, 2) + b80 + b80 // 0xF4 0x90 0x80 0x80
+    let high_lead = "\xF5\x80\x80\x80" // 0xF5 0x80 0x80 0x80
 
     assert_eq(byte_at(raw_e9, 0), 233)
     assert_eq(byte_at(stray_a9, 0), 169)
     assert_eq(byte_at(trunc_c3, 0), 195)
+    assert_eq(byte_at(overlong_2, 0), 192)
+    assert_eq(byte_at(overlong_2, 1), 175)
     assert_eq(byte_at(overlong_3, 0), 224)
     assert_eq(byte_at(overlong_3, 1), 128)
     assert_eq(byte_at(overlong_3, 2), 175)
@@ -547,6 +551,8 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     assert_eq(byte_at(surrogate, 2), 128)
     assert_eq(byte_at(out_of_range, 0), 244)
     assert_eq(byte_at(out_of_range, 1), 144)
+    assert_eq(byte_at(high_lead, 0), 245)
+    assert_eq(byte_at(high_lead, 1), 128)
 
     let Some(move lit_e) = compile_expected("é") else { return }
     defer lit_e.drop()
@@ -561,6 +567,10 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     defer lit_a.drop()
     assert(!lit_a.is_match(trunc_c3))
 
+    let Some(move lit_slash) = compile_expected("/") else { return }
+    defer lit_slash.drop()
+    assert(!lit_slash.is_match(overlong_2))
+
     let Some(move range_rx) = compile_expected("[©-ÿ]") else { return }
     defer range_rx.drop()
     assert(!range_rx.is_match(raw_e9))
@@ -568,10 +578,12 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     assert(!range_rx.is_match(trunc_c3))
     assert(!range_rx.is_match(trunc_3))
     assert(!range_rx.is_match(trunc_4))
+    assert(!range_rx.is_match(overlong_2))
     assert(!range_rx.is_match(overlong_3))
     assert(!range_rx.is_match(overlong_4))
     assert(!range_rx.is_match(surrogate))
     assert(!range_rx.is_match(out_of_range))
+    assert(!range_rx.is_match(high_lead))
 
     let Some(move dot_rx) = compile_expected(".") else { return }
     defer dot_rx.drop()
@@ -580,10 +592,12 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     assert_absent(dot_rx.find(trunc_c3))
     assert_absent(dot_rx.find(trunc_3))
     assert_absent(dot_rx.find(trunc_4))
+    assert_absent(dot_rx.find(overlong_2))
     assert_absent(dot_rx.find(overlong_3))
     assert_absent(dot_rx.find(overlong_4))
     assert_absent(dot_rx.find(surrogate))
     assert_absent(dot_rx.find(out_of_range))
+    assert_absent(dot_rx.find(high_lead))
 
     let Some(move neg_rx) = compile_expected("[^a]") else { return }
     defer neg_rx.drop()
@@ -592,25 +606,66 @@ fn test_invalid_utf8_bytes_do_not_match_literals_ranges_dot_or_negated_classes()
     assert_absent(neg_rx.find(trunc_c3))
     assert_absent(neg_rx.find(trunc_3))
     assert_absent(neg_rx.find(trunc_4))
+    assert_absent(neg_rx.find(overlong_2))
     assert_absent(neg_rx.find(overlong_3))
     assert_absent(neg_rx.find(overlong_4))
     assert_absent(neg_rx.find(surrogate))
     assert_absent(neg_rx.find(out_of_range))
+    assert_absent(neg_rx.find(high_lead))
 
-    let Some(move non_digit) = compile_expected("\D") else { return }
+    let Some(move non_digit) = compile_expected("\\D") else { return }
     defer non_digit.drop()
+    assert(non_digit.is_match("a"))
+    assert(!non_digit.is_match("0"))
     assert_absent(non_digit.find(raw_e9))
     assert_absent(non_digit.find(surrogate))
+    assert_absent(non_digit.find(overlong_2))
+    assert_absent(non_digit.find(high_lead))
 
-    let Some(move non_word) = compile_expected("\W") else { return }
+    let Some(move non_word) = compile_expected("\\W") else { return }
     defer non_word.drop()
+    assert(non_word.is_match("!"))
+    assert(!non_word.is_match("a"))
     assert_absent(non_word.find(stray_a9))
     assert_absent(non_word.find(out_of_range))
+    assert_absent(non_word.find(overlong_2))
+    assert_absent(non_word.find(high_lead))
 
-    let Some(move non_space) = compile_expected("\S") else { return }
+    let Some(move non_space) = compile_expected("\\S") else { return }
     defer non_space.drop()
+    assert(non_space.is_match("a"))
+    assert(!non_space.is_match(" "))
     assert_absent(non_space.find(trunc_c3))
     assert_absent(non_space.find(overlong_3))
+    assert_absent(non_space.find(overlong_2))
+    assert_absent(non_space.find(high_lead))
+
+    let Some(move cls_non_digit) = compile_expected("[\\D]") else { return }
+    defer cls_non_digit.drop()
+    assert(cls_non_digit.is_match("a"))
+    assert(!cls_non_digit.is_match("0"))
+    assert_absent(cls_non_digit.find(raw_e9))
+    assert_absent(cls_non_digit.find(surrogate))
+    assert_absent(cls_non_digit.find(overlong_2))
+    assert_absent(cls_non_digit.find(high_lead))
+
+    let Some(move cls_non_word) = compile_expected("[\\W]") else { return }
+    defer cls_non_word.drop()
+    assert(cls_non_word.is_match("!"))
+    assert(!cls_non_word.is_match("a"))
+    assert_absent(cls_non_word.find(stray_a9))
+    assert_absent(cls_non_word.find(out_of_range))
+    assert_absent(cls_non_word.find(overlong_2))
+    assert_absent(cls_non_word.find(high_lead))
+
+    let Some(move cls_non_space) = compile_expected("[\\S]") else { return }
+    defer cls_non_space.drop()
+    assert(cls_non_space.is_match("a"))
+    assert(!cls_non_space.is_match(" "))
+    assert_absent(cls_non_space.find(trunc_c3))
+    assert_absent(cls_non_space.find(overlong_3))
+    assert_absent(cls_non_space.find(overlong_2))
+    assert_absent(cls_non_space.find(high_lead))
 }
 
 @test("invalid UTF-8 bytes advance by one byte and never enter Match text")
@@ -622,10 +677,20 @@ fn test_invalid_utf8_bytes_advance_by_one_byte_and_never_enter_match_text() {
     let surrogate = byte_slice("퀀", 0, 1) + byte_slice(" ", 1, 2) + b80 // 3 bytes
     let out_of_range = byte_slice("􀀀", 0, 1) + byte_slice("А", 1, 2) + b80 + b80 // 4 bytes
 
+    let trunc_3 = byte_slice("猫", 0, 2) // 0xE7 0x8C
+    let overlong_2 = "\xC0\xAF" // 2 bytes
+    let high_lead = "\xF5\x80\x80\x80" // 4 bytes
+
     let Some(move lit_e) = compile_expected("é") else { return }
     defer lit_e.drop()
     assert_span(lit_e.find(trunc_c3 + "é"), 1, 3, "é")
     assert_span(lit_e.find(raw_e9 + "é"), 1, 3, "é")
+
+    let Some(move lit_a) = compile_expected("a") else { return }
+    defer lit_a.drop()
+    assert_span(lit_a.find(trunc_3 + "a"), 2, 3, "a")
+    assert_span(lit_a.find(overlong_2 + "a"), 2, 3, "a")
+    assert_span(lit_a.find(high_lead + "a"), 4, 5, "a")
 
     // Byte layout: "a"(0..1) + raw_e9(1..2) + "é"(2..4) + overlong_3(4..7) +
     // surrogate(7..10) + out_of_range(10..14) + "b"(14..15)
