@@ -12,6 +12,7 @@ const CACHE_GC_STAMP: String = "cas/v2/gc.stamp"
 const CACHE_GC_LAUNCH: String = "cas/v2/gc.launch"
 const CACHE_GC_GENERATIONS: String = "cas/v2/generations"
 const CACHE_GC_TMP: String = "cas/v2/tmp"
+const FRONTEND_CACHE_MANIFEST_LIMIT: i64 = 134217728
 
 struct HostCacheGcOptions {
     high: i64, low: i64, free: i64, stale: i64, age: Option[i64],
@@ -102,14 +103,22 @@ fn host_cache_gc_frontend_shard(path: String, kind: String, ext: String) -> bool
     return build_digest_valid(digest) && path == host_cache_gc_frontend_path(kind, digest, ext)
 }
 
+fn host_cache_gc_trim_eol(text: String) -> String {
+    let mut end = str_len(text)
+    while end > 0 && (str_at(text, end - 1) == 10 || str_at(text, end - 1) == 13) { end -= 1 }
+    return if end == str_len(text) { text } else { str_slice(text, 0, end) }
+}
+
 fn host_cache_gc_frontend_manifest(path: String) -> bool {
-    return host_cache_gc_frontend_shard(path, "entries", ".json")
+    return host_cache_gc_frontend_shard(path, "entries", ".json") ||
+        host_cache_gc_frontend_shard(path, "checks", ".ref")
 }
 
 fn host_cache_gc_frontend_blob(path: String) -> bool {
     return host_cache_gc_frontend_shard(path, "kir", ".kbir") ||
         host_cache_gc_frontend_shard(path, "kir", ".kir") ||
-        host_cache_gc_frontend_shard(path, "bmeta", ".bmeta")
+        host_cache_gc_frontend_shard(path, "bmeta", ".bmeta") ||
+        host_cache_gc_frontend_shard(path, "check-reports", ".kchk")
 }
 
 fn host_cache_gc_frontend_standalone(path: String) -> bool {
@@ -140,51 +149,127 @@ fn host_cache_gc_reference(path: String, files: DomainMap[String, HostCacheEntry
 fn host_cache_gc_frontend_kir_reference(digest: String, files: DomainMap[String, HostCacheEntry],
     mut refs: DomainVec[String]) -> bool {
     if !build_digest_valid(digest) { return false }
-    if host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kbir"), files, refs) { return true }
-    return host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kir"), files, refs)
+    let kbir_ok = host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kbir"), files, refs)
+    let kir_ok = host_cache_gc_reference(host_cache_gc_frontend_path("kir", digest, ".kir"), files, refs)
+    return kbir_ok || kir_ok
 }
 
 fn host_cache_gc_frontend_bmeta_reference(digest: String, files: DomainMap[String, HostCacheEntry],
     mut refs: DomainVec[String]) -> bool {
     if !build_digest_valid(digest) { return false }
-    if host_cache_gc_reference(build_cas_path(digest), files, refs) { return true }
-    return host_cache_gc_reference(host_cache_gc_frontend_path("bmeta", digest, ".bmeta"), files, refs)
+    let cas_ok = host_cache_gc_reference(build_cas_path(digest), files, refs)
+    let fe_ok = host_cache_gc_reference(host_cache_gc_frontend_path("bmeta", digest, ".bmeta"), files, refs)
+    return cas_ok || fe_ok
+}
+
+fn host_cache_gc_json_optional_string(cursor: BuildJsonCursor) -> Result[Option[String], String] {
+    cursor.skip_ws()
+    if cursor.peek_byte() == 110 {
+        let raw = cursor.read_raw_value()?
+        if raw != "null" { return Err("expected JSON null or string") }
+        return Ok(None)
+    }
+    let value = cursor.read_string()?
+    return Ok(Some(value))
+}
+
+fn host_cache_gc_frontend_package_references(raw: String,
+    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> Result[bool, String] {
+    let cursor = BuildJsonCursor.create(raw)
+    defer cursor.close()
+    cursor.expect_object_start()?
+    let mut referenced = false
+    while true {
+        let next = cursor.next_object_field()?
+        let Some(name) = next else { break }
+        if name == "bmeta" {
+            let opt = host_cache_gc_json_optional_string(cursor)?
+            if let Some(pkg_bmeta) = opt {
+                if pkg_bmeta != "" && pkg_bmeta != "-" {
+                    if !host_cache_gc_frontend_bmeta_reference(pkg_bmeta, files, refs) {
+                        return Err("missing package bmeta")
+                    }
+                    referenced = true
+                }
+            }
+        } else {
+            cursor.skip_value()?
+        }
+    }
+    cursor.expect_eof()?
+    return Ok(referenced)
+}
+
+fn host_cache_gc_frontend_packages_references(raw: String,
+    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> Result[bool, String] {
+    let cursor = BuildJsonCursor.create(raw)
+    defer cursor.close()
+    cursor.expect_array_start()?
+    let mut referenced = false
+    while cursor.next_array_elem()? {
+        let item = cursor.read_raw_value()?
+        let item_ref = host_cache_gc_frontend_package_references(item, files, refs)?
+        if item_ref { referenced = true }
+    }
+    cursor.expect_eof()?
+    return Ok(referenced)
 }
 
 fn host_cache_gc_frontend_references(record: String, entry_path: String,
     files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     if record == "" { return false }
-    let format = build_json_text(record, "format")
-    if format != "keel.frontend.v1" && format != "keel.frontend.v2" { return false }
     let name = host_path_basename(entry_path)
     let expected_key = str_slice(name, 0, str_len(name) - 5)
-    let key = build_json_text(record, "key")
-    if key != "" && key != expected_key { return false }
+    let cursor = BuildJsonCursor.create(record)
+    defer cursor.close()
+    cursor.expect_object_start() catch { return false }
+    let mut format = ""
+    let mut key = ""
+    let mut has_key = false
     let mut referenced = false
-    let kir = build_json_text(record, "kir")
-    if kir != "" && kir != "-" {
-        if !host_cache_gc_frontend_kir_reference(kir, files, refs) { return false }
-        referenced = true
-    }
-    let bmeta = build_json_text(record, "bmeta")
-    if bmeta != "" && bmeta != "-" {
-        if !host_cache_gc_frontend_bmeta_reference(bmeta, files, refs) { return false }
-        referenced = true
-    }
-    let packages = build_json_raw(record, "packages")
-    if packages != "" && packages != "null" {
-        let cursor = BuildJsonCursor.create(packages)
-        defer cursor.close()
-        cursor.expect_array_start() catch { return false }
-        while cursor.next_array_elem() catch { return false } {
-            let item = cursor.read_raw_value() catch { return false }
-            let pkg_bmeta = build_json_text(item, "bmeta")
-            if pkg_bmeta == "" || pkg_bmeta == "-" { continue }
-            if !host_cache_gc_frontend_bmeta_reference(pkg_bmeta, files, refs) { return false }
-            referenced = true
+    while true {
+        let next = cursor.next_object_field() catch { return false }
+        let Some(field) = next else { break }
+        if field == "format" {
+            format = cursor.read_string() catch { return false }
+        } else if field == "key" {
+            let opt = host_cache_gc_json_optional_string(cursor) catch { return false }
+            if let Some(value) = opt {
+                if value != "" && value != "-" {
+                    key = value
+                    has_key = true
+                }
+            }
+        } else if field == "kir" {
+            let opt = host_cache_gc_json_optional_string(cursor) catch { return false }
+            if let Some(kir) = opt {
+                if kir != "" && kir != "-" {
+                    if !host_cache_gc_frontend_kir_reference(kir, files, refs) { return false }
+                    referenced = true
+                }
+            }
+        } else if field == "bmeta" {
+            let opt = host_cache_gc_json_optional_string(cursor) catch { return false }
+            if let Some(bmeta) = opt {
+                if bmeta != "" && bmeta != "-" {
+                    if !host_cache_gc_frontend_bmeta_reference(bmeta, files, refs) { return false }
+                    referenced = true
+                }
+            }
+        } else if field == "packages" {
+            let packages = cursor.read_raw_value() catch { return false }
+            if packages != "null" {
+                let pkg_ref = host_cache_gc_frontend_packages_references(packages, files, refs) catch { return false }
+                if pkg_ref { referenced = true }
+            }
+        } else {
+            cursor.skip_value() catch { return false }
         }
-        cursor.expect_eof() catch { return false }
     }
+    cursor.expect_eof() catch { return false }
+    if format != "keel.frontend.v1" && format != "keel.frontend.v2" { return false }
+    if format == "keel.frontend.v2" && (!has_key || key != expected_key) { return false }
+    if has_key && key != expected_key { return false }
     return referenced
 }
 
@@ -192,14 +277,19 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
     files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     let path = entry.path
     if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
+    if host_cache_gc_frontend_shard(path, "entries", ".json") {
+        let record = build_gc_read_cache_text(fs, path, FRONTEND_CACHE_MANIFEST_LIMIT)
+        return host_cache_gc_frontend_references(record, path, files, refs)
+    }
     let record = build_gc_read_cache_text(fs, path, BUILD_CACHE_RECORD_LIMIT)
+    if host_cache_gc_frontend_shard(path, "checks", ".ref") {
+        let digest = host_cache_gc_trim_eol(record)
+        return build_digest_valid(digest) && host_cache_gc_reference(host_cache_gc_frontend_path("check-reports", digest, ".kchk"), files, refs)
+    }
     if starts_with(path, "early/") {
         let early = build_cache_parse_early(record) catch { return false }
         defer build_cache_early_destroy(early)
         return host_cache_gc_reference(build_cache_path("ac", early.key), files, refs)
-    }
-    if host_cache_gc_frontend_manifest(path) {
-        return host_cache_gc_frontend_references(record, path, files, refs)
     }
     let digest = if starts_with(path, "link-actions-v2/") { build_json_text(record, "binary") }
         else if starts_with(path, "macho-hotpatch-v1/") { build_json_text(record, "object") }
