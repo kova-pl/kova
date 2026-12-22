@@ -88,7 +88,7 @@ fn manifest_text_slice(text: String, start: i64, end: i64) -> String {
 pub struct ManifestOption { pub name: String, pub value: BuildOptionValue, }
 pub struct ManifestDependency {
     pub alias: String, pub package: String, pub version: String, pub fingerprint: u64,
-    pub path: String, pub url: String, pub git: String, pub rev: String, pub hash: String, pub lazy: bool,
+    pub path: String, pub url: String, pub git: String, pub rev: String, pub git_tag: String, pub git_branch: String, pub subdir: String, pub hash: String, pub lazy: bool,
     pub workspace_alias: Option[String], pub options: Vec[ManifestOption],
 }
 pub struct ManifestLint {
@@ -468,7 +468,7 @@ pub fn manifest_http(text: String, secure: bool) -> bool {
     return port > 0 && port <= 65535
 }
 fn manifest_dep_new(alias: String) -> ManifestDependency {
-    return ManifestDependency { alias: alias, package: alias, version: "", fingerprint: 0, path: "", url: "", git: "", rev: "", hash: "",
+    return ManifestDependency { alias: alias, package: alias, version: "", fingerprint: 0, path: "", url: "", git: "", rev: "", git_tag: "", git_branch: "", subdir: "", hash: "",
         lazy: false, workspace_alias: None, options: Vec[ManifestOption].new() }
 }
 pub fn manifest_dependency_destroy(move _dependency: ManifestDependency) -> void {}
@@ -512,6 +512,9 @@ fn manifest_dependency(mut r: ManifestReader, alias: String, id: i64, refs: i64)
                 else if key == "url" { dep.url = manifest_text(mut r, child)?; if dep.url == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty URL")) } }
                 else if key == "git" { dep.git = manifest_text(mut r, child)?; if dep.git == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty Git URL")) } }
                 else if key == "rev" { dep.rev = manifest_text(mut r, child)?; if dep.rev == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty Git revision")) } }
+                else if key == "tag" { dep.git_tag = manifest_text(mut r, child)?; if dep.git_tag == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty Git tag")) } }
+                else if key == "branch" { dep.git_branch = manifest_text(mut r, child)?; if dep.git_branch == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty Git branch")) } }
+                else if key == "subdir" { dep.subdir = manifest_text(mut r, child)?; if !manifest_path_valid(dep.subdir, false, false) { return Err(manifest_error(r.source, r.file, n.offset, "invalid Git subdir")) } }
                 else if key == "hash" { dep.hash = manifest_text(mut r, child)?; if dep.hash == "" { return Err(manifest_error(r.source, r.file, n.offset, "empty hash")) } }
                 else { return Err(manifest_error(r.source, r.file, r.nodes.as_slice()[child].offset, "unknown dependency field `" + key + "`")) }
             }
@@ -531,17 +534,21 @@ fn manifest_dependency(mut r: ManifestReader, alias: String, id: i64, refs: i64)
         if !has_package { dep.package = "" }
         return Ok(move dep)
     }
+    if dep.subdir != "" && dep.git == "" { return Err(manifest_error(r.source, r.file, n.offset, "Git subdir requires a Git source")) }
     if !manifest_name_valid(alias) || !manifest_package_path_valid(dep.package) ||
         (dep.fingerprint != 0 && !manifest_fingerprint_valid(dep.package, dep.fingerprint)) { return Err(manifest_error(r.source, r.file, n.offset, "invalid dependency identity for `" + alias + "`")) }
     let mut sources = 0
     if dep.path != "" { sources += 1 }; if dep.url != "" { sources += 1 }; if dep.git != "" { sources += 1 }
-    if sources > 1 || (dep.git == "") != (dep.rev == "") || (sources == 0 && dep.version == "") ||
-        ((dep.url != "" || dep.git != "") && dep.hash == "") { return Err(manifest_error(r.source, r.file, n.offset, "invalid source for dependency `" + alias + "`")) }
+    let selectors = (if dep.rev != "" { 1 } else { 0 }) + (if dep.git_tag != "" { 1 } else { 0 }) + (if dep.git_branch != "" { 1 } else { 0 })
+    if selectors > 1 || (dep.git != "" && selectors != 1) || (dep.git == "" && selectors > 0) || (sources == 0 && dep.version == "") ||
+        (dep.url != "" && dep.hash == "") { return Err(manifest_error(r.source, r.file, n.offset, "invalid source for dependency `" + alias + "`")) }
     if dep.url != "" && !manifest_http(dep.url, false) { return Err(manifest_error(r.source, r.file, n.offset, "invalid dependency URL")) }
     if dep.git != "" {
         let url = if build_text_starts(dep.git, "git+") { manifest_text_slice(dep.git, 4, build_text_len(dep.git)) } else { dep.git }
-        if !manifest_http(url, true) || build_text_contains(url, "?") ||
-            (build_text_len(dep.rev) != 40 && build_text_len(dep.rev) != 64) || !manifest_lower_hex(dep.rev) { return Err(manifest_error(r.source, r.file, n.offset, "invalid Git URL or full lowercase commit hash")) }
+        let remote = build_text_starts(url, "https://")
+        if (remote && !manifest_http(url, true)) || build_text_starts(url, "http://") ||
+            build_text_contains(url, "://") && !build_text_starts(url, "file://") || build_text_contains(url, "?") ||
+            (dep.rev != "" && (build_text_len(dep.rev) < 7 || build_text_len(dep.rev) > 64 || !manifest_lower_hex(dep.rev))) { return Err(manifest_error(r.source, r.file, n.offset, "invalid Git URL or valid lowercase commit hash")) }
     }
     if dep.hash != "" {
         let Some(hash) = manifest_hash(dep.hash) else { return Err(manifest_error(r.source, r.file, n.offset, "invalid BLAKE3 hash")) }
@@ -959,7 +966,7 @@ pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
         let mut typed = false
         if word == "const" {
             binding = manifest_word(mut r)?
-            if binding != "mod" && binding != "workspace" && !(public && binding == "mod_info") {
+            if binding != "mod" && binding != "workspace" && binding != "mod_info" {
                 return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected mod_info, mod or workspace declaration"))
             }
             typed = manifest_take(mut r, 58)?
@@ -1004,7 +1011,8 @@ pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []Manife
     let Some(alias) = member[0].workspace_alias else { return Err("invalid or missing workspace dependency alias") }
     if !manifest_name_valid(alias) { return Err("invalid or missing workspace dependency alias") }
     if member[0].version != "" || member[0].fingerprint != 0 || member[0].path != "" || member[0].url != "" ||
-        member[0].git != "" || member[0].rev != "" || member[0].hash != "" { return Err("workspace reference may only specify options or inherit with a package alias and lazy flag") }
+        member[0].git != "" || member[0].rev != "" || member[0].git_tag != "" || member[0].git_branch != "" ||
+        member[0].subdir != "" || member[0].hash != "" { return Err("workspace reference may only specify options or inherit with a package alias and lazy flag") }
     let mut base = -1
     for i in 0..pool.len() {
         if pool[i].alias == alias { base = i; break }
@@ -1015,7 +1023,7 @@ pub fn inherit_workspace_dependency(member: []ManifestDependency, pool: []Manife
     let mut resolved = ManifestDependency {
         alias: member[0].alias, package: pool[base].package, version: pool[base].version,
         fingerprint: pool[base].fingerprint, path: pool[base].path, url: pool[base].url,
-        git: pool[base].git, rev: pool[base].rev, hash: pool[base].hash,
+        git: pool[base].git, rev: pool[base].rev, git_tag: pool[base].git_tag, git_branch: pool[base].git_branch, subdir: pool[base].subdir, hash: pool[base].hash,
         lazy: pool[base].lazy || member[0].lazy, workspace_alias: None, options: pool[base].options.clone(),
     }
     for i in 0..member[0].options.len() {

@@ -44,7 +44,7 @@ impl BuildCacheFs {
 }
 
 pub struct FetchOptions { update: bool, offline: bool, }
-pub struct FetchGitSource { group: String, alias: String, url: String, selector: String, ref: String, }
+pub struct FetchGitSource { group: String, alias: String, url: String, selector: String, ref: String, subdir: String = "", }
 pub struct FetchManifest { manifest: DomainBuildManifest, git_sources: DomainVec[FetchGitSource], }
 pub struct DependencySource {
     root: String, alias: String, package: String, manifest: DomainBuildManifest,
@@ -55,6 +55,23 @@ fn fetch_clean(text: String) -> bool {
     let mut i = 0
     while i < text.len() { let c = build_text_at(text, i); if c < 32 || c == 127 { return false }; i += 1 }
     return text != ""
+}
+pub fn fetch_subdir_valid(text: String) -> bool {
+    if text == "" || text.len() > 1024 || build_text_starts(text, "/") || build_text_ends(text, "/") { return false }
+    let mut start = 0; let mut i = 0
+    while i <= text.len() {
+        if i == text.len() || build_text_at(text, i) == 47 {
+            let len = i - start
+            if len == 0 || (len == 1 && build_text_at(text, start) == 46) ||
+                (len == 2 && build_text_at(text, start) == 46 && build_text_at(text, start + 1) == 46) { return false }
+            start = i + 1
+        } else {
+            let c = build_text_at(text, i)
+            if c == 92 || c == 58 || c < 32 || c == 127 { return false }
+        }
+        i += 1
+    }
+    return true
 }
 fn fetch_native_archive(path: String) -> bool {
     return build_text_ends(path, ".a") || build_text_ends(path, ".lib")
@@ -97,6 +114,11 @@ fn fetch_native_library_key(name: String) -> Result[String, String] {
     return Ok(library)
 }
 pub fn fetch_commit_id(text: String) -> bool { return (text.len() == 40 || text.len() == 64) && manifest_lower_hex(text) }
+pub fn fetch_commit_oid_matches_format(text: String, object_format: String) -> bool {
+    if object_format == "sha1" { return text.len() == 40 && manifest_lower_hex(text) }
+    if object_format == "sha256" { return text.len() == 64 && manifest_lower_hex(text) }
+    return false
+}
 // Normalize before opening a capability. Parent components are permitted for
 // local workspace siblings, but may never climb above the filesystem root.
 pub fn fetch_normal_path(path: String) -> Result[String, String] {
@@ -154,6 +176,13 @@ fn fetch_package_root(root: String) -> Result[String, String] {
         return Err("expected a package directory with a regular manifest: " + root)
     }
     return Ok(normalized)
+}
+fn fetch_subdir_root(root: String, subdir: String) -> Result[String, String] {
+    if subdir == "" { return fetch_package_root(root) }
+    if !fetch_subdir_valid(subdir) { return Err("invalid Git subdir: " + subdir) }
+    let candidate = host_path_join(root, subdir)
+    if fetch_realpath(candidate) != candidate { return Err("symbolic link or escaping Git subdir: " + subdir) }
+    return fetch_package_root(candidate)
 }
 pub fn fetch_git_location(source: String, declaring: String) -> Result[String, String] {
     let mut url = source
@@ -342,9 +371,10 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
             let items = manifest_require(mut r, root.children.index_get(g), 0, "dependencies record")?; let mut d = 0
             while d < items.keys.len() {
                 let dep_id = items.children.index_get(d); let node = manifest_require(mut r, dep_id, 0, "dependency record")?
-                let mut git = -1; let mut selector = -1; let mut has_path = false; let mut j = 0
+                let mut git = -1; let mut selector = -1; let mut subdir_idx = -1; let mut has_path = false; let mut j = 0
                 while j < node.keys.len() { let key = node.keys.index_get(j)
                     if key == "git" { git = j }; if key == "path" || key == "url" { has_path = true }
+                    if key == "subdir" { subdir_idx = j }
                     if key == "rev" || key == "tag" || key == "branch" {
                         if selector >= 0 { return Err("only one of rev, tag or branch may be specified") }; selector = j
                     }; j += 1
@@ -353,11 +383,13 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
                     if has_path { return Err("invalid source: Git dependency cannot also specify path or URL") }
                     let url = manifest_text(mut r, node.children.index_get(git))?; let selection = if selector < 0 { "" } else { node.keys.index_get(selector) }
                     let ref = if selector < 0 { "" } else { manifest_text(mut r, node.children.index_get(selector))? }
+                    let subdir = if subdir_idx < 0 { "" } else { manifest_text(mut r, node.children.index_get(subdir_idx))? }
+                    if subdir != "" && !fetch_subdir_valid(subdir) { return Err("invalid Git subdir") }
                     if !fetch_clean(url) { return Err("empty or invalid Git source") }; let _ref = fetch_git_ref(selection, ref)?
-                    sources.push(FetchGitSource { group: group, alias: items.keys.index_get(d), url: url, selector: selection, ref: ref })
+                    sources.push(FetchGitSource { group: group, alias: items.keys.index_get(d), url: url, selector: selection, ref: ref, subdir: subdir })
                     let mut keys = Vec[String].new(); let mut children = Vec[i64].new(); j = 0
                     while j < node.keys.len() {
-                        if j != selector {
+                        if j != selector && j != subdir_idx {
                             keys.push(if j == git { "path" } else { node.keys.index_get(j) })
                             children.push(if j == git { manifest_node(mut r, 2, ".", node.offset) } else { node.children.index_get(j) })
                         }; j += 1
@@ -379,18 +411,26 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
 pub fn fetch_manifest_destroy(value: FetchManifest) { domain_manifest_release(value.manifest); value.git_sources.drop() }
 
 pub struct FetchLockEntry {
-    name: String, version: String, hash: String, url: String, git_revision: String,
+    name: String, version: String, hash: String, url: String, git_revision: String, git_object_format: String, subdir: String,
     fingerprint: u64, lazy: bool, links_native: String, capabilities: DomainVec[String],
     options: DomainVec[ManifestOption], dependencies: DomainVec[ManifestEntry],
 }
 pub struct FetchLock { entries: DomainVec[FetchLockEntry], }
 fn fetch_lock_entry_new() -> FetchLockEntry {
-    return FetchLockEntry { name: "", version: "", hash: "", url: "", git_revision: "", fingerprint: 0, lazy: false,
+    return FetchLockEntry { name: "", version: "", hash: "", url: "", git_revision: "", git_object_format: "", subdir: "", fingerprint: 0, lazy: false,
         links_native: "", capabilities: DomainVec[String].new(), options: DomainVec[ManifestOption].new(), dependencies: DomainVec[ManifestEntry].new() }
 }
 fn fetch_lock_entry_destroy(entry: FetchLockEntry) { let caps = entry.capabilities; let options = entry.options; let deps = entry.dependencies; caps.drop(); options.drop(); deps.drop() }
 pub fn fetch_lock_destroy(lock: FetchLock) {
     let mut i = 0; while i < lock.entries.len() { fetch_lock_entry_destroy(lock.entries.index_get(i)); i += 1 }; lock.entries.drop()
+}
+pub fn fetch_validate_lock_oids(lock: FetchLock) -> Result[void, String] {
+    for entry in lock.entries {
+        if entry.git_object_format != "" && !fetch_commit_oid_matches_format(entry.git_revision, entry.git_object_format) {
+            return Err("lock.git_oid_format_mismatch: Git revision length does not match " + entry.git_object_format)
+        }
+    }
+    return Ok(void)
 }
 fn fetch_version_part(version: String, part: i64) -> i64 {
     let mut p = 0; let mut value = 0; let mut i = 0
@@ -412,6 +452,12 @@ fn fetch_version_matches(required: String, version: String) -> bool {
 }
 fn fetch_lock_source(value: FetchLockEntry) -> Result[FetchLockEntry, String] {
     let mut entry = value
+    if entry.git_object_format != "" && entry.git_object_format != "sha1" && entry.git_object_format != "sha256" {
+        return Err("invalid Git object format in kova.lock")
+    }
+    if entry.git_object_format != "" && !fetch_commit_oid_matches_format(entry.git_revision, entry.git_object_format) {
+        return Err("lock.git_oid_format_mismatch: Git revision length does not match " + entry.git_object_format)
+    }
     if build_text_starts(entry.url, "path:") {
         let path = build_text_slice(entry.url, 5, entry.url.len()); let _path = fetch_normal_path(path)?
         if build_text_starts(path, "/") || entry.git_revision != "" { return Err("invalid local source in kova.lock") }
@@ -466,6 +512,8 @@ fn fetch_decode_entry(mut r: ManifestReader, id: i64) -> Result[FetchLockEntry, 
             entry.hash = hash
         }
         else if key == "rev" { entry.git_revision = manifest_text(mut r, child)? }
+        else if key == "object_format" { entry.git_object_format = manifest_text(mut r, child)? }
+        else if key == "subdir" { entry.subdir = manifest_text(mut r, child)?; if !fetch_subdir_valid(entry.subdir) { return Err("invalid Git subdir in kova.lock") } }
         else if key == "fingerprint" {
             let kind = r.nodes.as_slice()[child].kind
             entry.fingerprint = if kind == 2 {
@@ -567,6 +615,8 @@ pub fn serialize_fetch_lock(lock: FetchLock) -> String {
             build_buf_push_str(out, ",\"fingerprint\":" + build_quote(fingerprint))
         }
         if entry.git_revision != "" { build_buf_push_str(out, ",\"rev\":" + build_quote(entry.git_revision)) }
+        if entry.git_object_format != "" { build_buf_push_str(out, ",\"object_format\":" + build_quote(entry.git_object_format)) }
+        if entry.subdir != "" { build_buf_push_str(out, ",\"subdir\":" + build_quote(entry.subdir)) }
         if entry.links_native != "" { build_buf_push_str(out, ",\"links_native\":" + build_quote(entry.links_native)) }
         let caps = DomainVec[String].new(); let mut j = 0
         while j < entry.capabilities.len() { caps.push(entry.capabilities.index_get(j)); j += 1 }; fetch_sort_text(caps)
@@ -648,7 +698,7 @@ fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
 fn fetch_pin(state: FetchState, dep: DomainDependency, url: String) -> Result[Option[FetchLockEntry], String] {
     let mut found: Option[FetchLockEntry] = None; let mut i = 0
     while i < state.prior.entries.len() { let entry = state.prior.entries.index_get(i)
-        if entry.name == dep.package && entry.url == url && fetch_version_matches(dep.version, entry.version) &&
+        if entry.name == dep.package && entry.url == url && entry.subdir == dep.subdir && fetch_version_matches(dep.version, entry.version) &&
             (dep.fingerprint == 0 || entry.fingerprint == dep.fingerprint) {
             if found.is_some() { return Err("ambiguous lockfile pin for " + dep.package) }; found = Some(entry)
         }; i += 1
@@ -681,7 +731,7 @@ fn fetch_cache_path(state: FetchState, dep: DomainDependency, hash: String, revi
     if state.global { let hex = build_text_slice(hash, 7, hash.len()); return "p/" + build_text_slice(hex, 0, 2) + "/" + hex }
     return replace_all(dep.package, "/", "@") + "@" + revision
 }
-struct FetchCheckout { root: String, revision: String, hash: String, }
+struct FetchCheckout { root: String, revision: String, hash: String, object_format: String = "", }
 extern "C" fn keel_rt_host_seal_file(path: String) -> i32
 
 fn fetch_seal_file(path: String) -> bool { return unsafe { keel_rt_host_seal_file(path) } == 0 }
@@ -703,9 +753,10 @@ fn fetch_checkout(state: FetchState, dep: DomainDependency, source: FetchGitSour
         let existing = fetch_realpath(cached)
         // Opening a symlink must fail even if it targets a valid checkout.
         if existing != "" || fetch_path_exists(cached) {
-            let real = fetch_package_root(cached)?; let hash = fetch_package_digest(real, true)?
+            let real = if state.global && source.subdir != "" { fetch_realpath(cached) } else { fetch_subdir_root(cached, source.subdir)? }
+            let hash = fetch_package_digest(real, true)?
             if hash != entry.hash { return Err("cached Git digest mismatch for " + dep.package) }
-            return Ok(FetchCheckout { root: real, revision: entry.git_revision, hash: hash })
+            return Ok(FetchCheckout { root: real, revision: entry.git_revision, hash: hash, object_format: entry.git_object_format })
         }
     }, None => {} }
     if state.options.offline { return Err("offline Git dependency is missing from cache: " + dep.package) }
@@ -740,22 +791,38 @@ fn fetch_checkout(state: FetchState, dep: DomainDependency, source: FetchGitSour
     while end > 0 && (build_text_at(raw, end - 1) == 10 || build_text_at(raw, end - 1) == 13) { end -= 1 }
     let head = build_text_slice(raw, 0, end)
     if !fetch_commit_id(head) { return Err("Git did not resolve a commit") }
-    match pin { Some(entry) => { if entry.git_revision != head { return Err("Git did not resolve the pinned commit") } },
+    match pin { Some(entry) => { if entry.git_revision != head {
+            if entry.git_object_format == "" && entry.git_revision.len() != head.len() {
+                return Err("lock.git_oid_format_mismatch: Git revision length does not match the resolved object format")
+            }
+            return Err("Git did not resolve the pinned commit")
+        } },
         None => { if source.selector == "rev" && !build_text_starts(head, source.ref) { return Err("Git did not resolve the requested commit") } } }
+    args.clear(); args.push("-C"); args.push(checkout); args.push("rev-parse"); args.push("--show-object-format")
+    let object_format_raw = fetch_git(args)?; let mut object_end = object_format_raw.len()
+    while object_end > 0 && (build_text_at(object_format_raw, object_end - 1) == 10 || build_text_at(object_format_raw, object_end - 1) == 13) { object_end -= 1 }
+    let object_format = build_text_slice(object_format_raw, 0, object_end)
+    if object_format != "sha1" && object_format != "sha256" { return Err("Git returned an invalid object format") }
     fetch_remove_tree(state.cache, fs, fs.handle, staging + "/checkout/.git", 0)
     if fs.exists(staging + "/checkout/.git") { return Err("cannot remove Git metadata") }
-    let real = fetch_package_root(checkout)?; let hash = fetch_package_digest(real, true)?
+    let real = fetch_subdir_root(checkout, source.subdir)?; let hash = fetch_package_digest(real, true)?
     match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " + dep.package) } }, None => {} }
     let target = fetch_cache_path(state, dep, hash, head)
     if state.global { let hex = build_text_slice(hash, 7, hash.len()); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         fetch_seal_package(real)? }
-    if unsafe { keel_fs_os_rename(fs.handle, staging + "/checkout", target) } != 0 {
+    let published = if state.global && source.subdir != "" { staging + "/checkout/" + source.subdir } else { staging + "/checkout" }
+    if unsafe { keel_fs_os_rename(fs.handle, published, target) } != 0 {
         let destination = state.cache + "/" + target
         if !fetch_path_exists(destination) { return Err("cannot publish Git package: " + destination) }
-        let cached = fetch_package_root(destination)?
+        let cached = if state.global && source.subdir != "" { destination } else { fetch_subdir_root(destination, source.subdir)? }
         if fetch_package_digest(cached, true)? != hash { return Err("Git cache collision for " + dep.package) }
     } else if state.global { fetch_seal_package(state.cache + "/" + target)? }
-    return Ok(FetchCheckout { root: state.cache + "/" + target, revision: head, hash: hash })
+    let package_root = if state.global && source.subdir != "" {
+        state.cache + "/" + target
+    } else {
+        fetch_subdir_root(state.cache + "/" + target, source.subdir)?
+    }
+    return Ok(FetchCheckout { root: package_root, revision: head, hash: hash, object_format: object_format })
 }
 extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
 fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
@@ -767,7 +834,7 @@ fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
         let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
         for dep in deps {
             if dep.git != "" {
-                sources.push(FetchGitSource { group: group, alias: dep.alias, url: dep.git, selector: "rev", ref: dep.rev })
+                sources.push(FetchGitSource { group: group, alias: dep.alias, url: dep.git, selector: if dep.rev != "" { "rev" } else if dep.git_tag != "" { "tag" } else if dep.git_branch != "" { "branch" } else { "" }, ref: if dep.rev != "" { dep.rev } else if dep.git_tag != "" { dep.git_tag } else { dep.git_branch }, subdir: dep.subdir })
             }
         }
     }
@@ -810,7 +877,7 @@ fn fetch_resolve_one(state: FetchState, declaring: String, domain: DomainBuildMa
     git_root: String, dep: DomainDependency, selections: DomainVec[FetchGitSource], group: String) -> Result[String, String] {
     let requester = fetch_requester(importer, dep)
     let mut entry = fetch_lock_entry_new(); let mut owned = true; defer { if owned { fetch_lock_entry_destroy(entry) } }
-    entry.name = dep.package; entry.lazy = dep.lazy; let empty_options = entry.options; empty_options.drop(); entry.options = fetch_options_copy(dep.options)
+    entry.name = dep.package; entry.lazy = dep.lazy; entry.subdir = dep.subdir; let empty_options = entry.options; empty_options.drop(); entry.options = fetch_options_copy(dep.options)
     let mut source = ""; let mut nested_git = git_root; let mut pin: Option[FetchLockEntry] = None
     if dep.path != "" {
         source = fetch_join(declaring, dep.path, fetch_host_os())?
@@ -836,9 +903,12 @@ fn fetch_resolve_one(state: FetchState, declaring: String, domain: DomainBuildMa
         if state.options.offline && !pin.is_some() { return Err("offline Git dependency has no lockfile pin: " + dep.alias) }
         match pin { Some(locked) => {
             if selection.selector == "rev" && !build_text_starts(locked.git_revision, selection.ref) { return Err("Git rev differs from the lockfile pin; use --update") }
+            if locked.git_object_format != "" && !fetch_commit_oid_matches_format(locked.git_revision, locked.git_object_format) {
+                return Err("lock.git_oid_format_mismatch: Git revision length does not match " + locked.git_object_format)
+            }
         }, None => {} }
         let checkout = fetch_checkout(state, dep, selection, entry.url, pin)?
-        source = checkout.root; nested_git = source; entry.hash = checkout.hash; entry.git_revision = checkout.revision
+        source = checkout.root; nested_git = source; entry.hash = checkout.hash; entry.git_revision = checkout.revision; entry.git_object_format = checkout.object_format
     } else { return Err("fetch supports path and Git dependencies: " + dep.alias) }
     if dep.hash != "" && dep.hash != entry.hash { return Err("manifest digest mismatch for " + dep.alias) }
     let parsed = match state.load_manifest {
