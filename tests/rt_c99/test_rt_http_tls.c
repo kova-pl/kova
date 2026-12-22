@@ -1891,10 +1891,12 @@ static void test_plain_step_send_no_progress_deadline(void) {
         }
         stale_dl = ka_dl;
         while (ka_filler_drained < ka_filler) {
+            const size_t rem = ka_filler - ka_filler_drained;
+            const size_t want = rem < sizeof(drain_buf) ? rem : sizeof(drain_buf);
             require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
                                          KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
                     "wait for plaintext keep-alive socket filler");
-            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+            const int64_t got = raw_recv(ka_peers.server, drain_buf, want);
             require(got > 0, "drain plaintext keep-alive socket filler");
             ka_filler_drained += (size_t)got;
         }
