@@ -275,7 +275,7 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
         if (src.v) src.v->print(vs);
         std::string fname = fctx.fn ? fctx.fn->getName().str() : "<unknown>";
         std::string bbname = builder_.GetInsertBlock() ? builder_.GetInsertBlock()->getName().str() : "<nobb>";
-        err = "cbpir: unsupported cast between incompatible LLVM types in " + fname + " @" + bbname + " (" + sstr + " -> " + dstr + ") val=" + vstr;
+        err = "cbpir: unsupported cast between incompatible LLVM types in " + fname + " @" + bbname + " (" + sstr + " -> " + dstr + ") src_tid=" + std::to_string(src.type_id) + " dst_tid=" + std::to_string(dst_tid) + " val=" + vstr;
     }
     return false;
 }
@@ -661,7 +661,13 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
     PirVal lhs = lhs_in;
     PirVal rhs = rhs_in;
     if (lhs.v && rhs.v && lhs.v->getType() != rhs.v->getType()) {
-        if (!coerce_val(fctx, rhs, lhs.type_id, rhs, err)) return false;
+        if (!coerce_val(fctx, rhs, lhs.type_id, rhs, err)) {
+            std::string lhs_str;
+            llvm::raw_string_ostream lhs_stream(lhs_str);
+            if (lhs.v) lhs.v->print(lhs_stream);
+            err = "binary lhs_tid=" + std::to_string(lhs.type_id) + " rhs_tid=" + std::to_string(rhs.type_id) + " lhs=" + lhs_str + ": " + err;
+            return false;
+        }
     }
     const uint16_t op = ins.opcode;
     const bool is_fp = ((ins.flags & CBPIR_IF_FP) != 0u) ||
@@ -1060,7 +1066,10 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         }
         PirVal raw_res{call, ins.type_id, 0};
         if (call->getType() != rty) {
-            if (!coerce_val(fctx, raw_res, ins.type_id, out, err)) return false;
+            if (!coerce_val(fctx, raw_res, ins.type_id, out, err)) {
+                err = "runtime " + std::string(name) + ": " + err;
+                return false;
+            }
             return true;
         }
         out = raw_res;
@@ -1211,7 +1220,10 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         if (!eval_val(fctx, arg_id, av, err)) return false;
         if (i < cf.params_len) {
             uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
-            if (!coerce_val(fctx, av, expected_tid, av, err)) return false;
+            if (!coerce_val(fctx, av, expected_tid, av, err)) {
+                err = "call " + std::string(cname) + ": " + err;
+                return false;
+            }
         }
         call_args.push_back(av.v);
     }
