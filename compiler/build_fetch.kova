@@ -50,7 +50,7 @@ pub struct FetchGitSource { group: String, alias: String, url: String, selector:
 pub struct FetchManifest { manifest: DomainBuildManifest, git_sources: DomainVec[FetchGitSource], }
 pub struct DependencySource {
     root: String, alias: String, package: String, manifest: DomainBuildManifest,
-    importer: String, requester: String = "", staging: String = "",
+    importer: String, requester: String = "", selection_metadata: String = "", staging: String = "",
 }
 
 fn fetch_clean(text: String) -> bool {
@@ -878,6 +878,11 @@ fn fetch_requester(manifest: DomainBuildManifest, dep: DomainDependency) -> Stri
     return manifest.name + "@" + manifest.version + " (" + requested + ")"
 }
 
+fn fetch_dependency_selection_key(dep: DomainDependency) -> String {
+    let workspace_alias = match dep.workspace_alias { Some(value) => value, None => "" }
+    return dep.package + "|" + dep.version + "|" + f"{dep.fingerprint}" + "|" + dep.path + "|" + dep.url + "|" + dep.git + "|" + dep.rev + "|" + dep.git_tag + "|" + dep.git_branch + "|" + dep.subdir + "|" + dep.hash + "|" + (if dep.lazy { "true" } else { "false" }) + "|" + workspace_alias + "|" + fetch_options_json(dep.options)
+}
+
 fn fetch_solver_add_requirement(state: FetchState, dep: DomainDependency) -> Result[void, String] {
     let range = if dep.version == "" { ">=0.0.0" } else { dep.version }
     state.solver_requirements.push(solver.solver_requirement(dep.package, range)?)
@@ -986,6 +991,7 @@ fn fetch_solver_apply(state: FetchState) -> Result[void, String] {
 fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildManifest, importer: DomainBuildManifest,
     git_root: String, dep: DomainDependency, selections: DomainVec[FetchGitSource], group: String) -> Result[String, String] {
     let requester = fetch_requester(importer, dep)
+    let selection_metadata = fetch_dependency_selection_key(dep)
     let mut entry = fetch_lock_entry_new(); let mut owned = true; defer { if owned { fetch_lock_entry_destroy(entry) } }
     entry.name = dep.package; entry.lazy = dep.lazy; entry.subdir = dep.subdir; let empty_options = entry.options; empty_options.drop(); entry.options = fetch_options_copy(dep.options)
     let mut source = ""; let mut staging = ""; let mut retain_staging = false; defer { if !retain_staging { fetch_discard_staging(state, staging) } }
@@ -1050,6 +1056,9 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
     while existing < state.candidate_sources.len() {
         let prior = state.candidate_sources.index_get(existing)
         if prior.package == package.name && prior.root == source && prior.manifest.version == package.version {
+            if prior.selection_metadata != selection_metadata {
+                return Err(fetch_version_conflict(package.name, prior.manifest.version, prior.requester, package.version, requester))
+            }
             return Ok(package.version)
         }
         existing += 1
@@ -1060,7 +1069,7 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
     retain_staging = true
     state.candidate_entries.push(move entry)
     state.candidate_sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package,
-        importer: importer.name, requester: requester, staging: staging }); package_owned = false
+        importer: importer.name, requester: requester, selection_metadata: selection_metadata, staging: staging }); package_owned = false
     return Ok(package.version)
 }
 fn fetch_visit(state: FetchState, root: String, manifest: DomainBuildManifest, sources: DomainVec[FetchGitSource], git_root: String) -> Result[DomainVec[ManifestEntry], String] {
