@@ -90,8 +90,14 @@ pub struct QueryDb {
     pkg_visiting: DomainVec[bool],
 }
 
-fn qdb_u32_vecs_equal(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
-    return qdb_u32_set_eq(a, b)
+fn qdb_u32_vecs_equal_ordered(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a.index_get(i) != b.index_get(i) { return false }
+        i += 1
+    }
+    return true
 }
 
 impl QueryDb {
@@ -414,11 +420,14 @@ impl QueryDb {
             let mut rec = self.pkgs.index_get(idx)
             let fcopy = qdb_dedup_u32_vec(file_ids)
             let dcopy = qdb_dedup_deps_u32_vec(dep_pkg_ids, existing)
-            let files_changed = !qdb_u32_vecs_equal(rec.file_ids, fcopy)
+            let files_same_set = qdb_u32_set_eq(rec.file_ids, fcopy)
+            let files_changed = !files_same_set
+            let file_order_changed = files_same_set && !qdb_u32_vecs_equal_ordered(rec.file_ids, fcopy)
             let deps_changed = !qdb_u32_set_eq(rec.dep_pkg_ids, dcopy)
             rec.file_ids.destroy()
             rec.dep_pkg_ids.destroy()
             rec.file_ids = fcopy
+            rec.file_order_changed = file_order_changed
             rec.dep_pkg_ids = dcopy
             let mut pm = self.pkgs
             pm.index_set(idx, rec)
@@ -460,6 +469,7 @@ impl QueryDb {
             pkg_id: pid,
             pkg_name: pkg_name,
             file_ids: fcopy,
+            file_order_changed: false,
             dep_pkg_ids: dcopy,
             rdep_pkg_ids: DomainVec[u32].new(),
         })
@@ -991,6 +1001,15 @@ impl QueryDb {
     pub fn query_pkg_hir(self, pkg_id: u32) -> bool {
         let idx = qdb_i64(pkg_id)
         if idx < 0 || idx >= self.pkgs.len() { return false }
+        let rec = self.pkgs.index_get(idx)
+        if rec.file_order_changed {
+            let mut updated = rec
+            updated.file_order_changed = false
+            let mut pm = self.pkgs
+            pm.index_set(idx, updated)
+            let _rev = self.bump_revision()
+            self.invalidate_pkg_meta(pkg_id)
+        }
         if self.is_pkg_visiting(pkg_id) || self.pkg_has_self_dep(pkg_id) {
             self.clear_pkg_hir(pkg_id)
             return false
