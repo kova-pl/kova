@@ -44,58 +44,6 @@ llvm::Value* extract_nullable_opt_ptr(llvm::IRBuilder<>& builder, const PirTypeC
     }
     return opt_val->getType()->isPointerTy() ? opt_val : nullptr;
 }
-llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
-                           llvm::Value* value, std::string& err) {
-    const auto* t = types.raw_type(type_id);
-    if (!t) return nullptr;
-    if (t->kind == CBPIR_TY_BOOL) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u));
-    if (t->kind == CBPIR_TY_CHAR) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u));
-    if (t->kind == CBPIR_TY_ENUM) {
-        if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u});
-        return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), t->extra_len));
-    }
-    if (t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT) {
-        return builder.CreateICmpEQ(value, llvm::ConstantPointerNull::get(types.ptr_type()));
-    }
-    const auto* fields = (t->kind == CBPIR_TY_STRUCT) ? types.get_struct_fields(type_id, err) : nullptr;
-    if (!fields) return nullptr;
-    const auto name = types.type_name(type_id);
-    for (size_t i = 0; i < fields->fields.size(); ++i) {
-        const auto& field = fields->fields[i];
-        const auto* ft = types.raw_type(field.type_id);
-        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
-            ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
-        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 ||
-                                         ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
-        const bool selected = named_field && zero_carrier;
-        const bool child = ft && (ft->kind == CBPIR_TY_BOOL || ft->kind == CBPIR_TY_CHAR || ft->kind == CBPIR_TY_ENUM || ft->kind == CBPIR_TY_STRUCT);
-        if (named_field ? !zero_carrier : !child) continue;
-        llvm::SmallVector<unsigned, 2> path;
-        if (field.custom_layout) path.push_back(0u);
-        path.push_back(field.phys_index);
-        auto* fv = builder.CreateExtractValue(value, path);
-        if (selected) {
-            if (fv->getType()->isPointerTy()) return builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(types.ptr_type()));
-            return builder.CreateICmpEQ(fv, llvm::ConstantInt::get(fv->getType(), 0u));
-        }
-        return niche_is_none(builder, types, field.type_id, fv, err);
-    }
-    return nullptr;
-}
-llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
-                           llvm::Value* value, std::string& err) {
-    const auto* inner = types.raw_type(inner_id);
-    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy(8)) {
-        return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext()));
-    }
-    if (inner && inner->kind == CBPIR_TY_ENUM && value->getType()->isIntegerTy()) {
-        auto* et = types.get_type(inner_id, err);
-        if (!et) return nullptr;
-        return builder.CreateInsertValue(llvm::Constant::getNullValue(et), value, {0u});
-    }
-    return value;
-}
-
 } // namespace
 
 bool PirLowerer::emit_atomic(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std::string& err) {

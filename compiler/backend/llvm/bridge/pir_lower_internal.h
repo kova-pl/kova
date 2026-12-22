@@ -140,6 +140,8 @@ private:
     std::unordered_map<uint32_t, PirStructLayoutInfo> struct_info_;
 };
 
+llvm::Value* niche_is_none(llvm::IRBuilder<>&, PirTypeCache&, uint32_t, llvm::Value*, std::string&); llvm::Value* niche_payload(llvm::IRBuilder<>&, PirTypeCache&, uint32_t, llvm::Value*, std::string&);
+
 class PirDwarfBuilder {
 public:
     PirDwarfBuilder(const cbpir::CbpirView& view, const PirLowerConfig& config,
