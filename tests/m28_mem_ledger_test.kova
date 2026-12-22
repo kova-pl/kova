@@ -6,6 +6,7 @@ package m28_mem_ledger_test
 
 import rt.atomic.{atomic_fetch_add_u64}
 import std.bytes.bytesize.{ByteSize}
+import std.err.{isolate}
 import std.ffi.{out_i64}
 import std.io.{println}
 import std.io.io_buffer_pool.{IoBufferPool, IoPoolErr}
@@ -191,6 +192,54 @@ fn slow_reclaim(ctx: i64, _needed: i64) -> i64 {
 @no_suspend
 fn no_reclaim(_ctx: i64, _needed: i64) -> i64 {
     return 0
+}
+
+@no_suspend
+fn trapping_reclaim(ctx: i64, _needed: i64) -> i64 {
+    let addr = builtin.lossy_to[usize](ctx)
+    let _ = atomic_fetch_add_u64(addr, 1)
+    assert_msg(false, "reclaim hook trap")
+    return 0
+}
+
+fn test_hook_trap_releases_gate(replace: bool) -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("trap.drain", kb(1), kb(2))?
+    let _ = root.try_charge(2048)?
+    let calls = PinnedBuffer[u64].zeroed(1)
+    let addr = calls.ptr_addr()
+    root.set_reclaim_hook(builtin.lossy_to[i64](addr), trapping_reclaim)?
+
+    let root_addr = unsafe { builtin.addr(builtin.stack_addr(root)) }
+    let trapped = isolate(|| -> void {
+        unsafe {
+            let target = ptr.from_addr[*const MemLedger](root_addr)
+            let _ = (*target).try_charge(1)
+        }
+    })
+    let Err(trap_info) = trapped else {
+        assert_msg(false, "expected reclaim hook trap to fail isolate")
+        return Err(LedgerErr.OutOfMemory)
+    }
+    assert_msg(trap_info.message == "reclaim hook trap", "unexpected trap message")
+    assert_eq(atomic_fetch_add_u64(addr, 0), 1)
+    assert_eq(root.stats().reclaim_calls, 0)
+    assert_eq(root.stats().reclaimed_bytes, 0)
+
+    if replace {
+        root.set_reclaim_hook(0, no_reclaim)?
+        assert(root.try_charge(1).is_err())
+        assert_eq(root.stats().reclaim_calls, 1)
+    } else {
+        root.clear_reclaim_hook()
+        assert(root.try_charge(1).is_err())
+        assert_eq(root.stats().reclaim_calls, 0)
+    }
+    assert_eq(atomic_fetch_add_u64(addr, 0), 1)
+
+    drop(move calls)
+    root.uncharge(2048)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
 }
 
 fn test_hook_drain(replace: bool) -> Result[void, LedgerErr] {
@@ -710,6 +759,8 @@ fn main() -> i64 {
     assert(test_cache_line_alignment_and_3level_hierarchy().is_ok())
     assert(test_hook_drain(false).is_ok())
     assert(test_hook_drain(true).is_ok())
+    assert(test_hook_trap_releases_gate(false).is_ok())
+    assert(test_hook_trap_releases_gate(true).is_ok())
     assert(test_cold_sync_reclaim_and_page_pool_eviction().is_ok())
     assert(test_page_pool_freelist_churn_ledger().is_ok())
     assert(test_quota_ownership().is_ok())
