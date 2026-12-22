@@ -1436,10 +1436,14 @@ class GhcrCacheTests(unittest.TestCase):
 
             def run_oras(arguments, *, cwd=None):
                 calls.append((arguments, cwd))
-                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+                return subprocess.CompletedProcess(
+                    ["oras", *arguments], 0, "Digest: sha256:" + "a" * 64, "",
+                )
 
             with patch.object(helper.shutil, "which", return_value="oras"), \
-                    patch.object(helper, "_run_oras", side_effect=run_oras):
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/project"}), \
+                    redirect_stdout(io.StringIO()) as output:
                 code = helper.main([
                     "ghcr-save", "--tag", "key", "--source-dir", temp,
                     "--archive", str(archive),
@@ -1449,9 +1453,22 @@ class GhcrCacheTests(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             arguments, cwd = calls[0]
             self.assertEqual(cwd, archive.parent)
-            self.assertEqual(arguments[0:2], ["push", "ghcr.io/kova-pl/kova-ci-cache:key"])
-            self.assertEqual(arguments[2], f"cache.tar.zst:{helper.GHCR_MEDIA_TYPE}")
-            self.assertFalse(Path(arguments[2].split(":", 1)[0]).is_absolute())
+            self.assertEqual(arguments[0], "push")
+            self.assertIn(
+                "org.opencontainers.image.source=https://github.com/example/project",
+                arguments,
+            )
+            self.assertIn(
+                "org.opencontainers.image.description=Kova CI build cache", arguments,
+            )
+            self.assertEqual(arguments[-2], "ghcr.io/kova-pl/kova-ci-cache:key")
+            self.assertEqual(arguments[-1], f"cache.tar.zst:{helper.GHCR_MEDIA_TYPE}")
+            self.assertFalse(Path(arguments[-1].split(":", 1)[0]).is_absolute())
+            self.assertIn(
+                "ghcr_push reference=ghcr.io/kova-pl/kova-ci-cache:key "
+                "digest=sha256:" + "a" * 64,
+                output.getvalue(),
+            )
 
     def test_restore_pulls_archive_into_temporary_directory_before_extracting(self):
         with tempfile.TemporaryDirectory() as temp:
