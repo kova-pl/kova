@@ -165,9 +165,16 @@ bool PirTypeCache::is_aggregate_for_sret(uint32_t type_id) const noexcept {
     case cbpir::CBPIR_TY_STRUCT:
     case cbpir::CBPIR_TY_ARRAY:
     case cbpir::CBPIR_TY_ENUM:
-    case cbpir::CBPIR_TY_OPT:
     case cbpir::CBPIR_TY_RES:
         return true;
+    case cbpir::CBPIR_TY_OPT: {
+        if (is_nullable_opt(type_id)) return false;
+        if (is_niche_opt(type_id)) {
+            const auto* inner = raw_type(t->first);
+            return inner && inner->kind == cbpir::CBPIR_TY_STRUCT;
+        }
+        return true;
+    }
     default:
         return false;
     }
