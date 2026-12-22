@@ -113,8 +113,11 @@ fn test_retirement_pending_blocks_premature_slot_reuse_on_timeout_cancel_idempot
     assert_msg(s.retirement_pending, "duplicate close keeps retirement_pending")
 
     // Opening a new session while retirement_pending is true must be rejected with CAP_BUSY!
-    let s_busy = open_capture_session(Some(s), base_plan("inv-3"), 3000, limits)
+    let mut s_busy = open_capture_session(Some(s), base_plan("inv-3"), 3000, limits)
     assert_msg(session_state_name(s_busy.state) == "Rejected", "new open blocked until quiescent")
+    s_busy = complete_in_flight_writers(move s_busy)
+    assert_msg(session_state_name(s_busy.state) == "Closed", "retired owner closes after final writer")
+    assert_msg(!s_busy.retirement_pending, "retired owner clears retirement pending after final writer")
     s_busy.destroy()
 }
 
@@ -255,6 +258,24 @@ fn test_capture_byte_budget_rejects_negative_and_i64_max_allows_zero_and_drains_
     )
     s_neg.destroy()
 
+    // A negative payload is rejected even when the predicate does not match.
+    let mut s_neg_unmatched = open_armed_budget_session("inv-budget-neg-unmatched", 4, 16384)
+    s_neg_unmatched = on_candidate_event(s_neg_unmatched, 0, 1, 1010, false, -1, 1, 1, false)
+    assert_eq(s_neg_unmatched.records.len(), 0)
+    assert_eq(s_neg_unmatched.failed_claims_charged, 1)
+    assert_msg(s_neg_unmatched.reject_code == "CAP_PAYLOAD_LENGTH_INVALID", "negative unmatched payload must be rejected")
+    assert_msg(session_state_name(s_neg_unmatched.state) == "Closed", "negative unmatched payload closes session")
+    s_neg_unmatched.destroy()
+
+    // A saturated attempt counter must not wrap and admit another event.
+    let mut s_attempt_wrap = open_armed_budget_session("inv-budget-attempt-wrap", 4, 16384)
+    s_attempt_wrap.attempts_charged = 9223372036854775807
+    s_attempt_wrap = on_candidate_event(s_attempt_wrap, 0, 1, 1010, true, 64, 1, 1, false)
+    assert_eq(s_attempt_wrap.records.len(), 0)
+    assert_msg(session_state_name(s_attempt_wrap.state) == "Closed", "saturated attempt counter must close session")
+    assert_msg(terminal_reason_name(s_attempt_wrap.terminal_reason) == "budget_exhausted", "saturated attempt counter must exhaust budget")
+    s_attempt_wrap.destroy()
+
     // 1, i64::MAX with budget 16384 -> rejected without arithmetic overflow
     let mut s_max = open_armed_budget_session("inv-budget-max", 4, 16384)
     s_max = on_candidate_event(s_max, 0, 1, 1010, true, 1, 1, 1, false)
@@ -318,4 +339,56 @@ fn test_capture_byte_budget_rejects_negative_and_i64_max_allows_zero_and_drains_
     assert_eq(s_drain.reserved_pool_bytes, 0)
     assert_eq(s_drain.claimed_payload_bytes, 16000)
     s_drain.destroy()
+}
+
+@test("multiple in-flight writers drain by reference count and defer reopen retirement")
+fn test_multiple_in_flight_writers_drain_by_reference_count_and_defer_reopen_retirement() {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut plan = base_plan("inv-drain-refcount")
+    plan.max_hits = 2
+    let mut s = open_capture_session(None, plan, 1000, limits)
+    s = confirm_worker_armed(s, 0)
+    s = confirm_worker_armed(s, 1)
+    s = finalize_arming_window(s)
+    s = on_candidate_event(s, 0, 1, 1010, true, 64, 1, 1, true)
+    s = on_candidate_event(s, 1, 1, 1020, true, 64, 2, 2, true)
+    assert_eq(s.in_flight_writers, 2)
+    assert_msg(session_state_name(s.state) == "Draining", "two in-flight writers enter Draining")
+
+    s = complete_in_flight_writers(s)
+    assert_eq(s.in_flight_writers, 1)
+    assert_msg(session_state_name(s.state) == "Draining", "one completion leaves the other writer draining")
+    assert_msg(s.retirement_pending, "retirement remains pending while one writer is live")
+
+    s = complete_in_flight_writers(s)
+    assert_eq(s.in_flight_writers, 0)
+    assert_msg(session_state_name(s.state) == "Closed", "final completion closes the session")
+    assert_msg(!s.retirement_pending, "final completion clears retirement pending")
+    s.destroy()
+
+    let mut old = open_capture_session(None, base_plan("inv-reopen-deferred"), 2000, limits)
+    old = confirm_worker_armed(old, 0)
+    old = finalize_arming_window(old)
+    old = on_candidate_event(old, 0, 1, 2010, true, 64, 3, 3, true)
+    let busy = open_capture_session(Some(move old), base_plan("inv-reopen-deferred-next"), 2020, limits)
+    assert_msg(session_state_name(busy.state) == "Rejected", "reopen is rejected while the old writer is live")
+    assert_msg(busy.reject_code == "CAP_BUSY_RETIREMENT_PENDING_SLOT_NOT_QUIESCENT", "reopen reports deferred retirement")
+    assert_eq(busy.in_flight_writers, 1)
+    let busy = complete_in_flight_writers(move busy)
+    assert_msg(session_state_name(busy.state) == "Closed", "rejected retirement owner completes its final writer")
+    assert_msg(underlying_lease_state_name(busy.lease_state) == "reclaimed", "rejected retirement owner reclaims its lease")
+    busy.destroy()
+
+    // Forced expiry may seal the logical session before the producer drains.
+    let mut forced = open_capture_session(None, base_plan("inv-force-expiry-drain"), 3000, limits)
+    forced = confirm_worker_armed(forced, 0)
+    forced = finalize_arming_window(forced)
+    forced = on_candidate_event(forced, 0, 1, 3010, true, 64, 4, 4, true)
+    forced = close_or_cancel_session(forced, false, true)
+    assert_msg(session_state_name(forced.state) == "Closed", "forced expiry seals logical session")
+    assert_msg(forced.retirement_pending, "forced expiry retains physical retirement pending")
+    forced = complete_in_flight_writers(forced)
+    assert_msg(!forced.retirement_pending, "final forced-expiry completion clears retirement pending")
+    assert_msg(underlying_lease_state_name(forced.lease_state) == "reclaimed", "final forced-expiry completion reclaims lease")
+    forced.destroy()
 }
