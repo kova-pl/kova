@@ -128,11 +128,13 @@ fn rb_mark(pool: CbpirInternPool, index: i64, flag: u16) {
 fn rb_body_mutates_depth(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock, sym: u32, depth: i64) -> bool {
     if sym == CBPIR_NONE { return false }
     if depth > rb_i64(pod.blocks_len) { return true }
-    let start = rb_i64(body.insts_start)
-    let end = start + rb_i64(body.insts_len)
-    let mut i = start
-    while i < end {
-        let ins = pool.insts.index_get(i)
+    let body_len = rb_i64(body.insts_len)
+    let total_len = body_len + if body.tail_inst == CBPIR_NONE { 0 } else { 1 }
+    let mut i: i64 = 0
+    while i < total_len {
+        let inst_id = if i < body_len { rb_extra(pool, body.insts_start, i) } else { body.tail_inst }
+        if rb_i64(inst_id) >= rb_i64(pod.insts_len) { return true }
+        let ins = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(inst_id))
         if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED ||
            ins.opcode == CBPIR_OP_MUST_TAIL_CALL || ins.opcode == CBPIR_OP_SPAWN_CLOSURE ||
            ins.opcode == CBPIR_OP_DYN_CALL || ins.opcode == CBPIR_OP_INVOKE ||
@@ -199,12 +201,14 @@ fn rb_body_mutates(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock, sym: 
 fn rb_index_updates_depth(pool: CbpirInternPool, pod: CbpirPod, body: CbpirBlock,
                           iv_id: u32, iv_sym: u32, limit_id: u32, depth: i64) -> i64 {
     if depth > rb_i64(pod.blocks_len) { return -1 }
-    let start = rb_i64(body.insts_start)
-    let end = start + rb_i64(body.insts_len)
     let mut updates: i64 = 0
-    let mut i = start
-    while i < end {
-        let ins = pool.insts.index_get(i)
+    let body_len = rb_i64(body.insts_len)
+    let total_len = body_len + if body.tail_inst == CBPIR_NONE { 0 } else { 1 }
+    let mut i: i64 = 0
+    while i < total_len {
+        let inst_id = if i < body_len { rb_extra(pool, body.insts_start, i) } else { body.tail_inst }
+        if rb_i64(inst_id) >= rb_i64(pod.insts_len) { return -1 }
+        let ins = pool.insts.index_get(rb_i64(pod.insts_start) + rb_i64(inst_id))
         if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED ||
            ins.opcode == CBPIR_OP_MUST_TAIL_CALL || ins.opcode == CBPIR_OP_SPAWN_CLOSURE ||
            ins.opcode == CBPIR_OP_DYN_CALL || ins.opcode == CBPIR_OP_INVOKE ||
@@ -328,11 +332,14 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod, while_index: i64, 
         if guard_step == 0 { rb_mark(pool, ci, CBPIR_FLAG_NO_OVERFLOW) }
     }
 
-    let start = rb_i64(body.insts_start)
-    let end = start + rb_i64(body.insts_len)
-    let mut i = start
-    while i < end {
-        let body_ins = pool.insts.index_get(i)
+    let body_len = rb_i64(body.insts_len)
+    let total_len = body_len + if body.tail_inst == CBPIR_NONE { 0 } else { 1 }
+    let mut i: i64 = 0
+    while i < total_len {
+        let inst_id = if i < body_len { rb_extra(pool, body.insts_start, i) } else { body.tail_inst }
+        if rb_i64(inst_id) >= rb_i64(pod.insts_len) { return }
+        let global_i = rb_i64(pod.insts_start) + rb_i64(inst_id)
+        let body_ins = pool.insts.index_get(global_i)
         if body_ins.opcode == CBPIR_OP_SLICE_INDEX {
             let base_id = rb_tag_value(pool, body_ins.op0, 0)
             let idx_id = rb_tag_value(pool, body_ins.op0, 2)
@@ -349,7 +356,7 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod, while_index: i64, 
                 }
             }
             if index_ok {
-                rb_mark(pool, i, CBPIR_FLAG_INBOUNDS)
+                rb_mark(pool, global_i, CBPIR_FLAG_INBOUNDS)
             }
         } else if body_ins.opcode == CBPIR_OP_UPDATE && body_ins.op2 == CBPIR_UPD_ADD {
             let target_tag = rb_tag(pool, body_ins.op0, 0)
@@ -358,13 +365,13 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod, while_index: i64, 
                 let rhs_id = rb_tag_value(pool, body_ins.op0, 2)
                 let (ok, step) = rb_const(pool, pod, rhs_id)
                 if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, limit_id, step)) {
-                    rb_mark(pool, i, CBPIR_FLAG_NO_OVERFLOW)
+                    rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
                 }
             }
         } else if body_ins.opcode == CBPIR_OP_ADD {
             let (ok, step) = rb_add_of(pool, pod, body_ins.result_id, iv_id)
             if ok && step > 0 && step <= 1024 && (step == 1 || rb_limit_bound(pool, pod, limit_id, step)) {
-                rb_mark(pool, i, CBPIR_FLAG_NO_OVERFLOW)
+                rb_mark(pool, global_i, CBPIR_FLAG_NO_OVERFLOW)
             }
         }
         i += 1
