@@ -25,6 +25,9 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_args}
+import stage1.rts.sidecars.{RtsNodeDigest}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
@@ -335,6 +338,30 @@ pub fn stage1_special(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i6
         return 1
     }
     if plan.command == "test" {
+        if driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts") {
+            let opts = rts_parse_test_cli_args(plan.program_args.as_slice()) catch error {
+                stage1_cli_error(error)
+                return DRIVER_USAGE
+            }
+            let module_name = if opts.target != "" { opts.target } else { "workspace" }
+            let nodes = Vec[RtsNodeDigest].new()
+            defer nodes.drop()
+            let cas = TestCasStore.new()
+            let io_digests = Vec[IoManifestDigestEntry].new()
+            defer io_digests.drop()
+            let outcomes = Vec[ShadowTestOutcome].new()
+            defer outcomes.drop()
+            let toolchain_digest = hash_toolchain_id("kova-zero-kir")
+            let result = rts_execute_cli_plan(
+                opts, module_name, nodes.as_slice(), cas, io_digests.as_slice(),
+                toolchain_digest, outcomes.as_slice(), 0, 0, 0,
+            ) catch error {
+                stage1_cli_error(error)
+                return DRIVER_FAILURE
+            }
+            println(result.output)
+            return result.exit_code
+        }
         return kova_query_build_dispatch(plan, "")
     }
     stage1_cli_error("unsupported command " + plan.command)
