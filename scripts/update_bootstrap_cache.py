@@ -5,7 +5,6 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -26,11 +25,6 @@ def main():
     args = p.parse_args()
     temporary = None
     try:
-        env = os.environ.copy()
-        env.update(KEEL_INSTALLED_ROOT=str(args.source_root), KEEL_SOURCE_ROOT=str(args.source_root),
-                   KOVA_STD_DIR=str(args.source_root / 'std'), KEEL_STD_DIR=str(args.source_root / 'std'))
-        subprocess.run([str(args.source), '--version'], env=env, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
         if args.dest.is_file() and digest(args.source) == digest(args.dest):
             return
         args.dest.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +35,7 @@ def main():
         if os.name != 'nt':
             temporary.chmod(0o755)
         os.replace(temporary, args.dest)
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         print(f'warning: could not refresh bootstrap cache: {exc}', file=sys.stderr)
     finally:
         if temporary is not None:
