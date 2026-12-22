@@ -683,9 +683,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP OR (_keel_compiler_only AND NOT KOVA_BOOTSTRAP
         endif()
     endif()
     set(_keel_seed_context_sources
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_context_compat.c")
     add_library(keel_seed_context_compat STATIC ${_keel_seed_context_sources})
     set_target_properties(keel_seed_context_compat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
