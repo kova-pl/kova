@@ -59,10 +59,15 @@ pub struct WatchNextRuntimeBundle {
 
 impl WatchNextRuntimeBundle {
     pub fn destroy(mut self) -> void {
-        self.controller.destroy()
-        while self.retired_sessions.len() > 0 {
+        if !self.controller.try_destroy() {
+            return
+        }
+        while !self.retired_sessions.is_empty() {
             let Some(mut retired) = self.retired_sessions.pop() else { break }
-            retired.destroy()
+            if !retired.try_destroy() {
+                self.retired_sessions.push(move retired)
+                return
+            }
         }
         self.retired_sessions.drop()
     }
@@ -76,6 +81,11 @@ pub struct WatchNextExportEnvelope {
     pub empty_disambiguation: String,
     pub observed_evidence_json: String,
     pub diagnosis_hypothesis_note: String,
+}
+
+pub struct WatchNextPollResult {
+    pub runtime: WatchNextRuntimeBundle,
+    pub envelope: WatchNextExportEnvelope,
 }
 
 pub fn make_watch_next_plugin_descriptor(profile: BuildProfile) -> ExtensionPluginDescriptor {
@@ -298,7 +308,7 @@ pub fn step_watch_next_candidate(
     return rt
 }
 
-pub fn poll_watch_next_export(mut rt: WatchNextRuntimeBundle) -> WatchNextExportEnvelope {
+pub fn poll_watch_next_export(mut rt: WatchNextRuntimeBundle) -> WatchNextPollResult {
     let breaker = rt.kernel.breaker_open != (builtin.truncate[u8](0))
     let rem = rt.shard0.remaining_attempt_units
     let oldest = rt.shard0.oldest_readable_seq
@@ -310,21 +320,22 @@ pub fn poll_watch_next_export(mut rt: WatchNextRuntimeBundle) -> WatchNextExport
         polled.empty_disambiguation
     }
     let env_json = polled.envelope_json
-    if polled.session.in_flight_writers > 0 {
-        rt.retired_sessions.push(move polled.session)
-    } else {
-        polled.session.destroy()
-    }
+    // Keep the post-poll session in the returned runtime. This preserves the
+    // owner when writers are still live and lets the caller drive quiescence.
+    rt.controller = polled.session
 
     // Explicit separation between observed sample evidence and non-authoritative hypothesis column.
-    return WatchNextExportEnvelope {
-        status: st,
-        breaker_degraded: breaker,
-        remaining_attempt_units: rem,
-        oldest_readable_seq: oldest,
-        empty_disambiguation: disambig,
-        observed_evidence_json: env_json,
-        diagnosis_hypothesis_note: "observed_sample_only:root_cause_not_proven_by_single_hit",
+    return WatchNextPollResult {
+        runtime: rt,
+        envelope: WatchNextExportEnvelope {
+            status: st,
+            breaker_degraded: breaker,
+            remaining_attempt_units: rem,
+            oldest_readable_seq: oldest,
+            empty_disambiguation: disambig,
+            observed_evidence_json: env_json,
+            diagnosis_hypothesis_note: "observed_sample_only:root_cause_not_proven_by_single_hit",
+        },
     }
 }
 
@@ -338,23 +349,26 @@ pub fn retire_watch_next_bundle_quiescent(
         while rt.controller.in_flight_writers > 0 {
             rt.controller = complete_in_flight_writers(rt.controller)
         }
-        let mut i = 0
-        while i < rt.retired_sessions.len() {
+        while !rt.retired_sessions.is_empty() {
             let Some(mut retired) = rt.retired_sessions.pop() else { break }
             while retired.in_flight_writers > 0 {
                 retired = complete_in_flight_writers(move retired)
             }
-            if retired.in_flight_writers == 0 {
-                retired.destroy()
-            } else {
+            if !retired.try_destroy() {
                 rt.retired_sessions.push(move retired)
+                break
             }
-            i += 1
         }
+    }
+    let mut total_in_flight_writers = rt.controller.in_flight_writers
+    let mut retired_index = 0
+    while retired_index < rt.retired_sessions.len() {
+        total_in_flight_writers += rt.retired_sessions.index_get(retired_index).in_flight_writers
+        retired_index += 1
     }
     rt.kernel = try_retire_and_reclaim_pages(
         rt.kernel,
-        builtin.lossy_to[u32](rt.controller.in_flight_writers),
+        builtin.lossy_to[u32](total_in_flight_writers),
         pinned_readers,
     )
     return rt
