@@ -23,20 +23,12 @@ typedef struct {
     uint32_t head, count;
     bool manual, stopping;
     keel_obs_log_record_t queue[KEEL_LOG_EXPORT_CAPACITY];
-    uint8_t *report_payload[KEEL_LOG_EXPORT_CAPACITY];
-    uint64_t report_length[KEEL_LOG_EXPORT_CAPACITY];
-    uint8_t *current_report;
-    uint64_t current_report_length;
 } log_state_t;
 
 _Static_assert(offsetof(log_state_t, sequence) == 8 && offsetof(log_state_t, dropped) == 16 &&
                offsetof(log_state_t, head) == 24 && offsetof(log_state_t, count) == 28 &&
                offsetof(log_state_t, manual) == 32 && offsetof(log_state_t, stopping) == 33 &&
-               offsetof(log_state_t, queue) == 40 &&
-               offsetof(log_state_t, report_payload) == 321576 &&
-               offsetof(log_state_t, report_length) == 322600 &&
-               offsetof(log_state_t, current_report) == 323624 &&
-               offsetof(log_state_t, current_report_length) == 323632, "native log state layout");
+               offsetof(log_state_t, queue) == 40, "native log state layout");
 static log_state_t state;
 static keel_os_thread_t worker;
 static bool worker_started;
