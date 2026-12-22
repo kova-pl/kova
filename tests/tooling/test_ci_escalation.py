@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci_escalation.py"
 sys.path.insert(0, str(SCRIPT.parent))
 
-from ci_escalation import match_paths
+from ci_escalation import cold_seed_paths, match_paths
 from configure_github_merge_queue import REQUIRED_CHECKS
 
 
@@ -66,6 +66,8 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {
             "cold_seed": True, "matched_paths": ["compiler/parser.kova"], "reason": None,
         })
+        pr = self.run_cli("--event-name", "pull_request", "compiler/foo.kova")
+        self.assert_lane(pr, "fast_linux", cold_seed=False, matched=["compiler/foo.kova"])
 
     def test_paths_file_and_github_output(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -111,7 +113,9 @@ class EscalationTests(unittest.TestCase):
             ):
                 with self.subTest(event=event, paths=paths):
                     expected_matched = tuple(match_paths(paths))
-                    expected_cold = event in {"push", "workflow_dispatch"} or bool(expected_matched)
+                    expected_cold = event in {"push", "workflow_dispatch"} or (
+                        bool(cold_seed_paths(paths)) if event == "merge_group" else bool(expected_matched)
+                    )
                     self.assert_lane(self.run_cli("--event-name", event, *paths),
                                      "full", cold_seed=expected_cold, matched=expected_matched)
             for fallback in ([], ["--fallback-escalate"]):
@@ -168,7 +172,7 @@ class EscalationTests(unittest.TestCase):
             with self.subTest(path=path):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
-                                 "fast_linux", cold_seed=bool(matched), matched=matched)
+                                 "fast_linux", cold_seed=bool(cold_seed_paths([path])), matched=matched)
 
     def test_pr_previous_full_lane_paths_use_fast_linux(self):
         for path in (
@@ -187,7 +191,7 @@ class EscalationTests(unittest.TestCase):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli(
                     "--event-name", "pull_request", "docs/guide.md", path,
-                ), "fast_linux", cold_seed=bool(matched), matched=matched)
+                ), "fast_linux", cold_seed=bool(cold_seed_paths([path])), matched=matched)
 
     def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
         for path in ("toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"):
@@ -200,10 +204,16 @@ class EscalationTests(unittest.TestCase):
     def test_merge_group_cold_seed_is_path_gated_with_diff_fallback(self):
         ordinary = self.run_cli("--event-name", "merge_group", "docs/guide.md")
         self.assert_lane(ordinary, "full", cold_seed=False)
-        risky = self.run_cli("--event-name", "merge_group", ".github/workflows/ci.yml")
-        self.assert_lane(risky, "full", cold_seed=True, matched=[".github/workflows/ci.yml"])
+        compiler = self.run_cli("--event-name", "merge_group", "compiler/foo.kova")
+        self.assert_lane(compiler, "full", cold_seed=False, matched=["compiler/foo.kova"])
+        risky = self.run_cli("--event-name", "merge_group", "bootstrap/SEED_MANIFEST.txt")
+        self.assert_lane(risky, "full", cold_seed=True, matched=["bootstrap/SEED_MANIFEST.txt"])
         fallback = self.run_cli("--event-name", "merge_group", "--git-diff", "..HEAD")
         self.assert_lane(fallback, "full", cold_seed=True)
+        for path in ("compiler/foo.kova", "bootstrap.lock"):
+            with self.subTest(path=path):
+                pushed = self.run_cli("--event-name", "push", path)
+                self.assert_lane(pushed, "full", cold_seed=True, matched=match_paths([path]))
 
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -233,7 +243,7 @@ class EscalationTests(unittest.TestCase):
                 with self.subTest(diff=diff):
                     self.assert_lane(self.run_cli(
                         "--event-name", "pull_request", "--git-diff", diff, cwd=repo,
-                    ), "fast_linux", cold_seed=True,
+                    ), "fast_linux", cold_seed=False,
                     matched=["compiler/target_layout.kova"])
 
     def test_empty_zero_and_shallow_diff_bases(self):

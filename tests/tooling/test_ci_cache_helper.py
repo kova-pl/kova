@@ -1416,7 +1416,7 @@ class GhcrCacheTests(unittest.TestCase):
                 "--github-output", str(output),
             ])
             self.assertEqual(code, 0)
-            self.assertEqual(output.read_text(), "hit=false\n")
+            self.assertEqual(output.read_text(), "hit=false\nhit_kind=miss\n")
 
     def test_save_without_oras_is_strict_only_when_requested(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(helper.shutil, "which", return_value=None):
@@ -1469,6 +1469,69 @@ class GhcrCacheTests(unittest.TestCase):
                 "digest=sha256:" + "a" * 64,
                 output.getvalue(),
             )
+
+    def test_save_tags_a_rolling_alias_without_uploading_twice(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "cache.tar.zst"
+            archive.write_bytes(b"archive")
+            calls = []
+
+            def run_oras(arguments, *, cwd=None):
+                calls.append(arguments)
+                if arguments[0] == "push":
+                    return subprocess.CompletedProcess(["oras", *arguments], 0, "Digest: sha256:" + "b" * 64, "")
+                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras):
+                code = helper.main([
+                    "ghcr-save", "--tag", "exact", "--alias-tag", "rolling",
+                    "--source-dir", temp, "--archive", str(archive),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual([call[0] for call in calls], ["push", "tag"])
+            self.assertEqual(calls[1][-2:], [
+                "ghcr.io/kova-pl/kova-ci-cache:exact",
+                "ghcr.io/kova-pl/kova-ci-cache:rolling",
+            ])
+
+    def test_restore_reports_fallback_hit_kind(self):
+        with tempfile.TemporaryDirectory() as temp:
+            download_dir = Path(temp) / "download"
+            download_dir.mkdir()
+            archive = download_dir / "cache.tar.zst"
+            archive.write_bytes(b"archive")
+            output = Path(temp) / "github-output"
+            pulls = []
+
+            class TemporaryDownload:
+                def __enter__(self):
+                    return str(download_dir)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            def run_oras(arguments, *, cwd=None):
+                pulls.append(arguments)
+                if len(pulls) == 1:
+                    return subprocess.CompletedProcess(["oras", *arguments], 1, "", "missing")
+                return subprocess.CompletedProcess(["oras", *arguments], 0, "", "")
+
+            with patch.object(helper.shutil, "which", return_value="oras"), \
+                    patch.object(helper.tempfile, "TemporaryDirectory", return_value=TemporaryDownload()), \
+                    patch.object(helper, "_run_oras", side_effect=run_oras), \
+                    patch.object(helper, "_extract_tar_zst"):
+                code = helper.main([
+                    "ghcr-restore", "--tag", "exact", "--fallback-tag", "rolling",
+                    "--target-dir", str(Path(temp) / "dest"), "--github-output", str(output),
+                ])
+
+            self.assertEqual(code, 0)
+            self.assertEqual([call[1] for call in pulls], [
+                "ghcr.io/kova-pl/kova-ci-cache:exact", "ghcr.io/kova-pl/kova-ci-cache:rolling",
+            ])
+            self.assertEqual(output.read_text(), "hit=true\nhit_kind=fallback\n")
 
     def test_restore_pulls_archive_into_temporary_directory_before_extracting(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -119,10 +119,11 @@ def _ghcr_warn_or_raise(message: str, *, strict: bool) -> int:
     return 0
 
 
-def _ghcr_output(path: Path | None, hit: bool) -> None:
+def _ghcr_output(path: Path | None, hit: bool, hit_kind: str = "miss") -> None:
     if path is not None:
         with path.open("a", encoding="utf-8") as stream:
             stream.write(f"hit={'true' if hit else 'false'}\n")
+            stream.write(f"hit_kind={hit_kind}\n")
 
 
 def _run_oras(arguments: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -183,10 +184,11 @@ def command_ghcr_restore(args: argparse.Namespace) -> int:
         tags = [args.tag]
         if args.fallback_tag and args.fallback_tag != args.tag:
             tags.append(args.fallback_tag)
-        for tag in tags:
+        for index, tag in enumerate(tags):
             result = _run_oras(["pull", f"{args.repo}:{sanitize_oci_tag(tag)}", "-o", str(output_dir)])
             if result.returncode != 0:
                 continue
+            hit_kind = "exact" if index == 0 else "fallback"
             archives = sorted(output_dir.glob("*.tar.zst"))
             if not archives:
                 _ghcr_output(args.github_output, False)
@@ -196,7 +198,7 @@ def command_ghcr_restore(args: argparse.Namespace) -> int:
             except (OSError, subprocess.CalledProcessError, CacheError) as error:
                 _ghcr_output(args.github_output, False)
                 return _ghcr_warn_or_raise(str(error), strict=args.strict)
-            _ghcr_output(args.github_output, True)
+            _ghcr_output(args.github_output, True, hit_kind)
             return 0
     _ghcr_output(args.github_output, False)
     return _ghcr_warn_or_raise("cache artifact was unavailable", strict=args.strict)
@@ -215,22 +217,25 @@ def command_ghcr_save(args: argparse.Namespace) -> int:
             _archive_directory(args.source_dir, archive)
         else:
             regular_file(archive, "GHCR cache archive")
-        tags = [args.tag]
-        if args.fallback_tag and args.fallback_tag != args.tag:
-            tags.append(args.fallback_tag)
-        for tag in tags:
-            reference = f"{args.repo}:{sanitize_oci_tag(tag)}"
-            repo_slug = os.environ.get("GITHUB_REPOSITORY") or "kova-pl/kova"
-            result = _run_oras([
-                "push",
-                "--annotation", f"org.opencontainers.image.source=https://github.com/{repo_slug}",
-                "--annotation", "org.opencontainers.image.description=Kova CI build cache",
-                reference,
-                f"{archive.name}:{GHCR_MEDIA_TYPE}",
-            ], cwd=archive.parent)
-            if result.returncode != 0:
-                return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
-            _ghcr_push_report(reference, result.stdout)
+        reference = f"{args.repo}:{sanitize_oci_tag(args.tag)}"
+        repo_slug = os.environ.get("GITHUB_REPOSITORY") or "kova-pl/kova"
+        result = _run_oras([
+            "push",
+            "--annotation", f"org.opencontainers.image.source=https://github.com/{repo_slug}",
+            "--annotation", "org.opencontainers.image.description=Kova CI build cache",
+            reference,
+            f"{archive.name}:{GHCR_MEDIA_TYPE}",
+        ], cwd=archive.parent)
+        if result.returncode != 0:
+            return _ghcr_warn_or_raise(_ghcr_failure(result), strict=args.strict)
+        _ghcr_push_report(reference, result.stdout)
+        alias = args.alias_tag or args.fallback_tag
+        if alias and sanitize_oci_tag(alias) != sanitize_oci_tag(args.tag):
+            alias_reference = f"{args.repo}:{sanitize_oci_tag(alias)}"
+            tagged = _run_oras(["tag", reference, alias_reference])
+            if tagged.returncode != 0:
+                return _ghcr_warn_or_raise(_ghcr_failure(tagged), strict=args.strict)
+            print(f"ghcr_alias source={reference} target={alias_reference}")
         return 0
     except (OSError, subprocess.CalledProcessError, CacheError) as error:
         return _ghcr_warn_or_raise(str(error), strict=args.strict)
@@ -940,6 +945,7 @@ def stage1_keys(
     # to an exported transport helper cannot restore a stale archive.
     runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
+    cas_rolling_tag = sanitize_oci_tag(f"kova-stage1-cas-v3-{platform}-latest")
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
@@ -948,6 +954,7 @@ def stage1_keys(
         "runtime_core_action_key": f"kova-runtime-core-v2-{platform}-{host}-{compiler}-{runtime_core[:24]}-{tree_hash(root, (), ('CMakeLists.txt',))[:16]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
+        "stage1_cas_rolling_tag": cas_rolling_tag,
     }
     if executable_identity is not None:
         if bootstrap not in {"stage0", "seed"}:
@@ -2015,7 +2022,8 @@ def build_parser() -> argparse.ArgumentParser:
     ghcr_save.add_argument("--tag", required=True)
     ghcr_save.add_argument("--source-dir", type=Path, required=True)
     ghcr_save.add_argument("--archive", type=Path)
-    ghcr_save.add_argument("--fallback-tag")
+    ghcr_save.add_argument("--fallback-tag", help=argparse.SUPPRESS)
+    ghcr_save.add_argument("--alias-tag", help="tag the pushed digest with a rolling alias")
     ghcr_save.add_argument("--strict", action="store_true")
     return parser
 

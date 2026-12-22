@@ -33,6 +33,9 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
+if(TARGET keel_rt_obs_stub)
+    add_dependencies(kova keel_rt_obs_stub)
+endif()
 if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
     add_dependencies(keel_stage1_executable kova_llvm_bridge)
     add_dependencies(kova kova_llvm_bridge)

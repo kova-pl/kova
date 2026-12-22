@@ -1,3 +1,4 @@
+/* verify_cmd: cmake --build /tmp/build-686-macos --target kova && python3 scripts/run_std_units.py /tmp/build-686-macos/kova */
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_host_os.h"
@@ -31,6 +32,7 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
 #include <intrin.h>
 #endif
 #else
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -48,6 +50,10 @@ static void keel_lock_default_domain(void) {
 }
 
 void keel_rt_domain_boot(void) {
+#if !defined(_WIN32) && !defined(KEEL_WASM_MINIMAL)
+    /* Standalone programs must receive EPIPE from closed output pipes. */
+    (void)signal(SIGPIPE, SIG_IGN);
+#endif
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
 #if defined(KOVA_HOT_RELOAD) && !defined(_WIN32) && !defined(KEEL_WASM_MINIMAL)
