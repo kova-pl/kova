@@ -78,6 +78,26 @@ fn main() -> i64 {
     return 0
 }
 ''',
+            "decrement_nonnegative": r'''
+fn main() -> i64 {
+    let s = "abc"
+    let mut i: i64 = 2
+    while i < s.len() { let _ = s[i]; i -= 1 }
+    return 0
+}
+''',
+            "nested_slice_mutation": r'''
+fn main() -> i64 {
+    let mut s = "ab"
+    let mut i: i64 = 0
+    while i < s.len() {
+        if i == 0 { s = "" }
+        let _ = s[i]
+        i += 1
+    }
+    return 0
+}
+''',
         }
         for name, source in cases.items():
             with self.subTest(name=name):
