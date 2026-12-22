@@ -1,3 +1,4 @@
+/* verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -354,13 +355,6 @@ static int sansio_no_password(char* buf, int size, int rwflag, void* u) {
     return 0;
 }
 
-#if defined(KEEL_TLS_KOVA_SANSIO)
-extern bool keel_tls_sansio_validate_alpn(const uint8_t* wire, size_t len);
-#define sansio_validate_alpn keel_tls_sansio_validate_alpn
-extern int32_t keel_tls_sansio_state_after_backend(int32_t backend_result,
-                                                   bool handshake_done, bool failed);
-#define sansio_state_after_backend keel_tls_sansio_state_after_backend
-#else
 static bool sansio_validate_alpn(const uint8_t* wire, size_t len) {
     if (len == 0) return true;
     if (!wire || len > UINT16_MAX) return false;
@@ -377,7 +371,6 @@ static int32_t sansio_state_after_backend(int32_t backend_result,
     (void)failed;
     return backend_result;
 }
-#endif
 
 static int sansio_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
                                  const unsigned char* in, unsigned int inlen, void* arg) {

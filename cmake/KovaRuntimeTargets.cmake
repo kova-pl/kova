@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check
 # 0. runtime: Share source lists between the native core and WASM packs.
 set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
@@ -296,7 +297,6 @@ add_library(keel_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
-target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_TLS_KOVA_SANSIO)
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
