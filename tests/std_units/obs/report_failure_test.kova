@@ -70,3 +70,32 @@ fn report_failure_over_1024_payload() {
     assert(byte_len(event.name) == byte_len(expected))
     assert((event.fields.get_str("status") ?? "") == "persistent")
 }
+
+@test("Report failure ring eviction preserves the latest JSON payload")
+fn report_failure_ring_eviction() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let expected = Report[WorkerError].new(WorkerError { code: "RING", message: "latest" })
+        .with_status(ErrorStatus.Persistent)
+        .format_json()
+    let mut latest_receipt_admitted = false
+    for site_id in 0..135 {
+        let report = Report[WorkerError].new(WorkerError { code: "RING", message: "latest" })
+            .with_status(ErrorStatus.Persistent)
+        let receipt = record_failure_at(report, builtin.lossy_to[u32](site_id))
+        if site_id == 134 { latest_receipt_admitted = receipt.admitted }
+    }
+    assert(latest_receipt_admitted)
+
+    let mut found_latest = false
+    while let Some(event) = poll_event() {
+        if event.site_id == 134 {
+            assert(event.name == expected)
+            assert((event.fields.get_str("status") ?? "") == "persistent")
+            found_latest = true
+        }
+    }
+    assert(found_latest)
+}
