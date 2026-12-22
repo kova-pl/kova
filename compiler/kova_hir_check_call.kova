@@ -461,7 +461,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     ai += 1
                 }
                 let as_ = hir.push_extra_vec(args_out)
-                let tfl: u16 = if rrow.kind == HIR_TY_DYN && tm.is_no_suspend { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
+                let mut tfl: u16 = if rrow.kind == HIR_TY_DYN && tm.is_no_suspend { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
+                if tm.has_self && tm.ret_type != HIR_NONE {
+                    let rk = hir.pool.type_row(tm.ret_type).kind
+                    if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT {
+                        tfl = tfl | HIR_EFLAG_BORROW_LOAN
+                    }
+                }
                 let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, tfl, tm.ret_type, node.span, HIR_NONE, as_, hir_u32(args_out.len()), tm_idx)
                 return (eid, cur_st)
             }
@@ -619,7 +625,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         if !str_eq(prim_bname, "") {
             let as_ = hir.push_extra_vec(args_out)
             let bsym = hir.pool.intern_sym(prim_bname)
-            let pflags = HIR_EFLAG_BUILTIN | (if str_eq(prim_bname, "$prim.str_as_bytes") { HIR_EFLAG_BORROW_LOAN } else { 0 })
+            let pflags = HIR_EFLAG_BUILTIN | (if str_eq(prim_bname, "$prim.str_as_bytes") || str_eq(prim_bname, "$prim.arr_as_slice") { HIR_EFLAG_BORROW_LOAN } else { 0 })
             let eid = hir.alloc_expr(HIR_EXPR_CALL, pflags, prim_ret, node.span, HIR_NONE, as_, hir_u32(args_out.len()), bsym)
             return (eid, cur_st)
         }
@@ -1329,7 +1335,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         targs.push(HIR_NONE)
     }
     let mut ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
-    let cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
+    let mut cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
 
     let total_params = hir_i64(mf.param_len)
     let has_fixed_sig = hir_i64(mf.param_start) + total_params <= hir.params.len()
@@ -1417,6 +1423,12 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir_record_call_edge_in_state(hir, cur_st, method_fid, node.span)
     }
 
+    if has_self && ret_ty != HIR_NONE {
+        let rk = hir.pool.type_row(ret_ty).kind
+        if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT {
+            cflags = cflags | HIR_EFLAG_BORROW_LOAN
+        }
+    }
     let as_ = hir.push_extra_vec(args_out)
     let call_kind: u16 = if has_self { HIR_EXPR_METHOD_CALL } else { HIR_EXPR_CALL }
     let eid = hir.alloc_expr(call_kind, cflags, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)

@@ -1,0 +1,461 @@
+//! Regression tests for R39 PR-01:
+//! 1. Tightened dynamic subslice overlap in `subslice_step_overlaps` (only proven disjoint constant bounds return false).
+//! 2. `mut self` receivers and field/index assignments emit root-local invalidation events.
+//! 3. `check_call_exclusive_loans` rejects overlapping shared slice loans and non-Copy shared places while preserving `Copy` scalar reads (`add_into(mut v, v)`).
+//! 4. Proven disjoint constant fields, constant indices, and constant subslices continue to pass.
+package kova_r39_borrow_alias_regressions
+
+import stage1.kinds.{TOK_EQ}
+import stage1.kova_syntax_arena.{AstSpan, AST_FLAG_NONE}
+import stage1.kova_hir_pool.{
+    HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_I64, HIR_TID_U8, HIR_TID_STRING, HIR_TID_VOID,
+    HIR_TSEMA_NONE, HIR_EFF_NONE, hir_i64, hir_u32,
+}
+import stage1.kova_hir_model.{
+    TypedHir, HirFunc, HirParam, HirLocal, HirBlock, HirBody,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_FIELD, HIR_EXPR_INDEX,
+    HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL,
+    HIR_STMT_EXPR,
+    HIR_EFLAG_NONE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_BORROW_LOAN, HIR_EFLAG_SUBSLICE,
+}
+import stage1.kova_hir_borrow.{lower_source_to_hir, hir_run_borrow_pass}
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn span0() -> AstSpan {
+    return AstSpan { tok_start: 1, tok_end: 2, file_id: 0, col: 1, line: 1 }
+}
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn check_source(label: String, src: String, expected_code: String) {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, label + ".kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    if expected_code == "" {
+        assert_no_hir_errors(hir, label)
+    } else {
+        assert_msg(hir.diags.has_code(expected_code),
+            label + ": expected diagnostic " + expected_code)
+    }
+}
+
+// ── Synthetic HIR Builder Helpers (for multi-step call/subslice shapes) ──────
+
+fn mk_local(hir: TypedHir, name: String, tid: u32, is_mut: bool, is_param: bool) -> u32 {
+    let lid = hir_u32(hir.locals.len())
+    hir.locals.push(HirLocal {
+        local_id: lid,
+        name_sym: hir.pool.intern_sym(name),
+        type_id: tid,
+        is_mut: is_mut,
+        is_param: is_param,
+        is_unique: hir.pool.is_unique(tid),
+        is_tls_ref: false,
+        is_effects_of_cb: false,
+        closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE,
+        loan_owner_local: HIR_NONE,
+        span: span0(),
+    })
+    return lid
+}
+
+fn mk_param(hir: TypedHir, name: String, tid: u32, is_mut: bool, is_self: bool, lid: u32) -> void {
+    hir.params.push(HirParam {
+        name_sym: hir.pool.intern_sym(name),
+        type_id: tid,
+        is_mut: is_mut,
+        is_move: false,
+        is_self: is_self,
+        is_callback: false,
+        local_id: lid,
+    })
+}
+
+fn mk_fn(hir: TypedHir, name: String, param_start: u32, param_len: u32, ret_ty: u32, owner_tid: u32) -> u32 {
+    let fid = hir_u32(hir.funcs.len())
+    let nsym = hir.pool.intern_sym(name)
+    hir.funcs.push(HirFunc {
+        def_id: fid,
+        name_sym: nsym,
+        link_sym: nsym,
+        export_sym: nsym,
+        owner_type_id: owner_tid,
+        impl_id: HIR_NONE,
+        is_pub: false,
+        is_imported: false,
+        is_method: owner_tid != HIR_NONE,
+        is_extern: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: param_start,
+        param_len: param_len,
+        ret_type: ret_ty,
+        cbpir_flags: 0,
+        effect_flags: HIR_EFF_NONE,
+        effects_of_param_mask: 0,
+        body_id: HIR_NONE,
+        span: span0(),
+    })
+    return fid
+}
+
+fn mk_body_with_call(hir: TypedHir, fn_id: u32, local_start: u32, local_len: u32, call_eid: u32) -> void {
+    let sid = hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, span0(), call_eid, 0, 0, 0)
+    let stmts = DomainVec[u32].with_capacity(1)
+    defer stmts.destroy()
+    stmts.push(sid)
+    let s_start = hir.push_extra_vec(stmts)
+    let bid = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: bid,
+        stmt_start: s_start,
+        stmt_len: 1,
+        tail_expr: HIR_NONE,
+        scope_depth: 1,
+        span: span0(),
+    })
+    let body_id = hir_u32(hir.bodies.len())
+    hir.bodies.push(HirBody {
+        body_id: body_id,
+        fn_id: fn_id,
+        root_block: bid,
+        local_start: local_start,
+        local_len: local_len,
+        drop_start: 0,
+        drop_len: 0,
+        cfg_block_count: 0,
+        has_defer: false,
+        has_errdefer: false,
+        may_suspend: false,
+        is_poly_witness: false,
+        allow_arena_growth: false,
+        allow_unbounded_arena: false,
+    })
+    let mut f = hir.funcs.index_get(hir_i64(fn_id))
+    f.body_id = body_id
+    let mut fs = hir.funcs
+    fs.index_set(hir_i64(fn_id), f)
+}
+
+fn mk_int_expr(hir: TypedHir, text: String) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, HIR_TID_I64, span0(), hir.pool.intern_sym(text), 0, 0, 0)
+}
+
+fn mk_local_expr(hir: TypedHir, lid: u32, tid: u32, flags: u16) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_LOCAL, flags, tid, span0(), lid, 0, 0, 0)
+}
+
+fn mk_idx_expr(hir: TypedHir, base: u32, idx: u32, elem_ty: u32, flags: u16) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_INDEX, flags, elem_ty, span0(), base, idx, HIR_NONE, 0)
+}
+
+fn mk_subslice_expr(hir: TypedHir, base: u32, start_e: u32, end_e: u32, slice_ty: u32, flags: u16) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_INDEX, flags | HIR_EFLAG_SUBSLICE, slice_ty, span0(), base, start_e, end_e, builtin.to[u32](AST_FLAG_NONE))
+}
+
+fn mk_field_expr(hir: TypedHir, base: u32, fname: String, fty: u32, flags: u16) -> u32 {
+    return hir.alloc_expr(HIR_EXPR_FIELD, flags, fty, span0(), base, hir.pool.intern_sym(fname), 0, 0)
+}
+
+fn run_two_arg_call_case(label: String, arg0_mut: bool, arg1_mut: bool, kind: i64, expect_e0944: bool) {
+    let mut hir = TypedHir.new(label)
+    defer hir.destroy()
+    let slice_ty = hir.pool.intern_slice(HIR_TID_I64, false)
+    let mut_slice_ty = hir.pool.intern_slice(HIR_TID_I64, true)
+    let arr_ty = hir.pool.intern_array(HIR_TID_I64, 8)
+
+    // Callee: fn sink(a, b) -> void
+    let p_start = hir_u32(hir.params.len())
+    mk_param(hir, "a", slice_ty, arg0_mut, false, HIR_NONE)
+    mk_param(hir, "b", slice_ty, arg1_mut, false, HIR_NONE)
+    let callee_fid = mk_fn(hir, "sink", p_start, 2, HIR_TID_VOID, HIR_NONE)
+
+    // Caller with locals: buf, n, i
+    let l_start = hir_u32(hir.locals.len())
+    let buf_lid = mk_local(hir, "buf", arr_ty, true, true)
+    let n_lid = mk_local(hir, "n", HIR_TID_I64, false, true)
+    let i_lid = mk_local(hir, "i", HIR_TID_I64, false, true)
+    let caller_p_start = hir_u32(hir.params.len())
+    mk_param(hir, "buf", arr_ty, true, false, buf_lid)
+    mk_param(hir, "n", HIR_TID_I64, false, false, n_lid)
+    mk_param(hir, "i", HIR_TID_I64, false, false, i_lid)
+    let caller_fid = mk_fn(hir, "caller", caller_p_start, 3, HIR_TID_VOID, HIR_NONE)
+
+    let f0: u16 = if arg0_mut { HIR_EFLAG_MUT_ARG } else { HIR_EFLAG_NONE }
+    let f1: u16 = if arg1_mut { HIR_EFLAG_MUT_ARG } else { HIR_EFLAG_NONE }
+
+    let mut arg0: u32 = HIR_NONE
+    let mut arg1: u32 = HIR_NONE
+    let b0 = mk_local_expr(hir, buf_lid, arr_ty, HIR_EFLAG_NONE)
+    let b1 = mk_local_expr(hir, buf_lid, arr_ty, HIR_EFLAG_NONE)
+
+    if kind == 1 {
+        // buf[0..n] vs buf[0]
+        arg0 = mk_subslice_expr(hir, b0, mk_int_expr(hir, "0"), mk_local_expr(hir, n_lid, HIR_TID_I64, HIR_EFLAG_NONE), mut_slice_ty, f0)
+        arg1 = mk_idx_expr(hir, b1, mk_int_expr(hir, "0"), HIR_TID_I64, f1)
+    } else if kind == 2 {
+        // buf[i..5] vs buf[4]
+        arg0 = mk_subslice_expr(hir, b0, mk_local_expr(hir, i_lid, HIR_TID_I64, HIR_EFLAG_NONE), mk_int_expr(hir, "5"), mut_slice_ty, f0)
+        arg1 = mk_idx_expr(hir, b1, mk_int_expr(hir, "4"), HIR_TID_I64, f1)
+    } else if kind == 3 {
+        // buf[0..n] vs buf[1..n]
+        arg0 = mk_subslice_expr(hir, b0, mk_int_expr(hir, "0"), mk_local_expr(hir, n_lid, HIR_TID_I64, HIR_EFLAG_NONE), mut_slice_ty, f0)
+        arg1 = mk_subslice_expr(hir, b1, mk_int_expr(hir, "1"), mk_local_expr(hir, n_lid, HIR_TID_I64, HIR_EFLAG_NONE), slice_ty, f1)
+    } else if kind == 4 {
+        // buf[0..n] vs buf[2..] (dynamic end vs open end)
+        arg0 = mk_subslice_expr(hir, b0, mk_int_expr(hir, "0"), mk_local_expr(hir, n_lid, HIR_TID_I64, HIR_EFLAG_NONE), mut_slice_ty, f0)
+        arg1 = mk_subslice_expr(hir, b1, mk_int_expr(hir, "2"), HIR_NONE, slice_ty, f1)
+    } else if kind == 5 {
+        // Disjoint constant subslices: buf[0..2] vs buf[2..4]
+        arg0 = mk_subslice_expr(hir, b0, mk_int_expr(hir, "0"), mk_int_expr(hir, "2"), mut_slice_ty, f0)
+        arg1 = mk_subslice_expr(hir, b1, mk_int_expr(hir, "2"), mk_int_expr(hir, "4"), slice_ty, f1)
+    } else if kind == 6 {
+        // Disjoint constant index vs subslice: buf[2..5] vs buf[1]
+        arg0 = mk_subslice_expr(hir, b0, mk_int_expr(hir, "2"), mk_int_expr(hir, "5"), mut_slice_ty, f0)
+        arg1 = mk_idx_expr(hir, b1, mk_int_expr(hir, "1"), HIR_TID_I64, f1)
+    } else if kind == 7 {
+        // Disjoint constant indices: buf[0] vs buf[1]
+        arg0 = mk_idx_expr(hir, b0, mk_int_expr(hir, "0"), HIR_TID_I64, f0)
+        arg1 = mk_idx_expr(hir, b1, mk_int_expr(hir, "1"), HIR_TID_I64, f1)
+    } else if kind == 8 {
+        // Disjoint fields: buf.a vs buf.b
+        arg0 = mk_field_expr(hir, b0, "a", HIR_TID_I64, f0)
+        arg1 = mk_field_expr(hir, b1, "b", HIR_TID_I64, f1)
+    } else if kind == 9 {
+        // buf[0] (mut) vs buf[0..n] (shared subslice loan)
+        arg0 = mk_idx_expr(hir, b0, mk_int_expr(hir, "0"), HIR_TID_I64, f0)
+        arg1 = mk_subslice_expr(hir, b1, mk_int_expr(hir, "0"), mk_local_expr(hir, n_lid, HIR_TID_I64, HIR_EFLAG_NONE), slice_ty, f1)
+    } else if kind == 10 {
+        // buf[4] (mut) vs buf[i..5] (shared subslice loan)
+        arg0 = mk_idx_expr(hir, b0, mk_int_expr(hir, "4"), HIR_TID_I64, f0)
+        arg1 = mk_subslice_expr(hir, b1, mk_local_expr(hir, i_lid, HIR_TID_I64, HIR_EFLAG_NONE), mk_int_expr(hir, "5"), slice_ty, f1)
+    }
+
+    let args = DomainVec[u32].with_capacity(2)
+    defer args.destroy()
+    args.push(arg0)
+    args.push(arg1)
+    let a_start = hir.push_extra_vec(args)
+    let call_eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, span0(), callee_fid, a_start, 2, 0)
+    mk_body_with_call(hir, caller_fid, l_start, 3, call_eid)
+
+    hir = hir_run_borrow_pass(hir)
+    if expect_e0944 {
+        assert_msg(hir.diags.has_code("E0944"), label + ": expected E0944")
+    } else {
+        assert_no_hir_errors(hir, label)
+    }
+}
+
+fn test_dynamic_subslice_overlaps() {
+    // 1. buf[0..n] vs buf[0] -> rejected (both mut-mut and mut-shared)
+    run_two_arg_call_case("subslice_0_n_vs_idx_0_mut", true, true, 1, true)
+    run_two_arg_call_case("idx_0_mut_vs_subslice_0_n_shared", true, false, 9, true)
+
+    // 2. buf[i..5] vs buf[4] -> rejected (both mut-mut and mut-shared)
+    run_two_arg_call_case("subslice_i_5_vs_idx_4_mut", true, true, 2, true)
+    run_two_arg_call_case("idx_4_mut_vs_subslice_i_5_shared", true, false, 10, true)
+
+    // 3. buf[0..n] vs buf[1..n] -> rejected (both mut-mut and mut-shared)
+    run_two_arg_call_case("subslice_0_n_vs_1_n_mut", true, true, 3, true)
+    run_two_arg_call_case("subslice_0_n_vs_1_n_shared", true, false, 3, true)
+
+    // 4. buf[0..n] vs buf[2..] (dynamic end vs open end) -> rejected
+    run_two_arg_call_case("subslice_0_n_vs_2_open_mut", true, true, 4, true)
+    run_two_arg_call_case("subslice_0_n_vs_2_open_shared", true, false, 4, true)
+}
+
+fn test_disjoint_const_places_pass() {
+    // Proven disjoint constant subslices, constant indices, and fields continue to pass
+    run_two_arg_call_case("disjoint_subslice_0_2_vs_2_4_mut", true, true, 5, false)
+    run_two_arg_call_case("disjoint_subslice_0_2_vs_2_4_shared", true, false, 5, false)
+    run_two_arg_call_case("disjoint_subslice_2_5_vs_idx_1_mut", true, true, 6, false)
+    run_two_arg_call_case("disjoint_idx_0_vs_1_mut", true, true, 7, false)
+    run_two_arg_call_case("disjoint_fields_a_vs_b_mut", true, true, 8, false)
+}
+
+fn test_append_bytes_self_as_bytes_rejected() {
+    // Direct `s.append_bytes(s.as_bytes())` call-site alias check (mut self + HIR_EFLAG_BORROW_LOAN arg)
+    let mut hir = TypedHir.new("append_bytes_self_as_bytes")
+    defer hir.destroy()
+    let u8_slice_ty = hir.pool.intern_slice(HIR_TID_U8, false)
+
+    // Method: as_bytes(self) -> []u8
+    let p_as = hir_u32(hir.params.len())
+    mk_param(hir, "self", HIR_TID_STRING, false, true, HIR_NONE)
+    let as_bytes_fid = mk_fn(hir, "as_bytes", p_as, 1, u8_slice_ty, HIR_TID_STRING)
+
+    // Method: append_bytes(mut self, data: []u8) -> void
+    let p_app = hir_u32(hir.params.len())
+    mk_param(hir, "self", HIR_TID_STRING, true, true, HIR_NONE)
+    mk_param(hir, "data", u8_slice_ty, false, false, HIR_NONE)
+    let append_fid = mk_fn(hir, "append_bytes", p_app, 2, HIR_TID_VOID, HIR_TID_STRING)
+
+    // Caller: fn bad(mut s: String) { s.append_bytes(s.as_bytes()) }
+    let l_start = hir_u32(hir.locals.len())
+    let s_lid = mk_local(hir, "s", HIR_TID_STRING, true, true)
+    let p_caller = hir_u32(hir.params.len())
+    mk_param(hir, "s", HIR_TID_STRING, true, false, s_lid)
+    let caller_fid = mk_fn(hir, "bad", p_caller, 1, HIR_TID_VOID, HIR_NONE)
+
+    let s_for_as = mk_local_expr(hir, s_lid, HIR_TID_STRING, HIR_EFLAG_NONE)
+    let as_args = DomainVec[u32].with_capacity(1)
+    defer as_args.destroy()
+    as_args.push(s_for_as)
+    let as_args_start = hir.push_extra_vec(as_args)
+    let as_bytes_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_BORROW_LOAN, u8_slice_ty, span0(), as_bytes_fid, as_args_start, 1, 0)
+
+    let s_for_app = mk_local_expr(hir, s_lid, HIR_TID_STRING, HIR_EFLAG_NONE)
+    let app_args = DomainVec[u32].with_capacity(2)
+    defer app_args.destroy()
+    app_args.push(s_for_app)
+    app_args.push(as_bytes_call)
+    let app_args_start = hir.push_extra_vec(app_args)
+    let app_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_NONE, HIR_TID_VOID, span0(), append_fid, app_args_start, 2, 0)
+
+    mk_body_with_call(hir, caller_fid, l_start, 1, app_call)
+    hir = hir_run_borrow_pass(hir)
+    assert_msg(hir.diags.has_code("E0944"), "s.append_bytes(s.as_bytes()) must emit E0944")
+
+    // Also verify end-to-end when the slice loan is held in a local passed to `s.append_bytes(b)`
+    check_source("append_bytes_borrowed_local",
+        "package r39_append_local\n" +
+        "struct Buf { raw: []u8 }\n" +
+        "impl Buf {\n" +
+        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn append_bytes(mut self, data: []u8) -> void {}\n" +
+        "}\n" +
+        "fn bad(mut s: Buf) -> void {\n" +
+        "    let b = s.as_bytes()\n" +
+        "    s.append_bytes(b)\n" +
+        "}\n",
+        "E0944")
+}
+
+fn test_non_copy_shared_and_copy_scalar_contract() {
+    // Non-Copy shared place (String) overlapping exclusive `mut` arg -> rejected (E0944)
+    check_source("non_copy_shared_alias",
+        "package r39_non_copy\n" +
+        "fn append_str(mut dst: String, src: String) -> void {}\n" +
+        "fn bad(mut s: String) -> void {\n" +
+        "    append_str(mut s, s)\n" +
+        "}\n",
+        "E0944")
+
+    // Copy scalar read alongside exclusive `mut` (`add_into(mut v, v)`) -> passes
+    check_source("add_into_copy_passes",
+        "package r39_copy_ok\n" +
+        "fn add_into(mut dst: i64, delta: i64) -> void { dst += delta }\n" +
+        "fn ok() -> i64 {\n" +
+        "    let mut v: i64 = 7\n" +
+        "    add_into(mut v, v)\n" +
+        "    return v\n" +
+        "}\n",
+        "")
+
+    // Existing mut-mut overlap diagnostic (E0944) remains intact
+    check_source("mut_mut_overlap_e0944",
+        "package r39_mut_mut\n" +
+        "fn swap(mut a: i64, mut b: i64) -> void { let t = a; a = b; b = t }\n" +
+        "fn bad() -> i64 {\n" +
+        "    let mut v: i64 = 1\n" +
+        "    swap(mut v, mut v)\n" +
+        "    return v\n" +
+        "}\n",
+        "E0944")
+}
+
+fn test_mut_self_and_place_writes_invalidate_active_loans() {
+    // 1. `s.as_bytes()` followed by `s.push_str(...)` while borrow is active -> E0712
+    check_source("as_bytes_then_push_str_rejected",
+        "package r39_push_str\n" +
+        "struct TextBuf { raw: []u8 }\n" +
+        "impl TextBuf {\n" +
+        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn push_str(mut self, extra: String) -> void {}\n" +
+        "}\n" +
+        "fn bad(mut s: TextBuf) -> i64 {\n" +
+        "    let view = s.as_bytes()\n" +
+        "    s.push_str(\"more\")\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 2. `s.as_bytes()` with last use before `s.push_str(...)` -> passes (NLL)
+    check_source("as_bytes_then_push_str_after_last_use_ok",
+        "package r39_push_str_ok\n" +
+        "struct TextBuf { raw: []u8 }\n" +
+        "impl TextBuf {\n" +
+        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "    fn push_str(mut self, extra: String) -> void {}\n" +
+        "}\n" +
+        "fn ok(mut s: TextBuf) -> i64 {\n" +
+        "    let view = s.as_bytes()\n" +
+        "    let n = view.len()\n" +
+        "    s.push_str(\"more\")\n" +
+        "    return n\n" +
+        "}\n",
+        "")
+
+    // 3. `s.field = value` during active borrow -> E0712
+    check_source("field_write_during_active_borrow_rejected",
+        "package r39_field_write\n" +
+        "struct Holder { field: i64, raw: []u8 }\n" +
+        "impl Holder {\n" +
+        "    fn as_bytes(self) -> []u8 { return self.raw }\n" +
+        "}\n" +
+        "fn bad(mut s: Holder) -> i64 {\n" +
+        "    let view = s.as_bytes()\n" +
+        "    s.field = 99\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 4. `arr[i] = value` during active `arr.as_slice()` borrow -> E0712
+    check_source("index_write_during_as_slice_rejected",
+        "package r39_index_write_slice\n" +
+        "fn bad(mut arr: [4]i64, i: i64) -> i64 {\n" +
+        "    let view = arr.as_slice()\n" +
+        "    arr[i] = 42\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+
+    // 5. `arr[i] = value` during active `arr[0..2]` subslice borrow -> E0712
+    check_source("index_write_during_subslice_rejected",
+        "package r39_index_write_subslice\n" +
+        "fn bad(mut arr: [4]i64, i: i64) -> i64 {\n" +
+        "    let view = arr[0..2]\n" +
+        "    arr[i] = 42\n" +
+        "    return view.len()\n" +
+        "}\n",
+        "E0712")
+}
+
+fn main() {
+    test_dynamic_subslice_overlaps()
+    test_disjoint_const_places_pass()
+    test_append_bytes_self_as_bytes_rejected()
+    test_non_copy_shared_and_copy_scalar_contract()
+    test_mut_self_and_place_writes_invalidate_active_loans()
+    println("r39_borrow_alias_regressions: all checks passed")
+}
