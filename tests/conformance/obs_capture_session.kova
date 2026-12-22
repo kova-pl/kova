@@ -371,4 +371,17 @@ fn test_multiple_in_flight_writers_drain_by_reference_count_and_defer_reopen_ret
     assert_msg(session_state_name(busy.state) == "Rejected", "reopen is rejected while the old writer is live")
     assert_msg(busy.reject_code == "CAP_BUSY_RETIREMENT_PENDING_SLOT_NOT_QUIESCENT", "reopen reports deferred retirement")
     busy.destroy()
+
+    // Forced expiry may seal the logical session before the producer drains.
+    let mut forced = open_capture_session(None, base_plan("inv-force-expiry-drain"), 3000, limits)
+    forced = confirm_worker_armed(forced, 0)
+    forced = finalize_arming_window(forced)
+    forced = on_candidate_event(forced, 0, 1, 3010, true, 64, 4, 4, true)
+    forced = close_or_cancel_session(forced, false, true)
+    assert_msg(session_state_name(forced.state) == "Closed", "forced expiry seals logical session")
+    assert_msg(forced.retirement_pending, "forced expiry retains physical retirement pending")
+    forced = complete_in_flight_writers(forced)
+    assert_msg(!forced.retirement_pending, "final forced-expiry completion clears retirement pending")
+    assert_msg(underlying_lease_state_name(forced.lease_state) == "reclaimed", "final forced-expiry completion reclaims lease")
+    forced.destroy()
 }
