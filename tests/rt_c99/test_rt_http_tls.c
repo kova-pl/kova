@@ -1832,13 +1832,16 @@ static void test_plain_step_send_no_progress_deadline(void) {
     for (int attempt = 0; attempt < 8 && !observed_no_progress; ++attempt) {
         const int64_t saved_sent = step_sent;
         const uint64_t saved_deadline = out_deadline;
-        fill_socket_send_buffer(peers.client);
         out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
         const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
                                                      &step_sent, &out_fd, &out_events, &out_deadline);
         require(r2 == -2, "plaintext no-progress re-entry still yields SOCKET_PENDING");
-        if (step_sent == saved_sent && out_deadline == saved_deadline) {
+        require(step_sent >= saved_sent, "plaintext step send offset never retreats");
+        require(step_sent < expected_total, "plaintext step send remains pending before total");
+        if (step_sent == saved_sent) {
+            require(out_deadline == saved_deadline,
+                    "plaintext no-progress re-entry preserves deadline");
             observed_no_progress = true;
         }
     }
