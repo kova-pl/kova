@@ -441,22 +441,13 @@ typedef struct {
     int32_t phase;
     uint32_t kind;
     bool armed;
-<<<<<<< HEAD
     bool draining;
-=======
     bool uninterruptible;
->>>>>>> origin/main
 } sl_waitop_frame_t;
 
 static void sl_waitop_cancel_hook(void* arg) {
     sl_waitop_frame_t* f = (sl_waitop_frame_t*)arg;
-<<<<<<< HEAD
-    if (!f) return;
-
-    if (!f->armed) return;
-=======
     if (!f || !f->armed || f->uninterruptible) return;
->>>>>>> origin/main
     keel_task_ctx_t* ctx = f->owner ? f->owner : keel_sl_current_ctx();
     f->armed = false;
     int32_t outcome = SL_WAIT_CANCELED;
@@ -2151,11 +2142,7 @@ keel_coro_frame_hdr_t* keel_sl_sync_mutex_lock_init(keel_task_ctx_t* ctx, int64_
     if (!mutex) { if (out) *out = -1; return NULL; }
     sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_mutex_lock", out);
     if (!wf) { if (out) *out = -1; return NULL; }
-<<<<<<< HEAD
-    keel_coro_frame_hdr_t* child = keel_sl_comutex_lock_init(ctx, (void*)(uintptr_t)mutex, keel_task_ambient_cancel(), 0, &wf->tmp_out);
-=======
     keel_coro_frame_hdr_t* child = sl_comutex_lock_uninterruptible_init(ctx, (void*)(uintptr_t)mutex, &wf->tmp_out);
->>>>>>> origin/main
     return sl_widen_finish(ctx, wf, child);
 }
 
@@ -2163,11 +2150,7 @@ keel_coro_frame_hdr_t* keel_sl_sync_sem_acquire_init(keel_task_ctx_t* ctx, int64
     if (!sem) { if (out) *out = -1; return NULL; }
     sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_sem_acquire", out);
     if (!wf) { if (out) *out = -1; return NULL; }
-<<<<<<< HEAD
-    keel_coro_frame_hdr_t* child = keel_sl_semaphore_acquire_wait_init(ctx, (void*)(uintptr_t)sem, keel_task_ambient_cancel(), 0, &wf->tmp_out);
-=======
     keel_coro_frame_hdr_t* child = sl_semaphore_acquire_uninterruptible_init(ctx, (void*)(uintptr_t)sem, &wf->tmp_out);
->>>>>>> origin/main
     return sl_widen_finish(ctx, wf, child);
 }
 
