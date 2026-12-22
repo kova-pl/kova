@@ -123,6 +123,9 @@ fn main() -> i64 {
                         entry.write_text(source, encoding="utf-8")
                         ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
                         self.assertIn("@keel_trap_with_kind(i32 2", ir)
+                        if name == "nested_loop_induction_mutation":
+                            main_ir = ir.split("define i64 @keel_fn_main", 1)[1].split("\ndefine", 1)[0]
+                            self.assertNotIn("add nsw", main_ir)
                 result = self.build_and_run(source)
                 self.assertNotEqual(result.returncode, 0)
 
