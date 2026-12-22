@@ -126,6 +126,20 @@ pub fn lsp_range_json(text: String, offset: i64, length: i64) -> String {
         ",\"end\":" + lsp_position_json(lsp_position(text, start + count)) + "}"
 }
 
+fn lsp_apply_range_change(text: String, range_raw: String, replacement: String) -> Option[String] {
+    if byte_len(range_raw) == 0 || byte_at(range_raw, 0) != 123 { return None }
+    let Some(start_line) = lsp_integer(range_raw, "start.line") else { return None }
+    let Some(start_char) = lsp_integer(range_raw, "start.character") else { return None }
+    let Some(end_line) = lsp_integer(range_raw, "end.line") else { return None }
+    let Some(end_char) = lsp_integer(range_raw, "end.character") else { return None }
+    if start_line < 0 || start_char < 0 || end_line < 0 || end_char < 0 { return None }
+    if end_line < start_line || (end_line == start_line && end_char < start_char) { return None }
+    let Some(start) = lsp_offset_at(text, LspPosition { line: start_line, character: start_char }) else { return None }
+    let Some(end) = lsp_offset_at(text, LspPosition { line: end_line, character: end_char }) else { return None }
+    if end < start { return None }
+    return Some(byte_slice(text, 0, start) + replacement + byte_slice(text, end, byte_len(text)))
+}
+
 // The formatter adapter returns one full-document edit, including newline-only
 // changes. An unchanged document produces no edits.
 pub fn lsp_format_edits(text: String, formatted: String) -> String {
@@ -509,7 +523,11 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         let version = lsp_integer(params, "textDocument.version") ?? { 0 }
         let Some(text) = lsp_string(params, "textDocument.text") else { return "" }
         let document = LspDocument { uri: uri, version: version, text: text }
-        if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
+        if index >= 0 {
+            let _updated = server.documents.set(index, document)
+        } else {
+            server.documents.push(document)
+        }
         if let Some(engine) = server.query_engine {
             engine.did_open(path, uri, version, text)
         }
@@ -528,12 +546,17 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         if version <= previous.version { return "" }
         let changes = JsonCursor.create(lsp_raw(params, "contentChanges"))
         changes.expect_array_start() catch { return "" }
-        let mut text = server.documents.index_get(index).text
+        let mut text = previous.text
         while changes.next_array_elem() catch { return "" } {
             let change = changes.read_raw_value() catch { return "" }
-            if lsp_raw(change, "range") != "" { continue }
             let Some(changed_text) = lsp_string(change, "text") else { return "" }
-            text = changed_text
+            let range = lsp_raw(change, "range")
+            if range != "" {
+                let Some(updated) = lsp_apply_range_change(text, range, changed_text) else { return "" }
+                text = updated
+            } else {
+                text = changed_text
+            }
         }
         server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
         if let Some(engine) = server.query_engine {
