@@ -253,14 +253,28 @@ extern "C" fn keel_os_mutex_destroy(gate: *mut void)
 
 // Read the callback pointer from a live record, whose lifetime is protected
 // by the timer gate or by the detached wake list.
+fn release_timer_owner(owner: *mut Shard) {
+    if builtin.addr(owner) == 0 { return }
+    unsafe {
+        let gate = (*owner).gate
+        keel_os_mutex_lock(gate)
+        put[usize](builtin.addr(owner) + SHARD_USERS, (*owner).users - 1)
+        if (*owner).users == 0 { keel_waker_wake((*owner).drain) }
+        keel_os_mutex_unlock(gate)
+    }
+}
+
 fn timer_notify(timer: *mut Timer) {
     unsafe {
         let gate = (*timer).gate
         keel_os_mutex_lock(gate)
         put[*mut Shard](builtin.addr(timer) + REACTOR_WAIT_SHARD, nil[Shard]())
+        let owner = (*timer).owner
+        put[*mut Shard](builtin.addr(timer) + TIMER_OWNER, nil[Shard]())
         let callback = (*timer).wait.callback
         put[bool](builtin.addr(timer) + TIMER_CALLBACK_IN_FLIGHT, callback != 0)
         keel_os_mutex_unlock(gate)
+        release_timer_owner(owner)
         if callback == 0 {
             timer_free(timer)
             return

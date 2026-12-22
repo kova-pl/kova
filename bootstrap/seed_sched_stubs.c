@@ -160,6 +160,16 @@ void kova_vscope_child_context(void* group, uintptr_t* out_cancel,
     abort();
 }
 
+void* kova_vscope_child_subscribe(uintptr_t cancel, void (*notify)(void*), void* arg) {
+    (void)cancel; (void)notify; (void)arg;
+    abort();
+}
+
+void kova_vscope_child_unsubscribe(void* sub) {
+    (void)sub;
+    abort();
+}
+
 void kova_vscope_finish_stackless_child(void* group, int32_t result) {
     (void)group; (void)result;
     abort();
