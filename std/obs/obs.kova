@@ -5,9 +5,8 @@ package std.obs
 
 import std.bytes.{Bytes, BytesErr}
 import std.err.{ErrorDisplay, ErrorStatus, Report}
-import std.collections.{Vec}
 import std.internal.sync.{CoMutex}
-import std.sync.{LockSlot, Mutex}
+import std.sync.{LockSlot}
 import std.fmt
 import std.task
 import std.obs.trace.{trace_id, span_id}
@@ -35,12 +34,6 @@ import core.obs.log_export.{
 }
 
 pub const OBS_LOG_RING_CAPACITY: u32 = LOG_EXPORT_CAPACITY
-const FAILURE_REPORT_CAPACITY: i64 = 64
-const FAILURE_REPORT_MUTEX: Mutex[Vec[String]] = Mutex[Vec[String]].new(Vec[String].new())
-
-pub fn take_failure_reports() -> Vec[String] {
-    return FAILURE_REPORT_MUTEX.replace(Vec[String].new())
-}
 
 pub enum LogLevel {
     Debug,
@@ -457,7 +450,6 @@ pub fn emit(ev: ObsEvent) -> EmitReceipt {
 /// Record an error report as one standard structured observation event.
 pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> EmitReceipt {
     let status_name = error_status_name(report.status())
-    let json = report.format_json()
     let current = report.current()
     let code = current.error_code()
     let fields = LogFields.empty()
@@ -468,16 +460,7 @@ pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> Em
     let event = ObsEvent.new("report_failure")
         .with_site(site_id)
         .with_fields(fields)
-    return FAILURE_REPORT_MUTEX.with_lock[EmitReceipt](|reports| {
-        let receipt = emit(event)
-        if receipt.admitted {
-            if reports.len() >= FAILURE_REPORT_CAPACITY {
-                let _ = reports.remove(0)
-            }
-            reports.push(move json)
-        }
-        return receipt
-    })
+    return emit(event)
 }
 
 pub fn record_failure[E: ErrorDisplay](report: Report[E]) -> EmitReceipt {
