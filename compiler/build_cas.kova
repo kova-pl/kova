@@ -720,16 +720,56 @@ pub extern "C" fn keel_fs_os_last_err() -> i64
 pub extern "C" fn keel_fs_os_destroy(fs: i64)
 pub extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
     data: *mut u8, len: usize, count: *mut usize) -> i32
-pub extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
-pub extern "C" fn keel_fs_stream_metadata(file: i64) -> i64
-pub extern "C" fn keel_fs_stream_drop(file: i64) -> void
+type BuildCacheReadBounded = extern "C" fn(usize, usize, usize, usize, usize, usize) -> i32
+@repr(.c)
+struct BuildCacheFsView {
+    context: usize,
+    read_only: bool,
+    read_bounded: usize,
+    write_atomic: usize,
+    remove_file: usize,
+}
+extern "C" fn keel_osfs_acquire_handle(id: i64) -> usize
+extern "C" fn keel_osfs_release_handle(fs: usize) -> void
+extern "C" fn keel_osfs_as_fs(fs: usize) -> BuildCacheFsView
+@no_suspend
+extern "C" fn keel_pal_fs_callback_slot() -> usize
 
-fn build_cache_fs_stat_size(handle: i64, path: String) -> i64 {
-    let stream = unsafe { keel_fs_stream_open(handle, path, path.len(), 1) }
-    if stream <= 0 { return -1 }
-    defer { unsafe { keel_fs_stream_drop(stream) } }
-    let size = unsafe { keel_fs_stream_metadata(stream) }
-    if size < 0 { return -1 }
+fn build_cache_decode_read_bounded(bits: usize) -> BuildCacheReadBounded {
+    let slot = unsafe { keel_pal_fs_callback_slot() }
+    unsafe {
+        let target = ptr.from_addr[*mut usize](slot)
+        *target = bits
+        return *ptr.from_addr[*const BuildCacheReadBounded](slot)
+    }
+}
+
+// Probe exact file size via keel_osfs_as_fs + read_bounded(..., out_buf = 0),
+// which is exported by both the bootstrap seed stubs and runtime/fs without
+// issuing any pread. Returns >= 0 on exact size, -2 on KEEL_IO_LIMIT_EXCEEDED,
+// and -1 when stat is unavailable or failed.
+fn build_cache_fs_stat_size(handle: i64, path: String, limit: i64) -> i64 {
+    if handle == 0 || limit < 0 { return -1 }
+    let Some(probe_limit) = builtin.try_to[usize](limit) else { return -1 }
+    let path_bytes = path.as_bytes()
+    let Some(path_len) = builtin.try_to[usize](path_bytes.len()) else { return -1 }
+    let fs = unsafe { keel_osfs_acquire_handle(handle) }
+    if fs == 0 { return -1 }
+    defer { unsafe { keel_osfs_release_handle(fs) } }
+    let view = unsafe { keel_osfs_as_fs(fs) }
+    if view.read_bounded == 0 { return -1 }
+    let mut size_buffer = DomainBytes.try_with_capacity(8) catch { return -1 }
+    defer size_buffer.drop()
+    let size_out_addr = unsafe { builtin.addr(size_buffer.as_mut_ptr()) }
+    let path_addr = unsafe { builtin.addr(path_bytes.as_ptr()) }
+    let read_bounded = build_cache_decode_read_bounded(view.read_bounded)
+    let status = unsafe {
+        read_bounded(view.context, path_addr, path_len, 0, probe_limit, size_out_addr)
+    }
+    if status == 3 { return -2 }
+    if status != 0 { return -1 }
+    let raw_size = unsafe { *ptr.from_addr[*const usize](size_out_addr) }
+    let Some(size) = builtin.try_to[i64](raw_size) else { return -1 }
     return size
 }
 
@@ -739,7 +779,14 @@ pub fn build_cache_read_bytes_chunked(handle: i64, path: String, limit: i64,
         data.drop()
         return Err("CAS blob exceeds read limit")
     }
-    let path_len = builtin.lossy_to[usize](path.len())
+    if start_offset != data.len() {
+        data.drop()
+        return Err("cannot read CAS bytes")
+    }
+    let Some(path_len) = builtin.try_to[usize](path.len()) else {
+        data.drop()
+        return Err("cannot read CAS bytes")
+    }
     let mut count_buffer = DomainBytes.try_with_capacity(8) catch {
         data.drop()
         return Err("out of memory reading CAS")
@@ -749,14 +796,26 @@ pub fn build_cache_read_bytes_chunked(handle: i64, path: String, limit: i64,
     let mut offset = start_offset
     let mut chunk_size: i64 = 4096
     while true {
+        if offset == 9223372036854775807 {
+            return Ok(data)
+        }
         let remaining = limit - offset
-        let max_request = if remaining < 9223372036854775807 { remaining + 1 } else { remaining }
+        let max_offset_room = 9223372036854775807 - offset
+        let max_request = if remaining < max_offset_room { remaining + 1 } else { max_offset_room }
         let request = if chunk_size < max_request { chunk_size } else { max_request }
+        let Some(request_usize) = builtin.try_to[usize](request) else {
+            data.drop()
+            return Err("out of memory reading CAS")
+        }
+        let Some(offset_usize) = builtin.try_to[usize](offset) else {
+            data.drop()
+            return Err("out of memory reading CAS")
+        }
         data.reserve(request) catch {
             data.drop()
             return Err("out of memory reading CAS")
         }
-        let dst = unsafe { ptr.from_addr[*mut u8](builtin.addr(data.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
+        let dst = unsafe { ptr.from_addr[*mut u8](builtin.addr(data.as_mut_ptr()) + offset_usize) }
         let status = unsafe {
             keel_osfs_read_at_bytes(
                 handle,
@@ -764,7 +823,7 @@ pub fn build_cache_read_bytes_chunked(handle: i64, path: String, limit: i64,
                 path_len,
                 builtin.lossy_to[u64](offset),
                 dst,
-                builtin.lossy_to[usize](request),
+                request_usize,
                 count,
             )
         }
@@ -772,7 +831,10 @@ pub fn build_cache_read_bytes_chunked(handle: i64, path: String, limit: i64,
             data.drop()
             return Err("cannot read CAS bytes")
         }
-        let got = builtin.lossy_to[i64](unsafe { *count })
+        let Some(got) = builtin.try_to[i64](unsafe { *count }) else {
+            data.drop()
+            return Err("cannot read CAS bytes")
+        }
         if got < 0 || got > request {
             data.drop()
             return Err("cannot read CAS bytes")
@@ -846,16 +908,22 @@ impl BuildCacheFs {
     }
     pub fn read_bytes(self, path: String, limit: i64) -> Result[DomainBytes, String] {
         if limit < 0 { return Err("CAS blob exceeds read limit") }
-        let stat_size = build_cache_fs_stat_size(self.handle, path)
+        let stat_size = build_cache_fs_stat_size(self.handle, path, limit)
+        if stat_size == -2 { return Err("CAS blob exceeds read limit") }
         if stat_size >= 0 {
             if stat_size > limit { return Err("CAS blob exceeds read limit") }
-            let path_len = builtin.lossy_to[usize](path.len())
+            let Some(path_len) = builtin.try_to[usize](path.len()) else {
+                return Err("cannot read CAS bytes")
+            }
             let mut count_buffer = DomainBytes.try_with_capacity(8) catch {
                 return Err("out of memory reading CAS")
             }
             defer count_buffer.drop()
             let count = unsafe { builtin.ptr_cast[*mut usize](count_buffer.as_mut_ptr()) }
             let request = if stat_size < 9223372036854775807 { stat_size + 1 } else { stat_size }
+            let Some(request_usize) = builtin.try_to[usize](request) else {
+                return Err("out of memory reading CAS")
+            }
             let mut data = DomainBytes.try_with_capacity(request) catch {
                 return Err("out of memory reading CAS")
             }
@@ -866,7 +934,7 @@ impl BuildCacheFs {
                     path_len,
                     0,
                     data.as_mut_ptr(),
-                    builtin.lossy_to[usize](request),
+                    request_usize,
                     count,
                 )
             }
@@ -874,7 +942,14 @@ impl BuildCacheFs {
                 data.drop()
                 return Err("cannot read CAS bytes")
             }
-            let got = builtin.lossy_to[i64](unsafe { *count })
+            let Some(got) = builtin.try_to[i64](unsafe { *count }) else {
+                data.drop()
+                return Err("cannot read CAS bytes")
+            }
+            if got < 0 || got > request {
+                data.drop()
+                return Err("cannot read CAS bytes")
+            }
             if got < stat_size {
                 data.drop()
                 return Err("cannot read complete CAS bytes")

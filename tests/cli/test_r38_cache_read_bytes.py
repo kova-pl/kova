@@ -21,23 +21,54 @@ COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE}")).resol
 PREAD_INTERPOSER_C = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
 
-static void log_pread(const char *tag, off_t offset, size_t count, ssize_t ret) {
+static void write_log_line(const char *line) {
+    int saved_errno = errno;
     const char *path = getenv("KOVA_PREAD_LOG");
-    if (!path || !path[0]) return;
-    FILE *fp = fopen(path, "a");
-    if (!fp) return;
-    fprintf(fp, "%s %lld %zu %lld\n", tag, (long long)offset, count, (long long)ret);
-    fclose(fp);
+    if (path && path[0]) {
+        FILE *fp = fopen(path, "a");
+        if (fp) {
+            fputs(line, fp);
+            fclose(fp);
+        }
+    }
+    errno = saved_errno;
+}
+
+__attribute__((constructor))
+static void pread_interposer_init(void) {
+    write_log_line("# loaded\n");
+}
+
+static void log_pread(const char *tag, off_t offset, size_t count, ssize_t ret) {
+    int saved_errno = errno;
+    const char *active = getenv("KOVA_PREAD_ACTIVE");
+    if (active && strcmp(active, "1") == 0) {
+        const char *path = getenv("KOVA_PREAD_LOG");
+        if (path && path[0]) {
+            FILE *fp = fopen(path, "a");
+            if (fp) {
+                fprintf(fp, "%s %lld %zu %lld\n", tag, (long long)offset, count, (long long)ret);
+                fclose(fp);
+            }
+        }
+    }
+    errno = saved_errno;
 }
 
 ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
     static ssize_t (*real_pread)(int, void *, size_t, off_t) = NULL;
-    if (!real_pread) real_pread = dlsym(RTLD_NEXT, "pread");
+    if (!real_pread) {
+        int saved_errno = errno;
+        real_pread = dlsym(RTLD_NEXT, "pread");
+        errno = saved_errno;
+    }
     ssize_t ret = real_pread(fd, buf, count, offset);
     log_pread("pread", offset, count, ret);
     return ret;
@@ -45,7 +76,11 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
 
 ssize_t pread64(int fd, void *buf, size_t count, off64_t offset) {
     static ssize_t (*real_pread64)(int, void *, size_t, off64_t) = NULL;
-    if (!real_pread64) real_pread64 = dlsym(RTLD_NEXT, "pread64");
+    if (!real_pread64) {
+        int saved_errno = errno;
+        real_pread64 = dlsym(RTLD_NEXT, "pread64");
+        errno = saved_errno;
+    }
     ssize_t ret = real_pread64(fd, buf, count, offset);
     log_pread("pread64", (off_t)offset, count, ret);
     return ret;
@@ -65,7 +100,7 @@ import stage1.build_cas.{
     build_cas_put,
     keel_env_get,
 }
-import stage1.runtime_abi.{i64_text}
+import stage1.runtime_abi.{i64_text, keel_rt_set_env}
 import stage1.storage.bytes.{DomainBytes}
 
 fn emit_bool(label: String, value: bool) {
@@ -78,6 +113,14 @@ fn emit_i64(label: String, value: i64) {
 
 fn emit_str(label: String, value: String) {
     println("STR:" + label + "=" + value)
+}
+
+fn trace_begin() {
+    unsafe { keel_rt_set_env("KOVA_PREAD_ACTIVE", "1") }
+}
+
+fn trace_end() {
+    unsafe { keel_rt_set_env("KOVA_PREAD_ACTIVE", "0") }
 }
 
 fn make_pattern(size: i64, seed: i64) -> DomainBytes {
@@ -116,7 +159,9 @@ fn write_fixture(fs: BuildCacheFs, name: String, size: i64, seed: i64) {
 
 fn run_single_mode(fs: BuildCacheFs, mode: String) {
     if mode == "stat_4k" {
+        trace_begin()
         let res = fs.read_bytes("f4k.bin", 4096)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -132,7 +177,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
         return
     }
     if mode == "stat_4k_plus_1" {
+        trace_begin()
         let res = fs.read_bytes("f4k1.bin", 8192)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -148,7 +195,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
         return
     }
     if mode == "stat_large" {
+        trace_begin()
         let res = fs.read_bytes("flarge.bin", 262144)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -164,7 +213,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
         return
     }
     if mode == "stat_over_limit" {
+        trace_begin()
         let res = fs.read_bytes("f4k1.bin", 4096)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -183,7 +234,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
             emit_bool("ok", false)
             return
         }
+        trace_begin()
         let res = build_cache_read_bytes_chunked(fs.handle, "f4k.bin", 4096, buf, 0)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -203,7 +256,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
             emit_bool("ok", false)
             return
         }
+        trace_begin()
         let res = build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 8192, buf, 0)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -223,7 +278,9 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
             emit_bool("ok", false)
             return
         }
+        trace_begin()
         let res = build_cache_read_bytes_chunked(fs.handle, "flarge.bin", 262144, buf, 0)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
@@ -243,11 +300,32 @@ fn run_single_mode(fs: BuildCacheFs, mode: String) {
             emit_bool("ok", false)
             return
         }
+        trace_begin()
         let res = build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 4096, buf, 0)
+        trace_end()
         match res {
             Ok(data) => {
                 emit_bool("ok", true)
                 emit_i64("len", data.len())
+                data.drop()
+            },
+            Err(err) => {
+                emit_bool("ok", false)
+                emit_str("err", err)
+            },
+        }
+        return
+    }
+    if mode == "chunked_resume_nonzero" {
+        let buf = make_pattern(1024, 29)
+        trace_begin()
+        let res = build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 8192, buf, 1024)
+        trace_end()
+        match res {
+            Ok(data) => {
+                emit_bool("ok", true)
+                emit_i64("len", data.len())
+                emit_bool("valid", verify_pattern(data, 4097, 29))
                 data.drop()
             },
             Err(err) => {
@@ -295,6 +373,14 @@ fn run_all_suite(root: String, fs: BuildCacheFs) {
             data.drop()
         },
         Err(_) => { emit_bool("large_ok", false) },
+    }
+    // i64::MAX limit boundary (must not overflow request or misreport OOM)
+    match fs.read_bytes("f4k.bin", 9223372036854775807) {
+        Ok(data) => {
+            emit_bool("max_limit_ok", verify_pattern(data, 4096, 17))
+            data.drop()
+        },
+        Err(_) => { emit_bool("max_limit_ok", false) },
     }
     // Over limit (4 KiB + 1 with limit 4 KiB)
     match fs.read_bytes("f4k1.bin", 4096) {
@@ -365,6 +451,14 @@ fn run_all_suite(root: String, fs: BuildCacheFs) {
         },
         Err(_) => { emit_bool("chunked_large_ok", false) },
     }
+    let bmax = DomainBytes.try_with_capacity(4096) catch { return }
+    match build_cache_read_bytes_chunked(fs.handle, "f4k.bin", 9223372036854775807, bmax, 0) {
+        Ok(data) => {
+            emit_bool("chunked_max_limit_ok", verify_pattern(data, 4096, 17))
+            data.drop()
+        },
+        Err(_) => { emit_bool("chunked_max_limit_ok", false) },
+    }
     let bover = DomainBytes.try_with_capacity(4096) catch { return }
     match build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 4096, bover, 0) {
         Ok(data) => {
@@ -374,6 +468,28 @@ fn run_all_suite(root: String, fs: BuildCacheFs) {
         Err(err) => {
             emit_bool("chunked_over_rejected", true)
             emit_str("chunked_over_err", err)
+        },
+    }
+    // Resume from non-zero start_offset (mirrors post-stat concurrent file growth)
+    let bresume = make_pattern(1024, 29)
+    match build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 8192, bresume, 1024) {
+        Ok(data) => {
+            emit_bool("chunked_resume_ok", verify_pattern(data, 4097, 29))
+            emit_i64("chunked_resume_len", data.len())
+            data.drop()
+        },
+        Err(_) => { emit_bool("chunked_resume_ok", false) },
+    }
+    // Defensive rejection when start_offset != data.len()
+    let bmismatch = DomainBytes.try_with_capacity(64) catch { return }
+    match build_cache_read_bytes_chunked(fs.handle, "f4k1.bin", 8192, bmismatch, 16) {
+        Ok(data) => {
+            emit_bool("chunked_mismatch_rejected", false)
+            data.drop()
+        },
+        Err(err) => {
+            emit_bool("chunked_mismatch_rejected", true)
+            emit_str("chunked_mismatch_err", err)
         },
     }
 
@@ -447,6 +563,11 @@ fn main() {
 """
 
 
+STRACE_PREAD_RE = re.compile(
+    r"^(?:\[pid\s+\d+\]\s+)?pread(?:64)?\(\d+,\s*.*,\s*(\d+),\s*(\d+)\)\s*=\s*(-?\d+)"
+)
+
+
 def _extract_method(source: str, signature_prefix: str) -> str:
     idx = source.find(signature_prefix)
     assert idx != -1, f"signature {signature_prefix!r} not found in {BUILD_CAS}"
@@ -481,14 +602,33 @@ def _parse_output(stdout: str) -> tuple[dict[str, bool], dict[str, int], dict[st
     return bools, ints, strs
 
 
-def _parse_pread_log(log_path: Path) -> list[tuple[int, int, int]]:
+def _parse_pread_log(log_path: Path) -> tuple[bool, list[tuple[int, int, int]]]:
+    if not log_path.is_file():
+        return False, []
+    loaded = False
+    records: list[tuple[int, int, int]] = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped == "# loaded":
+            loaded = True
+            continue
+        parts = stripped.split()
+        if len(parts) == 4 and parts[0] in ("pread", "pread64"):
+            records.append((int(parts[1]), int(parts[2]), int(parts[3])))
+    return loaded, records
+
+
+def _parse_strace_pread_log(log_path: Path) -> list[tuple[int, int, int]]:
     if not log_path.is_file():
         return []
     records: list[tuple[int, int, int]] = []
-    for line in log_path.read_text(encoding="utf-8").splitlines():
-        parts = line.strip().split()
-        if len(parts) == 4:
-            records.append((int(parts[1]), int(parts[2]), int(parts[3])))
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = STRACE_PREAD_RE.match(line.strip())
+        if match:
+            count = int(match.group(1))
+            offset = int(match.group(2))
+            ret = int(match.group(3))
+            records.append((offset, count, ret))
     return records
 
 
@@ -502,16 +642,27 @@ class CacheReadBytesSourceContractTests(unittest.TestCase):
             source, "pub fn build_cache_read_bytes_chunked("
         )
 
+        # Stage-1 bootstrap compatibility: must not reference keel_fs_stream_* symbols
+        # (which only exist in runtime/fs/c_abi_exports.kova, not bootstrap seed stubs).
+        self.assertNotIn("keel_fs_stream_open", source)
+        self.assertNotIn("keel_fs_stream_metadata", source)
+        self.assertNotIn("keel_fs_stream_drop", source)
+        self.assertIn("keel_osfs_as_fs", source)
+        self.assertIn("keel_pal_fs_callback_slot", source)
+
         # Must query exact file size first and reject oversized blobs before reading.
         self.assertIn("build_cache_fs_stat_size(", read_fn)
         self.assertIn("stat_size > limit", read_fn)
-        # Must fail explicitly on short reads against stat_size.
+        # Must fail explicitly on short reads against stat_size and guard got > request.
         self.assertIn("got < stat_size", read_fn)
+        self.assertIn("got > request", read_fn)
         # Must not contain a retry-from-zero loop in read_bytes.
         self.assertNotIn("while true", read_fn)
         self.assertIn("build_cache_read_bytes_chunked(", read_fn)
 
-        # Chunked fallback must advance offset cumulatively and reserve in place.
+        # Chunked fallback must enforce start_offset == data.len(), advance offset
+        # cumulatively, and reserve in place.
+        self.assertIn("start_offset != data.len()", chunked_fn)
         self.assertIn("data.reserve(", chunked_fn)
         self.assertIn("offset += got", chunked_fn)
         self.assertIn("builtin.lossy_to[u64](offset)", chunked_fn)
@@ -527,6 +678,32 @@ class CacheReadBytesSourceContractTests(unittest.TestCase):
         )
         self.assertIn("build_cache_blob_valid(digest, data)", cas_get)
         self.assertIn("cache.fs.read_bytes(path, 268435456)", cas_get)
+
+    def test_pread_and_strace_log_parsers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-r38-log-parse-") as tmp:
+            log = Path(tmp) / "pread.log"
+            log.write_text("# loaded\npread 0 4096 4096\npread64 4096 1 0\n", encoding="utf-8")
+            loaded, records = _parse_pread_log(log)
+            self.assertTrue(loaded)
+            self.assertEqual(records, [(0, 4096, 4096), (4096, 1, 0)])
+
+            unloaded_log = Path(tmp) / "empty.log"
+            unloaded_log.write_text("", encoding="utf-8")
+            loaded_empty, empty_records = _parse_pread_log(unloaded_log)
+            self.assertFalse(loaded_empty)
+            self.assertEqual(empty_records, [])
+
+            strace_log = Path(tmp) / "strace.log"
+            strace_log.write_text(
+                'pread64(3, "a, 1, 2", 4097, 0) = 4096\n'
+                '[pid 1234] pread(3, "", 1, 4096) = 0\n'
+                '+++ exited with 0 +++\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _parse_strace_pread_log(strace_log),
+                [(0, 4097, 4096), (4096, 1, 0)],
+            )
 
 
 class CacheReadBytesRuntimeTests(unittest.TestCase):
@@ -549,16 +726,14 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
         )
         link_args: list[str] = []
         for candidate_dir in (COMPILER.parent, COMPILER.parent.parent):
-            rsp = candidate_dir / "keel_backend_libs.rsp"
-            if rsp.is_file():
-                cls.build_env["KEEL_BACKEND_RSP"] = str(rsp)
-                for line in rsp.read_text(encoding="utf-8").splitlines():
-                    entry = line.strip()
-                    if entry:
-                        link_args.append(f"--link-lib={entry}")
-                obs_stub = candidate_dir / "libkeel_rt_obs_stub.a"
+            for obs_stub in (
+                candidate_dir / "libkeel_rt_obs_stub.a",
+                candidate_dir / "lib" / "libkeel_rt_obs_stub.a",
+            ):
                 if obs_stub.is_file():
                     link_args.append(f"--link-lib={obs_stub}")
+                    break
+            if link_args:
                 break
 
         src = cls.build_root / "r38_cache_read_bytes_harness.kova"
@@ -579,6 +754,7 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
 
         # Build optional Linux pread interposer to observe exact OS read offsets.
         cls.interposer: Path | None = None
+        cls.strace_bin: str | None = shutil.which("strace") if sys.platform.startswith("linux") else None
         if sys.platform.startswith("linux"):
             cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
             if cc:
@@ -611,24 +787,13 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
 
     @classmethod
     def _run_mode(
-        cls, mode: str, *, trace_pread: bool = False
+        cls, mode: str
     ) -> tuple[dict[str, bool], dict[str, int], dict[str, str]]:
         env = dict(
             cls.build_env,
             KOVA_TEST_CAS_DIR=str(cls.fixture_dir),
             KOVA_TEST_MODE=mode,
         )
-        log_path = cls.build_root / f"pread_{mode}.log"
-        if log_path.exists():
-            log_path.unlink()
-        if trace_pread and cls.interposer is not None:
-            existing_preload = env.get("LD_PRELOAD", "")
-            env["LD_PRELOAD"] = (
-                f"{cls.interposer}:{existing_preload}"
-                if existing_preload
-                else str(cls.interposer)
-            )
-            env["KOVA_PREAD_LOG"] = str(log_path)
         run = subprocess.run(
             [str(cls.harness)],
             cwd=cls.build_root,
@@ -642,6 +807,76 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
                 f"Harness failed in mode={mode} (rc={run.returncode}):\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
             )
         return _parse_output(run.stdout)
+
+    def _run_mode_traced(
+        self, mode: str
+    ) -> tuple[dict[str, bool], dict[str, int], dict[str, str], list[tuple[int, int, int]]]:
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux pread tracing unavailable on this platform")
+
+        env = dict(
+            self.build_env,
+            KOVA_TEST_CAS_DIR=str(self.fixture_dir),
+            KOVA_TEST_MODE=mode,
+            KOVA_PREAD_ACTIVE="0",
+        )
+        log_path = self.build_root / f"pread_{mode}.log"
+        if log_path.exists():
+            log_path.unlink()
+
+        if self.interposer is not None:
+            preload_env = dict(env)
+            existing_preload = preload_env.get("LD_PRELOAD", "")
+            preload_env["LD_PRELOAD"] = (
+                f"{self.interposer}:{existing_preload}"
+                if existing_preload
+                else str(self.interposer)
+            )
+            preload_env["KOVA_PREAD_LOG"] = str(log_path)
+            run = subprocess.run(
+                [str(self.harness)],
+                cwd=self.build_root,
+                env=preload_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if run.returncode != 0:
+                raise AssertionError(
+                    f"Harness failed in mode={mode} (rc={run.returncode}):\nstdout:\n{run.stdout}\nstderr:\n{run.stderr}"
+                )
+            loaded, records = _parse_pread_log(log_path)
+            if loaded:
+                bools, ints, strs = _parse_output(run.stdout)
+                return bools, ints, strs, records
+
+        # Static musl binaries ignore LD_PRELOAD; fall back to strace when available.
+        if self.strace_bin is not None:
+            strace_log = self.build_root / f"strace_{mode}.log"
+            if strace_log.exists():
+                strace_log.unlink()
+            run = subprocess.run(
+                [
+                    self.strace_bin,
+                    "-o",
+                    str(strace_log),
+                    "-e",
+                    "trace=pread64,pread",
+                    str(self.harness),
+                ],
+                cwd=self.build_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if run.returncode == 0 and strace_log.is_file():
+                bools, ints, strs = _parse_output(run.stdout)
+                return bools, ints, strs, _parse_strace_pread_log(strace_log)
+
+        self.skipTest(
+            "pread tracing unavailable (static binary ignores LD_PRELOAD and strace is unavailable or blocked)"
+        )
 
     def test_read_bytes_boundaries_errors_and_cas_integrity(self) -> None:
         bools, ints, strs = self._run_mode("all")
@@ -657,6 +892,8 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
 
         self.assertTrue(bools["large_ok"])
         self.assertEqual(ints["large_len"], 131072)
+
+        self.assertTrue(bools["max_limit_ok"])
 
         self.assertTrue(bools["over_limit_rejected"])
         self.assertIn("limit", strs["over_limit_err"])
@@ -675,8 +912,15 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
         self.assertEqual(ints["chunked_4k1_len"], 4097)
         self.assertTrue(bools["chunked_large_ok"])
         self.assertEqual(ints["chunked_large_len"], 131072)
+        self.assertTrue(bools["chunked_max_limit_ok"])
         self.assertTrue(bools["chunked_over_rejected"])
         self.assertIn("limit", strs["chunked_over_err"])
+
+        # Non-zero start_offset resume & start_offset != data.len() defensive guard
+        self.assertTrue(bools["chunked_resume_ok"])
+        self.assertEqual(ints["chunked_resume_len"], 4097)
+        self.assertTrue(bools["chunked_mismatch_rejected"])
+        self.assertIn("cannot read CAS bytes", strs["chunked_mismatch_err"])
 
         # CAS put/get + corruption rejection
         self.assertTrue(bools["cas_open_ok"])
@@ -687,20 +931,16 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
         self.assertTrue(bools["cas_corrupt_rejected"])
 
     def test_stat_fast_path_reads_once_without_restarting_at_zero(self) -> None:
-        if self.interposer is None:
-            self.skipTest("Linux LD_PRELOAD pread interposer unavailable")
-
         for mode, expected_len in (
             ("stat_4k", 4096),
             ("stat_4k_plus_1", 4097),
             ("stat_large", 131072),
         ):
-            bools, ints, _ = self._run_mode(mode, trace_pread=True)
+            bools, ints, _, records = self._run_mode_traced(mode)
             self.assertTrue(bools["ok"], f"{mode} failed")
             self.assertEqual(ints["len"], expected_len)
             self.assertTrue(bools["valid"], f"{mode} bytes corrupted")
 
-            records = _parse_pread_log(self.build_root / f"pread_{mode}.log")
             offsets = [off for off, _, _ in records]
             # Stat fast path reads the full payload at offset 0 (followed by EOF
             # probe at offset == expected_len inside transfer()), never restarting at 0.
@@ -718,27 +958,22 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
             self.assertEqual(total_read, expected_len, f"{mode} read extra bytes: {records}")
 
         # Over-limit blob rejected immediately from stat without any pread call.
-        bools, _, strs = self._run_mode("stat_over_limit", trace_pread=True)
+        bools, _, strs, over_records = self._run_mode_traced("stat_over_limit")
         self.assertFalse(bools["ok"])
         self.assertIn("limit", strs["err"])
-        over_records = _parse_pread_log(self.build_root / "pread_stat_over_limit.log")
         self.assertEqual(over_records, [], f"over-limit stat should not pread: {over_records}")
 
     def test_chunked_fallback_advances_offset_and_never_restarts_at_zero(self) -> None:
-        if self.interposer is None:
-            self.skipTest("Linux LD_PRELOAD pread interposer unavailable")
-
         for mode, expected_len in (
             ("chunked_4k", 4096),
             ("chunked_4k_plus_1", 4097),
             ("chunked_large", 131072),
         ):
-            bools, ints, _ = self._run_mode(mode, trace_pread=True)
+            bools, ints, _, records = self._run_mode_traced(mode)
             self.assertTrue(bools["ok"], f"{mode} failed")
             self.assertEqual(ints["len"], expected_len)
             self.assertTrue(bools["valid"], f"{mode} bytes corrupted")
 
-            records = _parse_pread_log(self.build_root / f"pread_{mode}.log")
             offsets = [off for off, _, _ in records]
             self.assertEqual(
                 offsets.count(0),
@@ -753,13 +988,34 @@ class CacheReadBytesRuntimeTests(unittest.TestCase):
             total_read = sum(ret for _, _, ret in records if ret > 0)
             self.assertEqual(total_read, expected_len, f"{mode} must read each byte once: {records}")
 
-        bools, _, strs = self._run_mode("chunked_over_limit", trace_pread=True)
+        bools, _, strs, over_records = self._run_mode_traced("chunked_over_limit")
         self.assertFalse(bools["ok"])
         self.assertIn("limit", strs["err"])
-        over_records = _parse_pread_log(self.build_root / "pread_chunked_over_limit.log")
         over_offsets = [off for off, _, _ in over_records]
         self.assertEqual(over_offsets.count(0), 1, f"over-limit chunked restarted at 0: {over_records}")
         self.assertEqual(over_offsets, sorted(over_offsets))
+
+        # Resuming from non-zero start_offset must only pread at offset >= start_offset.
+        bools, ints, _, resume_records = self._run_mode_traced("chunked_resume_nonzero")
+        self.assertTrue(bools["ok"], "chunked_resume_nonzero failed")
+        self.assertEqual(ints["len"], 4097)
+        self.assertTrue(bools["valid"], "chunked_resume_nonzero bytes corrupted")
+        resume_offsets = [off for off, _, _ in resume_records]
+        self.assertEqual(
+            resume_offsets.count(0),
+            0,
+            f"chunked_resume_nonzero must never pread at offset 0: {resume_records}",
+        )
+        self.assertTrue(
+            resume_offsets and all(off >= 1024 for off in resume_offsets),
+            f"chunked_resume_nonzero must only pread at offset >= 1024: {resume_records}",
+        )
+        self.assertEqual(resume_offsets, sorted(resume_offsets))
+        self.assertEqual(
+            sum(ret for _, _, ret in resume_records if ret > 0),
+            4097 - 1024,
+            f"chunked_resume_nonzero must read only the remaining tail: {resume_records}",
+        )
 
 
 if __name__ == "__main__":
