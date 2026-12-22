@@ -34,6 +34,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #else
+#if !defined(KEEL_TLS_STATIC_OPENSSL) && !defined(KEEL_TLS_STATIC_AWS_LC)
+#include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
@@ -1462,6 +1465,10 @@ static void serve_https_send_test(void* arg) {
         return;
     }
 
+    if (server->release_gate) {
+        tls_send_gate_wait(server->release_gate);
+    }
+
     if (server->initial_delay_us > 0) {
         sleep_us(server->initial_delay_us);
     }
@@ -1610,11 +1617,29 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
     int64_t sent = 0;
     if (use_step) {
         int64_t step_sent = 0;
+        int64_t prev_sent = 0;
         int64_t out_fd = -1;
         uint32_t out_events = 0;
         uint64_t out_deadline = 0;
-        sent = kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
-                                         &step_sent, &out_fd, &out_events, &out_deadline);
+        int pending_steps = 0;
+        for (;;) {
+            out_deadline = 0;
+            sent = kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
+                                             &step_sent, &out_fd, &out_events, &out_deadline);
+            if (sent != -2) break;
+            pending_steps++;
+            require(out_fd >= 0 && (out_events == KEEL_REACTOR_READ || out_events == KEEL_REACTOR_WRITE),
+                    "nonblocking TLS step send reports valid reactor fd and event");
+            require(out_deadline > 0, "nonblocking TLS step send reports idle deadline");
+            require(step_sent >= prev_sent && step_sent < expected_total,
+                    "nonblocking TLS step send preserves monotonic offset");
+            prev_sent = step_sent;
+            require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
+                                         NULL, out_deadline) == KEEL_IO_OK,
+                    "reactor wait completes for nonblocking TLS step send");
+        }
+        require(pending_steps > 0, "nonblocking TLS step send yields SOCKET_PENDING under backpressure");
+        require(step_sent == expected_total, "nonblocking TLS step send commits full progress");
     } else {
         sent = keel_http_wire_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size);
     }
@@ -1725,6 +1750,795 @@ static void test_https_send_idle_disabled(const certs_t* certs) {
     close_peers(&peers);
     free(body);
 }
+
+static int64_t raw_recv(int64_t fd, char* buf, size_t len) {
+#ifdef _WIN32
+    u_long nonblocking = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &nonblocking);
+    return (int64_t)recv((SOCKET)fd, buf, (int)len, 0);
+#else
+    return (int64_t)recv((int)fd, buf, len, MSG_DONTWAIT);
+#endif
+}
+
+static size_t fill_socket_send_buffer(int64_t fd) {
+    size_t filled = 0;
+    char chunk[16384];
+    memset(chunk, 'f', sizeof(chunk));
+    for (;;) {
+#ifdef _WIN32
+        const int count = send((SOCKET)fd, chunk, (int)sizeof(chunk), 0);
+        if (count >= 0) {
+            filled += (size_t)count;
+            continue;
+        }
+        require(WSAGetLastError() == WSAEWOULDBLOCK, "fill Windows socket send buffer");
+#else
+        const ssize_t count = send((int)fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (count >= 0) {
+            filled += (size_t)count;
+            continue;
+        }
+        require(errno == EAGAIN || errno == EWOULDBLOCK, "fill socket send buffer");
+#endif
+        return filled;
+    }
+}
+
+static void test_plain_step_send_no_progress_deadline(void) {
+    const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
+    const size_t head_len = sizeof(head) - 1;
+    const size_t body_size = 2 * 1024 * 1024;
+    const int64_t expected_total = (int64_t)(head_len + body_size);
+    const uint64_t idle_ns = 120 * 1000000ULL;
+    char* body = malloc(body_size);
+    require(body != NULL, "allocate plaintext step-send body");
+    memset(body, 'p', body_size);
+
+    peers_t peers = open_peers();
+    set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+    set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    fill_socket_send_buffer(peers.client);
+    const int64_t wire = open_wire(&peers.client, 0);
+    keel_http_wire_timeouts(wire, second, idle_ns);
+
+    int64_t step_sent = 0;
+    int64_t out_fd = -1;
+    uint32_t out_events = 0;
+    uint64_t out_deadline = 1; /* Expired non-zero sentinel; out_deadline must be write-only. */
+    require(kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
+                                      NULL, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
+            "plaintext step send rejects non-empty payload with null sent_inout");
+    require(kova_http_step_send_parts(wire, NULL, 0, NULL, 0,
+                                      NULL, &out_fd, &out_events, &out_deadline) == 0,
+            "plaintext step send allows empty payload with null sent_inout");
+
+    const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                 body, (int64_t)body_size,
+                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+    require(r1 == -2, "plaintext step send yields SOCKET_PENDING under backpressure");
+    require(out_fd >= 0 && out_events == KEEL_REACTOR_WRITE && out_deadline > 1,
+            "plaintext step send reports WRITE_READY and fresh deadline");
+    require(step_sent < expected_total, "plaintext step send stops before total under backpressure");
+
+    const int64_t saved_sent = step_sent;
+    const uint64_t saved_deadline = out_deadline;
+    out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
+    const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                 body, (int64_t)body_size,
+                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+    require(r2 == -2, "plaintext no-progress re-entry still yields SOCKET_PENDING");
+    require(step_sent == saved_sent, "plaintext no-progress re-entry keeps offset");
+    require(out_deadline == saved_deadline, "plaintext no-progress re-entry does not renew deadline");
+
+    sleep_us(120000);
+    out_deadline = 0;
+    const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                 body, (int64_t)body_size,
+                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+    require(r3 == KEEL_HTTP_TIMED_OUT, "plaintext step send times out after preserved deadline expires");
+
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+
+    /* Keep-alive reuse: a subsequent step send on the same wire after > idle_ns
+     * must succeed even when the caller reuses a stale out_deadline variable. */
+    peers_t ka_peers = open_peers();
+    set_socket_buffer(ka_peers.client, SO_SNDBUF, 4096);
+    set_socket_buffer(ka_peers.server, SO_RCVBUF, 4096);
+    const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
+    const int64_t ka_wire = open_wire(&ka_peers.client, 0);
+    const uint64_t ka_idle_ns = 2 * second;
+    keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
+
+    const char ka_first[] = "FIRST-KA:";
+    const size_t ka_first_head = sizeof(ka_first) - 1;
+    const size_t ka_first_body = body_size;
+    const int64_t ka_first_total = (int64_t)(ka_first_head + ka_first_body);
+    int64_t ka_sent = 0;
+    int64_t ka_fd = -1;
+    uint32_t ka_ev = 0;
+    uint64_t ka_dl = 0;
+    uint64_t stale_dl = 0;
+    size_t ka_filler_drained = 0;
+    size_t ka_drained = 0;
+    char drain_buf[16384];
+    for (;;) {
+        ka_dl = 0;
+        const int64_t step = kova_http_step_send_parts(ka_wire, ka_first, (int64_t)ka_first_head,
+                                                       body, (int64_t)ka_first_body,
+                                                       &ka_sent, &ka_fd, &ka_ev, &ka_dl);
+        if (step != -2) {
+            require(step == ka_first_total && ka_sent == ka_first_total,
+                    "plaintext keep-alive first step send completes");
+            break;
+        }
+        stale_dl = ka_dl;
+        while (ka_filler_drained < ka_filler) {
+            const size_t rem = ka_filler - ka_filler_drained;
+            const size_t want = rem < sizeof(drain_buf) ? rem : sizeof(drain_buf);
+            require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
+                                         KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                    "wait for plaintext keep-alive socket filler");
+            const int64_t got = raw_recv(ka_peers.server, drain_buf, want);
+            require(got > 0, "drain plaintext keep-alive socket filler");
+            ka_filler_drained += (size_t)got;
+        }
+        while (ka_drained < (size_t)ka_first_total) {
+            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+            if (got <= 0) break;
+            ka_drained += (size_t)got;
+        }
+        sleep_us(1000);
+    }
+    require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
+    while (ka_drained < (size_t)ka_first_total) {
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
+                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                "wait to finish draining plaintext keep-alive first send");
+        const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+        require(got > 0, "drain remaining bytes of plaintext keep-alive first send");
+        ka_drained += (size_t)got;
+    }
+
+    sleep_us(2100000);
+    ka_sent = 0;
+    ka_dl = stale_dl; /* Deliberately pass expired deadline from previous send. */
+    const char ka_second[] = "PING";
+    const int64_t ka_r2 = kova_http_step_send_parts(ka_wire, ka_second, 4, NULL, 0,
+                                                    &ka_sent, &ka_fd, &ka_ev, &ka_dl);
+    require(ka_r2 == 4 && ka_sent == 4,
+            "plaintext keep-alive second send ignores stale out_deadline after idle pause");
+    char ping_buf[4] = {0};
+    size_t ping_got = 0;
+    while (ping_got < 4) {
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_peers.server,
+                                     KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + 2 * second) == KEEL_IO_OK,
+                "wait for plaintext keep-alive second send");
+        const int64_t got = raw_recv(ka_peers.server, ping_buf + ping_got, 4 - ping_got);
+        require(got > 0, "read plaintext keep-alive second send");
+        ping_got += (size_t)got;
+    }
+    require(memcmp(ping_buf, ka_second, 4) == 0, "plaintext keep-alive second send bytes match");
+
+    keel_http_wire_destroy(ka_wire);
+    close_peers(&ka_peers);
+    free(body);
+}
+
+static void test_https_step_send_backpressure_and_deadline(const certs_t* certs) {
+    /* Part 1: stalled TLS send yields SOCKET_PENDING nonblockingly, preserves deadline
+     * across no-progress re-entry, times out on expiry, and enforces post-error close. */
+    {
+        const char head[] = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\n\r\n";
+        const size_t head_len = sizeof(head) - 1;
+        const size_t body_size = 2 * 1024 * 1024;
+        const int64_t expected_total = (int64_t)(head_len + body_size);
+        const uint64_t idle_ns = 150 * 1000000ULL;
+        char* body = malloc(body_size);
+        require(body != NULL, "allocate TLS step-send stall body");
+        memset(body, 'q', body_size);
+
+        tls_send_gate_t release_gate;
+        tls_send_gate_init(&release_gate);
+        peers_t peers = open_peers();
+        set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+        set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        https_send_server_t server = {
+            .fd = &peers.server,
+            .certs = certs,
+            .deadline = deadline,
+            .expected_total = 0,
+            .read_chunk = 0,
+            .initial_delay_us = 0,
+            .step_delay_us = 0,
+            .stall_only = true,
+            .expected_head = NULL,
+            .expected_head_len = 0,
+            .expected_fill = 0,
+            .release_gate = &release_gate,
+        };
+        worker_t worker;
+        start_worker(&worker, serve_https_send_test, &server);
+
+        const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+        require(tls > 0, "verified TLS client handshake for step-send backpressure test");
+        char probe = 0;
+        require(keel_tls_read_step(tls, &probe, 1, deadline) == KEEL_TLS_WANT_READ,
+                "nonblocking TLS read_step returns KEEL_TLS_WANT_READ without failing stream");
+        const int64_t wire = open_wire(&peers.client, tls);
+        keel_http_wire_timeouts(wire, second, idle_ns);
+
+        int64_t step_sent = 0;
+        int64_t out_fd = -1;
+        uint32_t out_events = 0;
+        uint64_t out_deadline = 1; /* Expired non-zero sentinel; out_deadline must be write-only. */
+        require(kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
+                                          NULL, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
+                "TLS step send rejects non-empty payload with null sent_inout");
+
+        const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                     body, (int64_t)body_size,
+                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+        require(r1 == -2, "TLS step send yields SOCKET_PENDING without blocking carrier");
+        require(out_fd >= 0 && out_events == KEEL_REACTOR_WRITE && out_deadline > 1,
+                "TLS step send reports WRITE_READY and fresh deadline on WANT_WRITE");
+        require(step_sent < expected_total, "TLS step send pauses before total under backpressure");
+
+        const int64_t saved_sent = step_sent;
+        const uint64_t saved_deadline = out_deadline;
+        out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
+        const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                     body, (int64_t)body_size,
+                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+        require(r2 == -2, "TLS step send no-progress re-entry still yields SOCKET_PENDING");
+        require(step_sent == saved_sent, "TLS step send no-progress re-entry keeps offset");
+        require(out_deadline == saved_deadline, "TLS step send no-progress re-entry does not renew deadline");
+
+        sleep_us(150000);
+        out_deadline = 0;
+        const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                     body, (int64_t)body_size,
+                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+        require(r3 == KEEL_HTTP_TIMED_OUT, "TLS step send returns KEEL_HTTP_TIMED_OUT after deadline expiry");
+        require(keel_tls_write_step(tls, "x", 1, keel_monotonic_now_ns() + second) == KEEL_TLS_IO_FAILED,
+                "TLS stream rejects further writes after error until closed");
+
+        tls_send_gate_signal(&release_gate);
+        keel_http_wire_destroy(wire);
+        join_worker(&worker);
+        tls_send_gate_destroy(&release_gate);
+        close_peers(&peers);
+        free(body);
+    }
+
+    /* Part 2: direct keel_tls_write_step hits KEEL_TLS_WANT_WRITE under backpressure,
+     * then resumes after reactor readiness and delivers exact bytes without duplication. */
+    {
+        const char head[] = "HEAD-STEP-TLS:";
+        const size_t head_len = sizeof(head) - 1;
+        const size_t body_size = 512 * 1024;
+        const size_t total = head_len + body_size;
+        char* payload = malloc(total);
+        require(payload != NULL, "allocate direct keel_tls_write_step payload");
+        memcpy(payload, head, head_len);
+        memset(payload + head_len, 'w', body_size);
+
+        tls_send_gate_t release_gate;
+        tls_send_gate_init(&release_gate);
+        peers_t peers = open_peers();
+        set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+        set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        https_send_server_t server = {
+            .fd = &peers.server,
+            .certs = certs,
+            .deadline = deadline,
+            .expected_total = total,
+            .read_chunk = 32768,
+            .initial_delay_us = 0,
+            .step_delay_us = 0,
+            .stall_only = false,
+            .expected_head = head,
+            .expected_head_len = head_len,
+            .expected_fill = 'w',
+            .release_gate = &release_gate,
+        };
+        worker_t worker;
+        start_worker(&worker, serve_https_send_test, &server);
+
+        const int64_t tls_fd = peers.client;
+        const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+        require(tls > 0, "verified TLS client handshake for direct keel_tls_write_step test");
+        peers.client = -1;
+
+        size_t sent = 0;
+        bool saw_want_write = false;
+        while (sent < total) {
+            const int64_t n = keel_tls_write_step(tls, payload + sent, (int64_t)(total - sent), deadline);
+            if (n > 0) {
+                sent += (size_t)n;
+                continue;
+            }
+            require(n == KEEL_TLS_WANT_WRITE || n == KEEL_TLS_WANT_READ,
+                    "keel_tls_write_step returns waitable WANT_WRITE/WANT_READ status");
+            if (n == KEEL_TLS_WANT_WRITE && !saw_want_write) {
+                saw_want_write = true;
+                tls_send_gate_signal(&release_gate);
+            }
+            const unsigned ev = (n == KEEL_TLS_WANT_READ) ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+            require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)tls_fd, ev,
+                                         NULL, deadline) == KEEL_IO_OK,
+                    "reactor wait succeeds for direct keel_tls_write_step");
+        }
+        require(saw_want_write, "direct keel_tls_write_step observed KEEL_TLS_WANT_WRITE");
+        require(keel_tls_close(tls, deadline) == KEEL_TLS_OK, "close direct keel_tls_write_step stream");
+        join_worker(&worker);
+        tls_send_gate_destroy(&release_gate);
+        close_peers(&peers);
+        free(payload);
+    }
+
+    /* Part 3: keep-alive reuse on TLS wire after SOCKET_PENDING and > idle_ns pause
+     * succeeds even when caller reuses stale out_deadline variable. */
+    {
+        const char head[] = "TLS-KA:";
+        const size_t head_len = sizeof(head) - 1;
+        const size_t body_size = 256 * 1024;
+        const size_t first_total = head_len + body_size;
+        const char second_msg[] = "kkkk";
+        const uint64_t idle_ns = 100 * 1000000ULL;
+        char* body = malloc(body_size);
+        require(body != NULL, "allocate TLS keep-alive body");
+        memset(body, 'k', body_size);
+
+        tls_send_gate_t release_gate;
+        tls_send_gate_init(&release_gate);
+        peers_t peers = open_peers();
+        set_socket_buffer(peers.client, SO_SNDBUF, 4096);
+        set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+        const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+        https_send_server_t server = {
+            .fd = &peers.server,
+            .certs = certs,
+            .deadline = deadline,
+            .expected_total = first_total + 4,
+            .read_chunk = 32768,
+            .initial_delay_us = 0,
+            .step_delay_us = 0,
+            .stall_only = false,
+            .expected_head = head,
+            .expected_head_len = head_len,
+            .expected_fill = 'k',
+            .release_gate = &release_gate,
+        };
+        worker_t worker;
+        start_worker(&worker, serve_https_send_test, &server);
+
+        const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+        require(tls > 0, "verified TLS client handshake for keep-alive reuse test");
+        const int64_t wire = open_wire(&peers.client, tls);
+        keel_http_wire_timeouts(wire, second, idle_ns);
+
+        int64_t step_sent = 0;
+        int64_t out_fd = -1;
+        uint32_t out_events = 0;
+        uint64_t out_deadline = 0;
+        uint64_t stale_deadline = 0;
+        bool signaled = false;
+        for (;;) {
+            out_deadline = 0;
+            const int64_t r = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                        body, (int64_t)body_size,
+                                                        &step_sent, &out_fd, &out_events, &out_deadline);
+            if (r != -2) {
+                require(r == (int64_t)first_total && step_sent == (int64_t)first_total,
+                        "TLS keep-alive first step send completes");
+                break;
+            }
+            stale_deadline = out_deadline;
+            if (!signaled) {
+                signaled = true;
+                tls_send_gate_signal(&release_gate);
+            }
+            require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
+                                         NULL, out_deadline) == KEEL_IO_OK,
+                    "reactor wait completes for TLS keep-alive first send");
+        }
+        require(stale_deadline > 0, "TLS keep-alive first send observed SOCKET_PENDING");
+
+        sleep_us(130000);
+        step_sent = 0;
+        out_deadline = stale_deadline; /* Deliberately reuse expired deadline from first send. */
+        for (;;) {
+            const int64_t r = kova_http_step_send_parts(wire, second_msg, 4, NULL, 0,
+                                                        &step_sent, &out_fd, &out_events, &out_deadline);
+            if (r != -2) {
+                require(r == 4 && step_sent == 4,
+                        "TLS keep-alive second step send succeeds despite stale out_deadline");
+                break;
+            }
+            out_deadline = 0;
+            require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
+                                         NULL, keel_monotonic_now_ns() + second) == KEEL_IO_OK,
+                    "reactor wait completes for TLS keep-alive second send");
+        }
+
+        join_worker(&worker);
+        keel_http_wire_destroy(wire);
+        tls_send_gate_destroy(&release_gate);
+        close_peers(&peers);
+        free(body);
+    }
+}
+
+#if !defined(KEEL_TLS_STATIC_AWS_LC)
+typedef struct {
+#if !defined(KEEL_TLS_STATIC_OPENSSL)
+#ifdef _WIN32
+    HMODULE ssl_mod;
+#else
+    void* ssl_mod;
+#endif
+#endif
+    const void* (*TLS_server_method)(void);
+    void* (*SSL_CTX_new)(const void*);
+    void (*SSL_CTX_free)(void*);
+    long (*SSL_CTX_ctrl)(void*, int, long, void*);
+    uint64_t (*SSL_CTX_clear_options)(void*, uint64_t);
+    int (*SSL_CTX_use_certificate_chain_file)(void*, const char*);
+    int (*SSL_CTX_use_PrivateKey_file)(void*, const char*, int);
+    void* (*SSL_new)(void*);
+    void (*SSL_free)(void*);
+    int (*SSL_set_fd)(void*, int);
+    int (*SSL_accept)(void*);
+    int (*SSL_renegotiate)(void*);
+    int (*SSL_do_handshake)(void*);
+    int (*SSL_read_ex)(void*, void*, size_t, size_t*);
+    int (*SSL_get_error)(const void*, int);
+    int (*SSL_shutdown)(void*);
+} test_ossl_t;
+
+#if defined(KEEL_TLS_STATIC_OPENSSL)
+extern const void* TLS_server_method(void);
+extern void* SSL_CTX_new(const void*);
+extern void SSL_CTX_free(void*);
+extern long SSL_CTX_ctrl(void*, int, long, void*);
+extern uint64_t SSL_CTX_clear_options(void*, uint64_t);
+extern int SSL_CTX_use_certificate_chain_file(void*, const char*);
+extern int SSL_CTX_use_PrivateKey_file(void*, const char*, int);
+extern void* SSL_new(void*);
+extern void SSL_free(void*);
+extern int SSL_set_fd(void*, int);
+extern int SSL_accept(void*);
+extern int SSL_renegotiate(void*);
+extern int SSL_do_handshake(void*);
+extern int SSL_read_ex(void*, void*, size_t, size_t*);
+extern int SSL_get_error(const void*, int);
+extern int SSL_shutdown(void*);
+
+static bool test_ossl_load(test_ossl_t* api) {
+    memset(api, 0, sizeof(*api));
+    api->TLS_server_method = TLS_server_method;
+    api->SSL_CTX_new = SSL_CTX_new;
+    api->SSL_CTX_free = SSL_CTX_free;
+    api->SSL_CTX_ctrl = SSL_CTX_ctrl;
+    api->SSL_CTX_clear_options = SSL_CTX_clear_options;
+    api->SSL_CTX_use_certificate_chain_file = SSL_CTX_use_certificate_chain_file;
+    api->SSL_CTX_use_PrivateKey_file = SSL_CTX_use_PrivateKey_file;
+    api->SSL_new = SSL_new;
+    api->SSL_free = SSL_free;
+    api->SSL_set_fd = SSL_set_fd;
+    api->SSL_accept = SSL_accept;
+    api->SSL_renegotiate = SSL_renegotiate;
+    api->SSL_do_handshake = SSL_do_handshake;
+    api->SSL_read_ex = SSL_read_ex;
+    api->SSL_get_error = SSL_get_error;
+    api->SSL_shutdown = SSL_shutdown;
+    return true;
+}
+
+static void test_ossl_unload(test_ossl_t* api) {
+    (void)api;
+}
+#else
+static bool test_ossl_try_open(test_ossl_t* api, const char* dir, const char* name) {
+    char path[1024];
+#ifdef _WIN32
+    int len = snprintf(path, sizeof(path), "%s\\%s", dir, name);
+    if (len <= 0 || (size_t)len >= sizeof(path)) return false;
+    HMODULE mod = LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!mod) return false;
+#define TEST_OSSL_SYM(fn) do {     FARPROC sym = GetProcAddress(mod, #fn);     if (!sym) { FreeLibrary(mod); return false; }     memcpy(&api->fn, &sym, sizeof(sym)); } while (0)
+#else
+    int len = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (len <= 0 || (size_t)len >= sizeof(path)) return false;
+    void* mod = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!mod) return false;
+#define TEST_OSSL_SYM(fn) do {     void* sym = dlsym(mod, #fn);     if (!sym) { dlclose(mod); return false; }     memcpy(&api->fn, &sym, sizeof(sym)); } while (0)
+#endif
+    TEST_OSSL_SYM(TLS_server_method);
+    TEST_OSSL_SYM(SSL_CTX_new);
+    TEST_OSSL_SYM(SSL_CTX_free);
+    TEST_OSSL_SYM(SSL_CTX_ctrl);
+    TEST_OSSL_SYM(SSL_CTX_clear_options);
+    TEST_OSSL_SYM(SSL_CTX_use_certificate_chain_file);
+    TEST_OSSL_SYM(SSL_CTX_use_PrivateKey_file);
+    TEST_OSSL_SYM(SSL_new);
+    TEST_OSSL_SYM(SSL_free);
+    TEST_OSSL_SYM(SSL_set_fd);
+    TEST_OSSL_SYM(SSL_accept);
+    TEST_OSSL_SYM(SSL_renegotiate);
+    TEST_OSSL_SYM(SSL_do_handshake);
+    TEST_OSSL_SYM(SSL_read_ex);
+    TEST_OSSL_SYM(SSL_get_error);
+    TEST_OSSL_SYM(SSL_shutdown);
+#undef TEST_OSSL_SYM
+    api->ssl_mod = mod;
+    return true;
+}
+
+static bool test_ossl_load(test_ossl_t* api) {
+    memset(api, 0, sizeof(*api));
+#if defined(_WIN32)
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define TEST_OSSL_ARCH "-arm64"
+#elif defined(_WIN64)
+#define TEST_OSSL_ARCH "-x64"
+#else
+#define TEST_OSSL_ARCH ""
+#endif
+    char app[MAX_PATH];
+    char sys[MAX_PATH];
+    const char* dirs[] = { NULL, NULL, "C:\\Program Files\\OpenSSL-Win64\\bin",
+                           "C:\\Program Files\\OpenSSL-Win32\\bin" };
+    DWORD alen = GetModuleFileNameA(NULL, app, sizeof(app));
+    if (alen && alen < sizeof(app)) {
+        char* end = strrchr(app, '\\');
+        if (end) { *end = '\0'; dirs[0] = app; }
+    }
+    UINT slen = GetSystemDirectoryA(sys, sizeof(sys));
+    if (slen && slen < sizeof(sys)) dirs[1] = sys;
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (dirs[i] &&
+            (test_ossl_try_open(api, dirs[i], "libssl-3" TEST_OSSL_ARCH ".dll") ||
+             test_ossl_try_open(api, dirs[i], "libssl-3.dll"))) return true;
+    }
+#undef TEST_OSSL_ARCH
+    return false;
+#elif defined(__APPLE__)
+    const char* dirs[] = { "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib",
+                           "/opt/local/libexec/openssl3/lib", "/usr/lib", "/usr/local/lib" };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (test_ossl_try_open(api, dirs[i], "libssl.3.dylib") ||
+            test_ossl_try_open(api, dirs[i], "libssl.dylib")) return true;
+    }
+    return false;
+#else
+    const char* dirs[] = {
+#if defined(__x86_64__)
+        "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
+#elif defined(__aarch64__)
+        "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+#endif
+        "/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib", "/usr/local/lib64",
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (test_ossl_try_open(api, dirs[i], "libssl.so.3")) return true;
+    }
+    return false;
+#endif
+}
+
+static void test_ossl_unload(test_ossl_t* api) {
+    if (!api->ssl_mod) return;
+#ifdef _WIN32
+    FreeLibrary(api->ssl_mod);
+#else
+    dlclose(api->ssl_mod);
+#endif
+    api->ssl_mod = NULL;
+}
+#endif
+
+typedef struct {
+    const test_ossl_t* ossl;
+    int64_t fd;
+    const certs_t* certs;
+    uint64_t deadline;
+    const char* expected_head;
+    size_t expected_head_len;
+    const char* expected_body;
+    size_t expected_body_len;
+    tls_send_gate_t* hello_sent_gate;
+    tls_send_gate_t* release_gate;
+} tls_reneg_server_t;
+
+static void serve_tls_write_want_read(void* arg) {
+    enum {
+        OSSL_TLS1_2_VERSION = 0x0303,
+        OSSL_CTRL_SET_MIN_PROTO = 123,
+        OSSL_CTRL_SET_MAX_PROTO = 124,
+        OSSL_FILETYPE_PEM = 1,
+        OSSL_ERROR_WANT_READ = 2,
+        OSSL_ERROR_WANT_WRITE = 3,
+    };
+    const uint64_t ossl_op_no_reneg = UINT64_C(1) << 30;
+    const tls_reneg_server_t* s = arg;
+    const test_ossl_t* ossl = s->ossl;
+
+    void* ctx = ossl->SSL_CTX_new(ossl->TLS_server_method());
+    require(ctx != NULL, "create TLS 1.2 renegotiation server SSL_CTX");
+    require(ossl->SSL_CTX_ctrl(ctx, OSSL_CTRL_SET_MIN_PROTO, OSSL_TLS1_2_VERSION, NULL) == 1,
+            "set server min TLS version to 1.2");
+    require(ossl->SSL_CTX_ctrl(ctx, OSSL_CTRL_SET_MAX_PROTO, OSSL_TLS1_2_VERSION, NULL) == 1,
+            "set server max TLS version to 1.2");
+    (void)ossl->SSL_CTX_clear_options(ctx, ossl_op_no_reneg);
+    require(ossl->SSL_CTX_use_certificate_chain_file(ctx, s->certs->cert) == 1,
+            "load server cert for WANT_READ renegotiation test");
+    require(ossl->SSL_CTX_use_PrivateKey_file(ctx, s->certs->key, OSSL_FILETYPE_PEM) == 1,
+            "load server key for WANT_READ renegotiation test");
+
+    void* ssl = ossl->SSL_new(ctx);
+    require(ssl != NULL, "create server SSL for WANT_READ renegotiation test");
+    require(ossl->SSL_set_fd(ssl, (int)s->fd) == 1, "bind server socket fd for WANT_READ test");
+
+    for (;;) {
+        int r = ossl->SSL_accept(ssl);
+        if (r == 1) break;
+        int err = ossl->SSL_get_error(ssl, r);
+        require(err == OSSL_ERROR_WANT_READ || err == OSSL_ERROR_WANT_WRITE,
+                "server TLS 1.2 accept completes");
+        unsigned ev = (err == OSSL_ERROR_WANT_READ) ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)s->fd, ev,
+                                     NULL, s->deadline) == KEEL_IO_OK,
+                "wait during server TLS 1.2 accept");
+    }
+
+    require(ossl->SSL_renegotiate(ssl) == 1, "initiate TLS 1.2 server renegotiation");
+    for (;;) {
+        int r = ossl->SSL_do_handshake(ssl);
+        if (r == 1) break;
+        int err = ossl->SSL_get_error(ssl, r);
+        require(err == OSSL_ERROR_WANT_READ || err == OSSL_ERROR_WANT_WRITE,
+                "server sends TLS 1.2 HelloRequest");
+        unsigned ev = (err == OSSL_ERROR_WANT_READ) ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)s->fd, ev,
+                                     NULL, s->deadline) == KEEL_IO_OK,
+                "wait while sending HelloRequest");
+    }
+
+    /* Notify client that HelloRequest is sent, then pause before reading ClientHello
+     * so client write attempts deterministically observe SSL_ERROR_WANT_READ. */
+    tls_send_gate_signal(s->hello_sent_gate);
+    tls_send_gate_wait(s->release_gate);
+
+    const size_t total = s->expected_head_len + s->expected_body_len;
+    char* received_buf = malloc(total);
+    require(received_buf != NULL, "allocate WANT_READ server receive buffer");
+    size_t received = 0;
+    while (received < total) {
+        size_t got = 0;
+        int r = ossl->SSL_read_ex(ssl, received_buf + received, total - received, &got);
+        if (r == 1) {
+            received += got;
+            continue;
+        }
+        int err = ossl->SSL_get_error(ssl, r);
+        require(err == OSSL_ERROR_WANT_READ || err == OSSL_ERROR_WANT_WRITE,
+                "server completes renegotiation and reads application payload");
+        unsigned ev = (err == OSSL_ERROR_WANT_READ) ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)s->fd, ev,
+                                     NULL, s->deadline) == KEEL_IO_OK,
+                "wait during server renegotiation and read");
+    }
+    require(memcmp(received_buf, s->expected_head, s->expected_head_len) == 0 &&
+            memcmp(received_buf + s->expected_head_len, s->expected_body, s->expected_body_len) == 0,
+            "server received exact payload without duplication after WANT_READ write resume");
+    free(received_buf);
+    (void)ossl->SSL_shutdown(ssl);
+    ossl->SSL_free(ssl);
+    ossl->SSL_CTX_free(ctx);
+}
+
+static void test_https_step_send_want_read(const certs_t* certs) {
+    test_ossl_t ossl;
+    require(test_ossl_load(&ossl), "load OpenSSL 3 library for write-path WANT_READ test");
+
+    const char head[] = "POST /reneg HTTP/1.1\r\nContent-Length: 24\r\n\r\n";
+    const size_t head_len = sizeof(head) - 1;
+    const char body[] = "0123456789abcdefABCDEF99";
+    const size_t body_len = sizeof(body) - 1;
+    const int64_t expected_total = (int64_t)(head_len + body_len);
+
+    tls_send_gate_t hello_sent_gate;
+    tls_send_gate_t release_gate;
+    tls_send_gate_init(&hello_sent_gate);
+    tls_send_gate_init(&release_gate);
+    peers_t peers = open_peers();
+    const uint64_t deadline = keel_monotonic_now_ns() + 10 * second;
+    tls_reneg_server_t server = {
+        .ossl = &ossl,
+        .fd = peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_head = head,
+        .expected_head_len = head_len,
+        .expected_body = body,
+        .expected_body_len = body_len,
+        .hello_sent_gate = &hello_sent_gate,
+        .release_gate = &release_gate,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_tls_write_want_read, &server);
+
+    const int64_t client_fd = peers.client;
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS 1.2 client handshake for write-path WANT_READ test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    keel_http_wire_timeouts(wire, second, 2 * second);
+
+    /* Wait for server HelloRequest, then consume it via read_step so the client
+     * sends ClientHello and enters renegotiation waiting to read ServerHello. */
+    tls_send_gate_wait(&hello_sent_gate);
+    require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)client_fd,
+                                 KEEL_REACTOR_READ, NULL, deadline) == KEEL_IO_OK,
+            "client receives server HelloRequest");
+    char probe = 0;
+    require(keel_tls_read_step(tls, &probe, 1, deadline) == KEEL_TLS_WANT_READ,
+            "client read_step digests HelloRequest and waits for ServerHello");
+
+    /* Direct write_step and kova_http_step_send_parts must deterministically
+     * report WANT_READ and KEEL_REACTOR_READ while renegotiation awaits ServerHello. */
+    require(keel_tls_write_step(tls, head, (int64_t)head_len, deadline) == KEEL_TLS_WANT_READ,
+            "keel_tls_write_step returns KEEL_TLS_WANT_READ during TLS 1.2 renegotiation");
+
+    int64_t step_sent = 0;
+    int64_t out_fd = -1;
+    uint32_t out_events = 0;
+    uint64_t out_deadline = 1;
+    const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                 body, (int64_t)body_len,
+                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+    require(r1 == -2, "kova_http_step_send_parts yields SOCKET_PENDING on TLS WANT_READ");
+    require(out_fd == client_fd && out_events == KEEL_REACTOR_READ,
+            "kova_http_step_send_parts maps TLS_WANT_READ to KEEL_REACTOR_READ");
+    require(step_sent == 0 && out_deadline > 1,
+            "kova_http_step_send_parts preserves zero progress and writes deadline on WANT_READ");
+
+    /* Release server to complete renegotiation; client wakes on KEEL_REACTOR_READ
+     * and finishes sending the complete head + body without duplication. */
+    tls_send_gate_signal(&release_gate);
+    require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
+                                 NULL, out_deadline) == KEEL_IO_OK,
+            "client reactor wait on KEEL_REACTOR_READ wakes when ServerHello arrives");
+
+    int64_t sent = -2;
+    for (;;) {
+        out_deadline = 0;
+        sent = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                         body, (int64_t)body_len,
+                                         &step_sent, &out_fd, &out_events, &out_deadline);
+        if (sent != -2) break;
+        require(out_fd == client_fd &&
+                (out_events == KEEL_REACTOR_READ || out_events == KEEL_REACTOR_WRITE),
+                "renegotiation resume reports valid reactor event");
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
+                                     NULL, out_deadline) == KEEL_IO_OK,
+                "reactor wait succeeds while completing renegotiated write");
+    }
+    require(sent == expected_total && step_sent == expected_total,
+            "kova_http_step_send_parts delivers full payload after WANT_READ resume");
+
+    join_worker(&worker);
+    keel_http_wire_destroy(wire);
+    tls_send_gate_destroy(&hello_sent_gate);
+    tls_send_gate_destroy(&release_gate);
+    close_peers(&peers);
+    test_ossl_unload(&ossl);
+}
+#endif
 
 static void test_https_send_empty_parts(const certs_t* certs) {
     const char expected[] = "bodyhead";
@@ -2070,6 +2884,7 @@ int main(void) {
     test_drain_deadline();
     test_close_delimited_responses();
     test_stackless_close_delimited_scan_next();
+    test_plain_step_send_no_progress_deadline();
     test_managed_wait_readable_shutdown();
 
     const char* disabled = getenv("KEEL_TLS_DISABLE");
@@ -2100,6 +2915,10 @@ int main(void) {
                 "disable TLS timeout diagnostics");
 #endif
         test_https_send_stalled_timeout(&certs);
+        test_https_step_send_backpressure_and_deadline(&certs);
+#if !defined(KEEL_TLS_STATIC_AWS_LC)
+        test_https_step_send_want_read(&certs);
+#endif
         test_https_send_idle_disabled(&certs);
         test_https_send_empty_parts(&certs);
         test_https_close_delimited(&certs, true);

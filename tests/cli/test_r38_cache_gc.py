@@ -49,6 +49,28 @@ def _write_frontend_bmeta(root: Path, seed: str, data: bytes, mtime: int) -> tup
     return digest, _write_file(root, rel, data, mtime)
 
 
+def _write_frontend_check_report(root: Path, seed: str, data: bytes, mtime: int) -> tuple[str, Path]:
+    digest = _digest(seed)
+    rel = f"frontend-v1/check-reports/{digest[:2]}/{digest}.kchk"
+    return digest, _write_file(root, rel, data, mtime)
+
+
+def _write_frontend_check_ref(
+    root: Path,
+    seed: str,
+    report_digest: str,
+    mtime: int,
+    *,
+    framed: bool = False,
+    eol: str = "\n",
+) -> tuple[str, Path]:
+    key = _digest(seed)
+    rel = f"frontend-v1/checks/{key[:2]}/{key}.ref"
+    body = f"{report_digest}{eol}"
+    raw = _frame_record(rel, body) if framed else body.encode("utf-8")
+    return key, _write_file(root, rel, raw, mtime)
+
+
 def _write_frontend_entry(
     root: Path,
     seed: str,
@@ -151,6 +173,9 @@ def test_host_cache_gc_sweep_drops_nested_action_refs_on_exit():
     assert "host_cache_gc_frontend_manifest" in source
     assert "host_cache_gc_frontend_blob" in source
     assert "host_cache_gc_frontend_standalone" in source
+    assert "FRONTEND_CACHE_MANIFEST_LIMIT" in source
+    assert '"checks"' in source
+    assert '"check-reports"' in source
 
 
 def test_frontend_v1_reclaimed_above_high_watermark(kova):
@@ -296,20 +321,20 @@ def test_opportunistic_gc_matches_explicit_frontend_v1_watermark_rules(kova):
         mtime=2000,
         framed=True,
     )
-    report_digest = _digest("opp-report")
-    report = _write_file(
+    link_dep_digest = _digest("opp-link-dep")
+    link_dep = _write_file(
         cache,
-        f"frontend-v1/check-reports/{report_digest[:2]}/{report_digest}.kchk",
-        b"R" * 1024,
+        f"frontend-v1/link-dep-digests/{link_dep_digest[:2]}/{link_dep_digest}.ref",
+        b"L" * 1024,
         mtime=1500,
     )
 
-    keep_size = entry2.stat().st_size + kir2.stat().st_size + report.stat().st_size
+    keep_size = entry2.stat().st_size + kir2.stat().st_size + link_dep.stat().st_size
     total = keep_size + entry1.stat().st_size + kir1.stat().st_size
 
     # Below watermark: opportunistic GC is a no-op.
     _run_opportunistic_gc(kova, cache, high=total + 4096, low=total + 4096)
-    assert all(p.is_file() for p in (entry1, kir1, entry2, kir2, report))
+    assert all(p.is_file() for p in (entry1, kir1, entry2, kir2, link_dep))
 
     # Above watermark (driven solely by frontend-v1 bytes): evicts oldest entry1 + kir1.
     _run_opportunistic_gc(kova, cache, high=keep_size + 512, low=keep_size + 256)
@@ -317,13 +342,13 @@ def test_opportunistic_gc_matches_explicit_frontend_v1_watermark_rules(kova):
     assert not kir1.exists()
     assert entry2.is_file()
     assert kir2.is_file()
-    assert report.is_file()
+    assert link_dep.is_file()
 
     # Zero watermark reclaims remaining standalone and manifested frontend-v1 files.
     _run_opportunistic_gc(kova, cache, high=0, low=0)
     assert not entry2.exists()
     assert not kir2.exists()
-    assert not report.exists()
+    assert not link_dep.exists()
 
 
 def test_gc_repeated_sweeps_release_nested_refs_cleanly(kova):
@@ -357,3 +382,145 @@ def test_gc_repeated_sweeps_release_nested_refs_cleanly(kova):
     _run_gc(kova, cache, high=0, low=0)
     assert not shared_blob.exists()
     assert not any(entry.exists() or kir.exists() for entry, kir in entries)
+
+
+def test_frontend_v1_checks_ref_preserves_kchk_and_reclaims_orphan_kchk(kova):
+    cache = kova.directory / "cache-checks-ref"
+    cache.mkdir()
+
+    # Orphan .kchk with newest mtime must be reclaimed immediately even below watermark.
+    _, orphan_kchk = _write_frontend_check_report(cache, "orphan-kchk", b"O" * 1024, mtime=4000)
+
+    # Shared .kchk has the oldest mtime, referenced by an older unframed .ref and a newer framed .ref.
+    shared_digest, shared_kchk = _write_frontend_check_report(cache, "shared-kchk", b"S" * 4096, mtime=1000)
+    _, old_shared_ref = _write_frontend_check_ref(cache, "old-shared-ref", shared_digest, mtime=1200, framed=False, eol="\n")
+    _, new_shared_ref = _write_frontend_check_ref(cache, "new-shared-ref", shared_digest, mtime=3000, framed=True, eol="\r\n")
+
+    # Older exclusive pair to be evicted first under watermark pressure.
+    old_digest, old_kchk = _write_frontend_check_report(cache, "old-kchk", b"E" * 4096, mtime=1000)
+    _, old_ref = _write_frontend_check_ref(cache, "old-ref", old_digest, mtime=1100, framed=False, eol="")
+
+    all_live = (shared_kchk, old_shared_ref, new_shared_ref, old_kchk, old_ref)
+    live_total = sum(p.stat().st_size for p in all_live)
+
+    # Below high watermark: orphan .kchk is immediately collected, all referenced .kchk survive.
+    _run_gc(kova, cache, high=live_total + 4096, low=live_total + 4096)
+    assert not orphan_kchk.exists()
+    assert all(p.is_file() for p in all_live)
+
+    # Above high watermark: evicts old_ref (+ old_kchk) and old_shared_ref,
+    # while shared_kchk (despite oldest mtime=1000) survives because new_shared_ref still references it.
+    keep_size = new_shared_ref.stat().st_size + shared_kchk.stat().st_size
+    _run_gc(kova, cache, high=keep_size + 512, low=keep_size + 256)
+    assert not old_ref.exists()
+    assert not old_kchk.exists()
+    assert not old_shared_ref.exists()
+    assert new_shared_ref.is_file()
+    assert shared_kchk.is_file()
+
+    # Zero watermark reclaims remaining ref and shared .kchk.
+    _run_gc(kova, cache, high=0, low=0)
+    assert not new_shared_ref.exists()
+    assert not shared_kchk.exists()
+
+
+def test_frontend_v1_preserves_large_manifest_over_1mib_below_watermark(kova):
+    cache = kova.directory / "cache-large-manifest"
+    cache.mkdir()
+
+    meta_digest, meta_path = _write_cas_blob(cache, "large-meta", b"M" * 4096, mtime=1000)
+    kir_digest, kir_path = _write_frontend_kir(cache, "large-kir", b"K" * 4096, mtime=1000)
+    # Build a valid >1 MiB frontend-v1 entry manifest (exceeding BUILD_CACHE_RECORD_LIMIT = 1 MiB).
+    big_projection = "fn exported_symbol_" + ("x" * 1024) + "()\n"
+    _, entry_path = _write_frontend_entry(
+        cache,
+        "large-entry",
+        {
+            "format": "keel.frontend.v2",
+            "kir": kir_digest,
+            "packages": [{"bmeta": meta_digest, "projection": big_projection * 1200}],
+        },
+        mtime=2000,
+        framed=False,
+    )
+    assert entry_path.stat().st_size > 1048576
+
+    total = entry_path.stat().st_size + kir_path.stat().st_size + meta_path.stat().st_size
+    _run_gc(kova, cache, high=total + 65536, low=total + 65536)
+    assert entry_path.is_file()
+    assert kir_path.is_file()
+    assert meta_path.is_file()
+
+    _run_gc(kova, cache, high=0, low=0)
+    assert not entry_path.exists()
+    assert not kir_path.exists()
+    assert not meta_path.exists()
+
+
+def test_frontend_v1_reclaims_truncated_manifest_and_preserves_dual_path_blobs(kova):
+    cache = kova.directory / "cache-strict-and-dual-path"
+    cache.mkdir()
+
+    # 1. Truncated unframed JSON after a valid "kir" field must be forced-reclaimed below watermark.
+    trunc_kir_digest, trunc_kir = _write_frontend_kir(cache, "trunc-kir", b"T" * 2048, mtime=2000)
+    trunc_key = _digest("trunc-entry")
+    trunc_rel = f"frontend-v1/entries/{trunc_key[:2]}/{trunc_key}.json"
+    trunc_payload = (
+        f'{{"format":"keel.frontend.v2","key":"{trunc_key}","kir":"{trunc_kir_digest}","packages":[{{"bmeta":"abc'
+    ).encode("utf-8")
+    trunc_entry = _write_file(cache, trunc_rel, trunc_payload, mtime=2000)
+
+    # 2. v2 manifest missing required "key" must also be forced-reclaimed below watermark.
+    nokey_kir_digest, nokey_kir = _write_frontend_kir(cache, "nokey-kir", b"N" * 2048, mtime=2000)
+    nokey_id = _digest("nokey-entry")
+    nokey_rel = f"frontend-v1/entries/{nokey_id[:2]}/{nokey_id}.json"
+    nokey_entry = _write_file(
+        cache,
+        nokey_rel,
+        json.dumps({"format": "keel.frontend.v2", "kir": nokey_kir_digest}).encode("utf-8"),
+        mtime=2000,
+    )
+
+    # 3. Same digest present in both cas/ and frontend-v1/bmeta/ referenced by surviving v1 + v2 entries.
+    dual_digest = _digest("dual-bmeta")
+    dual_cas = _write_file(cache, f"cas/{dual_digest[:2]}/{dual_digest}", b"C" * 2048, mtime=1000)
+    dual_fe = _write_file(
+        cache,
+        f"frontend-v1/bmeta/{dual_digest[:2]}/{dual_digest}.bmeta",
+        b"B" * 2048,
+        mtime=1000,
+    )
+    v1_kir_digest, v1_kir = _write_frontend_kir(cache, "dual-v1-kir", b"1" * 1024, mtime=1500, ext=".kir")
+    _, v1_entry = _write_frontend_entry(
+        cache,
+        "dual-v1-entry",
+        {"format": "keel.frontend.v1", "kir": v1_kir_digest, "bmeta": dual_digest},
+        mtime=2000,
+    )
+    v2_kir_digest, v2_kir = _write_frontend_kir(cache, "dual-v2-kir", b"2" * 1024, mtime=1500, ext=".kbir")
+    _, v2_entry = _write_frontend_entry(
+        cache,
+        "dual-v2-entry",
+        {"format": "keel.frontend.v2", "kir": v2_kir_digest, "packages": [{"bmeta": dual_digest}]},
+        mtime=2000,
+    )
+
+    _run_gc(kova, cache, high=1024 * 1024, low=1024 * 1024)
+
+    # Corrupt/invalid manifests and their unreferenced blobs are forced-reclaimed.
+    assert not trunc_entry.exists()
+    assert not trunc_kir.exists()
+    assert not nokey_entry.exists()
+    assert not nokey_kir.exists()
+
+    # Both cas/ and frontend-v1/bmeta/ paths for the shared digest survive.
+    assert v1_entry.is_file()
+    assert v1_kir.is_file()
+    assert v2_entry.is_file()
+    assert v2_kir.is_file()
+    assert dual_cas.is_file()
+    assert dual_fe.is_file()
+
+    # Zero watermark reclaims everything cleanly.
+    _run_gc(kova, cache, high=0, low=0)
+    assert not any(p.exists() for p in (v1_entry, v1_kir, v2_entry, v2_kir, dual_cas, dual_fe))
