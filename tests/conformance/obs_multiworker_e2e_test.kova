@@ -771,3 +771,64 @@ fn test_why_slow_generation_and_parent_cycle() -> void {
     drops.drop()
     println("[PASS] Test 8: why_slow generation propagation and parent-cycle termination")
 }
+
+@io
+@test("worker IPC ingestion uses the reopened session generation")
+fn test_worker_ipc_ingestion_uses_reopened_generation() -> void {
+    let limits = CaptureSessionLimits.default_v1()
+    let old = close_or_cancel_session(
+        open_capture_session(None, base_plan("gen-old", 1, 1), 1000, limits),
+        false,
+        false,
+    )
+    let mut s = open_capture_session(Some(move old), base_plan("gen-new", 1, 1), 2000, limits)
+    check(s.session_generation == 2, "reopened session must have generation 2")
+
+    let plan_addr = alloc_native_plan_4(
+        make_native_pred_insn(1, 0, 0, 0, 0, 0),
+        make_native_pred_insn(2, 1, 0, 0, 0, 100),
+        make_native_pred_insn(7, 2, 0, 1, 0, 0),
+        make_native_pred_insn(13, 0, 2, 0, 0, 0),
+    )
+    let mut hr = HindsightFlightRecorder.new(16384)
+    let mut spans = Vec[SlowSpanNode].new()
+    let hello = ingest_worker_ipc_output(
+        move s,
+        move hr,
+        move spans,
+        "WORKER_HELLO|0|123|2|2050\n",
+        plan_addr,
+        4,
+        7,
+        0,
+    )
+    let WorkerIpcIngestStats { session: move hello_s, hindsight: move hello_hr, slow_spans: move hello_sp, .. } = move hello
+    s = move hello_s
+    hr = move hello_hr
+    spans = move hello_sp
+    s = finalize_arming_window(move s)
+
+    let event = ingest_worker_ipc_output(
+        move s,
+        move hr,
+        move spans,
+        "WORKER_EVENT|0|123|trace-gen|span-gen||work|2100|10|250|0|0|64\n",
+        plan_addr,
+        4,
+        7,
+        0,
+    )
+    let WorkerIpcIngestStats { session: move event_s, hindsight: move event_hr, slow_spans: move event_sp, event_count: event_count, .. } = move event
+    s = move event_s
+    hr = move event_hr
+    spans = move event_sp
+    check(event_count == 1, "reopened-generation event must be ingested")
+    check(s.stale_gen_rejected == 0, "reopened-generation event must not be stale")
+    check(s.records.len() == 1, "reopened-generation event must claim a record")
+    check(s.records.index_get(0).session_generation == 2, "claimed record must retain reopened generation")
+    s.destroy()
+    hr.destroy()
+    spans.drop()
+    free_native_plan(plan_addr)
+    println("[PASS] Test 9: worker IPC ingestion propagates reopened session generation")
+}
