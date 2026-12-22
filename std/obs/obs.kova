@@ -37,13 +37,18 @@ import core.obs.log_export.{
 pub const OBS_LOG_RING_CAPACITY: u32 = LOG_EXPORT_CAPACITY
 const FAILURE_REPORT_CAPACITY: i64 = 64
 const FAILURE_REPORTS: Mutex[Vec[String]] = Mutex[Vec[String]].new(Vec[String].new())
+const FAILURE_REPORTS_TAKEN: Mutex[Vec[String]] = Mutex[Vec[String]].new(Vec[String].new())
 
 pub fn take_failure_reports() -> []String {
-    return FAILURE_REPORTS.with_lock[[]String](|reports| {
-        let drained = reports.to_slice()
+    let mut drained = FAILURE_REPORTS.replace(Vec[String].new())
+    FAILURE_REPORTS_TAKEN.with_lock[void](|reports| {
         reports.clear()
-        return drained
+        while let Some(json) = drained.remove(0) {
+            reports.push(move json)
+        }
     })
+    drained.destroy()
+    return FAILURE_REPORTS_TAKEN.with_lock[[]String](|reports| { return reports.as_slice() })
 }
 
 pub enum LogLevel {
@@ -461,6 +466,13 @@ pub fn emit(ev: ObsEvent) -> EmitReceipt {
 /// Record an error report as one standard structured observation event.
 pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> EmitReceipt {
     let status_name = error_status_name(report.status())
+    let json = report.format_json()
+    FAILURE_REPORTS.with_lock[void](|reports| {
+        if reports.len() >= FAILURE_REPORT_CAPACITY {
+            let _ = reports.remove(0)
+        }
+        reports.push(move json)
+    })
     let current = report.current()
     let code = current.error_code()
     let fields = LogFields.empty()
