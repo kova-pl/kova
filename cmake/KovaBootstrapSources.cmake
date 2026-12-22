@@ -368,8 +368,6 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     add_executable(kova-seed-boot bootstrap/boot_from_bc.c
-        bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
-        bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
         $<TARGET_OBJECTS:keel_seed_wait_stubs>
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
@@ -382,10 +380,16 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endif()
     if(TARGET keel_bootstrap_wait_core)
+        target_sources(keel_bootstrap_wait_core PRIVATE
+            bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
+            bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
     else()
         # Cached Stage-1 skips the bootstrap archive, but keel_rt still needs its core ABI.
-        target_sources(kova-seed-boot PRIVATE bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c)
+        target_sources(kova-seed-boot PRIVATE
+            bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
+            bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
+            bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c)
         target_include_directories(kova-seed-boot PRIVATE runtime/abi/include)
         target_compile_options(kova-seed-boot PRIVATE ${_keel_rt_atomic_flags})
     endif()
