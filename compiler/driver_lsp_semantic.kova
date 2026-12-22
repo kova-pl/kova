@@ -3,8 +3,10 @@
 //! Zero legacy KIR or frontend state dependency.
 package kova_stage1
 
+import driver_fmt
 import driver_lsp_query
 import driver_lsp_query_nav
+import fmt_layout
 import runtime_abi
 import kinds
 import stage1.storage.vec.{DomainVec}
@@ -328,10 +330,14 @@ fn lsp_sync_engine_documents(engine: LspQueryEngine, documents: DomainVec[LspDoc
     for doc in documents {
         let p = lsp_path_for(doc.uri)
         if p != "" {
-            paths.push(p)
-            uris.push(doc.uri)
+            let existing_uri = engine.uri_for_path(p)
+            let u = if existing_uri == doc.uri { existing_uri } else { copy_string(doc.uri) }
+            let existing_text = engine.file_text(p)
+            let t = if existing_text == doc.text { existing_text } else { copy_string(doc.text) }
+            paths.push(copy_string(p))
+            uris.push(u)
             versions.push(doc.version)
-            texts.push(doc.text)
+            texts.push(t)
         }
     }
     engine.sync_overlays(paths, uris, versions, texts)
@@ -801,7 +807,8 @@ fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: 
     if path == "" || !lsp_source_exists(path, documents) { return Ok(lsp_empty_result(method)) }
     let source = lsp_semantic_source(path, documents)
     if method == "textDocument/formatting" {
-        return Ok("[]")
+        let formatted = driver_format_source(source, fmt_format_source)?
+        return Ok(lsp_format_edits(source, formatted))
     }
 
     // Fast direct paths backed by `driver_lsp_query` (`QueryDb` Red-Green early cutoff!)
@@ -888,10 +895,179 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
     return Err(text)
 }
 
+fn lsp_format_document_in_arena(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
+        return Err(lsp_query_error(-32602, error))
+    }
+    if path == "" || !lsp_source_exists(path, documents) {
+        return Ok(lsp_empty_result("textDocument/formatting"))
+    }
+    let source = lsp_semantic_source(path, documents)
+    let formatted = driver_format_source(source, fmt_format_source)?
+    return Ok(lsp_format_edits(source, formatted))
+}
+
+fn lsp_format_document_scratch(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let output = with (mem: scratch) {
+        match lsp_format_document_in_arena(params, documents) {
+            Ok(body) => (true, DomainBytes.owned_from_str(body)),
+            Err(error) => (false, DomainBytes.owned_from_str(error)),
+        }
+    }
+    let (success, encoded) = output
+    let copy = encoded catch { return Err("cannot retain formatting result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid formatting result") }
+    if success { return Ok(text) }
+    return Err(text)
+}
+
+fn lsp_engine_needs_sync(engine: LspQueryEngine, documents: DomainVec[LspDocument]) -> bool {
+    let seen = DomainMap[String, bool].with_capacity(documents.len() + 4)
+    defer seen.destroy()
+    for doc in documents {
+        let p = lsp_path_for(doc.uri)
+        if p == "" { continue }
+        let _old = seen.insert(p, true)
+        let Some(fid) = engine.db.file_by_path.get(p) else { return true }
+        let idx = qdb_i64(fid)
+        if idx < 0 || idx >= engine.file_metas.len() { return true }
+        let fmeta = engine.file_metas.index_get(idx)
+        if !fmeta.active || !fmeta.is_open || fmeta.uri != doc.uri { return true }
+        if engine.file_text(p) != doc.text { return true }
+    }
+    let mut i: i64 = 0
+    while i < engine.file_metas.len() {
+        if engine.file_metas.index_get(i).is_open {
+            let fpath = engine.db.files.index_get(i).path
+            if !seen.contains(fpath) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lsp_warm_engine_pkg(engine: LspQueryEngine, pkg_id: u32) -> void {
+    let _ok = engine.db.query_pkg_hir(pkg_id)
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        let _st = engine.ensure_stream(rec.file_ids.index_get(fi))
+        fi += 1
+    }
+}
+
+fn lsp_warm_engine_file(engine: LspQueryEngine, path: String) -> void {
+    if path == "" { return }
+    let key = match engine.db.file_by_path.get(path) {
+        Some(fid) => engine.db.files.index_get(qdb_i64(fid)).path,
+        None => copy_string(path),
+    }
+    let Some((fid, pkg_id)) = engine.ensure_file_ready(key) else { return }
+    let _st = engine.ensure_stream(fid)
+    lsp_warm_engine_pkg(engine, pkg_id)
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        lsp_warm_engine_pkg(engine, rec.dep_pkg_ids.index_get(di))
+        di += 1
+    }
+}
+
+fn lsp_pkg_is_warm(engine: LspQueryEngine, pkg_id: u32, rev: u64) -> bool {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= engine.db.pkg_hirs.len() || idx >= engine.db.pkgs.len() { return false }
+    let he = engine.db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.meta.verified_at != rev { return false }
+    let rec = engine.db.pkgs.index_get(idx)
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        let fidx = qdb_i64(rec.file_ids.index_get(fi))
+        if fidx < 0 || fidx >= engine.file_streams.len() || fidx >= engine.db.files.len() { return false }
+        let slot = engine.file_streams.index_get(fidx)
+        let ft = engine.db.files.index_get(fidx)
+        if !slot.has_stream || slot.content_hash != ft.content_hash { return false }
+        fi += 1
+    }
+    return true
+}
+
+fn lsp_file_needs_warm(engine: LspQueryEngine, path: String) -> bool {
+    if path == "" { return false }
+    if engine.graph_dirty.len() == 0 || engine.graph_dirty.index_get(0) { return true }
+    let Some(fid) = engine.db.file_by_path.get(path) else { return true }
+    let idx = qdb_i64(fid)
+    if idx < 0 || idx >= engine.file_metas.len() { return true }
+    let fmeta = engine.file_metas.index_get(idx)
+    if !fmeta.active || fmeta.pkg_id == QDB_NONE { return true }
+    let rev = engine.db.revision()
+    if !lsp_pkg_is_warm(engine, fmeta.pkg_id, rev) { return true }
+    let rec = engine.db.pkgs.index_get(qdb_i64(fmeta.pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        if !lsp_pkg_is_warm(engine, rec.dep_pkg_ids.index_get(di), rev) { return true }
+        di += 1
+    }
+    return false
+}
+
+fn lsp_collect_warm_paths(engine: LspQueryEngine, method: String, params: String,
+                          documents: DomainVec[LspDocument]) -> DomainVec[String] {
+    let paths = DomainVec[String].with_capacity(4)
+    if method == "workspace/symbol" || method == "textDocument/references" || method == "textDocument/rename" {
+        for doc in documents {
+            let p = lsp_path_for(doc.uri)
+            if p != "" && lsp_file_needs_warm(engine, p) { paths.push(p) }
+        }
+        if method == "workspace/symbol" { return paths }
+    }
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch { return paths }
+    if path != "" && lsp_source_exists(path, documents) && lsp_file_needs_warm(engine, path) {
+        paths.push(path)
+    }
+    return paths
+}
+
 // Persistent-QueryDb entrypoint owned by `LspServer` across `didOpen`/`didChange`/`didSave`/`didClose`.
 pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String,
                                  documents: DomainVec[LspDocument]) -> Result[String, String] {
+    // Formatting does not touch `LspQueryEngine`; run in a short-lived scratch
+    // arena so formatting allocations never accumulate in `query_arena`.
+    if method == "textDocument/formatting" {
+        return lsp_format_document_scratch(params, documents)
+    }
+    let query_arena = lsp_server_ensure_query_arena(mut server)
     let engine = lsp_server_ensure_engine(mut server)
-    lsp_sync_engine_documents(engine, documents)
-    return lsp_semantic_dispatch_engine(engine, method, params, documents)
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let (needs_sync, warm_paths) = with (mem: scratch) {
+        (lsp_engine_needs_sync(engine, documents), lsp_collect_warm_paths(engine, method, params, documents))
+    }
+    if needs_sync {
+        with (mem: query_arena) { lsp_sync_engine_documents(engine, documents) }
+    }
+    if warm_paths.len() > 0 {
+        with (mem: query_arena) {
+            let mut wi: i64 = 0
+            while wi < warm_paths.len() {
+                lsp_warm_engine_file(engine, warm_paths.index_get(wi))
+                wi += 1
+            }
+        }
+    }
+    let output = with (mem: scratch) {
+        match lsp_semantic_dispatch_engine(engine, method, params, documents) {
+            Ok(body) => (true, DomainBytes.owned_from_str(body)),
+            Err(error) => (false, DomainBytes.owned_from_str(error)),
+        }
+    }
+    let (success, encoded) = output
+    let copy = encoded catch { return Err("cannot retain semantic query result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid semantic query result") }
+    lsp_server_maybe_rotate_query_arena(mut server)
+    if success { return Ok(text) }
+    return Err(text)
 }
