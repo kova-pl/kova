@@ -190,8 +190,10 @@ void kova_pal_crypto_wipe(uint8_t* bytes, size_t len) {
 
 int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
     if (!out && len) return KEEL_CRYPTO_INVALID;
+#if defined(KEEL_CSPRNG_FAULT_INJECTION) && KEEL_CSPRNG_FAULT_INJECTION
     const char* failure = getenv("KEEL_CSPRNG_FAIL_TEST");
     if (failure && strcmp(failure, "1") == 0) goto fail;
+#endif
     if (!len) return 0;
 #if defined(__APPLE__)
     arc4random_buf(out, len);
@@ -210,7 +212,9 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
 #endif
     return 0;
 
+#if (defined(KEEL_CSPRNG_FAULT_INJECTION) && KEEL_CSPRNG_FAULT_INJECTION) || !defined(__APPLE__)
 fail:
     kova_pal_crypto_wipe(out, len);
     return KEEL_CRYPTO_SYSTEM;
+#endif
 }

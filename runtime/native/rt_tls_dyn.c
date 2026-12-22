@@ -1238,6 +1238,10 @@ int64_t keel_tls_write(int64_t handle, const char* data, int64_t length, uint64_
     return tls_transfer(handle, NULL, data, length, deadline, true);
 }
 
+int64_t keel_tls_write_step(int64_t handle, const char* data, int64_t length, uint64_t deadline) {
+    return tls_transfer(handle, NULL, data, length, deadline, false);
+}
+
 int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadline) {
     return tls_transfer(handle, data, NULL, length, deadline, true);
 }
@@ -1292,4 +1296,10 @@ int32_t keel_tls_close(int64_t handle, uint64_t deadline) {
 
 int32_t keel_tls_close_graceful(int64_t handle, uint64_t deadline) {
     return tls_close(handle, deadline, true);
+}
+
+void* kova_http_send_state_cell(void);
+void* kova_http_send_state_cell(void) {
+    static _Atomic uintptr_t cell;
+    return &cell;
 }
