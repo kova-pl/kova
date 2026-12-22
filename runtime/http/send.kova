@@ -1,20 +1,171 @@
+//! verify_cmd: cmake --build /tmp/build-fix-647 --target kova_rt_http_tls_tests && ctest --test-dir /tmp/build-fix-647 -R '^kova_rt_http_tls_tests$' --output-on-failure
 package rt.http.send
 
-import rt.http.pool.{http_read, http_write}
+import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_load_usize}
+import rt.http.pool.{http_read, http_write, http_gate_lock, http_gate_unlock}
 import rt.http.scan.{SOCKET_INTERRUPTED, SOCKET_PENDING, tls_status}
-import rt.http.shutdown.{HTTP_IO_FAILED, WAIT_OK, WRITE_READY, deadline_after, wait_socket,
-                        readiness_error, cancellation_error, keel_cancel_current, keel_cancel_is_canceled}
+import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, WAIT_OK, READ_READY, WRITE_READY,
+                        deadline_after, wait_socket, readiness_error, cancellation_error,
+                        keel_monotonic_now_ns, keel_cancel_current, keel_cancel_is_canceled}
 import rt.http.wire.{Wire, wire_lookup}
+import rt.mem.allocation.{calloc, free, realloc}
 
 extern "C" fn keel_tls_write(tls: i64, data: usize, size: i64, deadline: u64) -> i64
+extern "C" fn keel_tls_write_step(tls: i64, data: usize, size: i64, deadline: u64) -> i64
 extern "C" fn kova_pal_http_sendv(fd: i64, head: usize, head_len: i32, body: usize, body_len: i32) -> i64
+extern "C" fn kova_http_send_state_cell() -> usize
 
 const MAX_SPAN: i64 = 2147483647
-// Keep each blocking TLS write below one record. Darwin can report a 32 KiB
-// socket send buffer as writable while it cannot accept another full record
-// plus framing, which otherwise holds one call inside WANT_WRITE retries until
-// the idle deadline expires.
+// Keep each blocking TLS write below one record so writable socket state does
+// not trap a call in record framing retries until the idle deadline expires.
 const TLS_SPAN: i64 = 8192
+const TLS_WANT_READ: i64 = -8
+const TLS_WANT_WRITE: i64 = -9
+const SEND_STATE_META_OFFSET: usize = 8
+
+@repr(.c)
+struct SendStateEntry {
+    handle: i64,
+    last_sent: i64,
+    deadline: u64,
+}
+
+@repr(.c)
+struct SendStateMeta {
+    len: usize,
+    cap: usize,
+    entries: usize,
+}
+
+fn send_state_table() -> usize {
+    let cell = unsafe { kova_http_send_state_cell() }
+    let existing = atomic_load_usize(cell, .Acquire)
+    if existing != 0 { return existing }
+    let base = unsafe { calloc(1, SEND_STATE_META_OFFSET + builtin.lossy_to[usize](sizeof[SendStateMeta]())) }
+    if base == 0 { return 0 }
+    if atomic_cmpxchg_usize_raw(cell, 0, base, 0) { return base }
+    unsafe { free(base) }
+    return atomic_load_usize(cell, .Acquire)
+}
+
+fn send_state_clear(handle: i64) {
+    if handle <= 0 { return }
+    let cell = unsafe { kova_http_send_state_cell() }
+    let table = atomic_load_usize(cell, .Acquire)
+    if table == 0 { return }
+    let entry_size = builtin.lossy_to[usize](sizeof[SendStateEntry]())
+    http_gate_lock(table)
+    let mut meta = http_read[SendStateMeta](table + SEND_STATE_META_OFFSET)
+    let mut i: usize = 0
+    while i < meta.len {
+        let addr = meta.entries + i * entry_size
+        let entry = http_read[SendStateEntry](addr)
+        if entry.handle == handle {
+            meta.len -= 1
+            if i < meta.len {
+                let last = http_read[SendStateEntry](meta.entries + meta.len * entry_size)
+                http_write[SendStateEntry](addr, last)
+            }
+            http_write[SendStateMeta](table + SEND_STATE_META_OFFSET, meta)
+            break
+        }
+        i += 1
+    }
+    http_gate_unlock(table)
+}
+
+fn send_state_lookup(handle: i64, sent: i64) -> u64 {
+    if handle <= 0 { return 0 }
+    let cell = unsafe { kova_http_send_state_cell() }
+    let table = atomic_load_usize(cell, .Acquire)
+    if table == 0 { return 0 }
+    let entry_size = builtin.lossy_to[usize](sizeof[SendStateEntry]())
+    let mut found_deadline: u64 = 0
+    http_gate_lock(table)
+    let mut meta = http_read[SendStateMeta](table + SEND_STATE_META_OFFSET)
+    let mut i: usize = 0
+    while i < meta.len {
+        let addr = meta.entries + i * entry_size
+        let entry = http_read[SendStateEntry](addr)
+        if entry.handle == handle {
+            if entry.last_sent == sent {
+                found_deadline = entry.deadline
+            } else {
+                meta.len -= 1
+                if i < meta.len {
+                    let last = http_read[SendStateEntry](meta.entries + meta.len * entry_size)
+                    http_write[SendStateEntry](addr, last)
+                }
+                http_write[SendStateMeta](table + SEND_STATE_META_OFFSET, meta)
+            }
+            break
+        }
+        i += 1
+    }
+    http_gate_unlock(table)
+    return found_deadline
+}
+
+fn send_state_store(handle: i64, sent: i64, deadline: u64) -> bool {
+    if handle <= 0 { return false }
+    if deadline == 0 {
+        send_state_clear(handle)
+        return true
+    }
+    let table = send_state_table()
+    if table == 0 { return false }
+    let entry_size = builtin.lossy_to[usize](sizeof[SendStateEntry]())
+    http_gate_lock(table)
+    let mut meta = http_read[SendStateMeta](table + SEND_STATE_META_OFFSET)
+    let mut i: usize = 0
+    while i < meta.len {
+        let addr = meta.entries + i * entry_size
+        let entry = http_read[SendStateEntry](addr)
+        if entry.handle == handle {
+            http_write[SendStateEntry](addr, SendStateEntry { handle: handle, last_sent: sent, deadline: deadline })
+            http_gate_unlock(table)
+            return true
+        }
+        i += 1
+    }
+    if meta.len == meta.cap {
+        let mut j: usize = 0
+        while j < meta.len {
+            let addr = meta.entries + j * entry_size
+            let entry = http_read[SendStateEntry](addr)
+            if wire_lookup(entry.handle) == 0 {
+                meta.len -= 1
+                if j < meta.len {
+                    let last = http_read[SendStateEntry](meta.entries + meta.len * entry_size)
+                    http_write[SendStateEntry](addr, last)
+                }
+            } else {
+                j += 1
+            }
+        }
+    }
+    if meta.len == meta.cap {
+        let new_cap: usize = if meta.cap == 0 { 16 } else { meta.cap * 2 }
+        let next = if meta.entries == 0 {
+            unsafe { calloc(new_cap, entry_size) }
+        } else {
+            unsafe { realloc(meta.entries, new_cap * entry_size) }
+        }
+        if next == 0 {
+            http_write[SendStateMeta](table + SEND_STATE_META_OFFSET, meta)
+            http_gate_unlock(table)
+            return false
+        }
+        meta.entries = next
+        meta.cap = new_cap
+    }
+    http_write[SendStateEntry](meta.entries + meta.len * entry_size,
+        SendStateEntry { handle: handle, last_sent: sent, deadline: deadline })
+    meta.len += 1
+    http_write[SendStateMeta](table + SEND_STATE_META_OFFSET, meta)
+    http_gate_unlock(table)
+    return true
+}
 
 fn send_tls_span(state: Wire, bytes: usize, length: i64) -> i64 {
     let mut deadline = deadline_after(state.idle_ns)
@@ -33,6 +184,7 @@ fn send_tls_span(state: Wire, bytes: usize, length: i64) -> i64 {
 }
 
 pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, body_size: i64) -> i64 {
+    send_state_clear(handle)
     let wire = wire_lookup(handle)
     if wire == 0 || head_size < 0 || body_size < 0 || (head_size != 0 && head == 0) ||
        (body_size != 0 && body == 0) || head_size > 9223372036854775807 - body_size {
@@ -79,28 +231,89 @@ pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, bo
 
 // Non-blocking step hook for stackless HTTP wire send.
 // Returns: >= 0 total sent (done), -2 need wait on (*out_fd, *out_events, *out_deadline), < -2 HTTP error.
+// Callers preserve *sent_inout across re-entries; out_fd, out_events, and out_deadline are write-only outputs.
 @export("kova_http_step_send_parts")
 pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usize, body_size: i64,
                             sent_inout: usize, out_fd: usize, out_events: usize, out_deadline: usize) -> i64 {
     let wire = wire_lookup(handle)
     if wire == 0 || head_size < 0 || body_size < 0 || (head_size != 0 && head == 0) ||
        (body_size != 0 && body == 0) || head_size > 9223372036854775807 - body_size {
+        send_state_clear(handle)
         return HTTP_IO_FAILED as i64
     }
     let state = http_read[Wire](wire)
-    if state.fd < 0 { return HTTP_IO_FAILED as i64 }
-    if state.tls != 0 {
-        let first = send_tls_span(state, head, head_size)
-        if first < 0 { return first }
-        let second = send_tls_span(state, body, body_size)
-        return if second < 0 { second } else { first + second }
+    if state.fd < 0 {
+        send_state_clear(handle)
+        return HTTP_IO_FAILED as i64
     }
-    let cancel = unsafe { keel_cancel_current() }
     let total = head_size + body_size
+    if total > 0 && sent_inout == 0 {
+        send_state_clear(handle)
+        return HTTP_IO_FAILED as i64
+    }
     let mut sent: i64 = if sent_inout != 0 { http_read[i64](sent_inout) } else { 0 }
-    let mut deadline = deadline_after(state.idle_ns)
+    if sent < 0 || sent > total {
+        send_state_clear(handle)
+        return HTTP_IO_FAILED as i64
+    }
+    let mut deadline: u64 = 0
+    if state.idle_ns == 0 {
+        send_state_clear(handle)
+    } else {
+        deadline = send_state_lookup(handle, sent)
+        if deadline == 0 {
+            deadline = deadline_after(state.idle_ns)
+        }
+    }
+
+    if state.tls != 0 {
+        while sent < total {
+            let ptr: usize = if sent < head_size { head + builtin.lossy_to[usize](sent) }
+                             else { body + builtin.lossy_to[usize](sent - head_size) }
+            let len: i64 = if sent < head_size { head_size - sent } else { total - sent }
+            let raw = unsafe { keel_tls_write_step(state.tls, ptr, len, deadline) }
+            if raw > 0 {
+                sent += raw
+                if sent < total {
+                    deadline = deadline_after(state.idle_ns)
+                }
+                continue
+            }
+            if raw == TLS_WANT_READ || raw == TLS_WANT_WRITE {
+                let events: u32 = if raw == TLS_WANT_READ { READ_READY } else { WRITE_READY }
+                if !send_state_store(handle, sent, deadline) {
+                    send_state_clear(handle)
+                    if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+                    return HTTP_IO_FAILED as i64
+                }
+                if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+                if out_fd != 0 { http_write[i64](out_fd, state.fd) }
+                if out_events != 0 { http_write[u32](out_events, events) }
+                if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
+                return SOCKET_PENDING
+            }
+            send_state_clear(handle)
+            if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+            let status = tls_status(raw)
+            return if status == 0 { HTTP_IO_FAILED as i64 } else { status }
+        }
+        send_state_clear(handle)
+        if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+        return sent
+    }
+
+    let cancel = unsafe { keel_cancel_current() }
     while sent < total {
-        if unsafe { keel_cancel_is_canceled(cancel) } { return cancellation_error() as i64 }
+        if unsafe { keel_cancel_is_canceled(cancel) } {
+            send_state_clear(handle)
+            if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+            return cancellation_error() as i64
+        }
+        if deadline != 0 && unsafe { keel_monotonic_now_ns() } >= deadline {
+            send_state_clear(handle)
+            if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+            return HTTP_TIMED_OUT as i64
+        }
         let first = if sent < head_size { sent } else { head_size }
         let second = sent - first
         let head_left = head_size - first
@@ -112,17 +325,29 @@ pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usiz
             body + builtin.lossy_to[usize](second), builtin.lossy_to[i32](body_part)) }
         if count > 0 {
             sent += count
-            deadline = deadline_after(state.idle_ns)
+            if sent < total {
+                deadline = deadline_after(state.idle_ns)
+            }
             continue
         }
         if count == SOCKET_INTERRUPTED { continue }
-        if count != SOCKET_PENDING { return HTTP_IO_FAILED as i64 }
+        if count != SOCKET_PENDING {
+            send_state_clear(handle)
+            if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+            return HTTP_IO_FAILED as i64
+        }
+        if !send_state_store(handle, sent, deadline) {
+            send_state_clear(handle)
+            if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+            return HTTP_IO_FAILED as i64
+        }
         if sent_inout != 0 { http_write[i64](sent_inout, sent) }
         if out_fd != 0 { http_write[i64](out_fd, state.fd) }
         if out_events != 0 { http_write[u32](out_events, WRITE_READY) }
         if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
         return SOCKET_PENDING
     }
+    send_state_clear(handle)
     if sent_inout != 0 { http_write[i64](sent_inout, sent) }
     return sent
 }

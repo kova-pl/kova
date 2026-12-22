@@ -7,6 +7,13 @@ import sys
 import tempfile
 
 
+ALLOC_CALL_PATTERN = re.compile(
+    r"call [^\n]*@(?:(?:\"[^\"]*(?:try_with_capacity|buffer_destroy)[^\"]*\")|"
+    r"(?:keel_arena_alloc|keel_alloc|keel_realloc|keel_calloc|"
+    r"keel_fn_buffer_destroy|malloc|calloc|realloc))\("
+)
+
+
 def run(command, log):
     with log.open("w") as output:
         result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT)
@@ -31,12 +38,20 @@ def main():
             "--emit-llvm", "--emit-obj", "-o", str(directory / "caller.o"),
         ], directory / "kova.log")
         dead_buffer = ir_function(ir, "keel_fn_wipe_dead_buffer")
+        zeroize_fn = ir_function(ir, "keel_fn_zeroize")
         runtime_call = r"call void @keel_rt_crypto_zeroize\("
         if not re.search(runtime_call, dead_buffer):
             if not re.search(r"call void @keel_fn_zeroize\(", dead_buffer):
                 raise SystemExit("optimized Kova IR lost the wipe of the dead buffer")
-            if not re.search(runtime_call, ir_function(ir, "keel_fn_zeroize")):
+            if not re.search(runtime_call, zeroize_fn):
                 raise SystemExit("optimized Kova zeroize lost the runtime call")
+        if zeroize_fn:
+            if not re.search(runtime_call, zeroize_fn):
+                raise SystemExit("optimized Kova zeroize lost the runtime call")
+            if ALLOC_CALL_PATTERN.search(zeroize_fn):
+                raise SystemExit("optimized Kova zeroize still performs dynamic allocation")
+        if re.search(r"try_with_capacity|buffer_destroy", dead_buffer):
+            raise SystemExit("optimized Kova wipe_dead_buffer still contains zeroize heap adapter calls")
         for triple in ([], ["--target=wasm32-unknown-unknown"], ["--target=wasm32-unknown-wasip2"]):
             c_ir = run([
                 clang, *triple, "-std=c11", "-O3", "-ffreestanding", "-fno-builtin",

@@ -34,14 +34,14 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
-    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DEREF, CBPIR_OP_DIV,
     CBPIR_OP_EQ, CBPIR_OP_EXTRACT, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
     CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SPAWN_CLOSURE,
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
     CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
-    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
     CBPIR_ORD_RELEASE, CBPIR_ORD_SEQ_CST,
     CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR,
@@ -50,7 +50,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
-    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
     CBPIR_WRAP_SOME,
@@ -59,7 +59,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
 
 // Token operator constants matching `compiler/kinds.kova` (zero dependency on kova_stage1 internals).
 pub const H2C_TOK_EQEQ: i64 = 11
@@ -111,7 +111,6 @@ pub struct H2cCtx {
     pub fn_by_name: DomainMap[String, u32],
     pub trait_type_map: DomainMap[String, u32],
     pub vtable_by_key: DomainMap[String, u32],
-    pub vtable_by_trait: DomainMap[String, u32],
     pub global_map: DomainVec[u32],
     pub closure_body_exprs: DomainMap[i64, u32],
     pub sl_thunk_cache: DomainMap[i64, u32],
@@ -641,8 +640,38 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                 pi += 1
             }
         } else if row.kind == HIR_TY_DYN {
-            if let Some(tr_tid) = ctx.trait_type_map.get(name_str) {
-                second = tr_tid
+            let mut resolved_tr_tid = CBPIR_NONE
+            if row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.traits.len() {
+                let tr_def_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(hir_i64(row.def_id)).name_sym)
+                if let Some(tr_tid) = ctx.trait_type_map.get(tr_def_name) {
+                    resolved_tr_tid = tr_tid
+                }
+            }
+            if resolved_tr_tid == CBPIR_NONE {
+                if let Some(tr_tid) = ctx.trait_type_map.get(name_str) {
+                    resolved_tr_tid = tr_tid
+                }
+            }
+            if resolved_tr_tid == CBPIR_NONE && name_str != "" {
+                let mut match_count: i64 = 0
+                let mut suffix_tid = CBPIR_NONE
+                let mut tri: i64 = 0
+                while tri < ctx.hir.traits.len() {
+                    let tr_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(tri).name_sym)
+                    if tr_name != "" && (ends_with(name_str, "." + tr_name) || ends_with(tr_name, "." + name_str)) {
+                        if let Some(tr_tid) = ctx.trait_type_map.get(tr_name) {
+                            suffix_tid = tr_tid
+                            match_count += 1
+                        }
+                    }
+                    tri += 1
+                }
+                if match_count == 1 {
+                    resolved_tr_tid = suffix_tid
+                }
+            }
+            if resolved_tr_tid != CBPIR_NONE {
+                second = resolved_tr_tid
             }
         } else if row.kind == HIR_TY_PARAM || row.kind == HIR_TY_FIELD_PROJ {
             // Erase generic witness / zero-cost Field[Root, Leaf] witness to u64.
@@ -838,6 +867,27 @@ pub fn h2c_resolve_struct_field_idx(ctx: H2cCtx, recv_cb_ty: u32, fname: String)
     return CBPIR_NONE
 }
 
+pub fn h2c_trait_method_is_no_suspend(ctx: H2cCtx, tr_tid: u32, method_idx: i64) -> bool {
+    if tr_tid == CBPIR_NONE || h2c_i64(tr_tid) >= ctx.pool.types.len() || method_idx < 0 {
+        return false
+    }
+    let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
+    if tr_row.kind != CBPIR_TY_TRAIT || method_idx >= h2c_i64(tr_row.extra_len) {
+        return false
+    }
+    let v_idx = h2c_i64(tr_row.extra_start) + method_idx
+    if v_idx < ctx.pool.variants.len() {
+        let v = ctx.pool.variants.index_get(v_idx)
+        if v.params_len > 0 && h2c_i64(v.params_start) < ctx.pool.fields.len() {
+            return (ctx.pool.fields.index_get(h2c_i64(v.params_start)).flags & H2C_FIELDF_TRAIT_NO_SUSPEND) != 0
+        }
+    }
+    if method_idx < 16 {
+        return (tr_row.tag_bits & builtin.truncate[u16](1 << builtin.bitcast[u64](method_idx))) != 0
+    }
+    return false
+}
+
 pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, src_cb_ty: u32,
                         dst_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     if dst_cb_ty == CBPIR_NONE || h2c_i64(dst_cb_ty) >= ctx.pool.types.len() {
@@ -845,34 +895,106 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
     }
     let dst_row = ctx.pool.types.index_get(h2c_i64(dst_cb_ty))
     if dst_row.kind != CBPIR_TY_DYN { return Ok((val_id, pb)) }
-    if src_cb_ty != CBPIR_NONE && h2c_i64(src_cb_ty) < ctx.pool.types.len() {
-        if ctx.pool.types.index_get(h2c_i64(src_cb_ty)).kind == CBPIR_TY_DYN {
+    if val_id != CBPIR_NONE && h2c_i64(val_id) < pb.insts.len() {
+        let val_ins = pb.insts.index_get(h2c_i64(val_id))
+        if val_ins.opcode == CBPIR_OP_UNREACHABLE {
             return Ok((val_id, pb))
         }
-    }
-    let mut vt_gid = CBPIR_NONE
-    // Match by trait name + concrete type id from HIR trait_type_map/vtable_by_key.
-    let mut ti: i64 = 0
-    while ti < ctx.hir.traits.len() {
-        let tr_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(ti).name_sym)
-        if let Some(tr_tid) = ctx.trait_type_map.get(tr_name) {
-            if tr_tid == dst_row.second {
-                let vkey = tr_name + "$" + hir_fmt_u32(src_cb_ty)
-                if let Some(g) = ctx.vtable_by_key.get(vkey) {
-                    vt_gid = g
-                } else if let Some(g2) = ctx.vtable_by_trait.get(tr_name) {
-                    vt_gid = g2
+        if val_ins.type_id != CBPIR_NONE && h2c_i64(val_ins.type_id) < ctx.pool.types.len() {
+            let vrow = ctx.pool.types.index_get(h2c_i64(val_ins.type_id))
+            if vrow.kind == CBPIR_TY_DYN {
+                if dst_row.second != CBPIR_NONE && vrow.second == dst_row.second {
+                    return Ok((val_id, pb))
                 }
-                break
+                return Err("hir_to_cbpir: dyn trait mismatch in coercion from trait type id " +
+                    hir_fmt_u32(vrow.second) + " to " + hir_fmt_u32(dst_row.second))
             }
         }
-        ti += 1
     }
-    if vt_gid == CBPIR_NONE {
+    if src_cb_ty == CBPIR_NONE || h2c_i64(src_cb_ty) >= ctx.pool.types.len() {
         return Ok((val_id, pb))
     }
+    let src_row0 = ctx.pool.types.index_get(h2c_i64(src_cb_ty))
+    if src_row0.kind == CBPIR_TY_DYN {
+        if dst_row.second != CBPIR_NONE && src_row0.second == dst_row.second {
+            return Ok((val_id, pb))
+        }
+        return Err("hir_to_cbpir: dyn trait mismatch in coercion from trait type id " +
+            hir_fmt_u32(src_row0.second) + " to " + hir_fmt_u32(dst_row.second))
+    }
+    if src_row0.kind == CBPIR_TY_UNKNOWN || src_row0.kind == CBPIR_TY_VOID {
+        return Ok((val_id, pb))
+    }
+    if dst_row.second == CBPIR_NONE {
+        return Err("hir_to_cbpir: unresolved trait type for dyn coercion from type id " +
+            hir_fmt_u32(src_cb_ty))
+    }
+
+    // O(1) exact vtable lookup keyed by `<tr_tid>$<concrete_cb_tid>`.
+    // Try raw `src_cb_ty` first (preserves impls on `ref T` itself), then peel `CBPIR_TY_REF`
+    // layers while emitting `CBPIR_OP_DEREF` so `CBPIR_OP_MAKE_DYN` always receives a value or
+    // single-layer `ref T` (`*T`), and `ref (dyn Trait)` is dereferenced to a fat pointer.
+    let tr_prefix = hir_fmt_u32(dst_row.second) + "$"
+    let mut cur_val = val_id
+    let mut cur_ty = src_cb_ty
+    let mut lookup_cb_ty = src_cb_ty
+    let mut vt_gid = CBPIR_NONE
+    if let Some(g) = ctx.vtable_by_key.get(tr_prefix + hir_fmt_u32(cur_ty)) {
+        vt_gid = g
+    }
+    let mut ref_depth: i64 = 0
+    while vt_gid == CBPIR_NONE && cur_ty != CBPIR_NONE && h2c_i64(cur_ty) < ctx.pool.types.len() && ref_depth < 8 {
+        let srow = ctx.pool.types.index_get(h2c_i64(cur_ty))
+        if srow.kind != CBPIR_TY_REF || srow.first == CBPIR_NONE || h2c_i64(srow.first) >= ctx.pool.types.len() {
+            break
+        }
+        let inner_ty = srow.first
+        let inner_row = ctx.pool.types.index_get(h2c_i64(inner_ty))
+        if inner_row.kind == CBPIR_TY_DYN {
+            if inner_row.second != dst_row.second {
+                return Err("hir_to_cbpir: dyn trait mismatch in ref coercion from trait type id " +
+                    hir_fmt_u32(inner_row.second) + " to " + hir_fmt_u32(dst_row.second))
+            }
+            let deref_dyn = pb.emit_val(CBPIR_OP_DEREF, 0, inner_ty, cur_val, 0, 0, span)
+            return Ok((deref_dyn, pb))
+        }
+        if inner_row.kind == CBPIR_TY_UNKNOWN || inner_row.kind == CBPIR_TY_VOID {
+            return Ok((val_id, pb))
+        }
+        lookup_cb_ty = inner_ty
+        if let Some(g) = ctx.vtable_by_key.get(tr_prefix + hir_fmt_u32(inner_ty)) {
+            vt_gid = g
+            break
+        }
+        if inner_row.kind == CBPIR_TY_REF {
+            cur_val = pb.emit_val(CBPIR_OP_DEREF, 0, inner_ty, cur_val, 0, 0, span)
+            cur_ty = inner_ty
+            ref_depth += 1
+        } else {
+            break
+        }
+    }
+    if vt_gid == CBPIR_NONE {
+        let mut matched_trait_name = ""
+        let mut ti: i64 = 0
+        while ti < ctx.hir.traits.len() {
+            let tr_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(ti).name_sym)
+            if let Some(tr_tid) = ctx.trait_type_map.get(tr_name) {
+                if tr_tid == dst_row.second {
+                    matched_trait_name = tr_name
+                    break
+                }
+            }
+            ti += 1
+        }
+        if matched_trait_name == "" {
+            matched_trait_name = "#" + hir_fmt_u32(dst_row.second)
+        }
+        return Err("hir_to_cbpir: missing vtable for trait `" + matched_trait_name +
+            "` and concrete type id " + hir_fmt_u32(lookup_cb_ty))
+    }
     pb.pinned = true
-    let dyn_id = pb.emit_val(CBPIR_OP_MAKE_DYN, 0, dst_cb_ty, val_id, vt_gid, src_cb_ty, span)
+    let dyn_id = pb.emit_val(CBPIR_OP_MAKE_DYN, 0, dst_cb_ty, cur_val, vt_gid, cur_ty, span)
     return Ok((dyn_id, pb))
 }
 

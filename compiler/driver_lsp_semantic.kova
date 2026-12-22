@@ -3,8 +3,10 @@
 //! Zero legacy KIR or frontend state dependency.
 package kova_stage1
 
+import driver_fmt
 import driver_lsp_query
 import driver_lsp_query_nav
+import fmt_layout
 import runtime_abi
 import kinds
 import stage1.storage.vec.{DomainVec}
@@ -45,11 +47,11 @@ impl LspScanPieces {
 }
 
 fn lsp_scan_is_open(kind: i64) -> bool {
-    return kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE
+    return kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE || kind == TOK_TEMPLATE_HOLE
 }
 
 fn lsp_scan_is_close(kind: i64) -> bool {
-    return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE
+    return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE || kind == TOK_TEMPLATE_HOLE_END
 }
 
 fn lsp_scan_is_operator(kind: i64) -> bool {
@@ -65,6 +67,234 @@ fn lsp_scan_is_operator(kind: i64) -> bool {
         kind == BYTE_CARET || kind == BYTE_LT || kind == BYTE_GT || kind == BYTE_QUESTION
 }
 
+const LSP_SCAN_MAX_TEMPLATE_DEPTH: i64 = 32
+
+fn lsp_scan_is_template_tag(word: String) -> bool {
+    return str_eq(word, "f") || str_eq(word, "sql") || str_eq(word, "cmd") || str_eq(word, "log")
+}
+
+fn lsp_scan_template_hole(out: LspScanPieces, source: String, n: i64, start: i64, template_depth: i64) -> i64 {
+    let mut i = start
+    let mut brace_depth: i64 = 0
+    let mut delim_depth: i64 = 0
+    while i < n {
+        let ch = byte_at(source, i)
+        if ch == 10 || ch == 13 { break }
+        if ch == 32 || ch == 9 || ch == 12 || ch == 11 {
+            i += 1
+            continue
+        }
+        if brace_depth == 0 && ch == 125 {
+            out.push(TOK_TEMPLATE_HOLE_END, i, 1)
+            return i + 1
+        }
+        if brace_depth == 0 && delim_depth == 0 && ch == 58 && (i + 1 >= n || byte_at(source, i + 1) != 58) {
+            i += 1
+            while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 &&
+                byte_at(source, i) != 125 && byte_at(source, i) != 34 {
+                i += 1
+            }
+            if i < n && byte_at(source, i) == 125 {
+                out.push(TOK_TEMPLATE_HOLE_END, i, 1)
+                return i + 1
+            }
+            break
+        }
+        if ch == 123 {
+            brace_depth += 1
+            out.push(TOK_LBRACE, i, 1)
+            i += 1
+            continue
+        }
+        if ch == 125 {
+            brace_depth -= 1
+            out.push(TOK_RBRACE, i, 1)
+            i += 1
+            continue
+        }
+        if ch == 40 || ch == 91 { delim_depth += 1 }
+        else if (ch == 41 || ch == 93) && delim_depth > 0 { delim_depth -= 1 }
+        let next_i = lsp_scan_token(out, source, n, i, template_depth)
+        i = if next_i > i { next_i } else { i + 1 }
+    }
+    return i
+}
+
+fn lsp_scan_template(out: LspScanPieces, source: String, n: i64, prefix_start: i64, quote_pos: i64, template_depth: i64) -> i64 {
+    if template_depth > LSP_SCAN_MAX_TEMPLATE_DEPTH {
+        let mut skip = quote_pos + 1
+        while skip < n && byte_at(source, skip) != 10 && byte_at(source, skip) != 13 { skip += 1 }
+        out.push(TOK_TEMPLATE_START, prefix_start, skip - prefix_start)
+        return skip
+    }
+    let mut seg_start = prefix_start
+    let mut first_seg = true
+    let mut i = quote_pos + 1
+    while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
+        let b = byte_at(source, i)
+        if b == 34 {
+            i += 1
+            out.push(if first_seg { TOK_TEMPLATE_START } else { TOK_TEMPLATE_END }, seg_start, i - seg_start)
+            return i
+        }
+        if b == 92 {
+            if i + 1 < n && byte_at(source, i + 1) != 10 && byte_at(source, i + 1) != 13 {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if (b == 123 || b == 125) && i + 1 < n && byte_at(source, i + 1) == b {
+            i += 2
+            continue
+        }
+        if b == 123 {
+            if i > seg_start {
+                out.push(if first_seg { TOK_TEMPLATE_START } else { TOK_TEMPLATE_TEXT }, seg_start, i - seg_start)
+            }
+            first_seg = false
+            out.push(TOK_TEMPLATE_HOLE, i, 1)
+            i = lsp_scan_template_hole(out, source, n, i + 1, template_depth)
+            seg_start = i
+            continue
+        }
+        i += 1
+    }
+    if i > seg_start {
+        out.push(if first_seg { TOK_TEMPLATE_START } else { TOK_TEMPLATE_TEXT }, seg_start, i - seg_start)
+    }
+    return i
+}
+
+fn lsp_scan_token(out: LspScanPieces, source: String, n: i64, start: i64, template_depth: i64) -> i64 {
+    let mut i = start
+    let ch = byte_at(source, i)
+    // Comments
+    if ch == 47 && i + 1 < n {
+        let nxt = byte_at(source, i + 1)
+        if nxt == 47 {
+            i += 2
+            while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 { i += 1 }
+            out.push(TOK_COMMENT, start, i - start)
+            return i
+        }
+        if nxt == 42 {
+            let mut depth: i64 = 1
+            i += 2
+            while i < n && depth > 0 {
+                let b = byte_at(source, i)
+                if b == 47 && i + 1 < n && byte_at(source, i + 1) == 42 {
+                    depth += 1
+                    i += 2
+                } else if b == 42 && i + 1 < n && byte_at(source, i + 1) == 47 {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            out.push(TOK_COMMENT, start, i - start)
+            return i
+        }
+    }
+    // Strings & Chars
+    if ch == 34 || ch == 39 {
+        let quote = ch
+        i += 1
+        while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
+            let b = byte_at(source, i)
+            if b == 92 && i + 1 < n && byte_at(source, i + 1) != 10 && byte_at(source, i + 1) != 13 {
+                i += 2
+                continue
+            }
+            i += 1
+            if b == quote { break }
+        }
+        out.push(if quote == 34 { TOK_STR } else { TOK_CHAR }, start, i - start)
+        return i
+    }
+    // Numbers
+    if ch >= 48 && ch <= 57 {
+        let mut is_float = false
+        i += 1
+        while i < n {
+            let b = byte_at(source, i)
+            if lsp_sem_is_alnum(b) { i += 1 }
+            else if b == 46 && i + 1 < n && byte_at(source, i + 1) >= 48 && byte_at(source, i + 1) <= 57 {
+                is_float = true
+                i += 1
+            } else { break }
+        }
+        out.push(if is_float { TOK_FLOAT } else { TOK_INT }, start, i - start)
+        return i
+    }
+    // Identifiers & Keywords (and f"..." template strings)
+    if lsp_sem_is_alpha(ch) {
+        i += 1
+        while i < n && lsp_sem_is_alnum(byte_at(source, i)) { i += 1 }
+        let word = byte_slice(source, start, i)
+        if i < n && byte_at(source, i) == 34 && lsp_scan_is_template_tag(word) {
+            return lsp_scan_template(out, source, n, start, i, template_depth + 1)
+        }
+        if lsp_sem_is_keyword(word) {
+            out.push(TOK_KW_PACKAGE, start, i - start)
+        } else {
+            out.push(TOK_IDENT, start, i - start)
+        }
+        return i
+    }
+    // Multi-char operators
+    let nxt = if i + 1 < n { byte_at(source, i + 1) } else { -1 }
+    let third = if i + 2 < n { byte_at(source, i + 2) } else { -1 }
+    if ch == 60 && nxt == 60 && third == 61 { out.push(TOK_SHL_EQ, i, 3); return i + 3 }
+    if ch == 62 && nxt == 62 && third == 61 { out.push(TOK_SHR_EQ, i, 3); return i + 3 }
+    if ch == 45 && nxt == 62 { out.push(TOK_ARROW, i, 2); return i + 2 }
+    if ch == 61 && nxt == 62 { out.push(TOK_FAT_ARROW, i, 2); return i + 2 }
+    if ch == 61 && nxt == 61 { out.push(TOK_EQEQ, i, 2); return i + 2 }
+    if ch == 33 && nxt == 61 { out.push(TOK_NE, i, 2); return i + 2 }
+    if ch == 60 && nxt == 61 { out.push(TOK_LE, i, 2); return i + 2 }
+    if ch == 62 && nxt == 61 { out.push(TOK_GE, i, 2); return i + 2 }
+    if ch == 38 && nxt == 38 { out.push(TOK_ANDAND, i, 2); return i + 2 }
+    if ch == 124 && nxt == 124 { out.push(TOK_OROR, i, 2); return i + 2 }
+    if ch == 43 && nxt == 43 { out.push(TOK_CONCAT, i, 2); return i + 2 }
+    if ch == 43 && nxt == 61 { out.push(TOK_PLUS_EQ, i, 2); return i + 2 }
+    if ch == 45 && nxt == 61 { out.push(TOK_MINUS_EQ, i, 2); return i + 2 }
+    if ch == 42 && nxt == 61 { out.push(TOK_MUL_EQ, i, 2); return i + 2 }
+    if ch == 47 && nxt == 61 { out.push(TOK_DIV_EQ, i, 2); return i + 2 }
+    if ch == 37 && nxt == 61 { out.push(TOK_MOD_EQ, i, 2); return i + 2 }
+    if ch == 38 && nxt == 61 { out.push(TOK_AND_EQ, i, 2); return i + 2 }
+    if ch == 124 && nxt == 61 { out.push(TOK_OR_EQ, i, 2); return i + 2 }
+    if ch == 94 && nxt == 61 { out.push(TOK_XOR_EQ, i, 2); return i + 2 }
+    if ch == 60 && nxt == 60 { out.push(TOK_SHL, i, 2); return i + 2 }
+    if ch == 62 && nxt == 62 { out.push(TOK_SHR, i, 2); return i + 2 }
+    if ch == 46 && nxt == 46 { out.push(TOK_DOTDOT, i, 2); return i + 2 }
+    if ch == 63 && nxt == 46 { out.push(TOK_QUESTION_DOT, i, 2); return i + 2 }
+    if ch == 63 && nxt == 63 { out.push(TOK_QUESTION_QUESTION, i, 2); return i + 2 }
+    if ch == 58 && nxt == 58 { out.push(TOK_COLON_COLON, i, 2); return i + 2 }
+    // Single-char tokens
+    let kind: i64 = if ch == 40 { TOK_LPAREN }
+        else if ch == 41 { TOK_RPAREN }
+        else if ch == 91 { TOK_LBRACKET }
+        else if ch == 93 { TOK_RBRACKET }
+        else if ch == 123 { TOK_LBRACE }
+        else if ch == 125 { TOK_RBRACE }
+        else if ch == 44 { TOK_COMMA }
+        else if ch == 46 { TOK_DOT }
+        else if ch == 59 { TOK_SEMI }
+        else if ch == 58 { TOK_COLON }
+        else if ch == 64 { TOK_AT }
+        else if ch == 61 { TOK_EQ }
+        else if ch == 43 { TOK_PLUS }
+        else if ch == 45 { TOK_MINUS }
+        else if ch == 42 { TOK_STAR }
+        else if ch == 38 { TOK_AMP }
+        else if ch == 124 { TOK_PIPE }
+        else { ch }
+    out.push(kind, i, 1)
+    return i + 1
+}
+
 fn lsp_scan_pieces(source: String) -> LspScanPieces {
     let out = LspScanPieces.new()
     let n = byte_len(source)
@@ -75,139 +305,8 @@ fn lsp_scan_pieces(source: String) -> LspScanPieces {
             i += 1
             continue
         }
-        // Comments
-        if ch == 47 && i + 1 < n {
-            let nxt = byte_at(source, i + 1)
-            if nxt == 47 {
-                let start = i
-                i += 2
-                while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 { i += 1 }
-                out.push(TOK_COMMENT, start, i - start)
-                continue
-            }
-            if nxt == 42 {
-                let start = i
-                let mut depth: i64 = 1
-                i += 2
-                while i < n && depth > 0 {
-                    let b = byte_at(source, i)
-                    if b == 47 && i + 1 < n && byte_at(source, i + 1) == 42 {
-                        depth += 1
-                        i += 2
-                    } else if b == 42 && i + 1 < n && byte_at(source, i + 1) == 47 {
-                        depth -= 1
-                        i += 2
-                    } else {
-                        i += 1
-                    }
-                }
-                out.push(TOK_COMMENT, start, i - start)
-                continue
-            }
-        }
-        // Strings & Chars
-        if ch == 34 || ch == 39 {
-            let start = i
-            let quote = ch
-            i += 1
-            while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
-                let b = byte_at(source, i)
-                if b == 92 && i + 1 < n { i += 2; continue }
-                i += 1
-                if b == quote { break }
-            }
-            out.push(if quote == 34 { TOK_STR } else { TOK_CHAR }, start, i - start)
-            continue
-        }
-        // Numbers
-        if ch >= 48 && ch <= 57 {
-            let start = i
-            let mut is_float = false
-            i += 1
-            while i < n {
-                let b = byte_at(source, i)
-                if lsp_sem_is_alnum(b) { i += 1 }
-                else if b == 46 && i + 1 < n && byte_at(source, i + 1) >= 48 && byte_at(source, i + 1) <= 57 {
-                    is_float = true
-                    i += 1
-                } else { break }
-            }
-            out.push(if is_float { TOK_FLOAT } else { TOK_INT }, start, i - start)
-            continue
-        }
-        // Identifiers & Keywords (and f"..." template strings)
-        if lsp_sem_is_alpha(ch) {
-            let start = i
-            i += 1
-            while i < n && lsp_sem_is_alnum(byte_at(source, i)) { i += 1 }
-            let word = byte_slice(source, start, i)
-            if i < n && byte_at(source, i) == 34 && (str_eq(word, "f") || str_eq(word, "sql") || str_eq(word, "cmd") || str_eq(word, "log")) {
-                i += 1
-                while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
-                    let b = byte_at(source, i)
-                    if b == 92 && i + 1 < n { i += 2; continue }
-                    i += 1
-                    if b == 34 { break }
-                }
-                out.push(TOK_TEMPLATE_START, start, i - start)
-                continue
-            }
-            if lsp_sem_is_keyword(word) {
-                out.push(TOK_KW_PACKAGE, start, i - start)
-            } else {
-                out.push(TOK_IDENT, start, i - start)
-            }
-            continue
-        }
-        // Multi-char operators
-        let nxt = if i + 1 < n { byte_at(source, i + 1) } else { -1 }
-        let third = if i + 2 < n { byte_at(source, i + 2) } else { -1 }
-        if ch == 60 && nxt == 60 && third == 61 { out.push(TOK_SHL_EQ, i, 3); i += 3; continue }
-        if ch == 62 && nxt == 62 && third == 61 { out.push(TOK_SHR_EQ, i, 3); i += 3; continue }
-        if ch == 45 && nxt == 62 { out.push(TOK_ARROW, i, 2); i += 2; continue }
-        if ch == 61 && nxt == 62 { out.push(TOK_FAT_ARROW, i, 2); i += 2; continue }
-        if ch == 61 && nxt == 61 { out.push(TOK_EQEQ, i, 2); i += 2; continue }
-        if ch == 33 && nxt == 61 { out.push(TOK_NE, i, 2); i += 2; continue }
-        if ch == 60 && nxt == 61 { out.push(TOK_LE, i, 2); i += 2; continue }
-        if ch == 62 && nxt == 61 { out.push(TOK_GE, i, 2); i += 2; continue }
-        if ch == 38 && nxt == 38 { out.push(TOK_ANDAND, i, 2); i += 2; continue }
-        if ch == 124 && nxt == 124 { out.push(TOK_OROR, i, 2); i += 2; continue }
-        if ch == 43 && nxt == 43 { out.push(TOK_CONCAT, i, 2); i += 2; continue }
-        if ch == 43 && nxt == 61 { out.push(TOK_PLUS_EQ, i, 2); i += 2; continue }
-        if ch == 45 && nxt == 61 { out.push(TOK_MINUS_EQ, i, 2); i += 2; continue }
-        if ch == 42 && nxt == 61 { out.push(TOK_MUL_EQ, i, 2); i += 2; continue }
-        if ch == 47 && nxt == 61 { out.push(TOK_DIV_EQ, i, 2); i += 2; continue }
-        if ch == 37 && nxt == 61 { out.push(TOK_MOD_EQ, i, 2); i += 2; continue }
-        if ch == 38 && nxt == 61 { out.push(TOK_AND_EQ, i, 2); i += 2; continue }
-        if ch == 124 && nxt == 61 { out.push(TOK_OR_EQ, i, 2); i += 2; continue }
-        if ch == 94 && nxt == 61 { out.push(TOK_XOR_EQ, i, 2); i += 2; continue }
-        if ch == 60 && nxt == 60 { out.push(TOK_SHL, i, 2); i += 2; continue }
-        if ch == 62 && nxt == 62 { out.push(TOK_SHR, i, 2); i += 2; continue }
-        if ch == 46 && nxt == 46 { out.push(TOK_DOTDOT, i, 2); i += 2; continue }
-        if ch == 63 && nxt == 46 { out.push(TOK_QUESTION_DOT, i, 2); i += 2; continue }
-        if ch == 63 && nxt == 63 { out.push(TOK_QUESTION_QUESTION, i, 2); i += 2; continue }
-        if ch == 58 && nxt == 58 { out.push(TOK_COLON_COLON, i, 2); i += 2; continue }
-        // Single-char tokens
-        let kind: i64 = if ch == 40 { TOK_LPAREN }
-            else if ch == 41 { TOK_RPAREN }
-            else if ch == 91 { TOK_LBRACKET }
-            else if ch == 93 { TOK_RBRACKET }
-            else if ch == 123 { TOK_LBRACE }
-            else if ch == 125 { TOK_RBRACE }
-            else if ch == 44 { TOK_COMMA }
-            else if ch == 46 { TOK_DOT }
-            else if ch == 59 { TOK_SEMI }
-            else if ch == 58 { TOK_COLON }
-            else if ch == 64 { TOK_AT }
-            else if ch == 61 { TOK_EQ }
-            else if ch == 43 { TOK_PLUS }
-            else if ch == 45 { TOK_MINUS }
-            else if ch == 42 { TOK_STAR }
-            else if ch == 38 { TOK_AMP }
-            else if ch == 124 { TOK_PIPE }
-            else { ch }
-        out.push(kind, i, 1)
-        i += 1
+        let next_i = lsp_scan_token(out, source, n, i, 0)
+        i = if next_i > i { next_i } else { i + 1 }
     }
     return out
 }
@@ -328,10 +427,14 @@ fn lsp_sync_engine_documents(engine: LspQueryEngine, documents: DomainVec[LspDoc
     for doc in documents {
         let p = lsp_path_for(doc.uri)
         if p != "" {
-            paths.push(p)
-            uris.push(doc.uri)
+            let existing_uri = engine.uri_for_path(p)
+            let u = if existing_uri == doc.uri { existing_uri } else { copy_string(doc.uri) }
+            let existing_text = engine.file_text(p)
+            let t = if existing_text == doc.text { existing_text } else { copy_string(doc.text) }
+            paths.push(copy_string(p))
+            uris.push(u)
             versions.push(doc.version)
-            texts.push(doc.text)
+            texts.push(t)
         }
     }
     engine.sync_overlays(paths, uris, versions, texts)
@@ -765,7 +868,7 @@ fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> 
                 }
             }
             if i > 0 && pieces.kinds.index_get(i - 1) == TOK_AT { token = 15 }
-        } else if kind == TOK_STR || kind == TOK_CHAR || kind == TOK_TEMPLATE_START { token = 11 }
+        } else if kind == TOK_STR || kind == TOK_CHAR || kind == TOK_TEMPLATE_START || kind == TOK_TEMPLATE_TEXT || kind == TOK_TEMPLATE_END { token = 11 }
         else if kind == TOK_INT || kind == TOK_FLOAT { token = 12 }
         else if kind == TOK_COMMENT { token = 13 }
         else if kind == TOK_AT { token = 15 }
@@ -801,7 +904,8 @@ fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: 
     if path == "" || !lsp_source_exists(path, documents) { return Ok(lsp_empty_result(method)) }
     let source = lsp_semantic_source(path, documents)
     if method == "textDocument/formatting" {
-        return Ok("[]")
+        let formatted = driver_format_source(source, fmt_format_source)?
+        return Ok(lsp_format_edits(source, formatted))
     }
 
     // Fast direct paths backed by `driver_lsp_query` (`QueryDb` Red-Green early cutoff!)
@@ -888,10 +992,179 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
     return Err(text)
 }
 
+fn lsp_format_document_in_arena(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
+        return Err(lsp_query_error(-32602, error))
+    }
+    if path == "" || !lsp_source_exists(path, documents) {
+        return Ok(lsp_empty_result("textDocument/formatting"))
+    }
+    let source = lsp_semantic_source(path, documents)
+    let formatted = driver_format_source(source, fmt_format_source)?
+    return Ok(lsp_format_edits(source, formatted))
+}
+
+fn lsp_format_document_scratch(params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let output = with (mem: scratch) {
+        match lsp_format_document_in_arena(params, documents) {
+            Ok(body) => (true, DomainBytes.owned_from_str(body)),
+            Err(error) => (false, DomainBytes.owned_from_str(error)),
+        }
+    }
+    let (success, encoded) = output
+    let copy = encoded catch { return Err("cannot retain formatting result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid formatting result") }
+    if success { return Ok(text) }
+    return Err(text)
+}
+
+fn lsp_engine_needs_sync(engine: LspQueryEngine, documents: DomainVec[LspDocument]) -> bool {
+    let seen = DomainMap[String, bool].with_capacity(documents.len() + 4)
+    defer seen.destroy()
+    for doc in documents {
+        let p = lsp_path_for(doc.uri)
+        if p == "" { continue }
+        let _old = seen.insert(p, true)
+        let Some(fid) = engine.db.file_by_path.get(p) else { return true }
+        let idx = qdb_i64(fid)
+        if idx < 0 || idx >= engine.file_metas.len() { return true }
+        let fmeta = engine.file_metas.index_get(idx)
+        if !fmeta.active || !fmeta.is_open || fmeta.uri != doc.uri { return true }
+        if engine.file_text(p) != doc.text { return true }
+    }
+    let mut i: i64 = 0
+    while i < engine.file_metas.len() {
+        if engine.file_metas.index_get(i).is_open {
+            let fpath = engine.db.files.index_get(i).path
+            if !seen.contains(fpath) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn lsp_warm_engine_pkg(engine: LspQueryEngine, pkg_id: u32) -> void {
+    let _ok = engine.db.query_pkg_hir(pkg_id)
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        let _st = engine.ensure_stream(rec.file_ids.index_get(fi))
+        fi += 1
+    }
+}
+
+fn lsp_warm_engine_file(engine: LspQueryEngine, path: String) -> void {
+    if path == "" { return }
+    let key = match engine.db.file_by_path.get(path) {
+        Some(fid) => engine.db.files.index_get(qdb_i64(fid)).path,
+        None => copy_string(path),
+    }
+    let Some((fid, pkg_id)) = engine.ensure_file_ready(key) else { return }
+    let _st = engine.ensure_stream(fid)
+    lsp_warm_engine_pkg(engine, pkg_id)
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        lsp_warm_engine_pkg(engine, rec.dep_pkg_ids.index_get(di))
+        di += 1
+    }
+}
+
+fn lsp_pkg_is_warm(engine: LspQueryEngine, pkg_id: u32, rev: u64) -> bool {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= engine.db.pkg_hirs.len() || idx >= engine.db.pkgs.len() { return false }
+    let he = engine.db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.meta.verified_at != rev { return false }
+    let rec = engine.db.pkgs.index_get(idx)
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        let fidx = qdb_i64(rec.file_ids.index_get(fi))
+        if fidx < 0 || fidx >= engine.file_streams.len() || fidx >= engine.db.files.len() { return false }
+        let slot = engine.file_streams.index_get(fidx)
+        let ft = engine.db.files.index_get(fidx)
+        if !slot.has_stream || slot.content_hash != ft.content_hash { return false }
+        fi += 1
+    }
+    return true
+}
+
+fn lsp_file_needs_warm(engine: LspQueryEngine, path: String) -> bool {
+    if path == "" { return false }
+    if engine.graph_dirty.len() == 0 || engine.graph_dirty.index_get(0) { return true }
+    let Some(fid) = engine.db.file_by_path.get(path) else { return true }
+    let idx = qdb_i64(fid)
+    if idx < 0 || idx >= engine.file_metas.len() { return true }
+    let fmeta = engine.file_metas.index_get(idx)
+    if !fmeta.active || fmeta.pkg_id == QDB_NONE { return true }
+    let rev = engine.db.revision()
+    if !lsp_pkg_is_warm(engine, fmeta.pkg_id, rev) { return true }
+    let rec = engine.db.pkgs.index_get(qdb_i64(fmeta.pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        if !lsp_pkg_is_warm(engine, rec.dep_pkg_ids.index_get(di), rev) { return true }
+        di += 1
+    }
+    return false
+}
+
+fn lsp_collect_warm_paths(engine: LspQueryEngine, method: String, params: String,
+                          documents: DomainVec[LspDocument]) -> DomainVec[String] {
+    let paths = DomainVec[String].with_capacity(4)
+    if method == "workspace/symbol" || method == "textDocument/references" || method == "textDocument/rename" {
+        for doc in documents {
+            let p = lsp_path_for(doc.uri)
+            if p != "" && lsp_file_needs_warm(engine, p) { paths.push(p) }
+        }
+        if method == "workspace/symbol" { return paths }
+    }
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch { return paths }
+    if path != "" && lsp_source_exists(path, documents) && lsp_file_needs_warm(engine, path) {
+        paths.push(path)
+    }
+    return paths
+}
+
 // Persistent-QueryDb entrypoint owned by `LspServer` across `didOpen`/`didChange`/`didSave`/`didClose`.
 pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String,
                                  documents: DomainVec[LspDocument]) -> Result[String, String] {
+    // Formatting does not touch `LspQueryEngine`; run in a short-lived scratch
+    // arena so formatting allocations never accumulate in `query_arena`.
+    if method == "textDocument/formatting" {
+        return lsp_format_document_scratch(params, documents)
+    }
+    let query_arena = lsp_server_ensure_query_arena(mut server)
     let engine = lsp_server_ensure_engine(mut server)
-    lsp_sync_engine_documents(engine, documents)
-    return lsp_semantic_dispatch_engine(engine, method, params, documents)
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    defer scratch.destroy()
+    let (needs_sync, warm_paths) = with (mem: scratch) {
+        (lsp_engine_needs_sync(engine, documents), lsp_collect_warm_paths(engine, method, params, documents))
+    }
+    if needs_sync {
+        with (mem: query_arena) { lsp_sync_engine_documents(engine, documents) }
+    }
+    if warm_paths.len() > 0 {
+        with (mem: query_arena) {
+            let mut wi: i64 = 0
+            while wi < warm_paths.len() {
+                lsp_warm_engine_file(engine, warm_paths.index_get(wi))
+                wi += 1
+            }
+        }
+    }
+    let output = with (mem: scratch) {
+        match lsp_semantic_dispatch_engine(engine, method, params, documents) {
+            Ok(body) => (true, DomainBytes.owned_from_str(body)),
+            Err(error) => (false, DomainBytes.owned_from_str(error)),
+        }
+    }
+    let (success, encoded) = output
+    let copy = encoded catch { return Err("cannot retain semantic query result") }
+    defer copy.drop()
+    let text = copy.to_str() catch { return Err("invalid semantic query result") }
+    lsp_server_maybe_rotate_query_arena(mut server)
+    if success { return Ok(text) }
+    return Err(text)
 }

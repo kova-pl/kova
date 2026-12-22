@@ -9,25 +9,25 @@ Target APIs below are migration requirements, not claims of B0 availability.
 
 [The manifest](../contracts/std_core_manifest.json) tracks the live tree.
 Its schema-1 tier and target_repo describe older extraction plans. Project
-the 58 package keys through the moves
+the 61 package keys through the moves
 below before comparing the freeze. Internal visibility always takes precedence.
 
 | Tier | Count | Cutover imports |
 | --- | ---: | --- |
 | TIER1_FREEZE | 24 | std.bytes, std.collections, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
-| STD_EXPERIMENTAL | 14 | std.alloc, std.cli, std.compress, std.crypto, std.http, std.meta, std.obs, std.serde, std.signal, std.testing, std.tls, std.unicode, std.uuid, std.validate |
-| MOVE_TO_X | 16 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.resilience, x.schema, x.semver, x.tls, x.toml, x.ui, x.validate, x.yaml |
+| STD_EXPERIMENTAL | 15 | std.alloc, std.cli, std.compress, std.crypto, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.testing, std.tls, std.unicode, std.uuid, std.validate |
+| MOVE_TO_X | 18 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.ui, x.validate, x.yaml |
 | INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
 - Core public contracts stay compatible through 0.5.x. Isolate unstable
   items such as advanced memory managers and reactors with item-level
   `@experimental`. Package-level `@experimental` marks the second tier.
   Surface W0113 on import and show the opt-in and reason in discovery.
-- Ship all 16 extensions in this repository for offline use. The dotenv,
+- Ship all 18 extensions in this repository for offline use. The dotenv,
   TOML and YAML codecs share values and binding through `x.config_core`.
   `x.config.layers` composes these codecs. They must not import `x.config`
-  or its submodules. This removes ADR-R08 SCC B. Only SCC A
-  (`std.sync` and `std.task`) remains exempt.
+  or its submodules. This removes ADR-R08 SCC B. The current manifest records
+  no package-level cycles.
 - Move cache and resilience together and route progress incidents to std.obs.
 - DELETE_OR_MERGE removes four old names from discovery and distribution.
   Drop std.wasm and std.web, merge std.config into x.config and move
@@ -73,8 +73,8 @@ return the rejected value. Never use bool or a bare error for that move.
 Test full, overflow and allocator failure with a live owner, then retry or
 drop the rejection and check exactly one destruction per value.
 
-Use `mut self` for mutation and `destroy(move self)` as the sole canonical
-destructor. Retire .release and .dispose. Drop remaining elements once and
+Use `mut self` for mutation and `Drop::drop(move self)` as the sole canonical
+destructor. Retire .release, .dispose and named `destroy` methods. Drop remaining elements once and
 free owned storage once. For non-Copy values, get/get_mut borrow, take and
 swap_remove transfer ownership (the latter may reorder), and replace returns
 the old owner. Never copy out implicitly. Contiguous storage exposes
@@ -86,8 +86,8 @@ End borrows before structural mutation or destruction.
 The reserve column records the B0 argument and return convention. All
 growable rows adopt both capacity pairs and both constructors above.
 Existing fallible delta calls become try_reserve. Fixed rows check bounds.
-The last column lists existing receivers for destroy and release respectively.
-Every row converges on destroy(move self).
+The last column lists the B0 receiver and any explicit cleanup action. Every
+row converges on `Drop::drop(move self)`.
 
 | Container | B0 reserve | B0 insertion and B1 ownership action | destroy / release |
 | --- | --- | --- | --- |

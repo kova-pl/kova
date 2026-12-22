@@ -21,6 +21,19 @@ import types
 import parse
 import wire
 
+// A clean EOF is returned as None. Incomplete means a frame already started.
+// Transport failures, cancellation and timeouts have no HTTP response.
+fn http_request_error_response(error: HttpErr, headers: bool) -> String {
+    let status = match error {
+        HttpErr.Malformed => "400 Bad Request",
+        HttpErr.Incomplete => "400 Bad Request",
+        HttpErr.UnsupportedTransferEncoding => "400 Bad Request",
+        HttpErr.MessageTooLarge => if headers { "431 Request Header Fields Too Large" } else { "413 Content Too Large" },
+        _ => { return "" },
+    }
+    return "HTTP/1.1 " + status + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+}
+
 pub struct HttpConn {
     pub request: HttpRequest,
     conn: HttpKeepAliveConn,
@@ -145,7 +158,7 @@ impl HttpsServer {
             return Err(http_tls_error(error))
         }
         let socket = HttpSocket.try_open(stream, tls.runtime_handle(), "127.0.0.1")?
-        return Ok(HttpKeepAliveConn { socket: socket }.with_limits(self.server.limits))
+        return Ok(HttpKeepAliveConn { socket: socket, peer: http_peer_addr(stream) }.with_limits(self.server.limits))
     }
 
     pub fn accept_until(self, shutdown: ServerShutdown) -> Result[Option[HttpKeepAliveConn], HttpErr] {
@@ -231,7 +244,7 @@ pub trait HttpPeerHandler {
 }
 
 fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
-    let stream = unsafe { TcpStream.__from_fd()(keel_http_peer_fd(peer)) }
+    let stream = TcpStream.__from_fd_value(keel_http_peer_fd(peer))
     let tls = TlsStream.accept(stream, config) catch error {
         unsafe { keel_http_peer_close(peer) }
         return Err(http_tls_error(error))
@@ -275,14 +288,15 @@ fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAlive
     let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](budget))) else { return false }
     defer arena.destroy()
     with (mem: arena) {
+        // next_request has already sent any framing error response and retired the wire.
         let next = conn.next_request() catch { return false }
         let Some(move request) = next else { return false }
         let trace = http_request_trace(request.headers)
         let response = http_dispatch(manager, move request, trace, handler)
         let mut traced = http_trace_response(move response, trace)
         conn.respond(mut traced, true) catch { return false }
+        return (conn.socket.request_flags() & HTTP_FLAG_KEEP_ALIVE) != 0
     }
-    return true
 }
 
 // The guard covers cancellation after admission. A rejected spawn never
@@ -305,7 +319,6 @@ fn http_serve_peer[H: HttpPeerHandler + Send + Sync](move pending: PendingHttpPe
         None => HttpSocket.open_peer(peer, 0),
     } catch { return }
     let mut conn = accepted.with_limits(limits)
-    defer conn.close()
     conn.set_timeouts(timeouts)
     while http_serve_exchange(mut conn, manager, handler) {}
 }
@@ -339,18 +352,22 @@ fn http_admit_peers[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tl
 
 fn http_serve_listener_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-    let result = scope[Result[void, HttpErr]](manager, Deadline.none(), |peers: TaskScope| {
-        let admission = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, handler)
-        admission catch error {
-            shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
-            shutdown.wait_drained() catch {}
-            return Err(error)
-        }
-        return shutdown.wait_drained()
-    }) catch error {
+    let mut peers = TaskScope.new(manager, Deadline.none())
+    let admission = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, handler)
+    admission catch error {
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        shutdown.wait_drained() catch {}
+        peers.join() catch {}
+        peers.destroy()
+        return Err(error)
+    }
+    let drained = shutdown.wait_drained()
+    peers.join() catch error {
+        peers.destroy()
         return Err(http_spawn_error(error))
     }
-    return result
+    peers.destroy()
+    return drained
 }
 
 fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
