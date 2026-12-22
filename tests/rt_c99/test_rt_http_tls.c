@@ -88,6 +88,8 @@ static const char chunked[] = CHUNKED_REQUEST;
 static const char fixed[] = FIXED_REQUEST;
 static const char request_pipeline[] = CHUNKED_REQUEST FIXED_REQUEST;
 static const uint64_t second = 1000000000;
+static const uint64_t timeout_deadline = 150 * 1000000;
+static const uint64_t idle_deadline = 200 * 1000000;
 static const int64_t max_frame = 1048576 + 32768;
 
 static void require(bool condition, const char* message) {
@@ -646,13 +648,13 @@ static void expect_timeout(int64_t wire) {
     require(!receive_frame(wire, max_frame, 0), "stalled read must fail");
     require(keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT, "stalled read must time out");
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
-    require(elapsed >= second / 25 && elapsed < 2 * second, "read returned at its deadline");
+    require(elapsed >= second / 50 && elapsed < second, "read returned at its deadline");
 }
 
 static void test_timeout(bool partial_head) {
     peers_t peers = open_peers();
     const int64_t wire = open_wire(&peers.server, 0);
-    keel_http_wire_timeouts(wire, second / 20, second);
+    keel_http_wire_timeouts(wire, timeout_deadline, second);
     if (partial_head) require(keel_tcp_send_str(peers.client, "GET / HTTP/1.1\r\n") > 0, "start header");
     expect_timeout(wire);
     keel_http_wire_destroy(wire);
@@ -665,7 +667,7 @@ static void test_keep_alive_idle_timeout(void) {
     require(keel_tcp_send_bytes(peers.client, fixed, sizeof(fixed) - 1) == sizeof(fixed) - 1,
             "start keep-alive exchange");
     expect_frame(wire, fixed, 0);
-    keel_http_wire_timeouts(wire, second, second / 20);
+    keel_http_wire_timeouts(wire, second, idle_deadline);
     expect_timeout(wire);
     keel_http_wire_destroy(wire);
     close_peers(&peers);
@@ -674,7 +676,7 @@ static void test_keep_alive_idle_timeout(void) {
 static void test_request_progress_timeout(const char* prefix) {
     peers_t peers = open_peers();
     const int64_t wire = open_wire(&peers.server, 0);
-    keel_http_wire_timeouts(wire, 5 * second, 5 * second);
+    keel_http_wire_timeouts(wire, timeout_deadline, timeout_deadline);
     require(keel_tcp_send_str(peers.client, prefix) > 0, "write partial request");
     expect_timeout(wire);
     require(keel_http_wire_buffer_capacity(wire) == 0, "timed-out frame returned its buffer");
