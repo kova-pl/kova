@@ -1,8 +1,11 @@
+#if !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 
 #if !defined(_WIN32)
-#define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <signal.h>
 
