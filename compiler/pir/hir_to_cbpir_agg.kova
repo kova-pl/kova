@@ -60,44 +60,8 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import stage1.kova_layout.{NicheInfo, niche_none, niche_scalar_kind, NICHE_NONE, NICHE_ENUM, NICHE_STRUCT}
+import stage1.pir.kova_layout.{NicheInfo, niche_none, niche_scalar_kind, NICHE_NONE, NICHE_ENUM, NICHE_STRUCT}
 import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
-
-pub fn h2c_option_niche_probe() -> NicheInfo {
-    return niche_none()
-}
-
-fn h2c_niche_kind(ctx: H2cCtx, tid: u32, depth: i64) -> u16 {
-    if tid == CBPIR_NONE || depth > 64 || h2c_i64(tid) >= ctx.pool.types.len() { return NICHE_NONE }
-    let row = ctx.pool.types.index_get(h2c_i64(tid))
-    if row.kind == CBPIR_TY_OPT || (row.flags & CBPIR_TYF_EXPLICIT_TAG) != 0 { return NICHE_NONE }
-    let scalar = niche_scalar_kind(row.kind, row.flags)
-    if scalar == NICHE_ENUM {
-        return if row.extra_len > 0 && row.extra_len < 256 { scalar } else { NICHE_NONE }
-    }
-    if scalar != NICHE_NONE { return scalar }
-    if row.kind != CBPIR_TY_STRUCT ||
-       (row.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT)) != 0 {
-        return NICHE_NONE
-    }
-    let name = ctx.pool.sym_text(row.name_sym)
-    let named_zero = ends_with(name, "NonZeroU32") || ends_with(name, "NonZeroU64") || ends_with(name, "NonNull")
-    let named_scope = ends_with(name, "ScopeRef")
-    let mut i: i64 = 0
-    while i < h2c_i64(row.extra_len) {
-        let field = ctx.pool.fields.index_get(h2c_i64(row.extra_start) + i)
-        let field_row = ctx.pool.types.index_get(h2c_i64(field.type_id))
-        if (named_scope && i == 1) || (named_zero && i == 0) {
-            if named_scope || field_row.kind == CBPIR_TY_U32 || field_row.kind == CBPIR_TY_U64 ||
-               field_row.kind == CBPIR_TY_PTR || field_row.kind == CBPIR_TY_PTR_MUT { return NICHE_STRUCT }
-        }
-        if !named_zero && !named_scope && h2c_niche_kind(ctx, field.type_id, depth + 1) != NICHE_NONE {
-            return NICHE_STRUCT
-        }
-        i += 1
-    }
-    return NICHE_NONE
-}
 
 // Token operator constants matching `compiler/kinds.kova` (zero dependency on kova_stage1 internals).
 pub const H2C_TOK_EQEQ: i64 = 11
@@ -292,6 +256,34 @@ pub fn h2c_u32(v: i64) -> u32 {
 
 pub fn h2c_i64(v: u32) -> i64 {
     return builtin.to[i64](v)
+}
+
+pub fn h2c_option_niche_probe() -> NicheInfo { return niche_none() }
+
+fn h2c_niche_kind(ctx: H2cCtx, tid: u32, depth: i64) -> u16 {
+    if tid == CBPIR_NONE || depth > 64 || h2c_i64(tid) >= ctx.pool.types.len() { return NICHE_NONE }
+    let row = ctx.pool.types.index_get(h2c_i64(tid))
+    if row.kind == CBPIR_TY_OPT || (row.flags & CBPIR_TYF_EXPLICIT_TAG) != 0 { return NICHE_NONE }
+    let scalar = niche_scalar_kind(row.kind, row.flags)
+    if scalar == NICHE_ENUM { return if row.extra_len > 0 && row.extra_len < 256 { scalar } else { NICHE_NONE } }
+    if scalar != NICHE_NONE { return scalar }
+    if row.kind != CBPIR_TY_STRUCT ||
+       (row.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT)) != 0 { return NICHE_NONE }
+    let name = ctx.pool.sym_text(row.name_sym)
+    let named_zero = starts_with(name, "NonZeroU32") || starts_with(name, "NonZeroU64") || starts_with(name, "NonNull")
+    let named_scope = starts_with(name, "ScopeRef")
+    let mut i: i64 = 0
+    while i < h2c_i64(row.extra_len) {
+        let field = ctx.pool.fields.index_get(h2c_i64(row.extra_start) + i)
+        let field_row = ctx.pool.types.index_get(h2c_i64(field.type_id))
+        if (named_scope && i == 1) || (named_zero && i == 0) {
+            if named_scope || field_row.kind == CBPIR_TY_U32 || field_row.kind == CBPIR_TY_U64 ||
+               field_row.kind == CBPIR_TY_PTR || field_row.kind == CBPIR_TY_PTR_MUT { return NICHE_STRUCT }
+        }
+        if !named_zero && !named_scope && h2c_niche_kind(ctx, field.type_id, depth + 1) != NICHE_NONE { return NICHE_STRUCT }
+        i += 1
+    }
+    return NICHE_NONE
 }
 
 pub fn h2c_parse_int_u64(raw: String) -> u64 {

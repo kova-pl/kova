@@ -1419,11 +1419,17 @@ fn wrap_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     let l = cur.type_layout(tid)?
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.zero_slot(fctx.code, s, l.size)
+    if kind == CBPIR_WRAP_NONE && cur.niche_opt(tid) {
+        let Some(probe) = cur.niche_probe(t.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+        fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(probe.2, a64_i64_u32(probe.1), false),
+            s + builtin.truncate[i32](probe.0), probe.1, false)
+        return slot_val(cur, tid, s)
+    }
     if kind != CBPIR_WRAP_NONE {
         let failure = kind == CBPIR_WRAP_ERR
         let inner = if failure { t.second } else { t.first }
         let pos = cur.sum_offset(tid, failure)?
-        if (kind == CBPIR_WRAP_SOME || kind == CBPIR_WRAP_OK) && !cur.nullable_opt(tid) {
+        if (kind == CBPIR_WRAP_SOME || kind == CBPIR_WRAP_OK) && !cur.nullable_opt(tid) && !cur.niche_opt(tid) {
             fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(1, 1, false), s, 1, false)
         }
         store_value(cur, unit, fctx, val, inner, s + builtin.truncate[i32](pos))?
@@ -1470,7 +1476,13 @@ fn lower_enum_ctor(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
 fn load_tag(cur: CbpirCursor, mut fctx: FnLowerCtx, tid: u32, s: i32) -> Result[void, DirectError] {
     let t = cur.type_row(tid)?
     let off = builtin.to[i64](s)
-    if cur.nullable_opt(tid) {
+    if cur.niche_opt(tid) {
+        let Some(probe) = cur.niche_probe(t.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+        fctx.code.ldr_uoff(X16, SP, off + probe.0, probe.1, false)
+        fctx.code.mov_imm64(X17, probe.2)
+        fctx.code.cmp_reg(X16, X17, true)
+        fctx.code.cset(X16, Cond.Ne, false)
+    } else if cur.nullable_opt(tid) {
         let dyn_opt = (cur.type_row(t.first)?).kind == CBPIR_TY_DYN
         fctx.code.ldr_uoff(X16, SP, off + (if dyn_opt { 8 } else { 0 }), 8, false)
         fctx.code.cmp_imm(X16, 0, true)

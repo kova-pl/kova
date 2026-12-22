@@ -417,6 +417,17 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
         return true;
     }
     if (const auto* t = types_.raw_type(a.type_id); t && t->kind == CBPIR_TY_OPT) {
+        if (types_.is_niche_opt(a.type_id)) {
+            const auto* inner = types_.raw_type(t->first);
+            if (inner && (inner->kind == CBPIR_TY_BOOL || inner->kind == CBPIR_TY_CHAR ||
+                          inner->kind == CBPIR_TY_ENUM)) {
+                out = {builder_.CreateICmpEQ(a.v, b.v), CBPIR_NONE, 0};
+                return true;
+            }
+            PirVal pa{a.v, t->first, 0};
+            PirVal pb{b.v, t->first, 0};
+            return emit_equal(fctx, pa, pb, out, err);
+        }
         auto* st_ty = llvm::dyn_cast<llvm::StructType>(a.v->getType());
         if (!st_ty) {
             out = {builder_.CreateICmpEQ(a.v, b.v), CBPIR_NONE, 0};

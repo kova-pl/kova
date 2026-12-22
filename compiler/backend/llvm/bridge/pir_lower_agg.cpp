@@ -33,9 +33,60 @@ using namespace keel::cbpir;
 
 namespace {
 
-// Direct field lowering bypasses the extractvalue/insertvalue rewrites.
-// Include every enclosing GEP: two packed offsets of one byte can together
-// reach a two-byte-aligned address in an aligned stack allocation.
+bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
+    if (depth > 64u) return false;
+    const auto* t = types.raw_type(type_id);
+    if (!t || (t->flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) != 0u) return false;
+    if (t->kind == CBPIR_TY_BOOL || t->kind == CBPIR_TY_CHAR) return true;
+    if (t->kind == CBPIR_TY_ENUM) return t->extra_len > 0u && t->extra_len < 256u;
+    if (t->kind != CBPIR_TY_STRUCT) return false;
+    const auto fields = types.get_struct_fields(type_id, err);
+    if (!fields) return false;
+    const auto name = types.type_name(type_id);
+    for (size_t i = 0; i < fields->fields.size(); ++i) {
+        const auto& field = fields->fields[i];
+        const bool named_zero = (name.starts_with("ScopeRef") && i == 1u) ||
+                                ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
+                                  name.starts_with("NonNull")) && i == 0u);
+        if (named_zero || has_type_niche(types, field.type_id, err, depth + 1u)) return true;
+    }
+    return false;
+}
+
+llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
+                             std::string& err, unsigned depth = 0u) {
+    if (depth > 64u) return nullptr;
+    const auto* t = types.raw_type(type_id);
+    if (!t) return nullptr;
+    if (t->kind == CBPIR_TY_BOOL) return llvm::ConstantInt::get(llvm::Type::getInt8Ty(builder.getContext()), 2u);
+    if (t->kind == CBPIR_TY_CHAR) return llvm::ConstantInt::get(llvm::Type::getInt32Ty(builder.getContext()), 0x110000u);
+    if (t->kind == CBPIR_TY_ENUM && t->extra_len > 0u && t->extra_len < 256u) {
+        return llvm::ConstantInt::get(types.get_enum_tag_type(*t), t->extra_len);
+    }
+    if (t->kind != CBPIR_TY_STRUCT) return llvm::Constant::getNullValue(types.get_type(type_id, err));
+    const auto* fields = types.get_struct_fields(type_id, err);
+    if (!fields) return nullptr;
+    llvm::Value* value = llvm::Constant::getNullValue(types.get_type(type_id, err));
+    const auto name = types.type_name(type_id);
+    for (size_t i = 0; i < fields->fields.size(); ++i) {
+        const auto& field = fields->fields[i];
+        const auto* ft = types.raw_type(field.type_id);
+        const bool named_zero = (name.starts_with("ScopeRef") && i == 1u) ||
+                                ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") ||
+                                  name.starts_with("NonNull")) && i == 0u);
+        if (!named_zero && !has_type_niche(types, field.type_id, err, depth + 1u) &&
+            !(ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT))) continue;
+        llvm::Value* child = named_zero && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
+                                 ? llvm::ConstantPointerNull::get(types.ptr_type())
+                                 : make_niche_none(builder, types, field.type_id, err, depth + 1u);
+        if (!child) return nullptr;
+        llvm::SmallVector<unsigned, 2> path;
+        if (field.custom_layout) path.push_back(0u);
+        path.push_back(field.phys_index);
+        return builder.CreateInsertValue(value, child, path);
+    }
+    return nullptr;
+}
 llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
                                llvm::Type* field, uint64_t declared) {
     llvm::APInt offset(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
@@ -373,7 +424,17 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
     llvm::Value* zero = llvm::Constant::getNullValue(res_ty);
 
     if (wrap_kind == CBPIR_WRAP_NONE) {
-        out = {zero, res_tid, 0};
+        if (types_.is_niche_opt(res_tid)) {
+            const auto* rt = types_.raw_type(res_tid);
+            llvm::Value* none = make_niche_none(builder_, types_, rt->first, err);
+            if (!none) {
+                err = "cbpir: cannot construct niche None";
+                return false;
+            }
+            out = {none, res_tid, 0};
+        } else {
+            out = {zero, res_tid, 0};
+        }
         return true;
     }
     const bool large_res = is_large_agg_type(res_ty);
@@ -382,6 +443,17 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
         PirVal coerced = payload;
         if (rt && rt->kind == CBPIR_TY_OPT && payload.v) {
             if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
+        }
+        if (types_.is_niche_opt(res_tid)) {
+            const auto* inner = types_.raw_type(rt->first);
+            llvm::Value* niche = coerced.v;
+            if (inner && inner->kind == CBPIR_TY_BOOL && niche->getType()->isIntegerTy(1)) {
+                niche = builder_.CreateZExt(niche, llvm::Type::getInt8Ty(ctx_));
+            } else if (inner && inner->kind == CBPIR_TY_ENUM && niche->getType()->isStructTy()) {
+                niche = builder_.CreateExtractValue(niche, {0u});
+            }
+            out = {niche, res_tid, 0};
+            return true;
         }
         if (types_.is_nullable_opt(res_tid)) {
             out = {coerced.v ? coerced.v : zero, res_tid, 0};
