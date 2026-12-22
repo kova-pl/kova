@@ -910,14 +910,14 @@ fn fetch_solver_selected(result: solver.SolverResult, package: String) -> Option
     }
     return None
 }
-fn fetch_publish_candidate(state: FetchState, entry: FetchLockEntry, source: DependencySource) -> Result[String, String] {
-    if source.staging == "" { return Ok(source.root) }
+fn fetch_publish_candidate(state: FetchState, entry: FetchLockEntry, staging: String, current_root: String) -> Result[String, String] {
+    if staging == "" { return Ok(current_root) }
     let fs = fetch_open_directory(state.cache)?; defer fs.destroy()
     let target = if state.global {
         let hex = build_text_slice(entry.hash, 7, entry.hash.len()); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         "p/" + build_text_slice(hex, 0, 2) + "/" + entry.hash
     } else { replace_all(entry.name, "/", "@") + "@" + entry.git_revision }
-    let published = if state.global && entry.subdir != "" { source.staging + "/checkout/" + entry.subdir } else { source.staging + "/checkout" }
+    let published = if state.global && entry.subdir != "" { staging + "/checkout/" + entry.subdir } else { staging + "/checkout" }
     if unsafe { keel_fs_os_rename(fs.handle, published, target) } != 0 {
         let destination = state.cache + "/" + target
         if !fetch_path_exists(destination) { return Err("cannot publish Git package: " + destination) }
@@ -926,7 +926,7 @@ fn fetch_publish_candidate(state: FetchState, entry: FetchLockEntry, source: Dep
     }
     let root = if state.global && entry.subdir != "" { state.cache + "/" + target } else { fetch_subdir_root(state.cache + "/" + target, entry.subdir)? }
     if state.global { fetch_seal_package(root)? }
-    fetch_remove_tree(state.cache, fs, fs.handle, source.staging, 0)
+    fetch_remove_tree(state.cache, fs, fs.handle, staging, 0)
     return Ok(root)
 }
 fn fetch_solver_apply(state: FetchState) -> Result[void, String] {
@@ -948,8 +948,10 @@ fn fetch_solver_apply(state: FetchState) -> Result[void, String] {
             if candidate.offline_missing_pin != "" { return Err("offline path dependency has no lockfile pin: " + candidate.offline_missing_pin) }
             let Some(move entry) = state.candidate_entries.remove(i) else { return Err("missing selected lock entry") }
             let Some(mut source) = state.candidate_sources.remove(i) else { return Err("missing selected dependency source") }
-            source.root = fetch_publish_candidate(state, entry, source)?
+            let mut retain_staging = false; defer { if !retain_staging { fetch_discard_staging(state, source.staging) } }
+            source.root = fetch_publish_candidate(state, entry, source.staging, source.root)?
             fetch_claim_native_library(state.links, entry.links_native, source.package)?
+            retain_staging = true
             state.result.entries.push(move entry); state.sources.push(move source)
         }
         i -= 1
