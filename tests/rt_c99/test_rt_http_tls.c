@@ -1757,6 +1757,23 @@ static int64_t raw_recv(int64_t fd, char* buf, size_t len) {
 #endif
 }
 
+static void fill_socket_send_buffer(int64_t fd) {
+    char chunk[16384];
+    memset(chunk, 'f', sizeof(chunk));
+    for (;;) {
+#ifdef _WIN32
+        const int count = send((SOCKET)fd, chunk, (int)sizeof(chunk), 0);
+        if (count >= 0) continue;
+        require(WSAGetLastError() == WSAEWOULDBLOCK, "fill Windows socket send buffer");
+#else
+        const ssize_t count = send((int)fd, chunk, sizeof(chunk), MSG_DONTWAIT);
+        if (count >= 0) continue;
+        require(errno == EAGAIN || errno == EWOULDBLOCK, "fill socket send buffer");
+#endif
+        return;
+    }
+}
+
 typedef struct {
     int64_t fd;
     size_t target;
@@ -1790,6 +1807,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     peers_t peers = open_peers();
     set_socket_buffer(peers.client, SO_SNDBUF, 4096);
     set_socket_buffer(peers.server, SO_RCVBUF, 4096);
+    fill_socket_send_buffer(peers.client);
     const int64_t wire = open_wire(&peers.client, 0);
     keel_http_wire_timeouts(wire, second, idle_ns);
 
