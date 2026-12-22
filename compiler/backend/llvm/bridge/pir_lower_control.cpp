@@ -50,7 +50,10 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
     if (!t) return nullptr;
     if (t->kind == CBPIR_TY_BOOL) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u));
     if (t->kind == CBPIR_TY_CHAR) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u));
-    if (t->kind == CBPIR_TY_ENUM) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), t->extra_len));
+    if (t->kind == CBPIR_TY_ENUM) {
+        if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u});
+        return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), t->extra_len));
+    }
     if (t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT) {
         return builder.CreateICmpEQ(value, llvm::ConstantPointerNull::get(types.ptr_type()));
     }

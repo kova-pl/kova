@@ -54,14 +54,18 @@ bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, uns
 }
 
 llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
-                             std::string& err, unsigned depth = 0u) {
+                             std::string& err, unsigned depth = 0u, bool option_storage = true) {
     if (depth > 64u) return nullptr;
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
     if (t->kind == CBPIR_TY_BOOL) return llvm::ConstantInt::get(llvm::Type::getInt8Ty(builder.getContext()), 2u);
     if (t->kind == CBPIR_TY_CHAR) return llvm::ConstantInt::get(llvm::Type::getInt32Ty(builder.getContext()), 0x110000u);
     if (t->kind == CBPIR_TY_ENUM && t->extra_len > 0u && t->extra_len < 256u) {
-        return llvm::ConstantInt::get(types.get_enum_tag_type(*t), t->extra_len);
+        auto* tag = llvm::ConstantInt::get(types.get_enum_tag_type(*t), t->extra_len);
+        if (option_storage) return tag;
+        auto* enum_ty = types.get_type(type_id, err);
+        if (!enum_ty) return nullptr;
+        return builder.CreateInsertValue(llvm::Constant::getNullValue(enum_ty), tag, {0u});
     }
     if (t->kind != CBPIR_TY_STRUCT) return llvm::Constant::getNullValue(types.get_type(type_id, err));
     const auto* fields = types.get_struct_fields(type_id, err);
@@ -78,7 +82,7 @@ llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, ui
             !(ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT))) continue;
         llvm::Value* child = named_zero && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
                                  ? llvm::ConstantPointerNull::get(types.ptr_type())
-                                 : make_niche_none(builder, types, field.type_id, err, depth + 1u);
+                                 : make_niche_none(builder, types, field.type_id, err, depth + 1u, false);
         if (!child) return nullptr;
         llvm::SmallVector<unsigned, 2> path;
         if (field.custom_layout) path.push_back(0u);
