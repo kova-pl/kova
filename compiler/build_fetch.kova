@@ -414,12 +414,12 @@ pub fn fetch_manifest_destroy(value: FetchManifest) { domain_manifest_release(va
 
 pub struct FetchLockEntry {
     name: String, version: String, hash: String, url: String, git_revision: String, git_object_format: String, subdir: String,
-    fingerprint: u64, lazy: bool, links_native: String, capabilities: DomainVec[String],
+    fingerprint: u64, lazy: bool, links_native: String, offline_missing_pin: String, capabilities: DomainVec[String],
     options: DomainVec[ManifestOption], dependencies: DomainVec[ManifestEntry],
 }
 pub struct FetchLock { entries: DomainVec[FetchLockEntry], }
 fn fetch_lock_entry_new() -> FetchLockEntry {
-    return FetchLockEntry { name: "", version: "", hash: "", url: "", git_revision: "", git_object_format: "", subdir: "", fingerprint: 0, lazy: false,
+    return FetchLockEntry { name: "", version: "", hash: "", url: "", git_revision: "", git_object_format: "", subdir: "", fingerprint: 0, lazy: false, offline_missing_pin: "",
         links_native: "", capabilities: DomainVec[String].new(), options: DomainVec[ManifestOption].new(), dependencies: DomainVec[ManifestEntry].new() }
 }
 fn fetch_lock_entry_destroy(entry: FetchLockEntry) { let caps = entry.capabilities; let options = entry.options; let deps = entry.dependencies; caps.drop(); options.drop(); deps.drop() }
@@ -927,6 +927,7 @@ fn fetch_solver_apply(state: FetchState) -> Result[void, String] {
                 selected_index += 1
             }
             if already_selected { i -= 1; continue }
+            if candidate.offline_missing_pin != "" { return Err("offline path dependency has no lockfile pin: " + candidate.offline_missing_pin) }
             let Some(move entry) = state.candidate_entries.remove(i) else { return Err("missing selected lock entry") }
             let Some(move source) = state.candidate_sources.remove(i) else { return Err("missing selected dependency source") }
             state.result.entries.push(move entry); state.sources.push(move source)
@@ -972,11 +973,12 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
         let hash = fetch_package_digest(source, false)?
         entry.hash = hash
         if state.options.offline {
-            let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
-            if locked.hash != hash {
-                return Err("offline path dependency does not match kova.lock: " + dep.alias)
+            match pin { Some(locked) => {
+                if locked.hash != hash { return Err("offline path dependency does not match kova.lock: " + dep.alias) }
+                entry.hash = locked.hash
+            }, None => {
+                entry.offline_missing_pin = dep.alias
             }
-            entry.hash = locked.hash
         }
     } else if dep.git != "" {
         let Some(selection) = fetch_source_for(selections, group, dep.alias) else { return Err("missing Git source selection") }
