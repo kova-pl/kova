@@ -165,7 +165,7 @@ pub fn driver_usage() -> String {
         "  doc [file|directory] [--html] [-o <output>] [--json]\n" +
         "  std <package> --compact\n" +
         "  query <symbol>... [--json] [--layer=l0|all] [--full] [--limit=N]\n" +
-        "  emit-header <file> -o <header>\n" +
+        "  emit-header <file> -o <header> [--emit-layout-asserts] [--check <existing.h>]\n" +
         "  init [dir] [--lib|--bin|--work]\n" +
         "  fetch [project_dir] [--update] [--offline]\n" +
         "  bindgen <file.h> [-o <out.kova>]\n" +
@@ -395,8 +395,20 @@ fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
         for function in exports { let params = function.params; params.drop() }
         records.drop(); exports.drop()
     }
-    let header = driver_emit_c_header(records, exports) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
-    driver_tool_write(plan.output, header) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    let header = driver_emit_c_header(records, exports, driver_has_option(plan, "--emit-layout-asserts")) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
+    if driver_has_option(plan, "--check") {
+        let existing_path = driver_option(plan, "--check") ?? { "" }
+        if unsafe { keel_file_exists(existing_path) } == 0 {
+            return driver_main_error(plan, services, "emit-header --check cannot read `" + existing_path + "`\n", DRIVER_FAILURE)
+        }
+        let existing = unsafe { keel_read_file(existing_path) }
+        if existing != header {
+            return driver_main_error(plan, services, "emit-header --check mismatch: generated header differs from `" + existing_path + "`\n", DRIVER_FAILURE)
+        }
+    }
+    if plan.output_specified {
+        driver_tool_write(plan.output, header) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
+    }
     return DRIVER_SUCCESS
 }
 
@@ -649,7 +661,7 @@ pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServic
         }
         return driver_tool_output(plan, services, report.status, if plan.output_specified { "" } else { report.output }, report.diagnostics)
     }
-    if plan.command == "emit-header" && executable.is_none() { return driver_header(plan, services) }
+    if plan.command == "emit-header" { return driver_header(plan, services) }
     if plan.command == "lsp" {
         if let Some(adapter) = executable { return adapter.lsp() }
         return lsp_run(services.read, services.out, services.query) catch error {
