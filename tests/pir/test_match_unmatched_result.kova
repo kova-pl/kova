@@ -1,0 +1,340 @@
+//! PIR unit tests for `h2c_lower_complex_match` unmatched-result trapping:
+//! - Value-producing complex matches emit a `$mmatch == false` branch to a block
+//!   containing `CBPIR_OP_UNREACHABLE` before the tail `CBPIR_OP_LOAD` of `$mres`.
+//! - Unmatched paths terminate at `CBPIR_OP_UNREACHABLE` and cannot reach `$mres` load.
+//! - Guard-false falls through (`op2 == CBPIR_NONE`) to subsequent arms.
+//! - `$mres` is written only in matched arm execution blocks (alongside `$mmatch = true`).
+//! - Matched arms retain their store and result type.
+//! - Void complex matches do not allocate `$mres` or emit spurious unreachable traps.
+package pir_match_unmatched_result_tests
+
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE,
+    CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_NOT,
+    CBPIR_OP_SET, CBPIR_OP_STORE, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR,
+    CBPIR_XTAG_SYM,
+    CbpirPod,
+    cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_inst,
+    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str, cbpir_validate_blob,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.storage.bytes.{DomainBytes}
+import std.text.{starts_with}
+
+fn u32_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn i64_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn compile_to_verified_cbpir(src: String, file: String) -> DomainBytes {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file, 0, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    if hir.error_count() > 0 {
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, file + ": unexpected HIR error " + first.code + ": " + first.msg)
+        return DomainBytes.new()
+    }
+    let blob = hir_emit_cbpir(hir, false) catch err {
+        assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
+        return DomainBytes.new()
+    }
+    cbpir_validate_blob(blob) catch err {
+        assert_msg(false, file + ": cbpir_validate_blob failed: " + err)
+    }
+    cbpir_verify(blob) catch err {
+        assert_msg(false, file + ": cbpir_verify failed: " + err)
+    }
+    return blob
+}
+
+fn find_pod_for_fn(blob: DomainBytes, want_suffix: String) -> Result[CbpirPod, String] {
+    let fdir = cbpir_read_section_dir(blob, 6)?
+    let fn_count = builtin.bitcast[i64](fdir.count)
+    let mut target_fid: u32 = CBPIR_NONE
+    for i in 0..fn_count {
+        let fid = i64_u32(i)
+        let fd = cbpir_read_func(blob, fid)?
+        let nm = cbpir_read_sym_str(blob, fd.name_sym)?
+        if nm == want_suffix || nm == "demo." + want_suffix {
+            target_fid = fid
+            break
+        }
+    }
+    if target_fid == CBPIR_NONE {
+        return Err("function not found in CBPIR: " + want_suffix)
+    }
+    let pdir = cbpir_read_section_dir(blob, 7)?
+    let pod_count = builtin.bitcast[i64](pdir.count)
+    for pi in 0..pod_count {
+        let pod = cbpir_read_pod(blob, i64_u32(pi))?
+        if pod.fn_id == target_fid {
+            return Ok(pod)
+        }
+    }
+    return Err("pod not found for function: " + want_suffix)
+}
+
+fn var_sym_name(blob: DomainBytes, pod: CbpirPod, local_id: u32) -> Result[String, String] {
+    if local_id == CBPIR_NONE || u32_i64(local_id) >= u32_i64(pod.insts_len) {
+        return Ok("")
+    }
+    let ins = cbpir_read_inst(blob, pod.insts_start + local_id)?
+    if ins.opcode != CBPIR_OP_VAR {
+        return Ok("")
+    }
+    return cbpir_read_sym_str(blob, ins.op0)
+}
+
+fn is_not_matched_cond(blob: DomainBytes, pod: CbpirPod, cond_local: u32, matched_sym: u32) -> Result[bool, String] {
+    if cond_local == CBPIR_NONE || u32_i64(cond_local) >= u32_i64(pod.insts_len) {
+        return Ok(false)
+    }
+    let not_ins = cbpir_read_inst(blob, pod.insts_start + cond_local)?
+    if not_ins.opcode != CBPIR_OP_NOT {
+        return Ok(false)
+    }
+    if not_ins.op0 == CBPIR_NONE || u32_i64(not_ins.op0) >= u32_i64(pod.insts_len) {
+        return Ok(false)
+    }
+    let var_ins = cbpir_read_inst(blob, pod.insts_start + not_ins.op0)?
+    return Ok(var_ins.opcode == CBPIR_OP_VAR && var_ins.op0 == matched_sym)
+}
+
+fn assert_complex_match_traps_before_mres_load(
+    blob: DomainBytes,
+    pod: CbpirPod,
+    expected_arms: i64,
+    label: String,
+) -> Result[void, String] {
+    let mut found_outer: i64 = -1
+    let mut matched_sym: u32 = CBPIR_NONE
+    let mut res_sym: u32 = CBPIR_NONE
+    let mut res_ty: u32 = CBPIR_NONE
+    let mut unreach_blk_idx: u32 = CBPIR_NONE
+
+    for bi in 0..u32_i64(pod.blocks_len) {
+        let blk = cbpir_read_block(blob, pod.blocks_start + i64_u32(bi))?
+        if blk.tail_inst == CBPIR_NONE {
+            continue
+        }
+        let tail = cbpir_read_inst(blob, pod.insts_start + blk.tail_inst)?
+        if tail.opcode != CBPIR_OP_LOAD {
+            continue
+        }
+        let lname = var_sym_name(blob, pod, tail.op0)?
+        if !starts_with(lname, "$mres_") {
+            continue
+        }
+        found_outer = bi
+        res_ty = tail.type_id
+        let rp_ins = cbpir_read_inst(blob, pod.insts_start + tail.op0)?
+        res_sym = rp_ins.op0
+
+        let mut saw_mmatch_let = false
+        let mut saw_mres_alloca = false
+        let mut not_matched_branches: i64 = 0
+        let mut last_branch_op1: u32 = CBPIR_NONE
+        let mut last_branch_op2: u32 = CBPIR_NONE
+        let mut last_branch_is_not_matched = false
+        let mut last_stmt_idx: i64 = -1
+
+        for k in 0..u32_i64(blk.insts_len) {
+            let sid = cbpir_read_extra_u32(blob, blk.insts_start + i64_u32(k))?
+            let ins = cbpir_read_inst(blob, pod.insts_start + sid)?
+            if ins.opcode == CBPIR_OP_LET {
+                let sname = cbpir_read_sym_str(blob, ins.op0)?
+                if starts_with(sname, "$mmatch_") {
+                    saw_mmatch_let = true
+                    matched_sym = ins.op0
+                } else if ins.op0 == res_sym {
+                    let init_ins = cbpir_read_inst(blob, pod.insts_start + ins.op1)?
+                    assert_msg(init_ins.opcode == CBPIR_OP_ALLOCA, label + ": $mres must be allocated with CBPIR_OP_ALLOCA")
+                    saw_mres_alloca = true
+                }
+            } else if ins.opcode == CBPIR_OP_STORE {
+                let dst = var_sym_name(blob, pod, ins.op0)?
+                assert_msg(dst != lname, label + ": $mres must not be written directly in outer_blk")
+            } else if ins.opcode == CBPIR_OP_BRANCH {
+                assert_msg(matched_sym != CBPIR_NONE, label + ": $mmatch let must precede match branches")
+                if is_not_matched_cond(blob, pod, ins.op0, matched_sym)? {
+                    not_matched_branches += 1
+                    last_branch_op1 = ins.op1
+                    last_branch_op2 = ins.op2
+                    last_branch_is_not_matched = true
+                    last_stmt_idx = k
+                }
+            }
+        }
+
+        assert_msg(saw_mmatch_let, label + ": outer_blk must bind $mmatch")
+        assert_msg(saw_mres_alloca, label + ": outer_blk must alloca $mres")
+        assert_msg(
+            not_matched_branches == expected_arms + 1,
+            label + ": expected arm dispatches + 1 unmatched trap branch guarded by !$mmatch",
+        )
+        assert_msg(
+            last_branch_is_not_matched && last_stmt_idx == u32_i64(blk.insts_len) - 1,
+            label + ": !$mmatch trap branch must be the final statement immediately before $mres load",
+        )
+        assert_msg(last_branch_op1 != CBPIR_NONE, label + ": unmatched trap branch must target an unreachable block")
+        assert_msg(last_branch_op2 == CBPIR_NONE, label + ": matched path must fall through to $mres load")
+        unreach_blk_idx = last_branch_op1
+        break
+    }
+
+    assert_msg(found_outer >= 0, label + ": expected complex match outer block loading $mres")
+    assert_msg(unreach_blk_idx != CBPIR_NONE, label + ": expected unmatched unreachable block")
+
+    // Verify the unmatched exit block terminates with CBPIR_OP_UNREACHABLE and cannot reach $mres load.
+    let ublk = cbpir_read_block(blob, pod.blocks_start + unreach_blk_idx)?
+    assert_msg(ublk.insts_len == 1, label + ": unmatched exit block must contain exactly 1 statement")
+    assert_msg(ublk.tail_inst == CBPIR_NONE, label + ": unmatched exit block must not have a tail load")
+    let u_sid = cbpir_read_extra_u32(blob, ublk.insts_start)?
+    let u_ins = cbpir_read_inst(blob, pod.insts_start + u_sid)?
+    assert_msg(u_ins.opcode == CBPIR_OP_UNREACHABLE, label + ": unmatched exit block must terminate with CBPIR_OP_UNREACHABLE")
+
+    // Verify every store to $mres occurs inside a matched arm execution block that also sets $mmatch = true.
+    let mut store_blocks: i64 = 0
+    for bi in 0..u32_i64(pod.blocks_len) {
+        let blk = cbpir_read_block(blob, pod.blocks_start + i64_u32(bi))?
+        let mut sets_matched = false
+        let mut stores_mres = false
+        for k in 0..u32_i64(blk.insts_len) {
+            let sid = cbpir_read_extra_u32(blob, blk.insts_start + i64_u32(k))?
+            let ins = cbpir_read_inst(blob, pod.insts_start + sid)?
+            if ins.opcode == CBPIR_OP_SET && ins.op1 >= 2 {
+                let xtag = cbpir_read_extra_u32(blob, ins.op0)?
+                let xsym = cbpir_read_extra_u32(blob, ins.op0 + 1)?
+                if xtag == CBPIR_XTAG_SYM && xsym == matched_sym {
+                    sets_matched = true
+                }
+            } else if ins.opcode == CBPIR_OP_STORE {
+                let dst_ins = cbpir_read_inst(blob, pod.insts_start + ins.op0)?
+                if dst_ins.opcode == CBPIR_OP_VAR && dst_ins.op0 == res_sym {
+                    let val_ins = cbpir_read_inst(blob, pod.insts_start + ins.op1)?
+                    assert_msg(val_ins.type_id == res_ty, label + ": stored arm value type must match $mres load type")
+                    stores_mres = true
+                }
+            }
+        }
+        if stores_mres {
+            assert_msg(sets_matched, label + ": $mres may only be written in a block that sets $mmatch = true")
+            store_blocks += 1
+        }
+    }
+    assert_msg(store_blocks == expected_arms, label + ": each match arm execution block must store to $mres")
+    return Ok(void)
+}
+
+@test("guarded complex value match traps via CBPIR_OP_UNREACHABLE before $mres load")
+fn test_guarded_match_unmatched_unreachable_before_load() -> Result[void, String] {
+    let src = "package demo\n" +
+        "fn pick(x: i64) -> i64 {\n" +
+        "    return match x {\n" +
+        "        v if v > 10 => v + 1,\n" +
+        "        v if v > 0 => v + 2,\n" +
+        "    }\n" +
+        "}\n"
+    let blob = compile_to_verified_cbpir(src, "guarded_match.kova")
+    defer blob.destroy()
+
+    let pod = find_pod_for_fn(blob, "pick")?
+    assert_complex_match_traps_before_mres_load(blob, pod, 2, "guarded pick")?
+
+    // Verify guard blocks have op2 == CBPIR_NONE so guard-false continues to subsequent arms.
+    let mut guard_branches: i64 = 0
+    for bi in 0..u32_i64(pod.blocks_len) {
+        let blk = cbpir_read_block(blob, pod.blocks_start + i64_u32(bi))?
+        if blk.insts_len != 1 {
+            continue
+        }
+        let sid = cbpir_read_extra_u32(blob, blk.insts_start)?
+        let ins = cbpir_read_inst(blob, pod.insts_start + sid)?
+        if ins.opcode == CBPIR_OP_BRANCH && ins.op1 != CBPIR_NONE && ins.op2 == CBPIR_NONE {
+            let tgt = cbpir_read_block(blob, pod.blocks_start + ins.op1)?
+            if tgt.insts_len >= 2 {
+                let first_sid = cbpir_read_extra_u32(blob, tgt.insts_start)?
+                let first_ins = cbpir_read_inst(blob, pod.insts_start + first_sid)?
+                if first_ins.opcode == CBPIR_OP_SET {
+                    guard_branches += 1
+                }
+            }
+        }
+    }
+    assert_msg(guard_branches == 2, "guarded pick: both guard blocks must fall through on false to search later arms")
+    return Ok(void)
+}
+
+@test("or-pattern and tuple complex value matches trap unmatched path before $mres load")
+fn test_or_and_tuple_complex_matches_trap_before_load() -> Result[void, String] {
+    let src = "package demo\n" +
+        "enum Reading { Left(i64), Right(i64) }\n" +
+        "fn measure(r: Reading) -> i64 {\n" +
+        "    return match r {\n" +
+        "        Reading.Left(v) | Reading.Right(v) => v,\n" +
+        "    }\n" +
+        "}\n" +
+        "fn choose_pair(p: (i64, i64)) -> i64 {\n" +
+        "    return match p {\n" +
+        "        (a, b) if a > b => a,\n" +
+        "        (a, b) => b,\n" +
+        "    }\n" +
+        "}\n"
+    let blob = compile_to_verified_cbpir(src, "or_tuple_match.kova")
+    defer blob.destroy()
+
+    let pod_measure = find_pod_for_fn(blob, "measure")?
+    assert_complex_match_traps_before_mres_load(blob, pod_measure, 1, "or-pattern measure")?
+
+    let pod_pair = find_pod_for_fn(blob, "choose_pair")?
+    assert_complex_match_traps_before_mres_load(blob, pod_pair, 2, "tuple choose_pair")?
+    return Ok(void)
+}
+
+@test("string-literal complex match with block arms preserves arm store, result type, and unmatched trap")
+fn test_string_match_preserves_store_and_result_type() -> Result[void, String] {
+    let src = "package demo\n" +
+        "fn classify(tag: String) -> i64 {\n" +
+        "    return match tag {\n" +
+        "        \"a\" => 10,\n" +
+        "        \"b\" => 20,\n" +
+        "    }\n" +
+        "}\n"
+    let blob = compile_to_verified_cbpir(src, "str_match.kova")
+    defer blob.destroy()
+
+    let pod = find_pod_for_fn(blob, "classify")?
+    assert_complex_match_traps_before_mres_load(blob, pod, 2, "string classify")?
+    return Ok(void)
+}
+
+@test("void complex match does not allocate $mres or emit spurious unmatched trap")
+fn test_void_complex_match_no_mres_load_or_trap() -> Result[void, String] {
+    let src = "package demo\n" +
+        "fn maybe_touch(x: i64) {\n" +
+        "    match x {\n" +
+        "        v if v > 0 => void,\n" +
+        "    }\n" +
+        "}\n"
+    let blob = compile_to_verified_cbpir(src, "void_match.kova")
+    defer blob.destroy()
+
+    let pod = find_pod_for_fn(blob, "maybe_touch")?
+    for i in 0..u32_i64(pod.insts_len) {
+        let ins = cbpir_read_inst(blob, pod.insts_start + i64_u32(i))?
+        assert_msg(ins.opcode != CBPIR_OP_UNREACHABLE, "void match must not emit CBPIR_OP_UNREACHABLE")
+        if ins.opcode == CBPIR_OP_LET {
+            let nm = cbpir_read_sym_str(blob, ins.op0)?
+            assert_msg(!starts_with(nm, "$mres_"), "void match must not allocate $mres")
+        }
+    }
+    return Ok(void)
+}
