@@ -37,6 +37,14 @@ type LedgerRefHook = extern "C" fn(usize)
 @no_suspend
 extern "C" fn keel_mem_ledger_register_lifecycle(retain_fn: LedgerRefHook, release_fn: LedgerRefHook)
 
+@no_alloc
+@no_suspend
+extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_cleanup_remove(node: usize)
+
 pub const LEDGER_DEFAULT_QUANTUM_BYTES: i64 = 2097152
 pub const LEDGER_SOFT_QUANTUM_BYTES: i64 = 65536
 
@@ -468,17 +476,28 @@ fn ledger_invoke_node_hook(ctrl: i64, needed: i64) -> bool {
     if !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {
         return false
     }
+    // A trapping reclaim hook can unwind across the native isolation boundary
+    // without running lexical `defer` blocks; register a runtime cleanup node
+    // alongside `defer` so normal returns and trap unwinds each release once.
+    let release_gate: extern "C" fn(usize, i32) = |gate_addr: usize, _reason: i32| {
+        atomic_store_u64(gate_addr, 0, .Release)
+    }
+    let mut gate_guard: [4]u64 = [0; 4]
+    let gate_node = unsafe { builtin.addr(builtin.stack_addr(gate_guard)) }
+    unsafe { keel_cleanup_register_owned(gate_node, release_gate, gate) }
+    defer {
+        unsafe { keel_cleanup_remove(gate_node) }
+        atomic_store_u64(gate, 0, .Release)
+    }
     // A clear or replacement may have drained the gate since our fast check.
     let active_box = builtin.lossy_to[i64](atomic_load_u64(active, .Acquire))
     if active_box == 0 {
-        atomic_store_u64(gate, 0, .Release)
         return false
     }
     let before = ledger_node_used(ctrl)
     let record = unsafe { ptr_load[LedgerHookBox](active_box, 0) }
     let cb = record.hook
     let reported = cb(record.ctx, needed)
-    atomic_store_u64(gate, 0, .Release)
 
     let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_RECLAIM_CALLS), 1)
     let after = ledger_node_used(ctrl)
