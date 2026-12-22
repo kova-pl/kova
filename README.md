@@ -20,6 +20,7 @@
 ```kova
 package main
 
+import std.bytes.bytesize.{ByteSize}
 import std.io.{println}
 import std.mem.{ArenaMgr}
 import std.task.{TaskMgr, TaskScope}
@@ -27,11 +28,11 @@ import std.time.{Deadline, Duration}
 
 @no_suspend
 fn format_metric(label: String, ms: i64) -> String {
-    return "${label}: ${ms}ms"
+    return f"{label}: {ms}ms"
 }
 
 fn main() -> Result[void, String] {
-    let arena = ArenaMgr.new(64.mb())
+    let arena = ArenaMgr.new(ByteSize.b((64 * 1024 * 1024) as u64))
     defer arena.destroy()
 
     let mgr = TaskMgr.new(4)
