@@ -130,7 +130,7 @@ fn write_json_value(buffer: i64, value: LogValue) -> void {
     }
 }
 
-const REPORT_EVENT_PREFIX: String = "__kova_report__:"
+const REPORT_ID_FIELD: String = "__kova_report_id"
 const REPORT_RING_CAPACITY: i64 = 128
 
 struct ReportRing {
@@ -318,11 +318,9 @@ pub fn poll_event() -> Option[ObsEvent] {
         i += 1
     }
     let mut event_name = export_text_to_string(record.message)
-    if starts_with(event_name, REPORT_EVENT_PREFIX) {
-        let status = byte_slice(event_name, byte_len(REPORT_EVENT_PREFIX), byte_len(event_name))
-        let report_id = fields.get_int("__kova_report_id") ?? 0
+    let report_id = fields.get_int(REPORT_ID_FIELD) ?? 0
+    if report_id != 0 {
         event_name = report_ring_take(report_id) ?? ""
-        fields = LogFields.empty().str("status", status)
     }
     return Some(ObsEvent {
         name: event_name,
@@ -538,7 +536,7 @@ fn emit_bounded_with_report(ev: ObsEvent, report: String, capacity: u32) -> Emit
     record.anchor.trace_id_hi = ev.trace_id_hi
     record.anchor.trace_id_lo = ev.trace_id_lo
     record.anchor.span_id = ev.span_id
-    record.message = copy_export_text(ev.name)
+    record.message = copy_export_text(if byte_len(report) > 0 { report } else { ev.name })
     record.field_count = builtin.lossy_to[u32](merged.size)
     let mut index = 0
     while index < merged.size {
@@ -568,9 +566,10 @@ pub fn record_failure_at[E: ErrorDisplay](report: Report[E], site_id: u32) -> Em
     let status = report.status()
     let status_name = error_status_name(status)
     let report_id = report_ring_append(payload)
-    let fields = LogFields.empty().str("status", status_name).int("__kova_report_id", report_id)
-    let event = ObsEvent.create(LogLevel.Error, REPORT_EVENT_PREFIX + status_name).with_site(site_id).with_fields(fields)
-    let receipt = emit(event)
+    let code = report.current().error_code()
+    let fields = LogFields.empty().str("code", code).str("status", status_name).int(REPORT_ID_FIELD, report_id)
+    let event = ObsEvent.create(LogLevel.Error, payload).with_site(site_id).with_fields(fields)
+    let receipt = emit_bounded_with_report(event, payload, LOG_EXPORT_CAPACITY)
     if !receipt.admitted { report_ring_take(report_id) }
     return receipt
 }
