@@ -311,11 +311,11 @@ static void test_cold_error_packet(void) {
                       "[BOTH] two causes @ 24\n  [WRAP] context @ 21\n    [FIRST] original @ 20"
                       "\n  [NEST] nested @ 23\n    [SECOND] a \"quoted\" value @ 22") == 0);
     CHECK(strcmp(keel_cold_err_format_json(tree),
-                      "{\"code\":\"BOTH\",\"message\":\"two causes\",\"site_id\":24,\"fields\":[],\"causes\":["
-                      "{\"code\":\"WRAP\",\"message\":\"context\",\"site_id\":21,\"fields\":[],\"causes\":["
-                      "{\"code\":\"FIRST\",\"message\":\"original\",\"site_id\":20,\"fields\":[],\"causes\":[]}]},"
-                      "{\"code\":\"NEST\",\"message\":\"nested\",\"site_id\":23,\"fields\":[],\"causes\":["
-                      "{\"code\":\"SECOND\",\"message\":\"a \\\"quoted\\\" value\",\"site_id\":22,\"fields\":[],\"causes\":[]}]}]}") == 0);
+                      "{\"code\":\"BOTH\",\"status\":\"permanent\",\"message\":\"two causes\",\"site_id\":24,\"fields\":[],\"causes\":["
+                      "{\"code\":\"WRAP\",\"status\":\"permanent\",\"message\":\"context\",\"site_id\":21,\"fields\":[],\"causes\":["
+                      "{\"code\":\"FIRST\",\"status\":\"permanent\",\"message\":\"original\",\"site_id\":20,\"fields\":[],\"causes\":[]}]},"
+                      "{\"code\":\"NEST\",\"status\":\"permanent\",\"message\":\"nested\",\"site_id\":23,\"fields\":[],\"causes\":["
+                      "{\"code\":\"SECOND\",\"status\":\"permanent\",\"message\":\"a \\\"quoted\\\" value\",\"site_id\":22,\"fields\":[],\"causes\":[]}]}]}") == 0);
     keel_cold_err_free(tree);
     CHECK(keel_cold_err_live_count() == 0);
     keel_cold_err_t a = keel_cold_err_new("A", "first", 31);
@@ -346,6 +346,24 @@ static void test_cold_error_packet(void) {
     keel_cold_err_t large = keel_cold_err_with_field(packets[ARRAY_COUNT(packets) - 1], "long", long_field, false);
     CHECK(strlen(keel_cold_err_format_chain(large)) == sizeof(long_field) - 1 + strlen("[E] short (long=) @ 16"));
     for (size_t i = 0; i < ARRAY_COUNT(packets); ++i) keel_cold_err_free(packets[i]);
+    CHECK(keel_cold_err_live_count() == 0);
+}
+
+static void test_cold_error_status_json_cache(void) {
+    keel_cold_err_t error = keel_cold_err_new("STATUS", "cache", 61);
+    CHECK(strstr(keel_cold_err_format_json(error), "\"status\":\"permanent\"") != NULL);
+    keel_cold_err_set_status(error, 1);
+    CHECK(keel_cold_err_status(error) == 1);
+    CHECK(strstr(keel_cold_err_format_json(error), "\"status\":\"temporary\"") != NULL);
+    keel_cold_err_free(error);
+
+    keel_cold_err_t oom = -1;
+    CHECK(strstr(keel_cold_err_format_json(oom), "\"status\":\"permanent\"") != NULL);
+
+    keel_cold_err_t empty = keel_cold_err_aggregate("EMPTY", "no children", 62, NULL, 0);
+    CHECK(keel_cold_err_status(empty) == 0);
+    CHECK(strstr(keel_cold_err_format_json(empty), "\"status\":\"permanent\"") != NULL);
+    keel_cold_err_free(empty);
     CHECK(keel_cold_err_live_count() == 0);
 }
 typedef struct { keel_cold_err_t root; keel_cold_err_t left; keel_cold_err_t right; } ColdGuardFaultScene;
@@ -1002,6 +1020,7 @@ int64_t keel_test_runtime_cases(void) {
     test_german_text();
     test_collection_versions_and_pins();
     test_cold_error_packet();
+    test_cold_error_status_json_cache();
     test_cold_error_allocation_counter();
     test_cold_error_guard_aggregate_transfer();
     test_cold_error_overlapping_guarded_trees();
