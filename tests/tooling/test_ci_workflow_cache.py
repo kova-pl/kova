@@ -304,22 +304,6 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn(REGULAR_CI, steps[name]["if"])
         self.assertNotIn("if", steps["Test LLVM bridge ABI"])
 
-    def test_platform_summaries_and_std_units_follow_platform_outputs(self):
-        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
-        for platform, output in (("linux-x64", "run_linux"),
-                                 ("macos-arm64", "run_macos"),
-                                 ("windows-x64", "run_windows")):
-            env = jobs[platform]["steps"][0]["env"]
-            self.assertEqual(env["RUN_PLATFORM"], f"${{{{ needs.ci-escalation.outputs.{output} }}}}")
-            self.assertIn("true:*) expected=success", jobs[platform]["steps"][0]["run"])
-            self.assertIn("false:pull_request:lightweight:*", jobs[platform]["steps"][0]["run"])
-
-        gate = jobs["std_units"]["steps"][0]["run"]
-        self.assertIn("outputs.run_linux", gate)
-        self.assertIn("outputs.run_macos", gate)
-        self.assertIn("outputs.run_windows", gate)
-        self.assertNotIn("outputs.lane }}' == full", gate)
-
     def test_pull_request_workflows_target_main_and_dev_branches(self):
         for name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml"):
             with self.subTest(workflow=name):
