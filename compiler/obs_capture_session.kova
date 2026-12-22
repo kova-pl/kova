@@ -20,7 +20,14 @@ package stage1.obs_capture_session
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.text.scan.{byte_len}
+import rt.atomic.{atomic_fetch_add_i64}
 import rt.obs.pred_vm.{eval_native_plan, verify_native_plan}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(address: usize)
+
+const SESSION_ATOMIC_RESERVATIONS: usize = 0
+const SESSION_ATOMIC_IN_FLIGHT: usize = 8
 
 import stage1.obs_runtime_contract.{
     CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
@@ -155,10 +162,12 @@ pub struct CaptureSessionController {
     pub worker_count: i64,
     pub worker_armed: Vec[bool],
     pub in_flight_writers: i64,
+    pub reservation_count: i64,
     pub retirement_pending: bool,
     pub reserved_pool_bytes: i64,
     pub attempt_budget: i64,
     pub capture_byte_budget: i64,
+    pub claimed_payload_bytes: i64,
     pub export_byte_budget: i64,
     pub attempts_charged: i64,
     pub prep_units_charged: i64,
@@ -171,6 +180,7 @@ pub struct CaptureSessionController {
     pub collector_connected: bool,
     pub wire_remaining_attempts_known: bool,
     pub pred_rejected_count: i64,
+    pub atomic_state: usize,
     pub worker_pids: Vec[i64],
     pub shard_metas: Vec[ShardSampleMeta],
     pub dropped_ranges: Vec[DroppedRange],
@@ -179,7 +189,16 @@ pub struct CaptureSessionController {
 
 impl CaptureSessionController {
     pub fn destroy(move self) -> void {
+        let live_writers = if self.atomic_state != 0 {
+            atomic_fetch_add_i64(self.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 0)
+        } else {
+            self.in_flight_writers
+        }
+        if live_writers > 0 {
+            return
+        }
         let CaptureSessionController {
+            atomic_state,
             worker_armed: move worker_armed,
             worker_pids: move worker_pids,
             shard_metas: move shard_metas,
@@ -192,6 +211,9 @@ impl CaptureSessionController {
         shard_metas.drop()
         dropped_ranges.drop()
         records.drop()
+        if atomic_state != 0 {
+            unsafe { free(atomic_state) }
+        }
     }
 }
 
@@ -205,6 +227,10 @@ pub fn open_capture_session(
     // Check idempotent replay or single-lease / retirement_pending busy conflict against previous session
     match prev_opt {
         Some(move prev) => {
+            let mut prev = move prev
+            if prev.atomic_state != 0 {
+                prev.in_flight_writers = atomic_fetch_add_i64(prev.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 0)
+            }
             if prev.idempotency_key == plan.idempotency_key &&
             session_state_name(prev.state) != "Rejected" {
                 // Idempotent replay returns existing session WITHOUT extending expires_at_ns!
@@ -214,9 +240,13 @@ pub fn open_capture_session(
             session_state_name(prev.state) == "Arming" ||
             session_state_name(prev.state) == "Armed" ||
             session_state_name(prev.state) == "Draining"
-            if prev_active || prev.retirement_pending {
+            if prev.retirement_pending || prev.in_flight_writers > 0 {
                 let was_retiring = prev.retirement_pending
-                prev.destroy()
+                // The old lease owns storage that an in-flight producer may still
+                // reference. Mark it retired and leave destruction to the final
+                // writer completion path. Never destroy this moved session here.
+                prev.retirement_pending = true
+                prev.lease_state = UnderlyingLeaseState.RetiredWaitingQuiescence
                 return make_rejected_session(
                     plan,
                     now_ns,
@@ -225,6 +255,14 @@ pub fn open_capture_session(
                     } else {
                         "CAP_BUSY_SINGLE_DETAILED_LEASE"
                     },
+                )
+            }
+            if prev_active {
+                prev.destroy()
+                return make_rejected_session(
+                    plan,
+                    now_ns,
+                    "CAP_BUSY_SINGLE_DETAILED_LEASE",
                 )
             }
             let next_gen = prev.session_generation + 1
@@ -265,10 +303,12 @@ fn make_rejected_session(
         worker_count: plan.worker_count,
         worker_armed: move armed,
         in_flight_writers: 0,
+        reservation_count: 0,
         retirement_pending: false,
         reserved_pool_bytes: 0,
         attempt_budget: plan.attempt_budget,
         capture_byte_budget: plan.capture_byte_budget,
+        claimed_payload_bytes: 0,
         export_byte_budget: plan.export_byte_budget,
         attempts_charged: 0,
         prep_units_charged: 0,
@@ -281,6 +321,7 @@ fn make_rejected_session(
         collector_connected: true,
         wire_remaining_attempts_known: false,
         pred_rejected_count: 0,
+        atomic_state: 0,
         worker_pids: move pids,
         shard_metas: move metas,
         dropped_ranges: move drops,
@@ -330,6 +371,14 @@ fn admit_fresh_session(
     let mut metas = Vec[ShardSampleMeta].new()
     let mut drops = Vec[DroppedRange].new()
     let mut recs = Vec[ClaimedCaptureRecord].new()
+    let atomic_state = unsafe { malloc(16) }
+    if atomic_state == 0 {
+        return make_rejected_session(plan, now_ns, "CAP_ATOMIC_STATE_ALLOCATION_FAILED")
+    }
+    unsafe {
+        ptr_store[i64](builtin.lossy_to[i64](atomic_state + SESSION_ATOMIC_RESERVATIONS), 0, 0)
+        ptr_store[i64](builtin.lossy_to[i64](atomic_state + SESSION_ATOMIC_IN_FLIGHT), 0, 0)
+    }
     return CaptureSessionController {
         session_id: gen_num,
         session_generation: gen_num,
@@ -350,10 +399,12 @@ fn admit_fresh_session(
         worker_count: plan.worker_count,
         worker_armed: move armed,
         in_flight_writers: 0,
+        reservation_count: 0,
         retirement_pending: false,
         reserved_pool_bytes: plan.max_hits * 128,
         attempt_budget: plan.attempt_budget,
         capture_byte_budget: plan.capture_byte_budget,
+        claimed_payload_bytes: 0,
         export_byte_budget: plan.export_byte_budget,
         attempts_charged: 0,
         prep_units_charged: 1,
@@ -366,6 +417,7 @@ fn admit_fresh_session(
         collector_connected: true,
         wire_remaining_attempts_known: false,
         pred_rejected_count: 0,
+        atomic_state: atomic_state,
         worker_pids: move pids,
         shard_metas: move metas,
         dropped_ranges: move drops,
@@ -544,18 +596,41 @@ pub fn on_candidate_event(
         return s
     }
 
-    // Atomic reservation slot claim check (`max_hits` never exceeded!)
-    if s.records.len() >= s.max_hits {
+    if payload_bytes < 0 {
+        s.failed_claims_charged += 1
+        s.reject_code = "CAP_PAYLOAD_LENGTH_INVALID"
+        return transition_to_closed_or_draining(move s, TerminalReason.Failed)
+    }
+
+    // Reserve the hit before examining the record vector. This counter is the
+    // linearization point for concurrent candidates, so two writers cannot both
+    // observe the same free slot.
+    let reservation = atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_RESERVATIONS, 1)
+    s.reservation_count = reservation + 1
+    if reservation >= s.max_hits {
+        atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_RESERVATIONS, -1)
+        s.reservation_count -= 1
         s.failed_claims_charged += 1
         return transition_to_closed_or_draining(move s, TerminalReason.Completed)
     }
-    let used_bytes = s.records.len() * payload_bytes
-    if used_bytes + payload_bytes > s.capture_byte_budget {
+
+    // Subtract before comparing to avoid multiplication and addition overflow.
+    if s.claimed_payload_bytes < 0 || s.claimed_payload_bytes > s.capture_byte_budget {
+        atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_RESERVATIONS, -1)
+        s.reservation_count -= 1
+        s.failed_claims_charged += 1
+        s.reject_code = "CAP_CAPTURE_ACCOUNTING_INVALID"
+        return transition_to_closed_or_draining(move s, TerminalReason.BudgetExhausted)
+    }
+    let remaining_bytes = s.capture_byte_budget - s.claimed_payload_bytes
+    if payload_bytes > remaining_bytes {
+        atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_RESERVATIONS, -1)
+        s.reservation_count -= 1
         s.failed_claims_charged += 1
         return transition_to_closed_or_draining(move s, TerminalReason.BudgetExhausted)
     }
 
-    let seq = s.records.len() + 1
+    let seq = reservation + 1
     s.records.push(ClaimedCaptureRecord {
         claim_seq: seq,
         worker_id: worker_id,
@@ -566,8 +641,9 @@ pub fn on_candidate_event(
         payload_bytes: payload_bytes,
         writer_completed: !keep_writer_in_flight,
     })
+    s.claimed_payload_bytes += payload_bytes
     if keep_writer_in_flight {
-        s.in_flight_writers += 1
+        s.in_flight_writers = atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 1) + 1
     }
 
     if s.records.len() >= s.max_hits {
@@ -633,11 +709,19 @@ pub fn close_or_cancel_session(
 }
 
 pub fn complete_in_flight_writers(move mut s: CaptureSessionController) -> CaptureSessionController {
-    s.in_flight_writers = 0
-    if session_state_name(s.state) == "Draining" {
-        s.state = SessionState.Closed
+    // A completion acknowledges one producer. Never zero a shared counter,
+    // since another producer may still be copying into the retired slot.
+    if s.atomic_state == 0 {
+        return s
     }
-    if session_state_name(s.state) == "Closed" {
+    let previous = atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_IN_FLIGHT, -1)
+    if previous <= 0 {
+        atomic_fetch_add_i64(s.atomic_state + SESSION_ATOMIC_IN_FLIGHT, 1)
+        return s
+    }
+    s.in_flight_writers = previous - 1
+    if previous == 1 && session_state_name(s.state) == "Draining" {
+        s.state = SessionState.Closed
         s.retirement_pending = false
         s.lease_state = UnderlyingLeaseState.Reclaimed
         s.reserved_pool_bytes = 0
@@ -839,6 +923,29 @@ pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessio
 pub const HINDSIGHT_RING_MAX_BYTES: i64 = 16384
 pub const HINDSIGHT_RATE_WINDOW_NS: i64 = 30000000000
 pub const HINDSIGHT_MAX_TRIGGERS_PER_WINDOW: i64 = 3
+pub const HINDSIGHT_DROPPED_RANGE_BYTES: i64 = 48
+
+fn hindsight_accounted_bytes(
+    payload_bytes: i64,
+    trace_id: String,
+    span_id: String,
+    parent_id: String,
+    event_kind: String,
+) -> i64 {
+    let payload = if payload_bytes > 0 { payload_bytes } else { 64 }
+    let mut total = payload
+    let lengths = [byte_len(trace_id), byte_len(span_id), byte_len(parent_id), byte_len(event_kind), HINDSIGHT_DROPPED_RANGE_BYTES]
+    let mut i = 0
+    while i < lengths.len() {
+        let n = lengths[i]
+        if n < 0 || total > 9223372036854775807 - n {
+            return 9223372036854775807
+        }
+        total += n
+        i += 1
+    }
+    return total
+}
 
 pub struct HindsightRecord {
     pub seq: i64,
@@ -850,6 +957,7 @@ pub struct HindsightRecord {
     pub parent_id: String,
     pub event_kind: String,
     pub payload_bytes: i64,
+    pub accounted_bytes: i64,
     pub scalar0: i64,
     pub scalar1: i64,
 }
@@ -924,7 +1032,7 @@ impl HindsightFlightRecorder {
     ) -> void {
         let seq = self.next_seq
         self.next_seq += 1
-        let entry_bytes = if payload_bytes > 0 { payload_bytes } else { 64 }
+        let entry_bytes = hindsight_accounted_bytes(payload_bytes, trace_id, span_id, parent_id, event_kind)
         if entry_bytes > self.max_bytes {
             self.evicted_total += 1
             self.dropped_ranges.push(DroppedRange {
@@ -950,7 +1058,7 @@ impl HindsightFlightRecorder {
                     }
                     drop_end = evicted.seq
                     drop_count += 1
-                    self.used_bytes -= evicted.payload_bytes
+                    self.used_bytes -= evicted.accounted_bytes
                     self.evicted_total += 1
                 },
                 None => { break },
@@ -975,7 +1083,8 @@ impl HindsightFlightRecorder {
             span_id: span_id,
             parent_id: parent_id,
             event_kind: event_kind,
-            payload_bytes: entry_bytes,
+            payload_bytes: if payload_bytes > 0 { payload_bytes } else { 64 },
+            accounted_bytes: entry_bytes,
             scalar0: scalar0,
             scalar1: scalar1,
         })

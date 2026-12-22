@@ -319,3 +319,38 @@ fn test_capture_byte_budget_rejects_negative_and_i64_max_allows_zero_and_drains_
     assert_eq(s_drain.claimed_payload_bytes, 16000)
     s_drain.destroy()
 }
+
+@test("multiple in-flight writers drain by reference count and defer reopen retirement")
+fn test_multiple_in_flight_writers_drain_by_reference_count_and_defer_reopen_retirement() {
+    let limits = CaptureSessionLimits.default_v1()
+    let mut plan = base_plan("inv-drain-refcount")
+    plan.max_hits = 2
+    let mut s = open_capture_session(None, plan, 1000, limits)
+    s = confirm_worker_armed(s, 0)
+    s = confirm_worker_armed(s, 1)
+    s = finalize_arming_window(s)
+    s = on_candidate_event(s, 0, 1, 1010, true, 64, 1, 1, true)
+    s = on_candidate_event(s, 1, 1, 1020, true, 64, 2, 2, true)
+    assert_eq(s.in_flight_writers, 2)
+    assert_msg(session_state_name(s.state) == "Draining", "two in-flight writers enter Draining")
+
+    s = complete_in_flight_writers(s)
+    assert_eq(s.in_flight_writers, 1)
+    assert_msg(session_state_name(s.state) == "Draining", "one completion leaves the other writer draining")
+    assert_msg(s.retirement_pending, "retirement remains pending while one writer is live")
+
+    s = complete_in_flight_writers(s)
+    assert_eq(s.in_flight_writers, 0)
+    assert_msg(session_state_name(s.state) == "Closed", "final completion closes the session")
+    assert_msg(!s.retirement_pending, "final completion clears retirement pending")
+    s.destroy()
+
+    let mut old = open_capture_session(None, base_plan("inv-reopen-deferred"), 2000, limits)
+    old = confirm_worker_armed(old, 0)
+    old = finalize_arming_window(old)
+    old = on_candidate_event(old, 0, 1, 2010, true, 64, 3, 3, true)
+    let busy = open_capture_session(Some(move old), base_plan("inv-reopen-deferred-next"), 2020, limits)
+    assert_msg(session_state_name(busy.state) == "Rejected", "reopen is rejected while the old writer is live")
+    assert_msg(busy.reject_code == "CAP_BUSY_RETIREMENT_PENDING_SLOT_NOT_QUIESCENT", "reopen reports deferred retirement")
+    busy.destroy()
+}
