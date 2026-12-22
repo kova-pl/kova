@@ -1,0 +1,53 @@
+"""Tests for the post-#693 architecture ratchet helpers."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "scripts" / "check_arch_ratchet.py"
+
+
+def load_subject():
+    spec = importlib.util.spec_from_file_location("check_arch_ratchet", SOURCE)
+    subject = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(subject)
+    return subject
+
+
+class ArchRatchetTests(unittest.TestCase):
+    def test_current_tree_passes(self):
+        subject = load_subject()
+        self.assertEqual(subject.main(), 0)
+
+    def test_new_numeric_offset_requires_native_assert(self):
+        subject = load_subject()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime" / "new"
+            native = root / "runtime" / "native"
+            runtime.mkdir(parents=True)
+            native.mkdir(parents=True)
+            (runtime / "layout.kova").write_text("const NEW_OFFSET: usize = 24\n")
+            (native / "layout.c").write_text("_Static_assert(NEW_OFFSET == 24, \"layout\");\n")
+            with patch.object(subject, "ROOT", root):
+                constants = subject.raw_layout_constants()
+                native_text = subject.native_static_assert_text()
+            self.assertEqual(constants, {"runtime/new/layout.kova::NEW_OFFSET"})
+            self.assertIn("NEW_OFFSET", native_text)
+
+    def test_existing_baseline_is_exempt(self):
+        subject = load_subject()
+        self.assertIn(
+            "runtime/mem/arena_core.kova::HEADER_USED_BYTES_OFFSET",
+            subject.BASELINE_RAW_LAYOUT_CONSTANTS,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
