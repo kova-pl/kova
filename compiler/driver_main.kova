@@ -423,18 +423,20 @@ fn driver_extract_emit_cbpir(argv: DomainVec[String]) -> Result[(DomainVec[Strin
 
 pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
-    return driver_main_with_compiler_cwd(argv, services, executable, "", DomainVec[DaemonEnvPair].new())
+    return driver_main_with_compiler_cwd(argv, services, executable, "", DomainVec[DaemonEnvPair].new(), false)
 }
 
 fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServices,
     executable: Option[DriverExecutable], request_cwd: String,
-    request_env: DomainVec[DaemonEnvPair]) -> i64 {
+    request_env: DomainVec[DaemonEnvPair], has_request_env: bool) -> i64 {
+    let mut request_env_owned = true
+    defer { if request_env_owned { request_env.drop() } }
     if executable.is_some() && argv.len() >= 2 && (argv.index_get(1) == "daemon" || argv.index_get(1) == "__worker") {
         return driver_daemon_cli(argv, services.compiler, services.out, services.err,
             |req_argv: DomainVec[String], compiler_exe: String, cwd: String, env: DomainVec[DaemonEnvPair]| {
                 let mut req_services = services
                 req_services.compiler = compiler_exe
-                return driver_main_with_compiler_cwd(req_argv, req_services, executable, cwd, env)
+                return driver_main_with_compiler_cwd(req_argv, req_services, executable, cwd, env, true)
             },
             || {
                 let mut plan = driver_plan_new(0)
@@ -478,7 +480,8 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
     }
     defer parse_argv.drop()
     let mut plan = driver_parse_cli(parse_argv); defer driver_plan_destroy(plan)
-    plan.session = compile_session_from_plan_with_env(plan, request_env)
+    request_env_owned = false
+    plan.session = compile_session_from_plan_with_env(plan, request_env, has_request_env)
     if request_cwd != "" { plan.session.cwd = request_cwd }
     if plan.session.cwd != "" {
         let mut input_i: i64 = 0
@@ -491,7 +494,10 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
         }
     }
     if let Some(cbpir_path) = emit_cbpir_opt {
-        plan.options.push(DriverOption { name: "--emit-cbpir", value: cbpir_path })
+        let normalized_path = if plan.session.cwd != "" && !starts_with(cbpir_path, "/") {
+            host_path_join(plan.session.cwd, cbpir_path)
+        } else { cbpir_path }
+        plan.options.push(DriverOption { name: "--emit-cbpir", value: normalized_path })
         plan.args_start = plan.args_start + (argv.len() - parse_argv.len())
     }
     let agent = driver_option(plan, "--format") == Some("agent")
