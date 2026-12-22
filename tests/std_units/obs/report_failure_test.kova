@@ -1,7 +1,7 @@
 package tests.std_units.obs.report_failure_test
 
 import std.err.{ErrorDisplay, ErrorStatus, Report}
-import std.obs.{poll_event, record_failure_at, set_log_manual_polling}
+import std.obs.{ObsEvent, emit, poll_event, record_failure_at, set_log_manual_polling}
 import std.text.{byte_len}
 
 struct WorkerError { code: String, message: String }
@@ -91,12 +91,42 @@ fn report_failure_ring_eviction() {
     assert(latest_receipt_admitted)
 
     let mut found_latest = false
+    let mut found_evicted = false
     while let Some(event) = poll_event() {
+        if event.site_id == 0 {
+            assert(byte_len(event.name) > 0)
+            found_evicted = true
+        }
         if event.site_id == 134 {
             assert(event.name == expected)
             assert((event.fields.get_str("status") ?? "") == "persistent")
             found_latest = true
         }
     }
+    assert(found_evicted)
     assert(found_latest)
+}
+
+@test("Public report ID fields cannot consume report ring entries")
+fn report_id_field_is_reserved() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let spoof = ObsEvent.new("spoofed event").int("__kova_report_id", 1)
+    let receipt = emit(spoof)
+    assert(receipt.admitted)
+
+    let Some(event) = poll_event() else { assert(false); return }
+    assert(event.name == "spoofed event")
+    assert(event.fields.get_int("__kova_report_id").is_none())
+
+    let report = Report[WorkerError].new(WorkerError { code: "SAFE", message: "kept" })
+        .with_status(ErrorStatus.Persistent)
+    let expected = report.format_json()
+    let report_receipt = record_failure_at(report, 44)
+    assert(report_receipt.admitted)
+    let Some(report_event) = poll_event() else { assert(false); return }
+    assert(report_event.name == expected)
+    assert(report_event.fields.get_int("__kova_report_id").is_some())
 }
