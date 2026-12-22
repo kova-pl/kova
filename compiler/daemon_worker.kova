@@ -43,9 +43,17 @@ fn daemon_free_c_argv(table: i64, storage: DomainVec[i64]) {
     storage.drop()
 }
 
+fn daemon_clone_env(env: DomainVec[DaemonEnvPair]) -> DomainVec[DaemonEnvPair] {
+    let out = DomainVec[DaemonEnvPair].with_capacity(env.len())
+    for pair in env {
+        out.push(DaemonEnvPair { key: pair.key, value: pair.value })
+    }
+    return out
+}
+
 fn daemon_handle_exec(req: DaemonRequest, compiler_exe: String, compiler_digest: String,
                       orig_argc: i32, orig_c_argv: i64,
-                      exec_fn: fn(DomainVec[String], String, String) -> i64,
+                      exec_fn: fn(DomainVec[String], String, String, DomainVec[DaemonEnvPair]) -> i64,
                       reset_fn: fn() -> void) -> String {
     if req.compiler_digest != "" && req.compiler_digest != compiler_digest {
         return daemon_encode_error_response("compiler_digest mismatch")
@@ -72,14 +80,16 @@ fn daemon_handle_exec(req: DaemonRequest, compiler_exe: String, compiler_digest:
     unsafe { keel_rt_host_set_args(builtin.lossy_to[i32](exec_argv.len()), req_c_argv) }
     defer { unsafe { keel_rt_host_set_args(orig_argc, orig_c_argv) } }
 
-    let exit_code = exec_fn(exec_argv, compiler_exe, req.cwd)
+    let request_env = daemon_clone_env(req.env)
+    let exit_code = exec_fn(exec_argv, compiler_exe, req.cwd, request_env)
     reset_fn()
     unsafe { kd_flush() }
     return daemon_encode_exec_response(exit_code, "", "", (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
 }
 
 fn worker_request(exe: String, digest: String, argc: i32, argv: i64,
-                  exec_fn: fn(DomainVec[String], String, String) -> i64, reset_fn: fn() -> void) -> bool {
+                  exec_fn: fn(DomainVec[String], String, String, DomainVec[DaemonEnvPair]) -> i64,
+                  reset_fn: fn() -> void) -> bool {
     let raw = daemon_receive(3, KD_REQUEST, daemon_deadline_ms(86400000)) catch { return false }
     let req = daemon_decode_request(raw) catch { return false }
     defer daemon_request_destroy(req)
@@ -89,7 +99,7 @@ fn worker_request(exe: String, digest: String, argc: i32, argv: i64,
 
 @allow(W1210, reason: "Worker request storage retires after the response")
 pub fn daemon_worker_main(args: DomainVec[String], exe: String, digest: String,
-                          exec_fn: fn(DomainVec[String], String, String) -> i64,
+                          exec_fn: fn(DomainVec[String], String, String, DomainVec[DaemonEnvPair]) -> i64,
                           prewarm_fn: fn() -> void, reset_fn: fn() -> void) -> i64 {
     unsafe {
         kd_worker_init()
