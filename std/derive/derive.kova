@@ -65,9 +65,17 @@ pub fn derive_eq[T](a: T, b: T) -> bool {
                 return false
             }
             return b.is_none()
+        } else comptime if k.is_enum {
+            return meta.match_variant_pair(a, b, |v, left, right| {
+                let mut same = true
+                comptime for p in left {
+                    same = same && derive_eq[p.Type](p.value, meta.payload_get(right, p))
+                }
+                same
+            }, |x, y| false)
         } else comptime if k.is_struct {
             comptime for f in meta.fields[T]() {
-                if !derive_eq[f.Type](f.get(a), f.get(b)) { return false }
+                if !derive_eq[f.Type](meta.field_get(a, f), meta.field_get(b, f)) { return false }
             }
         } else {
             return a == b
@@ -96,9 +104,19 @@ pub fn derive_ord[T](a: T, b: T) -> Ordering {
                 return Ordering.Greater
             }
             if b.is_some() { return Ordering.Less }
+        } else comptime if k.is_enum {
+            return meta.match_variant_pair(a, b, |v, left, right| {
+                let mut order = Ordering.Equal
+                comptime for p in left {
+                    if order == Ordering.Equal {
+                        order = derive_ord[p.Type](p.value, meta.payload_get(right, p))
+                    }
+                }
+                order
+            }, |x, y| ordering_from_i64(x.index, y.index))
         } else comptime if k.is_struct {
             comptime for f in meta.fields[T]() {
-                let order = derive_ord[f.Type](f.get(a), f.get(b))
+                let order = derive_ord[f.Type](meta.field_get(a, f), meta.field_get(b, f))
                 if order != Ordering.Equal { return order }
             }
         } else comptime if k.is_bool {
@@ -141,9 +159,15 @@ fn hash_into[T](mut state: u64, val: T) -> u64 {
         } else comptime if k.is_optional {
             if let Some(x) = val { return hash_into(mix_byte(state, 1), x) }
             return mix_byte(state, 0)
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut acc = mix_word(state, builtin.to[u64](v.index))
+                comptime for p in payloads { acc = hash_into[p.Type](acc, p.value) }
+                acc
+            })
         } else comptime if k.is_struct {
             comptime for f in meta.fields[T]() {
-                state = hash_into[f.Type](state, f.get(val))
+                state = hash_into[f.Type](state, meta.field_get(val, f))
             }
         } else comptime if k.is_bool {
             if val { return mix_byte(state, 1) }
@@ -180,12 +204,11 @@ pub fn derive_clone[T](val: T) -> T {
         } else comptime if k.is_optional {
             if let Some(x) = val { return Some(derive_clone(x)) }
             return None
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads|
+                meta.construct_variant[T](v, |p| derive_clone[p.Type](meta.payload_get(payloads, p))))
         } else comptime if k.is_struct {
-            let mut out = meta.builder[T]()
-            comptime for f in meta.fields[T]() {
-                out.set(f, derive_clone[f.Type](f.get(val)))
-            }
-            return out.finish()
+            return meta.construct_struct[T](|f| derive_clone[f.Type](meta.field_get(val, f)))
         } else {
             return val
         }
@@ -240,11 +263,21 @@ fn format_value[T](val: T, debug: bool) -> String {
         } else comptime if k.is_optional {
             if let Some(x) = val { return "Some(" + format_value(x, debug) + ")" }
             return "None"
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut text = meta.type_name[T]() + "." + v.name
+                comptime for p in payloads {
+                    comptime if p.index == 0 { text = text + "(" } else { text = text + ", " }
+                    text = text + format_value[p.Type](p.value, debug)
+                }
+                comptime if v.arity != 0 { text = text + ")" }
+                text
+            })
         } else comptime if k.is_struct {
             let mut text = meta.type_name[T]() + " {"
             comptime for (i, f) in meta.fields[T]() {
                 comptime if i != 0 { text = text + "," }
-                text = text + " " + f.name + ": " + format_value[f.Type](f.get(val), debug)
+                text = text + " " + f.name + ": " + format_value[f.Type](meta.field_get(val, f), debug)
             }
             return text + " }"
         } else {
@@ -271,7 +304,9 @@ pub fn derive_default[T]() -> T {
         else comptime if k.is_optional { return None }
         else comptime if k.is_vec { return Vec[k.Element].new() }
         else comptime if k.type_name == "Bytes" { return Bytes.new() }
-        else comptime if k.is_struct {
+        else comptime if k.is_enum {
+            return meta.construct_variant[T](0, |p| derive_default[p.Type]())
+        } else comptime if k.is_struct {
             let mut out = meta.builder[T]()
             comptime for f in meta.fields[T]() {
                 comptime if f.has_default {
@@ -293,9 +328,9 @@ fn write_fields[T](val: T, mut out: JsonBuilder) {
     comptime for f in meta.serialize_shape[T]() {
         comptime if !f.skipped {
             comptime if f.flatten {
-                write_fields[f.Type](f.get(val), mut out)
+                write_fields[f.Type](meta.field_get(val, f), mut out)
             } else {
-                out.field_raw(f.wire_name, derive_encode_json[f.Type](f.get(val)))
+                out.field_raw(f.wire_name, derive_encode_json[f.Type](meta.field_get(val, f)))
             }
         }
     }
@@ -516,7 +551,7 @@ pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
                 if !rule.skip {
                     let tag = rule.tag ?? (f.index + 1)
                     put_word(mut out, builtin.to[u64](tag))
-                    put_frame[f.Type](mut out, f.get(val))
+                    put_frame[f.Type](mut out, meta.field_get(val, f))
                 }
             }
         } else comptime if k.is_bool {
