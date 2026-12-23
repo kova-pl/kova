@@ -2,6 +2,7 @@
 //! its own bottom, including while helping a nested fork.
 package std.par.pool
 
+import std.err.{isolate}
 import std.par.deque.{Deque}
 import std.mem.{__alloc_state, __free_state}
 import std.sync.atomic.{AtomicBool}
@@ -22,6 +23,8 @@ struct Worker {
 
 struct Job {
     run: @no_suspend fn() -> void,
+    // Published by the release store to done, even on a stolen branch.
+    trapped: bool,
     done: AtomicBool,
 }
 
@@ -40,7 +43,8 @@ fn execute(address: usize) {
     unsafe {
         let job = ptr.from_addr[*mut Job](address)
         let run = (*job).run
-        run()
+        let result = isolate[void](run)
+        (*job).trapped = result.is_err()
         (*job).done.store(true, .Release)
     }
 }
@@ -208,14 +212,11 @@ pub fn fork(left: @no_suspend fn() -> void, right: @no_suspend fn() -> void) {
         return
     }
     if par_current == 0 {
-        let mut pool = ParPool.new(cpu_count())
-        let old = install(pool.base, false, 0)
-        fork(left, right)
-        restore(old)
-        pool.shutdown()
+        // Share the scoped binding and shutdown cleanups with explicit pools.
+        ParExecutor.default().with[void](|| { fork(left, right) })
         return
     }
-    let mut job = Job { run: right, done: AtomicBool.new(false) }
+    let mut job = Job { run: right, trapped: false, done: AtomicBool.new(false) }
     let w = worker(par_current, 0)
     let address = unsafe { builtin.addr(builtin.stack_addr(job)) }
     if !unsafe { (*w).queue.push(address) } {
@@ -223,14 +224,16 @@ pub fn fork(left: @no_suspend fn() -> void, right: @no_suspend fn() -> void) {
         right()
         return
     }
-    left()
+    // Keep this frame and both callbacks alive until the right job finishes.
+    let result = isolate[void](left)
     // All younger forks have joined. If this job was stolen, all older
     // entries have also been stolen, so the owner's pop must be empty.
     let local = unsafe { (*w).queue.pop() }
     if local != 0 {
         assert_msg(local == address, "wrong task")
-        right()
-        return
+        execute(local)
     }
     while !job.done.load(.Acquire) { help() }
+    assert_msg(!result.is_err(), "left parallel branch trapped")
+    assert_msg(!job.trapped, "right parallel branch trapped")
 }
