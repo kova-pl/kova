@@ -247,6 +247,43 @@ fn main() {
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("integer literal out of range", result.stdout + result.stderr)
 
+    def test_integer_pattern_diagnostics(self):
+        for pattern, diagnostic in (
+            ("3u7", "invalid integer suffix `u7`"),
+            ("-3i7", "invalid integer suffix `i7`"),
+            ("256u8", "integer literal out of range"),
+            ("-129i8", "integer literal out of range"),
+            ("-1u8", "integer literal out of range"),
+        ):
+            with self.subTest(pattern=pattern):
+                self.source.write_text(
+                    f"fn main() {{ let n = match 3 {{ {pattern} => 1, _ => 0 }} }}\n"
+                )
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stdout + result.stderr)
+
+    def test_contextual_integer_diagnostics(self):
+        for expr in ("255 + 1", "(255 + 1) - 1", "0 + (255 + 1)"):
+            with self.subTest(expr=expr):
+                self.source.write_text(f"const X: u8 = {expr}\nfn main() {{}}\n")
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer overflow in constant addition", result.stdout + result.stderr)
+
+    def test_boolean_complement_diagnostics(self):
+        for operand in ("true", "false", "(1 == 1)", "!false", "FLAG"):
+            for body in ("fn main() { let x = ~%s }", "const X = ~%s\nfn main() {}",
+                         "fn main() { let a: [(~%s & 3u8)]i64 = [1, 2] }"):
+                with self.subTest(operand=operand, body=body):
+                    self.source.write_text("const FLAG = true\n" + body % operand + "\n")
+                    result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                            capture_output=True, text=True, timeout=120)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("bitwise complement requires an integer operand", result.stdout + result.stderr)
+
     def test_constant_integer_diagnostics(self):
         for expr, diagnostic in (
             ("(255u8 + 1u8) - 255u8", "integer overflow in constant addition"),
