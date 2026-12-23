@@ -280,6 +280,19 @@ fn main() -> i64 {{
         sample, = row["samples_ns"]
         self.assertGreater(sample, 0)
 
+    def test_filter_excludes_stdlib_benchmark(self):
+        self.main.write_text("""package workload
+import std.testing.{bench}
+
+fn work() -> void {}
+
+fn main() -> i64 {
+    println(bench("alpha", 1, work).format())
+    return 0
+}
+""")
+        self.assert_no_filter_matches()
+
     def test_filter_without_matches(self):
         self.main.write_text("""package workload
 fn main() -> i64 {
@@ -287,6 +300,9 @@ fn main() -> i64 {
     return 0
 }
 """)
+        self.assert_no_filter_matches()
+
+    def assert_no_filter_matches(self):
         result = subprocess.run(
             [KOVA, "bench", self.pkg, "--filter=nonexistent", "--runs=1", "--warmup=0"],
             capture_output=True, text=True, timeout=240,
