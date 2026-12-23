@@ -4,7 +4,7 @@ package std.derive
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.meta
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_slice}
 
 pub enum Ordering {
@@ -201,6 +201,22 @@ fn quote_string(val: String) -> String {
     return byte_slice(array, 1, array.len() - 1)
 }
 
+// Interpolation narrows integers to 64 bits. Divide the magnitude directly
+// and avoid negating the minimum signed value.
+fn wide_text[T](val: T) -> String {
+    let mut n = val
+    let mut text = ""
+    while true {
+        let digit = builtin.to[i64](n % 10)
+        let abs_digit = if digit < 0 { -digit } else { digit }
+        text = f"{abs_digit}" + text
+        n = n / 10
+        if n == 0 { break }
+    }
+    if val < 0 { return "-" + text }
+    return text
+}
+
 fn format_value[T](val: T, debug: bool) -> String {
     comptime for k in meta.fields[TypeOf[T]]() {
         comptime if k.is_string {
@@ -232,7 +248,9 @@ fn format_value[T](val: T, debug: bool) -> String {
             }
             return text + " }"
         } else {
-            return f"{val}"
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                return wide_text[T](val)
+            } else { return f"{val}" }
         }
     }
 }
@@ -267,5 +285,189 @@ pub fn derive_default[T]() -> T {
             return T.default()
         }
     }
+}
+
+// JSON records use the directional shape so rename and skip rules can differ
+// between writing and reading. Flattened members share the parent's object.
+fn write_fields[T](val: T, mut out: JsonBuilder) {
+    comptime for f in meta.serialize_shape[T]() {
+        comptime if !f.skipped {
+            comptime if f.flatten {
+                write_fields[f.Type](f.get(val), mut out)
+            } else {
+                out.field_raw(f.wire_name, derive_encode_json[f.Type](f.get(val)))
+            }
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_encode_json[T](val: T) -> String {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string { return quote_string(val) }
+        else comptime if k.is_optional {
+            if let Some(x) = val { return derive_encode_json(x) }
+            return "null"
+        } else comptime if k.is_vec {
+            let mut out = JsonBuilder.new()
+            out.begin_array()
+            for i in 0..val.len() { out.elem_raw(derive_encode_json(val.index_get(i))) }
+            out.end_array()
+            return out.finish()
+        } else comptime if k.type_name == "Bytes" {
+            return format_value(val, false)
+        } else comptime if k.is_struct {
+            let mut out = JsonBuilder.new()
+            out.begin_object()
+            write_fields[T](val, mut out)
+            out.end_object()
+            return out.finish()
+        } else {
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                return wide_text[T](val)
+            } else { return f"{val}" }
+        }
+    }
+}
+
+// Additional JSON options not exposed by the directional descriptors.
+@annotation(targets: [.field])
+struct json { alias: String = "", default: bool = false }
+
+struct Member { key: String, raw: String }
+
+fn read_members(raw: String) -> Result[Vec[Member], String] {
+    let cur = JsonCursor.new(raw)
+    cur.expect_object_start() catch { return Err("expected object") }
+    let mut fields = Vec[Member].new()
+    while true {
+        let key = cur.next_object_field() catch { return Err("invalid object key") }
+        let Some(name) = key else { break }
+        let value = cur.read_raw_value() catch { return Err("invalid field " + name) }
+        fields.push(Member { key: name, raw: value })
+    }
+    cur.expect_eof() catch { return Err("trailing object data") }
+    return Ok(move fields)
+}
+
+fn alias_matches(aliases: String, key: String) -> bool {
+    if aliases == "[]" { return false }
+    let cur = JsonCursor.new(aliases)
+    cur.expect_array_start() catch { return false }
+    while cur.next_array_elem() catch { return false } {
+        let name = cur.read_string() catch { return false }
+        if name == key { return true }
+    }
+    return false
+}
+
+fn read_record[T](fields: Vec[Member]) -> Result[T, String] {
+    let mut out = meta.builder[T]()
+    comptime for f in meta.deserialize_shape[T]() {
+        comptime if f.flatten && !f.skipped {
+            out.set(f, read_record[f.Type](fields)?)
+        } else {
+            let policy = f.attr[json]() ?? json { alias: "", default: false }
+            let mut value: Option[String] = None
+            comptime if !f.skipped {
+                for i in 0..fields.len() {
+                    let item = fields.index_get(i)
+                    if item.key == f.wire_name || (policy.alias != "" && item.key == policy.alias) || alias_matches(f.aliases_json, item.key) {
+                        if value.is_some() { return Err("duplicate field " + f.wire_name) }
+                        value = Some(item.raw)
+                    }
+                }
+            }
+            if let Some(text) = value {
+                out.set(f, derive_decode_json[f.Type](text)?)
+            } else {
+                comptime if f.has_default { out.set(f, f.default_value) }
+                else comptime if f.skipped || !f.required { out.set(f, derive_default[f.Type]()) }
+                else {
+                    if !policy.default { return Err("missing field " + f.wire_name) }
+                    out.set(f, derive_default[f.Type]())
+                }
+            }
+        }
+    }
+    return Ok(out.finish())
+}
+
+fn read_wide[T](raw: String, signed: bool) -> Result[T, String] {
+    let data = raw.as_bytes()
+    if data.len() == 0 { return Err("empty integer") }
+    let negative = data[0] == 45
+    if negative && !signed { return Err("negative unsigned integer") }
+    let start: i64 = if negative { 1 } else { 0 }
+    if start == data.len() { return Err("missing digits") }
+    let mut limit: u128 = 340282366920938463463374607431768211455
+    if signed {
+        limit = limit >> 1
+        if negative { limit += 1 }
+    }
+    let mut n: u128 = 0
+    for i in start..data.len() {
+        if data[i] < 48 || data[i] > 57 { return Err("expected integer") }
+        let digit = builtin.to[u128](data[i] - 48)
+        if n > (limit - digit) / 10 { return Err("integer out of range") }
+        n = n * 10 + digit
+    }
+    if negative && n != 0 { return Ok(builtin.to[T](-builtin.to[i128](n - 1) - 1)) }
+    return Ok(builtin.to[T](n))
+}
+
+fn read_json[T](cur: JsonCursor) -> Result[T, String] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string {
+            return Ok(cur.read_string() catch { return Err("expected string") })
+        } else comptime if k.is_bool {
+            return Ok(cur.read_bool() catch { return Err("expected bool") })
+        } else comptime if k.is_float {
+            let number = cur.read_f64() catch { return Err("expected float") }
+            return Ok(builtin.to[T](number))
+        } else comptime if k.is_int {
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                let raw = cur.read_raw_value() catch { return Err("expected integer") }
+                return read_wide[T](raw, k.type_name == "i128")
+            } else comptime if k.type_name == "u64" || k.type_name == "usize" {
+                let number = cur.read_u64() catch { return Err("expected unsigned integer") }
+                return Ok(builtin.to[T](number))
+            } else {
+                let number = cur.read_i64() catch { return Err("expected integer") }
+                let n = builtin.to[T](number)
+                if builtin.to[i64](n) != number { return Err("integer out of range") }
+                return Ok(n)
+            }
+        } else comptime if k.is_optional {
+            if cur.is_null() {
+                cur.read_null() catch { return Err("invalid null") }
+                return Ok(None)
+            }
+            return Ok(Some(read_json[k.Element](cur)?))
+        } else comptime if k.is_vec {
+            cur.expect_array_start() catch { return Err("expected array") }
+            let mut values = Vec[k.Element].new()
+            while cur.next_array_elem() catch { return Err("invalid array") } {
+                let item = read_json[k.Element](cur)?
+                values.push(move item)
+            }
+            return Ok(move values)
+        } else comptime if k.type_name == "Bytes" {
+            let data = read_json[Vec[u8]](cur)?
+            return Ok(Bytes.from_slice(data.as_slice()))
+        } else {
+            let raw = cur.read_raw_value() catch { return Err("expected record") }
+            let fields = read_members(raw)?
+            return read_record[T](fields)
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_decode_json[T](raw: String) -> Result[T, String] {
+    let cur = JsonCursor.new(raw)
+    let value = read_json[T](cur)?
+    cur.expect_eof() catch { return Err("trailing JSON data") }
+    return Ok(move value)
 }
 
