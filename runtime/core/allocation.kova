@@ -148,6 +148,32 @@ pub fn kova_track_enable(category: i64) -> bool {
     return true
 }
 
+pub fn kova_track_start_domain(domain: i64) {
+    let category = unsafe { getenv("KEEL_TRACK_ALLOC") }
+    if category == 0 { return }
+    let mut mask: u32 = 0
+    if unsafe { strcmp(category, "all") } == 0 {
+        mask = KOVA_TRACK_ALL
+    } else {
+        for index in 0..6 {
+            if unsafe { strcmp(category, kova_track_category(index)) } == 0 {
+                mask = (1 as u32) << builtin.lossy_to[u32](index)
+                break
+            }
+        }
+    }
+    if mask == 0 { return }
+    let storage = kova_track_shared_domain_storage(domain)
+    kova_track_lock(storage)
+    if kova_track_read[u64](storage + KOVA_TRACK_START_TIME) == 0 {
+        kova_track_write[u64](storage + KOVA_TRACK_START_TIME, unsafe { keel_monotonic_now_ns() })
+    }
+    let missing = kova_track_read[u32](storage + KOVA_TRACK_MISSING)
+    kova_track_write[u32](storage + KOVA_TRACK_MISSING, missing | (mask & ~KOVA_TRACK_INSTRUMENTED))
+    kova_track_publish(storage, mask)
+    kova_track_unlock(storage)
+}
+
 @export("keel_alloc_track_start_from_env")
 @io
 pub fn kova_track_start() {
@@ -167,6 +193,19 @@ pub fn kova_track_disable() {
 @export("keel_alloc_track_reset")
 pub fn kova_track_reset() {
     let storage = kova_track_active_storage()
+    kova_track_lock(storage)
+    let _cleared = unsafe { memset(storage + KOVA_TRACK_TABLE, 0, (KOVA_TRACK_CAP * KOVA_TRACK_SLOT_BYTES) as usize) }
+    kova_track_write[i64](storage + KOVA_TRACK_COUNT, 0)
+    kova_track_write[u64](storage + KOVA_TRACK_DROPPED, 0)
+    let mask = kova_track_flags(storage) & KOVA_TRACK_ALL
+    kova_track_write[u32](storage + KOVA_TRACK_MISSING, mask & ~KOVA_TRACK_INSTRUMENTED)
+    kova_track_write[u64](storage + KOVA_TRACK_START_TIME, if mask == 0 { 0 } else { unsafe { keel_monotonic_now_ns() } })
+    kova_track_publish(storage, mask)
+    kova_track_unlock(storage)
+}
+
+pub fn kova_track_reset_domain(domain: i64) {
+    let storage = kova_track_shared_domain_storage(domain)
     kova_track_lock(storage)
     let _cleared = unsafe { memset(storage + KOVA_TRACK_TABLE, 0, (KOVA_TRACK_CAP * KOVA_TRACK_SLOT_BYTES) as usize) }
     kova_track_write[i64](storage + KOVA_TRACK_COUNT, 0)
@@ -351,7 +390,7 @@ fn kova_track_domain_transfer(id: u64, category: u32) {
 
 @export("keel_alloc_track_snapshot")
 fn kova_track_snapshot(out: i64, entries: i64, capacity: usize) -> usize {
-    let storage = kova_track_storage()
+    let storage = kova_track_active_storage()
     kova_track_lock(storage)
     let mut summary = KovaAllocationSummary {
         mask: kova_track_flags(storage) & KOVA_TRACK_ALL,
