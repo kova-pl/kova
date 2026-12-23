@@ -601,6 +601,26 @@ echo '0000000000000000 <hot_sum>:'
         return audit
 
     @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_should_abort_is_not_a_trap(self):
+        audit = self.audit_instructions(["   0: e8 00 00 00 00   callq 10 <should_abort>"])
+        self.assertEqual(audit["out_of_line_calls"], 1)
+        self.assertEqual(audit["bounds_traps"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_trap_calls_and_mnemonics(self):
+        instructions = [
+            "   0: callq 10 <abort@plt>",
+            "   5: bl _keel_panic",
+            "   9: call 20 <keel_bounds_check@PLT>",
+            "   e: bl __kova_trap",
+            "  12: bl ___kova_trap",
+            "  16: call keel_trap",
+            "  1b: ud2",
+            "  1d: brk #0",
+        ]
+        self.assertEqual(self.audit_instructions(instructions)["bounds_traps"], len(instructions))
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
     def test_xmm_broadcast_is_simd(self):
         audit = self.audit_instructions(["   0: c4 e2 79 18 00   vbroadcastss (%rax), %xmm0"])
         self.assertEqual(audit["simd_ops"], 1)

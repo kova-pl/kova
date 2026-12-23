@@ -778,6 +778,33 @@ fn bench_vector(op: String, operands: String) -> bool {
     return false
 }
 
+fn bench_trap_target(args: String) -> bool {
+    let operand = trim(args)
+    let n = str_len(operand)
+    let mut i = 0
+    while i < n && str_at(operand, i) > 32 { i += 1 }
+    let mut symbol = str_slice(operand, 0, i)
+    // Objdump prints an address followed by <symbol>. Otool can annotate stubs.
+    let rest = trim(str_slice(operand, i, n))
+    if starts_with(rest, "<") {
+        symbol = rest
+    } else if let Some(stub) = split_once(rest, "symbol stub for: ") {
+        symbol = trim(stub.1)
+    }
+    if starts_with(symbol, "<") {
+        let Some(parts) = split_once(symbol, ">") else { return false }
+        symbol = str_slice(parts.0, 1, str_len(parts.0))
+    }
+    if ends_with(symbol, "@plt") || ends_with(symbol, "@PLT") {
+        symbol = str_slice(symbol, 0, str_len(symbol) - 4)
+    }
+    // Preserve the two underscores that belong to __kova_trap itself.
+    if symbol == "__kova_trap" { return true }
+    if starts_with(symbol, "_") { symbol = str_slice(symbol, 1, str_len(symbol)) }
+    return symbol == "abort" || symbol == "keel_panic" || symbol == "keel_bounds_check" ||
+        symbol == "__kova_trap" || symbol == "keel_trap"
+}
+
 fn bench_instruction(line: String, arm: bool, otool: bool, in_matched_fn: bool, mut audit: BenchAudit) {
     let n = str_len(line)
     let mut i = 0
@@ -836,8 +863,7 @@ fn bench_instruction(line: String, arm: bool, otool: bool, in_matched_fn: bool, 
     let call = op == "call" || op == "callq" || op == "bl" || op == "blr"
     if call { audit.calls += 1 }
     if !call && bench_vector(op, args) { audit.simd += 1 }
-    if op == "ud2" || op == "brk" || (call && (contains(args, "keel_panic") ||
-        contains(args, "keel_bounds_check") || contains(args, "__kova_trap") || contains(args, "abort"))) {
+    if op == "ud2" || op == "brk" || (call && bench_trap_target(args)) {
         audit.traps += 1
     }
 }
