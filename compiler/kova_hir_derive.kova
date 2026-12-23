@@ -2089,8 +2089,71 @@ fn hdrv_index_attrs(arena: AstArena, hir: TypedHir, prefix: String, list: u32) -
     }
 }
 
+// A definition is pending (true) until all its inline members are known
+// finite (false). A back edge to a pending definition is a value cycle.
+// Record which parameters actually occupy inline storage by their unique
+// slots in hir.extra_u32. This keeps Wrap[Wrap[T]] finite and does not
+// follow unused or indirectly stored type arguments.
+fn hdrv_cycle_def(hir: TypedHir, td: HirTypeDef, pending: DomainMap[u32, bool],
+                  inline_params: DomainMap[u32, bool]) -> bool {
+    if let Some(active) = pending.get(td.def_id) { return active }
+    let _ = pending.insert(td.def_id, true)
+    for i in 0..hir_i64(td.field_len) {
+        let f = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if hdrv_cycle_member(hir, td, f.type_id, pending, inline_params) { return true }
+    }
+    for i in 0..hir_i64(td.variant_len) {
+        let v = hir.variants.index_get(hir_i64(td.variant_start) + i)
+        for j in 0..hir_i64(v.payload_len) {
+            let tid = hir.extra_u32.index_get(hir_i64(v.payload_start) + j)
+            if hdrv_cycle_member(hir, td, tid, pending, inline_params) { return true }
+        }
+    }
+    let _ = pending.insert(td.def_id, false)
+    return false
+}
+
+fn hdrv_cycle_member(hir: TypedHir, owner: HirTypeDef, tid: TypeId, pending: DomainMap[u32, bool],
+                     inline_params: DomainMap[u32, bool]) -> bool {
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM && r.first < owner.type_param_len {
+        let _ = inline_params.insert(owner.type_param_start + r.first, true)
+        return false
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hdrv_cycle_member(hir, owner, r.first, pending, inline_params)
+    }
+    if r.kind == HIR_TY_RES {
+        return hdrv_cycle_member(hir, owner, r.first, pending, inline_params) ||
+            hdrv_cycle_member(hir, owner, r.second, pending, inline_params)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        for i in 0..hir_i64(r.extra_len) {
+            let elem = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            if hdrv_cycle_member(hir, owner, elem, pending, inline_params) { return true }
+        }
+        return false
+    }
+    // References, raw pointers, slices and function types end the path.
+    if (r.kind != HIR_TY_STRUCT && r.kind != HIR_TY_ENUM) || r.def_id == HIR_NONE { return false }
+    let child = hir.types.index_get(hir_i64(r.def_id))
+    let name = hir.pool.sym_text(child.name_sym)
+    if (name == "Vec" || name == "Box") && r.extra_len == 1 { return false }
+    if hdrv_cycle_def(hir, child, pending, inline_params) { return true }
+    for i in 0..hir_i64(r.extra_len) {
+        if hir_u32(i) >= child.type_param_len || !inline_params.contains(child.type_param_start + hir_u32(i)) { continue }
+        let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+        if hdrv_cycle_member(hir, owner, arg, pending, inline_params) { return true }
+    }
+    return false
+}
+
 pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            mut hir: TypedHir, ctx: HirResolveContext) -> (TypedHir, Option[AstArena], Option[SyntaxTokenStream]) {
+    let pending = DomainMap[u32, bool].with_capacity(16)
+    defer pending.destroy()
+    let inline_params = DomainMap[u32, bool].with_capacity(8)
+    defer inline_params.destroy()
     hdrv_index_recipes(asts, hir)
     let synth = buf_new()
     let test_names = DomainVec[String].new()
@@ -2164,6 +2227,12 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     // Emit each native recipe once in stable order, even across repeated annotations.
                     let source = if fi < streams.len() { Some(streams.index_get(fi)) } else { arena.reflection_tokens }
                     let dnames = hdrv_collect_derive_names(arena, source, ann_list)
+                    if dnames.len() > 0 && hdrv_cycle_def(hir, td, pending, inline_params) {
+                        hir.diags.error("E0826", td.span, "cannot derive for `" + name + "`: recursive value layout requires indirection")
+                        dnames.destroy()
+                        i += 1
+                        continue
+                    }
                     if hdrv_requested(dnames, "Json") {
                         let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
                         hdrv_emit_json(arena, decl_id, hir, ctx, td, synth)
