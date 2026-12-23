@@ -416,6 +416,27 @@ fn host_cache_gc_audit(fs: i64, root: String, entries: DomainVec[HostCacheEntry]
         f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
 }
 
+fn host_cache_takes_value(name: String) -> bool {
+    return name == "--global-cache-dir" ||
+        name == "--local-cache-dir" ||
+        name == "--project" ||
+        name == "--format" ||
+        name == "--max-size" ||
+        name == "--max-bytes" ||
+        name == "--target-bytes" ||
+        name == "--min-free-bytes" ||
+        name == "--tmp-max-age" ||
+        name == "--max-age" ||
+        name == "--wire-ratchet-lock" ||
+        name == "--wire-ratchet-candidate"
+}
+
+fn host_cache_clean_busy(lock: String, json: bool) -> i64 {
+    if json { println("{\"status\":\"busy\",\"lock\":" + bmeta_quote(lock) + "}") }
+    else { let _written = stage1_stderr("cache clean busy: could not acquire " + lock + "\n") }
+    return 75
+}
+
 pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
     let mut action = ""; let mut global = ""; let mut local = ""; let mut project = "."
     let mut ratchet_lock = ""; let mut ratchet_candidate = ""; let mut allow_additions = false
@@ -425,7 +446,7 @@ pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
     while i < args.len() {
         let arg = args.index_get(i); i += 1
         if arg == "info" || arg == "verify" || arg == "clean" || arg == "gc" {
-            if action != "" && action != arg { return Err("conflicting cache subcommands") }
+            if action != "" { return Err("conflicting cache subcommands: " + action + " and " + arg) }
             action = arg; continue
         }
         if arg == "--json" { json = true; continue }
@@ -433,21 +454,33 @@ pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
         if arg == "--help" || arg == "-h" {
             println("usage: kova cache [info|gc|verify|clean]")
             println("       kova cache gc [--max-bytes N] [--target-bytes N] [--min-free-bytes N] [--tmp-max-age 1h]")
-            println("       cache gc exits with status 75 when the global cache is busy")
+            println("       cache gc and clean exit with status 75 when the global cache is busy")
             println("       kova cache verify --wire-ratchet-lock <file> --wire-ratchet-candidate <file> [--update-wire-ratchet]")
             return Ok(0)
         }
         let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
         let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
-        let value = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
-            let next = args.get(i) ?? { return Err("missing value for " + arg) }
+        if !host_cache_takes_value(name) {
+            return Err("unknown cache option " + arg)
+        }
+        let value = if eq >= 0 {
+            let inline = str_slice(arg, eq + 1, str_len(arg))
+            if inline == "" { return Err("missing value for " + name) }
+            inline
+        } else {
+            let next = args.get(i) ?? { return Err("missing value for " + name) }
+            if starts_with(next, "-") { return Err("missing value for " + name) }
             i += 1
             next
         }
         if name == "--global-cache-dir" { global = value }
         else if name == "--local-cache-dir" { local = value }
         else if name == "--project" { project = value }
-        else if name == "--format" { json = value == "json" }
+        else if name == "--format" {
+            if value == "json" { json = true }
+            else if value == "text" { json = false }
+            else { return Err("invalid cache format " + value + " (expected text or json)") }
+        }
         else if name == "--max-size" || name == "--max-bytes" { size = Some(host_cache_size_format(value, false)?) }
         else if name == "--target-bytes" { target = Some(host_cache_size_format(value, false)?) }
         else if name == "--min-free-bytes" { free = Some(host_cache_size_format(value, false)?) }
@@ -455,7 +488,11 @@ pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
         else if name == "--max-age" { age = Some(host_cache_size_format(value, true)?) }
         else if name == "--wire-ratchet-lock" { ratchet_lock = value }
         else if name == "--wire-ratchet-candidate" { ratchet_candidate = value }
-        else { return Err("unknown cache option " + arg) }
+    }
+    if size.is_some() || target.is_some() || free.is_some() || stale.is_some() || age.is_some() {
+        if action != "gc" {
+            return Err("cache gc limit options require the cache gc subcommand")
+        }
     }
     if ratchet_lock != "" || ratchet_candidate != "" || allow_additions {
         if action != "verify" || ratchet_lock == "" || ratchet_candidate == "" {
@@ -483,10 +520,10 @@ pub fn host_cache_cli(args: DomainVec[String]) -> Result[i64, String] {
     }
     if action == "clean" {
         let lock = if fs != 0 { unsafe { keel_fs_os_cache_lock(fs, CACHE_GC_LOCK, 1) } } else { 0 }
-        if fs != 0 && lock == 0 { return Ok(0) }
+        if fs != 0 && lock == 0 { return Ok(host_cache_clean_busy(CACHE_GC_LOCK, json)) }
         defer { if lock != 0 { unsafe { keel_rt_host_unlock_file(lock) } } }
         let pin = if fs != 0 { unsafe { keel_fs_os_cache_lock(fs, BUILD_CACHE_PIN, 1) } } else { 0 }
-        if fs != 0 && pin == 0 { return Ok(0) }
+        if fs != 0 && pin == 0 { return Ok(host_cache_clean_busy(BUILD_CACHE_PIN, json)) }
         defer { if pin != 0 { unsafe { keel_rt_host_unlock_file(pin) } } }
         let areas: [9]String = ["cas", "ac", "p", "rt", "locks", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1"]
         for index in 0..areas.len() {
