@@ -85,7 +85,7 @@ checking.
 | `Duration.from_ms(...)` when the short alias is intentional | `Duration.from_msec(...)` |
 | `Deadline` from `std.time` | `Deadline` from `std.task` |
 | `impl Drop` automatic cleanup for `@unique` RAII handles | `defer x.destroy()` as a substitute for automatic RAII cleanup |
-| `Channel[T]` and `ByteBoundedChannel[T]` explicit `destroy(move self)` or `close(move self)` | Treating shared channel handles as `Drop` types |
+| `Channel[T]` and `ByteBoundedChannel[T]` owner cleanup with `destroy(move self)` such as `defer ch.destroy()` | Using `close(move self)` as owner cleanup, since it only signals a state transition and does not free channel resources |
 | `AnyError` automatic `Drop` cleanup | `defer err.drop()` |
 | `with (mem: arena) { ... }` | Rust-style `with_capacity` as a memory scope |
 | `select` for channel readiness | Go-only channel syntax copied into Kova |
