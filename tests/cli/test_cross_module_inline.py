@@ -1,4 +1,4 @@
-"""Check release inlining across package boundaries in the linked program."""
+"""Check debug linkage and release inlining across package boundaries in the linked program."""
 import os
 from pathlib import Path
 import re
@@ -47,6 +47,22 @@ fn main() {
 
 
 class CrossModuleInline(unittest.TestCase):
+    def test_debug_simd_callers(self):
+        # At -O0 each caller needs a definition even if the provider was pruned.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "inline_test.kova"
+            entry.write_text(
+                "package inline_test\nimport std.simd.{splat_u8x16}\n" +
+                "".join(f"@test\nfn caller_{i}() {{ assert_eq(splat_u8x16({i})[{i}], {i}) }}\n"
+                        for i in range(16)))
+            result = subprocess.run(
+                [KOVA, "test", entry, "--backend=llvm", f"--global-cache-dir={root / 'cache'}"],
+                cwd=root, env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT),
+                                   KOVA_STD_DIR=str(ROOT / "std"), KEEL_CGU_COUNT="4"),
+                text=True, capture_output=True, timeout=240)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_release_calls(self):
         if sys.platform == "darwin":
             disassemble = ["otool", "-tvV"]
