@@ -1,0 +1,90 @@
+"""Exercise the native collector, warm caches and independent Kova reader."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+PROGRAM = """fn choose(x: i64) -> i64 {
+    if x > 3 { return 9 }
+    return 6
+}
+fn main() {
+    for i in 0..8 { assert(choose(i) > 0) }
+}
+"""
+
+
+class KpgoTrain(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="kpgo train ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.source = self.root / "input.kova"
+        self.source.write_text(PROGRAM)
+        self.app = self.root / "app"
+        self.profile = self.root / "profile.kpgo"
+        self.fallback = self.root / "environment.kpgo"
+        self.env = dict(os.environ, KOVA_PGO_OUT=str(self.fallback))
+
+    def invoke(self, *args, cwd=ROOT, ok=True):
+        result = subprocess.run(args, cwd=cwd, env=self.env, timeout=240,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, ok, (args, result.stderr[-2000:]))
+        return result
+
+    def build(self, *args, ok=True):
+        return self.invoke(KOVA, "build", self.source, *args, "-o", self.app,
+                           "--global-cache-dir", self.root / "cache", ok=ok)
+
+    def test_codec(self):
+        self.invoke(KOVA, "build", "tests/pgo/codec.kova", "-o", self.app)
+        self.invoke(self.app)
+
+    def test_train(self):
+        verify = self.root / "verify"
+        self.invoke(KOVA, "build", "tests/pgo/verify.kova", "-o", verify)
+        self.build("--obs=train", f"--pgo-profile={self.profile}")
+        self.invoke(self.app, cwd=self.root)
+        self.assertFalse(self.fallback.exists())
+        self.invoke(verify, cwd=self.root)
+        data = self.profile.read_bytes()
+        self.assertEqual(struct.unpack_from("<4sHHIIQ", data),
+                         (b"KPGO", 1, 64, 0, 1, len(data) - 64))
+        self.assertEqual(data[56:64], bytes(8))
+        doc = json.loads(data[64:])
+        self.assertEqual(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode(),
+                         data[64:])
+        self.assertNotIn(str(self.root).encode(), data)
+        self.assertEqual(doc["split"], "train")
+        rows = [(doc["sites"][r["site_index"]]["site_kind"], int(r["sampled_calls"]),
+                 int(r["attributed_cost"])) for r in doc["generic_rows"]]
+        self.assertIn(("function", 8, 8), rows)
+        self.assertIn(("generic", 8, 4), rows)
+        self.profile.unlink()
+        self.invoke(self.app, cwd=self.root)
+        self.assertEqual(data, self.profile.read_bytes())
+        self.build("--obs=train")
+        self.invoke(self.app, cwd=self.root)
+        self.assertEqual(data, self.fallback.read_bytes())
+        self.fallback.unlink()
+        self.build("--obs=train", "-O3")
+        self.invoke(self.app, cwd=self.root)
+        self.fallback.replace(self.profile)
+        self.invoke(verify, cwd=self.root)
+        for mode in ("lite", "off"):
+            self.build("--obs=" + mode)
+            self.invoke(self.app, cwd=self.root)
+            self.assertFalse(self.fallback.exists())
+            self.assertNotIn(b"kova_train_hit", self.app.read_bytes())
+
+    def test_options(self):
+        self.build("--obs=train", "--pgo-profile=bad.txt", ok=False)
+        self.build("--obs=lite", f"--pgo-profile={self.profile}", ok=False)
+        self.invoke(KOVA, "run", self.source, "--obs=train", f"--pgo-profile={self.profile}")
+        self.assertTrue(self.profile.is_file())
