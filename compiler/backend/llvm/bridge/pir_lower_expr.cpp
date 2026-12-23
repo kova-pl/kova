@@ -747,7 +747,7 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
     case CBPIR_SIMD_OR: v = b.CreateOr(a, rhs); break;
     case CBPIR_SIMD_XOR: v = b.CreateXor(a, rhs); break;
     case CBPIR_SIMD_SHL: v = b.CreateShl(a, rhs); break;
-    case CBPIR_SIMD_LSHR: v = b.CreateLShr(a, rhs); break;
+    case CBPIR_SIMD_LSHR: v = uns ? b.CreateLShr(a, rhs) : b.CreateAShr(a, rhs); break;
     case CBPIR_SIMD_ROTR:
     case CBPIR_SIMD_ROTL:
         v = b.CreateIntrinsic(op == CBPIR_SIMD_ROTR ? Intrinsic::fshr : Intrinsic::fshl, {vt}, {a, a, rhs});
@@ -781,7 +781,9 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
         default: break;
         }
         if (simd) {
-            auto* v = emit_simd_op(fctx, simd, lhs_in.v->getType(), lhs_in.v, rhs_in.v, nullptr, false);
+            const auto* array = types_.raw_type(lhs_in.type_id);
+            const bool is_uns = array && types_.is_unsigned(array->first);
+            auto* v = emit_simd_op(fctx, simd, lhs_in.v->getType(), lhs_in.v, rhs_in.v, nullptr, is_uns);
             if (!v) { err = "cbpir: invalid SIMD binary operands"; return false; }
             out = {v, ins.type_id, 0};
             return true;
@@ -1554,7 +1556,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!result || !vals[0].v) return false;
         const auto* t = types_.raw_type(vals[0].type_id);
         auto* v = emit_simd_op(fctx, ins.op2, result, vals[0].v, vals[1].v, vals[2].v,
-                               t && types_.is_unsigned(t->first));
+                               ins.op2 == CBPIR_SIMD_LSHR || (t && types_.is_unsigned(t->first)));
         if (!v || v->getType() != result) { err = "cbpir: invalid SIMD operands or shuffle mask"; return false; }
         if (ins.op2 == CBPIR_SIMD_STORE) out = {};
         else record_ssa({v, ins.type_id, 0});
