@@ -318,7 +318,10 @@ fn main() -> i64 {{
         base = self.root / "process.json"
         args = ("--runs=1", "--warmup=0")
         self.bench(*args, "--out", base)
-        self.assertIs(json.loads(base.read_text())["instrumented"], False)
+        legacy = json.loads(base.read_text())
+        self.assertIs(legacy["instrumented"], False)
+        self.assertEqual(legacy.pop("instrumentation_mode"), "none")
+        base.write_text(json.dumps(legacy))
         result = subprocess.run(
             [KOVA, "bench", self.pkg, *args, "--compare", base, "--json", "--fail-regression=5"],
             capture_output=True, text=True, timeout=240,
@@ -326,6 +329,20 @@ fn main() -> i64 {{
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIs(json.loads(result.stdout)["instrumented"], True)
         self.assertIn("incompatible process timing comparison: baseline and current differ in counter instrumentation",
+                      result.stderr)
+
+    def test_process_comparison_rejects_alloc_audit_against_counters(self):
+        base = self.root / "process.json"
+        args = ("--runs=1", "--warmup=0", "--json")
+        self.bench(*args, "--out", base)
+        self.assertEqual(json.loads(base.read_text())["instrumentation_mode"], "counters")
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--compare", base, "--alloc-audit"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["instrumentation_mode"], "alloc")
+        self.assertIn("incompatible process timing comparison: instrumentation_mode mismatch",
                       result.stderr)
 
     def test_compare_rejects_incompatible_units(self):
