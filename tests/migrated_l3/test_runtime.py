@@ -96,52 +96,52 @@ static void suspend_wasm_frame_again(void* raw) {
     WasmWakerFrame* frame = raw;
     resume_wasm_frame(frame);
     ++frame->value;
-    frame->next_waker = keel_wasm_register_waker(frame, resume_wasm_frame);
-    keel_wasm_wake(frame->next_waker);
-    CHECK(keel_wasm_step() == 0);
+    frame->next_waker = kova_wasm_register_waker(frame, resume_wasm_frame);
+    kova_wasm_wake(frame->next_waker);
+    CHECK(kova_wasm_step() == 0);
 }
 
 static void test_wasm_host_bridge(void) {
     WakerLog log = {0};
     WasmWakerFrame first = {&log, 1, 0};
     WasmWakerFrame second = {&log, 2, 0};
-    uint32_t first_id = keel_wasm_register_waker(&first, resume_wasm_frame);
-    uint32_t second_id = keel_wasm_register_waker(&second, suspend_wasm_frame_again);
+    uint32_t first_id = kova_wasm_register_waker(&first, resume_wasm_frame);
+    uint32_t second_id = kova_wasm_register_waker(&second, suspend_wasm_frame_again);
     CHECK(first_id && second_id && first_id != second_id);
-    CHECK(keel_wasm_register_waker(NULL, NULL) == 0);
-    CHECK(keel_wasm_step() == 0);
-    keel_wasm_wake(second_id);
-    keel_wasm_wake(second_id);
-    keel_wasm_wake(0);
-    keel_wasm_wake(first_id);
+    CHECK(kova_wasm_register_waker(NULL, NULL) == 0);
+    CHECK(kova_wasm_step() == 0);
+    kova_wasm_wake(second_id);
+    kova_wasm_wake(second_id);
+    kova_wasm_wake(0);
+    kova_wasm_wake(first_id);
     CHECK(log.count == 0);
-    CHECK(keel_wasm_step() == 2 && log.count == 2 && log.values[0] == 2 && log.values[1] == 1);
+    CHECK(kova_wasm_step() == 2 && log.count == 2 && log.values[0] == 2 && log.values[1] == 1);
     CHECK(second.next_waker && second.next_waker != second_id);
-    keel_wasm_wake(first_id);
-    keel_wasm_wake(second_id);
-    CHECK(keel_wasm_step() == 1 && log.count == 3 && log.values[0] == 2 && log.values[1] == 1 && log.values[2] == 3);
-    CHECK(keel_wasm_step() == 0);
+    kova_wasm_wake(first_id);
+    kova_wasm_wake(second_id);
+    CHECK(kova_wasm_step() == 1 && log.count == 3 && log.values[0] == 2 && log.values[1] == 1 && log.values[2] == 3);
+    CHECK(kova_wasm_step() == 0);
     // Force the ring to wrap and reuse the slots of the consumed IDs.
     uint32_t ids[256];
     for (size_t i = 0; i < ARRAY_COUNT(ids); ++i) {
-        uint32_t id = keel_wasm_register_waker(&first, resume_wasm_frame);
+        uint32_t id = kova_wasm_register_waker(&first, resume_wasm_frame);
         CHECK(id && id != first_id && id != second_id);
         ids[i] = id;
     }
-    CHECK(keel_wasm_register_waker(&first, resume_wasm_frame) == 0);
-    keel_wasm_wake(first_id);
-    keel_wasm_wake(second_id);
-    CHECK(keel_wasm_step() == 0);
+    CHECK(kova_wasm_register_waker(&first, resume_wasm_frame) == 0);
+    kova_wasm_wake(first_id);
+    kova_wasm_wake(second_id);
+    CHECK(kova_wasm_step() == 0);
     for (size_t i = 0; i < ARRAY_COUNT(ids); ++i) {
-        keel_wasm_wake(ids[i]);
-        keel_wasm_wake(ids[i]);
+        kova_wasm_wake(ids[i]);
+        kova_wasm_wake(ids[i]);
     }
-    CHECK(keel_wasm_step() == ARRAY_COUNT(ids) && log.count == 3 + ARRAY_COUNT(ids));
-    CHECK(keel_wasm_step() == 0);
-    unsigned char* bytes = keel_wasm_alloc_bytes(64);
+    CHECK(kova_wasm_step() == ARRAY_COUNT(ids) && log.count == 3 + ARRAY_COUNT(ids));
+    CHECK(kova_wasm_step() == 0);
+    unsigned char* bytes = kova_wasm_alloc_bytes(64);
     CHECK(bytes != NULL);
     memset(bytes, 0xa5, 64);
-    keel_wasm_free_bytes(bytes);
+    kova_wasm_free_bytes(bytes);
 }
 typedef struct { int log[4]; size_t count; } CoroTrace;
 typedef struct { CoroTrace* trace; int value; } CoroWork;

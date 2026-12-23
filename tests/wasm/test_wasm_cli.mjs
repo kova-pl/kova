@@ -16,11 +16,11 @@ const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
-  "layered-2": ["externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
+  "layered-2": ["suppliedManifest", "externalCores", "externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedEagerImports", "selectiveImportedType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
-  "layered", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
+  "layered", "suppliedManifest", "externalCores", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
   "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker", "engineTrappedWaker",
   "layeredBuffer", "layeredCrypto",
   "projectSourceNamespace", "incompleteModularRuntime",
@@ -55,7 +55,7 @@ function build(compiler, input, output, cwd, extra, env = {}) {
 async function simulationCapabilities(compiler, work) {
   const output = join(work, "sim_caps.wasm")
   build(compiler, join(fixtures, "sim_caps.kova"), output, work,
-    [`--target=${target}`, "--wasm-chunks=single", "--verify-llvm"])
+    [`--target=${target}`, "--wasm-chunks=single", "--wasm-bridge=full", "--verify-llvm"])
   const module = await WebAssembly.compile(await readFile(output))
   const wasi = target === "wasm32-wasip2"
   assert.deepEqual(WebAssembly.Module.imports(module),
@@ -66,7 +66,7 @@ async function simulationCapabilities(compiler, work) {
   })
 
   // Zero the rt.debug.sim.Chaos record including the optional event sink.
-  const pointer = exports.keel_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
+  const pointer = exports.kova_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
   const handle = BigInt(pointer)
   assert.notEqual(handle, 0n)
   const state = new DataView(exports.memory.buffer, Number(pointer), 112)
@@ -100,7 +100,7 @@ async function standalone(compiler, work, stage1) {
     .replace('"shared collection " + ', '"shared collection " ++ ')
   await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
-  const flags = [`--target=${target}`, "--wasm-chunks=single"]
+  const flags = [`--target=${target}`, "--wasm-chunks=single", "--wasm-bridge=full"]
   build(compiler, source, output, work, flags)
 
   const bytes = await readFile(output)
@@ -116,7 +116,7 @@ async function standalone(compiler, work, stage1) {
   })
   assert.equal(exports.keel_fn_main(), 42n)
 
-  const pointer = exports.keel_wasm_alloc_bytes(word(48))
+  const pointer = exports.kova_wasm_alloc_bytes(word(48))
   exports.german_strings(pointer)
   const memory = new Uint8Array(exports.memory.buffer)
   const address = Number(pointer)
@@ -136,12 +136,12 @@ async function standalone(compiler, work, stage1) {
   memory[address] = 0
   assert.throws(() => exports.trap_with_cleanup(pointer), WebAssembly.RuntimeError)
   assert.equal(memory[address], 42, "errdefer writes 41 before defer increments it")
-  assert.equal(exports.keel_wasm_last_trap_kind(), 8)
-  const message = Number(exports.keel_wasm_last_trap_message())
+  assert.equal(exports.kova_wasm_last_trap_kind(), 8)
+  const message = Number(exports.kova_wasm_last_trap_message())
   assert.equal(decoder.decode(memory.subarray(message, memory.indexOf(0, message))), "wasm cleanup fixture")
   assert.throws(() => exports.trap_with_mutable_cleanup(pointer), WebAssembly.RuntimeError)
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
-  exports.keel_wasm_free_bytes(pointer)
+  exports.kova_wasm_free_bytes(pointer)
 
   const bufferSource = join(work, "single-buffer.kova")
   const bufferOutput = join(work, "single-buffer.wasm")
@@ -167,30 +167,40 @@ async function standaloneBridge(compiler, work) {
   const source = join(work, "pure.kova")
   const output = join(work, "pure.wasm")
   await writeFile(source, "fn main() -> i64 { return 42 }")
-  build(compiler, source, output, work, [`--target=${target}`])
+  const flags = [`--target=${target}`]
+  build(compiler, source, output, work, flags, {KOVA_WASM_BRIDGE: ""})
+  const pure = await readFile(output)
+  assert.deepEqual(WebAssembly.Module.exports(await WebAssembly.compile(pure)).map(e => e.name).sort(),
+    ["keel_fn_main", "memory"])
+  // Reuse the output path to exercise both the no-op and link caches.
+  build(compiler, source, output, work, [...flags, "--wasm-bridge=full"])
   const {instance: {exports}} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(exports.keel_fn_main(), 42n)
-  exports.keel_wasm_wake(0)
-  assert.equal(exports.keel_wasm_step(), 0)
+  exports.kova_wasm_wake(0)
+  assert.equal(exports.kova_wasm_step(), 0)
   const size = target.startsWith("wasm64-") ? 8n : 8
-  const ptr = exports.keel_wasm_alloc_bytes(size)
+  const ptr = exports.kova_wasm_alloc_bytes(size)
   assert.ok(ptr)
-  exports.keel_wasm_free_bytes(ptr)
+  exports.kova_wasm_free_bytes(ptr)
+  build(compiler, source, output, work, [...flags, "--wasm-bridge=none"], {KOVA_WASM_BRIDGE: "full"})
+  assert.deepEqual(await readFile(output), pure)
 }
 
 async function standalonePruning(compiler, work, t) {
   const input = join(work, "pure.kova")
+  await writeFile(input, "fn main() -> i64 { return 42 }")
   const targetArg = `--target=${browserTarget}`
   const output = join(work, "min-size.wasm")
-  build(compiler, input, output, work, [targetArg, "-Oz"])
+  build(compiler, input, output, work, [targetArg, "-Oz", "--wasm-bridge=full"])
   const bytes = await readFile(output)
   const gzip = gzipSync(bytes).length
   const module = await WebAssembly.compile(bytes)
   assert.equal(WebAssembly.Module.customSections(module, "name").length, 0)
   const {exports} = await WebAssembly.instantiate(module)
   assert.equal(exports.keel_fn_main(), 42n)
-  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step"])
-    assert.equal(typeof exports[`keel_wasm_${bridge}`], "function")
+  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
+                        "last_trap_kind", "last_trap_message"])
+    assert.equal(typeof exports[`kova_wasm_${bridge}`], "function")
   assert.ok(gzip <= 2048, `minimal standalone WASM weighs ${gzip} bytes gzip`)
   const debug = join(work, "min-size-debug.wasm")
   build(compiler, input, debug, work, [targetArg, "--opt=z", "--wasm-debug"])
@@ -199,21 +209,36 @@ async function standalonePruning(compiler, work, t) {
   build(compiler, input, small, work, [targetArg, "--opt=s"])
   assert.ok(WebAssembly.validate(await readFile(small)))
   const trimmed = join(work, "min-size-no-bridge.wasm")
-  build(compiler, input, trimmed, work, [targetArg, "-Oz", "--wasm-bridge=none"])
+  build(compiler, input, trimmed, work, [targetArg, "-Oz"], {KOVA_WASM_BRIDGE: ""})
   const trimmedBytes = await readFile(trimmed)
   assert.ok(trimmedBytes.length < bytes.length - 512,
     `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)
   const trimmedModule = await WebAssembly.compile(trimmedBytes)
   const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
-  assert.ok(exported.includes("keel_fn_main"))
-  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
-                        "last_trap_kind", "last_trap_message"])
-    assert.ok(!exported.includes(`keel_wasm_${bridge}`), `${bridge} remains exported`)
+  assert.deepEqual(exported.sort(), ["keel_fn_main", "memory"])
   assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
-  const layered = join(work, "min-size-layered")
-  build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
-  const mapping = JSON.parse(await readFile(join(layered, "importmap.json")))
-  assert.ok(WebAssembly.validate(await readFile(join(layered, mapping.imports[mapping.entry]))))
+  // Pull the arena member out of the archive. Its C ABI must still work
+  // without exposing the manager, DMA and island wrappers to JavaScript.
+  const arena = join(work, "arena.kova")
+  await writeFile(arena, `extern "C" fn keel_chunk_mgr_create(budget: i64) -> usize
+extern "C" fn keel_chunk_mgr_dispose(manager: usize)
+@export("probe")
+fn probe() -> i64 {
+    let manager = unsafe { keel_chunk_mgr_create(65536) }
+    if manager == 0 { return 0 }
+    unsafe { keel_chunk_mgr_dispose(manager) }
+    return 42
+}
+`)
+  for (const level of ["-Os", "-Oz"]) {
+    build(compiler, arena, small, work, [targetArg, level, "--wasm-bridge=none"])
+    const {instance} = await WebAssembly.instantiate(await readFile(small))
+    assert.deepEqual(Object.keys(instance.exports).sort(), ["memory", "probe"])
+    assert.equal(instance.exports.probe(), 42n)
+    const {stdout} = cli(compiler, ["check", arena, targetArg, level, "--emit-llvm"], work)
+    assert.match(stdout, /\boptsize\b/)
+    assert.equal(/\bminsize\b/.test(stdout), level === "-Oz")
+  }
   t.diagnostic(`-Oz standalone raw/gzip bytes: ${bytes.length}/${gzip}`)
   t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
 }
@@ -401,6 +426,12 @@ async function runBundle(bundle, expected, t) {
 
   if (t) {
     assert.deepEqual(await Promise.all([loader.run(), loader.run()]), [expected, expected])
+    const runtime = await loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+    for (const name of ["wake", "step", "alloc_bytes", "free_bytes", "register_waker",
+      "last_trap_kind", "last_trap_message"])
+      assert.equal(typeof runtime["kova_wasm_" + name], "function", name)
+    await loader.loadChunk(route, 0)
+    assert.equal(runtime.kova_wasm_step(), 0)
     assert.deepEqual(requests, batch)
     assert.equal(peak, batch.length)
     assert.equal(waves - 1, 0, "every eager dependency fetch starts in the first batch")
@@ -482,6 +513,115 @@ async function layered(compiler, work, t) {
   }
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
   assert.ok(totalGzip <= budget, sizeReport)
+}
+
+async function suppliedManifest(compiler, work) {
+  const app = join(work, "manifest-app")
+  await cp(join(fixtures, "layered"), app, {recursive: true})
+  const args = [`--target=${browserTarget}`, "--wasm-chunks=layered"]
+  const local = join(work, "local-base")
+  build(compiler, app, local, work, args)
+  const bundle = await readBundle(local)
+  const packages = {}
+  const baseURL = "https://static.example/base"
+  for (const name of ["keel_rt_core", "std_core", "std.json"]) {
+    const id = logicalId(bundle, name)
+    const {file, sha256, bytes} = bundle.modules[id]
+    assert.ok(file.endsWith(`.${sha256.slice(0, 16)}.wasm`))
+    packages[name] = {
+      logical_id: name === "std.json" ? "keel:std.json@pinned" : id,
+      url: file, sha256, preload: bundle.map.preload[id],
+      integrity: "sha256-" + createHash("sha256").update(bytes).digest("base64"),
+    }
+  }
+  const manifest = join(work, "supplied.json")
+  await writeFile(manifest, JSON.stringify({
+    schema: "keel.wasm-static-manifest.v1", target: browserTarget, base_url: baseURL, packages,
+  }))
+  const out = join(work, "external-output")
+  args.push(`--wasm-static-manifest=${manifest}`)
+  const log = build(compiler, app, out, work, args, {
+    KEEL_DEBUG_WASM_CACHE: "1", KEEL_GLOBAL_CACHE_DIR: join(work, "external-cas"),
+  })
+  assert.doesNotMatch(log, /\[wasm-cache\] (?:hit|miss) (?:keel_rt_core|std_core|std\.json)\n/)
+  const map = JSON.parse(await readFile(join(out, "importmap.json")))
+  const files = Object.values(map.imports).filter(file => !file.startsWith(baseURL))
+  assert.deepEqual((await readdir(out)).sort(), [...files, "importmap.json"].sort())
+  for (const pack of Object.values(packages)) {
+    assert.equal(map.imports[pack.logical_id], `${baseURL}/${pack.url}`)
+    assert.equal(map.integrity[pack.logical_id], pack.integrity)
+  }
+  const {createLoader} = await import(pathToFileURL(join(local, "keel-loader.mjs")).href)
+  const loader = await createLoader(map, {
+    async fetch(url, {integrity}) {
+      const external = url.startsWith(baseURL)
+      const bytes = external ? bundle.files[basename(url)] : await readFile(join(out, url))
+      assert.equal(integrity, external ? "sha256-" + createHash("sha256").update(bytes).digest("base64") : undefined)
+      return new Response(bytes, {headers: {"Content-Type": "application/wasm"}})
+    },
+  })
+  assert.equal(await loader.run(), 42n)
+  const mirror = "https://mirror.example/"
+  const check = JSON.parse(cli(compiler, ["check", app, ...args, `--wasm-base-url=${mirror}`], work).stdout)
+  assert.deepEqual(check.integrity, map.integrity)
+  for (const pack of Object.values(packages)) assert.equal(check.imports[pack.logical_id], mirror + pack.url)
+  for (const id of [bundle.map.entry, logicalId(bundle, "std_core"), packages.keel_rt_core.logical_id]) {
+    const collision = join(work, "collision")
+    const conflicting = {keel_rt_core: packages.keel_rt_core,
+      "std.json": {...packages["std.json"], logical_id: id, preload: []}}
+    await writeFile(manifest, JSON.stringify({
+      schema: "keel.wasm-static-manifest.v1", target: browserTarget, packages: conflicting,
+    }))
+    const result = spawnSync(compiler, ["build", app, "--release", "-o", collision, ...args], {
+      cwd: work, encoding: "utf8", env: {...process.env, KEEL_DEBUG_WASM_CACHE: "1"},
+    })
+    assert.ifError(result.error)
+    assert.notEqual(result.status, 0)
+    assert.ok(result.stderr.includes("duplicate Wasm logical ID " + id), result.stderr)
+    assert.doesNotMatch(result.stderr, /\[wasm-cache\]/)
+    assert.ok(!existsSync(collision))
+  }
+}
+
+async function externalCores(compiler, work) {
+  const input = join(work, "consumer.kova")
+  await writeFile(input, `package consumer
+extern "C" fn keel_bytes_create(capacity: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64)
+fn main() -> i64 {
+    let handle = unsafe { keel_bytes_create(1) }
+    if handle == 0 { return 0 }
+    unsafe { keel_bytes_destroy(handle) }
+    return 42
+}
+`)
+  const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered"]
+  const local = join(work, "cores")
+  build(compiler, input, local, work, flags)
+  const bundle = await readBundle(local)
+  const packages = {}
+  for (const name of ["keel_rt_core", "std_core"]) {
+    const id = logicalId(bundle, name)
+    const {file, bytes} = bundle.modules[id]
+    packages[name] = {
+      logical_id: name === "std_core" ? "custom:std@2" : id,
+      url: file, preload: bundle.map.preload[id],
+      integrity: "sha256-" + createHash("sha256").update(bytes).digest("base64"),
+    }
+  }
+  const manifest = join(work, "cores.json")
+  await writeFile(manifest, JSON.stringify({
+    schema: "keel.wasm-static-manifest.v1", target: browserTarget, packages,
+  }))
+  const out = join(work, "consumer")
+  build(compiler, input, out, work, [...flags, `--wasm-static-manifest=${manifest}`])
+  const map = JSON.parse(await readFile(join(out, "importmap.json")))
+  const {createLoader} = await import(pathToFileURL(join(local, "keel-loader.mjs")).href)
+  const loader = await createLoader(map, {
+    fetch: async file => new Response(file === map.imports[map.entry]
+      ? await readFile(join(out, file)) : bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -732,11 +872,11 @@ fn main() -> i64 {
 
 async function incompleteModularRuntime(compiler, work) {
   const compilerDir = dirname(compiler)
-  const coreArchive = "libkeel_rt_core_wasm32.a"
+  const coreArchive = "libkova_rt_core_wasm32.a"
   const archives = [coreArchive, ...["micro", "collections", "bytes", "err", "json", "debug", "task"]
-    .map(pack => `libkeel_rt_${pack}_wasm32_pic.a`)]
+    .map(pack => `libkova_rt_${pack}_wasm32_pic.a`)]
   const runtimeDir = [compilerDir, join(compilerDir, "..", "lib"), dirname(compilerDir)]
-    .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
+    .find(dir => existsSync(join(dir, "libkova_rt_math_wasm32_pic.a")))
   assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
   const isolated = join(work, "incomplete-runtime")
   const bin = join(isolated, "bin")
@@ -907,7 +1047,7 @@ fn main() -> ${type} { ${body} }
     const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
     let guard, snapshot
     if (type === "Big") {
-      guard = runtime.keel_wasm_alloc_bytes(16) >>> 0
+      guard = runtime.kova_wasm_alloc_bytes(16) >>> 0
       new Uint8Array(loader.memory.buffer, guard, 16).fill(0x5a)
       snapshot = new Uint8Array(loader.memory.buffer, guard, 16).slice()
     }
@@ -918,7 +1058,7 @@ fn main() -> ${type} { ${body} }
       const view = new DataView(result.buffer, result.byteOffset, result.byteLength)
       assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
       assert.deepEqual(new Uint8Array(loader.memory.buffer, guard, 16), snapshot)
-      runtime.keel_wasm_free_bytes(guard)
+      runtime.kova_wasm_free_bytes(guard)
     } else {
       assert.equal(result, expected)
     }
@@ -961,25 +1101,25 @@ fn main() -> i64 {
   })
   await loader.loadChunk(bundle.map.entry)
   rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
-  frame = rt.keel_wasm_alloc_bytes(16)
-  name = rt.keel_wasm_alloc_bytes(8)
+  frame = rt.kova_wasm_alloc_bytes(16)
+  name = rt.kova_wasm_alloc_bytes(8)
   new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
   const [first, second] = await Promise.allSettled([loader.run(), loader.run()])
   assert.equal(calls, 2)
   assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42n})
-  const message = rt.keel_wasm_last_trap_message() >>> 0
+  const message = rt.kova_wasm_last_trap_message() >>> 0
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), "first waker trapped")
-  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  const backtrace = rt.kova_wasm_alloc_bytes(128)
   const debugId = Object.keys(bundle.modules).find(id => id.startsWith("keel:keel_rt_debug@"))
   const debug = debugId ? loader.ensureLoaded(debugId) : rt
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
-  rt.keel_wasm_free_bytes(backtrace)
-  rt.keel_wasm_free_bytes(name)
-  rt.keel_wasm_free_bytes(frame)
-  assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
+  rt.kova_wasm_free_bytes(backtrace)
+  rt.kova_wasm_free_bytes(name)
+  rt.kova_wasm_free_bytes(frame)
+  assert.equal(rt.kova_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
 function makeEngineTrapChunk(depId, trapMessage) {
@@ -1025,7 +1165,7 @@ function makeEngineTrapChunk(depId, trapMessage) {
     [...str("env"), ...str("__indirect_function_table"), 1, 0x70, 0, 1],
     [...str("env"), ...str("__memory_base"), 3, 0x7f, 0],
     [...str("env"), ...str("__table_base"), 3, 0x7f, 0],
-    [...str("env"), ...str("keel_wasm_alloc_bytes"), 0, 0],   // func 0
+    [...str("env"), ...str("kova_wasm_alloc_bytes"), 0, 0],   // func 0
     [...str("env"), ...str("keel_wasm_run"), 0, 1],           // func 1
     [...str("env"), ...str("keel_wasm_request_chunk"), 0, 0], // func 2
     [...str("env"), ...str("keel_trap_with_kind"), 0, 1],     // func 3
@@ -1136,9 +1276,9 @@ async function engineTrappedWaker(compiler, work) {
   await loader.loadChunk(entryId)
   rt = loader.ensureLoaded(coreId)
   const debug = debugId ? loader.ensureLoaded(debugId) : rt
-  frame = rt.keel_wasm_alloc_bytes(16)
-  name = rt.keel_wasm_alloc_bytes(8)
-  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  frame = rt.kova_wasm_alloc_bytes(16)
+  name = rt.kova_wasm_alloc_bytes(8)
+  const backtrace = rt.kova_wasm_alloc_bytes(128)
   new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
 
   // Two concurrent calls suspend on depId and wake in the same step batch:
@@ -1152,11 +1292,11 @@ async function engineTrappedWaker(compiler, work) {
   assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42})
-  assert.equal(rt.keel_wasm_last_trap_kind(), -1, "native engine trap bypasses Kova wasm_trap")
-  assert.equal(rt.keel_wasm_last_trap_message(), 0, "native engine trap leaves no Kova trap message")
+  assert.equal(rt.kova_wasm_last_trap_kind(), -1, "native engine trap bypasses Kova wasm_trap")
+  assert.equal(rt.kova_wasm_last_trap_message(), 0, "native engine trap leaves no Kova trap message")
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0, "async frame head recovered after engine trap")
   assert.equal(rt.keel_wasm_ready_count(), 0)
-  assert.equal(rt.keel_wasm_step(), 0)
+  assert.equal(rt.kova_wasm_step(), 0)
 
   // Fresh call on the same instance after the waker engine trap succeeds.
   assert.equal(await loader.run(entryId), 42)
@@ -1165,7 +1305,7 @@ async function engineTrappedWaker(compiler, work) {
   // Synchronous native engine trap during keel_wasm_start also recovers cleanly.
   await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
   assert.equal(decideCalls, 4)
-  assert.equal(rt.keel_wasm_last_trap_kind(), -1)
+  assert.equal(rt.kova_wasm_last_trap_kind(), -1)
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
   assert.equal(await loader.run(entryId), 42)
   assert.equal(decideCalls, 5)
@@ -1173,17 +1313,17 @@ async function engineTrappedWaker(compiler, work) {
   // Subsequent ordinary Kova runtime trap preserves trap kind, message, and recovery.
   await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
   assert.equal(decideCalls, 6)
-  assert.equal(rt.keel_wasm_last_trap_kind(), 8)
-  const message = rt.keel_wasm_last_trap_message() >>> 0
+  assert.equal(rt.kova_wasm_last_trap_kind(), 8)
+  const message = rt.kova_wasm_last_trap_message() >>> 0
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), runtimeTrapMsg)
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
   assert.equal(await loader.run(entryId), 42)
   assert.equal(decideCalls, 7)
 
-  rt.keel_wasm_free_bytes(backtrace)
-  rt.keel_wasm_free_bytes(name)
-  rt.keel_wasm_free_bytes(frame)
+  rt.kova_wasm_free_bytes(backtrace)
+  rt.kova_wasm_free_bytes(name)
+  rt.kova_wasm_free_bytes(frame)
 }
 
 async function layeredBuffer(compiler, work, stage1) {
@@ -1297,6 +1437,8 @@ const LAYERED_SCENARIO_GROUPS = {
   layered: {
     run: (compiler, work, t, stage1) => layered(compiler, work, t),
   },
+  suppliedManifest: {run: suppliedManifest},
+  externalCores: {run: externalCores},
   externalBase: {
     run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
     title: "immutable base across live application revisions",
@@ -1356,6 +1498,51 @@ async function runLayeredSelection(compiler, work, t, stage1) {
 
 for (const compilerPath of compilers) {
   const compiler = basename(compilerPath) === compilerPath ? compilerPath : resolve(compilerPath)
+  if (target === browserTarget) {
+    test(`${basename(compiler)} switches between standalone and layered Wasm in one cache`, async () => {
+      const work = await mkdtemp(join(process.cwd(), "wasm-chunks-"))
+      try {
+        const input = fileURLToPath(new URL("../../benchmarks/b11_wasm_runtime/kova/compute.kova", import.meta.url))
+        const flags = [`--target=${browserTarget}`, "-Oz", "--wasm-bridge=none"]
+        const single = join(work, "compute.wasm")
+        build(compiler, input, single, work, flags)
+        const bytes = await readFile(single)
+        const standalone = await WebAssembly.compile(bytes)
+        assert.deepEqual(WebAssembly.Module.imports(standalone), [])
+        const {exports} = await WebAssembly.instantiate(standalone)
+
+        const output = join(work, "bundle")
+        const layered = [...flags, "--wasm-chunks=layered"]
+        build(compiler, input, output, work, layered)
+        const bundle = await readBundle(output)
+        const runtime = logicalId(bundle, "keel_rt_core")
+        assert.ok(bundle.map.preload[bundle.map.entry].includes(runtime))
+        const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+        const loader = await createLoader(bundle.map, {
+          fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+        })
+        const entry = await loader.loadChunk(bundle.map.entry)
+        assert.equal(entry.compute(3n), exports.compute(3n))
+        assert.equal(entry.math_kernel(3n), exports.math_kernel(3n))
+
+        await rm(join(output, bundle.map.imports[runtime]))
+        build(compiler, input, output, work, layered)
+        await readBundle(output)
+        build(compiler, input, single, work, [...flags, "--wasm-chunks=single"])
+        assert.deepEqual(await readFile(single), bytes)
+      } finally {
+        await rm(work, {recursive: true, force: true, maxRetries: 3})
+      }
+    })
+    test(`${basename(compiler)} size optimization and standalone bridge`, async t => {
+      const work = await mkdtemp(join(process.cwd(), "wasm-size-"))
+      try {
+        await standalonePruning(compiler, work, t)
+      } finally {
+        await rm(work, {recursive: true, force: true, maxRetries: 3})
+      }
+    })
+  }
   test(`${basename(compiler)} ${target}`, async t => {
     const wasm64Probe = Uint8Array.of(
       0, 97, 115, 109, 1, 0, 0, 0,
@@ -1383,7 +1570,12 @@ for (const compilerPath of compilers) {
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
           await mutableIsland(compiler, work, stage1)
-          await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))
+          const input = join(work, "pure.kova")
+          const targetArg = `--target=${browserTarget}`
+          const layered = join(work, "min-size-layered")
+          build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
+          const mapping = JSON.parse(await readFile(join(layered, "importmap.json")))
+          assert.ok(WebAssembly.validate(await readFile(join(layered, mapping.imports[mapping.entry]))))
         }
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
