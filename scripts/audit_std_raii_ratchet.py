@@ -30,7 +30,6 @@ DEFAULT_ALLOWLIST: set[tuple[str, str]] = {
     ("std/mem/mem.kova", "GenPool64Mgr"),
     ("std/obs/logging/task_fields.kova", "TaskLogFields"),
     ("std/obs/span.kova", "MemorySpanCollector"),
-    ("std/testing/snapshot/prop/prop.kova", "PropReplay"),
     ("std/tls/tls.kova", "SharedTlsClientConfig"),
     ("std/tls/tls.kova", "SharedTlsServerConfig"),
 }
