@@ -159,7 +159,7 @@ fn stage1_archive_static_lib(obj_path: String, link_args: String, output: String
 
 fn stage1_run_project_target(plan: DriverCommandPlan, command: String, source: String,
                              output: String, link_args: String, lib_kind: i64,
-                             target_override: String) -> i64 {
+                             target_override: String, progress: ReplayProgress) -> i64 {
     if command == "build" && lib_kind == 1 && output != "" {
         let obj_tmp = output + ".o"
         let child = stage1_build_child_plan(plan, "build", source, obj_tmp, "", 1, target_override)
@@ -178,7 +178,7 @@ fn stage1_run_project_target(plan: DriverCommandPlan, command: String, source: S
     }
     let child = stage1_build_child_plan(plan, command, source, output, link_args, lib_kind, target_override)
     defer driver_plan_destroy(child)
-    return kova_query_build_dispatch(child, "")
+    return kova_query_build_target(child, "", progress)
 }
 
 fn stage1_dispatch_project_build(plan: DriverCommandPlan) -> i64 {
@@ -201,7 +201,10 @@ fn stage1_dispatch_project_build(plan: DriverCommandPlan) -> i64 {
         if out_path == "" { return "" }
         let lib_kind = host_project_library_output(handle)
         let link_args = host_native_link_args(handle)
-        let st = stage1_run_project_target(plan, "build", source, out_path, link_args, lib_kind, step_target)
+        let matches = DomainVec[bool].new()
+        defer matches.drop()
+        let progress = ReplayProgress { matches: matches, target_count: 1 }
+        let st = stage1_run_project_target(plan, "build", source, out_path, link_args, lib_kind, step_target, progress)
         if st != 0 { return "" }
         return "built-file:" + out_path
     }
@@ -214,7 +217,15 @@ fn stage1_dispatch_project_build(plan: DriverCommandPlan) -> i64 {
     }
     defer host_close_project(project)
     let count = host_project_input_count(project)
-    if count == 0 { return 0 }
+    let replaying = plan.command == "test" && driver_has_option(plan, "--replay")
+    if count == 0 && replaying {
+        stage1_cli_error("invalid --replay token or no matching test")
+        return DRIVER_FAILURE
+    }
+    let matches = DomainVec[bool].with_capacity(if replaying { count } else { 0 })
+    defer matches.drop()
+    let progress = ReplayProgress { matches: matches, target_count: count }
+    let mut failure: i64 = 0
     let testing_flag: i64 = if plan.command == "test" { 1 } else { 0 }
     let mut index: i64 = 0
     while index < count {
@@ -232,15 +243,18 @@ fn stage1_dispatch_project_build(plan: DriverCommandPlan) -> i64 {
         let resolved_output = if plan.command == "build" {
             if plan.output_specified { plan.output } else { host_project_output(project) }
         } else { "" }
-        let st = stage1_run_project_target(plan, plan.command, source, resolved_output, link_args, lib_kind, target)
-        if st != 0 { return st }
+        let st = stage1_run_project_target(plan, plan.command, source, resolved_output, link_args, lib_kind, target, progress)
+        if st != 0 {
+            if !replaying || matches.len() <= index { return st }
+            if failure == 0 { failure = st }
+        }
         if plan.command == "build" {
             let fin = host_finish_project_build(project, index, resolved_output)
             if fin != 0 { return fin }
         }
         index += 1
     }
-    return 0
+    return failure
 }
 
 pub fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
