@@ -99,6 +99,12 @@ fn cgu_u32(v: i64) -> u32 {
     return builtin.truncate[u32](builtin.bitcast[u64](v))
 }
 
+fn cbpir_cgu_index_add(base: u32, offset: u32) -> Option[u32] {
+    let max_u32: u32 = 0xffffffff
+    if offset > max_u32 - base { return None }
+    return Some(base + offset)
+}
+
 fn cbpir_cgu_sort_u32_vec(mut xs: DomainVec[u32]) -> void {
     // Insertion sort — deterministic, zero heap allocations, fast on CGU shard sizes.
     let n = xs.len()
@@ -155,8 +161,8 @@ fn cgu_compute_shard_count(defined: i64, total_weight: i64, file_count: i64, max
         let mut requested = if max_cgus >= 2 {
             max_cgus
         } else {
-            let by_defs = (defined + 23) / 24
-            let by_weight = (total_weight + 1999) / 2000
+            let by_defs = defined / 24 + (if defined % 24 > 0 { 1 } else { 0 })
+            let by_weight = total_weight / 2000 + (if total_weight % 2000 > 0 { 1 } else { 0 })
             let raw = if by_defs > by_weight { by_defs } else { by_weight }
             let min_shards = if defined >= 64 || total_weight >= 6000 { 4 } else { 2 }
             let mut clamped = if raw < min_shards { min_shards } else { raw }
@@ -287,7 +293,8 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
                 let mut mi: i64 = 0
                 let mlen = builtin.to[i64](g.extra_len)
                 while mi < mlen {
-                    if let Ok(mfn) = cbpir_read_extra_u32(blob, g.extra_start + cgu_u32(mi)) {
+                    let extra_index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
+                    if let Ok(mfn) = cbpir_read_extra_u32(blob, extra_index) {
                         let mf = builtin.to[i64](mfn)
                         if mf < fn_count && !reachable.index_get(mf) {
                             let _ = reachable.set(mf, true)
@@ -311,7 +318,10 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
         let mut k: i64 = 0
         let ilen = builtin.to[i64](pod.insts_len)
         while k < ilen {
-            let ins = cbpir_read_inst(blob, pod.insts_start + cgu_u32(k))?
+            let inst_index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
+                return Err("cbpir: instruction index overflow")
+            }
+            let ins = cbpir_read_inst(blob, inst_index)?
             let op = ins.opcode
             if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
                 if (ins.flags & CBPIR_IF_AUX_A) != 0 {
@@ -352,13 +362,15 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
                 let mut pos: i64 = 0
                 let wlen = builtin.to[i64](ins.op1)
                 while pos + 1 < wlen {
-                    let tag = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos)) catch { break }
+                    let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
+                    let tag = cbpir_read_extra_u32(blob, tag_index) catch { break }
                     if tag == CBPIR_XTAG_BINDING {
                         pos += 3
                         continue
                     }
                     if tag == CBPIR_XTAG_SYM {
-                        if let Ok(sid) = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos + 1)) {
+                        let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
+                        if let Ok(sid) = cbpir_read_extra_u32(blob, sid_index) {
                             if let Ok(s) = cbpir_read_sym_str(blob, sid) {
                                 if let Some(tid) = sym_to_fn.get(s) {
                                     if tid < fn_count && !reachable.index_get(tid) {
@@ -461,7 +473,8 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
         h = (h ^ builtin.to[u64](fd.params_len)).wrapping_mul(prime)
         let mut pi: u32 = 0
         while pi < fd.params_len {
-            let param = cbpir_read_field(blob, fd.params_start + pi) catch { return h }
+            let param_index = cbpir_cgu_index_add(fd.params_start, pi) ?? { return h }
+            let param = cbpir_read_field(blob, param_index) catch { return h }
             h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, param.name_sym) catch { "" })).wrapping_mul(prime)
             let pty = cbpir_read_type(blob, param.type_id) catch { return h }
             h = (h ^ builtin.to[u64](pty.kind)).wrapping_mul(prime)
@@ -478,7 +491,8 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             h = (h ^ builtin.to[u64](pod.insts_len)).wrapping_mul(prime)
             let mut bi: i64 = 0
             while bi < builtin.to[i64](pod.blocks_len) {
-                let block = cbpir_read_block(blob, pod.blocks_start + builtin.to[u32](bi)) catch { return h }
+                let block_index = cbpir_cgu_index_add(pod.blocks_start, builtin.to[u32](bi)) ?? { return h }
+                let block = cbpir_read_block(blob, block_index) catch { return h }
                 h = (h ^ builtin.to[u64](block.insts_len)).wrapping_mul(prime)
                 let tail = if block.tail_inst == CBPIR_NONE || block.tail_inst < pod.insts_start {
                     0
@@ -491,7 +505,8 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             }
             let mut ii: i64 = 0
             while ii < builtin.to[i64](pod.insts_len) {
-                let inst = cbpir_read_inst(blob, pod.insts_start + builtin.to[u32](ii)) catch { return h }
+                let inst_index = cbpir_cgu_index_add(pod.insts_start, builtin.to[u32](ii)) ?? { return h }
+                let inst = cbpir_read_inst(blob, inst_index) catch { return h }
                 h = (h ^ builtin.to[u64](inst.opcode)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.flags)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.result_id)).wrapping_mul(prime)
@@ -511,7 +526,8 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
                     h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
                     let mut ai: u32 = 0
                     while ai < inst.op1 {
-                        let arg = cbpir_read_extra_u32(blob, inst.op0 + ai) catch { return h }
+                        let arg_index = cbpir_cgu_index_add(inst.op0, ai) ?? { return h }
+                        let arg = cbpir_read_extra_u32(blob, arg_index) catch { return h }
                         h = (h ^ builtin.to[u64](arg)).wrapping_mul(prime)
                         ai += 1
                     }
@@ -567,7 +583,8 @@ pub fn cbpir_body_neutral_owner_digest(blob: DomainBytes) -> u64 {
                 if ty.kind == CBPIR_TY_STRUCT {
                     let mut fi: u32 = 0
                     while fi < ty.extra_len {
-                        let field = cbpir_read_field(blob, ty.extra_start + fi) catch { return h }
+                        let field_index = cbpir_cgu_index_add(ty.extra_start, fi) ?? { return h }
+                        let field = cbpir_read_field(blob, field_index) catch { return h }
                         h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, field.name_sym) catch { "" })).wrapping_mul(prime)
                         h = (h ^ builtin.to[u64](field.type_id)).wrapping_mul(prime)
                         h = (h ^ builtin.to[u64](field.align)).wrapping_mul(prime)
@@ -577,13 +594,15 @@ pub fn cbpir_body_neutral_owner_digest(blob: DomainBytes) -> u64 {
                 } else if ty.kind == CBPIR_TY_ENUM || ty.kind == CBPIR_TY_TRAIT {
                     let mut vi: u32 = 0
                     while vi < ty.extra_len {
-                        let variant = cbpir_read_variant(blob, ty.extra_start + vi) catch { return h }
+                        let variant_index = cbpir_cgu_index_add(ty.extra_start, vi) ?? { return h }
+                        let variant = cbpir_read_variant(blob, variant_index) catch { return h }
                         h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, variant.name_sym) catch { "" })).wrapping_mul(prime)
                         h = (h ^ builtin.to[u64](variant.params_len)).wrapping_mul(prime)
                         h = (h ^ builtin.to[u64](variant.tag)).wrapping_mul(prime)
                         let mut pi: u32 = 0
                         while pi < variant.params_len {
-                            let field = cbpir_read_field(blob, variant.params_start + pi) catch { return h }
+                            let field_index = cbpir_cgu_index_add(variant.params_start, pi) ?? { return h }
+                            let field = cbpir_read_field(blob, field_index) catch { return h }
                             h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, field.name_sym) catch { "" })).wrapping_mul(prime)
                             h = (h ^ builtin.to[u64](field.type_id)).wrapping_mul(prime)
                             h = (h ^ builtin.to[u64](field.align)).wrapping_mul(prime)
@@ -596,7 +615,8 @@ pub fn cbpir_body_neutral_owner_digest(blob: DomainBytes) -> u64 {
                           ty.kind == CBPIR_TY_CLOSURE {
                     let mut ei: u32 = 0
                     while ei < ty.extra_len {
-                        let extra = cbpir_read_extra_u32(blob, ty.extra_start + ei) catch { return h }
+                        let extra_index = cbpir_cgu_index_add(ty.extra_start, ei) ?? { return h }
+                        let extra = cbpir_read_extra_u32(blob, extra_index) catch { return h }
                         h = (h ^ builtin.to[u64](extra)).wrapping_mul(prime)
                         ei += 1
                     }
@@ -1048,7 +1068,8 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
                         let mlen = builtin.to[i64](g.extra_len)
                         let mut mi: i64 = 0
                         while mi < mlen {
-                            if let Ok(mfn) = cbpir_read_extra_u32(blob, g.extra_start + cgu_u32(mi)) {
+                            let extra_index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
+                            if let Ok(mfn) = cbpir_read_extra_u32(blob, extra_index) {
                                 if mfn != CBPIR_NONE {
                                     cgu_wp_enqueue(cp, builtin.to[i64](mfn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                                 }
@@ -1103,7 +1124,10 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
         let ilen = builtin.to[i64](pod.insts_len)
         let mut k: i64 = 0
         while k < ilen {
-            let ins = cbpir_read_inst(blob, pod.insts_start + cgu_u32(k))?
+            let inst_index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
+                return Err("cbpir: instruction index overflow")
+            }
+            let ins = cbpir_read_inst(blob, inst_index)?
             let op = ins.opcode
             if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
                 if (ins.flags & CBPIR_IF_AUX_A) != 0 {
@@ -1129,13 +1153,15 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
                 let mut pos: i64 = 0
                 let wlen = builtin.to[i64](ins.op1)
                 while pos + 1 < wlen {
-                    let tag = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos)) catch { break }
+                    let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
+                    let tag = cbpir_read_extra_u32(blob, tag_index) catch { break }
                     if tag == CBPIR_XTAG_BINDING {
                         pos += 3
                         continue
                     }
                     if tag == CBPIR_XTAG_SYM {
-                        if let Ok(sid) = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos + 1)) {
+                        let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
+                        if let Ok(sid) = cbpir_read_extra_u32(blob, sid_index) {
                             if let Ok(s) = cbpir_read_sym_str(blob, sid) {
                                 cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                                     pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
@@ -1227,7 +1253,12 @@ fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: Cbp
                     entry_file_id = fid_key
                 }
                 let w = builtin.to[i64](pod.insts_len) + 1
-                total_weight += w
+                let max_i64: i64 = 9223372036854775807
+                if w > max_i64 - total_weight {
+                    total_weight = max_i64
+                } else {
+                    total_weight += w
+                }
                 defined.push(DefinedFnMeta {
                     fn_id: fid,
                     is_entry: is_entry,
