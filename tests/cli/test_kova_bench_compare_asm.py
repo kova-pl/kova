@@ -139,5 +139,24 @@ fn main() -> i64 {
         report = json.loads(self.bench("--filter=sum", "--runs", "2", "--json"))
         row, = report["benchmarks"]
         self.assertEqual(row["name"], "sum32")
-        self.assertEqual(row["samples_ns"], [200, 200])
+        self.assertEqual(row["samples_ns"], [50, 50])
         self.assertEqual(row["ops_per_sec"], 20_000_000)
+
+    def test_adaptive_per_op_comparison(self):
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench adaptive: 2 iterations, 21 ns total, 10 ns/op")
+    println("bench adaptive: 100 iterations, 1000 ns total, 10 ns/op")
+    println("bench adaptive: 4 iterations, 44 ns total, 11 ns/op")
+    return 0
+}
+""")
+        args = ("--runs=1", "--warmup=0")
+        row, = json.loads(self.bench(*args, "--json"))["benchmarks"]
+        self.assertEqual(row["samples_ns"], [10, 10.5, 11])
+        self.assertEqual((row["min_ns"], row["median_ns"], row["p95_ns"], row["max_ns"]),
+                         (10, 10.5, 10.5, 11))
+        self.assertAlmostEqual(row["ops_per_sec"], 1e9 / 10.5, places=4)
+        base = self.root / "adaptive.json"
+        base.write_text(json.dumps({"benchmarks": [{"name": "adaptive", "median_ns": 10.5}]}))
+        self.assertIn("1.00x | +0.0% | OK", self.bench(*args, "--compare", base, "--fail-regression=1"))

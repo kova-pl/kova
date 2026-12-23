@@ -160,14 +160,14 @@ fn bench_cpu() -> String {
 }
 
 struct BenchSeries {
-    name: String, iters: i64, samples: DomainVec[i64],
+    name: String, samples: DomainVec[f64],
 }
 
-fn bench_record(rows: DomainVec[BenchSeries], name: String, iters: i64, ns: i64) {
+fn bench_record(rows: DomainVec[BenchSeries], name: String, ns: f64) {
     let mut i = 0
     while i < rows.len() && rows.index_get(i).name != name { i += 1 }
     if i == rows.len() {
-        rows.push(BenchSeries { name: name, iters: iters, samples: DomainVec[i64].new() })
+        rows.push(BenchSeries { name: name, samples: DomainVec[f64].new() })
     }
     // Maintain sorted samples so reporting and comparison use the same order.
     let mut samples = rows.index_get(i).samples
@@ -194,7 +194,9 @@ fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bo
         let Some(ns) = parse_i64(total.0) else { continue }
         if ns < 0 || iters < 0 { continue }
         seen = true
-        if filter == "" || contains(named.0, filter) { bench_record(rows, named.0, iters, ns) }
+        if iters == 0 { continue }
+        let per_op = builtin.lossy_to[f64](ns) / builtin.lossy_to[f64](iters)
+        if filter == "" || contains(named.0, filter) { bench_record(rows, named.0, per_op) }
     }
     return seen
 }
@@ -212,19 +214,19 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
         let text = bench_capture(cmd, bin)?
         let elapsed = unsafe { keel_monotonic_now_ns() } - start
         if i >= 0 && !bench_parse(text, opts.filter, rows) {
-            bench_record(rows, host_path_basename(unsafe { keel_rt_host_realpath(opts.target) }), 1, elapsed)
+            bench_record(rows, host_path_basename(unsafe { keel_rt_host_realpath(opts.target) }), builtin.lossy_to[f64](elapsed))
         }
         i += 1
     }
     return Ok(void)
 }
 
-fn bench_median(samples: DomainVec[i64]) -> i64 {
+fn bench_median(samples: DomainVec[f64]) -> f64 {
     let mid = samples.len() / 2
     let high = samples.index_get(mid)
     if samples.len() % 2 == 1 { return high }
     let low = samples.index_get(mid - 1)
-    return low + (high - low) / 2
+    return low + (high - low) / 2.0
 }
 
 // Some linkers pull the weak native counter hooks into unaudited binaries too.
@@ -270,19 +272,18 @@ fn bench_report(counters: String, opts: BenchOptions, rows: DomainVec[BenchSerie
         let row = rows.index_get(i)
         let n = row.samples.len()
         let median = bench_median(row.samples)
-        let ops = if row.iters > 0 { row.iters } else { 1 }
-        let rate = if median == 0 { 0.0 } else { builtin.lossy_to[f64](ops) * 1000000000.0 / builtin.lossy_to[f64](median) }
+        let rate = if median == 0.0 { 0.0 } else { 1000000000.0 / median }
         json.begin_object()
         json.field_str("name", row.name)
         json.field_i64("runs", n)
         json.field_i64("warmup", opts.warmup)
-        json.field_i64("median_ns", median)
-        json.field_i64("p95_ns", row.samples.index_get((n - 1) * 95 / 100))
-        json.field_i64("min_ns", row.samples.index_get(0))
-        json.field_i64("max_ns", row.samples.index_get(n - 1))
+        json.field_f64("median_ns", median)
+        json.field_f64("p95_ns", row.samples.index_get((n - 1) * 95 / 100))
+        json.field_f64("min_ns", row.samples.index_get(0))
+        json.field_f64("max_ns", row.samples.index_get(n - 1))
         json.field_f64("ops_per_sec", rate)
         json.begin_field_array("samples_ns")
-        for j in 0..n { json.elem_i64(row.samples.index_get(j)) }
+        for j in 0..n { json.elem_f64(row.samples.index_get(j)) }
         json.end_array()
         json.end_object()
     }
@@ -320,7 +321,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     } else if opts.baseline == "" && opts.symbol == "" {
         for i in 0..rows.len() {
             let row = rows.index_get(i)
-            out(row.name + ": median " + i64_text(bench_median(row.samples)) + " ns\n")
+            out(row.name + ": median " + bench_fixed(bench_median(row.samples), 100) + " ns\n")
         }
     }
     // Reserve stdout for one document whenever a JSON mode is requested.
@@ -350,7 +351,7 @@ pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
 }
 
 struct BenchBase {
-    name: String, median: i64,
+    name: String, median: f64,
 }
 
 fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
@@ -365,13 +366,13 @@ fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, Jso
         while cursor.next_array_elem()? {
             cursor.expect_object_start()?
             let mut name = ""
-            let mut median = -1
+            let mut median = -1.0
             while let Some(key) = cursor.next_object_field()? {
                 if key == "name" { name = cursor.read_string()? }
-                else if key == "median_ns" { median = cursor.read_i64()? }
+                else if key == "median_ns" { median = cursor.read_f64()? }
                 else { cursor.skip_value()? }
             }
-            if name == "" || median < 0 { return Ok(false) }
+            if name == "" || median < 0.0 { return Ok(false) }
             base.push(BenchBase { name: name, median: median })
         }
     }
@@ -393,18 +394,18 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
     for i in 0..rows.len() {
         let row = rows.index_get(i)
         let current = bench_median(row.samples)
-        let mut prior = -1
+        let mut prior = -1.0
         for j in 0..base.len() {
             let entry = base.index_get(j)
             if entry.name == row.name { prior = entry.median; break }
         }
-        if prior <= 0 {
-            let label = if prior == 0 { "0 ns" } else { "-" }
-            out(row.name + " | " + label + " | " + i64_text(current) + " ns | - | - | N/A\n")
+        if prior <= 0.0 {
+            let label = if prior == 0.0 { "0 ns" } else { "-" }
+            out(row.name + " | " + label + " | " + bench_fixed(current, 100) + " ns | - | - | N/A\n")
             continue
         }
-        let ratio = builtin.lossy_to[f64](current) / builtin.lossy_to[f64](prior)
-        let delta = builtin.lossy_to[f64](current - prior) * 100.0 / builtin.lossy_to[f64](prior)
+        let ratio = current / prior
+        let delta = (current - prior) * 100.0 / prior
         let mut verdict = "OK"
         if threshold >= 0.0 && delta > threshold {
             verdict = "REGRESSION"
@@ -412,7 +413,7 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
         } else if delta < -5.0 { verdict = "FASTER" }
         else if delta > 5.0 { verdict = "SLOWER" }
         let sign = if delta < 0.0 { "-" } else { "+" }
-        out(row.name + " | " + i64_text(prior) + " ns | " + i64_text(current) + " ns | " +
+        out(row.name + " | " + bench_fixed(prior, 100) + " ns | " + bench_fixed(current, 100) + " ns | " +
             bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n")
     }
     return failed
