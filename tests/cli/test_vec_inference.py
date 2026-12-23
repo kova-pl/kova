@@ -1,3 +1,4 @@
+# verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 """Release-mode generic method resolution and diagnostics."""
 
 import os
