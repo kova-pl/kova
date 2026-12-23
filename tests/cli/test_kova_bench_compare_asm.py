@@ -162,11 +162,11 @@ fn main() -> i64 {
         base.write_text(json.dumps({"benchmarks": [{"name": "fixed", "median_ns": 2}]}))
         args = ("--runs=1", "--warmup=0", "--compare", base, "--fail-regression=5")
         # At 2.1 ns/op the computed delta rounds to 5.000000000000004%.
-        for total, status in ((2100000, 0), (2100001, 1)):
+        for total, status in ((210_000_000, 0), (210_000_001, 1), (210_000_100, 1)):
             with self.subTest(total=total):
                 self.main.write_text(f"""package workload
 fn main() -> i64 {{
-    println("bench fixed: 1000000 iterations, {total} ns total, 2 ns/op")
+    println("bench fixed: 100000000 iterations, {total} ns total, 2 ns/op")
     return 0
 }}
 """)
