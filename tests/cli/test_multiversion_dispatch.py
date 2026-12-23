@@ -32,7 +32,7 @@ class MultiversionDispatchTests(unittest.TestCase):
         return subprocess.run(
             [str(KOVA), *args],
             cwd=cwd,
-            env={**os.environ, "KEEL_FRONTEND_CACHE": "0"},
+            env={**os.environ, "KEEL_FRONTEND_CACHE": "0", "KOVA_NO_CACHE": "1"},
             capture_output=True,
             text=True,
             timeout=120,
@@ -176,8 +176,10 @@ fn main() -> i32 {
                 )
                 self.assertIn("$mv_base", dis.stdout)
                 if platform.machine() in ("x86_64", "AMD64"):
+                    self.assertIn("$mv_x86_v2", dis.stdout)
                     self.assertIn("$mv_x86_v3", dis.stdout)
                 elif platform.machine() in ("arm64", "aarch64"):
+                    self.assertIn("$mv_arm64_neon", dis.stdout)
                     self.assertIn("$mv_arm64_dotprod", dis.stdout)
 
 
