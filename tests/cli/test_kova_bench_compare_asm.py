@@ -90,6 +90,15 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"cannot write {path}", result.stderr)
 
+    def test_option_looking_value_requires_equals(self):
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--filter", "--json"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("missing value for --filter", result.stderr)
+        self.bench("--filter=-value", "--runs=1", "--warmup=0")
+
     def test_bench_out_directory(self):
         self.assert_report_write_fails(self.root)
 
