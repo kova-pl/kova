@@ -71,3 +71,49 @@ fn property_test() -> void {
         run = self.cli("test", self.source, "--json", "--replay", "prop-v1:1:0:1.")
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("no matching test", json.loads(run.stdout)["data"]["stderr"])
+
+    def test_schedule_replays_payload_and_failure_identity(self):
+        source = """
+import std.bytes.{Bytes}
+import std.testing.sim.{DecisionLog, DecisionLogView, ScheduleShrinker, CLOCK_ADVANCE}
+
+fn replay(candidate: i64, ctx: i64, outcome: i64) -> i32 {
+    let log = DecisionLogView.from_replay(candidate)
+    for i in 0..log.len() {
+        if log.payload_byte(i, 0) == Some(165) {
+            ScheduleShrinker.report_failure(outcome, 71, 902)
+        }
+    }
+    return 1
+}
+
+@test("schedule")
+fn schedule_test() -> void {
+    let log = DecisionLog.new()
+    defer log.destroy()
+    assert(log.push(CLOCK_ADVANCE, 0, 100))
+    let mut bytes = Bytes.try_with_capacity(2) catch { assert(false) return }
+    defer bytes.drop()
+    bytes.push_byte(165) catch { assert(false) return }
+    bytes.push_byte(1) catch { assert(false) return }
+    assert(log.push_payload(7, mut bytes))
+    if let Some(failure) = ScheduleShrinker.shrink(log, 71, 902, replay, 0) {
+        failure.destroy()
+        assert(false)
+    }
+}
+"""
+        self.source.write_text(source)
+        message, token = self.failure("sim")
+        self.assertEqual(token, "sim-v1:71:902:12,7,0,165")
+        self.source.write_text(source.replace("push_byte(165)", "push_byte(42)"))
+        self.assertEqual(self.cli("test", self.source).returncode, 0)
+        replay = self.cli("test", self.source, "--json", "--replay=" + token)
+        self.assertNotEqual(replay.returncode, 0)
+        stderr = json.loads(replay.stdout)["data"]["stderr"]
+        self.assertIn("[replay] " + token, stderr)
+        self.assertIn(message, stderr)
+        for invalid in [token.replace("902", "903"), token.replace("165", "256")]:
+            rejected = self.cli("test", self.source, "--replay", invalid)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertNotIn("[replay]", rejected.stderr)

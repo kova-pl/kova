@@ -6,6 +6,10 @@ package std.testing.sim
 
 import std.time.{Duration}
 import std.bytes.{Bytes}
+import std.fmt.{Buf, FormatWriter, fmt_u64}
+import std.io.{eprintln}
+import std.process.{env_get}
+import std.text.{parse_u64, split_vec, strip_prefix}
 
 extern "C" fn keel_std_sim_create(seed: u64, max_drift_ns: i64) -> i64
 extern "C" fn keel_std_sim_destroy(handle: i64) -> void
@@ -244,6 +248,45 @@ impl Drop for ScheduleShrinkResult {
     fn drop(move self) -> void { unsafe { keel_std_sim_shrink_destroy(self.handle) } }
 }
 
+// Each record is kind,subject,value followed by optional payload bytes.
+// Native push validates decision kinds, step counts and the schedule limit.
+fn append_record(log: DecisionLog, record: String) -> bool {
+    let fields = split_vec(record, ",")
+    defer fields.drop()
+    if fields.len() < 3 || fields.len() > 19 { return false }
+    let Some(kind) = parse_u64(fields.index_get(0)) else { return false }
+    let Some(subject) = parse_u64(fields.index_get(1)) else { return false }
+    let Some(value) = parse_u64(fields.index_get(2)) else { return false }
+    if kind > builtin.to[u64](PAYLOAD_BYTES) { return false }
+    if fields.len() == 3 { return log.push(builtin.truncate[u32](kind), subject, value) }
+    if kind != builtin.to[u64](PAYLOAD_BYTES) || value != 0 { return false }
+    let mut bytes = Bytes.try_with_capacity(fields.len() - 3) catch { return false }
+    defer bytes.drop()
+    for i in 3..fields.len() {
+        let Some(byte) = parse_u64(fields.index_get(i)) else { return false }
+        if byte > 255 { return false }
+        bytes.push_byte(builtin.truncate[u8](byte)) catch { return false }
+    }
+    return log.push_payload(subject, mut bytes)
+}
+
+fn schedule_token(prefix: String, log: DecisionLogView) -> String {
+    let mut writer = Buf.new()
+    defer writer.drop()
+    writer.write_str(prefix) catch { assert(false) }
+    for i in 0..log.len() {
+        let Some(item) = log.get(i) else { assert(false) break }
+        if i > 0 { writer.write_str(".") catch { assert(false) } }
+        writer.write_str(fmt_u64(builtin.to[u64](item.kind)) + "," + fmt_u64(item.subject) +
+            "," + fmt_u64(item.value)) catch { assert(false) }
+        for j in 0..item.payload_len {
+            let Some(byte) = log.payload_byte(i, j) else { assert(false) break }
+            writer.write_str("," + fmt_u64(builtin.to[u64](byte))) catch { assert(false) }
+        }
+    }
+    return writer.finish()
+}
+
 pub struct ScheduleShrinker {}
 
 impl ScheduleShrinker {
@@ -258,15 +301,36 @@ impl ScheduleShrinker {
         replay_ctx: i64,
     )
     -> Option[ScheduleShrinkResult] {
-        let handle = unsafe { keel_std_sim_shrink(
-            log.handle,
-            replay,
-            replay_ctx,
-            invariant_id,
-            fail_site,
-        ) }
+        let prefix = "sim-v1:" + fmt_u64(invariant_id) + ":" + fmt_u64(fail_site) + ":"
+        let token = env_get("KOVA_TEST_REPLAY") ?? { "" }
+        if let Some(body) = strip_prefix(token, prefix) {
+            let candidate = DecisionLog.new()
+            defer candidate.destroy()
+            if body != "" {
+                let records = split_vec(body, ".")
+                defer records.drop()
+                for i in 0..records.len() {
+                    if !append_record(candidate, records.index_get(i)) { return None }
+                }
+            }
+            let result = ScheduleShrinker.verify(candidate, invariant_id, fail_site, replay, replay_ctx, prefix)
+            if let Some(verified) = result {
+                eprintln("[replay] " + token)
+                return Some(verified)
+            }
+            return None
+        }
+        return ScheduleShrinker.verify(log, invariant_id, fail_site, replay, replay_ctx, prefix)
+    }
+
+    fn verify(log: DecisionLog, invariant_id: u64, fail_site: u64, replay: ReplayFn,
+        replay_ctx: i64, prefix: String) -> Option[ScheduleShrinkResult] {
+        let handle = unsafe { keel_std_sim_shrink(log.handle, replay, replay_ctx, invariant_id, fail_site) }
         if handle == 0 { return None }
-        return Some(ScheduleShrinkResult { handle: handle })
+        let result = ScheduleShrinkResult { handle: handle }
+        eprintln("schedule failed trace_hash=" + fmt_u64(result.transcript_hash()) +
+            " --replay " + schedule_token(prefix, result.log()))
+        return Some(result)
     }
 
     // Use the outcome handle from the active replay callback.
