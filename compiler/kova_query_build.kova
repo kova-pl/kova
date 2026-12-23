@@ -2196,6 +2196,14 @@ fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
     return driver_test_program_args(plan)
 }
 
+fn qbuild_test_program_args_with_filters(plan: DriverCommandPlan, filters: []String) -> DomainVec[String] {
+    let out = qbuild_test_program_args(plan)
+    for filter in filters {
+        out.push(filter + "")
+    }
+    return out
+}
+
 fn qbuild_output_path(plan: DriverCommandPlan) -> String {
     let raw = if plan.output_specified { driver_output_path(plan) } else { "a.out" }
     if plan.session.cwd != "" && raw != "" && !path_is_abs(raw) {
@@ -2443,6 +2451,8 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
+    let mut affected_test_filters = Vec[String].new()
+    defer affected_test_filters.drop()
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
         scan_path_join(plan.session.cwd, target_raw)
@@ -2745,6 +2755,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             println(rts_result.output)
             return rts_result.exit_code
         }
+        if driver_has_option(plan, "--affected") && !driver_has_option(plan, "--verify-rts") {
+            for selected in rts_result.selected_runs.as_slice() {
+                affected_test_filters.push(selected + "")
+            }
+        }
         if driver_has_option(plan, "--affected") && !driver_has_option(plan, "--verify-rts") && !rts_result.run_required {
             println(rts_result.output)
             return 0
@@ -2885,7 +2900,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
             let configured = if track == "" { child } else { child.env("KEEL_TRACK_ALLOC", track).env("KOVA_TRACK_ALLOC", track) }
-            let test_args = qbuild_test_program_args(plan)
+            let test_args = qbuild_test_program_args_with_filters(plan, affected_test_filters.as_slice())
             defer test_args.drop()
             let result = domain_command(configured, test_args).max_output_bytes(9223372036854775807).output() catch {
                 return qbuild_err("cannot capture test output")
