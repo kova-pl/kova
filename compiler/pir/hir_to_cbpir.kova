@@ -16,7 +16,7 @@ import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
     CbpirPod, CbpirSpan, CbpirVariant,
-    CBPIR_BLKF_ENTRY, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
+    CBPIR_BLKF_ENTRY, CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI,
     CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR, CBPIR_FIELDF_BORROW_MUT_SELF, CBPIR_FIELDF_SCOPED_MUT,
@@ -42,6 +42,11 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
 import std.text.{contains, ends_with, starts_with}
+
+fn h2c_inline_import(f: HirFunc) -> bool {
+    return f.is_imported && !f.is_extern && f.body_id != HIR_NONE &&
+           !(f.is_generic && f.type_param_len > 0) && (f.cbpir_flags & CBPIR_FN_ALWAYSINLINE) != 0
+}
 
 fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
     let mut entry_fn_id: u32 = CBPIR_NONE
@@ -116,6 +121,9 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         }
         if f.is_poly_witness {
             flags = flags | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR
+        }
+        if h2c_inline_import(f) {
+            flags = (flags | CBPIR_FN_WEAK_ODR) & ~(CBPIR_FN_IMPORTED | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI)
         }
         if pinned {
             flags = flags | CBPIR_FN_PINNED
@@ -581,7 +589,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         let body = ctx.hir.bodies.index_get(bi)
         let f = ctx.hir.funcs.index_get(hir_i64(body.fn_id))
         // Skip imported generic template bodies & unspecialized generic templates
-        if f.is_imported || (f.is_generic && f.type_param_len > 0) {
+        if (f.is_imported && !h2c_inline_import(f)) || (f.is_generic && f.type_param_len > 0) {
             bi += 1
             continue
         }
