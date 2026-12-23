@@ -33,6 +33,29 @@ class ConstGenericsAndConstFn(unittest.TestCase):
         self.assertLess(result.returncode, 128, output)
         self.assertIn("[E0202] " + diagnostic, output)
 
+    def project(self, providers, main):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        for name, body in providers.items():
+            path = root / "src" / name / f"{name}.kova"
+            path.parent.mkdir(parents=True)
+            path.write_text(f"package app.{name}\n{body}\n")
+        (root / "src/main.kova").write_text("package app.main\n" + main + "\n")
+        return root
+
+    def test_private_tables(self):
+        root = self.project({
+            name: f"const TABLE: [2]i64 = [{value}, 0]\n"
+                  f"pub fn {name}_at[const I: usize]() -> i64 {{ return TABLE[I] }}"
+            for name, value in (("left", 11), ("right", 22))
+        }, """import left.{left_at}
+import right.{right_at}
+pub fn main() { assert(left_at[0]() == 11 && right_at[0]() == 22) }""")
+        result = self.kova("run", root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_programs(self):
         for path in (
             "tests/conformance/const_generics_test.kova",
