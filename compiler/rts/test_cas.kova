@@ -30,8 +30,18 @@ import stage1.rts.sidecars.{
 }
 import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
+import std.encoding.{hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice}
+import std.text.{byte_slice, find_byte_offset, parse_i64}
+import runtime_abi.{host_path_dirname, host_path_join}
+
+pub extern "C" fn keel_fs_os_open(root: String) -> i64
+pub extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
+pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
+pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_last_err() -> i64
+pub extern "C" fn keel_fs_os_destroy(fs: i64)
 
 pub const SHADOW_GATE_GRADUATION_SKIPS: i64 = 10000
 
@@ -90,6 +100,74 @@ pub struct TestCasStore {
     cumulative_false_negatives: i64,
 }
 
+pub struct ShadowCounters {
+    pub cumulative_verified_skips: i64,
+    pub cumulative_false_negatives: i64,
+    pub change_groups_verified: i64,
+}
+
+fn tc_receipt_path(cache_dir: String, test_symbol: String) -> String {
+    let digest = rts_blake3_str(test_symbol) catch { return "" }
+    return host_path_join(host_path_join(cache_dir, "receipts"), digest_to_hex(digest) + ".hex")
+}
+
+fn tc_write_text(cache_dir: String, relative_path: String, text: String) -> bool {
+    if cache_dir == "" { return false }
+    let fs = unsafe { keel_fs_os_open(cache_dir) }
+    if fs == 0 { return false }
+    let parent = host_path_dirname(relative_path)
+    if unsafe { keel_fs_os_mkdir_all(fs, parent) } != 0 {
+        unsafe { keel_fs_os_destroy(fs) }
+        return false
+    }
+    let status = unsafe { keel_fs_os_write_atomic(fs, relative_path, text) }
+    unsafe { keel_fs_os_destroy(fs) }
+    return status == 0
+}
+
+fn tc_read_text(cache_dir: String, relative_path: String) -> Option[String] {
+    if cache_dir == "" { return None }
+    let fs = unsafe { keel_fs_os_open(cache_dir) }
+    if fs == 0 { return None }
+    if unsafe { keel_fs_os_is_file(fs, relative_path) } == 0 {
+        unsafe { keel_fs_os_destroy(fs) }
+        return None
+    }
+    let text = unsafe { keel_fs_os_read_string(fs, relative_path, 268435456) }
+    let failed = unsafe { keel_fs_os_last_err() } != 0
+    unsafe { keel_fs_os_destroy(fs) }
+    if failed { return None }
+    return Some(text)
+}
+
+fn tc_counter_at(text: String, index: i64) -> i64 {
+    let mut start = 0
+    let mut current = 0
+    while current < index {
+        let next = find_byte_offset(text, "\n", start) ?? { return 0 }
+        start = next + 1
+        current += 1
+    }
+    let end = find_byte_offset(text, "\n", start) ?? { text.len() }
+    return parse_i64(byte_slice(text, start, end)) ?? { 0 }
+}
+
+pub fn load_shadow_counters(cache_dir: String) -> ShadowCounters {
+    let text = tc_read_text(cache_dir, "shadow-counters.v1") ?? { "" }
+    return ShadowCounters {
+        cumulative_verified_skips: tc_counter_at(text, 0),
+        cumulative_false_negatives: tc_counter_at(text, 1),
+        change_groups_verified: tc_counter_at(text, 2),
+    }
+}
+
+pub fn persist_shadow_counters(cache_dir: String, counters: ShadowCounters) -> bool {
+    let text = fmt_i64(counters.cumulative_verified_skips) + "\n" +
+        fmt_i64(counters.cumulative_false_negatives) + "\n" +
+        fmt_i64(counters.change_groups_verified) + "\n"
+    return tc_write_text(cache_dir, "shadow-counters.v1", text)
+}
+
 impl TestCasStore {
     pub fn new() -> TestCasStore {
         return TestCasStore {
@@ -104,6 +182,36 @@ impl TestCasStore {
     /// query-build integration once the store has been populated.
     pub fn with_cache_dir(mut self, cache_dir: String) -> TestCasStore {
         self.cache_dir = cache_dir
+        return self
+    }
+
+    pub fn load_receipts(mut self, test_symbols: []String) -> TestCasStore {
+        if self.cache_dir == "" { return self }
+        let mut i = 0
+        while i < test_symbols.len() {
+            let symbol = test_symbols[i]
+            let path = tc_receipt_path(self.cache_dir, symbol)
+            let encoded_text = tc_read_text(self.cache_dir, path) ?? {
+                i += 1
+                continue
+            }
+            let encoded = hex_decode(encoded_text) catch {
+                i += 1
+                continue
+            }
+            let raw = encoded.to_bytes() catch {
+                i += 1
+                continue
+            }
+            let receipt = decode_test_receipt_v1(raw.as_slice()) catch {
+                raw.drop()
+                i += 1
+                continue
+            }
+            raw.drop()
+            let _ = self.receipts.insert(receipt.test_symbol + "", encoded)
+            i += 1
+        }
         return self
     }
 
@@ -132,8 +240,13 @@ impl TestCasStore {
         }
         let key = receipt.test_symbol + ""
         let encoded = encode_test_receipt_v1(receipt)?
+        let disk_text = hex_encode_bytes(ByteString.from_slice(encoded.as_slice()))
         let bs = ByteString.from_bytes(move encoded)
         let _ = self.receipts.insert(key, bs)
+        let path = tc_receipt_path(self.cache_dir, receipt.test_symbol)
+        if self.cache_dir != "" && (path == "" || !tc_write_text(self.cache_dir, path, disk_text)) {
+            return Err(SidecarError.InvalidRecord)
+        }
         return Ok(void)
     }
 
