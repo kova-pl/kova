@@ -7,6 +7,9 @@ package stage1.storage.manifest
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.supply_chain_caps.{SupplyChainGrant}
 import std.collections.{Vec}
+import std.text.{contains, byte_slice}
+import std.sys.workspace.{manifest_reader, manifest_skip, manifest_at, manifest_pos, manifest_take,
+    manifest_word, manifest_string, manifest_advance, manifest_expect}
 import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestDependency, ManifestGrant, BuildManifest,
     WorkspaceManifest, manifest_new, parse_manifest, parse_mod_kova, inherit_workspace_dependency}
 import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_segments, workspace_host_build_allowed}
@@ -26,6 +29,7 @@ pub struct DomainBuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub paths: DomainVec[String], pub capabilities: DomainVec[String], pub dependencies: DomainVec[String], pub links_native: String,
     pub deps: DomainVec[DomainDependency], pub build_deps: DomainVec[DomainDependency], pub dev_deps: DomainVec[DomainDependency],
+    pub cpu: String = "",
     pub capability_record: String = "",
     pub edition: String = "",
     pub allow_experimental: DomainVec[String],
@@ -118,13 +122,58 @@ pub fn domain_manifest_new() -> DomainBuildManifest {
     return freeze_manifest(move raw)
 }
 
+// CPU is a compiler option. Remove only the root field before the shared
+// workspace parser validates the remaining package and workspace declarations.
+pub struct ManifestCpu { pub source: String, pub cpu: String }
+
+pub fn domain_manifest_cpu(source: String) -> Result[ManifestCpu, String] {
+    let unchanged = ManifestCpu { source: source, cpu: "" }
+    if !contains(source, "cpu") { return Ok(unchanged) }
+    let mut r = manifest_reader(source, "mod.kova")
+    let mut depth = 0
+    manifest_skip(mut r)?
+    let mut package = manifest_at(mut r, 0) == 123 || manifest_at(mut r, 0) == 46
+    let mut section = -1
+    while true {
+        manifest_skip(mut r)?
+        let start = manifest_pos(mut r)
+        let c = manifest_at(mut r, 0)
+        if c == -1 { return Ok(unchanged) }
+        if c == 34 { let _literal = manifest_string(mut r)?; continue }
+        if depth == 0 && c == 91 {
+            manifest_advance(mut r, 1)
+            if manifest_word(mut r)? == "build" { section = start } else { section = -1 }
+            manifest_expect(mut r, 93, "]")?
+            continue
+        }
+        if c == 123 || c == 91 { depth += 1 }
+        if c == 125 || c == 93 { depth -= 1; if depth == 0 { package = false } }
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+            let key = manifest_word(mut r)?
+            if depth == 0 && (key == "Mod" || key == "mod" || key == "mod_info") { package = true }
+            if key != "cpu" || !((depth == 1 && package) || (depth == 0 && section >= 0)) { continue }
+            if !manifest_take(mut r, 58)? { manifest_expect(mut r, 61, "=")? }
+            let cpu = manifest_string(mut r)?
+            let _comma = manifest_take(mut r, 44)?
+            let prefix = if depth == 0 { section } else { start }
+            return Ok(ManifestCpu { cpu: cpu, source: byte_slice(source, 0, prefix) +
+                byte_slice(source, manifest_pos(mut r), source.len()) })
+        }
+        manifest_advance(mut r, 1)
+    }
+}
+
 pub fn domain_parse_manifest(source: String) -> Result[DomainBuildManifest, String] {
-    let raw = parse_manifest(source)?
-    return Ok(freeze_manifest(move raw))
+    let settings = domain_manifest_cpu(source)?
+    let raw = parse_manifest(settings.source)?
+    let mut manifest = freeze_manifest(move raw)
+    manifest.cpu = settings.cpu
+    return Ok(manifest)
 }
 
 pub fn domain_parse_document(source: String) -> Result[DomainDocument, String] {
-    let raw = parse_mod_kova(source)?
+    let settings = domain_manifest_cpu(source)?
+    let raw = parse_mod_kova(settings.source)?
     let mut package: Option[DomainBuildManifest] = None
     let mut workspace: Option[DomainWorkspace] = None
     if let Some(w) = raw.workspace {
@@ -144,7 +193,11 @@ pub fn domain_parse_document(source: String) -> Result[DomainDocument, String] {
         })
     }
     let body = raw.build_fn_source
-    if let Some(move m) = move raw.package { package = Some(freeze_manifest(move m)) }
+    if let Some(move m) = move raw.package {
+        let mut manifest = freeze_manifest(move m)
+        manifest.cpu = settings.cpu
+        package = Some(manifest)
+    }
     return Ok(DomainDocument { package: package, workspace: workspace, build_fn_source: body })
 }
 
