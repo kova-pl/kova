@@ -47,8 +47,19 @@ fn transform(mut record: Value, index: i64) -> (Value, i64) {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("fixture path");
+    let mut args = std::env::args().skip(1);
+    let workload = args.next().expect("workload");
+    assert_eq!(workload, "json", "serde_json only supports the JSON workload");
+    let count: usize = args
+        .next()
+        .expect("count")
+        .parse()
+        .expect("invalid count");
+    assert!(count > 0);
+    let path = args.next().expect("fixture path");
+    assert!(args.next().is_none(), "unexpected arguments");
     let input = fs::read_to_string(path).expect("fixture");
+    assert_eq!(input.lines().count(), count, "wrong fixture record count");
     let started = Instant::now();
     let mut checksum = FNV_OFFSET;
     let mut numeric_sum = 0i64;

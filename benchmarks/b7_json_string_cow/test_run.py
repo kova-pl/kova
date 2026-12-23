@@ -127,6 +127,11 @@ class VerificationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one allocation"):
                 run.measure(Path("go"), "fork_write", 1024, Path("fixture"), None, expected)
 
+    def test_serde_json_profile_only_runs_json_workload(self):
+        binaries = ("keel-o3", "rust-serde-json", "c")
+        self.assertEqual(run.profiles_for_workload(binaries, "json"), binaries)
+        self.assertEqual(run.profiles_for_workload(binaries, "fork_write"), ("keel-o3", "c"))
+
 
 class ReportTests(unittest.TestCase):
     def setUp(self):

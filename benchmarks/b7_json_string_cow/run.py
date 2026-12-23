@@ -351,6 +351,12 @@ def measure(binary, workload, count, fixture, env, expected):
     return metrics
 
 
+def profiles_for_workload(binaries, workload):
+    if workload == "json":
+        return tuple(binaries)
+    return tuple(profile for profile in binaries if profile != "rust-serde-json")
+
+
 def summarize(rounds, checksums):
     summary = {}
     for name, combine in (("median", statistics.median), ("min", min), ("max", max)):
@@ -496,11 +502,12 @@ def run(args):
         metrics = {}
         for workload in WORKLOADS:
             print(f"Measuring {workload}", flush=True)
-            rounds = {profile: [] for profile in profiles}
+            workload_profiles = profiles_for_workload(profiles, workload)
+            rounds = {profile: [] for profile in workload_profiles}
             for round_index in range(WARMUP + args.rounds):
                 # Rotate the order across rounds and run only one timed process at a time.
-                offset = round_index % len(profiles)
-                for profile in profiles[offset:] + profiles[:offset]:
+                offset = round_index % len(workload_profiles)
+                for profile in workload_profiles[offset:] + workload_profiles[:offset]:
                     row = measure(binaries[profile], workload, sizes[workload],
                                   fixture, env, checksums[workload])
                     if round_index >= WARMUP:
