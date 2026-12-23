@@ -159,6 +159,43 @@ fn bad(idx: i64) -> []i64 {{
                     "cannot return a borrowed slice",
                 )
 
+    def test_owned_parameter_slice_escape_rejected(self):
+        for body in ("return v.as_slice()", "let s = v.as_slice()\n    return s"):
+            with self.subTest(body=body):
+                self._assert_rejected(
+                    "owned_slice.kova",
+                    f"""
+import std.collections
+fn bad(move v: Vec[i64]) -> []i64 {{
+    {body}
+}}
+""",
+                    "E0712",
+                    "cannot return a borrowed slice",
+                )
+
+    def test_borrowed_parameter_slice_return_allowed(self):
+        source = self.kova.source(
+            "borrowed_slice.kova",
+            """
+import std.collections
+fn view(v: Vec[i64]) -> []i64 { return v.as_slice() }
+fn view_mut(mut v: Vec[i64]) -> []i64 {
+    let s = v.as_slice()
+    return s
+}
+fn main() -> i64 {
+    let mut v = Vec[i64].new()
+    v.push(42)
+    assert(view(v)[0] == 42)
+    assert(view_mut(mut v)[0] == 42)
+    return 0
+}
+""",
+        )
+        self.kova.run("check", source)
+        self.kova.run("run", "--sanitize=mem", source)
+
     def test_explicit_move_and_borrowed_inplace_uses_pass_and_run_cleanly(self):
         source = self.kova.source(
             "kov1792_valid.kova",
