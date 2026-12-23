@@ -1,3 +1,4 @@
+# verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/io_bufreader_overflow_test.kova && uv run --with pytest pytest -q tests/cli/test_kov1791_borrowed_match_drop.py && python3 -B scripts/check_cpp_loc_guard.py
 """Regression tests for KOV-1791: borrowed match payload ownership and drop safety."""
 
 import os
