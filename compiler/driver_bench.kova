@@ -238,7 +238,7 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             let snapshot = trim(unsafe { keel_read_file(counters) })
             unsafe { keel_remove_file(counters) }
             if snapshot == "" { return Err("missing or empty benchmark counters: " + counters) }
-            data = bench_counters(data, snapshot, opts.native_alloc, false) catch {
+            data = bench_counters(data, snapshot, opts.native_alloc, "") catch {
                 return Err("invalid benchmark counters: " + counters)
             }
         }
@@ -264,7 +264,7 @@ struct BenchCounter {
 }
 
 // Merge objects by key, summing counts and taking the maximum of gauges.
-fn bench_counters(previous: String, snapshot: String, native_alloc: bool, logical: bool) -> Result[String, JsonDecodeErr] {
+fn bench_counters(previous: String, snapshot: String, native_alloc: bool, section: String) -> Result[String, JsonDecodeErr] {
     let mut fields = DomainVec[BenchCounter].new()
     defer fields.drop()
     for text in [previous, snapshot] {
@@ -274,13 +274,18 @@ fn bench_counters(previous: String, snapshot: String, native_alloc: bool, logica
         while let Some(key) = cursor.next_object_field()? {
             let mut value = cursor.read_raw_value()?
             // Some linkers pull weak native hooks into unaudited binaries.
-            if logical && !native_alloc && starts_with(key, "native_") { continue }
+            if section == "logical_counters" && !native_alloc && starts_with(key, "native_") { continue }
             let mut i = 0
             while i < fields.len() && fields.index_get(i).key != key { i += 1 }
             let old = if i < fields.len() { fields.index_get(i).value } else { "" }
             if starts_with(value, "{") && (starts_with(old, "{") || (!native_alloc && key == "logical_counters")) {
                 let prior = if starts_with(old, "{") { old } else { "" }
-                value = bench_counters(prior, value, native_alloc, key == "logical_counters")?
+                value = bench_counters(prior, value, native_alloc, key)?
+            } else if section == "pmu" && key == "status" && old != "" {
+                // Once availability differs, later samples cannot restore full coverage.
+                if old == "\"incomplete\"" || (old == "\"ok\"") != (value == "\"ok\"") {
+                    value = "\"incomplete\""
+                }
             } else if let Some(n) = parse_i64(value) {
                 if let Some(prior) = parse_i64(old) {
                     if contains(key, "peak") || contains(key, "max") ||

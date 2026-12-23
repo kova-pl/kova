@@ -154,7 +154,7 @@ fn main() -> i64 {
         allocations = single["logical_counters"]["heap_alloc_total"]
         self.assertGreater(allocations, 0)
         self.assertEqual(multi["logical_counters"]["heap_alloc_total"], 3 * allocations)
-        self.assertIn(multi["pmu"]["status"], ("ok", "unavailable"))
+        self.assertIn(multi["pmu"]["status"], ("ok", "unavailable", "incomplete"))
 
     def test_bench_compare_and_fail_regression(self):
         path = self.root / "base.json"
