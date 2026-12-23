@@ -166,6 +166,20 @@ fn main() -> i64 {
         self.assertIn(data["pmu"]["status"], ("ok", "unavailable"))
         self.assertNotIn("native_alloc_calls", data["logical_counters"])
 
+    def test_out_and_compare_run_without_counters(self):
+        self.main.write_text("""package workload
+import std.process.{env_get}
+fn main() -> i64 {
+    if (env_get("KEEL_BENCH_COUNTERS_OUT") ?? { "" }) != "" { return 1 }
+    return 0
+}
+""")
+        base = self.root / "base.json"
+        args = ("--runs=1", "--warmup=0")
+        self.bench(*args, "--out", base)
+        self.assertNotIn("data", json.loads(base.read_text()))
+        self.assertIn("Current (median)", self.bench(*args, "--compare", base))
+
     def test_measured_runs_sum_counters(self):
         self.main.write_text("""package workload
 import std.process.{current_pid}
