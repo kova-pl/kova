@@ -7,6 +7,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import stage1.pgo.kpgo_codec.{kpgo_decode}
 import stage1.pgo.kpgo_ir.{kpgo_instrument}
 import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
@@ -125,7 +126,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
-    pgo_build_id: String,
+    pgo_build_id: String, pgo_use: String,
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     env: BackendEnvOptions,
@@ -185,6 +186,15 @@ fn qbuild_read_file_bytes(path: String) -> Result[DomainBytes, String] {
     return Ok(data)
 }
 
+fn qbuild_read_profile(path: String) -> Result[String, String] {
+    let fs = BuildCacheFs.open(scan_path_dirname(path)) catch { return Err("cannot open profile directory") }
+    defer fs.destroy()
+    let data = fs.read_bytes(scan_path_basename(path), 67108928) catch { return Err("cannot read profile") }
+    defer data.drop()
+    let raw = data.to_str_raw() catch { return Err("cannot copy profile") }
+    return kpgo_decode(raw.as_bytes())
+}
+
 fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, String] {
     let dir = scan_path_dirname(path)
     if !str_eq(dir, "") && !str_eq(dir, ".") {
@@ -206,7 +216,7 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
 fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
-    if cfg.obs_mode == "train" { return DirectMode.Off }
+    if cfg.obs_mode == "train" || cfg.pgo_use != "" { return DirectMode.Off }
     return direct_resolve_mode(cfg.direct_backend, cfg.env.debug_backend)
 }
 
@@ -2506,6 +2516,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             buf_push_str(libraries_buf, archive + "\n")
         }
     }
+    let mut pgo_use = ""
+    if let Some(path) = driver_option(plan, "--pgo-use") {
+        if starts_with(target_triple, "wasm") || hot_reload || direct_backend == "direct-strict" {
+            return qbuild_err("--pgo-use requires native LLVM")
+        }
+        pgo_use = qbuild_read_profile(qbuild_canonical_output_path(path)) catch err {
+            return qbuild_err("--pgo-use " + path + ": " + err)
+        }
+    }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -2515,11 +2534,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        (if pgo_use == "" { "" } else { "\nkpgo-use-v1=" + blake3_hex(pgo_use) }) +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
-        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         env: plan.session.opts,
@@ -2640,7 +2660,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
         pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
-        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
         env: plan.session.opts,
