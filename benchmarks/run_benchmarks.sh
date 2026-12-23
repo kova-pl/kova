@@ -10,19 +10,19 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 compiler_dir=$(cd -- "${1:-$root/build/macos-arm64-release}" && pwd -P)
 compiler="$compiler_dir/kova"
 if [[ ! -x "$compiler" ]]; then
-    printf 'Keel compiler missing or not executable: %s\n' "$compiler" >&2
+    printf 'Kova compiler missing or not executable: %s\n' "$compiler" >&2
     exit 1
 fi
 
-run_dir=$(mktemp -d "${TMPDIR:-/tmp}/keel-bench.XXXXXXXX")
+run_dir=$(mktemp -d "${TMPDIR:-/tmp}/kova-bench.XXXXXXXX")
 trap 'rm -rf -- "$run_dir"' EXIT
 cd -- "$run_dir"
 export TMPDIR="$run_dir"
 
-source="$root/benchmarks/bench_keel.kova"
-"$compiler" build "$source" -O3 -o "$run_dir/bench_keel"
+source="$root/benchmarks/bench_kova.kova"
+"$compiler" build "$source" -O3 -o "$run_dir/bench_kova"
 
-if ! results=$("$run_dir/bench_keel"); then
+if ! results=$("$run_dir/bench_kova"); then
     printf '%s\n' "$results" >&2
     exit 1
 fi

@@ -2,7 +2,7 @@
 
 ## Throughput follow-up after #418
 
-Each cell reports **merged #418 → merged #418 with KEEL_CGU_JOBS=8 → revised defaults**.
+Each cell reports **merged #418 → merged #418 with KOVA_CGU_JOBS=8 → revised defaults**.
 A and C use the same workloads and sampling procedure as the review below. These are new, interleaved measurements on the same M2 Max. The compiler binaries were Release Stage 3 from `4d9f064a6` and `f6cc634ce`. All 396 builds including the warm-up produced the expected results. Small timing differences are sensitive to other processes on the host.
 
 | Program | First (ms) | No-op (ms) | Private edit (ms) | Peak RSS (MiB) |
@@ -14,7 +14,7 @@ A and C use the same workloads and sampling procedure as the review below. These
 
 The generic Release first build took 32.2% less time. Raising concurrency alone accounted for most of that change. The private edit had seven CGU hits out of eight in a separate timing trace. Changing the worker count alone had little effect on that case. The full revision reduced its median time by 6.5%, still above the 550 ms target. A separate alternating Release no-op run with timing output confirmed 60 fast-path hits per version after warm-up. The medians were 26.71 and 26.79 ms, so the 3.3 ms difference in the mixed run did not reproduce consistently.
 
-The default worker limit follows the reported host CPU count up to eight, with two as the fallback when the count is unavailable. The dynamic queue also caps workers at the number of cache misses. Use `KEEL_CGU_JOBS` to set a lower limit on constrained hosts. Peak RSS increased substantially. This policy does not account for container CPU quotas or memory pressure.
+The default worker limit follows the reported host CPU count up to eight, with two as the fallback when the count is unavailable. The dynamic queue also caps workers at the number of cache misses. Use `KOVA_CGU_JOBS` to set a lower limit on constrained hosts. Peak RSS increased substantially. This policy does not account for container CPU quotas or memory pressure.
 
 The compiler also reuses ordered dependency hash prefixes, indexes shard members once, avoids a second declaration-edge lookup and bulk-copies checked PIR content ranges. Digest parity passed on 384 generic roots. With caches disabled the same Release program produced identical bytes with one and eight workers. Stage 2 and Stage 3 matched for KIR, archives and executables. See the [scoped parallelism proposal](scoped-parallelism-review.md) for the separate callback and lifetime work.
 
@@ -176,9 +176,9 @@ The following sections preserve the original author’s measurements. The settin
 ### M12.6 · Bounded Dynamic CGU Work Queue (`compiler/llvm_lower_cgu.kova`)
 - **Change**: Replaced fixed static-batch join (`default 2`) in `lil_lower_cgu_plan_in` with a bounded dynamic work queue (`rt.atomic.atomic_fetch_add_u64`) over missed shards sorted descending by symbol count (LPT scheduling).
   - Preserves deterministic lock ordering: all shards are claimed sequentially in partition order before spawning workers.
-  - Bounded worker pool defaults to `KEEL_CGU_JOBS=4` (capped `1..8`), with per-shard scratch arena destroyed immediately after each shard finishes to keep RSS flat.
+  - Bounded worker pool defaults to `KOVA_CGU_JOBS=4` (capped `1..8`), with per-shard scratch arena destroyed immediately after each shard finishes to keep RSS flat.
   - Publishes and appends objects/cache keys in original partition order; aborts cleanly after joining all workers on first failure (`atomic_store_u64`).
-  - M12 used `KOVA_CGU_STATIC_BATCH=1` to reproduce the static measurements below. M13.7 removed that switch and the static scheduler. Use `KEEL_CGU_JOBS=1` to run serially, or leave it unset to use the host CPU count capped at eight workers. Parallel builds use `std.task.native`, drain claimed shards after cancellation, and report the earliest failure in scheduling order before publishing any misses.
+  - M12 used `KOVA_CGU_STATIC_BATCH=1` to reproduce the static measurements below. M13.7 removed that switch and the static scheduler. Use `KOVA_CGU_JOBS=1` to run serially, or leave it unset to use the host CPU count capped at eight workers. Parallel builds use `std.task.native`, drain claimed shards after cancellation, and report the earliest failure in scheduling order before publishing any misses.
 - **Verification & Same-Host Benchmark (Workload C cold-cache build, `build/m12/m12_6_cgu_bench_warm.json`)**:
   - **C Debug**: `static_j2` 4948.6 ms (379.9 MiB) → `dyn_j4_default` **4602.7 ms (-7.0%)** (379.3 MiB, -0.6 MiB); `dyn_j1` 5403.0 ms; `dyn_j8` 4509.6 ms (379.8 MiB). All 4 modes produced byte-identical binary (`sha256: 0e3f4a47d92fe601`).
   - **C Release**: `static_j2` 4758.7 ms (331.2 MiB) → `dyn_j4_default` **4206.4 ms (-11.6%)** (331.4 MiB, +0.2 MiB); `dyn_j1` 5070.7 ms; `dyn_j8` 4366.3 ms (331.5 MiB). All 4 modes produced byte-identical binary (`sha256: 93b872ce8ebb275e`).
@@ -200,7 +200,7 @@ The following sections preserve the original author’s measurements. The settin
 - **Verified Findings**:
   - **Attributes & Inlining**: LLVM NewPM already runs full default optimization (`O2`/`O3`), marks pure leaves `mustprogress nofree norecurse nosync nounwind willreturn memory(none)`, marks `keel_trap_with_kind` as `cold noreturn`, and inlines generic wrappers (`gwrap_00$N8$Tag00_00`) into callers while preserving checked-overflow traps (`@llvm.sadd.with.overflow.i64`).
   - **Coroutine Passes**: `CoroSplitPass` is already gated on `PresplitCoroutine` presence (`llvm_bridge.cpp:1006`).
-  - **Linkage & Visibility**: Multi-CGU builds (`m.shard.is_some()`, default for Workloads A & C) already emit `hidden` for cross-CGU package functions and `weak_odr hidden` for content-addressed generic instances. Weakening `weak_odr hidden` to `linkonce_odr hidden` is unsound under single-owner CGU partitioning (other CGUs emit `declare` only and rely on the owner CGU retaining the out-of-line symbol). Single-module `internal` linkage (`llvm_lower_func.kova:487`) only applies to `KEEL_CGU_COUNT=1` and does not affect default multi-CGU builds.
+  - **Linkage & Visibility**: Multi-CGU builds (`m.shard.is_some()`, default for Workloads A & C) already emit `hidden` for cross-CGU package functions and `weak_odr hidden` for content-addressed generic instances. Weakening `weak_odr hidden` to `linkonce_odr hidden` is unsound under single-owner CGU partitioning (other CGUs emit `declare` only and rely on the owner CGU retaining the out-of-line symbol). Single-module `internal` linkage (`llvm_lower_func.kova:487`) only applies to `KOVA_CGU_COUNT=1` and does not affect default multi-CGU builds.
 - **Decision**: **NO-CHANGE (AUDIT VERIFIED)** — no unsound linkage relaxation or redundant attribute churn; all safety invariants (overflow traps, Drop, FFI, vtables, cross-CGU linkage) preserved.
 
 ### M12.9 · Single-Slot `LspServer` Semantic Snapshot Cache (`compiler/driver_lsp.kova`, `compiler/driver_lsp_semantic.kova`)
@@ -284,7 +284,7 @@ The following sections preserve the original author’s measurements. The settin
 | M12.3 | `d8f3d4081` | **KEEP** — `specialize_function` exact-instance memo 128 → 1024 slots + mixed hash |
 | M12.4 | `10a7c1b19`, `6f3b90443` | **KEEP** — Verified PIR no-op fastpath (9.4–9.9 ms, 56x–266x faster) + zero-alloc BLAKE3 + native SHA-256 |
 | M12.5 | `78a80101b` | **KEEP** — KPIR replay fast-reject ordering preserving all cryptographic & validator invariants |
-| M12.6 | `60fe9476f` | **KEEP** — Bounded dynamic CGU LPT work queue (`KEEL_CGU_JOBS=4`, -7.0%/-11.6%, byte-identical) |
+| M12.6 | `60fe9476f` | **KEEP** — Bounded dynamic CGU LPT work queue (`KOVA_CGU_JOBS=4`, -7.0%/-11.6%, byte-identical) |
 | M12.7 | `ba53a5e49` | **KEEP** — Parallel PIR suspend borrow verification (`KOVA_PIR_VERIFY_JOBS=4`) + `with_capacity` pool decode |
 | M12.8 | `1669dce19` | **NO-CHANGE** — LLVM IR & pass pipeline audit verified (NewPM inlining/attrs active; `weak_odr hidden` required) |
 | M12.9 | `c05fc6c52`, `6f3b90443` | **KEEP** — Single-slot `LspServer` semantic snapshot cache (-31.8% 30-edit median, 0-byte leak over 2,000 versions) |

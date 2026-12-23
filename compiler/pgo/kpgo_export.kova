@@ -1,0 +1,106 @@
+//! Train archive entry. The collector has sorted and merged all worker
+//! shards by semantic key, so indices are assigned only after that merge.
+package stage1.pgo.kpgo_export
+
+import stage1.pgo.kpgo_codec.{kpgo_encode}
+import std.bytes.{Bytes}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.fs.{write_bytes}
+import std.text.{byte_slice, repeat}
+
+@repr(.c)
+struct TrainRow {
+    key: i64, site: i64, missed: u64, taken: u64,
+}
+
+fn text(p: i64) -> String {
+    let mut data = Bytes.new()
+    let mut i: i64 = 0
+    while unsafe { ptr_load[u8](p, i) } != 0 {
+        data.push_byte(unsafe { ptr_load[u8](p, i) }) catch { return "" }
+        i += 1
+    }
+    return data.to_str() catch { return "" }
+}
+
+fn runtime_site(index: i64, name: String, kind: String) -> String {
+    let sig = blake3_hex(name)
+    let sep = if index == 0 { "" } else { "," }
+    return sep + "{\"anchor\":{\"fn_sig_hash\":\"" + sig + "\",\"hir_structural_hash\":\"" + sig +
+        "\",\"pkg_path\":\"~runtime." + name + "\"},\"site_hash\":\"" + sig + "\",\"site_kind\":\"" + kind + "\"}"
+}
+
+@export("kova_train_export")
+fn export_profile(rows: i64, size: i64, path: i64, target: i64, workers: u32, slow: i64, build_id: i64) -> i32 {
+    let mut sites = Bytes.new()
+    let mut calls = Bytes.new()
+    let mut total: u64 = 0
+    let limit: u64 = 18446744073709551615
+    let empty = blake3_hex("[]")
+    for i in 0..size {
+        let row = unsafe { ptr_load[TrainRow](rows, i) }
+        if row.missed > limit - row.taken { return 1 }
+        let n = row.missed + row.taken
+        if total > limit - n { return 1 }
+        total += n
+        let sep = if i == 0 { "" } else { "," }
+        sites.append_str(sep + text(row.site)) catch { return 1 }
+        // Function rows count calls. Branch rows count evaluations and
+        // attribute one call unit to each taken edge (misses = n - taken).
+        calls.append_str(sep + "{\"attributed_cost\":\"" + fmt_u64(row.taken) +
+            "\",\"cost_metric\":\"calls\",\"sampled_calls\":\"" + fmt_u64(n) +
+            "\",\"site_index\":" + fmt_i64(i) + ",\"type_args_hash\":\"" + empty + "\"}") catch { return 1 }
+    }
+    // Runtime aggregates have distinct reserved paths ordered after Kova
+    // identifiers. Growth observations never stand in for retirements.
+    let mut arenas = ""
+    let mut coros = ""
+    let mut index = size
+    let growth = unsafe { ptr_load[u64](slow, 0) }
+    let oversized = unsafe { ptr_load[u64](slow, 1) }
+    let errors = unsafe { ptr_load[u64](slow, 2) }
+    let suspends = unsafe { ptr_load[u64](slow, 3) }
+    let fallbacks = unsafe { ptr_load[u64](slow, 4) }
+    if growth != 0 || oversized != 0 {
+        sites.append_str(runtime_site(index, "arena", "arena")) catch { return 1 }
+        arenas = "{\"growth_events\":\"" + fmt_u64(growth) + "\",\"histogram\":[\"0\"" +
+            repeat(",\"0\"", 64) + "],\"oversized_events\":\"" + fmt_u64(oversized) +
+            "\",\"peak_bytes\":\"0\",\"retirements\":\"0\",\"site_index\":" + fmt_i64(index) + ",\"used_sum_bytes\":\"0\"}"
+        index += 1
+    }
+    // Only suspension and fallback events are observable in this ABI.
+    // A fallback carries no readiness information.
+    if suspends != 0 || fallbacks != 0 {
+        if suspends > limit - fallbacks { return 1 }
+        sites.append_str(runtime_site(index, "coro", "coro")) catch { return 1 }
+        coros = "{\"attempts\":\"" + fmt_u64(suspends + fallbacks) + "\",\"pending\":\"" + fmt_u64(suspends) +
+            "\",\"site_index\":" + fmt_i64(index) + ",\"sync_completed\":\"0\",\"unknown\":\"" + fmt_u64(fallbacks) + "\"}"
+        index += 1
+    }
+    if errors != 0 {
+        sites.append_str(runtime_site(index, "errors", "generic")) catch { return 1 }
+        let sep = if size == 0 { "" } else { "," }
+        calls.append_str(sep + "{\"attributed_cost\":\"" + fmt_u64(errors) +
+            "\",\"cost_metric\":\"calls\",\"sampled_calls\":\"" + fmt_u64(errors) +
+            "\",\"site_index\":" + fmt_i64(index) + ",\"type_args_hash\":\"" + empty + "\"}") catch { return 1 }
+    }
+    let refs = sites.to_str() catch { return 1 }
+    let counts = calls.to_str() catch { return 1 }
+    let triple = text(target)
+    let build = text(build_id)
+    let workload = blake3_hex(refs + counts + arenas + coros)
+    let run = byte_slice(blake3_hex(build + workload), 0, 32)
+    let w = fmt_u64(builtin.to[u64](workers))
+    let t = fmt_u64(total)
+    let payload = "{\"anchor_version\":1,\"arena_rows\":[" + arenas + "],\"build_id\":\"" + build +
+        "\",\"compiler_revision\":\"kpgo-v1\",\"coro_rows\":[" + coros + "],\"coverage\":{\"accepted\":\"" + t +
+        "\",\"armed_workers\":" + w + ",\"attempts\":\"" + t + "\",\"complete\":true,\"dropped\":\"0\",\"expected_workers\":" +
+        w + ",\"overflow_rows\":\"0\",\"reason\":null,\"sample_period\":1,\"unresolved_sites\":\"0\"},\"cpu_features_hash\":\"" +
+        blake3_hex("generic") + "\",\"duration_ns\":\"0\",\"generic_rows\":[" + counts +
+        "],\"metrics\":[],\"run_id\":\"" + run + "\",\"runtime_abi\":\"1\",\"schema\":\"kova.kpgo\",\"sites\":[" + refs +
+        "],\"split\":\"train\",\"target_triple\":\"" + triple + "\",\"version\":1,\"workload_digest\":\"" + workload + "\"}"
+    let data = kpgo_encode(payload) catch { return 1 }
+    write_bytes(text(path), data.as_slice()) catch { return 1 }
+    return 0
+}

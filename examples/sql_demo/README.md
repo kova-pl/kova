@@ -1,6 +1,6 @@
 # Experimental SQL demo
 
-This example contains the experimental pure-Keel SQL engine, its file-backed
+This example contains the experimental pure-Kova SQL engine, its file-backed
 journal, and the demos that exercise them. The engine is outside the standard
 library and has no `std.sql` export. Demo programs import the local `sql` module.
 

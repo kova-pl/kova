@@ -1,4 +1,5 @@
 //! Test assertions, microbenchmarks, and deterministic property checks.
+//! verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check
 
 @experimental(reason: "Test and simulation interfaces may change")
 package std.testing
@@ -36,7 +37,8 @@ extern "C" fn keel_std_test_domain_clock_schedule_callback(
 extern "C" fn keel_std_test_domain_clock_cancel(handle: i64, timer: u64) -> i32
 extern "C" fn keel_black_box_i64(value: i64) -> i64
 
-// Destroy the domain once, after its clock and other borrowed resources.
+// Destroy the unique domain once, after its clock and other borrowed resources.
+@unique
 pub struct TestDomain {
     handle: i64,
 }
@@ -51,9 +53,18 @@ impl TestDomain {
     @doc(hidden)
     pub fn create(seed: u64) -> TestDomain { return TestDomain.new(seed) }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void { self.drop() }
+
+}
+
+impl Drop for TestDomain {
+    fn drop(move self) -> void {
         unsafe { keel_std_test_domain_destroy(self.handle) }
     }
+
+}
+
+impl TestDomain {
 
     pub fn next_u64(self) -> u64 {
         return unsafe { keel_std_test_domain_rng_next(self.handle) }
@@ -72,7 +83,7 @@ impl TestDomain {
         return unsafe { keel_std_test_domain_audit_json(self.handle) }
     }
 
-    // Tracking is process-wide. Use a single test driver to manage the capture.
+    // Tracking is local to the current test thread and its active domain.
     pub fn track_alloc(self, category: String) -> bool {
         return unsafe { keel_std_test_domain_track_alloc(category) } == 1
     }
@@ -83,6 +94,7 @@ impl TestDomain {
 }
 
 // A single-driver clock. A clock borrowed from TestDomain lives with its domain.
+@unique
 pub struct ManualClock {
     handle: i64,
     owned: bool,
@@ -98,12 +110,16 @@ impl ManualClock {
     @doc(hidden)
     pub fn create(start_ns: i64) -> ManualClock { return ManualClock.new(start_ns) }
 
-    pub fn destroy(self) -> void {
-        if self.owned {
-            unsafe { keel_std_test_domain_clock_destroy(self.handle) }
-        }
-    }
+    pub fn destroy(move self) -> void { self.drop() }
+}
 
+impl Drop for ManualClock {
+    fn drop(move self) -> void {
+        if self.owned { unsafe { keel_std_test_domain_clock_destroy(self.handle) } }
+    }
+}
+
+impl ManualClock {
     pub fn now_ns(self) -> i64 {
         return unsafe { keel_std_test_domain_clock_now(self.handle) }
     }
