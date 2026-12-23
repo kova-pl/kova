@@ -1796,6 +1796,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             p_idx += 1
         }
 
+        let expr_start = hir.exprs.len()
         let fn_ast = arena.node(pb.ast_fn_node)
         let mut root_blk: u32 = HIR_NONE
         let mut st_done = st
@@ -1851,6 +1852,10 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             allow_arena_growth: st_done.allow_arena_growth,
             allow_unbounded_arena: st_done.allow_unbounded_arena,
         })
+        if f.is_const_fn {
+            ct_check_purity(mut hir, ctx, expr_start)
+            if st_done.direct_suspends { hir.diags.error("E0202", f.span, "const fn cannot suspend") }
+        }
         let mut f_upd = hir.funcs.index_get(hir_i64(pb.fn_def_id))
         f_upd.body_id = body_id
         if st_done.has_defer || st_done.has_errdefer {
@@ -1892,4 +1897,48 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, closure_direct_susp)
     // Refresh PkgExports so final inferred `CBPIR_FN_MAY_SUSPEND` is reflected in `exports_digest`
     return hir_refresh_pkg_exports(hir)
+}
+
+// Synthetic constant accessors are reads of a global, including forward
+// references whose initializer has not been checked yet.
+fn ct_getter(hir: TypedHir, ctx: HirResolveContext, f: HirFunc) -> u32 {
+    let name = hir.pool.sym_text(f.name_sym)
+    let prefix = "__kova_const_"
+    if !f.is_imported && str_starts_with(name, prefix) {
+        if let Some(id) = ctx.global_by_name.get(str_slice(name, str_len(prefix), str_len(name))) {
+            if hir.globals.index_get(hir_i64(id)).is_const { return id }
+        }
+    }
+    return HIR_NONE
+}
+
+fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 1 { return false }
+    let name = hir.pool.sym_text(e.data3)
+    return name == "builtin.lossy_to" || name == "builtin.to" || name == "builtin.truncate"
+}
+
+// Inspect the entire allocation range, including untaken branches and
+// expressions following a return. Evaluation alone cannot establish purity.
+fn ct_check_purity(mut hir: TypedHir, ctx: HirResolveContext, start: i64) {
+    for i in start..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        let k = e.kind
+        if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+            if ct_conversion(hir, e) { continue }
+            if e.data0 != HIR_NONE && (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+                let callee = hir.funcs.index_get(hir_i64(e.data0))
+                if !callee.is_extern && (callee.is_const_fn || ct_getter(hir, ctx, callee) != HIR_NONE) { continue }
+            }
+            hir.diags.error("E0202", e.span, "const fn cannot call a non-const function")
+        } else if k == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+            if !hir.globals.index_get(hir_i64(e.data0)).is_const {
+                hir.diags.error("E0202", e.span, "const fn cannot access a non-const global")
+            }
+        } else if k == HIR_EXPR_UNSAFE || k == HIR_EXPR_NEW || k == HIR_EXPR_SUSPEND ||
+                  k == HIR_EXPR_SELECT || k == HIR_EXPR_INDIRECT_CALL ||
+                  (k == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR) {
+            hir.diags.error("E0202", e.span, "impure operation in const fn")
+        }
+    }
 }
