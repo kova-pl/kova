@@ -1,6 +1,7 @@
 # verify_cmd: cmake --build build/l1-cpu --target kova kova_llvm_bridge_abi_tests && ctest --test-dir build/l1-cpu -R kova_llvm_bridge --output-on-failure && KOVA_BIN="$PWD/build/l1-cpu/self-hosted-bin/kova" python3 -B tests/cli/test_rfc04_p3a_simd_cpu.py && git diff --check -- compiler/backend/llvm/bridge/cbpir_wire.h
 """RFC-04 P3a coverage for CPU selection and portable scalar SIMD fallback."""
 
+import json
 import os
 import re
 import subprocess
@@ -174,6 +175,17 @@ let _ = {expr}
             self.assertTrue(native_objects - generic_objects)
             self.assertNotEqual(native_links, generic_links)
             self.assertEqual(build("native"), (native_objects, native_links))
+
+    def test_builtin_bench_cpu(self):
+        def bench(*args):
+            result = self.run_kova(self.work, "bench", "--runs", "1", self.entry, "--warmup=0", "--json", *args)
+            return json.loads(result.stdout)["target_cpu"]
+
+        with patch.dict(os.environ, KOVA_TOOL_PATH=""):
+            self.assertEqual(bench(), "native")
+            (self.work / "mod.kova").write_text('Mod { name: "probe", cpu: "generic" }')
+            self.assertEqual(bench(), "generic")
+            self.assertEqual(bench("--cpu=native"), "native")
 
     @unittest.skipIf(os.name == "nt", "POSIX plugin fixture")
     def test_bench_cpu_forwarding(self):
