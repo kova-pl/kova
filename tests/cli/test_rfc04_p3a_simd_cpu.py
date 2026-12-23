@@ -17,6 +17,10 @@ class Rfc04P3aSimdCpuTests(unittest.TestCase):
     def run_kova(self, work, *args, status=0):
         result = subprocess.run([str(KOVA), *map(str, args)], cwd=work,
                                 capture_output=True, text=True, timeout=300)
+        # Release SDKs can link only the host LLVM family and WebAssembly.
+        if ("--emit-llvm" in args and "No available targets are compatible with triple" in result.stderr
+                and any(str(arg).startswith("--target=") for arg in args)):
+            self.skipTest(result.stderr.strip())
         self.assertEqual(result.returncode, status, result.stderr)
         return result
 
@@ -71,6 +75,19 @@ fn main() -> i64 {
         target = "--target=aarch64-apple-macosx"
         self.assertEqual(self.profile("check", target, "--cpu=apple-m2"), "apple-m2")
         self.assertEqual(self.profile("check", target, "--release"), "apple-m1")
+
+    def test_arm_release_architecture_feature(self):
+        for triple in ("aarch64-unknown-linux-gnu", "aarch64-pc-windows-msvc"):
+            with self.subTest(triple=triple):
+                ir = self.run_kova(self.work, "check", "--release", "--emit-llvm",
+                                   "--target=" + triple, self.entry).stdout
+                self.assertIn('"target-features"="+v8.2a"', ir)
+
+    def test_wasm_release_is_generic(self):
+        for arch in ("wasm32", "wasm64"):
+            with self.subTest(arch=arch):
+                self.assertEqual(self.profile("check", "--release",
+                                              f"--target={arch}-unknown-unknown"), "generic")
 
     def test_native_commands_and_run_default(self):
         native = self.profile("check", "--cpu=native")
