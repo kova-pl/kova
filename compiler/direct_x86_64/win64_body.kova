@@ -39,7 +39,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_SUB, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP, CBPIR_TY_ARRAY,
-    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_WRAP_ERR, CBPIR_WRAP_NONE,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
     CbpirInst, CbpirPod,
@@ -631,7 +631,43 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             if v.size != f.size { return Err(DirectError.Fallback("struct field conversion")) }
             copy_bytes(c, sp, dst.off + f.offset, sp, v.off, v.size)
         }
-    } else if op == CBPIR_OP_FIELD || op == CBPIR_OP_EXTRACT {
+    } else if op == CBPIR_OP_EXTRACT {
+        let v = value(b, ins.op0)?
+        let t = cur.type_row(v.tid)?
+        if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
+            if ins.op1 == 0 {
+                if t.kind == CBPIR_TY_OPT && cur.niche_opt(v.tid) {
+                    let Some(probe) = cur.niche_probe(t.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+                    c.load_mem(a, sp, v.off + probe.0, probe.1, false)
+                    c.cmp_ri(a, probe.2, 64)
+                    c.setcc_zx64(X64Cond.Ne, a)
+                    c.store_mem(a, sp, dst.off, dst.size)
+                } else if t.kind == CBPIR_TY_OPT && cur.nullable_opt(v.tid) {
+                    let inner = cur.type_row(t.first)?
+                    let tag_off = if inner.kind == CBPIR_TY_DYN { 8 } else { 0 }
+                    c.load_mem(a, sp, v.off + tag_off, 8, false)
+                    c.cmp_ri(a, 0, 64)
+                    c.setcc_zx64(X64Cond.Ne, a)
+                    c.store_mem(a, sp, dst.off, dst.size)
+                } else {
+                    copy_bytes(c, sp, dst.off, sp, v.off, dst.size)
+                }
+            } else {
+                let pos = cur.sum_offset_for_abi(v.tid, t.kind == CBPIR_TY_RES && ins.op1 == 2,
+                    DirectAbi.Win64)?
+                if pos + dst.size > v.size { return Err(DirectError.Fallback("option payload overflow")) }
+                copy_bytes(c, sp, dst.off, sp, v.off + pos, dst.size)
+            }
+        } else {
+            let pointer = t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF
+            let f = cur.struct_field_for_abi(if pointer { t.first } else { v.tid }, ins.op1, ins.op2, DirectAbi.Win64)?
+            if f.size != dst.size { return Err(DirectError.Fallback("field size")) }
+            if pointer {
+                load(c, a, v)
+                copy_bytes(c, sp, dst.off, a, f.offset, dst.size)
+            } else { copy_bytes(c, sp, dst.off, sp, v.off + f.offset, dst.size) }
+        }
+    } else if op == CBPIR_OP_FIELD {
         let v = value(b, ins.op0)?
         let t = cur.type_row(v.tid)?
         let pointer = t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT || t.kind == CBPIR_TY_REF
