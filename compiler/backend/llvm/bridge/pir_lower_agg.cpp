@@ -189,7 +189,12 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
     const auto* idx_type = types.raw_type(idx.type_id);
     llvm::Value* idx_value = idx.v && idx.v->getType()->isStructTy() && idx_type && idx_type->kind == CBPIR_TY_ENUM ?
         builder.CreateExtractValue(idx.v, {0u}) : idx.v;
-    if (!idx_value || !idx_value->getType()->isIntegerTy()) { err = "cbpir: index operand must be an integer"; return false; }
+    if (!idx_value || !idx_value->getType()->isIntegerTy()) {
+        std::string llvm_type = "<null>"; if (idx_value) { llvm::raw_string_ostream os(llvm_type); idx_value->getType()->print(os); }
+        err = "cbpir: index operand must be an integer (tid=" + std::to_string(idx.type_id) +
+            ", kind=" + (idx_type ? std::to_string(idx_type->kind) : "<null>") + ", llvm=" + llvm_type + ")";
+        return false;
+    }
     if (!len || !len->getType()->isIntegerTy()) { err = "cbpir: length operand must be an integer"; return false; }
     const unsigned idx_bits = idx_value->getType()->getIntegerBitWidth();
     const unsigned len_bits = len->getType()->getIntegerBitWidth();
@@ -276,7 +281,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
     thunk_name.push_back('_');
     thunk_name.append(target->getName().data(), target->getName().size());
     if (auto* existing = mod_.getFunction(thunk_name)) return existing;
-
     llvm::SmallVector<llvm::Type*, 8> thunk_params;
     thunk_params.push_back(types_.ptr_type()); // ptr %self
     const bool borrowed =
@@ -299,7 +303,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
         if (pty->isVoidTy()) pty = llvm::Type::getInt8Ty(ctx_);
         thunk_params.push_back(pty);
     }
-
     const bool dps_sret = fn_is_dps_sret_[fn_id];
     llvm::Type* ret_ty = dps_sret ? types_.get_type(f.ret_type, err) : target->getReturnType();
     if (!ret_ty) return nullptr;
