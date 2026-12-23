@@ -528,7 +528,7 @@ struct PlaceStep {
 }
 
 struct LoanedPlace {
-    root_local: LocalId,
+    root_id: u32,
     step_start: i64,
     step_len: i64,
 }
@@ -679,11 +679,15 @@ fn subslice_step_overlaps(hir: TypedHir, sub: PlaceStep, other: PlaceStep) -> bo
     return false
 }
 
-fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> LocalId {
+fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> u32 {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_LOCAL {
         return e.data0
+    }
+    // Paths live for a single call check, during which the local table is fixed.
+    if e.kind == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+        return hir_u32(hir.locals.len()) + e.data0
     }
     if e.kind == HIR_EXPR_FIELD {
         let root = extract_place_path(hir, e.data0, steps_out)
@@ -764,7 +768,7 @@ fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[Place
 }
 
 fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: DomainVec[PlaceStep]) -> bool {
-    if a.root_local == HIR_NONE || b.root_local == HIR_NONE || a.root_local != b.root_local {
+    if a.root_id == HIR_NONE || b.root_id == HIR_NONE || a.root_id != b.root_id {
         return false
     }
     let min_len = if a.step_len < b.step_len { a.step_len } else { b.step_len }
@@ -823,17 +827,17 @@ fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
     if cid == HIR_NONE { return }
     let mut mi: i64 = 0
     while mi < loaned.len() {
-        let loaned_lid = loaned.index_get(mi).root_local
+        let loaned_lid = loaned.index_get(mi).root_id
         let mut seen = false
         let mut prev: i64 = 0
         while prev < mi {
-            if loaned.index_get(prev).root_local == loaned_lid {
+            if loaned.index_get(prev).root_id == loaned_lid {
                 seen = true
                 break
             }
             prev += 1
         }
-        if !seen {
+        if !seen && hir_i64(loaned_lid) < hir.locals.len() {
             let (captured, _bm, _mv) = closure_captures_local(hir, cid, loaned_lid)
             if captured {
                 let lname = if hir_i64(loaned_lid) < hir.locals.len() {
@@ -866,7 +870,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
                 let root = extract_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
                     loaned.push(LoanedPlace {
-                        root_local: root,
+                        root_id: root,
                         step_start: step_start,
                         step_len: steps.len() - step_start,
                     })
@@ -890,7 +894,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
                 let move_root = extract_place_path(hir, ae_id, steps)
                 if move_root != HIR_NONE {
                     let moved = LoanedPlace {
-                        root_local: move_root,
+                        root_id: move_root,
                         step_start: move_start,
                         step_len: steps.len() - move_start,
                     }
@@ -909,7 +913,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
         i += 1
     }
 
-    // 1. Pairwise exclusive `mut` argument overlap check (locals, field projections, known-overlapping index projections).
+    // 1. Pairwise exclusive `mut` argument overlap check (locals, globals, field projections, known-overlapping index projections).
     let mut j: i64 = 0
     while j < loaned.len() {
         let lp_j = loaned.index_get(j)
@@ -917,8 +921,8 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
         while k < loaned.len() {
             let lp_k = loaned.index_get(k)
             if loaned_places_overlap(hir, lp_j, lp_k, steps) {
-                let lname = if hir_i64(lp_j.root_local) < hir.locals.len() {
-                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lp_j.root_local)).name_sym)
+                let lname = if hir_i64(lp_j.root_id) < hir.locals.len() {
+                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lp_j.root_id)).name_sym)
                 } else { "value" }
                 hir.diags.error("E0944", e.span,
                     "overlapping exclusive `mut` arguments borrow `" + lname +
