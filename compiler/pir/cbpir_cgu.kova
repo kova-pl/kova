@@ -5,13 +5,15 @@ package stage1.pir.cbpir_cgu
 
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import stage1.pir.cbpir_format.{
+    CbpirConst,
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL,
     CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
-    CBPIR_OP_ADDRESS_OF, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
+    CBPIR_CONST_STR, CBPIR_OP_ADDRESS_OF, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
     CBPIR_OP_FN_ADDR, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING,
     CBPIR_XTAG_SYM, cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global,
-    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
+    cbpir_read_const, cbpir_read_field, cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span,
+    cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant,
     cbpir_validate_blob,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -419,6 +421,16 @@ pub fn cbpir_shard_fn_digest(fn_ids: DomainVec[u32], defines_vtables: bool) -> u
     return h
 }
 
+fn cbpir_const_semantic_hash(blob: DomainBytes, c: CbpirConst) -> u64 {
+    if c.len_or_hi != CBPIR_CONST_STR { return c.bits_or_off }
+    let dir = cbpir_read_section_dir(blob, 0) catch { return c.bits_or_off }
+    let start = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](c.bits_or_off)
+    let slice = blob.slice(start, start + builtin.to[i64](c.len_or_hi)) catch { return c.bits_or_off }
+    defer slice.drop()
+    let text = slice.to_str() catch { return c.bits_or_off }
+    return cbpir_hash_str(text)
+}
+
 pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
     let prime: u64 = 0x00000100000001b3
@@ -464,6 +476,86 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             }
         }
         i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+// Canonical owner material contains declaration and metadata semantics. Body
+// table offsets are deliberately absent so adding a body record cannot alter
+// the owner identity by itself.
+pub fn cbpir_body_neutral_owner_digest(blob: DomainBytes) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    for section in [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13] {
+        let dir = cbpir_read_section_dir(blob, section) catch { continue }
+        h = (h ^ builtin.to[u64](section)).wrapping_mul(prime)
+        h = (h ^ dir.count).wrapping_mul(prime)
+        if section == 1 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let text = cbpir_read_sym_str(blob, i) catch { "<invalid-symbol>" }
+                h = (h ^ cbpir_hash_str(text)).wrapping_mul(prime); i += 1
+            }
+        } else if section == 2 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let ty = cbpir_read_type(blob, i) catch { i += 1; continue }
+                h = (h ^ builtin.to[u64](ty.kind)).wrapping_mul(prime); h = (h ^ builtin.to[u64](ty.flags)).wrapping_mul(prime);
+                h = (h ^ builtin.to[u64](ty.tag_bits)).wrapping_mul(prime); h = (h ^ builtin.to[u64](ty.align)).wrapping_mul(prime);
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ty.name_sym) catch { "" })).wrapping_mul(prime);
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ty.pkg_fp_sym) catch { "" })).wrapping_mul(prime);
+                h = (h ^ builtin.to[u64](ty.first)).wrapping_mul(prime); h = (h ^ builtin.to[u64](ty.second)).wrapping_mul(prime);
+                h = (h ^ builtin.to[u64](ty.extra_len)).wrapping_mul(prime); i += 1
+            }
+        } else if section == 11 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let c = cbpir_read_const(blob, i) catch { i += 1; continue }
+                h = (h ^ cbpir_const_semantic_hash(blob, c)).wrapping_mul(prime); h = (h ^ builtin.to[u64](c.len_or_hi)).wrapping_mul(prime); h = (h ^ builtin.to[u64](c.type_id)).wrapping_mul(prime); i += 1
+            }
+        } else if section == 5 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let g = cbpir_read_global(blob, i) catch { i += 1; continue }
+                h = (h ^ builtin.to[u64](g.kind)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](g.flags)).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, g.name_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, g.target_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](g.type_id)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](g.extra_len)).wrapping_mul(prime)
+                h = (h ^ g.context_id).wrapping_mul(prime); i += 1
+            }
+        } else if section == 3 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let f = cbpir_read_field(blob, i) catch { i += 1; continue }
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, f.name_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.type_id)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.align)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.flags)).wrapping_mul(prime); i += 1
+            }
+        } else if section == 4 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let v = cbpir_read_variant(blob, i) catch { i += 1; continue }
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, v.name_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](v.params_len)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](v.tag)).wrapping_mul(prime); i += 1
+            }
+        } else if section == 6 {
+            let mut i: u32 = 0
+            while builtin.to[u64](i) < dir.count {
+                let f = cbpir_read_func(blob, i) catch { i += 1; continue }
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, f.name_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, f.link_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, f.export_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.ret_type)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.params_len)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](f.flags)).wrapping_mul(prime)
+                h = (h ^ f.effect_mask).wrapping_mul(prime); i += 1
+            }
+        }
     }
     if h == 0 { return 1 }
     return h
