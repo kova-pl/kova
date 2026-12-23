@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// verify_cmd: PYTHONPATH=. python3 -B -m unittest -v benchmarks.test_benchmark_discipline benchmarks.test_run_all_suites benchmarks.b7_json_string_cow.test_run benchmarks.b11_wasm_runtime.test_freestanding benchmarks.b11_wasm_runtime.test_run && git diff --check
 
 import {readFileSync} from "node:fs"
 import {performance} from "node:perf_hooks"
