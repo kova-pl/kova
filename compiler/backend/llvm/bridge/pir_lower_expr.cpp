@@ -1201,6 +1201,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         if (param_is_mut) {
             PirPlace pl{};
             if (eval_place(fctx, arg_id, pl, err)) {
+                if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
                 const auto* pt = types_.raw_type(pl.type_id);
                 const auto* exp_t = (i < cf.params_len)
                     ? types_.raw_type(view_.fields[cf.params_start + i].type_id) : nullptr;

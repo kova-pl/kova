@@ -618,6 +618,10 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             err.clear();
             PirVal bv{};
             if (!eval_val(fctx, ins.op0, bv, err)) return false;
+            if (is_block_terminated()) {
+                out = {nullptr, CBPIR_NONE, 0};
+                return true;
+            }
             const auto* bt = types_.raw_type(bv.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
                 base = {bv.v, bt->first, 1u};
@@ -626,6 +630,9 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
                 if (!base.ptr) return false;
                 builder_.CreateAlignedStore(bv.v, base.ptr, llvm::Align(base.align));
             }
+        } else if (is_block_terminated()) {
+            out = {nullptr, CBPIR_NONE, 0};
+            return true;
         } else if (const auto* bt = types_.raw_type(base.type_id);
                    bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
             auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
@@ -706,6 +713,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (targs.size() < 2u) { err = "cbpir: ARRAY_GET place requires base and index"; return false; }
         PirPlace base{};
         if (!eval_place(fctx, targs[0].payload, base, err)) return false;
+        if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
         if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
@@ -1348,7 +1356,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
         if (targs.size() < 2u) { err = "cbpir: ARRAY op requires base and index"; return false; }
         PirPlace slot{};
-        if (ins.opcode == CBPIR_OP_ARRAY_WITH || !eval_place(fctx, targs[0].payload, slot, err)) {
+        const bool place_ok = ins.opcode != CBPIR_OP_ARRAY_WITH && eval_place(fctx, targs[0].payload, slot, err);
+        if (place_ok && is_block_terminated()) { out = {}; return true; }
+        if (!place_ok) {
             err.clear();
             PirVal bv{};
             if (!eval_val(fctx, targs[0].payload, bv, err)) return false;
@@ -1546,6 +1556,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (ins.opcode == CBPIR_OP_ARRAY_SUB) {
             PirPlace pl{};
             if (eval_place(fctx, targs[0].payload, pl, err)) {
+                if (is_block_terminated()) { out = {}; return true; }
                 llvm::Type* pty = types_.get_type(pl.type_id, err);
                 if (!pty) return false;
                 auto* aty = llvm::cast<llvm::ArrayType>(pty);
