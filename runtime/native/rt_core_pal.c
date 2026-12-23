@@ -163,12 +163,13 @@ _Static_assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t
 /* Non-domain capture remains carrier-local. Domain capture uses a shared slot
  * so a chunk acquired on one carrier can be released on another carrier. */
 static _Thread_local kova_track_storage_t kova_track_state;
-enum { KOVA_TRACK_DOMAIN_CAP = 16 };
-typedef struct {
+typedef struct kova_track_domain_slot {
     const void* domain;
     kova_track_storage_t storage;
+    struct kova_track_domain_slot* next;
 } kova_track_domain_slot_t;
-static kova_track_domain_slot_t kova_track_domains[KOVA_TRACK_DOMAIN_CAP];
+static kova_track_domain_slot_t* kova_track_domains;
+static size_t kova_track_domain_count;
 static atomic_flag kova_track_domains_gate = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t kova_test_alloc_gate;
 
@@ -176,38 +177,52 @@ void* kova_core_track_storage(void) { return &kova_track_state; }
 void* kova_core_track_storage_for_domain(intptr_t domain) {
     const void* key = (const void*)domain;
     while (atomic_flag_test_and_set_explicit(&kova_track_domains_gate, memory_order_acquire)) {}
-    for (size_t index = 0; index < KOVA_TRACK_DOMAIN_CAP; ++index) {
-        if (kova_track_domains[index].domain == key) {
+    for (kova_track_domain_slot_t* slot = kova_track_domains; slot != NULL; slot = slot->next) {
+        if (slot->domain == key) {
             atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
-            return &kova_track_domains[index].storage;
+            return &slot->storage;
         }
     }
-    for (size_t index = 0; index < KOVA_TRACK_DOMAIN_CAP; ++index) {
-        if (kova_track_domains[index].domain == NULL) {
-            kova_track_domains[index].domain = key;
-            atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
-            return &kova_track_domains[index].storage;
-        }
+    kova_track_domain_slot_t* slot = calloc(1, sizeof(*slot));
+    if (slot != NULL) {
+        slot->domain = key;
+        slot->next = kova_track_domains;
+        kova_track_domains = slot;
+        kova_track_domain_count += 1;
     }
     atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
-    return &kova_track_state;
+    return slot != NULL ? &slot->storage : &kova_track_state;
 }
 void kova_core_release_track_storage_for_domain(intptr_t domain) {
     const void* key = (const void*)domain;
     while (atomic_flag_test_and_set_explicit(&kova_track_domains_gate, memory_order_acquire)) {}
-    for (size_t index = 0; index < KOVA_TRACK_DOMAIN_CAP; ++index) {
-        if (kova_track_domains[index].domain == key) {
-            memset(&kova_track_domains[index].storage, 0, sizeof(kova_track_domains[index].storage));
-            kova_track_domains[index].domain = NULL;
+    kova_track_domain_slot_t** link = &kova_track_domains;
+    while (*link != NULL) {
+        kova_track_domain_slot_t* slot = *link;
+        if (slot->domain == key) {
+            *link = slot->next;
+            free(slot);
+            kova_track_domain_count -= 1;
             break;
         }
+        link = &slot->next;
     }
     atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
 }
-int64_t kova_core_track_domain_storage_count(void) { return KOVA_TRACK_DOMAIN_CAP; }
+int64_t kova_core_track_domain_storage_count(void) {
+    while (atomic_flag_test_and_set_explicit(&kova_track_domains_gate, memory_order_acquire)) {}
+    const size_t count = kova_track_domain_count;
+    atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
+    return (int64_t)count;
+}
 void* kova_core_track_domain_storage_at(int64_t index) {
-    if (index < 0 || index >= KOVA_TRACK_DOMAIN_CAP || kova_track_domains[index].domain == NULL) return NULL;
-    return &kova_track_domains[index].storage;
+    if (index < 0) return NULL;
+    while (atomic_flag_test_and_set_explicit(&kova_track_domains_gate, memory_order_acquire)) {}
+    kova_track_domain_slot_t* slot = kova_track_domains;
+    for (int64_t current = 0; slot != NULL && current < index; ++current) slot = slot->next;
+    void* storage = slot == NULL ? NULL : &slot->storage;
+    atomic_flag_clear_explicit(&kova_track_domains_gate, memory_order_release);
+    return storage;
 }
 void* kova_core_test_alloc_gate(void) { return &kova_test_alloc_gate; }
 
