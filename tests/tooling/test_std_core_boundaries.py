@@ -89,7 +89,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 62)
+        self.assertEqual(report["inventory"]["top_level_packages"], 63)
         for scope in ("std", "x"):
             self.assertEqual(report["inventory"]["keel_files"][scope],
                              len(list((ROOT / scope).rglob("*.kova"))))
