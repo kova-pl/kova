@@ -67,6 +67,34 @@ fn main() -> i64 {
         result = self.build_and_run(source)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_direct_aarch64_omits_only_proven_bounds_traps(self):
+        source = """
+fn checksum(text: String) -> i64 {
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < text.len() {
+        sum += text[i] as i64
+        i += 1
+    }
+    return sum
+}
+fn main() -> i64 { return checksum("abc") }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            obj = work / "main.o"
+            for index, proven in [("i", True), ("i + 1", False)]:
+                with self.subTest(index=index):
+                    entry.write_text(source.replace("text[i]", f"text[{index}]"))
+                    result = self.run_kova(
+                        work, "build", "--opt=0", "--prove-stats", "--emit-obj",
+                        "--backend=direct-strict", "--target=aarch64-unknown-linux-gnu",
+                        entry, "-o", obj,
+                    )
+                    self.assertIn(f"bounds={int(proven)}", result.stderr)
+                    self.assertEqual(b"slice index out of bounds" in obj.read_bytes(), not proven)
+
     def test_negative_cases_keep_traps(self):
         cases = {
             "oob": 'fn main() -> i64 { let s = "a"; return s[1] as i64 }\n',
