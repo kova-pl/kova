@@ -399,9 +399,32 @@ fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     return (eid, st1)
 }
 
+fn is_task_local(hir: TypedHir, st: FnCheckState, name: String) -> bool {
+    if let Some(entry) = st.lookup_local(name) {
+        let key = hir.pool.canonical_type_key(hir.locals.index_get(hir_i64(entry.local_id)).type_id)
+        return key == "std.task.Local" || str_starts_with(key, "std.task.Local[") ||
+            key == "Local" || str_starts_with(key, "Local[")
+    }
+    return false
+}
+
+// Use ordinary method checking for Local[T].__push(value) and register each
+// cleanup immediately, including when a later binding propagates an error.
+fn append_with_slot(a: AstArena, stmts: DomainVec[u32], binding: AstNode) {
+    let span = binding.span
+    let slot = a.alloc_node(AST_EXPR_IDENT, 0, span, binding.data0, 0, 0, 0)
+    let push = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__push"), 0, 0)
+    let init = a.alloc_node(AST_EXPR_CALL, 0, span, push, a.push_extra(binding.data1), 1, 0)
+    let name = a.intern_str("$with" + hir_fmt_u32(hir_u32(stmts.len())))
+    let token = synthetic_local(a, span, stmts, name, init)
+    let pop = a.alloc_node(AST_EXPR_FIELD, 0, span, slot, a.intern_str("__pop"), 0, 0)
+    let cleanup = a.alloc_node(AST_EXPR_CALL, 0, span, pop, a.push_extra(token), 1, 0)
+    stmts.push(a.alloc_node(AST_STMT_DEFER, 0, span, cleanup, 0, 0, 0))
+}
+
 // Build an ordinary scoped block and match so captures, branch lifetimes and
 // early exits follow the same rules as in handwritten code.
-fn select_local(a: AstArena, span: AstSpan, stmts: DomainVec[u32], name: u32, init: u32) -> u32 {
+fn synthetic_local(a: AstArena, span: AstSpan, stmts: DomainVec[u32], name: u32, init: u32) -> u32 {
     let pat = a.alloc_node(AST_PAT_BIND, 0, span, name, 0, 0, 0)
     stmts.push(a.alloc_node(AST_STMT_LET, 0, span, pat, AST_NONE, init, AST_NONE))
     return a.alloc_node(AST_EXPR_IDENT, 0, span, name, 0, 0, 0)
@@ -425,7 +448,7 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
     defer arms.destroy()
     let span = node.span
     let n = a.alloc_node(AST_EXPR_INT, 0, span, a.intern_str(hir_fmt_u32(node.data1)), 0, 0, 0)
-    let state = select_local(a, span, stmts, a.intern_str("$select"), select_call(a, span, "create", [n]))
+    let state = synthetic_local(a, span, stmts, a.intern_str("$select"), select_call(a, span, "create", [n]))
     stmts.push(a.alloc_node(AST_STMT_DEFER, 0, span, select_call(a, span, "destroy", [state]), 0, 0, 0))
     for i in 0..hir_i64(node.data1) {
         let arm = a.node(a.extra_at(node.data0 + hir_u32(i)))
@@ -441,7 +464,7 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
         } else if op == "tick_ns" && argc == 1 {
             setup = select_call(a, arm.span, "set_tick", [state, pos, a.extra_at(start)])
         } else if (op == "recv" && argc == 1) || (op == "send" && argc == 2) {
-            let channel = select_local(a, arm.span, stmts, a.intern_str("$channel" + hir_fmt_u32(hir_u32(i))), a.extra_at(start))
+            let channel = synthetic_local(a, arm.span, stmts, a.intern_str("$channel" + hir_fmt_u32(hir_u32(i))), a.extra_at(start))
             if op == "recv" {
                 setup = select_call(a, arm.span, "set_recv", [state, pos, channel])
                 if arm.data1 != AST_NONE {
@@ -453,7 +476,7 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
                     let args = a.push_extra(status)
                     let _ = a.push_extra(payload)
                     let value = a.alloc_node(AST_EXPR_CALL, 0, arm.span, method, args, 2, 0)
-                    let _ = select_local(a, arm.span, branch, arm.data1, value)
+                    let _ = synthetic_local(a, arm.span, branch, arm.data1, value)
                     body = select_block(a, arm.span, branch, body)
                 }
             } else {
@@ -468,7 +491,7 @@ fn expand_select(a: AstArena, hir: TypedHir, node: AstNode) -> u32 {
         arms.push(a.alloc_node(AST_EXPR_MATCH_ARM, 0, arm.span, pat, AST_NONE, body, 0))
     }
     let wait = if node.data2 != 0 { "wait" } else { "wait_fair" }
-    let winner = select_local(a, span, stmts, a.intern_str("$winner"), select_call(a, span, wait, [state]))
+    let winner = synthetic_local(a, span, stmts, a.intern_str("$winner"), select_call(a, span, wait, [state]))
     // The native wait returns -1 on failure, never a valid arm.
     let zero = a.alloc_node(AST_EXPR_INT, 0, span, a.intern_str("0"), 0, 0, 0)
     let valid = a.alloc_node(AST_EXPR_BINARY, 0, span, hir_u32(TOK_GE), winner, zero, AST_NONE)
@@ -1661,12 +1684,16 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let mut is_mem_with: u32 = 0
         let mut mem_expr_id: ExprId = HIR_NONE
         let mut cur_st = st
+        let prefix = DomainVec[u32].with_capacity(4)
+        defer prefix.destroy()
         let b_start = hir_i64(node.data0)
         let b_len = hir_i64(node.data1)
         let mut bi: i64 = 0
         while bi < b_len {
             let bn = arena.node(arena.extra_at(hir_u32(b_start + bi)))
-            if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && str_eq(arena.str_at(bn.data0), "mem") {
+            if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && is_task_local(hir, cur_st, arena.str_at(bn.data0)) {
+                append_with_slot(arena, prefix, bn)
+            } else if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && str_eq(arena.str_at(bn.data0), "mem") {
                 is_mem_with = 1
                 if bn.data1 != AST_NONE {
                     let (me, st_m) = check_expr(arena, stream_opt, hir, ctx, cur_st, bn.data1, HIR_TID_UNKNOWN)
@@ -1675,22 +1702,22 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             } else if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && str_eq(arena.str_at(bn.data0), "task") {
                 let task_value = arena.node(bn.data1)
-                let mut is_local_slot = false
-                if task_value.kind == AST_EXPR_IDENT {
-                    if let Some(entry) = st.lookup_local(arena.str_at(task_value.data0)) {
-                        let key = hir.pool.canonical_type_key(hir.locals.index_get(hir_i64(entry.local_id)).type_id)
-                        is_local_slot = key == "std.task.Local" || str_starts_with(key, "std.task.Local[") ||
-                            key == "Local" || str_starts_with(key, "Local[")
-                    }
-                }
-                if !is_local_slot {
+                if task_value.kind != AST_EXPR_IDENT || !is_task_local(hir, st, arena.str_at(task_value.data0)) {
                     hir.diags.error("E0202", bn.span,
                         "ambient `with (task: ...)` is retired; pass TaskMgr, TaskScope, or LimitMgr explicitly")
                 }
             }
             bi += 1
         }
-        let (blk_id, blk_ty, st1) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
+        let mut body = node.data2
+        if prefix.len() > 0 {
+            let block = arena.node(body)
+            for i in 0..hir_i64(block.data1) {
+                prefix.push(arena.extra_at(block.data0 + hir_u32(i)))
+            }
+            body = arena.alloc_node(AST_BLOCK, block.flags, block.span, arena.push_extra_vec(prefix), hir_u32(prefix.len()), 0, 0)
+        }
+        let (blk_id, blk_ty, st1) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, body, expected)
         let eid = hir.alloc_expr(HIR_EXPR_WITH, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, is_mem_with, mem_expr_id, 0)
         return (eid, st1)
     }
