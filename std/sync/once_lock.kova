@@ -25,10 +25,11 @@ impl[T] OnceLock[T] {
         return atomic_load_i64(self.slot.word(), .Acquire) == INIT
     }
 
-    /// Never waits for an in-progress initializer.
-    pub fn get(self) -> Option[[]T] {
-        if self.ready() { return Some(self.slot.view()) }
-        return None
+    /// Runs the callback while this cell remains borrowed. Never waits for an
+    /// in-progress initializer.
+    pub fn with_get[R](self, f: fn(Option[[]T]) -> R) -> R {
+        if self.ready() { return f(Some(self.slot.view())) }
+        return f(None)
     }
 
     // Only the winner may write. Losers acquire the published value or
@@ -59,20 +60,17 @@ impl[T] OnceLock[T] {
         return Ok(void)
     }
 
-    pub fn get_or_init(self, init: fn() -> T) -> []T {
+    pub fn with_or_init[R](self, init: fn() -> T, f: fn([]T) -> R) -> R {
         if self.claim() {
             errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)
             self.publish(init())
         }
-        return self.slot.view()
+        return f(self.slot.view())
     }
 
     pub fn into_inner(move self) -> Option[T] {
         if self.ready() {
-            let value = self.slot.read_owned()
-            atomic_store_i64(self.slot.word(), UNINIT, .Relaxed)
-            self.drop()
-            return Some(move value)
+            return Some(self.slot.read_owned())
         }
         self.drop()
         return None
@@ -80,5 +78,8 @@ impl[T] OnceLock[T] {
 }
 
 impl[T] Drop for OnceLock[T] {
-    fn drop(move self) { self.slot.destroy(self.ready()) }
+    fn drop(move self) {
+        let initialized = self.ready()
+        self.slot.destroy(initialized)
+    }
 }
