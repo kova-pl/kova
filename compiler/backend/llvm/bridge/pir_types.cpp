@@ -295,17 +295,17 @@ static bool compute_struct_field_order(PirTypeCache& types, const cbpir::CbpirTy
         err = "cbpir: struct field range out of bounds";
         return false;
     }
-    const bool packed = (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
-    if (t.align > 0u && !is_valid_alignment(t.align)) {
+    const bool transparent = (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u;
+    const bool packed = !transparent && (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
+    if (!transparent && t.align > 0u && !is_valid_alignment(t.align)) {
         err = "cbpir: invalid struct alignment";
         return false;
     }
 
-    const bool transparent = (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u;
     const bool trap = view.sym_str(t.name_sym) == "$isolate.native_trap";
     for (uint32_t fi = 0; fi < t.extra_len; ++fi) {
         const auto& fld = view.fields[t.extra_start + fi];
-        if (fld.align && !is_valid_alignment(fld.align)) {
+        if (!transparent && fld.align && !is_valid_alignment(fld.align)) {
             err = "cbpir: invalid field alignment";
             return false;
         }
@@ -314,11 +314,8 @@ static bool compute_struct_field_order(PirTypeCache& types, const cbpir::CbpirTy
         if (message) fl = {ptr_bytes, ptr_bytes};
         else if (is_storage_void_type(view, fld.type_id)) fl = {transparent ? 0u : 1u, 1u};
         else if (!types.get_layout(fld.type_id, fl, err, depth + 1u)) return false;
-        uint32_t requested = fld.align ? fld.align : 1u;
-        if (transparent && !fl.size) {
-            fl = {0u, 1u};
-            requested = 1u;
-        }
+        const uint32_t requested = !transparent && fld.align ? fld.align : 1u;
+        if (transparent && !fl.size) fl.align = 1u;
         order.push_back({fi, fl, std::max<uint64_t>(packed ? 1u : fl.align, requested), requested, message});
     }
     constexpr auto fixed = cbpir::CBPIR_TYF_PACKED | cbpir::CBPIR_TYF_STRUCT_C |
@@ -336,8 +333,9 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
     const auto& t = view_.types[type_id];
     FieldOrder order;
     if (!compute_struct_field_order(*this, t, config_.pointer_bits / 8u, 0, order, err)) return false;
-    const bool packed = (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
-    const uint64_t type_align = t.align > 0u ? t.align : 1u;
+    const bool transparent = (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u;
+    const bool packed = !transparent && (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
+    const uint64_t type_align = !transparent && t.align > 0u ? t.align : 1u;
     const bool custom = (packed && type_align > 1u) ||
         std::any_of(order.begin(), order.end(), [](const OrderedField& f) { return f.requested > 1u; });
     PirStructLayoutInfo sinfo;
@@ -349,10 +347,15 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
     for (const auto& field : order) {
         const auto fi = field.index;
         const auto& fld = view_.fields[t.extra_start + fi];
+        auto& finfo = sinfo.fields[fi];
+        finfo.name = view_.sym_str(fld.name_sym);
+        finfo.type_id = fld.type_id;
+        finfo.field_align = field.requested;
+        finfo.custom_layout = custom;
+        finfo.omitted_zst = transparent && !field.layout.size;
+        if (finfo.omitted_zst) continue;
         llvm::Type* fty = nullptr;
-        if ((t.flags & cbpir::CBPIR_TYF_TRANSPARENT) && !field.layout.size)
-            fty = llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), 0);
-        else if (field.trap_message) fty = ptr_ty_;
+        if (field.trap_message) fty = ptr_ty_;
         else if (is_storage_void_type(view_, fld.type_id)) fty = llvm::Type::getInt8Ty(ctx_);
         else fty = get_type(fld.type_id, err);
         if (!fty) return false;
@@ -373,13 +376,7 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
             }
             max_align = std::max(max_align, eff_align);
         }
-        PirStructFieldInfo finfo;
-        finfo.name = view_.sym_str(fld.name_sym);
-        finfo.type_id = fld.type_id;
-        finfo.field_align = field.requested;
-        finfo.custom_layout = custom;
         finfo.phys_index = static_cast<unsigned>(physical.size());
-        sinfo.fields[fi] = finfo;
         physical.push_back(fty);
     }
 
@@ -765,7 +762,7 @@ bool PirTypeCache::get_layout(uint32_t type_id, PirTypeLayout& out, std::string&
         FieldOrder order;
         if (!compute_struct_field_order(*this, t, ptr_bytes, depth, order, err)) return false;
         uint64_t sz = 0u;
-        uint64_t al = t.align > 0u ? t.align : 1u;
+        uint64_t al = !(t.flags & cbpir::CBPIR_TYF_TRANSPARENT) && t.align > 0u ? t.align : 1u;
         for (const auto& field : order) {
             const auto fa = field.align;
             uint64_t start = 0u;

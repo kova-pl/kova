@@ -76,8 +76,10 @@ pub fn assume_eliminates_check(x: i64) -> i64 {
     return x + 1
 }
 
+extern "C" fn take_transparent(w: WrapF32) -> WrapF32
+
 pub fn transparent_abi(w: WrapF32) -> WrapF32 {
-    return w
+    return unsafe { take_transparent(w) }
 }
 
 pub fn prefetch_helpers(s: []u64, p: *const u64) {
@@ -127,15 +129,17 @@ class LayoutColdAssumePrefetchTests(unittest.TestCase):
 
             # @cold attribute
             cold_ir = extract_function_ir(ir_dbg, "cold_helper")
-            self.assertIn("cold", cold_ir.splitlines()[0])
+            group = re.search(r"\)\s+#(\d+)\b", cold_ir.splitlines()[0])
+            self.assertIsNotNone(group, cold_ir.splitlines()[0])
+            self.assertRegex(ir_dbg, rf"(?m)^attributes #{group[1]} = \{{[^}}\n]*\bcold\b[^}}\n]*\}}")
 
             # likely/unlikely -> llvm.expect.i1
             hints_ir = extract_function_ir(ir_dbg, "branch_hints")
             self.assertIn("@llvm.expect.i1", hints_ir)
 
             # @repr(transparent) matches inner f32 ABI
-            trans_ir = extract_function_ir(ir_dbg, "transparent_abi")
-            self.assertIn("float", trans_ir.splitlines()[0])
+            self.assertRegex(ir_dbg, r"(?m)^declare [^\n]*?\bfloat @take_transparent\(float\)")
+            self.assertIn("@take_transparent(", extract_function_ir(ir_dbg, "transparent_abi"))
 
             # prefetch_read -> llvm.prefetch
             pref_ir = extract_function_ir(ir_dbg, "prefetch_helpers")
@@ -152,12 +156,28 @@ class LayoutColdAssumePrefetchTests(unittest.TestCase):
             self.assertNotIn("999", assume_ir)
 
     def test_transparent_rejects_two_non_zst_fields(self) -> None:
+        self.check_invalid_transparent(INVALID_TRANSPARENT_SOURCE)
+
+    def test_transparent_rejects_aligned_field(self) -> None:
+        self.check_invalid_transparent("""\
+package invalid_alignment
+
+@repr(transparent)
+struct Aligned {
+    @repr(align: 32)
+    value: f32,
+}
+
+pub fn main() -> i32 { return 0 }
+""")
+
+    def check_invalid_transparent(self, source: str) -> None:
         if not KOVA.exists():
             self.skipTest(f"KOVA_BIN not found: {KOVA}")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             src = tmp_path / "bad_transparent.kova"
-            src.write_text(INVALID_TRANSPARENT_SOURCE, encoding="utf-8")
+            src.write_text(source, encoding="utf-8")
             res = run_kova(["check", str(src)], tmp_path)
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("E0225", res.stdout + res.stderr)

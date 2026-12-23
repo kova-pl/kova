@@ -306,7 +306,9 @@ bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
     if (info->custom) body = llvm::cast<llvm::StructType>(body->getElementType(0));
     const auto* layout_info = mod_.getDataLayout().getStructLayout(body);
     llvm::SmallVector<const PirStructFieldInfo*, 16> order(body->getNumElements(), nullptr);
-    for (const auto& field : info->fields) order[field.phys_index] = &field;
+    for (const auto& field : info->fields) {
+        if (!field.omitted_zst) order[field.phys_index] = &field;
+    }
     for (const auto* field : order) {
         if (!field) continue;
         const auto pos = layout_info->getElementOffset(field->phys_index).getFixedValue();
@@ -321,14 +323,9 @@ static bool transparent_field(PirTypeCache& types, uint32_t tid, uint32_t& inner
     const auto* info = types.get_struct_fields(tid, err);
     if (!info) return false;
     for (const auto& field : info->fields) {
-        PirTypeLayout layout;
-        if (!types.get_layout(field.type_id, layout, err)) return false;
-        if (!layout.size) continue;
+        if (field.omitted_zst) continue;
         inner = field.type_id;
-        if (path) {
-            if (info->custom) path->push_back(0);
-            path->push_back(field.phys_index);
-        }
+        if (path) path->push_back(field.phys_index);
         return true;
     }
     err = "cbpir: transparent struct has no non-zero-sized field";
@@ -1149,12 +1146,16 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
     case CBPIR_OP_MEM_OP: {
         const bool prefetch = ins.opcode == CBPIR_OP_MEM_OP &&
             (ins.op2 == CBPIR_MEM_PREFETCH_READ || ins.op2 == CBPIR_MEM_PREFETCH_WRITE);
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
         if (prefetch && config_.is_wasm) {
+            for (const auto& arg : targs) {
+                PirVal ignored{};
+                if (arg.tag == CBPIR_XTAG_VALUE && !eval_val(fctx, arg.payload, ignored, err)) return false;
+            }
             out = {};
             return true;
         }
-        std::vector<TaggedArg> targs;
-        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
 
         if (prefetch) {
             if (targs.size() != 2u) { err = "cbpir: prefetch requires pointer and locality"; return false; }

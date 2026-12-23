@@ -139,7 +139,7 @@ llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types,
         const auto* fields = types.get_struct_fields(type_id, err);
         if (!fields) return nullptr;
         for (const auto& field : fields->fields) {
-            if (types.is_void(field.type_id)) continue;
+            if (field.omitted_zst || types.is_void(field.type_id)) continue;
             auto* child = make_default_value(builder, types, field.type_id, err, depth + 1u);
             if (!child) return fail_null(err, "make_default_value", field.type_id);
             value = builder.CreateInsertValue(value, child, field.custom_layout ? llvm::ArrayRef<unsigned>{0u, field.phys_index} : llvm::ArrayRef<unsigned>{field.phys_index});
@@ -649,6 +649,11 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             err = "cbpir: unknown struct field";
             return false;
         }
+        if (fld->omitted_zst) {
+            // Transparent markers have offset zero and no storage of their own.
+            out = {base.ptr, fld->type_id, 1u};
+            return true;
+        }
         llvm::Type* struct_ty = types_.get_type(base.type_id, err);
         if (!struct_ty) return false;
         llvm::SmallVector<llvm::Value*, 3> gep_idx;
@@ -827,6 +832,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                     if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
                     for (const auto& f : sinfo->fields) {
                         if (f.name == key) {
+                            if (f.omitted_zst) break;
                             PirVal coerced{};
                             if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                             store_field(f, coerced.v);
@@ -841,6 +847,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                     const auto& f = sinfo->fields[i];
                     PirVal fv{};
                     if (!eval_val(fctx, vid, fv, err)) return false;
+                    if (f.omitted_zst) continue;
                     PirVal coerced{};
                     if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                     store_field(f, coerced.v);
@@ -860,6 +867,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
                 for (const auto& f : sinfo->fields) {
                     if (f.name == key) {
+                        if (f.omitted_zst) break;
                         PirVal coerced{};
                         if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                         llvm::SmallVector<unsigned, 2> path;
@@ -877,6 +885,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 const auto& f = sinfo->fields[i];
                 PirVal fv{};
                 if (!eval_val(fctx, vid, fv, err)) return false;
+                if (f.omitted_zst) continue;
                 PirVal coerced{};
                 if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                 llvm::SmallVector<unsigned, 2> path;
@@ -916,6 +925,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
                 for (const auto& f : sinfo->fields) {
                     if (f.name == key) {
+                        if (f.omitted_zst) break;
                         PirVal coerced{};
                         if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                         llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
@@ -946,6 +956,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
             for (const auto& f : sinfo->fields) {
                 if (f.name == key) {
+                    if (f.omitted_zst) break;
                     PirVal coerced{};
                     if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
                     llvm::SmallVector<unsigned, 2> path;
@@ -986,7 +997,19 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                   (fctx.fn ? fctx.fn->getName().str() : "<unknown>");
             return false;
         }
-        llvm::Value* extracted = builder_.CreateExtractValue(agg.v, {ins.op1});
+        unsigned index = ins.op1;
+        if (agg_type && (agg_type->flags & CBPIR_TYF_TRANSPARENT) && agg_type->kind == CBPIR_TY_STRUCT) {
+            const auto* info = types_.get_struct_fields(agg.type_id, err);
+            if (!info) return false;
+            if (index >= info->fields.size()) { err = "cbpir: invalid transparent field index"; return false; }
+            const auto& field = info->fields[index];
+            if (field.omitted_zst) {
+                record_ssa({make_default_value(builder_, types_, field.type_id, err), field.type_id, 0});
+                return err.empty();
+            }
+            index = field.phys_index;
+        }
+        llvm::Value* extracted = builder_.CreateExtractValue(agg.v, {index});
         const auto* result_type = types_.raw_type(ins.type_id);
         if (result_type && result_type->kind == CBPIR_TY_BOOL &&
             extracted->getType()->isIntegerTy() && !extracted->getType()->isIntegerTy(1)) {
@@ -1048,6 +1071,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!fld) {
             err = "cbpir: FIELD not found on struct";
             return false;
+        }
+        if (fld->omitted_zst) {
+            record_ssa({make_default_value(builder_, types_, fld->type_id, err), fld->type_id, 0});
+            return err.empty();
         }
         llvm::Value* res = nullptr;
         if (base_ptr) {
