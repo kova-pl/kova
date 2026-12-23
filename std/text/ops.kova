@@ -412,6 +412,7 @@ struct DecimalParts {
 }
 
 const F32_INFINITY_BITS: u32 = 0x7f800000
+const DECIMAL_EXPONENT_TRACKING_LIMIT: i64 = 1000000
 
 fn valid_decimal(text: String) -> bool {
     let bytes = text.as_bytes()
@@ -487,6 +488,8 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
     if digit_count == 0 { return Err(ParseNumberError.Invalid) }
 
     let digits_end = pos
+    let exponent_bound = fraction_digits.checked_add(DECIMAL_EXPONENT_TRACKING_LIMIT) ??
+        9223372036854775807
     let mut explicit_exponent: i64 = 0
     if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
         pos += 1
@@ -499,8 +502,11 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
             return Err(ParseNumberError.Invalid)
         }
         while pos < size && bytes[pos] >= 48 && bytes[pos] <= 57 {
-            if explicit_exponent <= 200000 {
-                explicit_exponent = explicit_exponent * 10 + builtin.to[i64](bytes[pos] - 48)
+            let digit = builtin.to[i64](bytes[pos] - 48)
+            if explicit_exponent > (exponent_bound - digit) / 10 {
+                explicit_exponent = exponent_bound
+            } else {
+                explicit_exponent = explicit_exponent * 10 + digit
             }
             pos += 1
         }
@@ -514,9 +520,19 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
         })
     }
 
+    let adjusted_exponent = explicit_exponent.checked_sub(fraction_digits) ??
+        if explicit_exponent < 0 { -DECIMAL_EXPONENT_TRACKING_LIMIT } else { DECIMAL_EXPONENT_TRACKING_LIMIT }
+    let exponent = if adjusted_exponent > DECIMAL_EXPONENT_TRACKING_LIMIT {
+        DECIMAL_EXPONENT_TRACKING_LIMIT
+    } else if adjusted_exponent < -DECIMAL_EXPONENT_TRACKING_LIMIT {
+        -DECIMAL_EXPONENT_TRACKING_LIMIT
+    } else {
+        adjusted_exponent
+    }
+
     return Ok(DecimalParts {
         negative: negative, digits_start: first_nonzero, digits_end: digits_end,
-        significant_digits: digit_count - significant_ordinal, exponent: explicit_exponent - fraction_digits,
+        significant_digits: digit_count - significant_ordinal, exponent: exponent,
     })
 }
 
@@ -624,7 +640,8 @@ fn exact_f32_parse(text: String) -> Result[f32, ParseNumberError] {
         let zero_bits: u32 = if parts.negative { 0x80000000 } else { 0 }
         return Ok(builtin.bitcast[f32](zero_bits))
     }
-    let decimal_exponent = parts.significant_digits + parts.exponent
+    let decimal_exponent = parts.significant_digits.checked_add(parts.exponent) ??
+        DECIMAL_EXPONENT_TRACKING_LIMIT
     if decimal_exponent > 39 { return Err(ParseNumberError.Overflow) }
     if decimal_exponent <= -46 {
         let zero_bits: u32 = if parts.negative { 0x80000000 } else { 0 }

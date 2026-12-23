@@ -738,6 +738,7 @@ const HIR_CONST_FRAME_UNARY: u8 = 1
 const HIR_CONST_FRAME_BINARY: u8 = 2
 
 pub struct HirConstEvalResult {
+    pub tid: TypeId,
     pub status: u8,
     pub value: i64,
     pub is_unsigned_hi: bool,
@@ -771,6 +772,7 @@ fn hir_const_eval_ok(val: HirConstStackVal) -> HirConstEvalResult {
     let bits = builtin.bitcast[i64](builtin.truncate[u64](hir_const_bits(val)))
     return HirConstEvalResult {
         status: HIR_CONST_EVAL_OK,
+        tid: val.tid,
         value: bits,
         is_unsigned_hi: !val.neg && bits < 0,
         span: hir_const_eval_zero_span(),
@@ -781,6 +783,7 @@ fn hir_const_eval_ok(val: HirConstStackVal) -> HirConstEvalResult {
 fn hir_const_eval_unfoldable() -> HirConstEvalResult {
     return HirConstEvalResult {
         status: HIR_CONST_EVAL_UNFOLDABLE,
+        tid: HIR_NONE,
         value: 0,
         is_unsigned_hi: false,
         span: hir_const_eval_zero_span(),
@@ -791,6 +794,7 @@ fn hir_const_eval_unfoldable() -> HirConstEvalResult {
 fn hir_const_eval_invalid(span: AstSpan, message: String) -> HirConstEvalResult {
     return HirConstEvalResult {
         status: HIR_CONST_EVAL_INVALID,
+        tid: HIR_NONE,
         value: 0,
         is_unsigned_hi: false,
         span: span,
@@ -823,6 +827,20 @@ fn hir_const_sign_bit(width: i64) -> u128 {
 
 fn hir_const_u128_max() -> u128 {
     return builtin.bitcast[u128](builtin.to[i128](-1))
+}
+
+pub fn hir_literal_magnitude(parsed: HirParsedInt128) -> u128 {
+    return (builtin.to[u128](parsed.hi) << builtin.to[u128](64)) | builtin.to[u128](parsed.lo)
+}
+
+pub fn hir_literal_max(tid: TypeId, target: HirTargetLayout) -> u128 {
+    let width = hir_const_width(tid, target)
+    if hir_const_unsigned(tid) { return hir_const_u128_max() >> builtin.to[u128](128 - width) }
+    return hir_const_sign_bit(width) - 1
+}
+
+pub fn hir_literal_is_signed_min(mag: u128, tid: TypeId, target: HirTargetLayout) -> bool {
+    return !hir_const_unsigned(tid) && mag == hir_const_sign_bit(hir_const_width(tid, target))
 }
 
 fn hir_const_bits(v: HirConstStackVal) -> u128 {
@@ -891,10 +909,14 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                     if node.data1 != 0 && tid == HIR_NONE {
                         return hir_const_eval_invalid(node.span, "invalid integer suffix `" + arena.str_at(node.data1 - 1) + "`")
                     }
-                    if parsed.hi != 0 && tid != HIR_TID_I128 && tid != HIR_TID_U128 {
-                        return hir_const_eval_unfoldable()
+                    if tid == HIR_NONE && parsed.hi != 0 { return hir_const_eval_unfoldable() }
+                    let mag = hir_literal_magnitude(parsed)
+                    if tid != HIR_NONE && mag > hir_literal_max(tid, ctx.target) {
+                        // Only a directly negated signed literal can use the sign bit.
+                        if frame.op != TOK_MINUS || !hir_literal_is_signed_min(mag, tid, ctx.target) {
+                            return hir_const_eval_invalid(node.span, "integer literal out of range for its suffix")
+                        }
                     }
-                    let mag = (builtin.to[u128](parsed.hi) << builtin.to[u128](64)) | builtin.to[u128](parsed.lo)
                     values.push(HirConstStackVal { tid: tid, mag: mag, neg: false })
                     continue
                 }
@@ -944,7 +966,7 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                 frames.push(HirConstEvalFrame {
                     kind: HIR_CONST_FRAME_EVAL,
                     node_id: node.data1,
-                    op: 0,
+                    op: op,
                     depth: frame.depth + 1,
                 })
                 continue
@@ -1006,6 +1028,9 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
             let op = frame.op
             // Shift counts have their own type and never determine the result type.
             let shift = op == TOK_SHL || op == TOK_SHR
+            if !shift && lhs.tid != HIR_NONE && rhs.tid != HIR_NONE && lhs.tid != rhs.tid {
+                return hir_const_eval_invalid(span, "incompatible integer types in constant expression")
+            }
             let tid = if shift || lhs.tid != HIR_NONE { lhs.tid } else { rhs.tid }
             let width = hir_const_width(tid, ctx.target)
             // Unsuffixed arithmetic stays checked at i64 unless an operand

@@ -238,12 +238,26 @@ fn main() {
             self.assertNotEqual(trapped.returncode, 0)
             self.assertIn("shift count out of bounds", trapped.stderr)
 
+    def test_integer_literal_diagnostics(self):
+        for expr in ("256u8", "128i8", "-129i8", "0x10000000000000000u64", "0x80000000000000000000000000000000i128"):
+            with self.subTest(expr=expr):
+                self.source.write_text(f"fn main() {{ let n = {expr} }}\n")
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer literal out of range", result.stdout + result.stderr)
+
     def test_constant_integer_diagnostics(self):
         for expr, diagnostic in (
             ("(255u8 + 1u8) - 255u8", "integer overflow in constant addition"),
             ("(0u8 - 1u8) + 2u8", "integer overflow in constant subtraction"),
             ("(64i8 * 2i8) - 127i8", "integer overflow in constant multiplication"),
             ("(-128i8 / -1i8) - 127i8", "integer overflow in constant division"),
+            ("256u8", "integer literal out of range"),
+            ("128i8", "integer literal out of range"),
+            ("(1u8 + 2u16)", "incompatible integer types"),
+            ("(1u8 & 1u16)", "incompatible integer types"),
+            ("(1i8 == 1u8)", "incompatible integer types"),
             ("3u7", "invalid integer suffix `u7`"),
             ("(3u7)", "invalid integer suffix `u7`"),
         ):

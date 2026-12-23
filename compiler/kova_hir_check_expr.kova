@@ -591,6 +591,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 hir.diags.error("E0202", node.span, "invalid integer suffix `" + suffix + "`")
             } else {
                 tid = explicit_ty
+                let parsed = hir_parse_int_literal_128(raw)
+                if !parsed.ok || hir_literal_magnitude(parsed) > hir_literal_max(tid, ctx.target) {
+                    hir.diags.error("E0202", node.span, "integer literal out of range for its suffix")
+                }
             }
         }
         let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0)
@@ -768,23 +772,24 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             hir.diags.error("E0920", node.span, "prefix 'try expr' has been removed (KOV-1483); use postfix 'expr?' instead")
             return check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         }
+        // Recognize signed minima before checking the positive magnitude.
+        // Their bit pattern already represents the result of negation.
+        if op == TOK_MINUS && arena.node(node.data1).kind == AST_EXPR_INT {
+            let lit = arena.node(node.data1)
+            let tid = if lit.data1 != 0 { hir_int_suffix_type(arena.str_at(lit.data1 - 1)) }
+                else if expected != HIR_NONE && hir.pool.is_int(expected) { expected } else { HIR_TID_I64 }
+            let raw = arena.str_at(lit.data0)
+            let parsed = hir_parse_int_literal_128(raw)
+            if tid != HIR_NONE && parsed.ok && hir_literal_is_signed_min(hir_literal_magnitude(parsed), tid, ctx.target) {
+                let sym = hir.pool.intern_sym(raw)
+                return (hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0), st)
+            }
+        }
         let is_move_op = str_eq(op_str, "move")
         let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         let in_expr = hir.exprs.index_get(hir_i64(inner))
         if op == TOK_TILDE && !hir.pool.is_int(in_expr.type_id) && !hir.pool.is_error_or_unknown(in_expr.type_id) {
             hir.diags.error("E0202", node.span, "bitwise complement requires an integer operand")
-        }
-        // The magnitude of a signed minimum already has the sign bit set.
-        // Negating that bit pattern at run time would spuriously overflow.
-        if op == TOK_MINUS && in_expr.kind == HIR_EXPR_INT && arena.node(node.data1).kind == AST_EXPR_INT {
-            let ty = in_expr.type_id
-            let magnitude = hir_parse_int_literal(hir.pool.sym_text(in_expr.data0)) ?? 0
-            if (ty == HIR_TID_I8 && magnitude == 128) ||
-               (ty == HIR_TID_I16 && magnitude == 32768) ||
-               (ty == HIR_TID_I32 && magnitude == 2147483648) ||
-               (ty == HIR_TID_I64 && magnitude == -9223372036854775807 - 1) {
-                return (inner, st1)
-            }
         }
         if op == TOK_BANG && in_expr.kind == HIR_EXPR_BOOL {
             return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, 1 - in_expr.data0, 0, 0, 0), st1)
