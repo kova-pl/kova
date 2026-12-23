@@ -1,12 +1,13 @@
 package kova_stage1
 
 import driver_cli
+import driver_stdio
 import host_platform
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.process.{Cmd}
-import std.text.{contains, ends_with, parse_i64, split, split_once, starts_with, trim}
+import std.text.{byte_len, contains, ends_with, parse_i64, split, split_once, starts_with, trim}
 
 pub fn driver_bench_usage() -> String {
     return "Usage: kova bench [file|package] [options]\n" +
@@ -371,6 +372,20 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
     return json.finish() + "\n"
 }
 
+fn bench_write_report(path: String, content: String) -> Result[void, String] {
+    let buffer = buf_new()
+    defer { unsafe { keel_buf_free(buffer) } }
+    buf_push_str(buffer, content)
+    let file = unsafe { fopen(path, "wb") }
+    if file == 0 { return Err("cannot write " + path) }
+    let size = byte_len(content)
+    let written = unsafe { fwrite(keel_buf_data_address(buffer), 1, size, file) }
+    let flushed = unsafe { fflush(file) }
+    let closed = unsafe { fclose(file) }
+    if written != size || flushed != 0 || closed != 0 { return Err("cannot write " + path) }
+    return Ok(void)
+}
+
 fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[bool, String] {
     let base = DomainVec[BenchBase].new()
     defer base.drop()
@@ -395,7 +410,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     let print_json = opts.json && !opts.asm_json
     if print_json || opts.path != "" {
         let report = bench_report(data, opts, rows)
-        if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
+        if opts.path != "" { bench_write_report(opts.path, report)? }
         if print_json && !out(report) { return Ok(false) }
     } else if opts.baseline == "" && opts.symbol == "" {
         for i in 0..rows.len() {

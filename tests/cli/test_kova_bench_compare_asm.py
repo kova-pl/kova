@@ -82,6 +82,21 @@ class BenchTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 2, result.stderr)
 
+    def assert_report_write_fails(self, path):
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0", "--out", path],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"cannot write {path}", result.stderr)
+
+    def test_bench_out_directory(self):
+        self.assert_report_write_fails(self.root)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_bench_out_device_full(self):
+        self.assert_report_write_fails("/dev/full")
+
     def test_bench_out_json(self):
         path = self.root / "report.json"
         text = self.bench("--runs=3", "--warmup=1", "--out", path, "--json")
