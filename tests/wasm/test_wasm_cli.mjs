@@ -55,7 +55,7 @@ function build(compiler, input, output, cwd, extra, env = {}) {
 async function simulationCapabilities(compiler, work) {
   const output = join(work, "sim_caps.wasm")
   build(compiler, join(fixtures, "sim_caps.kova"), output, work,
-    [`--target=${target}`, "--wasm-chunks=single", "--verify-llvm"])
+    [`--target=${target}`, "--wasm-chunks=single", "--wasm-bridge=full", "--verify-llvm"])
   const module = await WebAssembly.compile(await readFile(output))
   const wasi = target === "wasm32-wasip2"
   assert.deepEqual(WebAssembly.Module.imports(module),
@@ -100,7 +100,7 @@ async function standalone(compiler, work, stage1) {
     .replace('"shared collection " + ', '"shared collection " ++ ')
   await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
-  const flags = [`--target=${target}`, "--wasm-chunks=single"]
+  const flags = [`--target=${target}`, "--wasm-chunks=single", "--wasm-bridge=full"]
   build(compiler, source, output, work, flags)
 
   const bytes = await readFile(output)
@@ -167,7 +167,13 @@ async function standaloneBridge(compiler, work) {
   const source = join(work, "pure.kova")
   const output = join(work, "pure.wasm")
   await writeFile(source, "fn main() -> i64 { return 42 }")
-  build(compiler, source, output, work, [`--target=${target}`])
+  const flags = [`--target=${target}`]
+  build(compiler, source, output, work, flags, {KOVA_WASM_BRIDGE: ""})
+  const pure = await readFile(output)
+  assert.deepEqual(WebAssembly.Module.exports(await WebAssembly.compile(pure)).map(e => e.name).sort(),
+    ["keel_fn_main", "memory"])
+  // Reuse the output path to exercise both the no-op and link caches.
+  build(compiler, source, output, work, [...flags, "--wasm-bridge=full"])
   const {instance: {exports}} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(exports.keel_fn_main(), 42n)
   exports.keel_wasm_wake(0)
@@ -176,20 +182,23 @@ async function standaloneBridge(compiler, work) {
   const ptr = exports.keel_wasm_alloc_bytes(size)
   assert.ok(ptr)
   exports.keel_wasm_free_bytes(ptr)
+  build(compiler, source, output, work, [...flags, "--wasm-bridge=none"], {KOVA_WASM_BRIDGE: "full"})
+  assert.deepEqual(await readFile(output), pure)
 }
 
 async function standalonePruning(compiler, work, t) {
   const input = join(work, "pure.kova")
   const targetArg = `--target=${browserTarget}`
   const output = join(work, "min-size.wasm")
-  build(compiler, input, output, work, [targetArg, "-Oz"])
+  build(compiler, input, output, work, [targetArg, "-Oz", "--wasm-bridge=full"])
   const bytes = await readFile(output)
   const gzip = gzipSync(bytes).length
   const module = await WebAssembly.compile(bytes)
   assert.equal(WebAssembly.Module.customSections(module, "name").length, 0)
   const {exports} = await WebAssembly.instantiate(module)
   assert.equal(exports.keel_fn_main(), 42n)
-  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step"])
+  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
+                        "last_trap_kind", "last_trap_message"])
     assert.equal(typeof exports[`keel_wasm_${bridge}`], "function")
   assert.ok(gzip <= 2048, `minimal standalone WASM weighs ${gzip} bytes gzip`)
   const debug = join(work, "min-size-debug.wasm")
@@ -199,7 +208,7 @@ async function standalonePruning(compiler, work, t) {
   build(compiler, input, small, work, [targetArg, "--opt=s"])
   assert.ok(WebAssembly.validate(await readFile(small)))
   const trimmed = join(work, "min-size-no-bridge.wasm")
-  build(compiler, input, trimmed, work, [targetArg, "-Oz", "--wasm-bridge=none"])
+  build(compiler, input, trimmed, work, [targetArg, "-Oz"], {KOVA_WASM_BRIDGE: ""})
   const trimmedBytes = await readFile(trimmed)
   assert.ok(trimmedBytes.length < bytes.length - 512,
     `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)

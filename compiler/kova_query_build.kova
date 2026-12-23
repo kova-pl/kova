@@ -129,6 +129,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    wasm_bridge: bool,
     env: BackendEnvOptions,
 }
 
@@ -1173,6 +1174,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         i += 1
     }
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
+        (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
@@ -1320,6 +1322,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
+    if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
@@ -2593,6 +2596,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
     let output_early = qbuild_resolved_output(plan, if plan.output_specified { driver_output_path(plan) } else { "" })
     let is_wasm_target = str_starts_with(target_triple, "wasm")
+    let bridge = driver_option(plan, "--wasm-bridge") ?? { unsafe { keel_env_get("KOVA_WASM_BRIDGE") } }
+    let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
@@ -2601,7 +2606,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
-        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use, wasm_bridge: wasm_bridge, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         env: plan.session.opts,
@@ -2722,7 +2727,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
         pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
-        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use, wasm_bridge: wasm_bridge, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
         env: plan.session.opts,
@@ -2935,7 +2940,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let roots = host_llvm_default_roots()
     let backend_opts = LilBackendOptions {
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
-        release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
+        wasm_bridge: wasm_bridge, release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
     }
 
