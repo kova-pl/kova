@@ -1038,7 +1038,11 @@ bool PirLowerer::bind_local(FnCtx& fctx, uint32_t name_sym, uint32_t type_id,
     std::string_view n = view_.sym_str(name_sym);
     if (n == "_") return true;
     uint32_t eff_tid = (type_id != CBPIR_NONE) ? type_id : val.type_id;
-    if (types_.is_void(eff_tid)) return true;
+    if (types_.is_void(eff_tid)) {
+        // A named unit binding can be read even though it needs no storage.
+        if (types_.raw_type(eff_tid)) fctx.locals.push_back({name_sym, eff_tid, nullptr, 1});
+        return true;
+    }
     PirPlace slot = alloc_local(fctx, eff_tid, err, llvm::StringRef(n.data(), n.size()));
     if (!slot.ptr) return false;
     PirVal coerced{};
@@ -1336,7 +1340,8 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
             }
         }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
-        if (!ty || ty->isVoidTy()) { out = {}; return true; }
+        if (!ty) return false;
+        if (ty->isVoidTy()) { record_ssa({nullptr, pl.type_id, 0}); return true; }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
         attach_nonnull_if_ref(ld, pl.type_id);
         if (fctx.stack_slots.count(pl.ptr)) attach_stack_md(ld, pl.ptr);

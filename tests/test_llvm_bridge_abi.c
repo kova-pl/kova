@@ -1237,6 +1237,30 @@ static void pir_compile_and_verify(const char *directory, const char *tag,
     keel_llvm_bridge_cgu_destroy(cgu);
 }
 
+static void test_pir_unit_aggregate(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "unit");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+    CHECK(t_void == 0);
+    uint32_t fn = cb_func(&b, "unit", "keel_fn_unit", t_void, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 0, t_void, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
+    cb_extra(&b, 0);
+    cb_extra(&b, 1);
+    cb_block(&b, 0, 2, 1);
+    b.funcs[fn].pod_index = 0;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 2, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit.pir"};
+    pir_compile_and_verify(directory, "unit", blob, sz, &opts, 0,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "ret void");
+    free(blob);
+}
+
 /* Test 1: Arithmetic, loops, switches, and @main wrapper */
 static void test_pir_arith_ctrl_main(const char *directory)
 {
@@ -2270,6 +2294,8 @@ int main(int argc, char **argv)
     test_link_validation();
     phase("test_pir_wire_sizes");
     test_pir_wire_sizes();
+    phase("test_pir_unit_aggregate");
+    test_pir_unit_aggregate(directory);
     phase("test_pir_arith_ctrl_main");
     test_pir_arith_ctrl_main(directory);
     phase("test_pir_structs_sret_closures");
