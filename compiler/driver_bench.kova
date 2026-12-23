@@ -17,25 +17,28 @@ pub fn driver_bench_usage() -> String {
         "  --link-lib LIB --link-search DIR --system-libs -DNAME=VALUE\n" +
         "  --track-alloc=none|native   Audit linked native allocations\n" +
         "  --alloc-audit               Alias for --track-alloc=native\n" +
-        "  --compare BASE.json [--fail-regression PCT]\n" +
+        "  --compare BASE.json, --baseline=PATH [--fail-regression PCT]\n" +
+        "  --pmu                       Request hardware counters\n" +
         "  --asm SYMBOL [--asm-json]\n"
 }
 
 struct BenchOptions {
     target: String, path: String, cpu: String, opt: String, filter: String,
-    symbol: String, asm_json: bool,
+    symbol: String, asm_json: bool, native_alloc: bool, pmu: bool,
     baseline: String, threshold: f64,
     runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
 }
 
 fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
     let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
-        filter: "", symbol: "", asm_json: false, baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
+        filter: "", symbol: "", asm_json: false, native_alloc: false, pmu: false, baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
     let mut i = 2
     while i < argv.len() {
         let arg = argv.index_get(i)
         i += 1
         if arg == "--asm-json" { opts.asm_json = true; continue }
+        if arg == "--alloc-audit" { opts.native_alloc = true; continue }
+        if arg == "--pmu" { opts.pmu = true; continue }
         if arg == "--json" { opts.json = true; continue }
         if arg == "--system-libs" || starts_with(arg, "-D") { forwarded.push(arg); continue }
         if !starts_with(arg, "-") {
@@ -64,7 +67,7 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
             if opts.warmup < 0 { return Err("expected nonnegative warmup") }
         } else if key == "--out" { opts.path = value }
         else if key == "--asm" { opts.symbol = value }
-        else if key == "--compare" { opts.baseline = value }
+        else if key == "--compare" || key == "--baseline" { opts.baseline = value }
         else if key == "--fail-regression" {
             let cursor = JsonCursor.new(value)
             opts.threshold = cursor.read_f64() catch { return Err("invalid regression threshold") }
@@ -73,7 +76,12 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
         }
         else if key == "--cpu" { opts.cpu = value }
         else if key == "--filter" { opts.filter = value }
-        else if key == "--link-lib" || key == "--link-search" { forwarded.push(key + "=" + value) }
+        else if key == "--track-alloc" {
+            if value != "none" && value != "native" { return Err("expected --track-alloc=none|native") }
+            opts.native_alloc = value == "native"
+        }
+        else if key == "--link-search" { forwarded.push("--link-lib=-L" + value) }
+        else if key == "--link-lib" { forwarded.push(key + "=" + value) }
         else if key == "--opt" {
             if starts_with(value, "O") { value = "-" + value }
             if !starts_with(value, "-O") { value = "-O" + value }
@@ -103,6 +111,7 @@ fn bench_capture(move cmd: Cmd, program: String) -> Result[String, String] {
 
 fn bench_build(compiler: String, opts: BenchOptions, bin: String) -> Result[void, String] {
     let mut cmd = Cmd.new(compiler) catch { return Err("cannot start compiler") }
+    cmd.set_env("KOVA_BENCH_BUILD", "1")
     cmd.push_arg("build")
     cmd.push_arg(opts.target)
     cmd.push_arg(opts.opt)
@@ -111,6 +120,20 @@ fn bench_build(compiler: String, opts: BenchOptions, bin: String) -> Result[void
     cmd.push_arg("-o")
     cmd.push_arg(bin)
     for i in 0..opts.forwarded.len() { cmd.push_arg(opts.forwarded.index_get(i)) }
+    if opts.native_alloc {
+        let linux = host_os() == "linux"
+        if !linux && host_os() != "macos" && host_os() != "darwin" {
+            return Err("native allocation tracking requires macOS or Linux")
+        }
+        for name in ["malloc", "calloc", "realloc", "free"] {
+            if linux { cmd.push_arg("--link-lib=--wrap=" + name) }
+            else {
+                cmd.push_arg("--link-lib=-alias")
+                cmd.push_arg("--link-lib=_keel_bench_" + name)
+                cmd.push_arg("--link-lib=_" + name)
+            }
+        }
+    }
     let _ = bench_capture(cmd, compiler)?
     return Ok(void)
 }
@@ -176,11 +199,15 @@ fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bo
     return seen
 }
 
-fn bench_measure(bin: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[void, String] {
+fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[void, String] {
     let mut i = -opts.warmup
     while i < opts.runs {
         let mut cmd = Cmd.new(bin) catch { return Err("cannot start benchmark") }
         if opts.filter != "" { cmd.set_env("KEEL_BENCH_FILTER", opts.filter) }
+        if i >= 0 && (opts.json || opts.path != "" || opts.native_alloc || opts.pmu) {
+            cmd.set_env("KEEL_BENCH_COUNTERS_OUT", counters)
+            if opts.pmu { cmd.set_env("KEEL_BENCH_PMU", "1") }
+        }
         let start = unsafe { keel_monotonic_now_ns() }
         let text = bench_capture(cmd, bin)?
         let elapsed = unsafe { keel_monotonic_now_ns() } - start
@@ -200,13 +227,40 @@ fn bench_median(samples: DomainVec[i64]) -> i64 {
     return low + (high - low) / 2
 }
 
-fn bench_report(opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
+// Some linkers pull the weak native counter hooks into unaudited binaries too.
+fn bench_counters(text: String, native_alloc: bool) -> Result[String, JsonDecodeErr] {
+    let cursor = JsonCursor.new(text)
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    cursor.expect_object_start()?
+    json.begin_object()
+    while let Some(field) = cursor.next_object_field()? {
+        if field == "logical_counters" && !native_alloc {
+            cursor.expect_object_start()?
+            json.begin_field_object(field)
+            while let Some(key) = cursor.next_object_field()? {
+                let value = cursor.read_raw_value()?
+                if !starts_with(key, "native_") { json.field_raw(key, value) }
+            }
+            json.end_object()
+        } else { json.field_raw(field, cursor.read_raw_value()?) }
+    }
+    cursor.expect_eof()?
+    json.end_object()
+    return Ok(json.finish())
+}
+
+fn bench_report(counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
     let mut json = JsonBuilder.new()
     defer json.close()
     json.begin_object()
     json.field_str("schema", "kova.bench.v1")
     json.field_str("target", opts.target)
-    json.field_str("git_sha", bench_git())
+    let sha = bench_git()
+    json.field_str("git_sha", sha)
+    json.field_str("build_id", "kova-bench-v1-" + sha)
+    let data = trim(unsafe { keel_read_file(counters) })
+    if data != "" { json.field_raw("data", bench_counters(data, opts.native_alloc) catch { "{}" }) }
     json.field_str("cpu_model", bench_cpu())
     json.field_str("target_cpu", opts.cpu)
     json.field_i64("runs", opts.runs)
@@ -255,10 +309,12 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
         for i in 0..rows.len() { rows.index_get(i).samples.drop() }
         rows.drop()
     }
-    bench_measure(bin, opts, rows)?
+    let counters = host_path_join(dir, "counters.json")
+    defer { unsafe { keel_remove_file(counters) } }
+    bench_measure(bin, counters, opts, rows)?
     let print_json = opts.json && !opts.asm_json
     if print_json || opts.path != "" {
-        let report = bench_report(opts, rows)
+        let report = bench_report(counters, opts, rows)
         if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
         if print_json { out(report) }
     } else if opts.baseline == "" && opts.symbol == "" {

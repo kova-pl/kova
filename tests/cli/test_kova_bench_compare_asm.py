@@ -64,6 +64,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(report["target"], str(self.pkg))
         self.assertEqual(report["target_cpu"], "native")
         self.assertTrue(report["git_sha"])
+        self.assertEqual(report["build_id"], "kova-bench-v1-" + report["git_sha"])
         self.assertTrue(report["cpu_model"])
         row, = report["benchmarks"]
         for item in (report, row):
@@ -87,6 +88,8 @@ class BenchTests(unittest.TestCase):
         table = self.bench(*args)
         self.assertIn("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict", table)
         self.assertIn("FASTER", table)
+        self.assertIn("FASTER", self.bench(f"--baseline={path}", "--track-alloc=none",
+                                          "--link-search", self.root, "--pmu"))
         row["median_ns"] = 1
         path.write_text(json.dumps({"benchmarks": [row]}))
         self.assertIn("SLOWER", self.bench(*args))
