@@ -195,8 +195,13 @@ fn bench_split_last(text: String, delimiter: String) -> Option[(String, String)]
     return None
 }
 
-fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bool {
-    let mut seen = false
+struct BenchParseResult {
+    saw_any_bench_line: bool, matched_count: i64,
+}
+
+fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> BenchParseResult {
+    let mut saw_any_bench_line = false
+    let mut matched_count: i64 = 0
     let mut lines = split(text, "\n")
     while let Some(part) = lines.next() {
         lines = part.rest
@@ -212,12 +217,13 @@ fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bo
         let Some(iters) = parse_i64(named.1) else { continue }
         let Some(ns) = parse_i64(count.1) else { continue }
         if ns < 0 || iters <= 0 { continue }
+        saw_any_bench_line = true
         if filter != "" && !contains(name, filter) { continue }
-        seen = true
+        matched_count += 1
         let per_op = builtin.lossy_to[f64](ns) / builtin.lossy_to[f64](iters)
         bench_record(rows, name, per_op)
     }
-    return seen
+    return BenchParseResult { saw_any_bench_line: saw_any_bench_line, matched_count: matched_count }
 }
 
 fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[String, String] {
@@ -242,9 +248,15 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
                 return Err("invalid benchmark counters: " + counters)
             }
         }
-        if i >= 0 && !bench_parse(text, opts.filter, rows) {
-            if opts.filter != "" { return Err("no benchmarks matched filter: " + opts.filter) }
-            bench_record(rows, host_path_basename(unsafe { keel_rt_host_realpath(opts.target) }), builtin.lossy_to[f64](elapsed))
+        if i >= 0 {
+            let parsed = bench_parse(text, opts.filter, rows)
+            if parsed.saw_any_bench_line && parsed.matched_count == 0 {
+                return Err("no benchmarks matched filter: " + opts.filter)
+            }
+            if !parsed.saw_any_bench_line {
+                let name = host_path_basename(unsafe { keel_rt_host_realpath(opts.target) })
+                bench_record(rows, name, builtin.lossy_to[f64](elapsed))
+            }
         }
         i += 1
     }
