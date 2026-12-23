@@ -234,6 +234,9 @@ struct DagPkgFrontendOutput {
     frontend_start_ns: i64,
     frontend_done_ns: i64,
     rechecked_fns: i64,
+    has_cached_identity: bool,
+    cached_decl_index_digest: u64,
+    cached_body_hashes: BodyHashMap,
 }
 
 struct DagPkgBackendOutput {
@@ -549,6 +552,9 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
     fe_out.new_hir_digest = sidecar.hir_digest
     fe_out.has_new_deps = true
     fe_out.new_deps = deps
+    fe_out.has_cached_identity = true
+    fe_out.cached_decl_index_digest = sidecar.decl_index_digest
+    fe_out.cached_body_hashes = sidecar.body_hashes
     fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
 
     be_out.has_new_artifact = true
@@ -1473,6 +1479,9 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 frontend_start_ns: 0,
                 frontend_done_ns: 0,
                 rechecked_fns: 0,
+                has_cached_identity: false,
+                cached_decl_index_digest: 0,
+                cached_body_hashes: BodyHashMap.empty(),
             })
             ptr_store[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0, DagPkgBackendOutput {
                 has_new_artifact: false,
@@ -1597,6 +1606,13 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                     cgus_to_commit,
                     deps_to_commit,
                 )
+                if fe_out.has_cached_identity {
+                    query_set_pkg_identity(
+                        db, rec.pkg_id,
+                        DeclIndex { digest: fe_out.cached_decl_index_digest, source_digest: 0 },
+                        fe_out.cached_body_hashes,
+                    )
+                }
             } else {
                 db.mark_pkg_verified_green(rec.pkg_id)
             }
@@ -1650,7 +1666,9 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             )
         }
 
-        query_commit_pkg_identity(db, rec.pkg_id)
+        if !fe_out.has_cached_identity {
+            query_commit_pkg_identity(db, rec.pkg_id)
+        }
 
         pkg_reports.push(DagPkgReport {
             pkg_id: rec.pkg_id,
