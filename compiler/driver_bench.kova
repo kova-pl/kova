@@ -263,6 +263,10 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             let snapshot = trim(unsafe { keel_read_file(counters) })
             unsafe { keel_remove_file(counters) }
             if snapshot == "" { return Err("missing or empty benchmark counters: " + counters) }
+            let complete = bench_snapshot_complete(snapshot, opts.pmu) catch {
+                return Err("invalid benchmark counters: " + counters)
+            }
+            if !complete { return Err("incomplete counter snapshot: missing required section") }
             data = bench_counters(data, snapshot, opts.native_alloc, "") catch {
                 return Err("invalid benchmark counters: " + counters)
             }
@@ -309,6 +313,21 @@ struct BenchCounter {
 }
 
 // Merge objects by key, summing totals, retaining peaks and replacing final gauges.
+// Validate this run independently so earlier runs cannot supply missing sections.
+fn bench_snapshot_complete(snapshot: String, require_pmu: bool) -> Result[bool, JsonDecodeErr] {
+    let cursor = JsonCursor.new(snapshot)
+    cursor.expect_object_start()?
+    let mut logical = false
+    let mut pmu = false
+    while let Some(key) = cursor.next_object_field()? {
+        let value = cursor.read_raw_value()?
+        if key == "logical_counters" { logical = starts_with(value, "{") }
+        if key == "pmu" { pmu = starts_with(value, "{") }
+    }
+    cursor.expect_eof()?
+    return Ok(logical && (!require_pmu || pmu))
+}
+
 fn bench_counters(previous: String, snapshot: String, native_alloc: bool, section: String) -> Result[String, JsonDecodeErr] {
     let mut fields = DomainVec[BenchCounter].new()
     defer fields.drop()

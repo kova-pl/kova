@@ -196,10 +196,9 @@ fn main() -> i64 {
         self.assertEqual(multi["logical_counters"]["heap_alloc_total"], 3 * allocations)
         self.assertIn(multi["pmu"]["status"], ("ok", "unavailable", "incomplete"))
 
-    def test_final_gauges_use_last_snapshot(self):
+    def write_counter_fixture(self, first, last):
         marker = self.root / "ran"
-        last = {"heap_live_bytes_final": 32, "heap_live_handles_final": 2, "cold_err_live_final": 1}
-        first = {key: 3 * value for key, value in last.items()}
+        marker.unlink(missing_ok=True)
         self.main.write_text(f"""package workload
 import std.fs.{{read_to_string, write_string}}
 import std.process.{{env_get}}
@@ -211,9 +210,9 @@ fn main() -> i64 {{
     let previous = read_to_string(marker) catch {{ "" }}
     write_string(marker, "ran") catch {{ return 1 }}
     let snapshot = if previous == "" {{
-        {json.dumps(json.dumps({"logical_counters": first}))}
+        {json.dumps(json.dumps(first))}
     }} else {{
-        {json.dumps(json.dumps({"logical_counters": last}))}
+        {json.dumps(json.dumps(last))}
     }}
     write_string(path, snapshot) catch {{ return 1 }}
     // Skip the runtime exit hook that would overwrite the fixture.
@@ -221,6 +220,24 @@ fn main() -> i64 {{
     return 1
 }}
 """)
+
+    def test_missing_counter_section_on_second_run(self):
+        first = {"logical_counters": {}, "pmu": {"status": "ok"}}
+        for missing in first:
+            with self.subTest(missing=missing):
+                self.write_counter_fixture(first, {k: v for k, v in first.items() if k != missing})
+                args = ["--pmu"] if missing == "pmu" else []
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--runs=2", "--warmup=0", "--json", *args],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("incomplete counter snapshot: missing required section", result.stderr)
+
+    def test_final_gauges_use_last_snapshot(self):
+        last = {"heap_live_bytes_final": 32, "heap_live_handles_final": 2, "cold_err_live_final": 1}
+        first = {key: 3 * value for key, value in last.items()}
+        self.write_counter_fixture({"logical_counters": first}, {"logical_counters": last})
         data = json.loads(self.bench("--runs=2", "--warmup=0", "--json"))["data"]
         self.assertEqual(data["logical_counters"], last)
 
