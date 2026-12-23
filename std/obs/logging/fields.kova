@@ -29,7 +29,7 @@ pub struct LogFieldView {
 pub struct LogFields {
     inline: [8]InlineField,
     count: i64,
-    spill: Option[HashMap[String, LogValue]],
+    spill: HashMap[String, LogValue],
     spill_count_address: i64,
 }
 
@@ -43,7 +43,7 @@ impl LogFields {
                 occupied: false,
             }; 8],
             count: 0,
-            spill: None,
+            spill: HashMap[String, LogValue].new(),
             spill_count_address: 0,
         }
     }
@@ -73,17 +73,11 @@ impl LogFields {
 
     @no_alloc
     pub fn has_spilled(self) -> bool {
-        return match self.spill {
-            Some(_) => true,
-            None => false,
-        }
+        return self.spill_count_address != 0
     }
 
     pub fn spill_len(self) -> i64 {
-        return match self.spill {
-            Some(map) => map.len(),
-            None => 0,
-        }
+        return self.spill.len()
     }
 
     // Inline insertion and overrides never allocate. The caller uses `set`
@@ -120,11 +114,10 @@ impl LogFields {
         if !self.has_spilled() && !self.promote() {
             return false
         }
-        let Some(mut map) = self.spill else { return false }
-        let inserted = !map.contains(key)
-        map.insert(key, value)
+        let inserted = !self.spill.contains(key)
+        self.spill.insert(key, value)
         if inserted {
-            self.count = map.len()
+            self.count = self.spill.len()
             unsafe { ptr_store[i64](self.spill_count_address, 0, self.count) }
         }
         return true
@@ -159,17 +152,17 @@ impl LogFields {
             return false
         }
         unsafe { ptr_store[i64](spill_count_address, 0, self.count) }
-        self.spill = Some(map)
+        self.spill = move map
         self.spill_count_address = spill_count_address
         return true
     }
 
     pub fn get(self, key: String) -> Option[LogValue] {
-        if let Some(map) = self.spill {
-            if !map.contains(key) {
+        if self.has_spilled() {
+            if !self.spill.contains(key) {
                 return None
             }
-            return Some(map.index_get(key))
+            return Some(self.spill.index_get(key))
         }
         let mut index = 0
         while index < self.count {
@@ -187,11 +180,11 @@ impl LogFields {
         if position < 0 {
             return None
         }
-        if let Some(map) = self.spill {
-            if position >= map.len() {
+        if self.has_spilled() {
+            if position >= self.spill.len() {
                 return None
             }
-            let entry = map.iter_get(position)
+            let entry = self.spill.iter_get(position)
             return Some(LogFieldView { key: entry.key, value: entry.value })
         }
         if position >= self.count {
@@ -221,9 +214,7 @@ impl Drop for LogFields {
     // Destroy the owning handle once, after all copies and borrowed views.
     fn drop(move self) -> void {
         let LogFields { spill: move spill, spill_count_address: spill_count_address, .. } = move self
-        if let Some(move map) = spill {
-            map.drop()
-        }
+        spill.drop()
         if spill_count_address != 0 {
             __free_state(spill_count_address)
         }
