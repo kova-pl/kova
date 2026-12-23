@@ -187,7 +187,15 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           CheckedIndex& out,
                           std::string& err) {
     if (!idx.v || !idx.v->getType()->isIntegerTy()) {
-        err = "cbpir: index operand must be an integer";
+        std::string idx_type;
+        if (idx.v) {
+            llvm::raw_string_ostream os(idx_type);
+            idx.v->getType()->print(os);
+        } else {
+            idx_type = "<null>";
+        }
+        err = "cbpir: index operand must be an integer (type_id=" + std::to_string(idx.type_id) +
+              ", llvm_type=" + idx_type + ")";
         return false;
     }
     if (!len || !len->getType()->isIntegerTy()) {
