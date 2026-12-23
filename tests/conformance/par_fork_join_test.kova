@@ -1,3 +1,4 @@
+import std.err.{isolate}
 import std.par
 import std.par.{ParExecutor}
 import std.par.pool.{ParPool}
@@ -84,6 +85,72 @@ fn sample() -> i64 {
         9
     })
     return a + b
+}
+
+fn fail_branch() -> i64 {
+    assert_msg(false, "branch failure")
+    return 0
+}
+
+@test("left trap waits for stolen work before recovery inside a live pool")
+fn left_trap() {
+    ParExecutor.thread_pool(2).with[void](|| {
+        let mut phase = AtomicUsize.new(0)
+        let p = unsafe { builtin.stack_addr(phase) }
+        let result = isolate[void](|| {
+            let _ = par.join[i64, i64](|| {
+                while unsafe { (*p).load(.Acquire) } == 0 {}
+                unsafe { (*p).store(2, .Release) }
+                fail_branch()
+            }, || {
+                unsafe { (*p).store(1, .Release) }
+                while unsafe { (*p).load(.Acquire) } != 2 {}
+                let value = compute(7)
+                unsafe { (*p).store(3, .Release) }
+                builtin.bitcast[i64](value)
+            })
+        })
+        assert_msg(result.is_err(), "left trap lost")
+        assert_msg(phase.load(.Acquire) == 3, "unfinished right")
+    })
+}
+
+@test("a stolen right trap reaches the caller and the worker remains available")
+fn stolen_trap() {
+    ParExecutor.thread_pool(2).with[void](|| {
+        let mut started = AtomicBool.new(false)
+        let p = unsafe { builtin.stack_addr(started) }
+        let result = isolate[void](|| {
+            let _ = par.join[i64, i64](|| {
+                while !unsafe { (*p).load(.Acquire) } {}
+                1
+            }, || {
+                unsafe { (*p).store(true, .Release) }
+                fail_branch()
+            })
+        })
+        assert_msg(result.is_err(), "stolen trap lost")
+        assert(sample() == 17)
+    })
+}
+
+@test("trap recovery restores nested and implicit executor bindings")
+fn restored_binding() {
+    let expected = par.with_deterministic[u64](42, || { trace(false) })
+    let actual = par.with_deterministic[u64](42, || {
+        // One worker keeps trace race-free even if restoration regresses.
+        let result = isolate[i64](|| { ParExecutor.thread_pool(1).with(fail_branch) })
+        assert_msg(result.is_err(), "nested trap lost")
+        let serial = isolate[i64](|| { ParExecutor.deterministic(7).with(fail_branch) })
+        assert(serial.is_err())
+        trace(false)
+    })
+    assert_msg(actual == expected, "binding not restored")
+    let failed = isolate[void](|| {
+        let _ = par.join[i64, i64](|| { 1 }, fail_branch)
+    })
+    assert_msg(failed.is_err(), "implicit trap lost")
+    assert(sum() == 4950)
 }
 
 @test("borrowed branches")
