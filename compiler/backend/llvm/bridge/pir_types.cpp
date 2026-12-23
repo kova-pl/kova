@@ -153,6 +153,8 @@ bool PirTypeCache::is_nullable_opt(uint32_t type_id) const noexcept {
     return inner && (inner->kind == cbpir::CBPIR_TY_REF || inner->kind == cbpir::CBPIR_TY_DYN);
 }
 
+bool PirTypeCache::is_niche_opt(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t && t->kind == cbpir::CBPIR_TY_OPT && t->tag_bits >= 1u && t->tag_bits <= 5u; }
+
 bool PirTypeCache::is_aggregate_for_sret(uint32_t type_id) const noexcept {
     const auto* t = raw_type(type_id);
     if (!t) return false;
@@ -160,9 +162,16 @@ bool PirTypeCache::is_aggregate_for_sret(uint32_t type_id) const noexcept {
     case cbpir::CBPIR_TY_STRUCT:
     case cbpir::CBPIR_TY_ARRAY:
     case cbpir::CBPIR_TY_ENUM:
-    case cbpir::CBPIR_TY_OPT:
     case cbpir::CBPIR_TY_RES:
         return true;
+    case cbpir::CBPIR_TY_OPT: {
+        if (is_nullable_opt(type_id)) return false;
+        if (is_niche_opt(type_id)) {
+            const auto* inner = raw_type(t->first);
+            return inner && inner->kind == cbpir::CBPIR_TY_STRUCT;
+        }
+        return true;
+    }
     default:
         return false;
     }
@@ -524,7 +533,16 @@ llvm::Type* PirTypeCache::get_type(uint32_t type_id, std::string& err) {
         break;
     }
     case cbpir::CBPIR_TY_OPT: {
-        if (is_nullable_opt(type_id)) {
+        if (is_niche_opt(type_id)) {
+            const auto* inner = raw_type(t.first);
+            if (inner && inner->kind == cbpir::CBPIR_TY_BOOL) {
+                result = llvm::Type::getInt8Ty(ctx_);
+            } else if (inner && inner->kind == cbpir::CBPIR_TY_ENUM) {
+                result = get_enum_tag_type(*inner);
+            } else {
+                result = get_type(t.first, err);
+            }
+        } else if (is_nullable_opt(type_id)) {
             result = get_type(t.first, err);
         } else {
             llvm::Type* payload = get_option_payload_type(t.first, err);
@@ -671,7 +689,9 @@ bool PirTypeCache::get_layout(uint32_t type_id, PirTypeLayout& out, std::string&
         break;
     }
     case cbpir::CBPIR_TY_OPT: {
-        if (is_nullable_opt(type_id)) {
+        if (is_niche_opt(type_id)) {
+            if (!get_layout(t.first, res, err, depth + 1u)) return false;
+        } else if (is_nullable_opt(type_id)) {
             if (!get_layout(t.first, res, err, depth + 1u)) return false;
         } else {
             PirTypeLayout p{};

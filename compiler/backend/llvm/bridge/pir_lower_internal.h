@@ -99,6 +99,7 @@ public:
     bool is_float(uint32_t type_id) const noexcept;
     bool is_text(uint32_t type_id) const noexcept;
     bool is_nullable_opt(uint32_t type_id) const noexcept;
+    bool is_niche_opt(uint32_t type_id) const noexcept;
     bool is_void(uint32_t type_id) const noexcept;
     bool is_aggregate_for_sret(uint32_t type_id) const noexcept;
 
@@ -112,6 +113,8 @@ public:
     const cbpir::CbpirType* raw_type(uint32_t type_id) const noexcept {
         return type_id < view_.type_count ? &view_.types[type_id] : nullptr;
     }
+    const cbpir::CbpirView& view() const noexcept { return view_; }
+    std::string_view type_name(uint32_t type_id) const noexcept { const auto* t = raw_type(type_id); return t ? view_.sym_str(t->name_sym) : std::string_view{}; }
 
 private:
     llvm::Type* get_option_payload_type(uint32_t inner_id, std::string& err);
@@ -136,6 +139,8 @@ private:
     std::vector<PirTypeLayout> layout_cache_;
     std::unordered_map<uint32_t, PirStructLayoutInfo> struct_info_;
 };
+
+llvm::Value* niche_is_none(llvm::IRBuilder<>&, PirTypeCache&, uint32_t, llvm::Value*, std::string&); llvm::Value* niche_payload(llvm::IRBuilder<>&, PirTypeCache&, uint32_t, llvm::Value*, std::string&);
 
 class PirDwarfBuilder {
 public:

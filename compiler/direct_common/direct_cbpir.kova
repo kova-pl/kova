@@ -4,7 +4,7 @@
 package stage1.direct_common.direct_cbpir
 
 import stage1.direct_common.direct_types.{
-    DirectAbi, DirectError, align_up, i64_to_u32, str_ends_with_ascii, u32_to_i64,
+    DirectAbi, DirectError, align_up, i64_to_u32, str_ends_with_ascii, str_starts_with_ascii, u32_to_i64,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
@@ -16,7 +16,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_MEM, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES,
     CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_UNKNOWN,
-    CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_VERSION, CBPIR_XTAG_BINDING,
+    CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
+    CBPIR_VERSION, CBPIR_XTAG_BINDING,
     CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirPod,
     CbpirType, CbpirVariant,
 }
@@ -523,6 +524,42 @@ impl CbpirCursor {
         return inner.kind == CBPIR_TY_REF || inner.kind == CBPIR_TY_DYN
     }
 
+    pub fn niche_opt(self, tid: u32) -> bool {
+        let t = self.type_row(tid) catch { return false }
+        return t.kind == CBPIR_TY_OPT && t.tag_bits >= 1 && t.tag_bits <= 5
+    }
+
+    pub fn niche_probe(self, tid: u32) -> Result[Option[(i64, i64, i64)], DirectError] {
+        return self.niche_probe_depth(tid, 0, 0)
+    }
+
+    fn niche_probe_depth(self, tid: u32, base: i64, depth: i64) -> Result[Option[(i64, i64, i64)], DirectError] {
+        if depth > 64 { return Ok(None) }
+        let t = self.type_row(tid)?
+        if (t.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | 0x40)) != 0 { return Ok(None) }
+        if t.kind == CBPIR_TY_BOOL {
+            if depth > 0 { return Ok(None) }
+            return Ok(Some((base, 1, 2)))
+        }
+        if t.kind == CBPIR_TY_CHAR { return Ok(Some((base, 4, 0x110000))) }
+        if t.kind == CBPIR_TY_ENUM && t.extra_len > 0 && t.extra_len < 256 { return Ok(Some((base, enum_tag_size(t.tag_bits), u32_to_i64(t.extra_len)))) }
+        if t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT { return Ok(Some((base, 8, 0))) }
+        if t.kind != CBPIR_TY_STRUCT { return Ok(None) }
+        let name = self.sym_str(t.name_sym)?
+        for i in 0..u32_to_i64(t.extra_len) {
+            let field = self.struct_field_by_index_or_name(tid, i64_to_u32(i), CBPIR_NONE)?
+            let selected = (str_starts_with_ascii(name, "ScopeRef") && i == 1) ||
+                ((str_starts_with_ascii(name, "NonZeroU32") || str_starts_with_ascii(name, "NonZeroU64") || str_starts_with_ascii(name, "NonNull")) && i == 0)
+            let ft = self.type_row(field.type_id)?
+            let zero_carrier = ft.kind == CBPIR_TY_U32 || ft.kind == CBPIR_TY_U64 ||
+                ft.kind == CBPIR_TY_PTR || ft.kind == CBPIR_TY_PTR_MUT
+            if selected && zero_carrier { return Ok(Some((base + field.offset, field.size, 0))) }
+            if selected { return Ok(None) }
+            if let Some(found) = self.niche_probe_depth(field.type_id, base + field.offset, depth + 1)? { return Ok(Some(found)) }
+        }
+        return Ok(None)
+    }
+
     pub fn type_layout_for_abi(self, type_id: u32, abi: DirectAbi) -> Result[DirectTypeLayout, DirectError] {
         return self.type_layout_depth(type_id, 0, direct_data_layout_for_abi(abi))
     }
@@ -544,7 +581,7 @@ impl CbpirCursor {
     pub fn sum_offset_for_abi(self, tid: u32, error_side: bool, abi: DirectAbi) -> Result[i64, DirectError] {
         let dl = direct_data_layout_for_abi(abi)
         let t = self.type_row(tid)?
-        if self.nullable_opt(tid) { return Ok(0) }
+        if self.nullable_opt(tid) || self.niche_opt(tid) { return Ok(0) }
         let ok = self.payload_layout_for_abi(t.first, 0, dl)?
         if !error_side { return Ok(ok.align) }
         let e = self.payload_layout_for_abi(t.second, 0, dl)?
@@ -717,7 +754,7 @@ impl CbpirCursor {
         }
         if k == CBPIR_TY_OPT || k == CBPIR_TY_RES {
             let ok = self.payload_layout_for_abi(t.first, depth + 1, dl)?
-            if self.nullable_opt(type_id) { return Ok(ok) }
+            if self.nullable_opt(type_id) || self.niche_opt(type_id) { return Ok(ok) }
             let end = ok.align + ok.size
             if k == CBPIR_TY_OPT { return Ok(aggregate_layout(end, ok.align)) }
             let e = self.payload_layout_for_abi(t.second, depth + 1, dl)?

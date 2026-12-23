@@ -203,10 +203,8 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
         return true;
     }
     llvm::Type* src_ty = src.v->getType();
-    const bool src_uns = types_.is_unsigned(src.type_id);
-    const bool dst_uns = types_.is_unsigned(dst_tid);
-    const auto* src_t = types_.raw_type(src.type_id);
-    const auto* dst_t = types_.raw_type(dst_tid);
+    const auto* src_t = types_.raw_type(src.type_id); const auto* dst_t = types_.raw_type(dst_tid);
+    const bool src_uns = types_.is_unsigned(src.type_id) || (src_t && src_t->kind == CBPIR_TY_OPT && types_.is_niche_opt(src.type_id)); const bool dst_uns = types_.is_unsigned(dst_tid) || (dst_t && dst_t->kind == CBPIR_TY_OPT && types_.is_niche_opt(dst_tid));
 
     // Unicode scalar check for char casts (must run before the same-LLVM-type
     // shortcut because i32/u32 and char share LLVM i32).
@@ -417,6 +415,17 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
         return true;
     }
     if (const auto* t = types_.raw_type(a.type_id); t && t->kind == CBPIR_TY_OPT) {
+        if (types_.is_niche_opt(a.type_id)) {
+            const auto* inner = types_.raw_type(t->first);
+            if (inner && (inner->kind == CBPIR_TY_BOOL || inner->kind == CBPIR_TY_CHAR ||
+                          inner->kind == CBPIR_TY_ENUM)) {
+                out = {builder_.CreateICmpEQ(a.v, b.v), CBPIR_NONE, 0};
+                return true;
+            }
+            PirVal pa{a.v, t->first, 0};
+            PirVal pb{b.v, t->first, 0};
+            return emit_equal(fctx, pa, pb, out, err);
+        }
         auto* st_ty = llvm::dyn_cast<llvm::StructType>(a.v->getType());
         if (!st_ty) {
             out = {builder_.CreateICmpEQ(a.v, b.v), CBPIR_NONE, 0};
@@ -511,8 +520,8 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
     }
     if (const auto* t = types_.raw_type(a.type_id);
         t && (t->kind == CBPIR_TY_ENUM || t->kind == CBPIR_TY_ERRUNION)) {
-        auto* t0 = builder_.CreateExtractValue(a.v, {0u});
-        auto* t1 = builder_.CreateExtractValue(b.v, {0u});
+        auto* t0 = a.v->getType()->isStructTy() ? builder_.CreateExtractValue(a.v, {0u}) : a.v;
+        auto* t1 = b.v->getType()->isStructTy() ? builder_.CreateExtractValue(b.v, {0u}) : b.v;
         auto* tag_eq = builder_.CreateICmpEQ(t0, t1);
         const bool is_errunion = (t->kind == CBPIR_TY_ERRUNION);
         bool has_payload = false;
@@ -1189,7 +1198,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             (i < cf.params_len && (view_.fields[cf.params_start + i].flags & CBPIR_FIELDF_SCOPED_MUT) != 0u);
         if (param_is_mut) {
             PirPlace pl{};
-            if (eval_place(fctx, arg_id, pl, err)) {
+            if (eval_place(fctx, arg_id, pl, err)) { if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
                 const auto* pt = types_.raw_type(pl.type_id);
                 const auto* exp_t = (i < cf.params_len)
                     ? types_.raw_type(view_.fields[cf.params_start + i].type_id) : nullptr;
@@ -1203,9 +1212,9 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
                 }
                 continue;
             }
-            err.clear();
-            PirVal v{};
+            err.clear(); PirVal v{};
             if (!eval_val(fctx, arg_id, v, err)) return false;
+            if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
             if (v.v->getType()->isPointerTy()) {
                 call_args.push_back(v.v);
             } else {
@@ -1633,7 +1642,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
 
     case CBPIR_OP_DEREF: {
         PirPlace pl{};
-        if (!eval_place(fctx, inst_local, pl, err)) return false;
+        if (!eval_place(fctx, inst_local, pl, err)) return false; if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty || ty->isVoidTy()) { out = {}; return true; }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));

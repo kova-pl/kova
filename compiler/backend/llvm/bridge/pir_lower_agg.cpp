@@ -1,5 +1,4 @@
 #include "pir_lower_internal.h"
-
 #include <llvm/ADT/APInt.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
@@ -14,7 +13,6 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
-
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -26,16 +24,134 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
 namespace keel::pir {
-
 using namespace keel::cbpir;
-
+llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
+    const auto* t = types.raw_type(type_id);
+    if (!t) return nullptr;
+    if (t->kind == CBPIR_TY_BOOL) { if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); } if (t->kind == CBPIR_TY_CHAR) { if (value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) value = builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u)); }
+    if (t->kind == CBPIR_TY_ENUM) {
+        if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u}); auto* tag_ty = types.get_enum_tag_type(*t); if (value->getType() != tag_ty) value = builder.CreateIntCast(value, tag_ty, false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(tag_ty, t->extra_len));
+    }
+    if (t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT) return builder.CreateICmpEQ(value, llvm::ConstantPointerNull::get(types.ptr_type()));
+    const auto* fields = (t->kind == CBPIR_TY_STRUCT) ? types.get_struct_fields(type_id, err) : nullptr; if (!fields) return nullptr;
+    const auto name = types.type_name(type_id);
+    for (size_t i = 0; i < fields->fields.size(); ++i) {
+        const auto& field = fields->fields[i]; const auto* ft = types.raw_type(field.type_id);
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
+            ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 || ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        const bool selected = named_field && zero_carrier;
+        const bool child = ft && (ft->kind == CBPIR_TY_BOOL || ft->kind == CBPIR_TY_CHAR || ft->kind == CBPIR_TY_ENUM || ft->kind == CBPIR_TY_STRUCT);
+        if (named_field ? !zero_carrier : !child) continue;
+        llvm::SmallVector<unsigned, 2> path; if (field.custom_layout) path.push_back(0u); path.push_back(field.phys_index);
+        auto* fv = builder.CreateExtractValue(value, path);
+        if (selected) return fv->getType()->isPointerTy()
+            ? builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(types.ptr_type()))
+            : builder.CreateICmpEQ(fv, llvm::ConstantInt::get(fv->getType(), 0u));
+        if (llvm::Value* res = niche_is_none(builder, types, field.type_id, fv, err)) return res;
+    }
+    return nullptr;
+}
+llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
+                           llvm::Value* value, std::string& err) {
+    const auto* inner = types.raw_type(inner_id);
+    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 1u) return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext())); if (inner && inner->kind == CBPIR_TY_CHAR && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) return builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false);
+    if (inner && inner->kind == CBPIR_TY_ENUM && value->getType()->isIntegerTy()) {
+        auto* et = types.get_type(inner_id, err); if (!et) return nullptr; auto* tag_ty = types.get_enum_tag_type(*inner); if (value->getType() != tag_ty) value = builder.CreateIntCast(value, tag_ty, false);
+        return builder.CreateInsertValue(llvm::Constant::getNullValue(et), value, {0u});
+    }
+    return value;
+}
 namespace {
-
-// Direct field lowering bypasses the extractvalue/insertvalue rewrites.
-// Include every enclosing GEP: two packed offsets of one byte can together
-// reach a two-byte-aligned address in an aligned stack allocation.
+llvm::Value* fail_null(std::string& err, std::string_view op, uint32_t type_id) {
+    if (err.empty()) err = "cbpir: " + std::string(op) + " failed for type_id=" + std::to_string(type_id);
+    return nullptr;
+}
+bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
+    if (depth > 64u) return false;
+    const auto* t = types.raw_type(type_id);
+    if (!t || (t->flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) != 0u) return false;
+    if (t->kind == CBPIR_TY_BOOL) return depth == 0u;
+    if (t->kind == CBPIR_TY_CHAR) return true;
+    if (t->kind == CBPIR_TY_ENUM) return t->extra_len > 0u && t->extra_len < 256u;
+    if (t->kind != CBPIR_TY_STRUCT) return false;
+    const auto fields = types.get_struct_fields(type_id, err);
+    if (!fields) return false;
+    const auto name = types.type_name(type_id);
+    for (size_t i = 0; i < fields->fields.size(); ++i) {
+        const auto& field = fields->fields[i];
+        const auto* ft = types.raw_type(field.type_id);
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) || ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 || ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        if ((named_field && zero_carrier) || (!named_field && has_type_niche(types, field.type_id, err, depth + 1u))) return true;
+    }
+    return false;
+}
+llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id,
+                             std::string& err, unsigned depth = 0u, bool option_storage = true) {
+    if (depth > 64u) {
+        llvm::Type* ty = types.get_type(type_id, err);
+        return ty ? llvm::Constant::getNullValue(ty) : nullptr;
+    }
+    const auto* t = types.raw_type(type_id);
+    if (!t) return nullptr;
+    if (t->kind == CBPIR_TY_BOOL) return llvm::ConstantInt::get(llvm::Type::getInt8Ty(builder.getContext()), 2u);
+    if (t->kind == CBPIR_TY_CHAR) return llvm::ConstantInt::get(llvm::Type::getInt32Ty(builder.getContext()), 0x110000u);
+    if (t->kind == CBPIR_TY_ENUM && t->extra_len > 0u && t->extra_len < 256u) {
+        auto* tag = llvm::ConstantInt::get(types.get_enum_tag_type(*t), t->extra_len);
+        if (option_storage) return tag;
+        auto* enum_ty = types.get_type(type_id, err);
+        return enum_ty ? builder.CreateInsertValue(llvm::Constant::getNullValue(enum_ty), tag, {0u}) : nullptr;
+    }
+    if (t->kind != CBPIR_TY_STRUCT) return llvm::Constant::getNullValue(types.get_type(type_id, err));
+    const auto* fields = types.get_struct_fields(type_id, err);
+    if (!fields) return nullptr;
+    llvm::Value* value = llvm::Constant::getNullValue(types.get_type(type_id, err));
+    const auto name = types.type_name(type_id);
+    for (size_t i = 0; i < fields->fields.size(); ++i) {
+        const auto& field = fields->fields[i];
+        const auto* ft = types.raw_type(field.type_id);
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) || ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
+        const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 || ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
+        const bool selected = named_field && zero_carrier;
+        if (!selected && !named_field && !has_type_niche(types, field.type_id, err, depth + 1u)) continue;
+        llvm::Value* child = selected && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
+                                 ? llvm::ConstantPointerNull::get(types.ptr_type())
+                                 : make_niche_none(builder, types, field.type_id, err, depth + 1u, false);
+        if (!child) return nullptr;
+        llvm::SmallVector<unsigned, 2> path;
+        if (field.custom_layout) path.push_back(0u);
+        path.push_back(field.phys_index);
+        return builder.CreateInsertValue(value, child, path);
+    }
+    return nullptr;
+}
+llvm::Value* make_default_value(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
+    auto* ty = types.get_type(type_id, err);
+    if (depth > 64u) return ty ? llvm::Constant::getNullValue(ty) : nullptr;
+    const auto* t = types.raw_type(type_id);
+    if (!t || types.is_void(type_id)) return nullptr;
+    if (!ty) return nullptr;
+    if (t->kind == CBPIR_TY_OPT && types.is_niche_opt(type_id)) return make_niche_none(builder, types, t->first, err, depth + 1u);
+    llvm::Value* value = llvm::Constant::getNullValue(ty);
+    if (t->kind == CBPIR_TY_STRUCT) {
+        const auto* fields = types.get_struct_fields(type_id, err);
+        if (!fields) return nullptr;
+        for (const auto& field : fields->fields) {
+            if (types.is_void(field.type_id)) continue;
+            auto* child = make_default_value(builder, types, field.type_id, err, depth + 1u);
+            if (!child) return fail_null(err, "make_default_value", field.type_id);
+            value = builder.CreateInsertValue(value, child, field.custom_layout ? llvm::ArrayRef<unsigned>{0u, field.phys_index} : llvm::ArrayRef<unsigned>{field.phys_index});
+        }
+    } else if (t->kind == CBPIR_TY_ARRAY && t->second < types.view().const_count) {
+        const uint64_t len = types.view().consts[t->second].bits_or_off;
+        if (!types.is_void(t->first)) for (uint64_t i = 0; i < len; ++i)
+            if (auto* child = make_default_value(builder, types, t->first, err, depth + 1u))
+                value = builder.CreateInsertValue(value, child, {static_cast<unsigned>(i)});
+    }
+    return value;
+}
 llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
                                llvm::Type* field, uint64_t declared) {
     llvm::APInt offset(dl.getIndexTypeSizeInBits(ptr->getType()), 0);
@@ -46,18 +162,15 @@ llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
     }
     return llvm::Align(std::max<uint64_t>(1, declared));
 }
-
 struct CheckedIndex {
     llvm::Value* idx_cmp = nullptr;
     llvm::Value* oob = nullptr;
 };
-
 struct CheckedSubslice {
     llvm::Value* start_cmp = nullptr;
     llvm::Value* end_cmp = nullptr;
     llvm::Value* oob = nullptr;
 };
-
 llvm::Value* extend_index_to_width(llvm::IRBuilder<>& builder,
                                    llvm::Value* val,
                                    bool is_unsigned,
@@ -66,7 +179,6 @@ llvm::Value* extend_index_to_width(llvm::IRBuilder<>& builder,
     return is_unsigned ? builder.CreateZExt(val, dst_ty)
                        : builder.CreateSExt(val, dst_ty);
 }
-
 bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           llvm::IRBuilder<>& builder,
                           const PirTypeCache& types,
@@ -74,24 +186,19 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           llvm::Value* len,
                           CheckedIndex& out,
                           std::string& err) {
-    if (!idx.v || !idx.v->getType()->isIntegerTy()) {
-        err = "cbpir: index operand must be an integer";
-        return false;
-    }
-    if (!len || !len->getType()->isIntegerTy()) {
-        err = "cbpir: length operand must be an integer";
-        return false;
-    }
-    const unsigned idx_bits = idx.v->getType()->getIntegerBitWidth();
+    const auto* idx_type = types.raw_type(idx.type_id);
+    llvm::Value* idx_value = idx.v && idx.v->getType()->isStructTy() && idx_type && idx_type->kind == CBPIR_TY_ENUM ?
+        builder.CreateExtractValue(idx.v, {0u}) : idx.v;
+    if (!idx_value || !idx_value->getType()->isIntegerTy()) { err = "cbpir: index operand must be an integer"; return false; }
+    if (!len || !len->getType()->isIntegerTy()) { err = "cbpir: length operand must be an integer"; return false; }
+    const unsigned idx_bits = idx_value->getType()->getIntegerBitWidth();
     const unsigned len_bits = len->getType()->getIntegerBitWidth();
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, idx_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-
-    const bool is_unsigned = types.is_unsigned(idx.type_id);
-    llvm::Value* idx_cmp = extend_index_to_width(builder, idx.v, is_unsigned, cmp_ty);
+    const bool is_unsigned = types.is_unsigned(idx.type_id) || (idx_type && idx_type->kind == CBPIR_TY_ENUM);
+    llvm::Value* idx_cmp = extend_index_to_width(builder, idx_value, is_unsigned, cmp_ty);
     llvm::Value* len_cmp = (len->getType() == cmp_ty) ? len : builder.CreateZExt(len, cmp_ty);
-
     llvm::Value* oob = builder.CreateICmpUGE(idx_cmp, len_cmp);
     if (!is_unsigned) {
         llvm::Value* is_neg = builder.CreateICmpSLT(idx_cmp, llvm::ConstantInt::get(cmp_ty, 0));
@@ -105,7 +212,6 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
     out = {idx_cmp, oob};
     return true;
 }
-
 bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
                              llvm::IRBuilder<>& builder,
                              const PirTypeCache& types,
@@ -129,13 +235,11 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, start_bits, end_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-
     const bool start_unsigned = types.is_unsigned(start_v.type_id);
     const bool end_unsigned = types.is_unsigned(end_v.type_id);
     llvm::Value* start_cmp = extend_index_to_width(builder, start_v.v, start_unsigned, cmp_ty);
     llvm::Value* end_cmp = extend_index_to_width(builder, end_v.v, end_unsigned, cmp_ty);
     llvm::Value* len_cmp = (total_len->getType() == cmp_ty) ? total_len : builder.CreateZExt(total_len, cmp_ty);
-
     llvm::Value* bad = builder.CreateOr(builder.CreateICmpUGT(end_cmp, len_cmp),
                                         builder.CreateICmpUGT(start_cmp, end_cmp));
     if (!start_unsigned) {
@@ -152,16 +256,13 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
     out = {start_cmp, end_cmp, bad};
     return true;
 }
-
 llvm::Value* narrow_checked_index_to_word(llvm::IRBuilder<>& builder,
                                           llvm::Value* idx_cmp,
                                           llvm::Type* word_ty) {
     if (idx_cmp->getType() == word_ty) return idx_cmp;
     return builder.CreateIntCast(idx_cmp, word_ty, false);
 }
-
 } // namespace
-
 llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id,
                                               std::string& err) {
     if (fn_id >= view_.func_count || !funcs_[fn_id]) {
@@ -175,7 +276,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
     thunk_name.push_back('_');
     thunk_name.append(target->getName().data(), target->getName().size());
     if (auto* existing = mod_.getFunction(thunk_name)) return existing;
-
     llvm::SmallVector<llvm::Type*, 8> thunk_params;
     thunk_params.push_back(types_.ptr_type()); // ptr %self
     const bool borrowed =
@@ -198,7 +298,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
         if (pty->isVoidTy()) pty = llvm::Type::getInt8Ty(ctx_);
         thunk_params.push_back(pty);
     }
-
     const bool dps_sret = fn_is_dps_sret_[fn_id];
     llvm::Type* ret_ty = dps_sret ? types_.get_type(f.ret_type, err) : target->getReturnType();
     if (!ret_ty) return nullptr;
@@ -258,7 +357,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
     }
     return thunk;
 }
-
 bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std::string& err) {
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
     if (types_.is_text(val.type_id)) {
@@ -292,7 +390,6 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
     out = {llvm::ConstantInt::get(i64_ty, 0), CBPIR_NONE, 0};
     return true;
 }
-
 bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std::string& err) {
     std::vector<TaggedArg> targs;
     if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -316,7 +413,6 @@ bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, s
     uint32_t ret_tid = (targs[2].tag == CBPIR_XTAG_TYPE) ? targs[2].payload : ins.type_id;
     PirVal receiver{};
     if (!eval_val(fctx, targs[3].payload, receiver, err)) return false;
-
     auto* data_ptr = builder_.CreateExtractValue(receiver.v, {0u});
     llvm::SmallVector<llvm::Value*, 8> call_args;
     llvm::SmallVector<llvm::Type*, 8> call_tys;
@@ -328,11 +424,9 @@ bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, s
         call_args.push_back(av.v);
         call_tys.push_back(av.v->getType());
     }
-
     llvm::Type* ret_ty = types_.get_type(ret_tid, err);
     if (!ret_ty) return false;
     auto* ft = llvm::FunctionType::get(ret_ty, call_tys, false);
-
     // Private trait single-vtable devirtualization when optimized & defines_vtables
     llvm::Function* direct_thunk = nullptr;
     if (config_.optimized && config_.defines_vtables()) {
@@ -344,7 +438,6 @@ bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, s
             }
         }
     }
-
     llvm::CallInst* call = nullptr;
     if (direct_thunk) {
         call = builder_.CreateCall(direct_thunk, call_args);
@@ -361,19 +454,25 @@ bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, s
             call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         }
     }
-
     out = {ret_ty->isVoidTy() ? nullptr : static_cast<llvm::Value*>(call), ret_tid, 0};
     return true;
 }
-
 bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
                            const PirVal& payload, PirVal& out, std::string& err) {
     llvm::Type* res_ty = types_.get_type(res_tid, err);
     if (!res_ty) return false;
     llvm::Value* zero = llvm::Constant::getNullValue(res_ty);
-
     if (wrap_kind == CBPIR_WRAP_NONE) {
-        out = {zero, res_tid, 0};
+        if (types_.is_niche_opt(res_tid)) {
+            const auto* rt = types_.raw_type(res_tid);
+            llvm::Value* none = make_niche_none(builder_, types_, rt->first, err);
+            if (!none) {
+                return fail_null(err, "make_niche_none", rt->first);
+            }
+            out = {none, res_tid, 0};
+        } else {
+            out = {zero, res_tid, 0};
+        }
         return true;
     }
     const bool large_res = is_large_agg_type(res_ty);
@@ -382,6 +481,17 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
         PirVal coerced = payload;
         if (rt && rt->kind == CBPIR_TY_OPT && payload.v) {
             if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
+        }
+        if (types_.is_niche_opt(res_tid)) {
+            const auto* inner = types_.raw_type(rt->first);
+            llvm::Value* niche = coerced.v;
+            if (inner && inner->kind == CBPIR_TY_BOOL && niche->getType()->isIntegerTy(1)) {
+                niche = builder_.CreateZExt(niche, llvm::Type::getInt8Ty(ctx_));
+            } else if (inner && inner->kind == CBPIR_TY_ENUM && niche->getType()->isStructTy()) {
+                niche = builder_.CreateExtractValue(niche, {0u});
+            }
+            out = {niche, res_tid, 0};
+            return true;
         }
         if (types_.is_nullable_opt(res_tid)) {
             out = {coerced.v ? coerced.v : zero, res_tid, 0};
@@ -469,7 +579,6 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
     err = "cbpir: unknown wrap kind " + std::to_string(wrap_kind);
     return false;
 }
-
 bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std::string& err) {
     if (inst_local < fctx.result_to_inst.size() && fctx.result_to_inst[inst_local] != CBPIR_NONE) {
         inst_local = fctx.result_to_inst[inst_local];
@@ -508,7 +617,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!eval_place(fctx, ins.op0, base, err)) {
             err.clear();
             PirVal bv{};
-            if (!eval_val(fctx, ins.op0, bv, err)) return false;
+            if (!eval_val(fctx, ins.op0, bv, err)) return false; if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
             const auto* bt = types_.raw_type(bv.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
                 base = {bv.v, bt->first, 1u};
@@ -517,11 +626,14 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
                 if (!base.ptr) return false;
                 builder_.CreateAlignedStore(bv.v, base.ptr, llvm::Align(base.align));
             }
+        } else if (is_block_terminated()) {
+            out = {nullptr, CBPIR_NONE, 0}; return true;
         } else if (const auto* bt = types_.raw_type(base.type_id);
                    bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
             auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
             base = {ptr_val, bt->first, 1u};
         }
+        if (const auto* base_type = types_.raw_type(base.type_id); !base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(base.type_id, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
@@ -554,7 +666,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (targs.size() < 2u) { err = "cbpir: SLICE_INDEX place requires slice and index"; return false; }
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
-        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
@@ -594,9 +706,9 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
         if (targs.size() < 2u) { err = "cbpir: ARRAY_GET place requires base and index"; return false; }
         PirPlace base{};
-        if (!eval_place(fctx, targs[0].payload, base, err)) return false;
+        if (!eval_place(fctx, targs[0].payload, base, err)) return false; if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
         PirVal idx{};
-        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
         llvm::Type* arr_ty = types_.get_type(base.type_id, err);
         if (!arr_ty) return false;
         uint32_t elem_tid = ins.type_id;
@@ -633,7 +745,6 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
           std::string(fctx.fn ? fctx.fn->getName() : "<null>");
     return false;
 }
-
 bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_local,
                                bool as_stmt, PirVal& out, bool& handled, std::string& err) {
     handled = true;
@@ -650,20 +761,20 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             return false;
         }
         const bool large_agg = is_large_agg_type(agg_ty);
-        const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
+        const auto* aggregate_type = types_.raw_type(ins.type_id);
+        const auto* sinfo = (aggregate_type && aggregate_type->kind == CBPIR_TY_STRUCT) ? types_.get_struct_fields(ins.type_id, err) : nullptr;
         if (!sinfo) {
             err.clear();
             if (large_agg) {
                 PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
                 if (!slot.ptr) return false;
-                const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(agg_ty).getFixedValue();
-                builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
+                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
+                emit_store_val(fctx, initial, slot.ptr, slot.align);
                 auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
                 for (uint32_t i = 0; i < ins.op1; ++i) {
                     PirVal fv{};
                     if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
                     if (!fv.v) continue;
-                    if (auto* c = llvm::dyn_cast<llvm::Constant>(fv.v); c && c->isNullValue()) continue;
                     auto* ep = builder_.CreateInBoundsGEP(
                         agg_ty, slot.ptr, {llvm::ConstantInt::get(i32_ty, 0), llvm::ConstantInt::get(i32_ty, i)});
                     const uint64_t falign = std::max<uint64_t>(
@@ -674,7 +785,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 return true;
             }
             // Generic non-struct aggregate
-            llvm::Value* acc = llvm::Constant::getNullValue(agg_ty);
+            llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
             for (uint32_t i = 0; i < ins.op1; ++i) {
                 PirVal fv{};
                 if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
@@ -683,7 +794,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({acc, ins.type_id, 0});
             return true;
         }
-
         // Explicit tagged flag (set by cbpir_encode for `struct` intrinsic) with
         // fallback check for hand-constructed tagged blobs.
         const auto* st = types_.raw_type(ins.type_id);
@@ -695,12 +805,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (large_agg) {
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
             if (!slot.ptr) return false;
-            const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(agg_ty).getFixedValue();
-            builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
+            llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
+            emit_store_val(fctx, initial, slot.ptr, slot.align);
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
             auto store_field = [&](const PirStructFieldInfo& f, llvm::Value* val) {
                 if (!val) return;
-                if (auto* c = llvm::dyn_cast<llvm::Constant>(val); c && c->isNullValue()) return;
                 llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
                 if (f.custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
                 idx.push_back(llvm::ConstantInt::get(i32_ty, f.phys_index));
@@ -740,8 +849,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({builder_.CreateAlignedLoad(agg_ty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
-
-        llvm::Value* acc = llvm::Constant::getNullValue(agg_ty);
+        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
         if (is_tagged) {
             std::vector<TaggedArg> targs;
             if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -780,10 +888,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({acc, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_STRUCT_SPREAD: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (const auto* spread_type = types_.raw_type(ins.type_id); !spread_type || spread_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: STRUCT_SPREAD type is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
         if (!sinfo) return false;
         llvm::Type* sty = types_.get_type(ins.type_id, err);
@@ -797,8 +905,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 emit_store_val(fctx, base.v, slot.ptr, slot.align);
                 ++i;
             } else {
-                const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(sty).getFixedValue();
-                builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
+                llvm::Value* initial = make_default_value(builder_, types_, ins.type_id, err); if (!initial) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
+                emit_store_val(fctx, initial, slot.ptr, slot.align);
             }
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
             while (i + 1u < targs.size()) {
@@ -823,7 +931,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({builder_.CreateAlignedLoad(sty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
-        llvm::Value* acc = llvm::Constant::getNullValue(sty);
+        llvm::Value* acc = make_default_value(builder_, types_, ins.type_id, err); if (!acc) { if (err.empty()) err = "cbpir: make_default_value failed for type_id=" + std::to_string(ins.type_id); return false; }
         size_t i = 1u;
         if ((ins.flags & CBPIR_IF_AUX_A) == 0u && i < targs.size() && targs[i].tag == CBPIR_XTAG_VALUE) {
             PirVal base{};
@@ -852,10 +960,25 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({acc, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_EXTRACT: {
         PirVal agg{};
         if (!eval_val(fctx, ins.op0, agg, err)) return false;
+        const auto* agg_type = types_.raw_type(agg.type_id);
+        if (agg_type && agg_type->kind == CBPIR_TY_OPT && types_.is_niche_opt(agg.type_id)) {
+            if (ins.op1 > 1u) { err = "cbpir: invalid niche Option extract index " + std::to_string(ins.op1); return false; }
+            auto* extracted = ins.op1 ? niche_payload(builder_, types_, agg_type->first, agg.v, err) : nullptr;
+            if (!ins.op1) {
+                auto* none = niche_is_none(builder_, types_, agg_type->first, agg.v, err);
+                if (!none) {
+                    return fail_null(err, "niche_is_none", agg_type->first);
+                }
+                extracted = builder_.CreateNot(none);
+            }
+            if (!extracted) return fail_null(err, "niche_payload", agg_type->first);
+            PirVal coerced{}; const uint32_t source_type = ins.op1 ? agg_type->first : ins.type_id;
+            if (!coerce_val(fctx, {extracted, source_type, 0}, ins.type_id, coerced, err)) return false;
+            record_ssa(coerced); return true;
+        }
         if (!agg.v || !agg.v->getType()->isAggregateType()) {
             std::string ts;
             if (agg.v) { llvm::raw_string_ostream os(ts); agg.v->getType()->print(os); } else { ts = "<null>"; }
@@ -874,7 +997,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({extracted, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_INSERT: {
         PirVal agg{}, val{};
         if (!eval_val(fctx, ins.op0, agg, err)) return false;
@@ -882,16 +1004,14 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({builder_.CreateInsertValue(agg.v, val.v, {ins.op1}), ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_FIELD: {
         llvm::Value* base_ptr = nullptr;
         PirVal base{};
         uint32_t struct_tid = CBPIR_NONE;
-
         // Prefer in-place GEP+load when base is an addressable place so large structs
         // (e.g., 8 KiB entities behind $scoped_mut.*) are never loaded by value.
         PirPlace base_pl{};
-        if (eval_place(fctx, ins.op0, base_pl, err)) {
+        if (eval_place(fctx, ins.op0, base_pl, err)) { if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base_pl.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
                 base_ptr = builder_.CreateAlignedLoad(types_.ptr_type(), base_pl.ptr,
@@ -902,8 +1022,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 struct_tid = base_pl.type_id;
             }
         } else {
-            err.clear();
-            if (!eval_val(fctx, ins.op0, base, err)) return false;
+            err.clear(); if (!eval_val(fctx, ins.op0, base, err)) return false;
+            if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base.type_id);
             const bool is_ref = bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT);
             if (is_ref) {
@@ -913,7 +1033,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 struct_tid = base.type_id;
             }
         }
-
+        if (const auto* struct_type = types_.raw_type(struct_tid); !struct_type || struct_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(struct_tid, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
@@ -967,7 +1087,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({res, out_tid, 0});
         return true;
     }
-
     case CBPIR_OP_WRAP: {
         PirVal payload{};
         if (ins.op0 != CBPIR_NONE) {
@@ -984,7 +1103,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa(res);
         return true;
     }
-
     case CBPIR_OP_ENUM_CTOR: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1067,7 +1185,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({loaded, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_CLOSURE: {
         llvm::Type* cl_ty = types_.get_type(ins.type_id, err);
         if (!cl_ty) return false;
@@ -1098,7 +1215,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({cl, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_MAKE_DYN: {
         PirVal val{};
         if (!eval_val(fctx, ins.op0, val, err)) return false;
@@ -1128,14 +1244,12 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({dyn, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_DYN_CALL: {
         PirVal res{};
         if (!emit_dyn_call(fctx, ins, res, err)) return false;
         record_ssa(res);
         return true;
     }
-
     case CBPIR_OP_ARRAY_LIT:
     case CBPIR_OP_ARRAY_REPEAT: {
         std::vector<TaggedArg> targs;
@@ -1226,7 +1340,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({acc, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_ARRAY_GET:
     case CBPIR_OP_ARRAY_SET:
     case CBPIR_OP_ARRAY_WITH: {
@@ -1234,7 +1347,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
         if (targs.size() < 2u) { err = "cbpir: ARRAY op requires base and index"; return false; }
         PirPlace slot{};
-        if (ins.opcode == CBPIR_OP_ARRAY_WITH || !eval_place(fctx, targs[0].payload, slot, err)) {
+        const bool place_ok = ins.opcode != CBPIR_OP_ARRAY_WITH && eval_place(fctx, targs[0].payload, slot, err); if (place_ok && is_block_terminated()) { out = {}; return true; }
+        if (!place_ok) {
             err.clear();
             PirVal bv{};
             if (!eval_val(fctx, targs[0].payload, bv, err)) return false;
@@ -1244,6 +1358,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         }
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         llvm::Type* aty = types_.get_type(slot.type_id, err);
         if (!aty) return false;
         auto* arr_ty = llvm::cast<llvm::ArrayType>(aty);
@@ -1272,7 +1387,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         }
         return true;
     }
-
     case CBPIR_OP_SLICE_LIT: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1304,7 +1418,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({res, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_SLICE_LEN: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1316,7 +1429,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa(res);
         return true;
     }
-
     case CBPIR_OP_SLICE_INDEX: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1324,6 +1436,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
@@ -1340,7 +1453,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             auto* tag = builder_.CreateExtractValue(sv.v, {meta_idx, 3u});
             auto* is_inline = builder_.CreateICmpULT(
                 tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
-
             // Read SSO bytes from the already materialized value. The heap
             // load is kept on a separate path because the overlaid SSO pointer
             // fields are arbitrary byte data and must never be dereferenced.
@@ -1348,7 +1460,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             auto* heap_bb = llvm::BasicBlock::Create(ctx_, "str.idx.heap", fctx.fn);
             auto* join_bb = llvm::BasicBlock::Create(ctx_, "str.idx.join", fctx.fn);
             builder_.CreateCondBr(is_inline, sso_bb, heap_bb);
-
             builder_.SetInsertPoint(sso_bb);
             auto emit_sso_byte = [&](unsigned offset) -> llvm::Value* {
                 llvm::Value* word = nullptr;
@@ -1401,14 +1512,12 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             }
             auto* sso_done = builder_.GetInsertBlock();
             builder_.CreateBr(join_bb);
-
             builder_.SetInsertPoint(heap_bb);
             auto* heap_ptr = builder_.CreateExtractValue(sv.v, {0u});
             auto* heap_byte = builder_.CreateAlignedLoad(
                 elem_ty, builder_.CreateInBoundsGEP(elem_ty, heap_ptr, {widx}), llvm::Align(1));
             auto* heap_done = builder_.GetInsertBlock();
             builder_.CreateBr(join_bb);
-
             builder_.SetInsertPoint(join_bb);
             auto* byte_phi = builder_.CreatePHI(elem_ty, 2u);
             byte_phi->addIncoming(sso_byte, sso_done);
@@ -1425,7 +1534,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({builder_.CreateAlignedLoad(elem_ty, gep, llvm::Align(1)), ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_SLICE_SUB:
     case CBPIR_OP_ARRAY_SUB:
     case CBPIR_OP_STRING_SUB: {
@@ -1437,7 +1545,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         llvm::Type* elem_ty = llvm::Type::getInt8Ty(ctx_);
         if (ins.opcode == CBPIR_OP_ARRAY_SUB) {
             PirPlace pl{};
-            if (eval_place(fctx, targs[0].payload, pl, err)) {
+            if (eval_place(fctx, targs[0].payload, pl, err)) { if (is_block_terminated()) { out = {}; return true; }
                 llvm::Type* pty = types_.get_type(pl.type_id, err);
                 if (!pty) return false;
                 auto* aty = llvm::cast<llvm::ArrayType>(pty);
@@ -1505,7 +1613,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({res, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_NEW: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1531,7 +1638,6 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({ptr, ins.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_TYPED_ALLOC: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1570,12 +1676,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         record_ssa({builder_.CreatePtrToInt(ptr, i64_ty), ins.type_id, 0});
         return true;
     }
-
-
     default:
         handled = false;
         return true;
     }
 }
-
 } // namespace keel::pir

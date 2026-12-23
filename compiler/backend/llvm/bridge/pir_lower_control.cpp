@@ -31,6 +31,11 @@ using namespace keel::cbpir;
 
 namespace {
 
+bool fail_niche(std::string& err, std::string_view op, uint32_t type_id) {
+    if (err.empty()) err = "cbpir: " + std::string(op) + " failed for type_id=" + std::to_string(type_id);
+    return false;
+}
+
 llvm::Value* extract_nullable_opt_ptr(llvm::IRBuilder<>& builder, const PirTypeCache& types,
                                       uint32_t opt_type_id, llvm::Value* opt_val) {
     if (!opt_val) return nullptr;
@@ -44,7 +49,6 @@ llvm::Value* extract_nullable_opt_ptr(llvm::IRBuilder<>& builder, const PirTypeC
     }
     return opt_val->getType()->isPointerTy() ? opt_val : nullptr;
 }
-
 } // namespace
 
 bool PirLowerer::emit_atomic(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std::string& err) {
@@ -272,6 +276,9 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
                 is_err_ret = builder_.CreateICmpEQ(
                     nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
             }
+        } else if (rt && rt->kind == CBPIR_TY_OPT && types_.is_niche_opt(fd.ret_type)) {
+            is_err_ret = niche_is_none(builder_, types_, rt->first, coerced.v, err);
+            if (!is_err_ret) return false;
         } else if (rt && (rt->kind == CBPIR_TY_RES || rt->kind == CBPIR_TY_OPT) &&
                    coerced.v && coerced.v->getType()->isStructTy()) {
             llvm::Value* tag = builder_.CreateExtractValue(coerced.v, {0u});
@@ -338,7 +345,8 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
     llvm::Value* tag_val = scrutinee.v;
     const auto* st = types_.raw_type(scrutinee.type_id);
     if (st && (st->kind == CBPIR_TY_ENUM || st->kind == CBPIR_TY_ERRUNION ||
-               st->kind == CBPIR_TY_RES || (st->kind == CBPIR_TY_OPT && !types_.is_nullable_opt(scrutinee.type_id)))) {
+               st->kind == CBPIR_TY_RES || (st->kind == CBPIR_TY_OPT && !types_.is_nullable_opt(scrutinee.type_id) &&
+                                            !types_.is_niche_opt(scrutinee.type_id)))) {
         if (!scrutinee.v || !scrutinee.v->getType()->isStructTy()) {
             std::string tstr;
             if (scrutinee.v) { llvm::raw_string_ostream os(tstr); scrutinee.v->getType()->print(os); } else { tstr = "<null>"; }
@@ -346,6 +354,10 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
             return false;
         }
         tag_val = builder_.CreateExtractValue(scrutinee.v, {0u});
+    } else if (st && st->kind == CBPIR_TY_OPT && types_.is_niche_opt(scrutinee.type_id)) {
+        auto* none = niche_is_none(builder_, types_, st->first, scrutinee.v, err);
+        if (!none) return fail_niche(err, "niche_is_none", st->first);
+        tag_val = builder_.CreateNot(none);
     } else if (st && st->kind == CBPIR_TY_OPT && types_.is_nullable_opt(scrutinee.type_id)) {
         llvm::Value* nullable_ptr =
             extract_nullable_opt_ptr(builder_, types_, scrutinee.type_id, scrutinee.v);
@@ -446,9 +458,12 @@ bool PirLowerer::emit_match(FnCtx& fctx, const CbpirInst& ins, bool is_expr,
         if (!bindings.empty() && st) {
             if (pat_kind == CBPIR_PAT_SOME && st->kind == CBPIR_TY_OPT) {
                 uint32_t ok_tid = st->first;
-                llvm::Value* payload = types_.is_nullable_opt(scrutinee.type_id)
-                                           ? scrutinee.v
-                                           : builder_.CreateExtractValue(scrutinee.v, {1u});
+                llvm::Value* payload = nullptr;
+                if (types_.is_nullable_opt(scrutinee.type_id)) payload = scrutinee.v;
+                else if (types_.is_niche_opt(scrutinee.type_id)) {
+                    payload = niche_payload(builder_, types_, ok_tid, scrutinee.v, err);
+                    if (!payload) return fail_niche(err, "niche_payload", ok_tid);
+                } else payload = builder_.CreateExtractValue(scrutinee.v, {1u});
                 uint32_t btid = (bindings[0].type_id != CBPIR_NONE) ? bindings[0].type_id : ok_tid;
                 if (!bind_local(fctx, bindings[0].sym, btid, {payload, ok_tid, 0}, err)) return false;
             } else if (pat_kind == CBPIR_PAT_OK && st->kind == CBPIR_TY_RES) {
@@ -1029,7 +1044,11 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         uint32_t err_tid = (vt && !is_opt) ? vt->second : CBPIR_NONE;
 
         llvm::Value* present = nullptr;
-        if (is_opt && types_.is_nullable_opt(val.type_id)) {
+        if (is_opt && types_.is_niche_opt(val.type_id)) {
+            auto* none = niche_is_none(builder_, types_, vt->first, val.v, err);
+            if (!none) return fail_niche(err, "niche_is_none", vt->first);
+            present = builder_.CreateNot(none);
+        } else if (is_opt && types_.is_nullable_opt(val.type_id)) {
             llvm::Value* nullable_ptr =
                 extract_nullable_opt_ptr(builder_, types_, val.type_id, val.v);
             if (!nullable_ptr) {
@@ -1109,9 +1128,12 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
 
         builder_.SetInsertPoint(yes_bb);
         if (has_ok) {
-            llvm::Value* payload = (is_opt && types_.is_nullable_opt(val.type_id))
-                ? val.v
-                : builder_.CreateExtractValue(val.v, {1u});
+            llvm::Value* payload = nullptr;
+            if (is_opt && types_.is_nullable_opt(val.type_id)) payload = val.v;
+            else if (is_opt && types_.is_niche_opt(val.type_id)) {
+                payload = niche_payload(builder_, types_, ok_tid, val.v, err);
+                if (!payload) return fail_niche(err, "niche_payload", ok_tid);
+            } else payload = builder_.CreateExtractValue(val.v, {1u});
             builder_.CreateAlignedStore(payload, slot.ptr, llvm::Align(slot.align));
         }
         builder_.CreateBr(exit_bb);

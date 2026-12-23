@@ -1242,19 +1242,18 @@ bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std
         out = {nullptr, CBPIR_NONE, 0};
         return true;
     }
-    // Check already-materialized SSA values first.
-    if (val_or_inst_id < fctx.ssa_vals.size() && fctx.ssa_vals[val_or_inst_id]) {
-        out = {fctx.ssa_vals[val_or_inst_id], fctx.ssa_types[val_or_inst_id], 0};
-        return true;
-    }
+    auto use_cached = [&](uint32_t inst_local) {
+        if (inst_local >= fctx.ssa_vals.size() || !fctx.ssa_vals[inst_local]) return false;
+        const uint32_t type_id = fctx.ssa_types[inst_local];
+        if (type_id != CBPIR_NONE) { std::string cache_err; llvm::Type* expected = types_.get_type(type_id, cache_err);
+            if (!expected || expected != fctx.ssa_vals[inst_local]->getType()) return false; }
+        out = {fctx.ssa_vals[inst_local], type_id, 0}; return true;
+    };
     uint32_t inst_local = val_or_inst_id;
     if (val_or_inst_id < fctx.result_to_inst.size() && fctx.result_to_inst[val_or_inst_id] != CBPIR_NONE) {
         inst_local = fctx.result_to_inst[val_or_inst_id];
-        if (inst_local < fctx.ssa_vals.size() && fctx.ssa_vals[inst_local]) {
-            out = {fctx.ssa_vals[inst_local], fctx.ssa_types[inst_local], 0};
-            return true;
-        }
     }
+    if (use_cached(inst_local)) return true;
     if (inst_local >= fctx.pod->insts_len) {
         err = "cbpir: operand inst/value id " + std::to_string(val_or_inst_id) +
               " out of bounds (insts_len=" + std::to_string(fctx.pod->insts_len) +

@@ -103,6 +103,7 @@ inline constexpr uint8_t CBPIR_TYF_TRANSPARENT   = 1u << 2;
 inline constexpr uint8_t CBPIR_TYF_THREAD_BOUND  = 1u << 3;
 inline constexpr uint8_t CBPIR_TYF_PRIVATE_TRAIT = 1u << 4;
 inline constexpr uint8_t CBPIR_TYF_C_ARRAY       = 1u << 5;
+inline constexpr uint8_t CBPIR_TYF_EXPLICIT_TAG  = 1u << 6;
 
 // ---------------------------------------------------------------------------
 // Field Flags (CbpirField::flags)

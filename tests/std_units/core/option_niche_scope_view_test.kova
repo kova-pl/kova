@@ -1,0 +1,83 @@
+package tests.std_units.core
+
+import std.mem.{NonZeroU32, ScopeArena, ScopeRef, ArenaErr}
+
+enum SmallNicheEnum { A, B, C }
+enum EnumWithPayload { Empty, Value(i64) }
+
+fn option_bool_identity(value: bool) -> Option[bool] { return Some(value) }
+fn option_char_identity(value: char) -> Option[char] { return Some(value) }
+fn option_enum_identity(value: SmallNicheEnum) -> Option[SmallNicheEnum] { return Some(value) }
+
+@test("niche options keep Some and None distinct")
+fn option_niche_roundtrip() {
+    assert(builtin.size_of[Option[bool]]() == 1)
+    assert(builtin.size_of[Option[char]]() == 4)
+    assert(builtin.size_of[Option[SmallNicheEnum]]() == builtin.size_of[SmallNicheEnum]())
+    assert(match Some(true) { Some(v) => v, _ => false })
+    let none_bool: Option[bool] = None
+    assert(match none_bool { None => true, _ => false })
+    let some_enum: Option[SmallNicheEnum] = Some(SmallNicheEnum.B)
+    assert(some_enum == Some(SmallNicheEnum.B))
+    assert(some_enum != None)
+    let outer: Option[Option[bool]] = Some(None)
+    assert(match outer { Some(None) => true, _ => false })
+    let nz = NonZeroU32.new(7)
+    assert(match nz { Some(v) => v.get() == 7, _ => false })
+}
+
+@test("niche option tags and payloads survive extraction")
+fn option_niche_extract_roundtrip() {
+    let none_bool: Option[bool] = None
+    let some_false: Option[bool] = Some(false)
+    let some_char: Option[char] = Some('K')
+    assert(match none_bool { None => true, Some(_) => false })
+    assert(match some_false { Some(value) => !value, None => false })
+    assert(match some_char { Some(value) => value == 'K', None => false })
+
+    let none_nz: Option[NonZeroU32] = None
+    let some_nz = NonZeroU32.new(11)
+    assert(match none_nz { None => true, Some(_) => false })
+    assert(match some_nz { Some(value) => value.get() == 11, None => false })
+}
+
+@test("scalar niche options survive function returns")
+fn option_niche_function_returns() {
+    assert(match option_bool_identity(true) { Some(value) => value, None => false })
+    assert(match option_char_identity('R') { Some(value) => value == 'R', None => false })
+    assert(match option_enum_identity(SmallNicheEnum.C) { Some(value) => value == SmallNicheEnum.C, None => false })
+}
+
+@test("payload enums keep Option payloads across Some and None")
+fn option_enum_payload_roundtrip() {
+    let some: Option[EnumWithPayload] = Some(EnumWithPayload.Value(73))
+    assert(match some {
+        Some(EnumWithPayload.Value(value)) => value == 73,
+        _ => false,
+    })
+    let none: Option[EnumWithPayload] = None
+    assert(match none { None => true, _ => false })
+}
+
+@test("ScopeArena view borrows without copying and rejects stale handles")
+fn scope_view_ref() {
+    let mut arena = ScopeArena.named(64, "view") catch { assert(false); return }
+    let item: ScopeRef[i64] = arena.alloc_pod[i64](41) catch { assert(false); return }
+    let view = arena.view() catch { assert(false); return }
+    let ptr = view.get_ref[i64](item) catch { assert(false); return }
+    assert(unsafe { *ptr } == 41)
+    assert((view.get[i64](item) catch { -1 }) == 41)
+    arena.reset()
+    assert(match view.get_ref[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert(match view.get[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+}
+
+@test("ScopeView remains safe after its ScopeArena is dropped")
+fn scope_view_after_arena_drop() {
+    let mut arena = ScopeArena.named(64, "dropped-view") catch { assert(false); return }
+    let item: ScopeRef[i64] = arena.alloc_pod[i64](73) catch { assert(false); return }
+    let view = arena.view() catch { assert(false); return }
+    arena.drop()
+    assert(match view.get_ref[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert(match view.get[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+}
