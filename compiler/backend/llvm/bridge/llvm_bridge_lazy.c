@@ -242,7 +242,6 @@ static void bridge_init_once(void)
         load_symbol(handle, "keel_llvm_bridge_canonical_layout_target", &g_bridge_vt.canonical_layout_target) &&
         load_symbol(handle, "keel_llvm_bridge_layout_query", &g_bridge_vt.layout_query) &&
         load_symbol(handle, "keel_llvm_bridge_cgu_create", &g_bridge_vt.cgu_create) &&
-        load_symbol(handle, "keel_llvm_bridge_cgu_create_with_cpu", &g_bridge_vt.cgu_create_with_cpu) &&
         load_symbol(handle, "keel_llvm_bridge_cgu_get_target_info", &g_bridge_vt.cgu_get_target_info) &&
         load_symbol(handle, "keel_llvm_bridge_cgu_load_ir", &g_bridge_vt.cgu_load_ir) &&
         load_symbol(handle, "keel_llvm_bridge_cgu_lower_pir", &g_bridge_vt.cgu_lower_pir) &&
@@ -380,7 +379,14 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
 }
 keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options *options, const char *target_cpu, keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error) {
     if (!ensure_bridge_loaded()) { if (out_cgu != NULL) *out_cgu = NULL; return report_unavailable(error); }
-    return g_bridge_vt.cgu_create_with_cpu(options, target_cpu, out_cgu, error);
+    if (g_bridge_vt.cgu_create_with_cpu != NULL)
+        return g_bridge_vt.cgu_create_with_cpu(options, target_cpu, out_cgu, error);
+    if (target_cpu == NULL || target_cpu[0] == '\0' || strcmp(target_cpu, "generic") == 0)
+        return g_bridge_vt.cgu_create(options, out_cgu, error);
+    if (error != NULL)
+        (void)snprintf(error->message, sizeof(error->message),
+                       "target CPU '%s' requires cgu_create_with_cpu", target_cpu);
+    return KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET;
 }
 keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
     const keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_target_info *out_target,
