@@ -419,17 +419,37 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     return true
 }
 
+fn dag_checked_add(a: i64, b: i64) -> Option[i64] {
+    let max_i64: i64 = 9223372036854775807
+    if a < 0 || b < 0 || b > max_i64 - a { return None }
+    return Some(a + b)
+}
+
+fn dag_checked_ptr_offset(base: i64, index: i64, stride: i64) -> Option[i64] {
+    let max_i64: i64 = 9223372036854775807
+    if base < 0 || index < 0 || stride < 0 { return None }
+    if index > 0 && stride > max_i64 / index { return None }
+    let offset = index * stride
+    if offset > max_i64 - base { return None }
+    return Some(base + offset)
+}
+
 fn dag_upstreams_are_unchanged(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
     let dep_stride = builtin.size_of[QueryDep]()
     let mut ui: i64 = 0
     while ui < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(ui)
-        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
+        let dep_idx = qdb_i64(dep_pid)
+        if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
+        let dep_out_addr = dag_checked_ptr_offset(shared.pkg_fe_outputs_addr, dep_idx, fe_out_stride) ?? { return false }
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](dep_out_addr, 0) }
         let mut found = false
         let mut di: i64 = 0
         while di < inp.prev_dep_len {
-            let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + di) * dep_stride, 0) }
+            let dep_index = dag_checked_add(inp.prev_dep_start, di) ?? { return false }
+            let dep_addr = dag_checked_ptr_offset(shared.prev_deps_addr, dep_index, dep_stride) ?? { return false }
+            let dep = unsafe { ptr_load[QueryDep](dep_addr, 0) }
             if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
                 if dep.digest != dep_out.final_exports_digest { return false }
                 found = true
