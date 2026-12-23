@@ -138,7 +138,7 @@ int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size,
     (void)manager;
     (void)size;
     (void)alignment;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size,
@@ -282,5 +282,5 @@ int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size,
     (void)alignment;
     (void)done;
     (void)ctx;
-    return 0;
+    return -1;
 }
