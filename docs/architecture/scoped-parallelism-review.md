@@ -39,7 +39,7 @@ fn main() -> i64 {
 | 原生工作组 | `std.task.native` 管理原子队列、原生线程、部分启动失败时的同步回退和 join。嵌套批次在父 worker 内执行 | `test_native_worker_scope.py` |
 | 结果与跨域迁移 | `parallel_map` 使用预初始化的 Option 槽。每块在 scratch 销毁前迁出结果，按源顺序收集。成功值和业务错误都走现有 evacuate 检查 | `parallel_map.kova`、`parallel_drop.kova`、`test_thread_capability.py` |
 | PIR 验证 | 独立结果槽，按原始挂起函数顺序选首错，避免完成顺序决定诊断 | `test_pir_local_reuse.py` |
-| LLVM CGU | 独立上下文，跳过命中项，按负载派发，失败时排空并拒绝发布不完整批次。串行使用 `KEEL_CGU_JOBS=1` | `test_v051_incremental.py` |
+| LLVM CGU | 独立上下文，跳过命中项，按负载派发，失败时排空并拒绝发布不完整批次。串行使用 `KOVA_CGU_JOBS=1` | `test_v051_incremental.py` |
 | 跨包一致性 | bmeta 记录回调契约并要求读者支持扩展，变更使调用方重新检查。移除 par 名称授信。普通包可重编整个迭代实现 | `test_worker_contract_metadata.py`、`test_thread_capability.py` |
 
 泛型包装可以如下声明。调用者可在成功返回后读取直接初始化的输出切片。

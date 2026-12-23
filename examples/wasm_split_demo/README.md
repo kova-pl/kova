@@ -5,7 +5,7 @@ calculates a wrapped preview, and `exporter` computes the report's CSV checksum.
 The browser records each function on its first call and reports the share of
 profiled function body bytes that the session has yet to touch.
 
-Run these four steps from a Keel checkout with Node.js and a built `kova`.
+Run these four steps from a Kova checkout with Node.js and a built `kova`.
 Set `KOVA` to the absolute path of your compiler before starting if it is
 outside your `PATH`.
 
@@ -27,7 +27,7 @@ outside your `PATH`.
 
 2. **Record browser interactions.** Start the local server in the background.
    Open [the demo](http://127.0.0.1:4173/), click **Boot**, then **Open Editor**
-   and **Run Export**. Export **keel-wasm-trace.json** and save it in the demo
+   and **Run Export**. Select **Export trace** and save the download as **kova-wasm-trace.json** in the demo
    working directory shown by `pwd`. If the browser saves it to Downloads,
    copy it from there.
 
@@ -41,7 +41,7 @@ outside your `PATH`.
    exporter imports.
 
    ```sh
-   "$KOVA" wasm analyze-trace keel-wasm-trace.json \
+   "$KOVA" wasm analyze-trace kova-wasm-trace.json \
      --symbols dist/trace.wasm.symbols.json \
      --out wasm-profile-report.json --plan-out wasm-split-plan.json
    ```

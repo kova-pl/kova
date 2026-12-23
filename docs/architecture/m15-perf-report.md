@@ -10,10 +10,10 @@ M15 合入的主要优化轨道：
 
 ## 测试口径
 
-macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp`。Kova 使用 Release 自举 Stage‑3（`build-baseline/kova-m14` 与 `build/kova-stage3`）；Rust 使用 Cargo 与 `rustc 1.96.1`。Debug 指 Kova `--opt=0` 与 Cargo dev，Release 指各自的 `--release`（含链接）。
+macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KOVA_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp`。Kova 使用 Release 自举 Stage‑3（`build-baseline/kova-m14` 与 `build/kova-stage3`）；Rust 使用 Cargo 与 `rustc 1.96.1`。Debug 指 Kova `--opt=0` 与 Cargo dev，Release 指各自的 `--release`（含链接）。
 
 - A 工程包含 4 个库、每库 50 个普通函数；C 工程包含 12 个库、每库 32 种具体类型实现同一库内的 trait（共 384 种实例），均带入口程序，无第三方依赖。
-- 每轮预热 1 次后正式测量 10 轮（轮换工具链顺序），每组使用全新项目与缓存目录，依次测**首编**、**无修改**、**私有修改**（改最后一个库中私有函数的常数），并在计时外运行可执行文件校验输出。另跑 5 轮带 `--trace`（`KOVA_PIR_TIMINGS=1`）的分阶段对照，以及 5 轮**冷缓存**（每次运行独立临时 `KEEL_GLOBAL_CACHE_DIR` 与 `KEEL_LOCAL_CACHE_DIR`）`build/kova-stage3 run` 的 `KEEL_JIT_RUN=1` vs `0` 对照。
+- 每轮预热 1 次后正式测量 10 轮（轮换工具链顺序），每组使用全新项目与缓存目录，依次测**首编**、**无修改**、**私有修改**（改最后一个库中私有函数的常数），并在计时外运行可执行文件校验输出。另跑 5 轮带 `--trace`（`KOVA_PIR_TIMINGS=1`）的分阶段对照，以及 5 轮**冷缓存**（每次运行独立临时 `KOVA_CACHE_DIR` 与 `KOVA_LOCAL_CACHE_DIR`）`build/kova-stage3 run` 的 `KOVA_JIT_RUN=1` vs `0` 对照。
 - 所有耗时为各轮中位数，单位 ms；`peak_MiB` 为 macOS 2 ms 采样进程树 RSS（可能重复计算共享页）。
 
 ## 主对比（10 轮同场实测中位数）
@@ -115,15 +115,15 @@ macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEE
 
 ## 冷缓存 ORC JITLink `run` 实测（5 轮中位数）
 
-在每次运行均使用全新临时 `KEEL_GLOBAL_CACHE_DIR` 与 `KEEL_LOCAL_CACHE_DIR`、启用 `KEEL_BACKEND_RSP=build/keel_backend_libs.rsp` 的条件下，预热 1 轮后对 `build/kova-stage3 run` 交替测量 5 轮 `KEEL_JIT_RUN=1`（ORC JITLink）与 `KEEL_JIT_RUN=0`（AOT 链接后执行），全部输出校验通过。
+在每次运行均使用全新临时 `KOVA_CACHE_DIR` 与 `KOVA_LOCAL_CACHE_DIR`、启用 `KOVA_BACKEND_RSP=build/keel_backend_libs.rsp` 的条件下，预热 1 轮后对 `build/kova-stage3 run` 交替测量 5 轮 `KOVA_JIT_RUN=1`（ORC JITLink）与 `KOVA_JIT_RUN=0`（AOT 链接后执行），全部输出校验通过。
 
-| 用例 | `KEEL_JIT_RUN=1` 各轮 (ms) | `KEEL_JIT_RUN=1` 中位数 | `KEEL_JIT_RUN=0` 各轮 (ms) | `KEEL_JIT_RUN=0` 中位数 | 差异 |
+| 用例 | `KOVA_JIT_RUN=1` 各轮 (ms) | `KOVA_JIT_RUN=1` 中位数 | `KOVA_JIT_RUN=0` 各轮 (ms) | `KOVA_JIT_RUN=0` 中位数 | 差异 |
 |---|---|---:|---|---:|---:|
 | `examples/hello.kova` | 77.21, 85.44, 84.76, 77.15, 125.89 | 84.76 | 457.19, 404.88, 391.30, 384.12, 507.93 | 404.88 | -320.12 ms（-79.1%） |
 | `A.debug`（`--opt=0`） | 154.02, 149.81, 148.58, 147.01, 151.32 | 149.81 | 462.16, 458.24, 547.67, 466.88, 552.66 | 466.88 | -317.07 ms（-67.9%） |
 | `C.debug`（`--opt=0`） | 421.16, 559.57, 392.39, 411.50, 403.10 | 411.50 | 723.47, 893.87, 734.88, 718.30, 732.01 | 732.01 | -320.51 ms（-43.8%） |
 
-与 M14（`hello` +12.5%、`A.debug` +6.0%、`C.debug` +0.1% 仍慢于或持平 AOT）相比，M15 通过预构建 dylib 复用消除了 ~320 ms 的重复链接/重定位开销，使冷缓存 `kova run` 下 `KEEL_JIT_RUN=1` 在三类用例上全部反超 AOT（快 1.8×–4.8×）。
+与 M14（`hello` +12.5%、`A.debug` +6.0%、`C.debug` +0.1% 仍慢于或持平 AOT）相比，M15 通过预构建 dylib 复用消除了 ~320 ms 的重复链接/重定位开销，使冷缓存 `kova run` 下 `KOVA_JIT_RUN=1` 在三类用例上全部反超 AOT（快 1.8×–4.8×）。
 
 ## 诚实的剩余差距
 
@@ -136,7 +136,7 @@ macOS 27.0.1（arm64），12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`，`KEE
 
 ```sh
 ulimit -Ss 32768
-export KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
+export KOVA_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
 
 python3 scripts/bench_m13_compare.py build/m15-bench/run --m12 build-baseline/kova-m14 --m13 build/kova-stage3 --rounds 10 --versions m12,m13,rust
 python3 scripts/bench_m13_compare.py build/m15-bench/trace-rel --m12 build-baseline/kova-m14 --m13 build/kova-stage3 --cases C --profiles release --trace --versions m12,m13,rust,mod --rounds 5

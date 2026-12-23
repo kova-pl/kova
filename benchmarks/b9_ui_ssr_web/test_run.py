@@ -29,7 +29,7 @@ def fixture():
         "profiles": {
             "keyed": {
                 "html_sha256": "a" * 64, "html_bytes": 10000,
-                "renderers": {"keel": run.summarize_rounds([{
+                "renderers": {"kova": run.summarize_rounds([{
                     "render_us": 8, "renders_per_second": 125000, "peak_rss_bytes": 4 * 2**20,
                     "heap_allocations_per_render": 0,
                 }])},
@@ -42,7 +42,7 @@ def fixture():
     dom = {op + suffix: 3 for op in run.OPERATIONS for suffix in ("_mutation_ms", "_ms")}
     browser = {"ssr_rows": 1000, "dom_rows": 200, "console_errors": 0,
                "profiles": {"resume": run.summarize_rounds([{**cold, **dom}])}}
-    refresh = {"20": {"profiles": {"keel_path0": {"pooled": run.refresh_latencies([1, 3, 7])}}}}
+    refresh = {"20": {"profiles": {"kova_path0": {"pooled": run.refresh_latencies([1, 3, 7])}}}}
     return {
         "schema_version": "1.0", "suite": run.SUITE.name,
         "provenance": {"git_head_sha": "a" * 40, "git_dirty": False, "kova_sha256": "b" * 64,
@@ -83,8 +83,8 @@ class ReportTest(unittest.TestCase):
         markdown = run.report_markdown(report, "d" * 64)
         self.assertIn("## Provenance\n\n```json\n" + json.dumps(report["provenance"], indent=2), markdown)
         self.assertIn("Report JSON SHA-256 `" + "d" * 64 + "`", markdown)
-        self.assertIn("| keyed | keel | reused | 8.00 | 125,000 | 4.00 | 0.00 |", markdown)
-        self.assertIn("| 20 | keel_path0 | 3.00 | 7.00 | 7.00 |", markdown)
+        self.assertIn("| keyed | kova | reused | 8.00 | 125,000 | 4.00 | 0.00 |", markdown)
+        self.assertIn("| 20 | kova_path0 | 3.00 | 7.00 | 7.00 |", markdown)
 
     def test_verify_sync_cli_accepts_pair_without_toolchains(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -36,11 +36,11 @@ def report_fixture():
             "warmup": 1,
             "smoke": True,
             "timestamp_utc": "2026-11-28T00:00:00+00:00",
-            "toolchains": {"keel": {"version": "test"}},
+            "toolchains": {"kova": {"version": "test"}},
         },
         "workload_sizes": {"json": 1},
         "verification": {"json": checksums},
-        "metrics": {"json": {"keel-o3": run.summarize([row], checksums)}},
+        "metrics": {"json": {"kova-o3": run.summarize([row], checksums)}},
     }
 
 

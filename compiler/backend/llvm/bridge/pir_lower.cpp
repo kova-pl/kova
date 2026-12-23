@@ -1,3 +1,4 @@
+// verify_cmd: python3 -B scripts/check_cpp_loc_guard.py && cmake --build build --target kova_llvm_bridge kova_llvm_bridge_abi_tests && ctest --test-dir build -R '^kova_llvm_bridge_abi_tests$' --output-on-failure
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
@@ -1037,7 +1038,11 @@ bool PirLowerer::bind_local(FnCtx& fctx, uint32_t name_sym, uint32_t type_id,
     std::string_view n = view_.sym_str(name_sym);
     if (n == "_") return true;
     uint32_t eff_tid = (type_id != CBPIR_NONE) ? type_id : val.type_id;
-    if (types_.is_void(eff_tid)) return true;
+    if (types_.is_void(eff_tid)) {
+        // A named unit binding can be read even though it needs no storage.
+        if (types_.raw_type(eff_tid)) fctx.locals.push_back({name_sym, eff_tid, nullptr, 1});
+        return true;
+    }
     PirPlace slot = alloc_local(fctx, eff_tid, err, llvm::StringRef(n.data(), n.size()));
     if (!slot.ptr) return false;
     PirVal coerced{};
@@ -1243,6 +1248,10 @@ bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std
         return true;
     }
     auto use_cached = [&](uint32_t inst_local) {
+        if (inst_local < fctx.ssa_void_done.size() && fctx.ssa_void_done[inst_local]) {
+            out = {nullptr, fctx.ssa_types[inst_local], 0};
+            return true;
+        }
         if (inst_local >= fctx.ssa_vals.size() || !fctx.ssa_vals[inst_local]) return false;
         const uint32_t type_id = fctx.ssa_types[inst_local];
         if (type_id != CBPIR_NONE) { std::string cache_err; llvm::Type* expected = types_.get_type(type_id, cache_err);
@@ -1298,13 +1307,7 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     dwarf_.set_span_location(builder_, fctx.sp, fctx.fn_file_id, *fctx.pod, ins.span_id);
 
     auto record_ssa = [&](const PirVal& v) {
-        out = v;
-        if (as_stmt || fctx.is_raw_ssa) {
-            if (inst_local < fctx.ssa_vals.size() && v.v) {
-                fctx.ssa_vals[inst_local] = v.v;
-                fctx.ssa_types[inst_local] = v.type_id;
-            }
-        }
+        record_ssa_val(fctx, inst_local, as_stmt, v, out);
     };
 
     switch (ins.opcode) {
@@ -1335,7 +1338,8 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
             }
         }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
-        if (!ty || ty->isVoidTy()) { out = {}; return true; }
+        if (!ty) return false;
+        if (ty->isVoidTy()) { record_ssa({nullptr, pl.type_id, 0}); return true; }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
         attach_nonnull_if_ref(ld, pl.type_id);
         if (fctx.stack_slots.count(pl.ptr)) attach_stack_md(ld, pl.ptr);
@@ -1516,6 +1520,7 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.shield_cleanup = !config_.is_wasm;
     fctx.ssa_vals.assign(pod.insts_len, nullptr);
     fctx.ssa_types.assign(pod.insts_len, CBPIR_NONE);
+    fctx.ssa_void_done.assign(pod.insts_len, 0u);
 
     // Map result_id -> inst_local and detect raw SSA CFG vs structured PIR pod.
     uint32_t max_res = pod.insts_len;
@@ -1782,6 +1787,28 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         b.CreateAlignedStore(val, dst, llvm::Align(eff_align));
     };
 
+    auto needs_rewrite = [&](llvm::FunctionType* ft) {
+        if (ft->isVarArg()) return false;
+        if (is_large_agg_type(ft->getReturnType())) return true;
+        for (auto* ty : ft->params())
+            if (is_large_agg_type(ty)) return true;
+        return false;
+    };
+    auto rewrite_signature = [&](llvm::FunctionType* ft) {
+        RewrittenFnInfo info;
+        info.old_ft = ft;
+        info.need_sret = is_large_agg_type(ft->getReturnType());
+        llvm::SmallVector<llvm::Type*, 8> params;
+        if (info.need_sret) params.push_back(ptr_ty);
+        for (auto* ty : ft->params()) {
+            info.param_indirect.push_back(is_large_agg_type(ty));
+            params.push_back(info.param_indirect.back() ? ptr_ty : ty);
+        }
+        auto* ret = info.need_sret ? void_ty : ft->getReturnType();
+        info.new_ft = llvm::FunctionType::get(ret, params, false);
+        return info;
+    };
+
     // Phase 1: Rewrite eligible Kova functions (defined and declared) with >64B aggregate
     // return values to sret and >64B aggregate by-value parameters to readonly ptr.
     // Deterministic across all packages, shards, Debug (-O0) and Release (-O2/-O3).
@@ -1789,20 +1816,9 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
     std::vector<llvm::Function*> old_fns_ordered;
     for (llvm::Function& f : mod_) {
         if (large_abi_candidates_.count(&f) == 0u) continue;
-        llvm::FunctionType* old_ft = f.getFunctionType();
-        if (old_ft->isVarArg()) continue;
-        const bool need_sret = is_large_agg_type(old_ft->getReturnType());
-        std::vector<bool> p_ind(old_ft->getNumParams(), false);
-        bool any_ind = false;
-        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
-            if (is_large_agg_type(old_ft->getParamType(pi))) {
-                p_ind[pi] = true;
-                any_ind = true;
-            }
-        }
-        if (!need_sret && !any_ind) continue;
+        if (!needs_rewrite(f.getFunctionType())) continue;
         old_fns_ordered.push_back(&f);
-        rewritten[&f] = RewrittenFnInfo{nullptr, old_ft, nullptr, need_sret, std::move(p_ind)};
+        rewritten.emplace(&f, rewrite_signature(f.getFunctionType()));
     }
 
     llvm::SmallVector<llvm::Instruction*, 64> dead_loads;
@@ -1810,17 +1826,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         auto& info = rewritten[old_fn];
         llvm::FunctionType* old_ft = info.old_ft;
         llvm::Type* old_ret_ty = old_ft->getReturnType();
-        llvm::SmallVector<llvm::Type*, 8> new_params;
-        if (info.need_sret) new_params.push_back(ptr_ty);
-        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
-            new_params.push_back(info.param_indirect[pi] ? static_cast<llvm::Type*>(ptr_ty)
-                                                         : old_ft->getParamType(pi));
-        }
-        llvm::Type* new_ret_ty = info.need_sret ? void_ty : old_ret_ty;
-        llvm::FunctionType* new_ft = llvm::FunctionType::get(new_ret_ty, new_params, false);
-        info.new_ft = new_ft;
-
-        auto* new_fn = llvm::Function::Create(new_ft, old_fn->getLinkage(), "", &mod_);
+        auto* new_fn = llvm::Function::Create(info.new_ft, old_fn->getLinkage(), "", &mod_);
         new_fn->takeName(old_fn);
         new_fn->setVisibility(old_fn->getVisibility());
         new_fn->setDSOLocal(old_fn->isDSOLocal());
@@ -1947,67 +1953,31 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
 
     // Phase 2: Rewrite all direct calls to rewritten functions AND indirect calls
     // with >64B aggregate return or parameter types.
-    struct CallRewrite {
-        llvm::CallInst* call = nullptr;
-        llvm::Function* direct_old = nullptr;
-    };
-    std::vector<CallRewrite> calls_to_rewrite;
+    std::vector<llvm::CallInst*> calls_to_rewrite;
     for (llvm::Function& f : mod_) {
-        if (f.isDeclaration()) continue;
         for (llvm::BasicBlock& bb : f) {
             for (llvm::Instruction& inst : bb) {
                 auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
                 if (!ci || ci->isInlineAsm()) continue;
-                if (llvm::Function* cf = ci->getCalledFunction()) {
-                    if (rewritten.count(cf) > 0u) {
-                        calls_to_rewrite.push_back({ci, cf});
-                    }
-                } else if (ci->isIndirectCall()) {
-                    llvm::FunctionType* cft = ci->getFunctionType();
-                    if (cft->isVarArg()) continue;
-                    bool needs = is_large_agg_type(cft->getReturnType());
-                    for (unsigned pi = 0; !needs && pi < cft->getNumParams(); ++pi) {
-                        if (is_large_agg_type(cft->getParamType(pi))) needs = true;
-                    }
-                    if (needs) calls_to_rewrite.push_back({ci, nullptr});
+                if (auto* cf = ci->getCalledFunction()) {
+                    if (rewritten.count(cf)) calls_to_rewrite.push_back(ci);
+                } else if (ci->isIndirectCall() && !ci->hasFnAttr("keel.c_abi_indirect") &&
+                           needs_rewrite(ci->getFunctionType())) {
+                    calls_to_rewrite.push_back(ci);
                 }
             }
         }
     }
 
-    for (const auto& cr : calls_to_rewrite) {
-        llvm::CallInst* ci = cr.call;
-        llvm::Function* caller = ci->getFunction();
-        llvm::FunctionType* old_ft = ci->getFunctionType();
-        llvm::Type* old_ret_ty = old_ft->getReturnType();
-        bool need_sret = false;
-        std::vector<bool> p_ind;
-        llvm::FunctionType* new_ft = nullptr;
-        llvm::Value* callee_val = nullptr;
-
-        if (cr.direct_old) {
-            const auto& info = rewritten[cr.direct_old];
-            need_sret = info.need_sret;
-            p_ind = info.param_indirect;
-            new_ft = info.new_ft;
-            callee_val = info.new_fn;
-        } else {
-            need_sret = is_large_agg_type(old_ret_ty);
-            p_ind.assign(old_ft->getNumParams(), false);
-            llvm::SmallVector<llvm::Type*, 8> new_params;
-            if (need_sret) new_params.push_back(ptr_ty);
-            for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
-                if (is_large_agg_type(old_ft->getParamType(pi))) {
-                    p_ind[pi] = true;
-                    new_params.push_back(ptr_ty);
-                } else {
-                    new_params.push_back(old_ft->getParamType(pi));
-                }
-            }
-            new_ft = llvm::FunctionType::get(need_sret ? void_ty : old_ret_ty, new_params, false);
-            callee_val = ci->getCalledOperand();
-        }
-
+    for (auto* ci : calls_to_rewrite) {
+        auto* caller = ci->getFunction();
+        auto* old_ft = ci->getFunctionType();
+        auto* old_ret_ty = old_ft->getReturnType();
+        auto* direct = ci->getCalledFunction();
+        const auto info = direct ? rewritten.at(direct) : rewrite_signature(old_ft);
+        const bool need_sret = info.need_sret;
+        const auto& p_ind = info.param_indirect;
+        auto* callee_val = direct ? info.new_fn : ci->getCalledOperand();
         llvm::IRBuilder<> cb(ci);
         cb.SetCurrentDebugLocation(ci->getDebugLoc());
         llvm::SmallVector<llvm::Value*, 8> new_args;
@@ -2031,7 +2001,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             }
         }
 
-        auto* new_call = cb.CreateCall(new_ft, callee_val, new_args);
+        auto* new_call = cb.CreateCall(info.new_ft, callee_val, new_args);
         new_call->setCallingConv(ci->getCallingConv());
         const llvm::AttributeList old_call_attrs = ci->getAttributes();
         for (const llvm::Attribute& attr : old_call_attrs.getFnAttrs()) {

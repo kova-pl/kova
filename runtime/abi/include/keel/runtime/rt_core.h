@@ -293,6 +293,10 @@ bool keel_rt_wait_fatal_emitted(void);
 void keel_rt_reset_fatal_packet_for_test(void);
 
 void keel_rt_domain_boot(void);
+#if !defined(KEEL_WASM_MINIMAL)
+/* Register at startup after boot, before launching workers. */
+bool keel_rt_on_flush(keel_shutdown_fn fn, void* ctx);
+#endif
 void keel_rt_domain_shutdown(void);
 
 void keel_rt_enter_shared_write_lock(void);
