@@ -93,3 +93,13 @@ class KpgoTrain(unittest.TestCase):
         result = self.invoke(KOVA, "run", self.source, "--obs=train", "--emit-llvm", ok=False)
         self.assertIn("run does not support --emit-llvm", result.stderr)
         self.assertFalse(self.fallback.exists())
+
+    def test_explicit_exit(self):
+        self.env["KOVA_STD_DIR"] = str(ROOT / "std")
+        self.source.write_text("package app\nimport std.process.{exit}\n" +
+                               PROGRAM.rstrip()[:-1] + "    exit(0)\n}\n")
+        self.build("--obs=train")
+        self.invoke(self.app, cwd=self.root)
+        doc = json.loads(self.fallback.read_bytes()[64:])
+        self.assertIn(("8", "4"), [(r["sampled_calls"], r["attributed_cost"])
+                                   for r in doc["generic_rows"]])

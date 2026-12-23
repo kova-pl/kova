@@ -50,7 +50,7 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
     let mut id: i64 = 0
     let mut edge: i64 = 0
     let mut entry = false
-    let mut flushed = false
+    let mut registered = false
     let mut identity = Bytes.new()
     for i in 0..lines.len() {
         let line = lines.index_get(i)
@@ -78,10 +78,6 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
                 edge = 0
             }
         }
-        if entry && starts_with(line, "  call void @keel_rt_domain_shutdown(") {
-            out.append_str("  call void @kova_train_flush(ptr @.kpgo.out, ptr @.kpgo.target, ptr @.kpgo.build)\n") catch { return Err("training flush") }
-            flushed = true
-        }
         if sig != "" && starts_with(line, "  br i1 ") {
             let end = find_byte_offset(line, ",", 8) ?? { return Err("invalid LLVM branch") }
             edge += 1
@@ -95,14 +91,16 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
         }
         if entry && starts_with(line, "  call void @keel_rt_domain_boot(") {
             out.append_str("  call void @keel_perf_counters_reset()\n") catch { return Err("training reset") }
+            out.append_str("  call void @kova_train_register(ptr @.kpgo.out, ptr @.kpgo.target, ptr @.kpgo.build)\n") catch { return Err("training registration") }
+            registered = true
         }
         if line == "}" { sig = ""; entry = false }
     }
-    if flushed {
+    if registered {
         let signatures = identity.to_str() catch { return Err("training build identity") }
         let build = blake3_hex(triple + ":" + pkg + ":" + signatures)
         globals.append_str(literal("@.kpgo.build", build) + literal("@.kpgo.out", path) + literal("@.kpgo.target", triple) +
-            "declare void @kova_train_flush(ptr, ptr, ptr)\n") catch { return Err("training output") }
+            "declare void @kova_train_register(ptr, ptr, ptr)\n") catch { return Err("training output") }
         if find_byte_offset(ir, "declare void @keel_perf_counters_reset(", 0).is_none() {
             globals.append_str("declare void @keel_perf_counters_reset()\n") catch { return Err("training reset") }
         }

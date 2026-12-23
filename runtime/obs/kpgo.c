@@ -1,5 +1,6 @@
 // Train-only worker shards. Each slot has one writer. The process collector
 // retains the shard after thread exit and snapshots it before domain shutdown.
+#include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_perf_counters.h"
 #include <stdatomic.h>
 #include <stdint.h>
@@ -61,7 +62,15 @@ typedef struct {
 extern int32_t kova_train_export(const row *, int64_t, const char *, const char *, uint32_t,
                                  const slow_counts *, const char *);
 
-void kova_train_flush(const char *path, const char *target, const char *build) {
+typedef struct {
+    const char *path, *target, *build;
+} train_output;
+
+static void kova_train_flush(keel_domain_t *domain, keel_shutdown_phase_t phase, void *ctx) {
+    (void)domain;
+    (void)phase;
+    const train_output *output = ctx;
+    const char *path = output->path;
     if (!*path) path = getenv("KOVA_PGO_OUT");
     if (!path || !*path) path = "default.kpgo";
     sample *first = atomic_load(&head);
@@ -90,10 +99,21 @@ void kova_train_flush(const char *path, const char *target, const char *build) {
     slow_counts slow = {snapshot.chunk_slow_path_growth, snapshot.chunk_slow_path_oversized,
                         snapshot.cold_err_allocs_total, snapshot.stackless_suspends,
                         snapshot.stackless_fallbacks};
-    if (kova_train_export(rows, (int64_t)used, path, target, atomic_load(&workers), &slow, build)) goto failure;
+    if (kova_train_export(rows, (int64_t)used, path, output->target, atomic_load(&workers), &slow, output->build)) goto failure;
     free(rows);
     return;
 failure:
     free(rows);
     fprintf(stderr, "kova: failed to export training profile to %s\n", path);
+}
+
+// The entry wrapper registers once. Both return and keel_exit shut down
+// the default domain, which runs this hook once before destroying roots.
+void kova_train_register(const char *path, const char *target, const char *build) {
+    static train_output output;
+    output = (train_output){path, target, build};
+    if (!keel_rt_on_flush(kova_train_flush, &output)) {
+        fprintf(stderr, "kova: failed to register training profile exporter\n");
+        abort();
+    }
 }
