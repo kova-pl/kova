@@ -1,4 +1,4 @@
-# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check
+# verify_cmd: cmake --build build/local-dev --target keel_rt_core_objects && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check
 # 0. runtime: Share source lists between the native core and WASM packs.
 set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
@@ -140,7 +140,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
-                SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+                SOURCES runtime/native/rt_wasip2.c runtime/core/cpu_features.c
+                        ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
                         runtime/native/rt_compress_native.c ${_keel_http_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
                               runtime/native/rt_compress_native.h ${_keel_http_headers})
@@ -151,6 +152,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
+            if(pack STREQUAL "micro")
+                list(APPEND sources runtime/core/cpu_features.c)
+            endif()
             set(pack_pic_flags ${pic_flags})
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 get_filename_component(pure_stem "${_kova_pure_${pack}}" NAME_WE)
@@ -252,6 +256,7 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
 else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
+    runtime/core/cpu_features.c
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
     ${_kova_native_collections_sources}
