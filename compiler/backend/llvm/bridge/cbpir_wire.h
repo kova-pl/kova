@@ -120,6 +120,7 @@ enum CbpirGlobalKind : uint8_t {
     CBPIR_GLOBAL_CTX_SLOT = 2u,
     CBPIR_GLOBAL_TLS      = 3u,
     CBPIR_GLOBAL_CTX_KEY  = 4u,
+    CBPIR_GLOBAL_MV_CACHE = 5u,
 };
 
 inline constexpr uint8_t CBPIR_GLOBALF_PRIVATE_TRAIT = 1u << 0;
@@ -151,6 +152,15 @@ inline constexpr uint32_t CBPIR_FN_TLS_CELL        = 1u << 18;
 inline constexpr uint32_t CBPIR_FN_DPS_SRET        = 1u << 19;
 inline constexpr uint32_t CBPIR_FN_COMPACT_RESULT  = 1u << 20;
 inline constexpr uint32_t CBPIR_FN_SL_ENTRY        = 1u << 21;
+inline constexpr uint32_t CBPIR_FN_MULTIVERSION      = 1u << 22;
+inline constexpr uint32_t CBPIR_FN_MV_X86_V2         = 1u << 24;
+inline constexpr uint32_t CBPIR_FN_MV_X86_V3         = 1u << 25;
+inline constexpr uint32_t CBPIR_FN_MV_X86_V4         = 1u << 26;
+inline constexpr uint32_t CBPIR_FN_MV_ARM64_NEON     = 1u << 27;
+inline constexpr uint32_t CBPIR_FN_MV_ARM64_DOTPROD  = 1u << 28;
+inline constexpr uint32_t CBPIR_FN_MV_ARM64_CRC32    = 1u << 29;
+inline constexpr uint32_t CBPIR_FN_MV_ARM64_SVE      = 1u << 30;
+inline constexpr uint32_t CBPIR_FN_MV_TARGET_MASK    = 127u << 24;
 inline constexpr uint32_t CBPIR_FN_OPTSIZE         = 1u << 23;
 
 // ---------------------------------------------------------------------------
