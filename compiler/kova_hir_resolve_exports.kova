@@ -1381,6 +1381,22 @@ pub fn hir_validate_and_intern_const_arg(hir: TypedHir, span: AstSpan, value: i6
     return hir.pool.intern_type_param("$const$" + dec, hir_u32(value))
 }
 
+fn hir_intern_bool_arg(hir: TypedHir, value: bool) -> TypeId {
+    if value { return hir.pool.intern_type_param("$const$true", 1) }
+    return hir.pool.intern_type_param("$const$false", 0)
+}
+
+fn hir_named_const_arg(hir: TypedHir, ctx: HirResolveContext, span: AstSpan,
+                       name: String, value: HirConstInt) -> TypeId {
+    // const_ints also stores boolean constants as 0/1.
+    if let Some(gid) = ctx.global_by_name.get(name) {
+        if hir.globals.index_get(hir_i64(gid)).type_id == HIR_TID_BOOL {
+            return hir_intern_bool_arg(hir, value.value != 0)
+        }
+    }
+    return hir_validate_and_intern_const_arg(hir, span, value.value, value.is_unsigned_hi)
+}
+
 fn const_op(node: AstNode) -> String {
     let op = hir_i64(node.data0)
     if node.kind == AST_EXPR_UNARY {
@@ -1448,12 +1464,12 @@ pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveCon
         return hir_resolve_const_expr(arena, hir, ctx, tparams, an.data0)
     }
     if an.kind == AST_EXPR_BOOL {
-        if an.flags != 0 { return hir.pool.intern_type_param("$const$true", 1) }
-        return hir.pool.intern_type_param("$const$false", 0)
+        return hir_intern_bool_arg(hir, an.flags != 0)
     }
     if an.kind == AST_EXPR_IDENT {
         let name = arena.str_at(an.data0)
         if let Some(tp) = tparams.get(name) { return tp }
+        if let Some(cv) = ctx.const_ints.get(name) { return hir_named_const_arg(hir, ctx, an.span, name, cv) }
     }
     let op = if an.kind == AST_EXPR_UNARY || an.kind == AST_EXPR_BINARY { const_op(an) } else { "" }
     let is_bool = op == "!" || op == "==" || op == "!="
@@ -1468,10 +1484,7 @@ pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveCon
     }
     let ce = hir_eval_const_int_checked(arena, ctx, id)
     if ce.status == HIR_CONST_EVAL_OK {
-        if is_bool {
-            if ce.value != 0 { return hir.pool.intern_type_param("$const$true", 1) }
-            return hir.pool.intern_type_param("$const$false", 0)
-        }
+        if is_bool { return hir_intern_bool_arg(hir, ce.value != 0) }
         return hir_validate_and_intern_const_arg(hir, an.span, ce.value, ce.is_unsigned_hi)
     }
     if ce.status == HIR_CONST_EVAL_INVALID {
@@ -1510,13 +1523,13 @@ fn hir_resolve_generic_type_arg(arena: AstArena, stream_opt: Option[SyntaxTokenS
                       ctx.type_by_name.contains(short)
         if !is_type {
             if let Some(cv) = ctx.const_ints.get(cname) {
-                return hir_validate_and_intern_const_arg(hir, an.span, cv.value, cv.is_unsigned_hi)
+                return hir_named_const_arg(hir, ctx, an.span, cname, cv)
             }
             if let Some(cv2) = ctx.const_ints.get(lookup) {
-                return hir_validate_and_intern_const_arg(hir, an.span, cv2.value, cv2.is_unsigned_hi)
+                return hir_named_const_arg(hir, ctx, an.span, lookup, cv2)
             }
             if let Some(cv3) = ctx.const_ints.get(short) {
-                return hir_validate_and_intern_const_arg(hir, an.span, cv3.value, cv3.is_unsigned_hi)
+                return hir_named_const_arg(hir, ctx, an.span, short, cv3)
             }
         }
     }
