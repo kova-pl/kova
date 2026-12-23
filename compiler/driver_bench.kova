@@ -428,7 +428,7 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
 }
 
 struct BenchAudit {
-    instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
+    prev_addr: i64, instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
 }
 
 fn bench_hex(ch: i64) -> bool {
@@ -463,7 +463,10 @@ fn bench_instruction(line: String, arm: bool, otool: bool, mut audit: BenchAudit
     let address = i
     while i < n && bench_hex(str_at(line, i)) { i += 1 }
     if i == address || i == n { return }
-    if !otool {
+    let address_end = i
+    if otool {
+        if str_at(line, i) > 32 { return }
+    } else {
         if str_at(line, i) != 58 { return }
         i += 1
     }
@@ -483,7 +486,24 @@ fn bench_instruction(line: String, arm: bool, otool: bool, mut audit: BenchAudit
     let op = str_slice(line, start, i)
     let args = str_slice(line, i, n)
     audit.instructions += 1
-    if arm { audit.bytes += 4 }
+    if arm {
+        audit.bytes += 4
+    } else if otool {
+        let mut addr: i64 = 0
+        for j in address..address_end {
+            let ch = str_at(line, j)
+            let digit = if ch <= 57 { ch - 48 } else if ch <= 70 { ch - 55 } else { ch - 87 }
+            addr = addr * 16 + digit
+        }
+        // Reserve one byte for the last instruction. Each new address supplies
+        // the previous instruction's length while keeping that reserve.
+        if audit.prev_addr > 0 && addr > audit.prev_addr {
+            audit.bytes += addr - audit.prev_addr
+        } else {
+            audit.bytes += 1
+        }
+        audit.prev_addr = addr
+    }
     let call = op == "call" || op == "callq" || op == "bl" || op == "blr"
     if call { audit.calls += 1 }
     if bench_vector(op, args) { audit.simd += 1 }
@@ -515,7 +535,7 @@ fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result
     let (tool, dump) = bench_dump(bin)?
     let otool = tool == "otool"
     let arm = host_arch() == "aarch64" || host_arch() == "arm64"
-    let mut audit = BenchAudit { instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
+    let mut audit = BenchAudit { prev_addr: 0, instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
     let mut json = JsonBuilder.new()
     defer json.close()
     json.begin_object()
@@ -531,6 +551,7 @@ fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result
         let line = part.value
         let symbol = bench_header(line, otool)
         if symbol != "" {
+            audit.prev_addr = 0
             active = contains(symbol, opts.symbol)
             if active {
                 matched = true
