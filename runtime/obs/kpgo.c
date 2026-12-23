@@ -59,9 +59,9 @@ typedef struct {
 } slow_counts;
 
 extern int32_t kova_train_export(const row *, int64_t, const char *, const char *, uint32_t,
-                                 const slow_counts *);
+                                 const slow_counts *, const char *);
 
-void kova_train_flush(const char *path, const char *target) {
+void kova_train_flush(const char *path, const char *target, const char *build) {
     if (!*path) path = getenv("KOVA_PGO_OUT");
     if (!path || !*path) path = "default.kpgo";
     sample *first = atomic_load(&head);
@@ -90,7 +90,7 @@ void kova_train_flush(const char *path, const char *target) {
     slow_counts slow = {snapshot.chunk_slow_path_growth, snapshot.chunk_slow_path_oversized,
                         snapshot.cold_err_allocs_total, snapshot.stackless_suspends,
                         snapshot.stackless_fallbacks};
-    if (kova_train_export(rows, (int64_t)used, path, target, atomic_load(&workers), &slow)) goto failure;
+    if (kova_train_export(rows, (int64_t)used, path, target, atomic_load(&workers), &slow, build)) goto failure;
     free(rows);
     return;
 failure:

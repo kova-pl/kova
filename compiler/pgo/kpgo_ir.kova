@@ -7,7 +7,7 @@ import stage1.storage.text.{domain_split}
 import std.bytes.{Bytes}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice, find_byte_offset, starts_with, replace_all, repeat}
+import std.text.{byte_slice, find_byte_offset, starts_with, replace_all, repeat, contains}
 
 fn literal(name: String, value: String) -> String {
     let escaped = replace_all(replace_all(replace_all(value, "\\", "\\5C"), "\"", "\\22"), "\n", "\\0A")
@@ -35,7 +35,11 @@ fn probe(mut out: Bytes, mut globals: Bytes, pkg: String, sig: String, body: Str
 }
 
 pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: String) -> Result[String, String] {
-    let pkg = if package_name == "" { "main" } else { package_name }
+    // The query driver uses a source filename as the synthetic package
+    // name for a standalone program. Do not persist checkout paths.
+    let pkg = if package_name == "" || contains(package_name, "/") || contains(package_name, "\\") {
+        "main"
+    } else { package_name }
     if starts_with(pkg, "rt.") || starts_with(pkg, "std.") { return Ok(ir) }
     let mut out = Bytes.new()
     let mut globals = Bytes.new()
@@ -47,6 +51,7 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
     let mut edge: i64 = 0
     let mut entry = false
     let mut flushed = false
+    let mut identity = Bytes.new()
     for i in 0..lines.len() {
         let line = lines.index_get(i)
         if starts_with(line, "define ") {
@@ -55,7 +60,8 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
             let name = byte_slice(line, start + 1, end)
             entry = name == "main"
             if !entry {
-                sig = blake3_hex(name)
+                let signature_end = find_byte_offset(line, ")", end) ?? { return Err("invalid LLVM signature") }
+                sig = blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + byte_slice(line, 7, signature_end + 1))
                 // Use pre-optimization structure, excluding debug metadata
                 // numbers, paths, instruction addresses and CGU numbering.
                 let mut structure = Bytes.new()
@@ -66,12 +72,14 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
                     structure.append_str(byte_slice(op, 0, stop) + "\n") catch { return Err("training structure") }
                     j += 1
                 }
-                body = blake3_hex(structure.to_str() catch { return Err("training structure") })
+                let shape = structure.to_str() catch { return Err("training structure") }
+                body = blake3_hex("kova.pgo.hir.v1:" + shape)
+                identity.append_str(sig + body) catch { return Err("training build identity") }
                 edge = 0
             }
         }
         if entry && starts_with(line, "  call void @keel_rt_domain_shutdown(") {
-            out.append_str("  call void @kova_train_flush(ptr @.kpgo.out, ptr @.kpgo.target)\n") catch { return Err("training flush") }
+            out.append_str("  call void @kova_train_flush(ptr @.kpgo.out, ptr @.kpgo.target, ptr @.kpgo.build)\n") catch { return Err("training flush") }
             flushed = true
         }
         if sig != "" && starts_with(line, "  br i1 ") {
@@ -91,8 +99,10 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
         if line == "}" { sig = ""; entry = false }
     }
     if flushed {
-        globals.append_str(literal("@.kpgo.out", path) + literal("@.kpgo.target", triple) +
-            "declare void @kova_train_flush(ptr, ptr)\n") catch { return Err("training output") }
+        let signatures = identity.to_str() catch { return Err("training build identity") }
+        let build = blake3_hex(triple + ":" + pkg + ":" + signatures)
+        globals.append_str(literal("@.kpgo.build", build) + literal("@.kpgo.out", path) + literal("@.kpgo.target", triple) +
+            "declare void @kova_train_flush(ptr, ptr, ptr)\n") catch { return Err("training output") }
         if find_byte_offset(ir, "declare void @keel_perf_counters_reset(", 0).is_none() {
             globals.append_str("declare void @keel_perf_counters_reset()\n") catch { return Err("training reset") }
         }
