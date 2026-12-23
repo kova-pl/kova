@@ -1,5 +1,6 @@
 //! verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/channel_overaligned_payload.kova && "${KOVA_BIN:-./build/kova}" test tests/conformance/std_prod_primitives.kova
 //! Typed channels, one-shot channels, and shared wait status.
+//! verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check
 
 package std.sync
 
@@ -172,21 +173,22 @@ impl[T] Channel[T] {
         return None
     }
 
-    pub fn close(self) -> void {
+    pub fn close(move self) -> void {
         unsafe { keel_vthread_chan_close(self.handle) }
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         assert_msg(self.owned, "only the owner can destroy a channel")
+        let h = self.handle
         {
             self.close()
             let slot = unsafe { keel_vthread_slot_create() }
             defer { unsafe { keel_vthread_slot_destroy(slot) } }
-            while unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
+            while unsafe { keel_vthread_chan_try_recv(h, slot) } == 1 {
                 channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
             }
         }
-        unsafe { keel_sync_chan_destroy(self.handle) }
+        unsafe { keel_sync_chan_destroy(h) }
     }
 }
 
@@ -330,14 +332,14 @@ impl[T] Oneshot[T] {
         return value
     }
 
-    pub fn close(self) -> void {
+    pub fn close(move self) -> void {
         self.gate.lock()
         self.state.set(ONESHOT_CLOSED)
         self.channel.close()
         self.gate.unlock()
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void {
         let gate = self.gate
         let state = self.state
         let channel = self.channel

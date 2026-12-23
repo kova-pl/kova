@@ -7,7 +7,7 @@ import std.sync.{LockSlot}
 import std.obs.trace.{TraceParent, TraceState, trace_id, span_id, parse_traceparent, format_traceparent, parse_tracestate, format_tracestate}
 import std.obs.logging.task_fields.{TaskLogFields}
 import std.time.{Deadline}
-import std.task.{TaskMgr, TaskScope, SpawnErr, monotonic_now_ns, scope}
+import std.task.{TaskMgr, TaskScope, TaskScopeHandle, SpawnErr, monotonic_now_ns, scope}
 import std.obs.fields.{LogFields, with_log_fields}
 import std.crypto.random.{random_hex}
 import std.collections.{Vec}
@@ -230,7 +230,7 @@ pub struct HttpTraceContext {
 }
 
 pub struct RequestScope {
-    pub tasks: TaskScope,
+    pub tasks: TaskScopeHandle,
     pub trace: Option[HttpTraceContext],
 }
 
@@ -265,12 +265,13 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 
 fn http_dispatch[H: HttpPeerHandler + Send + Sync](manager: TaskMgr, move request: HttpRequest, trace: Option[HttpTraceContext],
     handler: H) -> HttpResponse {
-    let children = TaskScope.new(manager, Deadline.none())
+    let mut children = TaskScope.new(manager, Deadline.none())
+    let children_handle = children.handle()
     let Some(incoming) = Some(move request) else {
         children.destroy()
         return HttpResponse.internal_error("request already dispatched")
     }
-    let result = handler.handle(move incoming, RequestScope { tasks: children, trace: trace }) catch {
+    let result = handler.handle(move incoming, RequestScope { tasks: children_handle, trace: trace }) catch {
         return HttpResponse.internal_error("Internal Server Error")
     }
     children.join() catch {
