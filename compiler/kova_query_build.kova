@@ -1690,8 +1690,7 @@ fn qbuild_read_static(cursor: JsonCursor, target: String, mirror: String,
                     } else { cursor.skip_value()? }
                 }
                 if name == "" || id == "" || url == "" || !starts_with(integrity, "sha256-") ||
-                    base.packs.contains(name) || base.names.contains(id) { return Err(JsonDecodeErr.InvalidSyntax) }
-                base.names.insert(id, name)
+                    base.packs.contains(name) { return Err(JsonDecodeErr.InvalidSyntax) }
                 base.packs.insert(name, QbuildStaticPack { id: id, url: url, integrity: integrity, preload: deps })
                 stored = true
             }
@@ -1890,7 +1889,6 @@ fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
 fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBackendOptions,
                       roots: LilRoots, db: QueryDb, packages: DomainVec[QbuildWasmPackage],
                       entry: u32, base: QbuildStaticBase, cache: String) -> Result[void, String] {
-    if output != "" && !qbuild_ensure_dir(output) && !hps_create_directory(output) { return Err("cannot create Wasm bundle directory " + output) }
     let providers = base.providers
     let chunks = DomainVec[QbuildWasmChunk].new()
     defer {
@@ -1911,11 +1909,24 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
     layers.push("keel_rt_core")
     layers.push("std_core")
     if options.wasm_debug { layers.push("keel_rt_debug") }
-    for name in layers { qbuild_static_order(base, name, order, selected)? }
-    for pkg in packages {
-        qbuild_static_order(base, db.pkgs.index_get(qdb_i64(pkg.pid)).pkg_name, order, selected)?
-    }
+    let names = DomainVec[String].new()
+    defer names.drop()
+    for name in layers { names.push(name) }
+    for pkg in packages { names.push(db.pkgs.index_get(qdb_i64(pkg.pid)).pkg_name) }
+    for name in names { qbuild_static_order(base, name, order, selected)? }
     if base.packs.len() > 0 && order.len() == 0 { return Err("no matching packages in Wasm static manifest") }
+
+    // Reserve the entire selected namespace before linking or touching output.
+    let ids = DomainMap[String, bool].new()
+    defer ids.drop()
+    for name in order { ids.insert(base.packs.index_get(name).id, true) }
+    for name in names {
+        if selected.contains(name) { continue }
+        let id = "keel:" + name + "@1"
+        if ids.contains(id) { return Err("duplicate Wasm logical ID " + id) }
+        ids.insert(id, true)
+    }
+    if output != "" && !qbuild_ensure_dir(output) && !hps_create_directory(output) { return Err("cannot create Wasm bundle directory " + output) }
     for name in order {
         let pack = base.packs.index_get(name)
         // External modules have no local export section to scan. Tell the
@@ -1947,8 +1958,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         let inputs = DomainVec[String].new()
         defer inputs.drop()
         let mut opts = options
-        let name = if i < 0 { layers.index_get(i + layers.len()) }
-            else { db.pkgs.index_get(qdb_i64(packages.index_get(i).pid)).pkg_name }
+        let name = names.index_get(i + layers.len())
         if selected.contains(name) {
             modules.push(DomainBytes.new())
             i -= 1
@@ -2008,8 +2018,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
     }
     i = -layers.len()
     while i < packages.len() {
-        let name = if i < 0 { layers.index_get(i + layers.len()) }
-            else { db.pkgs.index_get(qdb_i64(packages.index_get(i).pid)).pkg_name }
+        let name = names.index_get(i + layers.len())
         if selected.contains(name) { i += 1; continue }
         let raw = modules.index_get(packages.len() - 1 - i)
         let id = "keel:" + name + "@1"
@@ -3068,6 +3077,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mirror = driver_option(plan, "--wasm-base-url") ?? { "" }
         qbuild_read_static(JsonCursor.create(source), target_triple, mirror, base) catch {
             return qbuild_err("invalid or incompatible Wasm static manifest " + resolved)
+        }
+        let names = base.packs.keys()
+        defer names.drop()
+        for name in names {
+            let id = base.packs.index_get(name).id
+            if base.names.contains(id) { return qbuild_err("duplicate Wasm logical ID " + id) }
+            base.names.insert(id, name)
         }
     }
     let wasm_debug = is_wasm_target && driver_has_option(plan, "--wasm-debug")

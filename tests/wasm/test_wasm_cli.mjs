@@ -565,6 +565,22 @@ async function suppliedManifest(compiler, work) {
   const check = JSON.parse(cli(compiler, ["check", app, ...args, `--wasm-base-url=${mirror}`], work).stdout)
   assert.deepEqual(check.integrity, map.integrity)
   for (const pack of Object.values(packages)) assert.equal(check.imports[pack.logical_id], mirror + pack.url)
+  for (const id of [bundle.map.entry, logicalId(bundle, "std_core"), packages.keel_rt_core.logical_id]) {
+    const collision = join(work, "collision")
+    const conflicting = {keel_rt_core: packages.keel_rt_core,
+      "std.json": {...packages["std.json"], logical_id: id, preload: []}}
+    await writeFile(manifest, JSON.stringify({
+      schema: "keel.wasm-static-manifest.v1", target: browserTarget, packages: conflicting,
+    }))
+    const result = spawnSync(compiler, ["build", app, "--release", "-o", collision, ...args], {
+      cwd: work, encoding: "utf8", env: {...process.env, KEEL_DEBUG_WASM_CACHE: "1"},
+    })
+    assert.ifError(result.error)
+    assert.notEqual(result.status, 0)
+    assert.ok(result.stderr.includes("duplicate Wasm logical ID " + id), result.stderr)
+    assert.doesNotMatch(result.stderr, /\[wasm-cache\]/)
+    assert.ok(!existsSync(collision))
+  }
 }
 
 async function externalCores(compiler, work) {
