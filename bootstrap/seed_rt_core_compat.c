@@ -185,7 +185,7 @@ SEED_WEAK int64_t keel_vthread_pump(int64_t manager, int64_t limit);
 int64_t keel_vthread_pump(int64_t manager, int64_t limit) {
     (void)manager;
     (void)limit;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
@@ -229,7 +229,7 @@ int64_t keel_vthread_join_cleanup(int64_t manager, int64_t deadline_ns) {
 SEED_WEAK int64_t keel_vthread_destroy_checked(int64_t manager);
 int64_t keel_vthread_destroy_checked(int64_t manager) {
     (void)manager;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK int64_t keel_vthread_offload_cpu(int64_t manager,
