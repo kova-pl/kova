@@ -1183,6 +1183,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
     const bool dps_sret = fn_is_dps_sret_[callee_id];
     const bool compact_res = fn_is_compact_res_[callee_id];
     const bool borrowed = (cf.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
+    const bool expand_mut_slice = expands_mut_slice_params(callee_id);
 
     llvm::SmallVector<llvm::Value*, 8> call_args;
     PirPlace dps_slot{};
@@ -1233,6 +1234,11 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             if (!coerce_val(fctx, av, expected_tid, av, err)) {
                 err = "call " + std::string(cname) + ": " + err;
                 return false;
+            }
+            if (expand_mut_slice && is_mut_slice_type(expected_tid)) {
+                call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));
+                call_args.push_back(builder_.CreateExtractValue(av.v, {1u}));
+                continue;
             }
         }
         call_args.push_back(av.v);
@@ -1328,11 +1334,29 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     PirVal callable{};
     if (!eval_val(fctx, ins.op2, callable, err)) return false;
 
+    const auto* ct = types_.raw_type(callable.type_id);
+    const bool expand_mut_slice = (ct && ct->kind == CBPIR_TY_CLOSURE);
     llvm::SmallVector<llvm::Value*, 8> args;
     llvm::SmallVector<llvm::Type*, 8> arg_tys;
     for (uint32_t i = 0; i < ins.op1; ++i) {
         PirVal av{};
         if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], av, err)) return false;
+        uint32_t param_tid = av.type_id;
+        if (ct && i < ct->extra_len &&
+            static_cast<size_t>(ct->extra_start) + i < view_.extra_u32_count) {
+            uint32_t exp_tid = view_.extra_u32[ct->extra_start + i];
+            if (exp_tid != CBPIR_NONE) param_tid = exp_tid;
+        }
+        if (expand_mut_slice && is_mut_slice_type(param_tid) && !av.v->getType()->isPointerTy()) {
+            if (!coerce_val(fctx, av, param_tid, av, err)) return false;
+            llvm::Value* data_ptr = builder_.CreateExtractValue(av.v, {0u});
+            llvm::Value* slice_len = builder_.CreateExtractValue(av.v, {1u});
+            args.push_back(data_ptr);
+            arg_tys.push_back(data_ptr->getType());
+            args.push_back(slice_len);
+            arg_tys.push_back(slice_len->getType());
+            continue;
+        }
         args.push_back(av.v);
         arg_tys.push_back(av.v->getType());
     }
@@ -1341,7 +1365,6 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     if (!ret_ty) return false;
     const bool dyn_sync = (ins.flags & CBPIR_IF_DYN_SYNC) != 0u;
 
-    const auto* ct = types_.raw_type(callable.type_id);
     if (callable.v->getType()->isPointerTy() || (ct && ct->kind == CBPIR_TY_FNPTR)) {
         auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
         auto* call = builder_.CreateCall(ft, callable.v, args);
