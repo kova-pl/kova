@@ -225,6 +225,10 @@ bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result
     (void)job; (void)out_status; (void)out_result;
     abort();
 }
+bool kova_offload_cancel_async(void* job) {
+    (void)job;
+    abort();
+}
 void kova_offload_release_async(void* job) {
     (void)job;
     abort();

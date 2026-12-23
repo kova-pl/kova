@@ -99,6 +99,7 @@ extern int32_t kova_offload_arm_async(void* pool, void* callback, void* arg, voi
                                       bool wait_admission, void (*notify_cb)(void*, int32_t),
                                       void* notify_ctx, void** out_job);
 extern bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result);
+extern bool kova_offload_cancel_async(void* job);
 extern void kova_offload_release_async(void* job);
 extern bool kova_offload_release_async_detached(void* job);
 
@@ -310,8 +311,16 @@ typedef struct {
     keel_coro_frame_hdr_t hdr;
     void* handle;
     bool is_fd;
+    bool shielded;
+    bool park_unlinked;
     int32_t* out;
 } sl_reactor_frame_t;
+
+static void sl_reactor_park_unlink(sl_reactor_frame_t* f, keel_task_ctx_t* ctx) {
+    if (!f || f->park_unlinked) return;
+    f->park_unlinked = true;
+    kova_sl_ctx_park_unlink(ctx);
+}
 
 static void sl_reactor_cancel_hook(void* arg) {
     sl_reactor_frame_t* f = (sl_reactor_frame_t*)arg;
@@ -324,6 +333,16 @@ static void sl_reactor_cancel_hook(void* arg) {
 
 static int32_t sl_reactor_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_reactor_frame_t* f = (sl_reactor_frame_t*)h;
+    if (!f->shielded && sl_effective_canceled(ctx)) {
+        sl_reactor_cancel_hook(f);
+        keel_sl_park_clear(ctx);
+        sl_reactor_park_unlink(f, ctx);
+        if (f->out) *f->out = (int32_t)KEEL_IO_CANCELED;
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
     int32_t st = 0;
     if (f->handle) {
         bool ready;
@@ -345,6 +364,7 @@ static int32_t sl_reactor_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
         if (f->is_fd) keel_reactor_wait_fd_release(handle);
         else keel_reactor_timer_release((keel_reactor_timer_t*)handle);
     }
+    sl_reactor_park_unlink(f, ctx);
     if (f->out) *f->out = st;
     h->resume_fn = NULL;
     h->state = 0xFFFFFFFFu;
@@ -356,6 +376,7 @@ static int32_t sl_reactor_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
     sl_reactor_frame_t* f = (sl_reactor_frame_t*)h;
     if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
     sl_reactor_cancel_hook(f);
+    sl_reactor_park_unlink(f, ctx);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
 }
@@ -382,6 +403,8 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
     }
     f->handle = timer;
     f->is_fd = false;
+    f->shielded = cancel && ((const keel_cancel_state_t*)cancel)->shielded;
+    f->park_unlinked = false;
     f->out = out;
     keel_coro_frame_link(ctx, &f->hdr, sl_reactor_resume, sl_reactor_destroy,
                          "keel.sl.reactor_sleep", sizeof(*f), flags);
@@ -411,6 +434,8 @@ keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* 
     }
     f->handle = handle;
     f->is_fd = true;
+    f->shielded = cancel && ((const keel_cancel_state_t*)cancel)->shielded;
+    f->park_unlinked = false;
     f->out = out;
     keel_coro_frame_link(ctx, &f->hdr, sl_reactor_resume, sl_reactor_destroy,
                          "keel.sl.reactor_wait_fd", sizeof(*f), flags);
@@ -1692,7 +1717,16 @@ typedef struct {
     int32_t* status_out;
     void* owned_arg;
     bool is_connect_addr;
+    bool uninterruptible;
+    bool shielded;
+    bool park_unlinked;
 } sl_offload_frame_t;
+
+static void sl_offload_park_unlink(sl_offload_frame_t* f, keel_task_ctx_t* ctx) {
+    if (!f || f->park_unlinked) return;
+    f->park_unlinked = true;
+    kova_sl_ctx_park_unlink(ctx);
+}
 
 static void sl_offload_cancel_hook(void* arg) {
     sl_offload_frame_t* f = (sl_offload_frame_t*)arg;
@@ -1716,6 +1750,34 @@ static void sl_offload_cancel_hook(void* arg) {
 
 static int32_t sl_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_offload_frame_t* f = (sl_offload_frame_t*)h;
+    if (!f->uninterruptible && !f->shielded && sl_effective_canceled(ctx)) {
+        if (f->is_connect_addr) {
+            sl_offload_cancel_hook(f);
+            keel_sl_park_clear(ctx);
+            sl_offload_park_unlink(f, ctx);
+            if (f->result_out) *f->result_out = -1;
+            if (f->status_out) *f->status_out = (int32_t)KEEL_IO_CANCELED;
+            h->resume_fn = NULL;
+            h->state = 0xFFFFFFFFu;
+            h->flags |= KEEL_CORO_HDR_COMPLETED;
+            return KEEL_POLL_READY;
+        }
+        if (!f->job || kova_offload_cancel_async(f->job)) {
+            sl_offload_cancel_hook(f);
+            keel_sl_park_clear(ctx);
+            sl_offload_park_unlink(f, ctx);
+            if (f->status_out) *f->status_out = (int32_t)KEEL_IO_CANCELED;
+            h->resume_fn = NULL;
+            h->state = 0xFFFFFFFFu;
+            h->flags |= KEEL_CORO_HDR_COMPLETED;
+            return KEEL_POLL_READY;
+        }
+        /* The worker is actively RUNNING and still borrows caller arg. Keep the
+         * frame parked until callback(arg) exits and signals completion. */
+        h->state = 1;
+        h->async_hdr.suspend_point = 1;
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_OFFLOAD, 0, sl_offload_cancel_hook, f);
+    }
     int32_t st = 10;
     int64_t val = 0;
     if (f->job) {
@@ -1729,6 +1791,7 @@ static int32_t sl_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
         f->job = NULL;
         (void)kova_offload_release_async_detached(job);
     }
+    sl_offload_park_unlink(f, ctx);
     if (f->is_connect_addr) {
         sl_connect_addr_arg_t* req = (sl_connect_addr_arg_t*)f->owned_arg;
         f->owned_arg = NULL;
@@ -1757,6 +1820,7 @@ static int32_t sl_offload_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
     sl_offload_frame_t* f = (sl_offload_frame_t*)h;
     if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
     sl_offload_cancel_hook(f);
+    sl_offload_park_unlink(f, ctx);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
 }
@@ -1765,6 +1829,7 @@ static keel_coro_frame_hdr_t* sl_offload_init_impl(keel_task_ctx_t* ctx, void* p
                                                    int64_t (*callback)(void*), void* arg,
                                                    void* cancel, bool wait_admission,
                                                    void* owned_arg, bool is_connect_addr,
+                                                   bool uninterruptible,
                                                    int64_t* result_out, int32_t* status_out,
                                                    const char* name) {
     if (!pool || !callback) {
@@ -1803,6 +1868,9 @@ static keel_coro_frame_hdr_t* sl_offload_init_impl(keel_task_ctx_t* ctx, void* p
     f->status_out = status_out;
     f->owned_arg = owned_arg;
     f->is_connect_addr = is_connect_addr;
+    f->uninterruptible = uninterruptible;
+    f->shielded = cancel && ((const keel_cancel_state_t*)cancel)->shielded;
+    f->park_unlinked = false;
     keel_coro_frame_link(ctx, &f->hdr, sl_offload_resume, sl_offload_destroy, name, sizeof(*f), flags);
     return &f->hdr;
 }
@@ -1810,8 +1878,8 @@ static keel_coro_frame_hdr_t* sl_offload_init_impl(keel_task_ctx_t* ctx, void* p
 keel_coro_frame_hdr_t* keel_sl_offload_run_init(keel_task_ctx_t* ctx, void* pool,
                                                 int64_t (*callback)(void*), void* arg, void* cancel,
                                                 int64_t* result_out, int32_t* out) {
-    return sl_offload_init_impl(ctx, pool, callback, arg, cancel, false, NULL, false, result_out, out,
-                                "keel.sl.offload_run");
+    return sl_offload_init_impl(ctx, pool, callback, arg, cancel, false, NULL, false, false,
+                                result_out, out, "keel.sl.offload_run");
 }
 
 keel_coro_frame_hdr_t* keel_sl_ffi_offload_blocking_init(keel_task_ctx_t* ctx, int64_t (*callback)(void*),
@@ -1822,8 +1890,8 @@ keel_coro_frame_hdr_t* keel_sl_ffi_offload_blocking_init(keel_task_ctx_t* ctx, i
         if (out) *out = callback(arg);
         return NULL;
     }
-    return sl_offload_init_impl(ctx, pool, callback, arg, NULL, true, NULL, false, out, NULL,
-                                "keel.sl.ffi_offload");
+    return sl_offload_init_impl(ctx, pool, callback, arg, NULL, true, NULL, false, true,
+                                out, NULL, "keel.sl.ffi_offload");
 }
 
 keel_coro_frame_hdr_t* keel_sl_tcp_connect_addr_init(keel_task_ctx_t* ctx, const char* host,
@@ -1844,7 +1912,7 @@ keel_coro_frame_hdr_t* keel_sl_tcp_connect_addr_init(keel_task_ctx_t* ctx, const
     if (host_len) memcpy(req->host, host, host_len);
     req->host[host_len] = '\0';
     return sl_offload_init_impl(ctx, pool, sl_connect_addr_worker, req, keel_cancel_current(),
-                                true, req, true, out, NULL, "keel.sl.tcp_connect_addr");
+                                true, req, true, false, out, NULL, "keel.sl.tcp_connect_addr");
 }
 
 /* ============================================================
