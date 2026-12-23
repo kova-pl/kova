@@ -321,3 +321,36 @@ fn eof_after_settings() -> Result[void, H2Err] {
 fn clean_eof() -> void {
     if backend_name() != "none" { assert(eof_after_settings().is_ok()) }
 }
+
+fn retry_timeout() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.timeouts.read_header_ns = 50000000
+    config.timeouts.idle_ns = 50000000
+    let pool = HttpClientPool.new(config)
+    let ready = pool.acquire(url)?
+    let mut responder = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer responder.close()
+    let slow = pool.acquire(url)?
+    let mut stalled = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer stalled.close()
+    let data = Bytes.from_str("HTTP/1.1 204 No Content\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut responder, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    // Checkout is LIFO. The first attempt will wait for a missing response.
+    ready.release()
+    slow.release()
+    let response = pool.get(url)?
+    assert(response.status == 204)
+    let stats = pool.stats()
+    assert(stats.reused == 2 && stats.idle == 1 && stats.active == 0)
+    return Ok(void)
+}
+
+@test("GET retires a timed-out wire and retries on a healthy connection")
+fn retry_read() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(retry_timeout().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}

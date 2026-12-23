@@ -3,12 +3,12 @@ package std.http
 
 import std.time.{Instant, Duration}
 import std.io.{Reactor}
-import types
 import std.sync.{Mutex, LockSlot}
 import std.collections.{Vec}
 import std.tls.{TlsClientConfig}
 import std.text.{to_lower}
 import std.sync.atomic.owners.{LockRefs}
+import types
 import client
 import wire
 
@@ -113,12 +113,15 @@ pub struct PoolConfig {
     pub failure_threshold: i64,
     pub cooldown_ms: i64,
     pub retry: RetryPolicy,
+    /// Per-request wire deadlines, independent of idle pool eviction.
+    pub timeouts: HttpTimeouts,
 }
 
 impl PoolConfig {
     pub fn defaults() -> PoolConfig {
         return PoolConfig { idle_timeout_ms: 30000, max_idle_per_host: 4, max_conns_per_host: 16,
-            failure_threshold: 5, cooldown_ms: 30000, retry: RetryPolicy.defaults() }
+            failure_threshold: 5, cooldown_ms: 30000, retry: RetryPolicy.defaults(),
+            timeouts: HttpTimeouts { read_header_ns: 30000000000, idle_ns: 30000000000 } }
     }
 }
 
@@ -172,7 +175,6 @@ impl Drop for PooledConn {
 
 impl PooledConn {
     pub fn release(move self) -> void { self.drop() }
-
 
     pub fn request(mut self, method: HttpMethod, path: String, headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
@@ -326,11 +328,11 @@ impl HttpClientPool {
     /// Pending dials count toward the cap. Dialing and requests run outside the mutex.
     pub fn acquire(self, url: String) -> Result[PooledConn, PoolErr] {
         let target = parse_http_url(url) catch error { return Err(PoolErr.Http(error)) }
-        let mut origin = target
-        return self.checkout(mut origin)
+        return self.checkout(target)
     }
 
-    fn checkout(self, mut target: HttpUrl) -> Result[PooledConn, PoolErr] {
+    fn checkout(self, address: HttpUrl) -> Result[PooledConn, PoolErr] {
+        let mut target = address
         target.host = to_lower(target.host)
         let config = self.config
         let idle = self.state.with_lock[Result[Option[IdleConn], PoolErr]](|mut state| {
@@ -347,6 +349,7 @@ impl HttpClientPool {
                     self.release(target, false, false, None)
                     return Err(PoolErr.Http(error))
                 }
+                conn.set_timeouts(config.timeouts)
                 fresh = true
                 IdleConn { conn: move conn, idle_since: 0 }
             },
@@ -356,8 +359,7 @@ impl HttpClientPool {
 
     fn attempt(self, method: HttpMethod, target: HttpUrl, headers: String, content_type: String,
         body: String) -> Result[HttpResponse, PoolErr] {
-        let mut origin = target
-        let mut lease = self.checkout(mut origin)?
+        let mut lease = self.checkout(target)?
         let response = lease.request(method, target.path, headers, content_type, body) catch error {
             return Err(PoolErr.Http(error))
         }
