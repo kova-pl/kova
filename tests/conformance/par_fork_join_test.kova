@@ -1,3 +1,4 @@
+import std.par
 import std.par.deque.{Deque}
 import std.sync.atomic.{AtomicBool, AtomicUsize}
 
@@ -10,7 +11,6 @@ fn owner_push() {
     assert(q.pop() == 2)
     assert(q.pop() == 0)
 }
-
 
 extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(usize), arg: usize) -> bool
 extern "C" fn keel_os_thread_join(thread: usize)
@@ -63,22 +63,55 @@ fn race() {
     for i in 0..8192 { assert(r.seen[i].load(.Relaxed) == 1) }
 }
 
-import std.par.pool.{ParExecutor, fork}
-
 @test("scoped worker pool")
 fn pool_test() {
-    let x = ParExecutor.thread_pool(3).with(sample)
-    ParExecutor.deterministic(1).with(|| { assert(true) })
+    let x = par.ParExecutor.thread_pool(3).with(sample)
+    par.ParExecutor.deterministic(1).with(|| { assert(true) })
     assert_msg(x == 17, "wrong return")
 }
 
 fn sample() -> i64 {
     let mut flag = AtomicBool.new(false)
     let p = unsafe { builtin.stack_addr(flag) }
-    fork(|| {
+    let (a, b) = par.join[i64, i64](|| {
         while !unsafe { (*p).load(.Acquire) } {}
+        8
     }, || {
         unsafe { (*p).store(true, .Release) }
+        9
     })
-    return 17
+    return a + b
+}
+
+@test("borrowed branches")
+fn borrowed() {
+    let n: i64 = 11
+    let (a, b) = par.join[i64, bool](|| { n * 3 }, || { n == 11 })
+    assert(a == 33 && b)
+}
+
+fn sum() -> i64 {
+    return par.map_reduce[i64](0, 100, 4, |i: i64| { i }, |a: i64, b: i64| { a + b }, 0)
+}
+
+@test("sum")
+fn totals() {
+    assert(par.with_deterministic[i64](42, sum) == 4950)
+    assert(par.with_executor[i64](par.ParExecutor.thread_pool(4), sum) == 4950)
+}
+
+@test("offset range and partial final chunk")
+fn ranges() {
+    let mut acc = AtomicUsize.new(0)
+    let p = unsafe { builtin.stack_addr(acc) }
+    par.for_range(3, 103, 7, |i: i64| {
+        unsafe { let _ = (*p).fetch_add(i as usize, .Relaxed) }
+    })
+    assert(acc.load(.Relaxed) == 5250)
+    let items: [5]i64 = [1, 2, 3, 4, 5]
+    par.chunks[i64](items[0..5], 2, |part: []i64| {
+        assert(part.len() == 2 || part[0] == 5)
+        unsafe { let _ = (*p).fetch_add(part[0] as usize, .Relaxed) }
+    })
+    assert(acc.load(.Relaxed) == 5259)
 }

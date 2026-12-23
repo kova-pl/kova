@@ -1,0 +1,69 @@
+//! Synchronous scoped parallelism. Captures must support concurrent access.
+//! All branches complete before return. Use disjoint writes or atomics.
+//! Wrap a sequence in with_executor to reuse one set of workers.
+package std.par
+
+import std.par.pool.{ParExecutor, fork}
+
+pub fn with_executor[R](exec: ParExecutor, body: @no_suspend fn() -> R) -> R {
+    return exec.with[R](body)
+}
+
+pub fn with_deterministic[R](seed: u64, body: @no_suspend fn() -> R) -> R {
+    return ParExecutor.deterministic(seed).with[R](body)
+}
+
+pub fn join[A, B](left_fn: @no_suspend fn() -> A, right_fn: @no_suspend fn() -> B) -> (A, B) {
+    let mut left: Option[A] = None
+    let mut right: Option[B] = None
+    let a = unsafe { builtin.stack_addr(left) }
+    let b = unsafe { builtin.stack_addr(right) }
+    fork(|| { unsafe { *a = Some(left_fn()) } },
+         || { unsafe { *b = Some(right_fn()) } })
+    return (left ?? left_fn(), right ?? right_fn())
+}
+
+pub fn for_range(start: i64, end: i64, grain: i64, body_fn: @no_suspend fn(i64) -> void) {
+    assert(grain > 0)
+    if end <= start { return }
+    // Unsigned distance also covers ranges crossing the signed midpoint.
+    let width = builtin.bitcast[u64](end).wrapping_sub(builtin.bitcast[u64](start))
+    if width <= grain as u64 {
+        for i in start..end { body_fn(i) }
+        return
+    }
+    let mid = start + (width / 2) as i64
+    fork(|| { for_range(start, mid, grain, body_fn) },
+         || { for_range(mid, end, grain, body_fn) })
+}
+
+pub fn chunks[T](slice: []T, chunk_size: i64, body_fn: @no_suspend fn([]T) -> void) {
+    assert(chunk_size > 0)
+    if slice.len() == 0 { return }
+    let count = 1 + (slice.len() - 1) / chunk_size
+    for_range(0, count, 1, |i: i64| {
+        let start = i * chunk_size
+        let end = if slice.len() - start < chunk_size { slice.len() } else { start + chunk_size }
+        body_fn(slice[start..end])
+    })
+}
+
+/// Each leaf folds from identity. Combine left before right regardless
+/// of scheduling, preserving even floating-point grouping for fixed grain.
+pub fn map_reduce[R](start: i64, end: i64, grain: i64, map_fn: @no_suspend fn(i64) -> R,
+    reduce_fn: @no_suspend fn(R, R) -> R, identity: R) -> R {
+    assert(grain > 0)
+    if end <= start { return identity }
+    // Unsigned distance also covers ranges crossing the signed midpoint.
+    let width = builtin.bitcast[u64](end).wrapping_sub(builtin.bitcast[u64](start))
+    if width <= grain as u64 {
+        let mut result = identity
+        for i in start..end { result = reduce_fn(result, map_fn(i)) }
+        return result
+    }
+    let mid = start + (width / 2) as i64
+    let (a, b) = join[R, R](
+        || { map_reduce[R](start, mid, grain, map_fn, reduce_fn, identity) },
+        || { map_reduce[R](mid, end, grain, map_fn, reduce_fn, identity) })
+    return reduce_fn(a, b)
+}
