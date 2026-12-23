@@ -63,6 +63,17 @@ fn main() -> i64 {
                              "builtin.store_u8x16(data, offset, builtin.splat_u8x16(9))")
                     self.assert_trap(body, "slice index out of bounds")
 
+    def test_simd_shift_count_traps(self):
+        for expr in ("builtin.shl_u32x4(v, 32)", "builtin.lshr_u32x4(v, wide)",
+                     "v << wide", "v >> counts", "builtin.shl_u32x4(v, counts)"):
+            with self.subTest(expr=expr):
+                self.assert_trap(f"""
+let v = builtin.splat_u32x4(7)
+let wide: u64 = 4294967296
+let counts: u32x4 = [0, 1, 31, 32]
+let _ = {expr}
+""", "shift count out of bounds")
+
     def profile(self, command, *options):
         ir = self.run_kova(self.work, command, "--emit-llvm", *options, self.entry).stdout
         definitions = re.findall(r"^define .* #([0-9]+).*", ir, re.M)

@@ -733,7 +733,14 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
     bool shift = op >= CBPIR_SIMD_SHL && op <= CBPIR_SIMD_ROTL;
     if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) return nullptr;
     if (y->getType() != arr && !(shift && y->getType()->isIntegerTy())) return nullptr;
-    auto* rhs = y->getType() == arr ? arr_to_vec(b, y) : b.CreateVectorSplat(n, b.CreateIntCast(y, elem, false));
+    auto* rhs = y->getType() == arr ? arr_to_vec(b, y) : y;
+    if (!fctx.is_raw_ssa && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
+        auto* limit = ConstantInt::get(rhs->getType(), elem->getIntegerBitWidth());
+        auto* oob = b.CreateICmpUGE(rhs, limit);
+        if (oob->getType()->isVectorTy()) oob = b.CreateOrReduce(oob);
+        emit_trap_if(fctx, oob, 0, "shift count out of bounds");
+    }
+    if (rhs == y) rhs = b.CreateVectorSplat(n, b.CreateIntCast(y, elem, false));
     Value* v = nullptr;
     switch (op) {
     case CBPIR_SIMD_ADD: v = fp ? b.CreateFAdd(a, rhs) : b.CreateAdd(a, rhs); break;
