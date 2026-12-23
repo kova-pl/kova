@@ -117,7 +117,7 @@ class ToolchainUpdateTest(unittest.TestCase):
                                     },
                                     {
                                         "name": "kova-test-target.tar.gz",
-                                        "browser_download_url": f"http://127.0.0.1:{self.server.server_port}/toolchain.tar.gz",
+                                        "archive_url": f"http://127.0.0.1:{self.server.server_port}/toolchain.tar.gz",
                                         "digest": f"sha256:{digest}",
                                     }
                                 ],
