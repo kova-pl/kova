@@ -149,6 +149,8 @@ pub struct HydratedPkgSidecar {
     pub exports_digest: u64,
     pub hir_digest: u64,
     pub cbpir_digest: u64,
+    pub decl_index_digest: u64,
+    pub body_hashes: BodyHashMap,
     pub exports: PkgExports,
     pub cgus: DomainVec[CguObjectHandle],
 }
@@ -157,13 +159,26 @@ impl HydratedPkgSidecar {
     pub fn destroy(self) -> void {
         self.exports.destroy()
         self.cgus.destroy()
+        self.body_hashes.destroy()
     }
 }
 
 pub fn encode_pkg_exports_sidecar(exports: PkgExports, input_digest: u64, hir_digest: u64,
                                   cbpir_digest: u64, cgus: DomainVec[CguObjectHandle]) -> Result[DomainBytes, String] {
+    let empty_bodies = BodyHashMap.empty()
+    let result = encode_pkg_exports_sidecar_with_identity(
+        exports, input_digest, hir_digest, cbpir_digest, cgus, 0, empty_bodies,
+    )
+    empty_bodies.destroy()
+    return result
+}
+
+pub fn encode_pkg_exports_sidecar_with_identity(exports: PkgExports, input_digest: u64, hir_digest: u64,
+                                                cbpir_digest: u64, cgus: DomainVec[CguObjectHandle],
+                                                decl_index_digest: u64, body_hashes: BodyHashMap) -> Result[DomainBytes, String] {
     let out = DomainBytes.owned_with_capacity(512) catch { return Err("cache: oom encode") }
-    let res = encode_pkg_exports_sidecar_into(out, exports, input_digest, hir_digest, cbpir_digest, cgus)
+    let res = encode_pkg_exports_sidecar_into(out, exports, input_digest, hir_digest, cbpir_digest, cgus,
+                                              decl_index_digest, body_hashes)
     match res {
         Ok(_) => { return Ok(out) },
         Err(e) => {
@@ -175,7 +190,8 @@ pub fn encode_pkg_exports_sidecar(exports: PkgExports, input_digest: u64, hir_di
 
 fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_digest: u64,
                                    hir_digest: u64, cbpir_digest: u64,
-                                   cgus: DomainVec[CguObjectHandle]) -> Result[void, String] {
+                                   cgus: DomainVec[CguObjectHandle], decl_index_digest: u64,
+                                   body_hashes: BodyHashMap) -> Result[void, String] {
     kqc_put_u32(out, KQEX_MAGIC)?
     kqc_put_u16(out, KQEX_VERSION)?
     kqc_put_u16(out, KQEX_EPOCH)?
@@ -326,6 +342,18 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         out.append_bytes(exports.generic_templates) catch { return Err("cache: oom generic_templates") }
     }
 
+    // Source identity metadata for body-only incremental cutoff.
+    kqc_put_u64(out, decl_index_digest)?
+    kqc_put_u32(out, qdb_u32(body_hashes.items.len()))?
+    i = 0
+    while i < body_hashes.items.len() {
+        let body = body_hashes.items.index_get(i)
+        kqc_put_str(out, body.fn_name)?
+        kqc_put_u32(out, body.decl_index)?
+        kqc_put_u64(out, body.digest)?
+        i += 1
+    }
+
     // Trailer integrity checksum
     let csum = kqc_hash_prefix(out, out.len())
     kqc_put_u64(out, csum)?
@@ -372,15 +400,33 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
     let parsed = decode_pkg_exports_tables(r, exports, cgus)
     match parsed {
         Ok(end_r) => {
-            if end_r.pos != payload_end {
+            let mut identity_r = end_r
+            let (decl_index_digest, r9) = kqc_read_u64(identity_r)?; identity_r = r9
+            let (body_n, r10) = kqc_read_u32(identity_r)?; identity_r = r10
+            let body_hashes = BodyHashMap.empty()
+            let mut bi: i64 = 0
+            while bi < qdb_i64(body_n) {
+                let (fn_name, ra) = kqc_read_str(identity_r)?; identity_r = ra
+                let (decl_index, rb) = kqc_read_u32(identity_r)?; identity_r = rb
+                let (digest, rc) = kqc_read_u64(identity_r)?; identity_r = rc
+                body_hashes.items.push(BodyHashEntry {
+                    fn_name: fn_name,
+                    decl_index: decl_index,
+                    digest: digest,
+                })
+                bi += 1
+            }
+            if identity_r.pos != payload_end {
                 exports.destroy()
                 cgus.destroy()
+                body_hashes.destroy()
                 return Err("cache: trailing bytes in sidecar")
             }
             let recomputed = exports.compute_digest()
             if recomputed != exports_digest {
                 exports.destroy()
                 cgus.destroy()
+                body_hashes.destroy()
                 return Err("cache: exports_digest mismatch on hydrate")
             }
             exports.exports_digest = exports_digest
@@ -389,6 +435,8 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
                 exports_digest: exports_digest,
                 hir_digest: hir_digest,
                 cbpir_digest: cbpir_digest,
+                decl_index_digest: decl_index_digest,
+                body_hashes: body_hashes,
                 exports: exports,
                 cgus: cgus,
             })
@@ -671,8 +719,9 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
         return Err("cache: missing upstream exports for " + rec.pkg_name)
     }
     let stem = cache_pkg_stem(rec.pkg_name, input_digest)
-    let sidecar_bytes = encode_pkg_exports_sidecar(
+    let sidecar_bytes = encode_pkg_exports_sidecar_with_identity(
         ee.exports, input_digest, he.meta.value_digest, ae.cbpir_digest, ae.cgu_handles,
+        db.pkg_decl_indexes.index_get(idx).digest, db.pkg_body_hashes.index_get(idx),
     )?
     defer sidecar_bytes.drop()
 
@@ -739,6 +788,9 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         return Ok(false)
     }
 
+    let cached_decl_index = sidecar.decl_index_digest
+    let cached_body_hashes = sidecar.body_hashes
+
     let upstream = query_upstream_packages(db, pkg_id)
     defer upstream.destroy()
     // Build exact QueryDep vector (`FileText` + upstream `PkgExports`) so subsequent
@@ -772,6 +824,9 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         sidecar.cbpir_digest,
         sidecar.cgus,
         deps,
+    )
+    query_set_pkg_identity(
+        db, pkg_id, DeclIndex { digest: cached_decl_index, source_digest: 0 }, cached_body_hashes,
     )
     return Ok(true)
 }
