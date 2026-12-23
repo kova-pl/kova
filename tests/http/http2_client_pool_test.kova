@@ -5,6 +5,15 @@ import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, 
 import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
 import std.net.{TcpListener, TcpStream}
 import std.http.{CircuitBreaker, CircuitState, RetryPolicy, HttpMethod, HttpErr}
+import std.http.{HttpClientPool, PoolConfig, PoolErr}
+import std.fmt.{fmt_i64}
+import std.io.{write_all, Reactor}
+import std.time.{Duration}
+import std.obs.trace.{trace_id, span_id}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{parse_http_request, header_value}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn exercise_h2() -> Result[void, H2Err] {
     let request = [
@@ -143,4 +152,123 @@ fn policies() -> void {
     assert(!retry.should_retry(HttpMethod.Get, 3, HttpErr.Incomplete))
     assert(!retry.should_retry(HttpMethod.Post, 0, HttpErr.Timeout))
     assert(!retry.should_retry(HttpMethod.Get, 0, HttpErr.Malformed))
+}
+
+fn pool_exchange() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port)) + "/path"
+    let mut config = PoolConfig.defaults()
+    config.max_conns_per_host = 1
+    let pool = HttpClientPool.new(config)
+    let warm = pool.acquire(url)?
+    warm.release()
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer peer.close()
+    let data = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let trace = trace_id().__push("0123456789abcdef0123456789abcdef")
+    defer trace_id().__pop(trace)
+    let span = span_id().__push("1234567890abcdef")
+    defer span_id().__pop(span)
+    let resp = pool.get(url)?
+    let raw = peer.recv_bounded(ByteSize.b(4096)) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    let parsed = parse_http_request(raw) catch error { return Err(PoolErr.Http(error)) }
+    assert(header_value(parsed.headers, "traceparent") == Some("00-0123456789abcdef0123456789abcdef-1234567890abcdef-00"))
+    assert(resp.status == 200)
+    let stats = pool.stats()
+    assert(stats.opened == 1)
+    assert(stats.reused == 1)
+    assert(stats.active == 0)
+    assert(stats.idle == 1)
+    let close = Bytes.from_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, close.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let final_response = pool.get(url)?
+    assert(final_response.status == 200)
+    let after_close = pool.stats()
+    assert(after_close.idle == 0)
+    return Ok(void)
+}
+
+@test("pool reuses a live connection")
+fn reuse() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(pool_exchange().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_limits() -> Result[void, PoolErr] {
+    let mut first = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer first.close()
+    let mut second = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer second.close()
+    let a = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](first.port))
+    let b = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](second.port))
+    let mut config = PoolConfig.defaults()
+    config.max_conns_per_host = 1
+    config.idle_timeout_ms = 10
+    let pool = HttpClientPool.new(config)
+    let held = pool.acquire(a)?
+    match pool.acquire(a + "/other") {
+        Err(PoolErr.AtCapacity) => {},
+        _ => assert(false),
+    }
+    let other = pool.acquire(b)?
+    other.release()
+    held.release()
+    let before_eviction = pool.stats()
+    assert(before_eviction.idle == 2)
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    reactor.sleep(Duration.from_millis(20)) catch { return Err(PoolErr.Http(HttpErr.Timeout)) }
+    pool.evict_idle()
+    let after_eviction = pool.stats()
+    assert(after_eviction.idle == 0)
+    assert(after_eviction.evicted == 2)
+    config.max_idle_per_host = 0
+    let no_idle = HttpClientPool.new(config)
+    let disposable = no_idle.acquire(a)?
+    disposable.release()
+    let disabled = no_idle.stats()
+    assert(disabled.idle == 0)
+    let last = pool.acquire(a)?
+    last.release()
+    return Ok(void)
+}
+
+@test("per-origin active and idle caps, expiry and drop")
+fn limits() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(check_limits().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn failed_exchange() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    let pool = HttpClientPool.new(config)
+    let mut lease = pool.acquire(url)?
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    let partial = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, partial.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    peer.close()
+    assert(!lease.get("/").is_ok())
+    lease.release()
+    let stats = pool.stats()
+    assert(stats.active == 0 && stats.idle == 0)
+    match pool.acquire(url) {
+        Err(PoolErr.CircuitOpen) => {},
+        _ => assert(false),
+    }
+    return Ok(void)
+}
+
+@test("partial response retires the lease and trips its origin breaker")
+fn broken_response() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(failed_exchange().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
 }
