@@ -1022,8 +1022,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 struct_tid = base_pl.type_id;
             }
         } else {
-            err.clear();
-            if (!eval_val(fctx, ins.op0, base, err)) return false;
+            err.clear(); if (!eval_val(fctx, ins.op0, base, err)) return false;
+            if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base.type_id);
             const bool is_ref = bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT);
             if (is_ref) {
