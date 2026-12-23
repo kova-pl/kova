@@ -389,7 +389,7 @@ private:
     PirPlace alloc_local(FnCtx& fctx, uint32_t type_id, std::string& err, const llvm::Twine& name = "");
     bool bind_local(FnCtx& fctx, uint32_t name_sym, uint32_t type_id, const PirVal& val, std::string& err);
     bool find_local(FnCtx& fctx, uint32_t name_sym, PirPlace& out);
-    bool is_block_terminated() const noexcept; bool fail_null_idx(FnCtx& fctx, const cbpir::CbpirInst& ins, uint32_t arg1, std::string& err);
+    bool is_block_terminated() const noexcept;
     void emit_trap_if(FnCtx& fctx, llvm::Value* cond, int32_t kind, std::string_view msg);
 
     bool lower_pod(uint32_t fn_id, const cbpir::CbpirPod& pod, std::string& err);
