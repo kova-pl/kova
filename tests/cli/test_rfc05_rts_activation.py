@@ -37,7 +37,7 @@ class Rfc05RtsActivationTests(unittest.TestCase):
             f"{io_prefix}fn helper() -> i64 {{ {helper} }}\n"
             "@test\n"
             "fn test_activation() -> void {\n"
-            '    if helper() != 1 { panic("helper mismatch") }\n'
+            '    assert_msg(helper() == 1, "helper mismatch")\n'
             "}\n",
             encoding="utf-8",
         )
