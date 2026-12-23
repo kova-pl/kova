@@ -1,6 +1,7 @@
 """RFC-04 range proofs and String byte-indexing regression coverage."""
 
 import os
+import platform
 import re
 import subprocess
 import tempfile
@@ -94,6 +95,37 @@ fn main() -> i64 { return checksum("abc") }
                     )
                     self.assertIn(f"bounds={int(proven)}", result.stderr)
                     self.assertEqual(b"slice index out of bounds" in obj.read_bytes(), not proven)
+
+    def test_direct_aarch64_keeps_bounds_after_increment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            obj = work / "main.o"
+            for body in ("i += 1; s[i + 1]", "i = i + 1; s[i + 1];"):
+                with self.subTest(body=body):
+                    entry.write_text(f"""
+fn main() -> i64 {{
+    let s = "ab"
+    let mut i: i64 = 0
+    while i + 1 < s.len() {{ {body} }}
+    return 0
+}}
+""")
+                    result = self.run_kova(
+                        work, "build", "--opt=0", "--prove-stats", "--emit-obj",
+                        "--backend=direct-strict", "--target=aarch64-unknown-linux-gnu",
+                        entry, "-o", obj,
+                    )
+                    self.assertIn("bounds=0", result.stderr)
+                    self.assertIn(b"slice index out of bounds", obj.read_bytes())
+
+                    if platform.machine().lower() in ("arm64", "aarch64"):
+                        exe = work / "main"
+                        self.run_kova(work, "build", "--opt=0", "--backend=direct-strict",
+                                      entry, "-o", exe)
+                        run = subprocess.run([exe], cwd=work, capture_output=True, timeout=300)
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertIn(b"slice index out of bounds", run.stderr)
 
     def test_negative_cases_keep_traps(self):
         cases = {
