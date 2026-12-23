@@ -32,6 +32,10 @@ _Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE) &&
 #error "KOBS requires little-endian stores"
 #endif
 
+enum { MAX_TOTAL_BYTES = KOVA_OBS_RING_MAX_TOTAL_BYTES };
+_Static_assert(MAX_TOTAL_BYTES == 4u * 1024u * 1024u,
+               "observation process cap must be 4 MiB");
+
 #define KOVA_OBS_FROZEN (1u << 31)
 #define KOVA_OBS_MAX_WORKERS (KOVA_OBS_RING_MAX_TOTAL_BYTES / (128u * 1024u))
 typedef struct {
