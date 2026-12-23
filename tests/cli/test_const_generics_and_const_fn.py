@@ -75,6 +75,14 @@ class ConstGenericsAndConstFn(unittest.TestCase):
                 )
         self.rejected("struct Bad { data: [-1]u8 }", "array length cannot be negative")
 
+    def test_mutable_const_parameter(self):
+        self.rejected(
+            "const fn inc(mut x: i64) { x += 1 }\n"
+            "const fn count() -> i64 { let mut x = 0; inc(mut x); return x }\n"
+            "const VALUE: i64 = count()\nfn main() {}",
+            "const fn cannot have mutable parameters",
+        )
+
     def test_impure_const_fn(self):
         call = "const fn cannot call a non-const function"
         cases = (
