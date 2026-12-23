@@ -821,7 +821,8 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
 bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, const PirVal& b,
                             PirVal& out, std::string& err) {
     (void)fctx;
-    if (!a.v || !b.v || !a.v->getType()->isIntegerTy() || !b.v->getType()->isIntegerTy()) {
+    if (!a.v || (!b.v && ins.op2 != CBPIR_INTOP_CTZ) || !a.v->getType()->isIntegerTy() ||
+        (b.v && !b.v->getType()->isIntegerTy())) {
         err = "cbpir: intop requires integer operands";
         return false;
     }
@@ -846,6 +847,12 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
         auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, iid, {ty});
         llvm::Value* shift = (b.v->getType() == ty) ? b.v : builder_.CreateZExtOrTrunc(b.v, ty);
         out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
+        return true;
+    }
+    if (kind == CBPIR_INTOP_CTZ) {
+        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ty});
+        auto* zero_undef = llvm::ConstantInt::getFalse(ctx_);
+        out = {builder_.CreateCall(fn, {a.v, zero_undef}), ins.type_id, 0};
         return true;
     }
     if (kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB) {
@@ -1674,8 +1681,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         PirVal a{}, b{};
         if (!eval_val(fctx, ins.op0, a, err)) return false;
         if (is_block_terminated()) { out = {}; return true; }
-        if (!eval_val(fctx, ins.op1, b, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (ins.op2 != CBPIR_INTOP_CTZ) {
+            if (!eval_val(fctx, ins.op1, b, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+        }
         PirVal res{};
         if (!emit_intop(fctx, ins, a, b, res, err)) return false;
         record_ssa(res);
