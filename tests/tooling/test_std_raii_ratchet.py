@@ -10,6 +10,14 @@ from audit_std_raii_ratchet import audit  # noqa: E402
 
 
 class StdRaiiRatchetTests(unittest.TestCase):
+    def test_requested_handle_trees_have_no_unallowlisted_manual_destroy(self) -> None:
+        findings = audit(Path(__file__).resolve().parents[2])
+        self.assertEqual(
+            [item for item in findings
+             if item.path.startswith(("std/testing/", "std/task/", "std/sync/"))],
+            [],
+        )
+
     def test_unique_manual_destroy_is_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

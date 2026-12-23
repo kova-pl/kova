@@ -173,6 +173,7 @@ struct CpuJob[T] {
 }
 
 // The owner destroys the manager once, after all of its scopes are destroyed.
+@unique
 pub struct TaskMgr {
     handle: TaskManagerWord,
 }
@@ -329,7 +330,11 @@ impl TaskMgr {
     // A local manager can only be drained by its creating thread.
     // With cleanup reporting, call destroy_checked or observe the terminal
     // drain result first. Unobserved cleanup failures abort on destroy.
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for TaskMgr {
+    fn drop(move self) -> void {
         unsafe { keel_vthread_destroy(self.handle) }
     }
 }
@@ -342,6 +347,7 @@ fn effective_deadline_ns(limit: Deadline) -> i64 {
     return requested
 }
 
+@unique
 pub struct TaskScope {
     handle: TaskScopeWord,
     guarded: bool,
@@ -350,7 +356,7 @@ pub struct TaskScope {
 impl TaskScope {
     // The manager must outlive this scope. Deadline.none() still inherits
     // the parent deadline. Use the earlier nonzero bound.
-    pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
+    pub fn new(mgr: ref TaskMgr, limit: Deadline) -> TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
@@ -413,7 +419,11 @@ impl TaskScope {
         return Err(SpawnErr.Other)
     }
 
-    pub fn destroy(self) -> void {
+    pub fn destroy(move self) -> void { self.drop() }
+}
+
+impl Drop for TaskScope {
+    fn drop(move self) -> void {
         assert_msg(!self.guarded, "structured task scope owns destruction")
         unsafe { keel_vthread_scope_destroy(self.handle) }
     }
@@ -532,6 +542,7 @@ fn limit_users(address: i64) -> i64 {
 
 // Concurrency-capped TaskManager. Each admitted task owns one slot until its
 // entry returns, independently of when the caller joins the manager.
+@unique
 pub struct LimitMgr {
     inner: TaskMgr,
     state: OpaqueHandle[LimitState],
@@ -592,7 +603,7 @@ impl LimitMgr {
         return self.inner
     }
 
-    pub fn destroy(self) -> void {
+    fn retire(move self) -> void {
         let state = self.state.raw()
         if unsafe { !keel_vthread_is_registered(self.inner.handle) } { return }
         if !limit_retire(state) { return }
@@ -604,6 +615,16 @@ impl LimitMgr {
         }
         limit_unretire(state)
     }
+
+    pub fn destroy(move self) -> void { self.drop() }
+
+}
+
+impl Drop for LimitMgr {
+    fn drop(move self) -> void { self.retire() }
+}
+
+impl LimitMgr {
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         assert_msg(false, "spawn requires a direct call")

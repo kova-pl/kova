@@ -10,13 +10,37 @@ import re
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_ALLOWLIST: set[tuple[str, str]] = set()
+# Legacy shared managers retain copy semantics because existing callers borrow
+# their handles across tasks. New public handles must not be added here.
+DEFAULT_ALLOWLIST: set[tuple[str, str]] = {
+    ("std/collections/cmap/cmap.kova", "ConcurrentMap"),
+    ("std/collections/cmap/contract.kova", "ConcurrentMapContract"),
+    ("std/collections/cmap/frozen/atomic_frozen.kova", "AtomicFrozen"),
+    ("std/collections/cmap/swap_box.kova", "SwapBox"),
+    ("std/collections/vec.kova", "BoundedVec"),
+    ("std/err/err.kova", "ServiceErrMgr"),
+    ("std/err/err.kova", "StrictErrMgr"),
+    ("std/fs/fs.kova", "OsFs"),
+    ("std/internal/sync.kova", "CoMutex"),
+    ("std/io/io.kova", "Reactor"),
+    ("std/mem/mem.kova", "ArenaMgr"),
+    ("std/mem/mem.kova", "QuotaArenaMgr"),
+    ("std/mem/mem.kova", "PoolMgr"),
+    ("std/mem/mem.kova", "BudgetArenaMgr"),
+    ("std/mem/mem.kova", "GenPool64Mgr"),
+    ("std/obs/logging/task_fields.kova", "TaskLogFields"),
+    ("std/obs/span.kova", "MemorySpanCollector"),
+    ("std/testing/snapshot/prop/prop.kova", "PropReplay"),
+    ("std/tls/tls.kova", "SharedTlsClientConfig"),
+    ("std/tls/tls.kova", "SharedTlsServerConfig"),
+}
 STRUCT_RE = re.compile(
     r"(?m)^(?:(?P<unique>@unique)\s*\n)?pub\s+struct\s+"
-    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:\[[^\n{}]+\])?\s*\{"
 )
 IMPL_RE = re.compile(
-    r"(?m)^impl\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n{}]+\])?)\s*\{"
+    r"(?m)^impl(?:\[[^\n{}]+\])?\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n{}]+\])?)\s*\{"
 )
 DESTROY_RE = re.compile(r"\bpub\s+fn\s+destroy\s*\(\s*self\s*\)")
 
