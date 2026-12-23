@@ -1,0 +1,107 @@
+//! Conformance tests for Pillar 2:
+//! - Automatic struct field reordering + @repr(C) + @repr(transparent)
+//! - @cold, builtin.likely, builtin.unlikely, builtin.assume, @requires
+//! - builtin.prefetch_read, builtin.prefetch_write, slice.prefetch_read
+
+package conformance.layout_repr_cold_assume_prefetch_test
+
+struct Reordered {
+    a: u8,
+    b: u64,
+    c: u8,
+}
+
+@repr(C)
+struct CLayout {
+    a: u8,
+    b: u64,
+    c: u8,
+}
+
+@repr(transparent)
+struct TransparentU64 {
+    _marker: (),
+    val: u64,
+}
+
+@repr(transparent)
+struct TransparentF32 {
+    val: f32,
+}
+
+@cold
+fn cold_error_path(x: i64) -> i64 {
+    return x * 3 + 7
+}
+
+@requires(idx >= 0 && idx < 4)
+fn read_with_requires(arr: [4]i64, idx: i64) -> i64 {
+    return arr[idx]
+}
+
+fn check_assume_bounds(s: []i64, idx: i64) -> i64 {
+    builtin.assume(idx >= 0 && idx < s.len())
+    return s[idx]
+}
+
+@test("default struct field reordering shrinks padding while @repr(C) preserves layout")
+fn test_struct_reordering_and_repr_c() {
+    assert(builtin.size_of[Reordered]() == 16)
+    assert(builtin.align_of[Reordered]() == 8)
+    assert(builtin.offset_of[Reordered](b) == 0)
+
+    assert(builtin.size_of[CLayout]() == 24)
+    assert(builtin.align_of[CLayout]() == 8)
+    assert(builtin.offset_of[CLayout](a) == 0)
+    assert(builtin.offset_of[CLayout](b) == 8)
+    assert(builtin.offset_of[CLayout](c) == 16)
+
+    let r = Reordered { a: 11, b: 0x1122334455667788, c: 22 }
+    assert(r.a == 11)
+    assert(r.b == 0x1122334455667788)
+    assert(r.c == 22)
+
+    let base = unsafe { builtin.addr(&r) }
+    let off_a = unsafe { builtin.addr(&r.a) } - base
+    let off_b = unsafe { builtin.addr(&r.b) } - base
+    let off_c = unsafe { builtin.addr(&r.c) } - base
+    assert(builtin.to[i64](off_a) == builtin.offset_of[Reordered](a))
+    assert(builtin.to[i64](off_b) == builtin.offset_of[Reordered](b))
+    assert(builtin.to[i64](off_c) == builtin.offset_of[Reordered](c))
+}
+
+@test("@repr(transparent) matches inner field size and alignment")
+fn test_repr_transparent_layout() {
+    assert(builtin.size_of[TransparentU64]() == builtin.size_of[u64]())
+    assert(builtin.align_of[TransparentU64]() == builtin.align_of[u64]())
+    assert(builtin.size_of[TransparentF32]() == builtin.size_of[f32]())
+    assert(builtin.align_of[TransparentF32]() == builtin.align_of[f32]())
+
+    let tu = TransparentU64 { _marker: (), val: 42 }
+    assert(tu.val == 42)
+    let tf = TransparentF32 { val: 3.5 }
+    assert(tf.val == 3.5)
+}
+
+@test("@cold, likely/unlikely, assume, @requires, and prefetch execute cleanly")
+fn test_hints_assume_prefetch() {
+    let mut sum: i64 = 0
+    for i in 0..8 {
+        if builtin.likely(i < 7) {
+            sum += i
+        } else if builtin.unlikely(i == 7) {
+            sum += cold_error_path(i)
+        }
+    }
+    assert(sum == 49)
+
+    let mut arr: [4]i64 = [10, 20, 30, 40]
+    let s = arr[0..4]
+    s.prefetch_read(2)
+    unsafe {
+        builtin.prefetch_read(s.as_ptr(), 3)
+        builtin.prefetch_write(arr[0..4].as_ptr(), 1)
+    }
+    assert(read_with_requires(arr, 2) == 30)
+    assert(check_assume_bounds(s, 3) == 40)
+}

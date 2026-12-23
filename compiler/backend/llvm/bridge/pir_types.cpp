@@ -158,6 +158,19 @@ bool PirTypeCache::is_niche_opt(uint32_t type_id) const noexcept { const auto* t
 bool PirTypeCache::is_aggregate_for_sret(uint32_t type_id) const noexcept {
     const auto* t = raw_type(type_id);
     if (!t) return false;
+    if (t->kind == cbpir::CBPIR_TY_STRUCT && (t->flags & cbpir::CBPIR_TYF_TRANSPARENT)) {
+        std::string err;
+        PirTypeLayout layout;
+        // Layout lookup populates the cache even for this const query.
+        auto& cache = *const_cast<PirTypeCache*>(this);
+        if (!cache.get_layout(type_id, layout, err)) return false;
+        for (uint32_t i = 0; i < t->extra_len; ++i) {
+            const auto tid = view_.fields[t->extra_start + i].type_id;
+            if (!cache.get_layout(tid, layout, err)) return false;
+            if (layout.size) return is_aggregate_for_sret(tid);
+        }
+        return false;
+    }
     switch (t->kind) {
     case cbpir::CBPIR_TY_STRUCT:
     case cbpir::CBPIR_TY_ARRAY:
@@ -266,66 +279,85 @@ bool PirTypeCache::define_named_types(std::string& err) {
     return true;
 }
 
-bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std::string& err) {
-    if (!st->isOpaque()) return true;
-    const auto& t = view_.types[type_id];
-    if (static_cast<size_t>(t.extra_start) + static_cast<size_t>(t.extra_len) > view_.field_count) {
+struct OrderedField {
+    uint32_t index;
+    PirTypeLayout layout;
+    uint64_t align;
+    uint32_t requested;
+    bool trap_message;
+};
+using FieldOrder = llvm::SmallVector<OrderedField, 16>;
+
+static bool compute_struct_field_order(PirTypeCache& types, const cbpir::CbpirType& t,
+                                       uint64_t ptr_bytes, unsigned depth, FieldOrder& order, std::string& err) {
+    const auto& view = types.view();
+    if (static_cast<size_t>(t.extra_start) + static_cast<size_t>(t.extra_len) > view.field_count) {
         err = "cbpir: struct field range out of bounds";
         return false;
     }
     const bool packed = (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
-    const uint64_t type_align = t.align > 0u ? t.align : 1u;
     if (t.align > 0u && !is_valid_alignment(t.align)) {
         err = "cbpir: invalid struct alignment";
         return false;
     }
 
-    bool custom = packed && type_align > 1u;
+    const bool transparent = (t.flags & cbpir::CBPIR_TYF_TRANSPARENT) != 0u;
+    const bool trap = view.sym_str(t.name_sym) == "$isolate.native_trap";
     for (uint32_t fi = 0; fi < t.extra_len; ++fi) {
-        const auto& fld = view_.fields[t.extra_start + fi];
-        if (fld.align > 1u) {
-            if (!is_valid_alignment(fld.align)) {
-                err = "cbpir: invalid field alignment";
-                return false;
-            }
-            custom = true;
+        const auto& fld = view.fields[t.extra_start + fi];
+        if (fld.align && !is_valid_alignment(fld.align)) {
+            err = "cbpir: invalid field alignment";
+            return false;
         }
+        const bool message = trap && view.sym_str(fld.name_sym) == "message" && types.is_text(fld.type_id);
+        PirTypeLayout fl{};
+        if (message) fl = {ptr_bytes, ptr_bytes};
+        else if (is_storage_void_type(view, fld.type_id)) fl = {transparent ? 0u : 1u, 1u};
+        else if (!types.get_layout(fld.type_id, fl, err, depth + 1u)) return false;
+        uint32_t requested = fld.align ? fld.align : 1u;
+        if (transparent && !fl.size) {
+            fl = {0u, 1u};
+            requested = 1u;
+        }
+        order.push_back({fi, fl, std::max<uint64_t>(packed ? 1u : fl.align, requested), requested, message});
     }
+    constexpr auto fixed = cbpir::CBPIR_TYF_PACKED | cbpir::CBPIR_TYF_STRUCT_C |
+                           cbpir::CBPIR_TYF_TRANSPARENT | cbpir::CBPIR_TYF_EXPLICIT_TAG;
+    if (!(t.flags & fixed) && t.extra_len > 1u) {
+        std::stable_sort(order.begin(), order.end(), [](const OrderedField& a, const OrderedField& b) {
+            return a.align > b.align;
+        });
+    }
+    return true;
+}
 
+bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std::string& err) {
+    if (!st->isOpaque()) return true;
+    const auto& t = view_.types[type_id];
+    FieldOrder order;
+    if (!compute_struct_field_order(*this, t, config_.pointer_bits / 8u, 0, order, err)) return false;
+    const bool packed = (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
+    const uint64_t type_align = t.align > 0u ? t.align : 1u;
+    const bool custom = (packed && type_align > 1u) ||
+        std::any_of(order.begin(), order.end(), [](const OrderedField& f) { return f.requested > 1u; });
     PirStructLayoutInfo sinfo;
     sinfo.custom = custom;
-    sinfo.fields.reserve(t.extra_len);
-
+    sinfo.fields.resize(t.extra_len);
     llvm::SmallVector<llvm::Type*, 16> physical;
     uint64_t offset = 0u;
     uint64_t max_align = type_align;
-    std::string_view struct_name = view_.sym_str(t.name_sym);
-
-    for (uint32_t fi = 0; fi < t.extra_len; ++fi) {
+    for (const auto& field : order) {
+        const auto fi = field.index;
         const auto& fld = view_.fields[t.extra_start + fi];
-        std::string_view fname = view_.sym_str(fld.name_sym);
         llvm::Type* fty = nullptr;
-        PirTypeLayout flayout{0u, 1u};
-        // Special-case $isolate.native_trap.message -> ptr:u8 (matches llvm_lower_types.kova:579)
-        if (struct_name == "$isolate.native_trap" && fname == "message" && is_text(fld.type_id)) {
-            fty = ptr_ty_;
-            flayout = {config_.pointer_bits / 8u, config_.pointer_bits / 8u};
-        } else {
-            fty = get_type(fld.type_id, err);
-            if (!fty) return false;
-            const bool void_storage = fty->isVoidTy();
-            if (void_storage) fty = llvm::Type::getInt8Ty(ctx_);
-            if (custom) {
-                if (void_storage) {
-                    flayout = {1u, 1u};
-                } else if (!get_layout(fld.type_id, flayout, err, 0u)) {
-                    return false;
-                }
-            }
-        }
-        uint64_t falign = fld.align > 0u ? fld.align : 1u;
+        if ((t.flags & cbpir::CBPIR_TYF_TRANSPARENT) && !field.layout.size)
+            fty = llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), 0);
+        else if (field.trap_message) fty = ptr_ty_;
+        else if (is_storage_void_type(view_, fld.type_id)) fty = llvm::Type::getInt8Ty(ctx_);
+        else fty = get_type(fld.type_id, err);
+        if (!fty) return false;
         if (custom) {
-            const uint64_t eff_align = std::max(packed ? uint64_t{1u} : flayout.align, falign);
+            const auto eff_align = field.align;
             uint64_t start = 0u;
             if (!checked_align_up_u64(offset, eff_align, start)) {
                 err = "cbpir: struct layout overflow";
@@ -335,19 +367,19 @@ bool PirTypeCache::build_struct_body(uint32_t type_id, llvm::StructType* st, std
                 const uint64_t pad = start - offset;
                 physical.push_back(llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), pad));
             }
-            if (!checked_add_u64(start, flayout.size, offset)) {
+            if (!checked_add_u64(start, field.layout.size, offset)) {
                 err = "cbpir: struct layout overflow";
                 return false;
             }
             max_align = std::max(max_align, eff_align);
         }
         PirStructFieldInfo finfo;
-        finfo.name = fname;
+        finfo.name = view_.sym_str(fld.name_sym);
         finfo.type_id = fld.type_id;
-        finfo.field_align = static_cast<uint32_t>(falign);
+        finfo.field_align = field.requested;
         finfo.custom_layout = custom;
         finfo.phys_index = static_cast<unsigned>(physical.size());
-        sinfo.fields.push_back(finfo);
+        sinfo.fields[fi] = finfo;
         physical.push_back(fty);
     }
 
@@ -730,45 +762,18 @@ bool PirTypeCache::get_layout(uint32_t type_id, PirTypeLayout& out, std::string&
         break;
     }
     case cbpir::CBPIR_TY_STRUCT: {
-        if (static_cast<size_t>(t.extra_start) + static_cast<size_t>(t.extra_len) > view_.field_count) {
-            err = "cbpir: struct field range out of bounds";
-            return false;
-        }
-        if (t.align > 0u && !is_valid_alignment(t.align)) {
-            err = "cbpir: invalid struct alignment";
-            return false;
-        }
-        const bool packed = (t.flags & cbpir::CBPIR_TYF_PACKED) != 0u;
+        FieldOrder order;
+        if (!compute_struct_field_order(*this, t, ptr_bytes, depth, order, err)) return false;
         uint64_t sz = 0u;
         uint64_t al = t.align > 0u ? t.align : 1u;
-        std::string_view sname = view_.sym_str(t.name_sym);
-        for (uint32_t fi = 0; fi < t.extra_len; ++fi) {
-            const auto& fld = view_.fields[t.extra_start + fi];
-            if (fld.align > 0u && !is_valid_alignment(fld.align)) {
-                err = "cbpir: invalid field alignment";
-                return false;
-            }
-            std::string_view fname = view_.sym_str(fld.name_sym);
-            PirTypeLayout fl{};
-            if (sname == "$isolate.native_trap" && fname == "message" && is_text(fld.type_id)) {
-                fl = {ptr_bytes, ptr_bytes};
-            } else if (is_storage_void_type(view_, fld.type_id)) {
-                if (depth + 1u > 96u) {
-                    err = "cbpir: recursive or excessively nested type layout";
-                    return false;
-                }
-                fl = {1u, 1u};
-            } else {
-                if (!get_layout(fld.type_id, fl, err, depth + 1u)) return false;
-            }
-            const uint64_t fa = std::max(packed ? uint64_t{1u} : fl.align,
-                                         fld.align > 0u ? static_cast<uint64_t>(fld.align) : uint64_t{1u});
+        for (const auto& field : order) {
+            const auto fa = field.align;
             uint64_t start = 0u;
             if (!checked_align_up_u64(sz, fa, start)) {
                 err = "cbpir: struct layout overflow";
                 return false;
             }
-            if (!checked_add_u64(start, fl.size, sz)) {
+            if (!checked_add_u64(start, field.layout.size, sz)) {
                 err = "cbpir: struct layout overflow";
                 return false;
             }

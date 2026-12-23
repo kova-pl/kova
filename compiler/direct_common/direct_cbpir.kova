@@ -16,7 +16,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_MEM, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES,
     CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_UNKNOWN,
-    CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
+    CBPIR_TY_USIZE, CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG,
     CBPIR_VERSION, CBPIR_XTAG_BINDING,
     CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirPod,
     CbpirType, CbpirVariant,
@@ -536,7 +536,7 @@ impl CbpirCursor {
     fn niche_probe_depth(self, tid: u32, base: i64, depth: i64) -> Result[Option[(i64, i64, i64)], DirectError] {
         if depth > 64 { return Ok(None) }
         let t = self.type_row(tid)?
-        if (t.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | 0x40)) != 0 { return Ok(None) }
+        if (t.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) != 0 { return Ok(None) }
         if t.kind == CBPIR_TY_BOOL {
             if depth > 0 { return Ok(None) }
             return Ok(Some((base, 1, 2)))
@@ -720,31 +720,8 @@ impl CbpirCursor {
             })
         }
         if k == CBPIR_TY_STRUCT {
-            let packed = (t.flags & CBPIR_TYF_PACKED) != 0
-            let mut offset: i64 = 0
-            let mut max_align: i64 = if t.align > 0 { u32_to_i64(t.align) } else { 1 }
-            let fstart = u32_to_i64(t.extra_start)
-            let flen = u32_to_i64(t.extra_len)
-            for i in 0..flen {
-                let fld = self.field_row(fstart + i)?
-                let fl = if self.trap_message(t, fld)? {
-                    aggregate_layout(dl.ptr_size, dl.ptr_align)
-                } else {
-                    self.type_layout_depth(fld.type_id, depth + 1, dl)?
-                }
-                let fsize = if fl.is_void { 1 } else { fl.size }
-                let mut falign = if packed { 1 } else { fl.align }
-                if fld.align > 0 && u32_to_i64(fld.align) > falign {
-                    falign = u32_to_i64(fld.align)
-                }
-                offset = align_up(offset, falign) + fsize
-                if falign > max_align { max_align = falign }
-            }
-            let total = align_up(offset, max_align)
-            return Ok(DirectTypeLayout {
-                size: total, align: max_align, is_void: false, is_float: false,
-                is_signed: false, is_scalar: false, is_text: false,
-            })
+            let layout = self.struct_layout(t, depth, dl, CBPIR_NONE, CBPIR_NONE)?
+            return Ok(layout.0)
         }
         if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 {
             return Ok(DirectTypeLayout {
@@ -778,43 +755,62 @@ impl CbpirCursor {
         if t.kind != CBPIR_TY_STRUCT {
             return Err(DirectError.Fallback("field access on non-struct type"))
         }
+        let layout = self.struct_layout(t, 0, dl, field_idx, field_name_sym)?
+        if let Some(field) = layout.1 { return Ok(field) }
+        return Err(DirectError.InvalidCbpir("struct field not found"))
+    }
+
+    fn struct_layout(self, t: CbpirType, depth: i64, dl: DirectDataLayout,
+                     field_idx: u32, field_name_sym: u32) -> Result[(DirectTypeLayout, Option[FieldOffset]), DirectError] {
         let packed = (t.flags & CBPIR_TYF_PACKED) != 0
+        let transparent = (t.flags & CBPIR_TYF_TRANSPARENT) != 0
         let fstart = u32_to_i64(t.extra_start)
         let flen = u32_to_i64(t.extra_len)
-        let want_name = if field_idx == CBPIR_NONE { self.sym_str(field_name_sym)? } else { "" }
-        let mut offset: i64 = 0
+        let reorder = flen > 1 && (t.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C |
+            CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) == 0
+        let by_name = field_idx == CBPIR_NONE && field_name_sym != CBPIR_NONE
+        let want_name = if by_name { self.sym_str(field_name_sym)? } else { "" }
+        let mut max_align: i64 = if !transparent && t.align > 0 { u32_to_i64(t.align) } else { 1 }
+        let mut fields = DomainVec[FieldOffset].with_capacity(flen)
+        defer fields.destroy()
         for i in 0..flen {
             let fld = self.field_row(fstart + i)?
-            let trap = self.trap_message(t, fld)?
-            let fl = if trap {
+            let fl = if self.trap_message(t, fld)? {
                 aggregate_layout(dl.ptr_size, dl.ptr_align)
             } else {
-                self.type_layout_depth(fld.type_id, 0, dl)?
+                self.type_layout_depth(fld.type_id, depth + 1, dl)?
             }
-            let fsize = if fl.is_void { 1 } else { fl.size }
+            let fsize = if fl.is_void && !transparent { 1 } else { fl.size }
             let mut falign = if packed { 1 } else { fl.align }
-            if fld.align > 0 && u32_to_i64(fld.align) > falign {
-                falign = u32_to_i64(fld.align)
+            if !transparent && u32_to_i64(fld.align) > falign { falign = u32_to_i64(fld.align) }
+            if transparent && fsize == 0 { falign = 1 }
+            if falign > max_align { max_align = falign }
+            // Carry the declaration index until physical offsets are assigned.
+            let field = FieldOffset { name_sym: fld.name_sym, type_id: fld.type_id, offset: i, size: fsize, align: falign }
+            fields.push(field)
+            let mut j = i
+            while reorder && j > 0 && fields.index_get(j - 1).align < falign {
+                fields.index_set(j, fields.index_get(j - 1))
+                j -= 1
             }
-            let start = align_up(offset, falign)
-            let matched = if field_idx != CBPIR_NONE {
-                i == u32_to_i64(field_idx)
-            } else {
-                fld.name_sym == field_name_sym || (self.sym_str(fld.name_sym)?) == want_name
-            }
-            if matched {
-                if trap { return Err(DirectError.Fallback("native trap C string field access")) }
-                return Ok(FieldOffset {
-                    name_sym: fld.name_sym,
-                    type_id: fld.type_id,
-                    offset: start,
-                    size: fsize,
-                    align: falign,
-                })
-            }
-            offset = start + fsize
+            if j != i { fields.index_set(j, field) }
         }
-        return Err(DirectError.InvalidCbpir("struct field not found"))
+        let mut offset: i64 = 0
+        let mut selected: Option[FieldOffset] = None
+        for i in 0..flen {
+            let mut field = fields.index_get(i)
+            offset = align_up(offset, field.align)
+            if field.offset == u32_to_i64(field_idx) ||
+                (by_name && (field.name_sym == field_name_sym || (self.sym_str(field.name_sym)?) == want_name)) {
+                if self.trap_message(t, self.field_row(fstart + field.offset)?)? {
+                    return Err(DirectError.Fallback("native trap C string field access"))
+                }
+                field.offset = if transparent && field.size == 0 { 0 } else { offset }
+                selected = Some(field)
+            }
+            offset += field.size
+        }
+        return Ok((aggregate_layout(align_up(offset, max_align), max_align), selected))
     }
 
     pub fn struct_field_by_index_or_name(self, struct_tid: u32, field_idx: u32,

@@ -299,20 +299,40 @@ bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
         }
         return true;
     }
-    const bool packed = (t->flags & CBPIR_TYF_PACKED) != 0u;
-    uint64_t consumed = 0;
-    for (uint32_t fi = 0; fi < t->extra_len; ++fi) {
-        const auto& fld = view_.fields[t->extra_start + fi];
-        PirTypeLayout fl{};
-        if (!types_.get_layout(fld.type_id, fl, err)) return false;
-        uint64_t fa = packed ? 1u : std::max<uint64_t>(1u, fl.align);
-        if (fld.align > fa) fa = fld.align;
-        uint64_t pos = (consumed + fa - 1u) & ~(fa - 1u);
-        if (!collect_c_abi_leaves(fld.type_id, offset + pos, leaves, limit, err)) return false;
+    // Follow the physical layout, including explicit padding in custom bodies.
+    const auto* info = types_.get_struct_fields(type_id, err);
+    if (!info) return false;
+    auto* body = llvm::cast<llvm::StructType>(types_.get_type(type_id, err));
+    if (info->custom) body = llvm::cast<llvm::StructType>(body->getElementType(0));
+    const auto* layout_info = mod_.getDataLayout().getStructLayout(body);
+    llvm::SmallVector<const PirStructFieldInfo*, 16> order(body->getNumElements(), nullptr);
+    for (const auto& field : info->fields) order[field.phys_index] = &field;
+    for (const auto* field : order) {
+        if (!field) continue;
+        const auto pos = layout_info->getElementOffset(field->phys_index).getFixedValue();
+        if (!collect_c_abi_leaves(field->type_id, offset + pos, leaves, limit, err)) return false;
         if (leaves.size() >= limit) break;
-        consumed = pos + fl.size;
     }
     return true;
+}
+
+static bool transparent_field(PirTypeCache& types, uint32_t tid, uint32_t& inner,
+                              llvm::SmallVectorImpl<unsigned>* path, std::string& err) {
+    const auto* info = types.get_struct_fields(tid, err);
+    if (!info) return false;
+    for (const auto& field : info->fields) {
+        PirTypeLayout layout;
+        if (!types.get_layout(field.type_id, layout, err)) return false;
+        if (!layout.size) continue;
+        inner = field.type_id;
+        if (path) {
+            if (info->custom) path->push_back(0);
+            path->push_back(field.phys_index);
+        }
+        return true;
+    }
+    err = "cbpir: transparent struct has no non-zero-sized field";
+    return false;
 }
 
 bool PirLowerer::classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
@@ -368,6 +388,14 @@ bool PirLowerer::classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, in
     out.layout = layout;
     if (layout.size == 0u) {
         out.mode = CAbiPass::Direct;
+        return true;
+    }
+
+    if (t->kind == CBPIR_TY_STRUCT && (t->flags & CBPIR_TYF_TRANSPARENT)) {
+        uint32_t inner_tid;
+        if (!transparent_field(types_, type_id, inner_tid, nullptr, err)) return false;
+        if (!classify_c_abi(inner_tid, is_ret, gpr_left, fpr_left, out, err)) return false;
+        out.orig_type_id = type_id;
         return true;
     }
 
@@ -689,7 +717,15 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         call_args.push_back(sret_slot.ptr);
     }
 
-    const bool ret_is_text = types_.is_text(cf.ret_type);
+    // Text and tag-only enums need value conversions before crossing the ABI.
+    auto unwrap = [&](uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path) {
+        while (const auto* t = types_.raw_type(tid)) {
+            if (t->kind != CBPIR_TY_STRUCT || !(t->flags & CBPIR_TYF_TRANSPARENT)) break;
+            if (!transparent_field(types_, tid, tid, &path, err)) return false;
+        }
+        return true;
+    };
+    const bool ret_is_text = ret_abi.is_text;
     const CAbiFamily fam = c_abi_family();
     auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
@@ -704,6 +740,11 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
             return false;
         }
 
+        if (pa.is_text || pa.enum_tag_ty) {
+            llvm::SmallVector<unsigned, 4> path;
+            if (!unwrap(av.type_id, path)) return false;
+            if (!path.empty()) av.v = builder_.CreateExtractValue(av.v, path);
+        }
         if (pa.is_text) {
             llvm::Value* p = nullptr;
             if (ret_is_text) {
@@ -801,20 +842,26 @@ bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirI
         out = {nullptr, out_tid, 0};
         return true;
     }
-    if (ret_abi.is_text) {
-        llvm::Value* cptr = call;
-        if (cptr->getType()->isIntegerTy()) cptr = builder_.CreateIntToPtr(cptr, types_.ptr_type());
-        return emit_from_cstr(fctx, cptr, out_tid, out, err);
-    }
-    if (ret_abi.enum_tag_ty) {
-        llvm::Type* ety = types_.get_type(cf.ret_type, err);
-        if (!ety) return false;
-        llvm::Value* z = llvm::Constant::getNullValue(ety);
-        llvm::Value* tag = call;
-        if (tag->getType() != ret_abi.enum_tag_ty) {
-            tag = builder_.CreateIntCast(tag, ret_abi.enum_tag_ty, false);
+    if (ret_abi.is_text || ret_abi.enum_tag_ty) {
+        llvm::SmallVector<unsigned, 4> path;
+        uint32_t inner = cf.ret_type;
+        if (!unwrap(inner, path)) return false;
+        llvm::Value* value = call;
+        if (ret_abi.is_text) {
+            if (value->getType()->isIntegerTy()) value = builder_.CreateIntToPtr(value, types_.ptr_type());
+            if (!emit_from_cstr(fctx, value, inner, out, err)) return false;
+            value = out.v;
+        } else {
+            path.push_back(0u);
+            if (value->getType() != ret_abi.enum_tag_ty)
+                value = builder_.CreateIntCast(value, ret_abi.enum_tag_ty, false);
         }
-        out = {builder_.CreateInsertValue(z, tag, {0u}), out_tid, 0};
+        if (!path.empty()) {
+            auto* ty = types_.get_type(cf.ret_type, err);
+            if (!ty) return false;
+            value = builder_.CreateInsertValue(llvm::Constant::getNullValue(ty), value, path);
+        }
+        out = {value, out_tid, 0};
         return true;
     }
     llvm::Type* orig_ret_ty = types_.get_type(cf.ret_type, err);
@@ -1100,8 +1147,51 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
     case CBPIR_OP_WITH_CTX:
     case CBPIR_OP_WITH_EXPR:
     case CBPIR_OP_MEM_OP: {
+        const bool prefetch = ins.opcode == CBPIR_OP_MEM_OP &&
+            (ins.op2 == CBPIR_MEM_PREFETCH_READ || ins.op2 == CBPIR_MEM_PREFETCH_WRITE);
+        if (prefetch && config_.is_wasm) {
+            out = {};
+            return true;
+        }
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+
+        if (prefetch) {
+            if (targs.size() != 2u) { err = "cbpir: prefetch requires pointer and locality"; return false; }
+            PirVal ptr{}, loc{};
+            if (!eval_val(fctx, targs[0].payload, ptr, err) || !eval_val(fctx, targs[1].payload, loc, err)) return false;
+            if (!ptr.v || !loc.v || !loc.v->getType()->isIntegerTy() ||
+                !(ptr.v->getType()->isIntegerTy() || ptr.v->getType()->isPointerTy())) {
+                err = "cbpir: invalid prefetch operands";
+                return false;
+            }
+            if (ptr.v->getType()->isIntegerTy()) ptr.v = builder_.CreateIntToPtr(ptr.v, types_.ptr_type());
+            loc.v = builder_.CreateZExtOrTrunc(loc.v, builder_.getInt32Ty());
+            auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::prefetch, {types_.ptr_type()});
+            auto emit = [&](unsigned locality) {
+                builder_.CreateCall(fn, {ptr.v, builder_.getInt32(ins.op2 == CBPIR_MEM_PREFETCH_WRITE),
+                                         builder_.getInt32(locality), builder_.getInt32(1)});
+            };
+            if (auto* c = llvm::dyn_cast<llvm::ConstantInt>(loc.v)) {
+                emit(c->getValue().getLimitedValue(3));
+            } else {
+                // llvm.prefetch requires an immediate locality even for a runtime hint.
+                auto* clamped = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, loc.v, builder_.getInt32(3));
+                auto* done = llvm::BasicBlock::Create(ctx_, "prefetch.done", fctx.fn);
+                auto* high = llvm::BasicBlock::Create(ctx_, "prefetch.high", fctx.fn, done);
+                auto* sw = builder_.CreateSwitch(clamped, high, 3);
+                for (unsigned i = 0; i < 4; ++i) {
+                    auto* bb = i == 3 ? high : llvm::BasicBlock::Create(ctx_, "prefetch", fctx.fn, high);
+                    if (i != 3) sw->addCase(builder_.getInt32(i), bb);
+                    builder_.SetInsertPoint(bb);
+                    emit(i);
+                    builder_.CreateBr(done);
+                }
+                builder_.SetInsertPoint(done);
+            }
+            out = {};
+            return true;
+        }
 
         auto push_ctx_args = [&](const std::vector<TaggedArg>& args, bool frame_backed) -> bool {
             uint64_t cid = 0u;

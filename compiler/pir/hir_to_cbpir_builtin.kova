@@ -23,6 +23,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT,
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
+    CBPIR_IF_LIKELY, CBPIR_IF_UNLIKELY, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BRANCH,
+    CBPIR_OP_MEM_OP, CBPIR_MEM_PREFETCH_READ, CBPIR_MEM_PREFETCH_WRITE,
     CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CHECKED_SUB,
     CBPIR_INTOP_OVERFLOWING_ADD, CBPIR_INTOP_OVERFLOWING_MUL, CBPIR_INTOP_OVERFLOWING_SUB,
@@ -64,7 +66,7 @@ import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
 
 import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, H2C_TOK_MINUS, PodBuilder, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
-    h2c_numeric_flags, h2c_parse_int_u64, h2c_u32,
+    h2c_ptr_mut_void_ty, h2c_numeric_flags, h2c_parse_int_u64, h2c_u32,
 }
 
 pub fn h2c_is_unreachable_inst(ctx: H2cCtx, pb: PodBuilder, inst_id: u32) -> bool {
@@ -579,12 +581,95 @@ fn h2c_validate_bitcast(ctx: H2cCtx, src_cb_ty: u32, dst_cb_ty: u32, span: AstSp
     return Ok(void)
 }
 
+fn emit_prefetch(mut ctx: H2cCtx, mut pb: PodBuilder, address: u32, locality: u32,
+                 kind: u32, span: AstSpan) -> Result[u32, String] {
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(address)?
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(locality)?
+    return Ok(pb.emit_stmt(CBPIR_OP_MEM_OP, 0, ctx.void_tid, start, 4, kind, span))
+}
+
+fn lower_slice_prefetch(mut ctx: H2cCtx, mut pb: PodBuilder, slice_val: u32, index_val: u32,
+                        kind: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    // Bind both operands once, in source order, before testing the index.
+    let outer = pb.reserve_block(0)
+    let slice_ty = pb.insts.index_get(h2c_i64(slice_val)).type_id
+    let elem_ty = ctx.pool.types.index_get(h2c_i64(slice_ty)).first
+    let ss = ctx.pool.intern_sym("$prefetch_slice_" + hir_fmt_u32(outer))?
+    let si = ctx.pool.intern_sym("$prefetch_index_" + hir_fmt_u32(outer))?
+    let bind_slice = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, ss, slice_val, slice_ty, span)
+    let bind_index = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, si, index_val, ctx.i64_tid, span)
+    let base = pb.emit_val(CBPIR_OP_VAR, 0, slice_ty, ss, 0, 0, span)
+    let idx = pb.emit_val(CBPIR_OP_VAR, 0, ctx.i64_tid, si, 0, 0, span)
+    let args = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(base)?
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(idx)?
+    let length = pb.emit_val(CBPIR_OP_SLICE_LEN, 0, ctx.i64_tid, args, 2, 0, span)
+    let zero_id = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.i64_tid)?
+    let zero = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, zero_id, 0, 0, span)
+    let valid = pb.emit_val(CBPIR_OP_GE, 0, ctx.bool_tid, idx, zero, 0, span)
+    let below = pb.emit_val(CBPIR_OP_LT, 0, ctx.bool_tid, idx, length, 0, span)
+    let guard = pb.emit_val(CBPIR_OP_LOG_AND, 0, ctx.bool_tid, valid, below, 0, span)
+    let yes = pb.reserve_block(0)
+    let elem = pb.emit_val(CBPIR_OP_SLICE_INDEX, 0, elem_ty, args, 4, 0, span)
+    let ptr_ty = h2c_ptr_mut_void_ty(mut ctx)?
+    let address = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr_ty, elem, 1, 0, span)
+    let loc_ty = h2c_map_ty(ctx, HIR_TID_U32)
+    let cid = ctx.pool.intern_const_scalar(3, CBPIR_CONST_INT, loc_ty)?
+    let locality = pb.emit_val(CBPIR_OP_CONST, 0, loc_ty, cid, 0, 0, span)
+    let prefetch = emit_prefetch(mut ctx, mut pb, address, locality, kind, span)?
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(prefetch)?
+    pb.patch_block(yes, CbpirBlock { insts_start: start, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    let branch = pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, guard, yes, CBPIR_NONE, span)
+    let _ = ctx.pool.push_extra(bind_slice)?
+    let _ = ctx.pool.push_extra(bind_index)?
+    let _ = ctx.pool.push_extra(branch)?
+    pb.patch_block(outer, CbpirBlock { insts_start: start + 1, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = ctx.pool.push_extra(outer)?
+    return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ctx.void_tid, start + 4, 2, 0, span), pb))
+}
+
 pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String,
                               args_start: i64, args_len: i64, has_targ: bool,
                               ret_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let targ_hir: u32 = if has_targ { ctx.hir.extra_u32.index_get(args_start + args_len) } else { HIR_NONE }
     let targ_cb: u32 = if has_targ { h2c_map_ty(ctx, targ_hir) } else { ret_cb_ty }
 
+    if (bname == "builtin.likely" || bname == "builtin.unlikely" || bname == "builtin.assume") && args_len == 1 {
+        let cond = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = cond.1
+        if h2c_is_unreachable_inst(ctx, pb, cond.0) { return Ok((cond.0, pb)) }
+        if bname == "builtin.assume" {
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(cond.0)?
+            return Ok((pb.emit_stmt(CBPIR_OP_ASSERT, CBPIR_IF_AUX_A, ctx.void_tid, start, 2, 0, span), pb))
+        }
+        let flag = if bname == "builtin.likely" { CBPIR_IF_LIKELY } else { CBPIR_IF_UNLIKELY }
+        return Ok((pb.emit_val(CBPIR_OP_BRANCH_HINT, flag, ctx.bool_tid, cond.0, 0, 0, span), pb))
+    }
+    let slice_hint = bname == "$prim.slice_prefetch_read" || bname == "$prim.slice_prefetch_write"
+    if (slice_hint || bname == "builtin.prefetch_read" || bname == "builtin.prefetch_write") && args_len == 2 {
+        let first = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = first.1
+        if h2c_is_unreachable_inst(ctx, pb, first.0) { return Ok((first.0, pb)) }
+        let second = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        pb = second.1
+        if h2c_is_unreachable_inst(ctx, pb, second.0) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, first.0, second.0, ctx.void_tid, span)
+        }
+        let write = bname == "builtin.prefetch_write" || bname == "$prim.slice_prefetch_write"
+        let kind = if write { CBPIR_MEM_PREFETCH_WRITE } else { CBPIR_MEM_PREFETCH_READ }
+        if slice_hint { return lower_slice_prefetch(mut ctx, pb, first.0, second.0, kind, span) }
+        let id = emit_prefetch(mut ctx, mut pb, first.0, second.0, kind, span)?
+        return Ok((id, pb))
+    }
     if bname == "keel_typed_alloc_raw" && args_len == 1 && has_targ {
         let count = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
         pb = count.1

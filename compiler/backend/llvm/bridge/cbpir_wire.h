@@ -412,6 +412,8 @@ enum CbpirMemOp : uint32_t {
     CBPIR_MEM_POP      = 2u,
     CBPIR_MEM_CTX_PUSH = 3u,
     CBPIR_MEM_CTX_POP  = 4u,
+    CBPIR_MEM_PREFETCH_READ = 5u,
+    CBPIR_MEM_PREFETCH_WRITE = 6u,
 };
 
 enum CbpirConstSubKind : uint32_t {
