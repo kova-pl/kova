@@ -1,7 +1,6 @@
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
-
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
@@ -57,7 +56,6 @@
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
-
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -70,7 +68,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
 #include <llvm/Config/llvm-config.h>
 #ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
@@ -107,7 +104,6 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
-
 LLD_HAS_DRIVER(wasm)
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
@@ -124,7 +120,6 @@ public:
 #else
 LLD_HAS_DRIVER(elf)
 #endif
-
 struct keel_llvm_bridge_cgu {
     enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
@@ -132,15 +127,12 @@ struct keel_llvm_bridge_cgu {
     std::string data_layout;
     std::string split_dwarf_name;
     std::string llvm_error;
-
     // Reverse member order releases the module, context, then target machine.
     std::unique_ptr<llvm::TargetMachine> machine;
     llvm::LLVMContext context;
     std::unique_ptr<llvm::Module> module;
 };
-
 namespace {
-
 using Status = keel_llvm_bridge_status;
 using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
@@ -772,7 +764,7 @@ Status resolve_layout(const char* requested, std::string& triple, std::string& l
     const keel_llvm_bridge_target_kind kind = target.isWasm()
         ? (target.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32)
         : KEEL_LLVM_BRIDGE_NATIVE;
-    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
+    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr, nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
     const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
     if (status == KEEL_LLVM_BRIDGE_OK) {
@@ -893,10 +885,16 @@ Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
         }
+        std::string cpu = nonempty(options->target_cpu) ? options->target_cpu : "generic";
+        std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "";
+        if (!wasm && cpu == "native") {
+            cpu = llvm::sys::getHostCPUName().str();
+            const auto host_features = llvm::sys::getHostCPUFeatures();
+            for (const auto& feature : host_features) features += (feature.getValue() ? ",+" : ",-"), features += feature.getKey().str();
+        }
         const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
         cgu->machine.reset(target->createTargetMachine(
-            triple, apple_arm ? "apple-m1" : "generic",
-            wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", machine_options,
+            triple, cpu, features, machine_options,
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
             std::nullopt, machine_opt_level(level)));
         if (!cgu->machine)
@@ -2114,7 +2112,7 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     keel_llvm_bridge_target_kind kind = KEEL_LLVM_BRIDGE_NATIVE;
     if (triple.isWasm())
         kind = triple.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
-    const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
+    const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr, nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
     const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
     if (status != KEEL_LLVM_BRIDGE_OK)

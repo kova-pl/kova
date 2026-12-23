@@ -61,6 +61,7 @@ typedef struct keel_llvm_bridge_cgu_options {
      * supplies split-DWARF metadata in the loaded IR using the same name.
      */
     const char *split_dwarf_name;
+    const char *target_cpu;
 } keel_llvm_bridge_cgu_options;
 
 typedef struct keel_llvm_bridge_target_info {
