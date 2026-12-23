@@ -94,7 +94,7 @@ function(keel_compile_wasm_objects result triple directory)
 endfunction()
 
 function(keel_add_wasm_archive name)
-    set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkeel_rt_${name}.a")
+    set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_${name}.a")
     # Recreate the archive so members removed from a pack cannot linger.
     add_custom_command(OUTPUT "${archive}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${archive}"

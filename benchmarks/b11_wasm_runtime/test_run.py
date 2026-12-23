@@ -24,7 +24,7 @@ def sample_report():
         "git_head_sha": "1" * 40,
         "git_dirty": False,
         "kova_sha256": "2" * 64,
-        "libkeel_rt_sha256": "3" * 64,
+        "libkova_rt_sha256": "3" * 64,
         "platform": "test-platform",
         "cpu": "Test CPU",
         "logical_cpus": 8,
@@ -40,7 +40,7 @@ def sample_report():
             "wasmtime": {"available": False, "status": "skipped"},
             "tinygo": {"available": False, "status": "skipped"},
         },
-        "libkeel_rt_archive": "libkeel_rt_wasip2.a",
+        "libkova_rt_archive": "libkova_rt_wasip2.a",
     }
     return {
         "schema_version": "1.0",
@@ -246,10 +246,10 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.touch()
-            adjacent = compiler_dir / "libkeel_rt_wasip2.a"
+            adjacent = compiler_dir / "libkova_rt_wasip2.a"
             adjacent.touch()
             (compiler_dir.parent / "lib").mkdir()
-            (compiler_dir.parent / "lib" / "libkeel_rt_wasip2.a").touch()
+            (compiler_dir.parent / "lib" / "libkova_rt_wasip2.a").touch()
             self.assertEqual(RUN.wasm_runtime_archive(kova), adjacent.resolve())
 
     def test_finds_packaged_lib_wasip2_archive(self):
@@ -259,10 +259,22 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir(parents=True)
             kova = compiler_dir / "kova"
             kova.touch()
-            packaged = package / "lib" / "libkeel_rt_wasip2.a"
+            packaged = package / "lib" / "libkova_rt_wasip2.a"
             packaged.parent.mkdir()
             packaged.touch()
             self.assertEqual(RUN.wasm_runtime_archive(kova), packaged.resolve())
+
+    def test_prefers_target_directory_like_the_linker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            kova = package / "bin" / "kova"
+            kova.parent.mkdir()
+            kova.touch()
+            archive = package / "lib" / "wasm32" / "libkova_rt_wasip2.a"
+            archive.parent.mkdir(parents=True)
+            archive.touch()
+            (kova.parent / archive.name).touch()
+            self.assertEqual(RUN.wasm_runtime_archive(kova), archive.resolve())
 
     def test_falls_back_to_native_runtime_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -280,7 +292,7 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.touch()
-            (compiler_dir / "libkeel_rt_math_wasm32.a").touch()
+            (compiler_dir / "libkova_rt_math_wasm32.a").touch()
             with self.assertRaises(FileNotFoundError):
                 RUN.wasm_runtime_archive(kova)
 

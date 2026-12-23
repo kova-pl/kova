@@ -34,7 +34,7 @@ COLD_DIRS = ("bootstrap/", "runtime/sync/", "runtime/abi/")
 COLD_FILES = {"CMakeLists.txt", "cmake/prepare_stage0_std.py", "scripts/ci_cache_helper.py"}
 WORKFLOW_DIR = ".github/workflows/"
 CPP_SUFFIXES = {".cpp", ".cc", ".cxx"}
-LOCAL_STRINGS = ("192.168." + "5.4", "Cat" + "Pot", "/Users" + "/", "/private" + "/var")
+LOCAL_STRINGS = ("192." + "168.5.4", "Cat" + "Pot", "/Users" + "/", "/private" + "/var")
 L0_BUDGET = 8192
 L0_WARNING = 7800
 WASM_TEST = "tests/wasm/test_wasm_cli.mjs"
@@ -156,8 +156,8 @@ def wasm_inputs(revisions: RevisionRange) -> tuple[Path, Path]:
                 continue
             for runtime in (compiler.parent, compiler.parent.parent / "lib", directory / "lib", directory):
                 has_core = any((runtime / name).is_file() for name in
-                               ("libkeel_rt_micro_wasm32_pic.a", "libkeel_rt_core_wasm32.a"))
-                if has_core and (runtime / "libkeel_rt_math_wasm32_pic.a").is_file():
+                               ("libkova_rt_micro_wasm32_pic.a", "libkova_rt_core_wasm32.a"))
+                if has_core and (runtime / "libkova_rt_math_wasm32_pic.a").is_file():
                     return compiler, runtime
     raise GateError(
         "missing Stage-1 kova or wasm32 core/PIC math archives. Configure a build with the "

@@ -25,9 +25,9 @@ Keel uses `wasm32-wasip2` because that prebuilt runtime archive contains the
 freestanding `rt_wasm_math.c` symbols used by Workload C. Both WASM profiles
 produce standalone modules with no host imports.
 
-Runtime provenance resolves `libkeel_rt_wasip2.a` (or `libkeel_rt.a`) both
-beside `kova` and in the packaged `../lib` directory, matching the compiler's
-archive search.
+Runtime provenance looks for `libkova_rt_wasip2.a` in `../lib/wasm32`, beside
+`kova`, then in `../lib`, matching the compiler's archive search. It falls
+back to `libkeel_rt.a` when the WASI archive is absent.
 
 ## Run
 

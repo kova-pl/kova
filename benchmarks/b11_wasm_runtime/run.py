@@ -150,14 +150,15 @@ def default_kova() -> Path:
 
 def wasm_runtime_archive(kova: Path) -> Path:
     compiler_dir = kova.resolve().parent
-    search_dirs = (compiler_dir, compiler_dir.parent / "lib")
-    for name in ("libkeel_rt_wasip2.a", "libkeel_rt.a"):
+    lib = compiler_dir.parent / "lib"
+    search_dirs = (lib / "wasm32", compiler_dir, lib)
+    for name in ("libkova_rt_wasip2.a", "libkeel_rt.a"):
         for directory in search_dirs:
             candidate = directory / name
             if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
-        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {kova} "
+        f"no libkova_rt_wasip2.a or libkeel_rt.a found beside {kova} "
         f"or in {compiler_dir.parent / 'lib'}"
     )
 
@@ -601,7 +602,7 @@ def provenance(
         "git_head_sha": git_value("rev-parse", "HEAD"),
         "git_dirty": bool(git_value("status", "--porcelain", "--untracked-files=normal")),
         "kova_sha256": sha256_file(kova),
-        "libkeel_rt_sha256": sha256_file(runtime_archive),
+        "libkova_rt_sha256": sha256_file(runtime_archive),
         "platform": platform.platform(),
         "cpu": cpu_name(),
         "logical_cpus": os.cpu_count() or 1,
@@ -611,7 +612,7 @@ def provenance(
         "smoke": smoke,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "toolchains": toolchains,
-        "libkeel_rt_archive": runtime_archive.name,
+        "libkova_rt_archive": runtime_archive.name,
     }
 
 
@@ -639,7 +640,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         f"{meta['warmup']} warmup and {meta['rounds']} measured rounds per profile. "
         "Tables show medians of per-round measurements.",
         "",
-        f"- Keel target `{KEEL_TARGET}` · Rust target `{RUST_TARGET}` · `{meta['libkeel_rt_archive']}`",
+        f"- Keel target `{KEEL_TARGET}` · Rust target `{RUST_TARGET}` · `{meta['libkova_rt_archive']}`",
         f"- {meta['toolchains']['node']['version']} (V8 {meta['toolchains']['node']['v8']}) · "
         f"{meta['toolchains']['rustc']['version']}",
         "",

@@ -738,11 +738,11 @@ fn main() -> i64 {
 
 async function incompleteModularRuntime(compiler, work) {
   const compilerDir = dirname(compiler)
-  const coreArchive = "libkeel_rt_core_wasm32.a"
+  const coreArchive = "libkova_rt_core_wasm32.a"
   const archives = [coreArchive, ...["micro", "collections", "bytes", "err", "json", "debug", "task"]
-    .map(pack => `libkeel_rt_${pack}_wasm32_pic.a`)]
+    .map(pack => `libkova_rt_${pack}_wasm32_pic.a`)]
   const runtimeDir = [compilerDir, join(compilerDir, "..", "lib"), dirname(compilerDir)]
-    .find(dir => existsSync(join(dir, "libkeel_rt_math_wasm32_pic.a")))
+    .find(dir => existsSync(join(dir, "libkova_rt_math_wasm32_pic.a")))
   assert.ok(runtimeDir, "the source toolchain has a PIC math archive to omit")
   const isolated = join(work, "incomplete-runtime")
   const bin = join(isolated, "bin")
