@@ -1,3 +1,4 @@
+#! verify_cmd: python3 -B -m unittest tests/cli/test_kova_update_toolchain.py && git diff --check
 """Offline and mock-server coverage for ``kova update``."""
 
 import hashlib
