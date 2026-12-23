@@ -325,6 +325,33 @@ fn main() -> i64 {
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("no benchmarks matched filter: nonexistent", result.stderr)
 
+    def test_inconsistent_benchmark_sets(self):
+        for extra_first in (True, False):
+            with self.subTest(extra_first=extra_first):
+                marker = self.root / f"marker-{extra_first}"
+                self.main.write_text(f"""package workload
+import std.fs.{{read_to_string, write_string}}
+fn main() -> i64 {{
+    let marker = {json.dumps(str(marker))}
+    let previous = read_to_string(marker) catch {{ "" }}
+    write_string(marker, "ran") catch {{ return 1 }}
+    println("bench stable: 4 iterations, 200 ns total, 50 ns/op")
+    if previous == "{'' if extra_first else 'ran'}" {{
+        println("bench extra: 4 iterations, 200 ns total, 50 ns/op")
+    }} else {{
+        println("bench stable: 4 iterations, 200 ns total, 50 ns/op")
+    }}
+    return 0
+}}
+""")
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--runs=2", "--warmup=0", "--json"],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("inconsistent benchmark set across measured runs", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_mixed_named_and_process_timings(self):
         for named_first in (True, False):
             with self.subTest(named_first=named_first):

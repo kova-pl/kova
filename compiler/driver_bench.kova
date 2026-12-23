@@ -164,14 +164,18 @@ fn bench_cpu() -> String {
 }
 
 struct BenchSeries {
-    name: String, samples: DomainVec[f64],
+    name: String, last_run: i64, samples: DomainVec[f64],
 }
 
-fn bench_record(rows: DomainVec[BenchSeries], name: String, ns: f64) {
+fn bench_record(mut rows: DomainVec[BenchSeries], name: String, ns: f64, run: i64) {
     let mut i = 0
     while i < rows.len() && rows.index_get(i).name != name { i += 1 }
     if i == rows.len() {
-        rows.push(BenchSeries { name: name, samples: DomainVec[f64].new() })
+        rows.push(BenchSeries { name: name, last_run: run, samples: DomainVec[f64].new() })
+    } else {
+        let mut row = rows.index_get(i)
+        row.last_run = run
+        rows.index_set(i, row)
     }
     // Maintain sorted samples so reporting and comparison use the same order.
     let mut samples = rows.index_get(i).samples
@@ -200,7 +204,7 @@ struct BenchParseResult {
     saw_any_bench_line: bool, matched_count: i64,
 }
 
-fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> BenchParseResult {
+fn bench_parse(text: String, filter: String, run: i64, rows: DomainVec[BenchSeries]) -> BenchParseResult {
     let mut saw_any_bench_line = false
     let mut matched_count: i64 = 0
     let mut lines = split(text, "\n")
@@ -223,7 +227,7 @@ fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> Be
         if filter != "" && !contains(name, filter) { continue }
         matched_count += 1
         let per_op = builtin.lossy_to[f64](ns) / builtin.lossy_to[f64](iters)
-        bench_record(rows, name, per_op)
+        bench_record(rows, name, per_op, run)
     }
     return BenchParseResult { saw_any_bench_line: saw_any_bench_line, matched_count: matched_count }
 }
@@ -252,8 +256,9 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             }
         }
         if i >= 0 {
-            let parsed = bench_parse(text, opts.filter, rows)
-            if parsed.saw_any_bench_line && parsed.matched_count == 0 {
+            let expected = rows.len()
+            let parsed = bench_parse(text, opts.filter, i, rows)
+            if i == 0 && parsed.saw_any_bench_line && parsed.matched_count == 0 {
                 return Err("no benchmarks matched filter: " + opts.filter)
             }
             if i == 0 {
@@ -261,9 +266,17 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             } else if named_timings != parsed.saw_any_bench_line {
                 return Err("inconsistent benchmark output across runs: cannot mix named and process timings")
             }
+            if named_timings && i > 0 {
+                // Each series represents one name, even with multiple samples per run.
+                for j in 0..rows.len() {
+                    if j >= expected || rows.index_get(j).last_run != i {
+                        return Err("inconsistent benchmark set across measured runs")
+                    }
+                }
+            }
             if !named_timings {
                 let name = host_path_basename(unsafe { keel_rt_host_realpath(opts.target) })
-                bench_record(rows, name, builtin.lossy_to[f64](elapsed))
+                bench_record(rows, name, builtin.lossy_to[f64](elapsed), i)
             }
         }
         i += 1
