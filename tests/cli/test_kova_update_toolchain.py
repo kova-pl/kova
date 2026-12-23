@@ -68,6 +68,9 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertTrue((root / "cache" / "v0.5.x" / "test-target" / "toolchain" / "bin" / "kova").is_file())
             current = json.loads((root / "cache" / "current.json").read_text(encoding="utf-8"))
             self.assertEqual(current["version"], "v0.5.x")
+            selected = run_update(project, root / "cache", "--offline")
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            self.assertIn('"path":', selected.stdout)
 
     def test_mock_release_metadata_downloads_and_verifies_archive(self):
         with tempfile.TemporaryDirectory() as temporary:

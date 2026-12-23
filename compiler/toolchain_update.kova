@@ -3,7 +3,7 @@ package kova_stage1
 
 import build_cas.{BuildCacheFs, build_cache_directory}
 import runtime_abi.{keel_env_get, keel_file_exists, keel_make_temp_dir,
-    keel_rt_host_arch, keel_rt_host_os, keel_os_cwd, host_path_basename, host_path_dirname,
+    keel_rt_host_arch, keel_rt_host_os, host_path_basename, host_path_dirname,
     host_path_join}
 import stage1.storage.bytes.{domain_byte_string}
 import stage1.storage.command.{domain_command}
@@ -18,6 +18,8 @@ const UPDATE_MAX_METADATA_BYTES: i64 = 16777216
 const UPDATE_DEFAULT_VERSION: String = "v0.5.0"
 const UPDATE_DEFAULT_GITHUB_API: String = "https://api.github.com"
 const UPDATE_GITHUB_IMAGE: String = "kova-pl/kova"
+
+extern "C" fn keel_os_cwd() -> String
 
 struct UpdateOptions {
     project: String, version: String, channel: String, source: String, base_url: String,
@@ -110,7 +112,7 @@ fn update_read_text(path: String) -> Result[String, String] {
 fn update_project_root(options: UpdateOptions) -> Result[String, String] {
     let requested = if options.project == "" { unsafe { keel_os_cwd() } } else { options.project }
     if ends_with(requested, "/mod.kova") || ends_with(requested, "\\mod.kova") { return Ok(host_path_dirname(requested)) }
-    if keel_file_exists(host_path_join(requested, "mod.kova")) == 0 { return Err("cannot find mod.kova under " + requested) }
+    if unsafe { keel_file_exists(host_path_join(requested, "mod.kova")) } == 0 { return Err("cannot find mod.kova under " + requested) }
     return Ok(requested)
 }
 
@@ -246,6 +248,14 @@ pub fn toolchain_update_cli(args: DomainVec[String], out: fn(String) -> bool,
     let cache = build_cache_directory(cache_root) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
     defer cache.destroy()
     cache.mkdir_all(host_path_join(selector, target)) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    if parsed.offline && parsed.archive == "" {
+        let marker = cache.read_to_string(host_path_join(selector, target + ".json"), UPDATE_MAX_METADATA_BYTES) catch { "" }
+        if marker != "" {
+            let digest = update_field(marker, "sha256")
+            let _written = out(update_render(parsed, selector, target, version_dir, digest))
+            return 0
+        }
+    }
     let mut expected = parsed.sha256
     let mut resolved_version = selector
     let mut archive = parsed.archive
