@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check
 """Compile-pass and compile-fail coverage for capability-scoped ``with`` blocks."""
 
 from __future__ import annotations
