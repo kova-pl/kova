@@ -443,6 +443,27 @@ fn main() -> i64 {{
         self.assertIn("incompatible process timing comparison: instrumentation_mode mismatch",
                       result.stderr)
 
+    def test_named_comparison_rejects_alloc_audit_against_counters(self):
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench sum: 4 iterations, 200 ns total, 50 ns/op")
+    return 0
+}
+""")
+        base = self.root / "named.json"
+        args = ("--runs=1", "--warmup=0", "--json")
+        self.bench(*args, "--out", base)
+        baseline = json.loads(base.read_text())
+        self.assertEqual(baseline["benchmarks"][0]["unit"], "ns_per_op")
+        self.assertEqual(baseline["instrumentation_mode"], "counters")
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--compare", base, "--alloc-audit"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["instrumentation_mode"], "alloc")
+        self.assertIn("instrumentation_mode mismatch", result.stderr)
+
     def test_compare_rejects_incompatible_units(self):
         base = self.root / "process.json"
         args = ("--runs=1", "--warmup=0")
