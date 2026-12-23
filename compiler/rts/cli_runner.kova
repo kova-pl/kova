@@ -3,13 +3,16 @@
 
 package stage1.rts.cli_runner
 
-import stage1.rts.sidecars.{RtsDigest, RtsNodeDigest}
+import stage1.rts.sidecars.{rts_empty_digest, RtsDigest, RtsNodeDigest}
 import stage1.rts.test_cas.{
     IoManifestDigestEntry,
     SHADOW_GATE_GRADUATION_SKIPS,
     ShadowTestOutcome,
     TestCasStore,
     evaluate_shadow_gate,
+    new_pass_receipt,
+    persist_shadow_counters,
+    ShadowCounters,
     rts_affected_plan_json,
     rts_verify_report_json,
 }
@@ -29,6 +32,7 @@ pub struct RtsCliOptions {
 pub struct RtsCliResult {
     pub exit_code: i64,
     pub output: String,
+    pub run_required: bool,
 }
 
 /// Parses `kova test` RTS/TIA CLI flags (`--affected`, `--dry-run`,
@@ -115,14 +119,37 @@ pub fn rts_execute_cli_plan(
     opts: RtsCliOptions,
     module_name: String,
     rts_nodes: []RtsNodeDigest,
-    cas: TestCasStore,
+    mut cas: TestCasStore,
     io_digests: []IoManifestDigestEntry,
     toolchain_digest: RtsDigest,
     shadow_outcomes: []ShadowTestOutcome,
     prior_groups: i64,
     prior_skips: i64,
     prior_fn: i64,
+    execution_status: i64,
 ) -> Result[RtsCliResult, String] {
+    let cache_dir = cas.cache_dir()
+    if !opts.dry_run && execution_status == 0 {
+        for node in rts_nodes {
+            if !node.is_test { continue }
+            let mut oi = 0
+            while oi < shadow_outcomes.len() {
+                let outcome = shadow_outcomes[oi]
+                if outcome.test_symbol == node.symbol && outcome.actual_passed {
+                    let receipt = new_pass_receipt(
+                        node.symbol,
+                        node.h_trans,
+                        rts_empty_digest(),
+                        toolchain_digest,
+                        0,
+                    )
+                    let _ = cas.store_receipt(receipt)
+                    break
+                }
+                oi += 1
+            }
+        }
+    }
     let plan = cas.plan_affected(module_name, rts_nodes, io_digests, toolchain_digest) catch {
         return Err("failed to compute RTS affected test plan")
     }
@@ -136,23 +163,29 @@ pub fn rts_execute_cli_plan(
             prior_fn,
             SHADOW_GATE_GRADUATION_SKIPS,
         )
+        let _ = persist_shadow_counters(cache_dir, ShadowCounters {
+            cumulative_verified_skips: report.cumulative_verified_skips,
+            cumulative_false_negatives: report.false_negatives,
+            change_groups_verified: report.change_groups_verified,
+        })
         let exit_code = if report.gate_passed { 0 } else { 1 }
         if opts.json {
-            return Ok(RtsCliResult { exit_code: exit_code, output: rts_verify_report_json(move report) })
+            return Ok(RtsCliResult { exit_code: exit_code, output: rts_verify_report_json(move report), run_required: true })
         }
         let summary = "verify-rts: gate_passed=" + (if report.gate_passed { "true" } else { "false" }) +
             " predicted_skips=" + fmt_i64(report.predicted_skips) +
             " false_negatives=" + fmt_i64(report.false_negatives) +
             " cumulative_verified_skips=" + fmt_i64(report.cumulative_verified_skips) +
             " promotion_ready=" + (if report.promotion_ready { "true" } else { "false" })
-        return Ok(RtsCliResult { exit_code: exit_code, output: summary })
+        return Ok(RtsCliResult { exit_code: exit_code, output: summary, run_required: true })
     }
+    let run_required = plan.selected_runs.len() > 0
     if opts.json {
-        return Ok(RtsCliResult { exit_code: 0, output: rts_affected_plan_json(move plan, opts.dry_run) })
+        return Ok(RtsCliResult { exit_code: 0, output: rts_affected_plan_json(move plan, opts.dry_run), run_required: run_required })
     }
     let summary = "affected: total=" + fmt_i64(plan.total_tests) +
         " run=" + fmt_i64(plan.selected_runs.len()) +
         " skip=" + fmt_i64(plan.predicted_skips.len()) +
         " uncacheable_forced=" + fmt_i64(plan.uncacheable_forced.len())
-    return Ok(RtsCliResult { exit_code: 0, output: summary })
+    return Ok(RtsCliResult { exit_code: 0, output: summary, run_required: run_required })
 }
