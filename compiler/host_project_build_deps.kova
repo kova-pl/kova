@@ -1,3 +1,4 @@
+// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 package kova_stage1
 
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
@@ -24,6 +25,7 @@ import std.internal.rt.{keel_buf_free}
 
 import host_project_build_manifest
 import host_project_native_ownership
+import stage1.storage.supply_chain_caps.{SupplyChainGrant, supply_chain_authorize}
 
 fn hpb_needs_sources(manifest: DomainBuildManifest) -> bool {
     let mut group = 0
@@ -52,7 +54,10 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
         let mut i = 0
         while i < deps.len() {
             let dep = deps.index_get(i)
-            hpb_visit_dependency(state, root, domain, parsed.manifest, dep, label, parsed.git_sources, git_root, fetch)?
+            state.grant_chain.push(dep.alias)
+            let visited = hpb_visit_dependency(state, root, domain, parsed.manifest, dep, label, parsed.git_sources, git_root, fetch)
+            let _grant = state.grant_chain.pop()
+            visited?
             i += 1
         }
         group += 1
@@ -170,6 +175,11 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias)
     }
+    if !m.grants.is_empty() {
+        return Err("E0985 supply_chain.delegation_unauthorized: package `" + m.name + "` declares Grant, but only the root manifest may authorize capability delegation")
+    }
+    supply_chain_authorize(domain.capabilities, domain.allow_unsafe, domain.grants, m.name,
+        m.capabilities, m.allow_unsafe, state.grant_chain)?
     if let Some(locked) = pin {
         if locked.version != m.version || locked.fingerprint != m.fingerprint {
             return Err("Git package identity differs from lockfile pin: " + dep.alias)
@@ -222,7 +232,9 @@ fn hpb_load_dependencies(root: String, parsed: FetchManifest,
     defer visiting.drop()
     let options = DomainVec[String].new()
     defer options.drop()
-    let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
+    let grant_chain = DomainVec[String].new()
+    defer grant_chain.drop()
+    let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, grant_chain: grant_chain, workspace: workspace }
     return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
 
@@ -323,6 +335,9 @@ fn hpb_graph_key(project: HpbProject, script: HpbScript) -> String {
     build_frame(material, if project.manifest.has_allow_unsafe { "1" } else { "0" })
     build_engine_strings(material, project.manifest.allow_unsafe)
     build_engine_strings(material, project.manifest.capabilities)
+    for grant in project.manifest.grants {
+        build_engine_strings(material, grant.via)
+    }
     build_engine_deps(material, project.manifest.deps)
     build_engine_deps(material, project.manifest.build_deps)
     build_engine_deps(material, project.manifest.dev_deps)
@@ -818,6 +833,10 @@ fn hpb_clone_manifest(value: DomainBuildManifest) -> DomainBuildManifest {
     manifest.has_allow_unsafe = value.has_allow_unsafe
     manifest.allow_unsafe = value.allow_unsafe.clone()
     manifest.capabilities = value.capabilities.clone()
+    manifest.grants = DomainVec[SupplyChainGrant].new()
+    for grant in value.grants {
+        manifest.grants.push(SupplyChainGrant { via: grant.via.clone() })
+    }
     manifest.dependencies = value.dependencies.clone()
     manifest.deps = hpb_clone_deps(value.deps)
     manifest.build_deps = hpb_clone_deps(value.build_deps)

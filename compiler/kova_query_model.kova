@@ -92,6 +92,29 @@ pub fn query_hash_blake3_hex(text: String) -> String {
     return hex
 }
 
+pub fn query_hash_blake3_u64(text: String) -> u64 {
+    let hex = query_hash_blake3_hex(text)
+    if str_len(hex) < 16 { return query_hash_fnv64(text) }
+    let mut value: u64 = 0
+    let mut i: i64 = 0
+    while i < 16 {
+        let ch = str_at(hex, i)
+        let nib: u64 = if ch >= 48 && ch <= 57 {
+            builtin.to[u64](ch - 48)
+        } else if ch >= 97 && ch <= 102 {
+            builtin.to[u64](ch - 87)
+        } else if ch >= 65 && ch <= 70 {
+            builtin.to[u64](ch - 55)
+        } else {
+            return query_hash_fnv64(text)
+        }
+        value = (value << 4) | nib
+        i += 1
+    }
+    if value == 0 { return 1 }
+    return value
+}
+
 pub fn query_u64_hex(v: u64) -> String {
     let digits = "0123456789abcdef"
     let b = buf_new()
@@ -346,6 +369,68 @@ pub struct QueryStats {
     pub artifact_green_hits: i64,
     pub cache_hydrations: i64,
     pub lru_evictions: i64,
+}
+
+// Source identity split used by incremental package lowering.  The declaration
+// digest covers package-visible and local signatures, while body entries keep a
+// stable key for each function so a body edit can invalidate one function.
+pub struct DeclIndex {
+    pub digest: u64,
+    pub source_digest: u64,
+}
+
+pub struct BodyHashEntry {
+    pub fn_name: String,
+    pub decl_index: u32,
+    pub digest: u64,
+}
+
+pub struct BodyHashMap {
+    pub items: DomainVec[BodyHashEntry],
+}
+
+impl BodyHashMap {
+    pub fn empty() -> BodyHashMap {
+        return BodyHashMap { items: DomainVec[BodyHashEntry].new() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.items.destroy()
+    }
+}
+
+fn query_body_hash_at(map: BodyHashMap, name: String) -> u64 {
+    let mut i: i64 = 0
+    while i < map.items.len() {
+        let item = map.items.index_get(i)
+        if str_eq(item.fn_name, name) { return item.digest }
+        i += 1
+    }
+    return 0
+}
+
+pub fn query_body_hash_changed_count(previous: BodyHashMap, current: BodyHashMap) -> i64 {
+    let mut changed: i64 = 0
+    let max_i64: i64 = 9223372036854775807
+    let mut i: i64 = 0
+    while i < current.items.len() {
+        let item = current.items.index_get(i)
+        let old_digest = query_body_hash_at(previous, item.fn_name)
+        if old_digest == 0 {
+            if changed < max_i64 { changed += 1 }
+            i += 1
+            continue
+        }
+        if old_digest != item.digest && changed < max_i64 { changed += 1 }
+        i += 1
+    }
+    i = 0
+    while i < previous.items.len() {
+        let item = previous.items.index_get(i)
+        if query_body_hash_at(current, item.fn_name) == 0 && changed < max_i64 { changed += 1 }
+        i += 1
+    }
+    return changed
 }
 
 impl QueryStats {
