@@ -1411,27 +1411,63 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
 }
 
 pub fn hir_validate_and_intern_const_arg(hir: TypedHir, span: AstSpan, value: i64, is_unsigned_hi: bool) -> TypeId {
-    if is_unsigned_hi || value >= HIR_CONST_ARRAY_LEN_LIMIT {
-        hir.diags.error("E0202", span, "const generic argument exceeds maximum supported value (2147483647)")
-        return HIR_TID_ERROR
-    }
-    if value < 0 {
-        hir.diags.error("E0202", span, "const generic argument cannot be negative")
+    if is_unsigned_hi {
+        hir.diags.error("E0202", span, "const generic argument exceeds signed 64-bit range")
         return HIR_TID_ERROR
     }
     let dec = hir_fmt_i64(value)
     return hir.pool.intern_type_param("$const$" + dec, hir_u32(value))
 }
 
-fn hir_resolve_const_type_arg(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
-                              tparams: DomainMap[String, u32], an: AstNode) -> TypeId {
-    if an.data0 != AST_NONE && arena.node(an.data0).kind == AST_EXPR_IDENT {
-        let cname = arena.str_at(arena.node(an.data0).data0)
-        if let Some(tp_tid) = tparams.get(cname) {
-            return tp_tid
+pub fn hir_validate_const_args(hir: TypedHir, start: u32, count: u32, args: DomainVec[u32], span: AstSpan) -> void {
+    let mut i: i64 = 0
+    while i < hir_i64(count) && i < args.len() {
+        let param = hir.pool.type_row(hir.extra_u32.index_get(hir_i64(start) + i))
+        let arg = args.index_get(i)
+        i += 1
+        if param.kind != HIR_TY_PARAM || param.tag_bits != 1 || arg == HIR_NONE || arg == HIR_TID_ERROR { continue }
+        let row = hir.pool.type_row(arg)
+        let name = if row.kind == HIR_TY_PARAM { hir.pool.sym_text(row.name_sym) } else { "" }
+        let symbolic = row.kind == HIR_TY_PARAM && row.tag_bits == 1
+        if !symbolic && !str_starts_with(name, "$const$") && !str_starts_with(name, "$cexpr$") {
+            hir.diags.error("E0202", span, "expected constant argument for const generic parameter")
+            continue
+        }
+        let is_bool = name == "$const$true" || name == "$const$false" ||
+                      (symbolic && row.second == HIR_TID_BOOL) ||
+                      (str_starts_with(name, "$cexpr$") && row.first == HIR_TID_BOOL)
+        if is_bool != (param.second == HIR_TID_BOOL) {
+            hir.diags.error("E0202", span, "const generic argument type mismatch")
+        } else if param.second == HIR_TID_USIZE && str_starts_with(name, "$const$-") {
+            hir.diags.error("E0202", span, "const generic argument for `usize` cannot be negative")
         }
     }
-    let ce = hir_eval_const_int_checked(arena, ctx, an.data0)
+}
+
+pub fn hir_checked_generic_inst(hir: TypedHir, base: TypeId, args: DomainVec[u32], span: AstSpan) -> TypeId {
+    let row = hir.pool.type_row(base)
+    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.def_id != HIR_NONE {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        if !td.is_imported { hir_validate_const_args(hir, td.type_param_start, td.type_param_len, args, span) }
+    }
+    return hir.pool.intern_generic_inst(base, args)
+}
+
+pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                              tparams: DomainMap[String, u32], id: u32) -> TypeId {
+    let an = arena.node(id)
+    if an.kind == AST_EXPR_GROUP {
+        return hir_resolve_const_expr(arena, hir, ctx, tparams, an.data0)
+    }
+    if an.kind == AST_EXPR_BOOL {
+        if an.flags != 0 { return hir.pool.intern_type_param("$const$true", 1) }
+        return hir.pool.intern_type_param("$const$false", 0)
+    }
+    if an.kind == AST_EXPR_IDENT {
+        let name = arena.str_at(an.data0)
+        if let Some(tp) = tparams.get(name) { return tp }
+    }
+    let ce = hir_eval_const_int_checked(arena, ctx, id)
     if ce.status == HIR_CONST_EVAL_OK {
         return hir_validate_and_intern_const_arg(hir, an.span, ce.value, ce.is_unsigned_hi)
     }
@@ -1439,8 +1475,13 @@ fn hir_resolve_const_type_arg(arena: AstArena, hir: TypedHir, ctx: HirResolveCon
         hir.diags.error("E0202", ce.span, ce.message)
         return HIR_TID_ERROR
     }
-    hir.diags.error("E0202", an.span, "const generic argument must be a compile-time constant integer")
+    hir.diags.error("E0202", an.span, "const generic argument must be a compile-time constant")
     return HIR_TID_ERROR
+}
+
+fn hir_resolve_const_type_arg(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                              tparams: DomainMap[String, u32], an: AstNode) -> TypeId {
+    return hir_resolve_const_expr(arena, hir, ctx, tparams, an.data0)
 }
 
 fn hir_resolve_generic_type_arg(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -1562,7 +1603,7 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 args.push(hir_resolve_generic_type_arg(arena, stream_opt, hir, ctx, tparams, self_ty, a_id))
                 i += 1
             }
-            return hir.pool.intern_generic_inst(base_tid, args)
+            return hir_checked_generic_inst(hir, base_tid, args, node.span)
         }
         return base_tid
     }

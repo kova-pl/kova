@@ -27,17 +27,9 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
     if arg_node_id == AST_NONE { return HIR_TID_UNKNOWN }
     let tan = arena.node(arg_node_id)
     if tan.kind == AST_EXPR_VOID { return HIR_TID_VOID }
-    if tan.kind == AST_EXPR_INT {
-        let ce = hir_eval_const_int_checked(arena, ctx, arg_node_id)
-        if ce.status == HIR_CONST_EVAL_OK {
-            return hir_validate_and_intern_const_arg(hir, tan.span, ce.value, ce.is_unsigned_hi)
-        }
-        if ce.status == HIR_CONST_EVAL_INVALID {
-            hir.diags.error("E0202", ce.span, ce.message)
-            return HIR_TID_ERROR
-        }
-        hir.diags.error("E0202", tan.span, "const generic argument must be a compile-time constant integer")
-        return HIR_TID_ERROR
+    if tan.kind == AST_EXPR_INT || tan.kind == AST_EXPR_BOOL || tan.kind == AST_EXPR_GROUP ||
+       tan.kind == AST_EXPR_UNARY || tan.kind == AST_EXPR_BINARY {
+        return hir_resolve_const_expr(arena, hir, ctx, st.tparams, arg_node_id)
     }
     if tan.kind == AST_EXPR_IDENT {
         let tstr = arena.str_at(tan.data0)
@@ -45,6 +37,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
         let pr = hir.pool.lookup_primitive(tstr)
         if pr != HIR_NONE { return pr }
         if let Some(tp) = st.tparams.get(tstr) { return tp }
+        if ctx.const_ints.contains(tstr) { return hir_resolve_const_expr(arena, hir, ctx, st.tparams, arg_node_id) }
         let lookup = ctx.resolve_import_alias(arena.file_id, tstr)
         if let Some(al) = ctx.alias_by_name.get(lookup) { return al }
         if let Some(d) = ctx.type_by_name.get(lookup) { return hir.types.index_get(hir_i64(d)).type_id }
@@ -93,7 +86,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                 if ctx.alias_by_name.contains(b_lookup) || (!ctx.type_by_name.contains(b_lookup) && ctx.alias_by_name.contains(b_short)) {
                     return hir_subst_type_list(hir, base_tid, sub_args)
                 }
-                return hir.pool.intern_generic_inst(base_tid, sub_args)
+                return hir_checked_generic_inst(hir, base_tid, sub_args, tan.span)
             }
         } else if base_n.kind == AST_EXPR_FIELD && arena.node(base_n.data0).kind == AST_EXPR_IDENT {
             let ts = hir_i64(tan.data1)
@@ -113,7 +106,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                 if ctx.alias_by_name.contains(qbase) || (!ctx.type_by_name.contains(qbase) && ctx.alias_by_name.contains(member_r)) {
                     return hir_subst_type_list(hir, base_tid, sub_args)
                 }
-                return hir.pool.intern_generic_inst(base_tid, sub_args)
+                return hir_checked_generic_inst(hir, base_tid, sub_args, tan.span)
             }
         }
     }
@@ -215,7 +208,7 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
     if idx_node_id != AST_NONE {
         hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, idx_node_id, out_targs)
     }
-    let inst_tid = if out_targs.len() > 0 { hir.pool.intern_generic_inst(base_tid, out_targs) } else { base_tid }
+    let inst_tid = if out_targs.len() > 0 { hir_checked_generic_inst(hir, base_tid, out_targs, rn.span) } else { base_tid }
     return (true, base_tid, inst_tid)
 }
 
@@ -224,7 +217,8 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
 pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
     if tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM || r.kind == HIR_TY_INFER { return true }
+    if r.kind == HIR_TY_PARAM { return !str_starts_with(hir.pool.sym_text(r.name_sym), "$const$") }
+    if r.kind == HIR_TY_INFER || (r.kind == HIR_TY_ARRAY && (r.second & 2147483648) != 0) { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
         return hir_type_has_param(hir, r.first)
