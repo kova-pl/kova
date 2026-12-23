@@ -97,7 +97,7 @@ pub fn hir_meta_call(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Ty
     }
     if operand == AST_NONE {
         let op = arena.str_at(callee.data1)
-        if op == "field_get" || op == "payload_get" || op == "match_variant" { return (op, HIR_NONE) }
+        if op == "field_get" || op == "payload_get" || op == "match_variant" || op == "match_variant_pair" { return (op, HIR_NONE) }
         return ("", HIR_NONE)
     }
     return (arena.str_at(callee.data1), hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, operand))
@@ -649,11 +649,20 @@ fn meta_pattern(hir: TypedHir, owner: TypeId, v: HirVariantDef, args: DomainVec[
 }
 
 fn check_meta_match(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
-                    ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId) -> (ExprId, FnCheckState) {
-    if node.data2 != 2 { return meta_error(hir, st, node.span, "expected enum value and variant callback") }
-    let callback = arena.node(meta_arg(arena, node, 1))
-    if callback.kind != AST_EXPR_CLOSURE || arena.extra_at(callback.data0 + 1) != 2 {
-        return meta_error(hir, st, callback.span, "expected |variant, payloads| callback")
+                    ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId,
+                    pair: bool) -> (ExprId, FnCheckState) {
+    let argc: u32 = if pair { 4 } else { 2 }
+    if node.data2 != argc { return meta_error(hir, st, node.span, "wrong number of variant match arguments") }
+    let callback = arena.node(meta_arg(arena, node, argc / 2))
+    let params: u32 = if pair { 3 } else { 2 }
+    if callback.kind != AST_EXPR_CLOSURE || arena.extra_at(callback.data0 + 1) != params {
+        return meta_error(hir, st, callback.span, "expected variant and payload list parameters")
+    }
+    if pair {
+        let diff = arena.node(meta_arg(arena, node, 3))
+        if diff.kind != AST_EXPR_CLOSURE || arena.extra_at(diff.data0 + 1) != 2 {
+            return meta_error(hir, st, diff.span, "expected two variant parameters for mismatched tags")
+        }
     }
     let (subject, next) = check_expr(arena, stream, hir, ctx, st, meta_arg(arena, node, 0), HIR_NONE)
     st = next
@@ -662,12 +671,30 @@ fn check_meta_match(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Typ
     if row.kind != HIR_TY_ENUM || row.def_id == HIR_NONE {
         return meta_error(hir, st, node.span, "expected an enum for variant matching")
     }
-    let td = hir.types.index_get(hir_i64(row.def_id))
+    let mut second = HIR_NONE
+    if pair {
+        let (rhs, after) = check_expr(arena, stream, hir, ctx, st, meta_arg(arena, node, 1), owner)
+        st = after
+        if hir.exprs.index_get(hir_i64(rhs)).type_id != owner {
+            return meta_error(hir, st, node.span, "expected two values of the same enum type")
+        }
+        second = rhs
+    }
     let args = DomainVec[u32].new()
-    let arms = DomainVec[u32].new()
     defer args.destroy()
-    defer arms.destroy()
     for j in 0..hir_i64(row.extra_len) { args.push(hir.pool.extra_at(row.extra_start + hir_u32(j))) }
+    return expand_meta_match(arena, stream, hir, ctx, st, node, expected, callback, args, subject, second, HIR_NONE, HIR_NONE)
+}
+
+// A pair adds one outer match. Only the inner match expands the callbacks.
+fn expand_meta_match(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
+                     ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId,
+                     callback: AstNode, args: DomainVec[u32], subject: ExprId, second: ExprId,
+                     outer_tag: u32, outer_start: LocalId) -> (ExprId, FnCheckState) {
+    let owner = hir.exprs.index_get(hir_i64(subject)).type_id
+    let td = hir.types.index_get(hir_i64(hir.pool.type_row(owner).def_id))
+    let arms = DomainVec[u32].new()
+    defer arms.destroy()
     let mut result = if expected == HIR_NONE { HIR_TID_UNKNOWN } else { expected }
     for j in 0..hir_i64(td.variant_len) {
         let tag = hir_u32(j)
@@ -676,14 +703,40 @@ fn check_meta_match(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Typ
         let start = hir_u32(hir.locals.len())
         arms.push(meta_pattern(hir, owner, v, args, node.span))
         arms.push(HIR_NONE)
-        let name = meta_param(arena, callback, 0)
-        let (old_ty, old_elem) = st.push_meta(hir, meta_variant_binding(hir, td, owner, tag, name))
-        st.payloads.push(MetaPayloads { name: meta_param(arena, callback, 1), owner: owner,
-            variant: tag, start: start, count: v.payload_len })
-        let (body, done) = check_expr(arena, stream, hir, ctx, st, arena.extra_at(callback.data0 + 3), result)
-        st = done
-        let _ = st.payloads.pop()
-        st.pop_meta(name, old_ty, old_elem)
+        let mut body = HIR_NONE
+        if second != HIR_NONE {
+            let (inner, done) = expand_meta_match(arena, stream, hir, ctx, st, node, result, callback,
+                args, second, HIR_NONE, tag, start)
+            body = inner
+            st = done
+        } else if outer_tag != HIR_NONE && outer_tag != tag {
+            let diff = arena.node(meta_arg(arena, node, 3))
+            let left = meta_param(arena, diff, 0)
+            let right = meta_param(arena, diff, 1)
+            let (lt, le) = st.push_meta(hir, meta_variant_binding(hir, td, owner, outer_tag, left))
+            let (rt, re) = st.push_meta(hir, meta_variant_binding(hir, td, owner, tag, right))
+            let (value, done) = check_expr(arena, stream, hir, ctx, st, arena.extra_at(diff.data0 + 3), result)
+            body = value
+            st = done
+            st.pop_meta(right, rt, re)
+            st.pop_meta(left, lt, le)
+        } else {
+            let name = meta_param(arena, callback, 0)
+            let (old_ty, old_elem) = st.push_meta(hir, meta_variant_binding(hir, td, owner, tag, name))
+            let pair = outer_tag != HIR_NONE
+            st.payloads.push(MetaPayloads { name: meta_param(arena, callback, 1), owner: owner,
+                variant: tag, start: if pair { outer_start } else { start }, count: v.payload_len })
+            if pair {
+                st.payloads.push(MetaPayloads { name: meta_param(arena, callback, 2), owner: owner,
+                    variant: tag, start: start, count: v.payload_len })
+            }
+            let (value, done) = check_expr(arena, stream, hir, ctx, st, arena.extra_at(callback.data0 + 3), result)
+            body = value
+            st = done
+            if pair { let _ = st.payloads.pop() }
+            let _ = st.payloads.pop()
+            st.pop_meta(name, old_ty, old_elem)
+        }
         st.pop_scope()
         arms.push(body)
         let actual = hir.exprs.index_get(hir_i64(body)).type_id
@@ -1659,8 +1712,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         if op == "construct_struct" || op == "construct_variant" {
             return check_meta_construct(arena, stream_opt, hir, ctx, st, node, tid, op == "construct_variant")
         }
-        if op == "match_variant" {
-            return check_meta_match(arena, stream_opt, hir, ctx, st, node, expected)
+        if op == "match_variant" || op == "match_variant_pair" {
+            return check_meta_match(arena, stream_opt, hir, ctx, st, node, expected, op == "match_variant_pair")
         }
         if op == "payload_get" {
             if node.data2 == 2 {
