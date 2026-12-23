@@ -756,15 +756,28 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
     auto record_ssa = [&](const PirVal& v) {
         record_ssa_val(fctx, inst_local, as_stmt, v, out);
     };
-    (void)record_ssa;
+    auto record_omitted_field = [&](uint32_t type_id) {
+        auto* value = types_.is_void(type_id) ? nullptr : make_default_value(builder_, types_, type_id, err);
+        record_ssa({value, type_id, 0});
+        return err.empty();
+    };
     switch (ins.opcode) {
     case CBPIR_OP_AGGREGATE: {
-        llvm::Type* agg_ty = types_.get_type(ins.type_id, err);
-        if (!agg_ty) return false;
         if (static_cast<size_t>(ins.op0) + static_cast<size_t>(ins.op1) > view_.extra_u32_count) {
             err = "cbpir: AGGREGATE extra args out of bounds";
             return false;
         }
+        if (types_.is_void(ins.type_id)) {
+            for (uint32_t i = 0; i < ins.op1; ++i) {
+                const uint32_t vid = view_.extra_u32[ins.op0 + i];
+                PirVal ignored{};
+                if (vid != CBPIR_NONE && !eval_val(fctx, vid, ignored, err)) return false;
+            }
+            record_ssa({nullptr, ins.type_id, 0});
+            return true;
+        }
+        llvm::Type* agg_ty = types_.get_type(ins.type_id, err);
+        if (!agg_ty) return false;
         const bool large_agg = is_large_agg_type(agg_ty);
         const auto* aggregate_type = types_.raw_type(ins.type_id);
         const auto* sinfo = (aggregate_type && aggregate_type->kind == CBPIR_TY_STRUCT) ? types_.get_struct_fields(ins.type_id, err) : nullptr;
@@ -1003,10 +1016,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (!info) return false;
             if (index >= info->fields.size()) { err = "cbpir: invalid transparent field index"; return false; }
             const auto& field = info->fields[index];
-            if (field.omitted_zst) {
-                record_ssa({make_default_value(builder_, types_, field.type_id, err), field.type_id, 0});
-                return err.empty();
-            }
+            if (field.omitted_zst) return record_omitted_field(field.type_id);
             index = field.phys_index;
         }
         llvm::Value* extracted = builder_.CreateExtractValue(agg.v, {index});
@@ -1072,10 +1082,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             err = "cbpir: FIELD not found on struct";
             return false;
         }
-        if (fld->omitted_zst) {
-            record_ssa({make_default_value(builder_, types_, fld->type_id, err), fld->type_id, 0});
-            return err.empty();
-        }
+        if (fld->omitted_zst) return record_omitted_field(fld->type_id);
         llvm::Value* res = nullptr;
         if (base_ptr) {
             llvm::Type* struct_ty = types_.get_type(struct_tid, err);
