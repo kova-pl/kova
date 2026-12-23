@@ -1,6 +1,7 @@
 """RFC-04 range proofs and String byte-indexing regression coverage."""
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -58,8 +59,9 @@ fn main() -> i64 {
             work = Path(directory)
             entry = work / "main.kova"
             entry.write_text(source, encoding="utf-8")
-            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
-            checksum_ir = ir.split("define i64 @keel_fn_checksum", 1)[1].split("\ndefine", 1)[0]
+            result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
+            self.assertIn("traps_eliminated=2 bounds=1 overflow=1", result.stderr)
+            checksum_ir = re.split(r"define [^\n]*i64 @keel_fn_checksum", result.stdout, maxsplit=1)[1].split("\ndefine", 1)[0]
             self.assertIn("add nsw", checksum_ir)
             self.assertNotIn("@keel_trap_with_kind(i32 2", checksum_ir)
         result = self.build_and_run(source)
@@ -70,6 +72,36 @@ fn main() -> i64 {
             "oob": 'fn main() -> i64 { let s = "a"; return s[1] as i64 }\n',
             "negative": 'fn main() -> i64 { let s = "a"; let i: i64 = -1; return s[i] as i64 }\n',
             "overflow": 'fn main() -> i64 { let mut i: i64 = 9223372036854775807; i += 1; return i }\n',
+            "negative_after_call": """
+fn change(mut i: i64) { i = -1 }
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    change(mut i)
+    while i < s.len() { sum += s[i] as i64; i += 1 }
+    return sum
+}
+""",
+            "negative_after_init": """
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    i = -1
+    while i < s.len() { sum += s[i] as i64; i += 1 }
+    return sum
+}
+""",
+            "access_after_increment": """
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < s.len() { i += 1; sum += s[i] as i64 }
+    return sum
+}
+""",
             "non_monotonic": r'''
 fn main() -> i64 {
     let s = "a"
@@ -124,7 +156,7 @@ fn main() -> i64 {
                         ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
                         self.assertIn("@keel_trap_with_kind(i32 2", ir)
                         if name == "nested_loop_induction_mutation":
-                            main_ir = ir.split("define i64 @keel_fn_main", 1)[1].split("\ndefine", 1)[0]
+                            main_ir = re.split(r"define [^\n]*i64 @keel_fn_main", ir, maxsplit=1)[1].split("\ndefine", 1)[0]
                             self.assertNotIn("add nsw", main_ir)
                 result = self.build_and_run(source)
                 self.assertNotEqual(result.returncode, 0)

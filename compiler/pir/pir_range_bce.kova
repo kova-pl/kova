@@ -7,7 +7,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_SEC_INSTTAB, cbpir_read_inst, cbpir_read_section_dir,
     CbpirBlock, CbpirInst, CbpirInternPool, CbpirPod,
     CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_NONE,
-    CBPIR_OP_ADD, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_LET, CBPIR_OP_LT,
+    CBPIR_OP_ADD, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_LET, CBPIR_OP_LT,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ARRAY_WITH,
     CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CHANNEL_OP,
     CBPIR_OP_ARRAY_SET, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_RMW,
@@ -118,15 +118,25 @@ fn rb_nonnegative_start(pool: CbpirInternPool, pod: CbpirPod,
     if kind == CBPIR_TY_U64 || kind == CBPIR_TY_USIZE { return true }
     if kind != CBPIR_TY_I64 && kind != CBPIR_TY_ISIZE { return false }
     let mut i = rb_i64(pod.insts_start)
+    let mut initialized = false
     while i < before {
         let ins = pool.insts.index_get(i)
         if ins.opcode == CBPIR_OP_LET && ins.op0 == sym {
             let (ok, value) = rb_const(pool, pod, index, ins.op1)
-            return ok && value >= 0
+            if initialized || !ok || value < 0 { return false }
+            initialized = true
+        } else if initialized {
+            // A mutable call can replace the initial value without a SET.
+            if ins.opcode == CBPIR_OP_ADDR_LOCAL || ins.opcode == CBPIR_OP_ADDRESS_OF ||
+               ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED ||
+               ins.opcode == CBPIR_OP_DYN_CALL || ins.opcode == CBPIR_OP_INVOKE ||
+               ins.opcode == CBPIR_OP_CLOSURE { return false }
+            if (ins.opcode == CBPIR_OP_SET || ins.opcode == CBPIR_OP_UPDATE) &&
+               rb_tag_value(pool, ins.op0, 0) == sym { return false }
         }
         i += 1
     }
-    return false
+    return initialized
 }
 
 fn rb_limit_bound(pool: CbpirInternPool, pod: CbpirPod,
@@ -326,8 +336,46 @@ fn rb_index_updates_depth(pool: CbpirInternPool, pod: CbpirPod,
     return updates
 }
 
+// The block lists statement roots. A guarded index can also be the value
+// of the first let/update, possibly widened by a cast. Follow only that
+// operand: later statements may already have advanced the induction variable.
+fn rb_first_index(pool: CbpirInternPool, pod: CbpirPod,
+                  index: DomainMap[u32, i64], root: CbpirInst) -> i64 {
+    let value = if root.opcode == CBPIR_OP_LET { root.op1 }
+        else if root.opcode == CBPIR_OP_UPDATE { rb_tag_value(pool, root.op0, 2) }
+        else { CBPIR_NONE }
+    if value == CBPIR_NONE { return -1 }
+    let at = rb_inst_at(index, value)
+    if at < 0 { return -1 }
+    let rhs = pool.insts.index_get(at)
+    if rhs.opcode == CBPIR_OP_CAST { return rb_inst_at(index, rhs.op0) }
+    return at
+}
+
+// Only follow an operand in a straight-line loop with an unconditional
+// final increment. A nested loop could re-enter with a different initial i.
+fn rb_mark_loop_access(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                       body: CbpirBlock,
+                       iv_id: u32, iv_sym: u32, slice_id: u32) {
+    if pod.blocks_len != 2 || body.insts_len != 2 || body.tail_inst != CBPIR_NONE { return }
+    let first = rb_extra(pool, body.insts_start, 0)
+    let last = rb_extra(pool, body.insts_start, 1)
+    if first >= pod.insts_len || last >= pod.insts_len { return }
+    let start = rb_i64(pod.insts_start)
+    let update = pool.insts.index_get(start + rb_i64(last))
+    if update.opcode != CBPIR_OP_UPDATE || rb_tag_value(pool, update.op0, 0) != iv_sym { return }
+    let at = rb_first_index(pool, pod, index, pool.insts.index_get(start + rb_i64(first)))
+    if at < 0 { return }
+    let access = pool.insts.index_get(at)
+    if access.opcode == CBPIR_OP_SLICE_INDEX &&
+       rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 0), slice_id) &&
+       rb_same_local(pool, pod, index, rb_tag_value(pool, access.op0, 2), iv_id) {
+        rb_mark(pool, at, CBPIR_FLAG_INBOUNDS)
+    }
+}
+
 fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
-                          index: DomainMap[u32, i64], while_index: i64, ins: CbpirInst) {
+                    index: DomainMap[u32, i64], ins: CbpirInst) {
     if ins.op1 < 4 { return }
     if rb_tag(pool, ins.op0, 0) != CBPIR_XTAG_VALUE || rb_tag(pool, ins.op0, 2) != CBPIR_XTAG_BLOCK { return }
     let cond_id = rb_tag_value(pool, ins.op0, 0)
@@ -355,16 +403,18 @@ fn rb_analyze_while(mut pool: CbpirInternPool, pod: CbpirPod,
     if slice_id == CBPIR_NONE { return }
     let slice_sym = rb_var_sym(pool, pod, index, slice_id)
     if slice_sym == CBPIR_NONE { return }
-    if !rb_nonnegative_start(pool, pod, index, while_index, iv_sym, iv_inst.type_id) { return }
+    if !rb_nonnegative_start(pool, pod, index, iv_inst_i, iv_sym, iv_inst.type_id) { return }
     if rb_i64(body_id) < 0 || rb_i64(body_id) >= rb_i64(pod.blocks_len) { return }
     let body = pool.blocks.index_get(rb_i64(pod.blocks_start) + rb_i64(body_id))
     if rb_body_mutates(pool, pod, body, slice_sym) { return }
-    if rb_index_updates_depth(pool, pod, index, body, iv_id, iv_sym, limit_id, 0) <= 0 { return }
+    if rb_index_updates_depth(pool, pod, index, body, iv_id, iv_sym, limit_id, 0) != 1 { return }
     if guard_is_add {
         if guard_step < 0 || guard_step > 1024 { return }
         // For a positive offset, i + c is evaluated before the comparison.
         // The loop condition alone cannot prove that this addition is safe.
         if guard_step == 0 { rb_mark(pool, ci, CBPIR_FLAG_NO_OVERFLOW) }
+    } else {
+        rb_mark_loop_access(pool, pod, index, body, iv_id, iv_sym, slice_id)
     }
 
     let body_len = rb_i64(body.insts_len)
@@ -424,7 +474,7 @@ pub fn pir_range_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
         let mut i = start
         while i < end {
             let ins = pool.insts.index_get(i)
-            if ins.opcode == CBPIR_OP_WHILE { rb_analyze_while(mut pool, pod, index, i, ins) }
+            if ins.opcode == CBPIR_OP_WHILE { rb_analyze_while(mut pool, pod, index, ins) }
             i += 1
         }
         fi += 1
