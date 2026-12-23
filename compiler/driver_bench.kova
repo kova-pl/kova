@@ -732,7 +732,7 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase],
 }
 
 struct BenchAudit {
-    prev_addr: i64, pending_prev_addr: i64, instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
+    pending_prev_addr: i64, instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
 }
 
 fn bench_hex(ch: i64) -> bool {
@@ -804,6 +804,51 @@ fn bench_trap_target(args: String) -> bool {
         symbol == "__kova_trap" || symbol == "keel_trap"
 }
 
+fn bench_hex_address(text: String) -> Option[i64] {
+    let start = if starts_with(text, "0x") { 2 } else { 0 }
+    if start == str_len(text) { return None }
+    let mut addr: i64 = 0
+    for j in start..str_len(text) {
+        let ch = str_at(text, j)
+        if !bench_hex(ch) || addr > 9223372036854775807 / 16 { return None }
+        let digit = if ch <= 57 { ch - 48 } else if ch <= 70 { ch - 55 } else { ch - 87 }
+        addr = addr * 16 + digit
+    }
+    return Some(addr)
+}
+
+fn bench_text_end(bin: String) -> Option[i64] {
+    let cmd = Cmd.new("otool") catch { return None }
+    let headers = bench_capture(cmd.arg("-l").arg(bin), "otool") catch { return None }
+    let mut lines = split(headers, "\n")
+    let mut in_text = false
+    let mut addr: i64 = -1
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let Some(field) = split_once(trim(part.value), " ") else { continue }
+        if field.0 == "sectname" {
+            in_text = trim(field.1) == "__text"
+            addr = -1
+        } else if in_text && field.0 == "addr" {
+            addr = bench_hex_address(trim(field.1)) ?? { return None }
+        } else if in_text && field.0 == "size" && addr >= 0 {
+            let size = bench_hex_address(trim(field.1)) ?? { return None }
+            if size > 9223372036854775807 - addr { return None }
+            return Some(addr + size)
+        }
+    }
+    return None
+}
+
+// x86 otool omits encodings. Replace the reserved byte once the next
+// instruction address (or the end of __text) establishes the length.
+fn bench_finish_instruction(next_addr: i64, mut audit: BenchAudit) {
+    if audit.pending_prev_addr < 0 { return }
+    let length = next_addr - audit.pending_prev_addr
+    if length > 0 && length <= 15 { audit.bytes += length - 1 }
+    audit.pending_prev_addr = -1
+}
+
 fn bench_instruction(line: String, arm: bool, otool: bool, in_matched_fn: bool, mut audit: BenchAudit) {
     let n = str_len(line)
     let mut i = 0
@@ -836,27 +881,11 @@ fn bench_instruction(line: String, arm: bool, otool: bool, in_matched_fn: bool, 
     if arm {
         audit.bytes += 4
     } else if otool {
-        let mut addr: i64 = 0
-        for j in address..address_end {
-            let ch = str_at(line, j)
-            let digit = if ch <= 57 { ch - 48 } else if ch <= 70 { ch - 55 } else { ch - 87 }
-            addr = addr * 16 + digit
-        }
-        // The next symbol can resolve the last x86 instruction's placeholder.
-        if audit.pending_prev_addr >= 0 {
-            let length = addr - audit.pending_prev_addr
-            if length > 0 && length <= 15 { audit.bytes += length - 1 }
-            audit.pending_prev_addr = -1
-        }
+        let addr = bench_hex_address(str_slice(line, address, address_end)) ?? { return }
+        bench_finish_instruction(addr, mut audit)
         if !in_matched_fn { return }
-        // Reserve one byte for the last instruction. Each new address supplies
-        // the previous instruction's length while keeping that reserve.
-        if audit.prev_addr >= 0 && addr > audit.prev_addr {
-            audit.bytes += addr - audit.prev_addr
-        } else {
-            audit.bytes += 1
-        }
-        audit.prev_addr = addr
+        audit.bytes += 1
+        audit.pending_prev_addr = addr
     }
     audit.instructions += 1
     let call = op == "call" || op == "callq" || op == "bl" || op == "blr"
@@ -889,7 +918,7 @@ fn bench_asm(bin: String, opts: BenchOptions, data: String, out: fn(String) -> b
     let (tool, dump) = bench_dump(bin)?
     let otool = tool == "otool"
     let arm = host_arch() == "aarch64" || host_arch() == "arm64"
-    let mut audit = BenchAudit { prev_addr: -1, pending_prev_addr: -1, instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
+    let mut audit = BenchAudit { pending_prev_addr: -1, instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
     let mut json = JsonBuilder.new()
     defer json.close()
     json.begin_object()
@@ -906,10 +935,6 @@ fn bench_asm(bin: String, opts: BenchOptions, data: String, out: fn(String) -> b
         let line = part.value
         let symbol = bench_header(line, otool)
         if symbol != "" {
-            if otool && !arm && in_matched_fn && audit.prev_addr >= 0 {
-                audit.pending_prev_addr = audit.prev_addr
-            }
-            audit.prev_addr = -1
             in_matched_fn = contains(symbol, opts.symbol)
             if in_matched_fn {
                 matched = true
@@ -919,6 +944,11 @@ fn bench_asm(bin: String, opts: BenchOptions, data: String, out: fn(String) -> b
             bench_instruction(line, arm, otool, in_matched_fn, mut audit)
         }
         if in_matched_fn && !opts.asm_json && !out(line + "\n") { return Ok(false) }
+    }
+    if otool && !arm && audit.pending_prev_addr > 0 {
+        if let Some(text_end_addr) = bench_text_end(bin) {
+            bench_finish_instruction(text_end_addr, mut audit)
+        }
     }
     if !matched { return Err("no symbol matching " + opts.symbol) }
     json.end_array()

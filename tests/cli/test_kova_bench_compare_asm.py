@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -590,6 +591,41 @@ echo '0000000000000000 <hot_sum>:'
             )
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout[:500])
         self.assertIn("no symbol matching bench", result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "x86_64",
+                         "requires Intel otool instruction sizing")
+    def test_intel_otool_terminal_instruction_at_eof(self):
+        if any(Path(prefix, "opt/llvm/bin/llvm-objdump").exists()
+               for prefix in ("/opt/homebrew", "/usr/local")):
+            self.skipTest("driver prefers installed Homebrew llvm-objdump")
+        llvm = self.root / "llvm-objdump"
+        llvm.write_text("#!/bin/sh\nexit 1\n")
+        llvm.chmod(0o755)
+        otool = self.root / "otool"
+        otool.write_text("""#!/bin/sh
+case "$1" in
+-tV)
+    echo '(__TEXT,__text) section'
+    echo '_hot_sum:'
+    echo '0000000100000ffc  pushq %rbp'
+    echo '0000000100000ffd  ud2'
+    ;;
+-l)
+    echo 'Section'
+    echo '  sectname __text'
+    echo '   segname __TEXT'
+    echo '      addr 0x0000000100000f00'
+    echo '      size 0x00000000000000ff'
+    ;;
+*) exit 1 ;;
+esac
+""")
+        otool.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            audit = json.loads(self.bench("--asm=hot_sum", "--asm-json", "--warmup=0"))
+        self.assertEqual(audit["disassembler"], "otool")
+        self.assertEqual(audit["instructions"], 2)
+        self.assertEqual(audit["bytes"], 3)
 
     def test_bench_asm_and_asm_json(self):
         text = self.bench("--asm", "hot_sum", "--runs=1", "--warmup=0")
