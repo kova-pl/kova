@@ -88,6 +88,26 @@ class KpgoUse(unittest.TestCase):
         self.assertIn("hot", function(ir, "choose")[1])
         self.assertFalse({"hot", "cold"}.intersection(function(ir, "refillReport_Err")[1]))
 
+    @unittest.skipIf(os.name == "nt", "requires a Unix daemon socket")
+    def test_relative_profile_uses_client_directory(self):
+        self.train()
+        with tempfile.TemporaryDirectory(dir="/tmp") as server:
+            sock = str(Path(server) / "daemon.sock")
+            (Path(server) / self.profile.name).write_bytes(b"invalid daemon-local profile")
+            subprocess.run([KOVA, "daemon", "start", "--socket", sock, "--idle-secs", "60"],
+                           cwd=server, env=self.env, check=True, capture_output=True, timeout=240)
+            try:
+                env = dict(self.env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1", KOVA_DAEMON_SOCK=sock)
+                result = subprocess.run(
+                    [KOVA, "build", self.source.name, "--emit-llvm", f"--pgo-use={self.profile.name}",
+                     "-o", "client.ll", "--global-cache-dir", self.root / "cache"],
+                    cwd=self.root, env=env, capture_output=True, text=True, timeout=240)
+                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+                self.assertIn("hot", function((self.root / "client.ll").read_text(), "choose")[1])
+            finally:
+                subprocess.run([KOVA, "daemon", "stop", "--socket", sock], cwd=server,
+                               env=self.env, check=True, capture_output=True, timeout=240)
+
     def test_rejects_bad_profiles_even_on_cache_hits(self):
         self.build(self.use, ok=False)
         self.build("--pgo-use=wrong.txt", ok=False)
