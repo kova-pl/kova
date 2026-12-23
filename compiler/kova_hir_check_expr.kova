@@ -955,8 +955,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if let Some(gid) = ctx.global_by_name.get(name) {
             let g = hir.globals.index_get(hir_i64(gid))
-            if g.is_const && g.init_expr != HIR_NONE && hir_literal_record(hir, g.init_expr) { return (g.init_expr, st) }
-            if g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls {
+            if g.rodata_id == HIR_NONE && g.is_const && g.init_expr != HIR_NONE && hir_literal_record(hir, g.init_expr) { return (g.init_expr, st) }
+            if g.rodata_id == HIR_NONE && g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls {
                 let gshort = hir_last_dot_segment(hir.pool.sym_text(g.name_sym))
                 if let Some(getter_fid) = ctx.func_by_name.get("__kova_const_" + gshort) {
                     let gf = hir.funcs.index_get(hir_i64(getter_fid))
@@ -990,7 +990,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         // Could be a type name or type/const parameter used as receiver (`Type.method(...)`, `T.from_json()`, `N`)
         if let Some(tp_tid) = st.tparams.get(name) {
-            let eid = hir.alloc_expr(HIR_EXPR_GLOBAL, HIR_EFLAG_NONE, tp_tid, node.span, HIR_NONE, HIR_NONE, 0, 0)
+            // Keep the parameter identity in data2 while checking its value as a primitive.
+            let tp = hir.pool.type_row(tp_tid)
+            let is_const = tp.kind == HIR_TY_PARAM && tp.tag_bits == 1
+            let ty = if !is_const { tp_tid } else if tp.second == 0 { HIR_TID_USIZE } else { tp.second }
+            let eid = hir.alloc_expr(HIR_EXPR_GLOBAL, HIR_EFLAG_NONE, ty, node.span, HIR_NONE, HIR_NONE, if is_const { tp_tid } else { 0 }, 0)
             return (eid, st)
         }
         if let Some(tdid) = ctx.type_by_name.get(name) {
@@ -1052,10 +1056,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         if op == TOK_MINUS && in_expr.kind == HIR_EXPR_INT && arena.node(node.data1).kind == AST_EXPR_INT {
             let ty = in_expr.type_id
             let magnitude = hir_parse_int_literal(hir.pool.sym_text(in_expr.data0)) ?? 0
-            if (ty == HIR_TID_I8 && magnitude == 128) ||
-               (ty == HIR_TID_I16 && magnitude == 32768) ||
-               (ty == HIR_TID_I32 && magnitude == 2147483648) ||
-               (ty == HIR_TID_I64 && magnitude == -9223372036854775807 - 1) {
+            if hir_is_min_magnitude(ty, magnitude) {
                 return (inner, st1)
             }
         }
@@ -1412,7 +1413,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         defer st_targs.destroy()
         if targs_node_id != AST_NONE && stid != HIR_TID_ERROR {
             hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, targs_node_id, st_targs)
-            stid = hir.pool.intern_generic_inst(stid, st_targs)
+            stid = hir_checked_generic_inst(hir, stid, st_targs, node.span)
         }
         let mut cur_st = st
         let has_def_fields = def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() && hir.types.index_get(hir_i64(def_id)).field_len > 0
@@ -1540,38 +1541,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let cnt_ast = arena.extra_at(hir_u32(start + 1))
             let (val_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, val_ast, exp_elem)
             let elem_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
-            let mut rep_count: u32 = 0
-            let cnt_span = if cnt_ast != AST_NONE { arena.node(cnt_ast).span } else { node.span }
-            let cnt_res = hir_eval_const_int_checked(arena, ctx, cnt_ast)
-            if cnt_res.status == HIR_CONST_EVAL_OK {
-                if cnt_res.is_unsigned_hi || cnt_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
-                    hir.diags.error("E0202", cnt_span, "array repeat count exceeds maximum supported length (2147483647)")
-                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
-                }
-                if cnt_res.value < 0 {
-                    hir.diags.error("E0202", cnt_span, "array repeat count cannot be negative")
-                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
-                }
-                rep_count = hir_u32(cnt_res.value)
-            } else if cnt_res.status == HIR_CONST_EVAL_INVALID {
-                hir.diags.error("E0202", cnt_res.span, cnt_res.message)
+            let arg = hir_resolve_const_expr(arena, hir, ctx, st1.tparams, cnt_ast)
+            let rep_count = hir_array_const_len(hir, arg, node.span)
+            if rep_count == HIR_NONE {
                 return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
-            } else {
-                let mut resolved_param = false
-                if cnt_ast != AST_NONE && arena.node(cnt_ast).kind == AST_EXPR_IDENT {
-                    let cname = arena.str_at(arena.node(cnt_ast).data0)
-                    if let Some(tp_tid) = st1.tparams.get(cname) {
-                        let tp_row = hir.pool.type_row(tp_tid)
-                        if tp_row.kind == HIR_TY_PARAM {
-                            rep_count = 2147483648 | tp_row.first
-                            resolved_param = true
-                        }
-                    }
-                }
-                if !resolved_param {
-                    hir.diags.error("E0202", cnt_span, "array repeat count must be a constant or const parameter")
-                    return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
-                }
             }
             let arr_ty = hir.pool.intern_array(elem_ty, rep_count)
             let elems = DomainVec[u32].with_capacity(2)
