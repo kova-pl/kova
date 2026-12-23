@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,6 +220,19 @@ fn main() -> i64 {{
             self.assertGreaterEqual(audit[key], 0)
         self.assertGreater(audit["instructions"], 0)
         self.assertGreater(audit["bytes"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_xmm_broadcast_is_simd(self):
+        tool = self.root / "llvm-objdump"
+        tool.write_text("""#!/bin/sh
+echo '0000000000000000 <hot_sum>:'
+echo '   0: c4 e2 79 18 00   vbroadcastss (%rax), %xmm0'
+""")
+        tool.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            audit = json.loads(self.bench("--asm=hot_sum", "--asm-json", "--warmup=0"))
+        self.assertEqual(audit["instructions"], 1)
+        self.assertEqual(audit["simd_ops"], 1)
 
     def test_scalar_fp_is_not_simd(self):
         audit = json.loads(self.bench("--asm=scalar_fp", "--asm-json", "--warmup=0"))
