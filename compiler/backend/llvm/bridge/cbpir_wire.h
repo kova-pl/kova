@@ -120,6 +120,7 @@ enum CbpirGlobalKind : uint8_t {
     CBPIR_GLOBAL_CTX_SLOT = 2u,
     CBPIR_GLOBAL_TLS      = 3u,
     CBPIR_GLOBAL_CTX_KEY  = 4u,
+    CBPIR_GLOBAL_RODATA   = 5u,
 };
 
 inline constexpr uint8_t CBPIR_GLOBALF_PRIVATE_TRAIT = 1u << 0;
