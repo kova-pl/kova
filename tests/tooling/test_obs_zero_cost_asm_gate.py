@@ -20,6 +20,37 @@ def fake_compiler(directory: Path, help_text: str) -> str:
     return str(path)
 
 
+def supported_fake_compiler(directory: Path) -> str:
+    path = directory / "fake-kova-supported"
+    path.write_text(
+        """#!/bin/sh
+if [ "$1" = "--help" ]; then
+    echo 'Build options: --obs=off|lite'
+    exit 0
+fi
+output=''
+previous=''
+for argument in "$@"; do
+    if [ "$previous" = "-o" ]; then output="$argument"; fi
+    previous="$argument"
+done
+cat > "$output" <<'IR'
+define void @keel_fn_scope_arena_bump() {
+  ret void
+}
+define void @keel_fn_scope_arena_bump_typed() {
+  ret void
+}
+define void @keel_fn_scope_arena_reset_first_chunk() {
+  ret void
+}
+IR
+"""
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
 class ObservationZeroCostAsmGateTests(unittest.TestCase):
     def test_instruction_counts_ignore_labels_and_comments(self):
         ir = """
@@ -54,6 +85,14 @@ class ObservationZeroCostAsmGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             compiler = fake_compiler(Path(directory), "Usage: fake-kova build")
             fixture = Path(directory) / "fixture.kova"
+            fixture.write_text("package fixture\n")
+            self.assertEqual(gate.run_gate(compiler, fixture, gate.DEFAULT_TARGETS), 0)
+
+    def test_supported_compiler_builds_both_modes_and_checks_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = supported_fake_compiler(root)
+            fixture = root / "fixture.kova"
             fixture.write_text("package fixture\n")
             self.assertEqual(gate.run_gate(compiler, fixture, gate.DEFAULT_TARGETS), 0)
 
