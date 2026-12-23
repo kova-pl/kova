@@ -41,7 +41,7 @@ class ComptimeDeriveTests(unittest.TestCase):
 
     def test_kova_suites(self):
         for suite, count in (("all_recipes", 5), ("extensible_custom_derive", 2),
-                             ("meta_primitives", 3), ("json_policy", 2)):
+                             ("meta_primitives", 3), ("json_policy", 2), ("binary_frames", 1)):
             with self.subTest(suite=suite):
                 output = self.invoke("test", HERE / f"{suite}_test.kova")
                 self.assertEqual(output.count("[PASS]"), count, output)
