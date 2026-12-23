@@ -1,4 +1,5 @@
 import std.par
+import std.os.{cpu_count}
 import std.par.deque.{Deque}
 import std.sync.atomic.{AtomicBool, AtomicUsize}
 
@@ -156,4 +157,44 @@ fn edges() {
     par.chunks[i64](values[0..0], 2, |part: []i64| { assert(false) })
     assert(par.map_reduce[i64](9, 0, 1, |i: i64| { i }, |a: i64, b: i64| { a + b }, 23) == 23)
     assert(par.ParExecutor.thread_pool(1).with(sum) == 4950)
+}
+
+
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+// A dependency chain per element keeps the benchmark CPU-bound. The
+// checksum below makes every chain observable in both schedules.
+fn compute(i: i64) -> u64 {
+    let mut x = (i + 1) as u64
+    for j in 0..40000 {
+        x = (x ^ (x >> 13)).wrapping_mul(0x9e3779b97f4a7c15)
+    }
+    return x
+}
+
+fn workload() -> u64 {
+    return par.map_reduce[u64](0, 1024, 8, compute, |a: u64, b: u64| { a ^ b }, 0)
+}
+
+@test("multicore map_reduce beats seeded serial execution")
+fn speedup() {
+    if cpu_count() < 2 { return }
+    let mut serial: u64 = 0
+    let mut parallel: u64 = 0
+    // Take the best of three to reduce interference from other processes.
+    for trial in 0..3 {
+        let begin = unsafe { keel_monotonic_now_ns() }
+        let expected = par.with_deterministic[u64](42, workload)
+        let middle = unsafe { keel_monotonic_now_ns() }
+        let actual = par.ParExecutor.default().with(workload)
+        let end = unsafe { keel_monotonic_now_ns() }
+        assert(expected == actual && expected != 0)
+        if trial == 0 || middle - begin < serial { serial = middle - begin }
+        if trial == 0 || end - middle < parallel { parallel = end - middle }
+    }
+    println("best seeded serial time (ns)")
+    println(serial)
+    println("best pool time including startup (ns)")
+    println(parallel)
+    assert_msg(parallel < serial - serial / 10, "expected at least 10% less elapsed time")
 }
