@@ -87,6 +87,30 @@ fn main() -> i64 { return 0 }
                         res.returncode, 0, f"{label} should be rejected: {res.stdout}\n{res.stderr}"
                     )
 
+    def test_suspending_multiversion_rejected(self) -> None:
+        source = """\
+package mv_suspend
+
+extern "C" fn keel_coro_yield()
+
+@multiversion
+fn work() -> i64 {
+    unsafe { keel_coro_yield() }
+    return 1
+}
+
+fn main() -> i64 { return work() }
+"""
+        with tempfile.TemporaryDirectory(prefix="kova-mv-suspend-") as directory:
+            src = Path(directory) / "main.kova"
+            src.write_text(source, encoding="utf-8")
+            res = self._run_kova(["build", str(src)], directory)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(
+                "@multiversion is not supported on suspending functions; mark `work` with @no_suspend",
+                res.stdout + res.stderr,
+            )
+
     def test_multiversion_single_binary_dispatch_and_override(self) -> None:
         source = """\
 package mv_e2e
@@ -96,6 +120,7 @@ import std.io.{println}
 import std.sys.cpu_features.{cpu_features, has_x86_v2, has_x86_v3, has_arm64_neon}
 
 @multiversion(x86_64 = ["v2", "v3"], aarch64 = ["neon", "dotprod"])
+@no_suspend
 fn dot_accum(n: i64) -> i64 {
     let mut acc: i64 = 0
     let mut i: i64 = 0
@@ -107,6 +132,7 @@ fn dot_accum(n: i64) -> i64 {
 }
 
 @multiversion
+@no_suspend
 fn saxpy_sum(n: i64) -> i64 {
     let mut sum: i64 = 0
     let mut i: i64 = 0
