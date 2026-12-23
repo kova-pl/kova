@@ -89,6 +89,26 @@ fn main() -> i64 {
                 self.assertEqual(self.profile("check", target, "--release"), "x86-64-v3")
                 self.assertEqual(self.profile("check", target, "--cpu=generic"), "generic")
 
+    def test_cpu_switch_invalidates_object_and_link_caches(self):
+        cache = self.work / "cache"
+        cache.mkdir()
+
+        def build(cpu):
+            self.run_kova(self.work, "build", "--emit-obj", "--backend=llvm",
+                          "--global-cache-dir=" + str(cache), "--cpu=" + cpu,
+                          "-o", "probe.o", self.entry)
+            objects = set((cache / "m22-obj").rglob("*.o"))
+            links = {p.read_bytes() for p in (cache / "m22-link").glob("*.fp")}
+            self.assertTrue(objects and links)
+            return objects, links
+
+        with patch.dict(os.environ, KOVA_NO_CACHE="0"):
+            generic_objects, generic_links = build("generic")
+            native_objects, native_links = build("native")
+            self.assertTrue(native_objects - generic_objects)
+            self.assertNotEqual(native_links, generic_links)
+            self.assertEqual(build("native"), (native_objects, native_links))
+
     @unittest.skipIf(os.name == "nt", "POSIX plugin fixture")
     def test_bench_cpu_forwarding(self):
         plugin = self.work / "kova-bench"
