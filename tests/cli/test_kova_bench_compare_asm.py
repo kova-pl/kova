@@ -254,6 +254,12 @@ fn main() -> i64 {
         self.assertGreater(audit["instructions"], 0)
         self.assertGreater(audit["bytes"], 0)
 
+    def test_asm_json_includes_pmu_counters(self):
+        audit = json.loads(self.bench("--asm", "hot_sum", "--asm-json", "--pmu"))
+        self.assertEqual(audit["schema"], "kova.bench.asm.v1")
+        self.assertIn("data", audit)
+        self.assertIn(audit["data"]["pmu"]["status"], ("ok", "unavailable"))
+
     def audit_instructions(self, instructions):
         tool = self.root / "llvm-objdump"
         tool.write_text("#!/bin/sh\necho '0000000000000000 <hot_sum>:'\n" +
