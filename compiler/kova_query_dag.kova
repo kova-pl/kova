@@ -126,6 +126,7 @@ pub struct DagPkgReport {
     pub backend_done_ns: i64,
     pub active_frontends_at_backend: i64,
     pub ready_cb_invoked: bool,
+    pub rechecked_fns: i64,
 }
 
 pub struct DagExecReport {
@@ -138,6 +139,7 @@ pub struct DagExecReport {
     pub overlap_events: i64,
     pub cas_hits: i64,
     pub cas_misses: i64,
+    pub rechecked_fns: i64,
     pub elapsed_ns: i64,
     pub workers_used: i64,
     pub pkgs: DomainVec[DagPkgReport],
@@ -207,6 +209,9 @@ struct DagPkgInput {
     prev_artifact_digest: u64,
     prev_dep_start: i64,
     prev_dep_len: i64,
+    prev_decl_index: u64,
+    current_decl_index: u64,
+    body_changed_fns: i64,
 }
 
 struct DagPkgFrontendOutput {
@@ -228,6 +233,10 @@ struct DagPkgFrontendOutput {
     frontend_worker: i64,
     frontend_start_ns: i64,
     frontend_done_ns: i64,
+    rechecked_fns: i64,
+    has_cached_identity: bool,
+    cached_decl_index_digest: u64,
+    cached_body_hashes: BodyHashMap,
 }
 
 struct DagPkgBackendOutput {
@@ -410,6 +419,50 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     return true
 }
 
+fn dag_checked_add(a: i64, b: i64) -> Option[i64] {
+    let max_i64: i64 = 9223372036854775807
+    if a < 0 || b < 0 || b > max_i64 - a { return None }
+    return Some(a + b)
+}
+
+fn dag_checked_ptr_offset(base: i64, index: i64, stride: i64) -> Option[i64] {
+    let max_i64: i64 = 9223372036854775807
+    if base < 0 || index < 0 || stride < 0 { return None }
+    if index > 0 && stride > max_i64 / index { return None }
+    let offset = index * stride
+    if offset > max_i64 - base { return None }
+    return Some(base + offset)
+}
+
+fn dag_upstreams_are_unchanged(shared: DagSharedContext, inp: DagPkgInput) -> bool {
+    let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
+    let dep_stride = builtin.size_of[QueryDep]()
+    let mut ui: i64 = 0
+    while ui < inp.upstream_len {
+        let dep_pid = inp.upstream.index_get(ui)
+        let dep_idx = qdb_i64(dep_pid)
+        if dep_idx < 0 || dep_idx >= shared.pkg_count { return false }
+        let dep_out_addr = dag_checked_ptr_offset(shared.pkg_fe_outputs_addr, dep_idx, fe_out_stride) ?? { return false }
+        let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](dep_out_addr, 0) }
+        let mut found = false
+        let mut di: i64 = 0
+        while di < inp.prev_dep_len {
+            let dep_index = dag_checked_add(inp.prev_dep_start, di) ?? { return false }
+            let dep_addr = dag_checked_ptr_offset(shared.prev_deps_addr, dep_index, dep_stride) ?? { return false }
+            let dep = unsafe { ptr_load[QueryDep](dep_addr, 0) }
+            if dep.key.kind == QK_PKG_EXPORTS && dep.key.id == dep_pid {
+                if dep.digest != dep_out.final_exports_digest { return false }
+                found = true
+                break
+            }
+            di += 1
+        }
+        if !found { return false }
+        ui += 1
+    }
+    return true
+}
+
 fn dag_release_dependents(shared: DagSharedContext, inp: DagPkgInput) -> void {
     let fe_tail_addr = dag_hdr_field(shared.hdr_addr, 0)
     let mut rj: i64 = 0
@@ -466,7 +519,10 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
 
     let sidecar_raw = fs.read_bytes(exp_rel, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch { return false }
     defer sidecar_raw.drop()
-    let sidecar = decode_pkg_exports_sidecar(sidecar_raw) catch { return false }
+    let sidecar = match decode_pkg_exports_sidecar(sidecar_raw) {
+        Ok(value) => value,
+        Err(_) => { return false },
+    }
     if sidecar.input_digest != input_digest {
         sidecar.destroy()
         return false
@@ -519,6 +575,9 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
     fe_out.new_hir_digest = sidecar.hir_digest
     fe_out.has_new_deps = true
     fe_out.new_deps = deps
+    fe_out.has_cached_identity = true
+    fe_out.cached_decl_index_digest = sidecar.decl_index_digest
+    fe_out.cached_body_hashes = sidecar.body_hashes
     fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
 
     be_out.has_new_artifact = true
@@ -796,6 +855,13 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         return
     }
 
+    // A declaration-stable source edit keeps all package signatures intact.
+    // The lowering path below remains the correctness fallback, while this
+    // marker records the exact body set for selective backend/cache work.
+    let body_only_candidate = inp.had_prev_hir && inp.had_prev_exports &&
+        inp.prev_decl_index != 0 && inp.prev_decl_index == inp.current_decl_index &&
+        inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
+
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
     if dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
         return
@@ -948,6 +1014,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     fe_out.new_hir = hir
     fe_out.new_hir_digest = hir_digest
     fe_out.error_count = hir.error_count()
+    fe_out.rechecked_fns = if body_only_candidate { inp.body_changed_fns } else { 0 }
     fe_out.has_new_deps = true
     fe_out.new_deps = deps
     fe_out.frontend_done_ns = unsafe { keel_monotonic_now_ns() }
@@ -1207,6 +1274,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             overlap_events: 0,
             cas_hits: 0,
             cas_misses: 0,
+            rechecked_fns: 0,
             elapsed_ns: 0,
             workers_used: 1,
             pkgs: DomainVec[DagPkgReport].new(),
@@ -1383,6 +1451,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
         let upstream_ids = upstream.index_get(i)
         let upstream_len = upstream_ids.len()
+        let (current_identity, current_bodies) = query_current_pkg_identity(db, rec.pkg_id)
+        let current_decl_index = current_identity.digest
+        let previous_body_hashes = db.pkg_body_hashes.index_get(i)
+        let previous_decl_index = db.pkg_decl_indexes.index_get(i)
+        let body_changed_fns = query_body_hash_changed_count(previous_body_hashes, current_bodies)
+        current_bodies.destroy()
 
         unsafe {
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
@@ -1406,6 +1480,9 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_artifact_digest: ae.cbpir_digest,
                 prev_dep_start: pd_start,
                 prev_dep_len: prev_dep_len,
+                prev_decl_index: previous_decl_index.digest,
+                current_decl_index: current_decl_index,
+                body_changed_fns: body_changed_fns,
             })
             ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
                 was_green: false,
@@ -1426,6 +1503,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 frontend_worker: -1,
                 frontend_start_ns: 0,
                 frontend_done_ns: 0,
+                rechecked_fns: 0,
+                has_cached_identity: false,
+                cached_decl_index_digest: 0,
+                cached_body_hashes: BodyHashMap.empty(),
             })
             ptr_store[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0, DagPkgBackendOutput {
                 has_new_artifact: false,
@@ -1527,6 +1608,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     let mut total_errors: i64 = 0
     let mut total_cas_hits: i64 = 0
     let mut total_cas_misses: i64 = 0
+    let mut total_rechecked_fns: i64 = 0
 
     i = 0
     while i < n {
@@ -1535,6 +1617,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         let be_out = unsafe { ptr_load[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0) }
         total_cas_hits += be_out.cas_hits
         total_cas_misses += be_out.cas_misses
+        let max_i64: i64 = 9223372036854775807
+        if fe_out.rechecked_fns > max_i64 - total_rechecked_fns {
+            total_rechecked_fns = max_i64
+        } else {
+            total_rechecked_fns += fe_out.rechecked_fns
+        }
         if fe_out.was_green {
             if fe_out.hydrated_from_disk {
                 let deps_to_commit = if fe_out.has_new_deps { fe_out.new_deps } else { DomainVec[QueryDep].new() }
@@ -1548,6 +1636,13 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                     cgus_to_commit,
                     deps_to_commit,
                 )
+                if fe_out.has_cached_identity {
+                    query_set_pkg_identity(
+                        db, rec.pkg_id,
+                        DeclIndex { digest: fe_out.cached_decl_index_digest, source_digest: 0 },
+                        fe_out.cached_body_hashes,
+                    )
+                }
             } else {
                 db.mark_pkg_verified_green(rec.pkg_id)
             }
@@ -1601,6 +1696,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             )
         }
 
+        if !fe_out.has_cached_identity {
+            query_commit_pkg_identity(db, rec.pkg_id)
+        }
+
         pkg_reports.push(DagPkgReport {
             pkg_id: rec.pkg_id,
             pkg_name: rec.pkg_name,
@@ -1624,6 +1723,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             backend_done_ns: be_out.backend_done_ns,
             active_frontends_at_backend: be_out.active_frontends_at_backend,
             ready_cb_invoked: be_out.ready_cb_invoked,
+            rechecked_fns: fe_out.rechecked_fns,
         })
         i += 1
     }
@@ -1642,6 +1742,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         overlap_events: overlaps,
         cas_hits: total_cas_hits,
         cas_misses: total_cas_misses,
+        rechecked_fns: total_rechecked_fns,
         elapsed_ns: if elapsed < 0 { 0 } else { elapsed },
         workers_used: workers_used,
         pkgs: pkg_reports,
