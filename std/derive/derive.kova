@@ -471,3 +471,156 @@ pub fn derive_decode_json[T](raw: String) -> Result[T, String] {
     return Ok(move value)
 }
 
+// Records are a sequence of (tag, length, payload) frames. Tags and lengths
+// are little-endian 64-bit words. Unknown tags can be skipped without decoding.
+@annotation(targets: [.field, .variant, .struct, .enum])
+pub struct codec { tag: Option[i64] = None, skip: bool = false }
+
+const NO_CODEC: codec = codec { tag: None, skip: false }
+
+fn put_word(mut out: Vec[u8], mut n: u64) {
+    for i in 0..8 {
+        out.push(builtin.to[u8](n & 255))
+        n = n >> 8
+    }
+}
+
+fn put_data(mut out: Vec[u8], data: []u8) {
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+fn put_frame[T](mut out: Vec[u8], val: T) {
+    let payload = derive_encode_bytes[T](val)
+    put_word(mut out, builtin.to[u64](payload.len()))
+    put_data(mut out, payload.as_slice())
+}
+
+@comptime_derive
+pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
+    let mut out = Vec[u8].new()
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string { put_data(mut out, val.as_bytes()) }
+        else comptime if k.type_name == "Bytes" { put_data(mut out, val.as_slice()) }
+        else comptime if k.is_vec {
+            for i in 0..val.len() { put_frame(mut out, val.index_get(i)) }
+        } else comptime if k.is_optional {
+            if let Some(x) = val {
+                out.push(1)
+                put_frame(mut out, x)
+            } else { out.push(0) }
+        } else comptime if k.is_struct {
+            let policy = meta.attr[T, codec]() ?? NO_CODEC
+            if let Some(prefix) = policy.tag { put_word(mut out, builtin.to[u64](prefix)) }
+            comptime for f in meta.fields[T]() {
+                let rule = f.attr[codec]() ?? NO_CODEC
+                if !rule.skip {
+                    let tag = rule.tag ?? (f.index + 1)
+                    put_word(mut out, builtin.to[u64](tag))
+                    put_frame[f.Type](mut out, f.get(val))
+                }
+            }
+        } else comptime if k.is_bool {
+            if val { out.push(1) } else { out.push(0) }
+        } else comptime if k.is_float {
+            put_word(mut out, builtin.bitcast[u64](builtin.to[f64](val)))
+        } else {
+            put_word(mut out, builtin.to[u64](val))
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                put_word(mut out, builtin.to[u64](val >> 64))
+            }
+        }
+    }
+    return out
+}
+
+fn get_word(raw: []u8, pos: i64) -> Result[u64, String] {
+    if pos < 0 || raw.len() - pos < 8 { return Err("truncated word") }
+    let mut n: u64 = 0
+    for i in 0..8 { n = (n << 8) | builtin.to[u64](raw[pos + 7 - i]) }
+    return Ok(n)
+}
+
+fn frame_end(raw: []u8, pos: i64) -> Result[i64, String] {
+    let size = get_word(raw, pos)?
+    if size > builtin.to[u64](raw.len() - pos - 8) { return Err("truncated payload") }
+    return Ok(pos + 8 + builtin.to[i64](size))
+}
+
+fn decode_record[T](raw: []u8) -> Result[T, String] {
+    let policy = meta.attr[T, codec]() ?? NO_CODEC
+    let mut start: i64 = 0
+    if let Some(prefix) = policy.tag {
+        if get_word(raw, 0)? != builtin.to[u64](prefix) { return Err("wrong record tag") }
+        start = 8
+    }
+    let mut out = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        let rule = f.attr[codec]() ?? NO_CODEC
+        let tag = rule.tag ?? (f.index + 1)
+        let mut pos = start
+        let mut found: i64 = -1
+        while pos < raw.len() {
+            let key = get_word(raw, pos)?
+            pos += 8
+            if !rule.skip && key == builtin.to[u64](tag) {
+                if found >= 0 { return Err("duplicate field " + f.name) }
+                found = pos
+            }
+            pos = frame_end(raw, pos)?
+        }
+        if found >= 0 {
+            let end = frame_end(raw, found)?
+            out.set(f, derive_decode_bytes[f.Type](raw[found + 8..end])?)
+        } else {
+            comptime if f.has_default { out.set(f, f.default_value) }
+            else {
+                if !rule.skip && f.required { return Err("missing field " + f.name) }
+                out.set(f, derive_default[f.Type]())
+            }
+        }
+    }
+    return Ok(out.finish())
+}
+
+@comptime_derive
+pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string {
+            let data = Bytes.from_slice(raw)
+            return Ok(data.to_string() catch { return Err("invalid UTF-8") })
+        } else comptime if k.type_name == "Bytes" {
+            return Ok(Bytes.from_slice(raw))
+        } else comptime if k.is_vec {
+            let mut items = Vec[k.Element].new()
+            let mut pos: i64 = 0
+            while pos < raw.len() {
+                let end = frame_end(raw, pos)?
+                let item = derive_decode_bytes[k.Element](raw[pos + 8..end])?
+                items.push(move item)
+                pos = end
+            }
+            return Ok(move items)
+        } else comptime if k.is_optional {
+            if raw.len() == 1 && raw[0] == 0 { return Ok(None) }
+            if raw.len() < 9 || raw[0] != 1 { return Err("invalid option") }
+            let end = frame_end(raw, 1)?
+            if end != raw.len() { return Err("trailing option data") }
+            return Ok(Some(derive_decode_bytes[k.Element](raw[9..end])?))
+        } else comptime if k.is_struct { return decode_record[T](raw) }
+        else comptime if k.is_bool {
+            if raw.len() != 1 || raw[0] > 1 { return Err("invalid bool") }
+            return Ok(raw[0] == 1)
+        } else comptime if k.type_name == "u128" || k.type_name == "i128" {
+            if raw.len() != 16 { return Err("invalid wide integer") }
+            let lo = builtin.to[u128](get_word(raw, 0)?)
+            let hi = builtin.to[u128](get_word(raw, 8)?)
+            return Ok(builtin.to[T]((hi << 64) | lo))
+        } else {
+            if raw.len() != 8 { return Err("invalid scalar") }
+            let n = get_word(raw, 0)?
+            comptime if k.is_float { return Ok(builtin.to[T](builtin.bitcast[f64](n))) }
+            else { return Ok(builtin.to[T](n)) }
+        }
+    }
+}
+
