@@ -1,0 +1,262 @@
+package kova_stage1
+
+import driver_cli
+import host_platform
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.process.{Cmd}
+import std.text.{contains, ends_with, parse_i64, split, split_once, starts_with, trim}
+
+pub fn driver_bench_usage() -> String {
+    return "Usage: kova bench [file|package] [options]\n" +
+        "  --runs N, --iterations N   Measured runs (default 5, or 1 with --asm)\n" +
+        "  --warmup N                 Unmeasured runs (default 1)\n" +
+        "  --out PATH --json --filter PAT --cpu CPU (default native)\n" +
+        "  -O0|-O2|-O3|-Os|-Oz, --opt=LEVEL (default -O3)\n" +
+        "  --link-lib LIB --link-search DIR --system-libs -DNAME=VALUE\n" +
+        "  --compare BASE.json [--fail-regression PCT]\n" +
+        "  --asm SYMBOL [--asm-json]\n"
+}
+
+struct BenchOptions {
+    target: String, path: String, cpu: String, opt: String, filter: String,
+    runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
+}
+
+fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
+    let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
+        filter: "", runs: 0, warmup: 1, json: false, forwarded: forwarded }
+    let mut i = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--json" { opts.json = true; continue }
+        if arg == "--system-libs" || starts_with(arg, "-D") { forwarded.push(arg); continue }
+        if !starts_with(arg, "-") {
+            if opts.target != "" { return Err("unexpected target " + arg) }
+            opts.target = arg
+            continue
+        }
+        let mut key = arg
+        let mut value = ""
+        if starts_with(arg, "-O") {
+            key = "--opt"
+            value = arg
+        } else if let Some(pair) = split_once(arg, "=") {
+            key = pair.0
+            value = pair.1
+        } else if i < argv.len() {
+            value = argv.index_get(i)
+            i += 1
+        }
+        if value == "" { return Err("expected value for " + key) }
+        if key == "--runs" || key == "--iterations" {
+            opts.runs = parse_i64(value) ?? { 0 }
+            if opts.runs < 1 { return Err("expected positive run count") }
+        } else if key == "--warmup" {
+            opts.warmup = parse_i64(value) ?? { -1 }
+            if opts.warmup < 0 { return Err("expected nonnegative warmup") }
+        } else if key == "--out" { opts.path = value }
+        else if key == "--cpu" { opts.cpu = value }
+        else if key == "--filter" { opts.filter = value }
+        else if key == "--link-lib" || key == "--link-search" { forwarded.push(key + "=" + value) }
+        else if key == "--opt" {
+            if starts_with(value, "O") { value = "-" + value }
+            if !starts_with(value, "-O") { value = "-O" + value }
+            if value != "-O0" && value != "-O2" && value != "-O3" && value != "-Os" && value != "-Oz" {
+                return Err("invalid optimization " + value)
+            }
+            opts.opt = value
+        } else { return Err("unknown option " + key) }
+    }
+    if opts.target == "" { opts.target = "." }
+    if opts.runs == 0 { opts.runs = 5 }
+    return Ok(opts)
+}
+
+fn bench_capture(move cmd: Cmd, program: String) -> Result[String, String] {
+    let result = cmd.max_output_bytes(134217728).output() catch { return Err("cannot run " + program) }
+    defer result.drop()
+    let text = result.stdout_str() catch { "" }
+    if !result.success() {
+        let detail = result.stderr_str() catch { "" }
+        return Err(program + " failed\n" + detail + text)
+    }
+    return Ok(text)
+}
+
+fn bench_build(compiler: String, opts: BenchOptions, bin: String) -> Result[void, String] {
+    let mut cmd = Cmd.new(compiler) catch { return Err("cannot start compiler") }
+    cmd.push_arg("build")
+    cmd.push_arg(opts.target)
+    cmd.push_arg(opts.opt)
+    cmd.push_arg("--obs=off")
+    cmd.push_arg("--cpu=" + opts.cpu)
+    cmd.push_arg("-o")
+    cmd.push_arg(bin)
+    for i in 0..opts.forwarded.len() { cmd.push_arg(opts.forwarded.index_get(i)) }
+    let _ = bench_capture(cmd, compiler)?
+    return Ok(void)
+}
+
+fn bench_git() -> String {
+    let cmd = Cmd.new("git") catch { return "unknown" }
+    return trim(bench_capture(cmd.arg("rev-parse").arg("--short").arg("HEAD"), "git") catch { "unknown" })
+}
+
+fn bench_cpu() -> String {
+    if host_os() == "linux" {
+        let info = unsafe { keel_read_file("/proc/cpuinfo") }
+        let mut lines = split(info, "\n")
+        while let Some(line) = lines.next() {
+            lines = line.rest
+            if let Some(pair) = split_once(line.value, ":") {
+                if trim(pair.0) == "model name" { return trim(pair.1) }
+            }
+        }
+        return host_arch()
+    }
+    let cmd = Cmd.new("sysctl") catch { return host_arch() }
+    return trim(bench_capture(cmd.arg("-n").arg("machdep.cpu.brand_string"), "sysctl") catch { host_arch() })
+}
+
+struct BenchSeries {
+    name: String, iters: i64, samples: DomainVec[i64],
+}
+
+fn bench_record(rows: DomainVec[BenchSeries], name: String, iters: i64, ns: i64) {
+    let mut i = 0
+    while i < rows.len() && rows.index_get(i).name != name { i += 1 }
+    if i == rows.len() {
+        rows.push(BenchSeries { name: name, iters: iters, samples: DomainVec[i64].new() })
+    }
+    // Maintain sorted samples so reporting and comparison use the same order.
+    let mut samples = rows.index_get(i).samples
+    let mut j = samples.len()
+    samples.push(ns)
+    while j > 0 && samples.index_get(j - 1) > ns {
+        samples.index_set(j, samples.index_get(j - 1))
+        j -= 1
+    }
+    samples.index_set(j, ns)
+}
+
+fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bool {
+    let mut seen = false
+    let mut lines = split(text, "\n")
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let line = trim(part.value)
+        if !starts_with(line, "bench ") || !ends_with(line, " ns/op") { continue }
+        let Some(named) = split_once(str_slice(line, 6, str_len(line)), ": ") else { continue }
+        let Some(count) = split_once(named.1, " iterations, ") else { continue }
+        let Some(total) = split_once(count.1, " ns total, ") else { continue }
+        let Some(iters) = parse_i64(count.0) else { continue }
+        let Some(ns) = parse_i64(total.0) else { continue }
+        if ns < 0 || iters < 0 { continue }
+        seen = true
+        if filter == "" || contains(named.0, filter) { bench_record(rows, named.0, iters, ns) }
+    }
+    return seen
+}
+
+fn bench_measure(bin: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[void, String] {
+    let mut i = -opts.warmup
+    while i < opts.runs {
+        let mut cmd = Cmd.new(bin) catch { return Err("cannot start benchmark") }
+        if opts.filter != "" { cmd.set_env("KEEL_BENCH_FILTER", opts.filter) }
+        let start = unsafe { keel_monotonic_now_ns() }
+        let text = bench_capture(cmd, bin)?
+        let elapsed = unsafe { keel_monotonic_now_ns() } - start
+        if i >= 0 && !bench_parse(text, opts.filter, rows) {
+            bench_record(rows, host_path_basename(unsafe { keel_rt_host_realpath(opts.target) }), 1, elapsed)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn bench_median(samples: DomainVec[i64]) -> i64 {
+    let mid = samples.len() / 2
+    let high = samples.index_get(mid)
+    if samples.len() % 2 == 1 { return high }
+    let low = samples.index_get(mid - 1)
+    return low + (high - low) / 2
+}
+
+fn bench_report(opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.bench.v1")
+    json.field_str("target", opts.target)
+    json.field_str("git_sha", bench_git())
+    json.field_str("cpu_model", bench_cpu())
+    json.field_str("target_cpu", opts.cpu)
+    json.field_i64("runs", opts.runs)
+    json.field_i64("warmup", opts.warmup)
+    json.begin_field_array("benchmarks")
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let n = row.samples.len()
+        let median = bench_median(row.samples)
+        let ops = if row.iters > 0 { row.iters } else { 1 }
+        let rate = if median == 0 { 0.0 } else { builtin.lossy_to[f64](ops) * 1000000000.0 / builtin.lossy_to[f64](median) }
+        json.begin_object()
+        json.field_str("name", row.name)
+        json.field_i64("runs", n)
+        json.field_i64("warmup", opts.warmup)
+        json.field_i64("median_ns", median)
+        json.field_i64("p95_ns", row.samples.index_get((n - 1) * 95 / 100))
+        json.field_i64("min_ns", row.samples.index_get(0))
+        json.field_i64("max_ns", row.samples.index_get(n - 1))
+        json.field_f64("ops_per_sec", rate)
+        json.begin_field_array("samples_ns")
+        for j in 0..n { json.elem_i64(row.samples.index_get(j)) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish() + "\n"
+}
+
+fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool) -> Result[void, String] {
+    let dir = unsafe { keel_make_temp_dir("kova-bench-") }
+    if dir == "" { return Err("cannot create temporary directory") }
+    let bin = host_path_join(dir, "bench" + host_executable_suffix())
+    defer { unsafe { keel_remove_file(bin); keel_remove_dir(dir) } }
+    bench_build(compiler, opts, bin)?
+    let rows = DomainVec[BenchSeries].new()
+    defer {
+        for i in 0..rows.len() { rows.index_get(i).samples.drop() }
+        rows.drop()
+    }
+    bench_measure(bin, opts, rows)?
+    if opts.json || opts.path != "" {
+        let report = bench_report(opts, rows)
+        if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
+        if opts.json { out(report) }
+    } else {
+        for i in 0..rows.len() {
+            let row = rows.index_get(i)
+            out(row.name + ": median " + i64_text(bench_median(row.samples)) + " ns\n")
+        }
+    }
+    return Ok(void)
+}
+
+pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
+                        out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    for i in 2..argv.len() {
+        if argv.index_get(i) == "--help" || argv.index_get(i) == "-h" {
+            return driver_write(driver_bench_usage(), out, DRIVER_SUCCESS)
+        }
+    }
+    let forwarded = DomainVec[String].new()
+    defer forwarded.drop()
+    let opts = bench_options(argv, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    bench_run(opts, compiler, out) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    return 0
+}
