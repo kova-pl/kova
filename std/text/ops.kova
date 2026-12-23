@@ -397,11 +397,15 @@ fn decimal_end(bytes: []u8, start: i64) -> i64 {
     return pos
 }
 
-/// Parse a complete finite decimal, with optional sign and exponent.
-pub fn parse_f64(text: String) -> Option[f64] {
+pub enum ParseNumberError {
+    Invalid,
+    Overflow,
+}
+
+fn valid_decimal(text: String) -> bool {
     let bytes = text.as_bytes()
     let size = bytes.len()
-    if size == 0 { return None }
+    if size == 0 { return false }
     let start = if bytes[0] == 43 || bytes[0] == 45 { 1 } else { 0 }
     let mut pos = decimal_end(bytes, start)
     let mut digits = pos - start
@@ -410,25 +414,30 @@ pub fn parse_f64(text: String) -> Option[f64] {
         pos = decimal_end(bytes, fraction)
         digits += pos - fraction
     }
-    if digits == 0 { return None }
+    if digits == 0 { return false }
     if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
         pos += 1
         if pos < size && (bytes[pos] == 43 || bytes[pos] == 45) { pos += 1 }
         let end = decimal_end(bytes, pos)
-        if end == pos { return None }
+        if end == pos { return false }
         pos = end
     }
-    if pos != size { return None }
+    return pos == size
+}
+
+fn parse_decimal(text: String) -> Result[f64, ParseNumberError] {
+    if !valid_decimal(text) { return Err(ParseNumberError.Invalid) }
     let decimal = unsafe { keel_json_decimal_point() }
     let normalized = if decimal == "." { text } else { replace_all(text, ".", decimal) }
     let value = unsafe { keel_json_parse_f64(normalized) }
-    if value - value != 0.0 { return None }
-    return Some(value)
+    if value - value != 0.0 { return Err(ParseNumberError.Overflow) }
+    return Ok(value)
 }
 
-pub enum ParseNumberError {
-    Invalid,
-    Overflow,
+/// Parse a complete finite decimal, with optional sign and exponent.
+pub fn parse_f64(text: String) -> Option[f64] {
+    let Ok(value) = parse_decimal(text) else { return None }
+    return Some(value)
 }
 
 fn parse_magnitude(bytes: []u8, start: i64, limit: u128) -> Result[u128, ParseNumberError] {
@@ -467,7 +476,7 @@ pub fn parse_i128(s: String) -> Result[i128, ParseNumberError] {
 }
 
 pub fn parse_f32(s: String) -> Result[f32, ParseNumberError] {
-    let Some(value) = parse_f64(s) else { return Err(ParseNumberError.Invalid) }
+    let value = parse_decimal(s)?
     let narrowed = builtin.lossy_to[f32](value)
     if narrowed - narrowed != 0.0 { return Err(ParseNumberError.Overflow) }
     return Ok(narrowed)

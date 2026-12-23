@@ -2,7 +2,7 @@
 import std.math
 import std.collections.btree.{BTreeMap}
 import std.fmt.{fmt_i128, fmt_u128}
-import std.text.{parse_i128, parse_u128, parse_f32}
+import std.text.{parse_i128, parse_u128, parse_f32, parse_f64, ParseNumberError}
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.testing.{assert_true, assert_false, assert_ne}
@@ -67,25 +67,47 @@ fn test_decimal() -> void {
 @test
 fn test_float() -> void {
     assert((parse_f32("-1.25e2") ?? 0.0) == -125.0)
-    assert(parse_f32("1e40").is_err())
-    assert(parse_f32("1e").is_err() && parse_f32("NaN").is_err())
+    assert(parse_f32("1e40") == Err(ParseNumberError.Overflow))
+    assert(parse_f32("1e400") == Err(ParseNumberError.Overflow))
+    assert(parse_f32("-1e400") == Err(ParseNumberError.Overflow))
+    assert(parse_f32("1e400x") == Err(ParseNumberError.Invalid))
+    assert(parse_f32("1e") == Err(ParseNumberError.Invalid))
+    assert(parse_f32("NaN") == Err(ParseNumberError.Invalid))
+    assert(parse_f64("1e400").is_none())
 }
 
 fn initial() -> i64 { return 42 }
 fn unexpected() -> i64 { assert(false); return 0 }
 
+fn increment(value: Option[i64]) -> Option[i64] {
+    let Some(n) = value else { assert(false); return None }
+    return Some(n + 1)
+}
+
+fn vacant(value: Option[i64]) -> Option[i64] {
+    assert_false(value.is_some())
+    return None
+}
+
+fn remove_initial(value: Option[i64]) -> Option[i64] {
+    assert(value == Some(42))
+    return None
+}
+
 @test
 fn test_entry() -> void {
     let mut map = BTreeMap[i64, i64].new()
-    let entry = map.entry(3)
-    assert(entry.key() == 3 && !entry.is_occupied())
-    let mut slot = entry.or_insert(7)
-    slot[0] += 1
+    map.or_insert(3, 7)
+    map.entry_with(3, increment)
     assert(map.index_get(3) == 8)
-    assert(map.entry(3).or_insert(99)[0] == 8)
-    assert(map.entry(3).or_insert_with(unexpected)[0] == 8)
-    assert(map.entry(4).or_insert_with(initial)[0] == 42)
+    map.or_insert(3, 99)
+    map.or_insert_with(3, unexpected)
+    assert(map.index_get(3) == 8)
+    map.or_insert_with(4, initial)
+    assert(map.index_get(4) == 42)
     assert(map.len() == 2)
+    map.entry_with(4, remove_initial)
+    assert(!map.contains(4) && map.len() == 1 && map.validate())
 }
 
 @test
@@ -191,13 +213,12 @@ fn test_limits() -> void {
 fn test_entry_growth() -> void {
     let mut map = BTreeMap[i64, i64].new()
     for i in 0..64 {
-        let mut value = map.entry(i).or_insert(i)
-        value[0] += 1
+        map.or_insert(i, i)
+        map.entry_with(i, increment)
     }
     for i in 0..64 {
-        let occupied = map.entry(i)
-        assert(occupied.is_occupied())
-        assert(occupied.or_insert_with(unexpected)[0] == i + 1)
+        map.or_insert_with(i, unexpected)
+        assert(map.index_get(i) == i + 1)
     }
     assert(map.len() == 64 && map.validate())
 }
@@ -218,13 +239,21 @@ fn test_bytes_retained_tail() -> void {
     assert(bytes.as_slice()[3] == 0)
 }
 
+fn append_byte(value: Option[Bytes]) -> Option[Bytes] {
+    let Some(move current) = value else { return Some(Bytes.new()) }
+    let mut bytes = move current
+    bytes.push_byte(4) catch { assert(false) }
+    return Some(move bytes)
+}
+
 @test
 fn test_owned_values() -> void {
     let mut map = BTreeMap[i64, Bytes].new()
-    let mut first = map.entry(1).or_insert(Bytes.new())
-    first[0].push_byte(4) catch { assert(false) }
-    let existing = map.entry(1).or_insert(Bytes.with_capacity(16))
-    assert(existing[0].len() == 1)
+    map.entry_with(1, append_byte)
+    map.entry_with(1, append_byte)
+    map.or_insert(1, Bytes.with_capacity(16))
+    let Some(existing) = map.get(1) else { assert(false); return }
+    assert(existing[0].len() == 1 && existing[0].as_slice()[0] == 4)
     let mut buffers = Vec[Bytes].new()
     buffers.push(Bytes.with_capacity(8))
     buffers.push(Bytes.with_capacity(8))
@@ -244,7 +273,6 @@ fn test_empty_and_repeated_values() -> void {
     values.dedup_by(same)
     assert(values.len() == 1)
     let mut map = BTreeMap[i64, i64].new()
-    let unused = map.entry(9)
-    assert_false(unused.is_occupied())
+    map.entry_with(9, vacant)
     assert(map.is_empty())
 }
