@@ -1,0 +1,84 @@
+//! A single-assignment cell. Initializers must not reenter the same cell.
+package std.sync.once_lock
+
+import core.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
+import std.sync.arc.{SyncSlot}
+
+extern "C" fn keel_coro_yield() -> void
+
+const UNINIT: i64 = 0
+const INITIALIZING: i64 = 1
+const INIT: i64 = 2
+
+@trusted_sync
+@unique
+pub struct OnceLock[T] {
+    slot: SyncSlot[T],
+}
+
+impl[T] OnceLock[T] {
+    pub fn new() -> OnceLock[T] {
+        return OnceLock[T] { slot: SyncSlot[T].allocate(UNINIT) }
+    }
+
+    fn ready(self) -> bool {
+        return atomic_load_i64(self.slot.word(), .Acquire) == INIT
+    }
+
+    /// Never waits for an in-progress initializer.
+    pub fn get(self) -> Option[[]T] {
+        if self.ready() { return Some(self.slot.view()) }
+        return None
+    }
+
+    // Only the winner may write. Losers acquire the published value or
+    // retry if the initializer unwound before publication.
+    fn claim(self) -> bool {
+        let word = self.slot.word()
+        while true {
+            let state = atomic_load_i64(word, .Acquire)
+            if state == INIT { return false }
+            if state == UNINIT {
+                if atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, INITIALIZING, 0, .Acquire) {
+                    return true
+                }
+            } else {
+                unsafe { keel_coro_yield() }
+            }
+        }
+    }
+
+    fn publish(self, move value: T) {
+        self.slot.write(move value)
+        atomic_store_i64(self.slot.word(), INIT, .Release)
+    }
+
+    pub fn set(self, move value: T) -> Result[void, T] {
+        if !self.claim() { return Err(move value) }
+        self.publish(move value)
+        return Ok(void)
+    }
+
+    pub fn get_or_init(self, init: fn() -> T) -> []T {
+        if self.claim() {
+            errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)
+            self.publish(init())
+        }
+        return self.slot.view()
+    }
+
+    pub fn into_inner(move self) -> Option[T] {
+        if self.ready() {
+            let value = self.slot.read_owned()
+            atomic_store_i64(self.slot.word(), UNINIT, .Relaxed)
+            self.drop()
+            return Some(move value)
+        }
+        self.drop()
+        return None
+    }
+}
+
+impl[T] Drop for OnceLock[T] {
+    fn drop(move self) { self.slot.destroy(self.ready()) }
+}

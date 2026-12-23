@@ -18,6 +18,7 @@
 package std.collections
 
 import std.mem.buffer
+import std.hash.{BuildHasher}
 
 extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
 extern "C" fn keel_cleanup_remove(node: usize)
@@ -491,9 +492,13 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// COL-01 / COL-11 `upsert`: inserts `(key, move value)` or updates an existing equal key,
     /// preserving the original stored key and returning BOTH `old_value` and `unadopted_key`.
     pub fn upsert(mut self, key: K, move value: V) -> Option[UpsertReplaced[K, V]] {
+        return self.upsert_hashed(key, move value, key.hash())
+    }
+
+    fn upsert_hashed(mut self, key: K, move value: V, fingerprint: i64) -> Option[UpsertReplaced[K, V]] {
         if self.header == 0 { self.reserve(1) }
         let mut state = map_load_header(self.header)
-        let hash = state.seed.mix(key.hash())
+        let hash = state.seed.mix(fingerprint)
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 { return Some(self.update_entry(state, dense, key, move value)) }
@@ -619,24 +624,34 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     /// Pure read lookup (`COL-00` / `COL-11`): never triggers rehash, maintenance, or mutation.
-    fn value_address(self, key: K) -> i64 {
+    fn value_address_hashed(self, key: K, fingerprint: i64) -> i64 {
         if self.header == 0 { return 0 }
         let state = map_load_header(self.header)
-        let bucket = self.probe(state, key, state.seed.mix(key.hash()))
+        let bucket = self.probe(state, key, state.seed.mix(fingerprint))
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return 0 }
         return unsafe { keel_typed_buf_data(state.entries) } + dense * contiguous_stride[MapEntry[K, V]]()
     }
 
     pub fn get(self, key: K) -> Option[[]V] {
-        let address = self.value_address(key)
+        if self.header == 0 { return None }
+        return self.get_hashed(key, key.hash())
+    }
+
+    fn get_hashed(self, key: K, fingerprint: i64) -> Option[[]V] {
+        let address = self.value_address_hashed(key, fingerprint)
         if address == 0 { return None }
         let [..view] = buffer_slice[V](address, 1)
         return Some(view)
     }
 
     pub fn get_mut(mut self, key: K) -> Option[[]mut V] {
-        let address = self.value_address(key)
+        if self.header == 0 { return None }
+        return self.get_mut_hashed(key, key.hash())
+    }
+
+    fn get_mut_hashed(mut self, key: K, fingerprint: i64) -> Option[[]mut V] {
+        let address = self.value_address_hashed(key, fingerprint)
         if address == 0 { return None }
         return Some(buffer_slice[V](address, 1))
     }
@@ -851,8 +866,13 @@ impl[K: HashKey, V] HashMap[K, V] {
     /// COL-01 / COL-11 order-preserving removal with amortized O(1) maintenance.
     pub fn remove_entry(mut self, key: K) -> Option[MapEntryView[K, V]] {
         if self.header == 0 { return None }
+        return self.remove_entry_hashed(key, key.hash())
+    }
+
+    fn remove_entry_hashed(mut self, key: K, fingerprint: i64) -> Option[MapEntryView[K, V]] {
+        if self.header == 0 { return None }
         let mut state = map_load_header(self.header)
-        let hash = state.seed.mix(key.hash())
+        let hash = state.seed.mix(fingerprint)
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
@@ -1421,5 +1441,67 @@ impl[T: HashKey] HashSet[T] {
 impl[T: HashKey] Drop for HashSet[T] {
     fn drop(move self) -> void {
         let HashSet { map: move map } = move self
+    }
+}
+
+/// Insertion-ordered map using S to hash each key's stable HashKey fingerprint.
+@unique
+pub struct Map[K, V, S] {
+    entries: HashMap[K, V],
+    builder: S,
+}
+
+impl[K: HashKey, V, S: BuildHasher] Map[K, V, S] {
+    pub fn new(builder: S) -> Map[K, V, S] {
+        return Map[K, V, S] {
+            entries: HashMap[K, V].new(),
+            builder: builder,
+        }
+    }
+
+    pub fn with_hasher(builder: S) -> Map[K, V, S] {
+        return Map[K, V, S].new(builder)
+    }
+
+    fn fingerprint(self, key: K) -> i64 {
+        return builtin.bitcast[i64](self.builder.hash_u64(builtin.bitcast[u64](key.hash())))
+    }
+
+    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn is_empty(self) -> bool { return self.entries.is_empty() }
+    pub fn contains(self, key: K) -> bool {
+        return self.entries.value_address_hashed(key, self.fingerprint(key)) != 0
+    }
+
+    pub fn get(self, key: K) -> Option[[]V] {
+        let fingerprint = self.fingerprint(key)
+        return self.entries.get_hashed(key, fingerprint)
+    }
+
+    pub fn get_mut(mut self, key: K) -> Option[[]mut V] {
+        let fingerprint = self.fingerprint(key)
+        return self.entries.get_mut_hashed(key, fingerprint)
+    }
+
+    pub fn insert(mut self, key: K, move value: V) -> Option[V] {
+        let fingerprint = self.fingerprint(key)
+        return match self.entries.upsert_hashed(key, move value, fingerprint) {
+            Some(move rep) => Some(rep.old_value),
+            None => None,
+        }
+    }
+
+    pub fn remove(mut self, key: K) -> Option[V] {
+        let fingerprint = self.fingerprint(key)
+        return match self.entries.remove_entry_hashed(key, fingerprint) {
+            Some(move entry) => Some(entry.value),
+            None => None,
+        }
+    }
+}
+
+impl[K: HashKey, V, S: BuildHasher] Drop for Map[K, V, S] {
+    fn drop(move self) -> void {
+        let Map { entries: move entries, builder: move builder } = move self
     }
 }

@@ -4,6 +4,7 @@
 
 package std.collections.btree
 
+import std.mem.buffer.{buffer_slice}
 import std.contracts.collections.{spec_ord_laws}
 import std.contracts.math.{requires, ensures, proves, complexity}
 
@@ -1193,7 +1194,70 @@ pub struct BTreeMap[K, V] {
     storage: SlotMap[V],
 }
 
+pub enum BTreeEntryState {
+    Occupied(SlotKey),
+    Vacant(u32),
+}
+
+/// Exclusive borrow of a map. Consume before moving, mutating or dropping
+/// the map. The returned one-element slice continues the same borrow.
+@unique
+pub struct BTreeEntry[K, V] {
+    map: []mut BTreeMap[K, V],
+    lookup: K,
+    state: BTreeEntryState,
+}
+
+impl[K: BTreeKey, V] BTreeEntry[K, V] {
+    pub fn key(self) -> K { return self.lookup }
+
+    pub fn is_occupied(self) -> bool {
+        if let BTreeEntryState.Occupied(_) = self.state { return true }
+        return false
+    }
+
+    pub fn or_insert(move self, move default: V) -> []mut V {
+        let mut entry = move self
+        let slot = match entry.state {
+            BTreeEntryState.Occupied(existing) => existing,
+            BTreeEntryState.Vacant(version) => {
+                assert_msg(version == entry.map[0].tree.state.version, "stale B-tree entry")
+                entry.map[0].insert_new(entry.lookup, move default)
+            },
+        }
+        return entry.map[0].entry_value(slot)
+    }
+
+    pub fn or_insert_with(move self, f: fn() -> V) -> []mut V {
+        let mut entry = move self
+        if let BTreeEntryState.Occupied(slot) = entry.state {
+            return entry.map[0].entry_value(slot)
+        }
+        return entry.or_insert(f())
+    }
+}
+
 impl[K: BTreeKey, V] BTreeMap[K, V] {
+    fn entry_value(mut self, slot: SlotKey) -> []mut V {
+        let Some(value) = self.storage.get_mut(slot) else {
+            assert_msg(false, "stale B-tree entry")
+            return self.entry_value(slot)
+        }
+        return value
+    }
+
+    /// Borrow this map exclusively until the entry and its value slice
+    /// are released. Keep the map in place for the duration of the borrow.
+    pub fn entry(mut self, key: K) -> BTreeEntry[K, V] {
+        let state = match self.tree.get(key) {
+            Some(slot) => BTreeEntryState.Occupied(slot),
+            None => BTreeEntryState.Vacant(self.tree.state.version),
+        }
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(self))) }
+        let map = buffer_slice[BTreeMap[K, V]](address, 1)
+        return BTreeEntry[K, V] { map: map, lookup: key, state: state }
+    }
+
     pub fn new() -> BTreeMap[K, V] {
         return BTreeMap[K, V] { tree: BTreeIndex[K, SlotKey].new(), storage: SlotMap[V].new() }
     }
@@ -1261,10 +1325,15 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
                 Err(_) => { assert(false); None },
             }
         }
+        let _ = self.insert_new(key, move value)
+        return None
+    }
+
+    fn insert_new(mut self, key: K, move value: V) -> SlotKey {
         self.reserve(1)
         let slot = self.storage.insert(move value)
         self.tree.insert_absent(key, slot)
-        return None
+        return slot
     }
 
     pub fn insert_observed(
