@@ -247,6 +247,17 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
     )
 }
 
+fn qbuild_body_neutral_owner_digest(blob: DomainBytes) -> String {
+    let material = buf_new()
+    defer { unsafe { keel_buf_free(material) } }
+    for section in [0, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13] {
+        let dir = cbpir_read_section_dir(blob, section) catch { continue }
+        buf_push_str(material, i64_text(section) + ":" + i64_text(builtin.bitcast[i64](dir.offset)) + ":" +
+            i64_text(builtin.bitcast[i64](dir.count)) + ":" + i64_text(builtin.bitcast[i64](dir.stride)) + "\n")
+    }
+    return blake3_hex(buf_as_str(material))
+}
+
 const QBUILD_MONO_SHARD: u32 = 0x80000000
 
 // digest is BLAKE3 over the complete serialized CBPIR, including the
@@ -255,9 +266,9 @@ const QBUILD_MONO_SHARD: u32 = 0x80000000
 // Unpruned batches always contain all shared definitions. Pruned batches
 // additionally identify the exact ordered subset selected for this link.
 fn qbuild_mono_fn_cache_key(cfg: QbuildBackendConfig, digest: String, is_entry: bool,
-                            subset: String) -> String {
+                            subset: String, shard_fn_digest: u64) -> String {
     let key = qbuild_shard_cache_key_ext(cfg, "m22-mono-v2", digest, QBUILD_MONO_SHARD, 1, is_entry, 0, false)
-    return blake3_hex(key + "\n" + subset)
+    return blake3_hex(key + "\n" + query_u64_hex(shard_fn_digest) + "\n" + subset)
 }
 
 // Retain shard zero for entry points and vtables. A sibling that calls an
@@ -298,7 +309,7 @@ fn qbuild_batch_monos(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
 
 fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                           shard_id: u32, shard_count: i64, is_entry: bool) -> String {
-    if shard_id == QBUILD_MONO_SHARD { return qbuild_mono_fn_cache_key(cfg, digest, is_entry, "all") }
+    if shard_id == QBUILD_MONO_SHARD { return qbuild_mono_fn_cache_key(cfg, digest, is_entry, "all", 0) }
     return qbuild_shard_cache_key_ext(cfg, pkg_name, digest, shard_id, shard_count, is_entry, 0, false)
 }
 
@@ -527,9 +538,21 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
 
     let mut si: i64 = 0
+    let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
     while si < shards.len() {
         let sh = shards.index_get(si)
-        let key = qbuild_shard_cache_key(cfg, pkg_name, digest, sh.shard_id, shards.len(), is_entry)
+        let fn_dig = cbpir_shard_fn_digest_with_blob(cbpir_bytes, sh.fn_ids, sh.defines_vtables)
+        let subset = if sh.shard_id == QBUILD_MONO_SHARD {
+            let ids = buf_new()
+            defer { unsafe { keel_buf_free(ids) } }
+            for fid in sh.fn_ids { buf_push_str(ids, "/" + i64_text(qdb_i64(fid))) }
+            buf_as_str(ids)
+        } else { "" }
+        let key = if sh.shard_id == QBUILD_MONO_SHARD {
+            qbuild_mono_fn_cache_key(cfg, pkg_name, is_entry, subset, fn_dig)
+        } else {
+            qbuild_shard_cache_key_ext(cfg, pkg_name, owner_digest, sh.shard_id, shards.len(), is_entry, fn_dig, true)
+        }
         let shard_fns: Option[DomainVec[u32]] = if cfg.hot_reload || shards.len() > 1 { Some(sh.fn_ids) } else { None }
         let mut stored_path = ""
 
@@ -2012,15 +2035,15 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let mut si: i64 = 0
         while si < shard_count {
             let sh = shards.index_get(si)
-            let fn_dig = cbpir_shard_fn_digest(sh.fn_ids, sh.defines_vtables)
+            let fn_dig = cbpir_shard_fn_digest_with_blob(pkg.blob, sh.fn_ids, sh.defines_vtables)
             let mono = sh.shard_id == QBUILD_MONO_SHARD
             let key = if mono {
                 let subset = buf_new()
                 defer { unsafe { keel_buf_free(subset) } }
                 for fid in sh.fn_ids { buf_push_str(subset, "/" + i64_text(qdb_i64(fid))) }
-                qbuild_mono_fn_cache_key(cfg, digest, pkg.is_entry, buf_as_str(subset))
+                qbuild_mono_fn_cache_key(cfg, qbuild_body_neutral_owner_digest(pkg.blob), pkg.is_entry, buf_as_str(subset), fn_dig)
             } else {
-                qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, is_pruned || split)
+                qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, qbuild_body_neutral_owner_digest(pkg.blob), sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
             }
             let mut hit_path = ""
             if use_cas {
@@ -2099,12 +2122,44 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             collect_dispatch(blob, rec.pkg_name, linked, dispatch) catch e { return Err(e.message()) }
         }
         let digest = blake3_hex_bytes(domain_byte_string(blob))
+        let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(blob))
+        let expected_shards = cbpir_partition_cgus(blob, eff_max_cgus, cgu_opts)?
+        defer cbpir_destroy_cgu_shards(expected_shards)
+        if !cfg.export_only && !cfg.hot_reload &&
+            (cbpir_validate_blob(blob)?.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
+            let owners = DomainMap[String, bool].with_capacity(8)
+            defer owners.destroy()
+            let _ = qbuild_batch_monos(blob, expected_shards, owners)?
+        }
         let mut all_valid = ae.cgu_handles.len() > 0
         if all_valid {
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
                 let h = ae.cgu_handles.index_get(ci)
-                let expected_key = qbuild_shard_cache_key(cfg, rec.pkg_name, digest, h.cgu_index, ae.cgu_handles.len(), is_entry)
+                let mut sh_digest: u64 = 0
+                let mut mono = false
+                let mut subset = ""
+                let mut si2: i64 = 0
+                while si2 < expected_shards.len() {
+                    let sh = expected_shards.index_get(si2)
+                    if sh.shard_id == h.cgu_index {
+                        sh_digest = cbpir_shard_fn_digest_with_blob(blob, sh.fn_ids, sh.defines_vtables)
+                        mono = sh.shard_id == QBUILD_MONO_SHARD
+                        if mono {
+                            let ids = buf_new()
+                            defer { unsafe { keel_buf_free(ids) } }
+                            for fid in sh.fn_ids { buf_push_str(ids, "/" + i64_text(qdb_i64(fid))) }
+                            subset = buf_as_str(ids)
+                        }
+                        break
+                    }
+                    si2 += 1
+                }
+                let expected_key = if mono {
+                    qbuild_mono_fn_cache_key(cfg, qbuild_body_neutral_owner_digest(blob), is_entry, subset, sh_digest)
+                } else {
+                    qbuild_shard_cache_key_ext(cfg, rec.pkg_name, qbuild_body_neutral_owner_digest(blob), h.cgu_index, ae.cgu_handles.len(), is_entry, sh_digest, true)
+                }
                 if h.cgu_digest != query_hash_fnv64(expected_key) || !scan_file_exists(h.object_path) ||
                    unsafe { keel_rt_host_file_size(h.object_path) } <= 0 {
                     all_valid = false; break
