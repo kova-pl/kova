@@ -43,17 +43,9 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
     if arg_node_id == AST_NONE { return HIR_TID_UNKNOWN }
     let tan = arena.node(arg_node_id)
     if tan.kind == AST_EXPR_VOID { return HIR_TID_VOID }
-    if tan.kind == AST_EXPR_INT {
-        let ce = hir_eval_const_int_checked(arena, ctx, arg_node_id)
-        if ce.status == HIR_CONST_EVAL_OK {
-            return hir_validate_and_intern_const_arg(hir, tan.span, ce.value, ce.is_unsigned_hi)
-        }
-        if ce.status == HIR_CONST_EVAL_INVALID {
-            hir.diags.error("E0202", ce.span, ce.message)
-            return HIR_TID_ERROR
-        }
-        hir.diags.error("E0202", tan.span, "const generic argument must be a compile-time constant integer")
-        return HIR_TID_ERROR
+    if tan.kind == AST_EXPR_INT || tan.kind == AST_EXPR_BOOL || tan.kind == AST_EXPR_GROUP ||
+       tan.kind == AST_EXPR_UNARY || tan.kind == AST_EXPR_BINARY {
+        return hir_resolve_const_expr(arena, hir, ctx, st.tparams, arg_node_id)
     }
     if tan.kind == AST_EXPR_IDENT {
         let tstr = arena.str_at(tan.data0)
@@ -61,6 +53,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
         let pr = hir.pool.lookup_primitive(tstr)
         if pr != HIR_NONE { return pr }
         if let Some(tp) = st.tparams.get(tstr) { return tp }
+        if ctx.const_ints.contains(tstr) { return hir_resolve_const_expr(arena, hir, ctx, st.tparams, arg_node_id) }
         let lookup = ctx.resolve_import_alias(arena.file_id, tstr)
         if let Some(al) = ctx.alias_by_name.get(lookup) { return al }
         if let Some(d) = ctx.type_by_name.get(lookup) { return hir.types.index_get(hir_i64(d)).type_id }
@@ -111,7 +104,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                 if ctx.alias_by_name.contains(b_lookup) || (!ctx.type_by_name.contains(b_lookup) && ctx.alias_by_name.contains(b_short)) {
                     return hir_subst_type_list(hir, base_tid, sub_args)
                 }
-                return hir.pool.intern_generic_inst(base_tid, sub_args)
+                return hir_checked_generic_inst(hir, base_tid, sub_args, tan.span)
             }
         } else if base_n.kind == AST_EXPR_FIELD {
             let (path_ok, pkg_r, tail_r) = hir_flatten_field_path(arena, tan.data0)
@@ -132,7 +125,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                     if ctx.alias_by_name.contains(qbase) || (!ctx.type_by_name.contains(qbase) && ctx.alias_by_name.contains(member_r)) {
                         return hir_subst_type_list(hir, base_tid, sub_args)
                     }
-                    return hir.pool.intern_generic_inst(base_tid, sub_args)
+                    return hir_checked_generic_inst(hir, base_tid, sub_args, tan.span)
                 }
             }
         }
@@ -219,6 +212,9 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
     if prim_tid != HIR_NONE {
         base_tid = prim_tid
     } else if let Some(tp_tid) = st.tparams.get(lookup) {
+        // N.lossy_to[T]() is a value conversion, not a static method on N.
+        let tp = hir.pool.type_row(tp_tid)
+        if tp.kind == HIR_TY_PARAM && tp.tag_bits == 1 { return (false, HIR_NONE, HIR_NONE) }
         base_tid = tp_tid
     } else if let Some(al) = ctx.alias_by_name.get(lookup) {
         let bdef = hir_base_type_def_id(hir, al)
@@ -238,7 +234,7 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
     if idx_node_id != AST_NONE {
         hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, idx_node_id, out_targs)
     }
-    let inst_tid = if out_targs.len() > 0 { hir.pool.intern_generic_inst(base_tid, out_targs) } else { base_tid }
+    let inst_tid = if out_targs.len() > 0 { hir_checked_generic_inst(hir, base_tid, out_targs, rn.span) } else { base_tid }
     return (true, base_tid, inst_tid)
 }
 
@@ -247,7 +243,8 @@ pub fn hir_try_resolve_static_type_recv(arena: AstArena, stream_opt: Option[Synt
 pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
     if tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM || r.kind == HIR_TY_INFER { return true }
+    if r.kind == HIR_TY_PARAM { return !str_starts_with(hir.pool.sym_text(r.name_sym), "$const$") }
+    if r.kind == HIR_TY_INFER || (r.kind == HIR_TY_ARRAY && (r.second & 2147483648) != 0) { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
         return hir_type_has_param(hir, r.first)
@@ -306,6 +303,8 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
     let ar = hir.pool.type_row(arg_ty)
     if pr.kind == HIR_TY_PARAM {
         if ar.kind == HIR_TY_UNKNOWN || ar.kind == HIR_TY_ERROR || ar.kind == HIR_TY_INFER { return }
+        let name = hir.pool.sym_text(pr.name_sym)
+        if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") { return }
         let tp_idx = hir_i64(pr.first)
         if tp_idx >= 0 && tp_idx < inferred_targs.len() {
             let cur = inferred_targs.index_get(tp_idx)
@@ -322,7 +321,24 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
         }
         return
     }
-    if pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY || pr.kind == HIR_TY_MAYBE_UNINIT ||
+    if pr.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+        // A direct [N] pattern binds N. Composite lengths are evaluated
+        // after substitution and cannot be inverted to infer a parameter.
+        if (pr.second & 0xC0000000) == 0x80000000 {
+            let index = hir_i64(pr.second & 0x3FFFFFFF)
+            if index < inferred_targs.len() && inferred_targs.index_get(index) == HIR_NONE {
+                let mut args = inferred_targs
+                if (ar.second & 0xC0000000) == 0xC0000000 {
+                    args.index_set(index, ar.second & 0x3FFFFFFF)
+                } else if (ar.second & 0x80000000) == 0 {
+                    args.index_set(index, hir.pool.intern_type_param("$const$" + hir_fmt_u32(ar.second), ar.second))
+                }
+            }
+        }
+        hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        return
+    }
+    if pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_MAYBE_UNINIT ||
        pr.kind == HIR_TY_OPT || pr.kind == HIR_TY_PTR || pr.kind == HIR_TY_PTR_MUT || pr.kind == HIR_TY_REF {
         if ar.kind == pr.kind {
             hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
@@ -625,6 +641,7 @@ fn mono_remap_src_impl_head(hir: TypedHir, src_hir: TypedHir, src_tid: TypeId,
     }
     let sr = src_hir.pool.type_row(src_tid)
     if sr.kind == HIR_TY_PARAM {
+        if sr.tag_bits == 1 { return hir.pool.intern_const_param(src_hir.pool.sym_text(sr.name_sym), sr.first, sr.second) }
         return hir.pool.intern_type_param(src_hir.pool.sym_text(sr.name_sym), sr.first)
     }
     if sr.kind == HIR_TY_STRUCT || sr.kind == HIR_TY_ENUM {
@@ -970,14 +987,7 @@ fn mono_remap_local(mctx: MonoCloneCtx, lid: LocalId) -> LocalId {
 fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
     if tid == HIR_NONE || (mctx.targs.len() == 0 && mctx.closure_map.len() == 0) { return tid }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM {
-        let pidx = hir_i64(r.first)
-        if pidx >= 0 && pidx < mctx.targs.len() {
-            let sub = mctx.targs.index_get(pidx)
-            if sub != HIR_NONE { return sub }
-        }
-        return tid
-    }
+    if r.kind == HIR_TY_PARAM { return hir_subst_type_list(hir, tid, mctx.targs) }
     if r.kind == HIR_TY_CLOSURE {
         if let Some(mapped_cl) = mctx.closure_map.get(hir_i64(r.second)) {
             if hir_i64(mapped_cl) < hir.closures.len() {
@@ -1008,16 +1018,8 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
         return hir.pool.intern_maybe_uninit(mono_subst_type(hir, mctx, r.first))
     }
     if r.kind == HIR_TY_ARRAY {
-        let mut arr_len = r.second
-        if (arr_len & 2147483648) != 0 {
-            let pidx = hir_i64(arr_len & 2147483647)
-            if pidx >= 0 && pidx < mctx.targs.len() {
-                let tr = hir.pool.type_row(mctx.targs.index_get(pidx))
-                if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
-                    arr_len = tr.first
-                }
-            }
-        }
+        let arr_len = hir_subst_array_len(hir, r.second, mctx.targs)
+        if arr_len == HIR_NONE { return HIR_TID_ERROR }
         return hir.pool.intern_array(mono_subst_type(hir, mctx, r.first), arr_len)
     }
     if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
@@ -1039,7 +1041,7 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
             new_args.push(mono_subst_type(hir, mctx, hir.pool.extra_at(r.extra_start + hir_u32(i))))
             i += 1
         }
-        return hir.pool.intern_generic_inst(base_tid, new_args)
+        return hir_checked_generic_inst(hir, base_tid, new_args, hir.types.index_get(hir_i64(r.def_id)).span)
     }
     if r.kind == HIR_TY_FIELD_PROJ {
         return hir.pool.intern_field_proj(
@@ -1168,7 +1170,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     let mut d3 = e.data3
 
     if e.kind == HIR_EXPR_GLOBAL && e.data0 == HIR_NONE && e.data1 == HIR_NONE {
-        let er = hir.pool.type_row(e.type_id)
+        let er = hir.pool.type_row(if e.data2 != 0 { e.data2 } else { e.type_id })
         if er.kind == HIR_TY_PARAM {
             let pidx = hir_i64(er.first)
             if pidx >= 0 && pidx < mctx.targs.len() {
@@ -1177,7 +1179,18 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     let tn = hir.pool.sym_text(tr.name_sym)
                     if str_starts_with(tn, "$const$") {
                         let raw_num = str_slice(tn, 7, str_len(tn))
-                        return hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, HIR_TID_USIZE, e.span, hir.pool.intern_sym(raw_num), 0, 0, 0)
+                        if raw_num == "true" || raw_num == "false" {
+                            return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, e.span, if raw_num == "true" { 1 } else { 0 }, 0, 0, 0)
+                        }
+                        if str_starts_with(raw_num, "-") {
+                            let digits = str_slice(raw_num, 1, str_len(raw_num))
+                            let mag = hir.pool.intern_sym(digits)
+                            let inner = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, e.span, mag, 0, 0, 0)
+                            if hir_is_min_magnitude(HIR_TID_I64, hir_parse_int_literal(digits) ?? 0) { return inner }
+                            return hir.alloc_expr(HIR_EXPR_UNARY, 0, HIR_TID_I64, e.span, hir_u32(TOK_MINUS), inner, 0, 0)
+                        }
+                        let ty = if er.second == HIR_TID_I64 { HIR_TID_I64 } else { HIR_TID_USIZE }
+                        return hir.alloc_expr(HIR_EXPR_INT, 0, ty, e.span, hir.pool.intern_sym(raw_num), 0, 0, 0)
                     }
                 }
             }
@@ -1218,6 +1231,12 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         d1 = mono_clone_expr_list(hir, mctx, hir_i64(e.data1), hir_i64(e.data2))
     } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
         d2 = mono_clone_expr(hir, mctx, e.data2)
+        d1 = hir.pool.type_row(nty).second
+        let elems = DomainVec[u32].with_capacity(2)
+        defer elems.destroy()
+        elems.push(d2)
+        elems.push(d1)
+        d0 = hir.push_extra_vec(elems)
     } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
         d0 = mono_clone_expr_list(hir, mctx, hir_i64(e.data0), hir_i64(e.data1))
     } else if e.kind == HIR_EXPR_ENUM_CTOR {
@@ -1437,6 +1456,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 ti += 1
             }
             let sub_f = hir.funcs.index_get(hir_i64(site.generic_fn_id))
+            hir_validate_const_args(hir, sub_f.type_param_start, sub_f.type_param_len, sub_targs, e.span)
             let mut sub_eff = site.eff_susp_mask
             if sub_f.effects_of_param_mask != 0 {
                 let mut sai: i64 = 0
@@ -1575,6 +1595,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 is_pub: false,
                 is_imported: false,
                 is_method: false,
+                is_const_fn: orig_lf.is_const_fn,
                 is_extern: false,
                 is_comptime: false,
                 is_generic: false,
@@ -1625,6 +1646,35 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     return hir.alloc_expr(e.kind, nflags, nty, e.span, d0, d1, d2, d3)
 }
 
+// Generic array literals can infer Option[unknown] for None before the
+// payload layout is known. Give the cloned constructors the binding's type.
+fn mono_contextualize_none_array(hir: TypedHir, id: ExprId, target: TypeId) -> void {
+    if id == HIR_NONE || target == HIR_NONE { return }
+    let mut literal = hir.exprs.index_get(hir_i64(id))
+    if literal.kind != HIR_EXPR_ARRAY_LIT || literal.type_id == target ||
+       (literal.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 { return }
+    let array = hir.pool.type_row(target)
+    if array.kind != HIR_TY_ARRAY || array.second != literal.data1 ||
+       hir.pool.type_row(array.first).kind != HIR_TY_OPT { return }
+    let source = hir.pool.type_row(literal.type_id)
+    let elem = hir.pool.type_row(source.first)
+    if elem.kind != HIR_TY_OPT || elem.first != HIR_TID_UNKNOWN { return }
+    let mut exprs = hir.exprs
+    for i in 0..hir_i64(literal.data1) {
+        let index = hir_i64(hir.extra_u32.index_get(hir_i64(literal.data0) + i))
+        let item = exprs.index_get(index)
+        if item.kind != HIR_EXPR_ENUM_CTOR || hir.pool.sym_text(item.data0) != "None" { return }
+    }
+    for i in 0..hir_i64(literal.data1) {
+        let index = hir_i64(hir.extra_u32.index_get(hir_i64(literal.data0) + i))
+        let mut item = exprs.index_get(index)
+        item.type_id = array.first
+        exprs.index_set(index, item)
+    }
+    literal.type_id = target
+    exprs.index_set(hir_i64(id), literal)
+}
+
 fn mono_clone_stmt(hir: TypedHir, mctx: MonoCloneCtx, stmt_id: StmtId) -> StmtId {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= hir.stmts.len() { return stmt_id }
     let s = hir.stmts.index_get(hir_i64(stmt_id))
@@ -1640,6 +1690,7 @@ fn mono_clone_stmt(hir: TypedHir, mctx: MonoCloneCtx, stmt_id: StmtId) -> StmtId
         d2 = mono_remap_local(mctx, s.data2)
         if s.data3 != HIR_NONE { d3 = mono_clone_block(hir, mctx, s.data3) }
         nty = mono_subst_type(hir, mctx, s.type_id)
+        mono_contextualize_none_array(hir, d1, nty)
     } else if s.kind == HIR_STMT_ASSIGN {
         d1 = mono_clone_expr(hir, mctx, s.data1)
         d2 = mono_clone_expr(hir, mctx, s.data2)
@@ -2116,6 +2167,7 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 is_pub: false,
                 is_imported: upstream,
                 is_method: spec_owner != HIR_NONE,
+                is_const_fn: orig_f.is_const_fn,
                 is_extern: false,
                 is_comptime: false,
                 is_generic: false,
