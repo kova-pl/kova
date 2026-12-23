@@ -1,6 +1,6 @@
 # B8 C10K I/O and task spawn
 
-B8 measures Keel `-O3`, Go, Rust release, and Apple Clang `-O3` on native macOS arm64. It uses the prebuilt Keel compiler and runtime with the committed Keel standard library at `HEAD`. The driver and load generator use their standard libraries, and builds require no package downloads.
+B8 measures Kova `-O3`, Go, Rust release, and Apple Clang `-O3` on native macOS arm64. It uses the prebuilt Kova compiler and runtime with the committed Kova standard library at `HEAD`. The driver and load generator use their standard libraries, and builds require no package downloads.
 
 ## A. Persistent connections and I/O tail latency
 
@@ -8,17 +8,17 @@ Each fresh server binds an ephemeral IPv4 loopback port. The Go load generator o
 
 - The active cohort is 20% rounded up. Each active socket sends 48 requests. `GET /io?<seed>` waits on a 5 ms non-blocking timer, then returns a JSON checksum of `(seed * 6789 + 17) % 1000003`. All sockets cycle through the same eight seeds, 12345 through 12352, starting at a seed offset based on their socket index.
 - The idle cohort gets staggered 100 ms heartbeat slots on a common monotonic clock. Every idle socket must complete a measured `GET /heartbeat`. A slot missed while the socket or client is busy is counted and skipped. All sockets stay open until the active cohort finishes and in-flight heartbeats drain. After verification the client resets sockets on close to free Darwin's finite ephemeral port pool between rounds.
-- Keel uses `HttpKeepAliveConn`, a fiber per connection, and `Reactor.sleep(Duration)`. Go uses `net/http`, goroutines and Go timers. Rust uses zero-dependency std networking plus Darwin `kevent64` FFI. Rust and C each use a single non-blocking kqueue event loop with one-shot timers and a bounded parser for the two benchmark requests.
+- Kova uses `HttpKeepAliveConn`, a fiber per connection, and `Reactor.sleep(Duration)`. Go uses `net/http`, goroutines and Go timers. Rust uses zero-dependency std networking plus Darwin `kevent64` FFI. Rust and C each use a single non-blocking kqueue event loop with one-shot timers and a bounded parser for the two benchmark requests.
 
 The driver reports total successful QPS including heartbeats, delayed-request QPS, and nearest-rank P50, P99, P99.9 and max delayed-request latency in microseconds. Latency includes loopback transport, server queueing, the timer and response verification. The timed window excludes connection setup and includes the final heartbeat drain. Every response must have the expected status, framing and exact body. The fixed number of delayed replies also yields a deterministic aggregate checksum.
 
-Darwin `time -l` measures the server's process-lifetime peak RSS in bytes, including startup and connection establishment, with the client in a separate process. KiB per connection divides this peak by the configured width and by 1,024. The 10,000-connection row gives the measured peak at C10K. Go and Keel can use multiple scheduler threads, the C and Rust servers use one, and all share the host with the load generator. The results describe these implementations and runtime configurations.
+Darwin `time -l` measures the server's process-lifetime peak RSS in bytes, including startup and connection establishment, with the client in a separate process. KiB per connection divides this peak by the configured width and by 1,024. The 10,000-connection row gives the measured peak at C10K. Go and Kova can use multiple scheduler threads, the C and Rust servers use one, and all share the host with the load generator. The results describe these implementations and runtime configurations.
 
 ## B. Concurrent spawn, barrier and teardown
 
 Each of 10,000 tasks (1,000 in smoke) computes `(i*i*17 + i*31 + 7) % 1000003` for its index. Every task reaches its waiting state before the batch is reduced and torn down. The expected sums are 4,966,622,851 and 454,645,343 respectively. Wall milliseconds cover setup, spawn, the barrier, reduction and teardown. Peak RSS covers the process lifetime.
 
-Keel schedules 10,000 fibers on a four-worker `TaskMgr`; Go schedules 10,000 goroutines with `GOMAXPROCS=4`. The zero-dependency C and Rust baselines enqueue 10,000 task records and let four OS workers claim one task at a time. Keel, Go, C and Rust all send per-task completions back to the caller through channels or shared result queues, and only the caller performs the final reduction. The report labels these scheduling models explicitly so the wall-time and RSS columns are not read as equivalent task representations.
+Kova schedules 10,000 fibers on a four-worker `TaskMgr`; Go schedules 10,000 goroutines with `GOMAXPROCS=4`. The zero-dependency C and Rust baselines enqueue 10,000 task records and let four OS workers claim one task at a time. Kova, Go, C and Rust all send per-task completions back to the caller through channels or shared result queues, and only the caller performs the final reduction. The report labels these scheduling models explicitly so the wall-time and RSS columns are not read as equivalent task representations.
 
 ## Run
 
