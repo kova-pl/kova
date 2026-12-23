@@ -7,7 +7,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
-import stage1.pgo.kpgo_codec.{kpgo_decode}
+import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.pgo.kpgo_ir.{kpgo_instrument}
 import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
@@ -126,7 +126,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
-    pgo_build_id: String, pgo_use: String,
+    pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     env: BackendEnvOptions,
@@ -192,7 +192,7 @@ fn qbuild_read_profile(path: String) -> Result[String, String] {
     let data = fs.read_bytes(scan_path_basename(path), 67108928) catch { return Err("cannot read profile") }
     defer data.drop()
     let raw = data.to_str_raw() catch { return Err("cannot copy profile") }
-    return kpgo_decode(raw.as_bytes())
+    return Ok(raw)
 }
 
 fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, String] {
@@ -216,7 +216,7 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
 fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
-    if cfg.obs_mode == "train" || cfg.pgo_use != "" { return DirectMode.Off }
+    if cfg.obs_mode == "train" || cfg.pgo_use.is_some() { return DirectMode.Off }
     return direct_resolve_mode(cfg.direct_backend, cfg.env.debug_backend)
 }
 
@@ -2516,15 +2516,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             buf_push_str(libraries_buf, archive + "\n")
         }
     }
-    let mut pgo_use = ""
+    let mut pgo_use: Option[KpgoIndex] = None
+    let mut pgo_key = ""
     if let Some(path) = driver_option(plan, "--pgo-use") {
         if starts_with(target_triple, "wasm") || hot_reload || direct_backend == "direct-strict" {
             return qbuild_err("--pgo-use requires native LLVM")
         }
-        pgo_use = qbuild_read_profile(qbuild_canonical_output_path(path)) catch err {
+        let raw = qbuild_read_profile(qbuild_canonical_output_path(path)) catch err {
             return qbuild_err("--pgo-use " + path + ": " + err)
         }
+        let sites = DomainMap[String, KpgoCounts].new()
+        let profile = kpgo_index(raw.as_bytes(), sites) catch err {
+            sites.drop()
+            return qbuild_err("--pgo-use " + path + ": " + err)
+        }
+        pgo_use = Some(profile)
+        pgo_key = "\nkpgo-use-v1=" + blake3_hex(raw)
     }
+    defer { if let Some(profile) = pgo_use { profile.sites.drop() } }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -2534,7 +2543,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
-        (if pgo_use == "" { "" } else { "\nkpgo-use-v1=" + blake3_hex(pgo_use) }) +
+        pgo_key +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
