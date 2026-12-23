@@ -11,7 +11,7 @@ Use package-qualified imports with braces when naming symbols.
 ```kova
 import std.time.{Duration, Deadline}
 import std.task.{TaskMgr, TaskScope}
-import std.sync.{Channel}
+import std.sync.{Channel, ByteBoundedChannel}
 import std.err.{AnyError}
 import std.testing.{TestDomain, ManualClock}
 import std.testing.sim.{SimUniverse}
@@ -43,6 +43,7 @@ Each line below is a checked positive API entry.
 - `std.sync.Channel.recv(self) -> Result[T, SyncErr]`
 - `std.sync.Channel.try_recv(self) -> Option[T]`
 - `std.sync.Channel.destroy(self) -> void`
+- `std.sync.ByteBoundedChannel.new(byte_limit: i64) -> ByteBoundedChannel[T]`
 - `std.err.AnyError.new(message: String) -> AnyError`
 - `std.err.AnyError.msg(message: String) -> AnyError`
 - `std.err.AnyError.context(move self, message: String) -> AnyError`
@@ -63,10 +64,11 @@ Each line below is a checked positive API entry.
 
 ## Ownership and control flow
 
-PR-D1 marks unique RAII handles such as `TestDomain`, `ManualClock`,
-`SimUniverse`, `TaskScope`, `Channel`, `AnyError`, and `ScopeArena` with
-`@unique` and supplies `impl Drop`. Let automatic cleanup run for those handles.
-`destroy` remains an explicit API for types whose declaration requires it.
+PR-D1 marks `TaskScope`, `TestDomain`, `ManualClock`, `SimUniverse`, and
+`AnyError` with `@unique` and supplies `impl Drop`. Let automatic cleanup run
+for those handles. `Channel[T]` and `ByteBoundedChannel[T]` are shared handles
+for `select` and tasks, so they are not `Drop` types. Release them explicitly
+with `destroy(move self)` or `close(move self)`, for example `defer ch.destroy()`.
 
 Use `with (mem: arena) { ... }` for an arena-backed memory scope. Use `select`
 for channel readiness. Use `match` for enum and `Result` branches. Propagate a
@@ -81,6 +83,7 @@ checking.
 | `Duration.from_ms(...)` when the short alias is intentional | `Duration.from_msec(...)` |
 | `Deadline` from `std.time` | `Deadline` from `std.task` |
 | `impl Drop` automatic cleanup for `@unique` RAII handles | `defer x.destroy()` as a substitute for automatic RAII cleanup |
+| `Channel[T]` and `ByteBoundedChannel[T]` explicit `destroy(move self)` or `close(move self)` | Treating shared channel handles as `Drop` types |
 | `AnyError` automatic `Drop` cleanup | `defer err.drop()` |
 | `with (mem: arena) { ... }` | Rust-style `with_capacity` as a memory scope |
 | `select` for channel readiness | Go-only channel syntax copied into Kova |
