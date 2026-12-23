@@ -65,6 +65,17 @@ pub fn derive_eq[T](a: T, b: T) -> bool {
                 return false
             }
             return b.is_none()
+        } else comptime if k.is_result {
+            match a {
+                Ok(x) => { match b {
+                    Ok(y) => { return derive_eq(x, y) },
+                    Err(e) => { return false },
+                } },
+                Err(x) => { match b {
+                    Ok(y) => { return false },
+                    Err(e) => { return derive_eq(x, e) },
+                } },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant_pair(a, b, |v, left, right| {
                 let mut same = true
@@ -104,6 +115,17 @@ pub fn derive_ord[T](a: T, b: T) -> Ordering {
                 return Ordering.Greater
             }
             if b.is_some() { return Ordering.Less }
+        } else comptime if k.is_result {
+            match a {
+                Ok(x) => { match b {
+                    Ok(y) => { return derive_ord(x, y) },
+                    Err(e) => { return Ordering.Less },
+                } },
+                Err(x) => { match b {
+                    Ok(y) => { return Ordering.Greater },
+                    Err(e) => { return derive_ord(x, e) },
+                } },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant_pair(a, b, |v, left, right| {
                 let mut order = Ordering.Equal
@@ -159,6 +181,11 @@ fn hash_into[T](mut state: u64, val: T) -> u64 {
         } else comptime if k.is_optional {
             if let Some(x) = val { return hash_into(mix_byte(state, 1), x) }
             return mix_byte(state, 0)
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return hash_into(mix_byte(state, 0), x) },
+                Err(e) => { return hash_into(mix_byte(state, 1), e) },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads| {
                 let mut acc = mix_word(state, builtin.to[u64](v.index))
@@ -204,6 +231,11 @@ pub fn derive_clone[T](val: T) -> T {
         } else comptime if k.is_optional {
             if let Some(x) = val { return Some(derive_clone(x)) }
             return None
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return Ok(derive_clone(x)) },
+                Err(e) => { return Err(derive_clone(e)) },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads|
                 meta.construct_variant[T](v, |p| derive_clone[p.Type](meta.payload_get(payloads, p))))
@@ -263,6 +295,11 @@ fn format_value[T](val: T, debug: bool) -> String {
         } else comptime if k.is_optional {
             if let Some(x) = val { return "Some(" + format_value(x, debug) + ")" }
             return "None"
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return "Ok(" + format_value(x, debug) + ")" },
+                Err(e) => { return "Err(" + format_value(e, debug) + ")" },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads| {
                 let mut text = meta.type_name[T]() + "." + v.name
@@ -304,7 +341,10 @@ pub fn derive_default[T]() -> T {
         else comptime if k.is_optional { return None }
         else comptime if k.is_vec { return Vec[k.Element].new() }
         else comptime if k.type_name == "Bytes" { return Bytes.new() }
-        else comptime if k.is_enum {
+        else comptime if k.is_result {
+            let hint: Option[T] = None
+            return default_result(hint)
+        } else comptime if k.is_enum {
             return meta.construct_variant[T](0, |p| derive_default[p.Type]())
         } else comptime if k.is_struct {
             let mut out = meta.builder[T]()
@@ -351,6 +391,11 @@ pub fn derive_encode_json[T](val: T) -> String {
             return out.finish()
         } else comptime if k.type_name == "Bytes" {
             return format_value(val, false)
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return "{\"Ok\":" + derive_encode_json(x) + "}" },
+                Err(e) => { return "{\"Err\":" + derive_encode_json(e) + "}" },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads| {
                 let mut text = quote_string(v.wire_name)
@@ -486,6 +531,10 @@ fn read_json[T](cur: JsonCursor) -> Result[T, String] {
                 if builtin.to[i64](n) != number { return Err("integer out of range") }
                 return Ok(n)
             }
+        } else comptime if k.is_result {
+            let hint: Option[T] = None
+            let raw = cur.read_raw_value() catch { return Err("expected result") }
+            return read_result(hint, raw)
         } else comptime if k.is_enum {
             let raw = cur.read_raw_value() catch { return Err("expected variant") }
             return read_variant[T](raw)
@@ -559,6 +608,11 @@ pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
                 out.push(1)
                 put_frame(mut out, x)
             } else { out.push(0) }
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { out.push(0); put_frame(mut out, x) },
+                Err(e) => { out.push(1); put_frame(mut out, e) },
+            }
         } else comptime if k.is_enum {
             return meta.match_variant(val, |v, payloads| {
                 let mut bytes = Vec[u8].new()
@@ -665,6 +719,9 @@ pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
             let end = frame_end(raw, 1)?
             if end != raw.len() { return Err("trailing option data") }
             return Ok(Some(derive_decode_bytes[k.Element](raw[9..end])?))
+        } else comptime if k.is_result {
+            let hint: Option[T] = None
+            return decode_result(hint, raw)
         } else comptime if k.is_enum {
             let tag = get_word(raw, 0)?
             comptime for v in meta.variants[T]() {
@@ -735,5 +792,29 @@ fn read_payload[T](items: JsonCursor) -> Result[T, String] {
     let more = items.next_array_elem() catch { return Err("invalid payload") }
     if !more { return Err("missing payload") }
     return read_json[T](items)
+}
+
+
+// The absent witness lets inference recover both parameters of Result
+// without constructing a value of either payload type.
+fn default_result[A, E](hint: Option[Result[A, E]]) -> Result[A, E] {
+    return Ok(derive_default[A]())
+}
+
+fn read_result[A, E](hint: Option[Result[A, E]], raw: String) -> Result[Result[A, E], String] {
+    let fields = read_members(raw)?
+    if fields.len() != 1 { return Err("expected one result branch") }
+    let item = fields.index_get(0)
+    if item.key == "Ok" { return Ok(Ok(derive_decode_json[A](item.raw)?)) }
+    if item.key == "Err" { return Ok(Err(derive_decode_json[E](item.raw)?)) }
+    return Err("unknown result branch")
+}
+
+fn decode_result[A, E](hint: Option[Result[A, E]], raw: []u8) -> Result[Result[A, E], String] {
+    let end = frame_end(raw, 1)?
+    if end != raw.len() { return Err("trailing result data") }
+    if raw[0] == 0 { return Ok(Ok(derive_decode_bytes[A](raw[9..end])?)) }
+    if raw[0] == 1 { return Ok(Err(derive_decode_bytes[E](raw[9..end])?)) }
+    return Err("unknown result tag")
 }
 
