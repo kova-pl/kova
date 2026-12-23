@@ -1,6 +1,8 @@
 //! LLVM code generation, CBPIR v1 -> C++ IRBuilder lowering, object emission, and parallel CGU builds.
 package kova_stage1
 
+import stage1.pgo.kpgo_codec.{KpgoIndex}
+import stage1.pgo.kpgo_ir.{kpgo_annotate}
 import runtime_abi
 import build_dag
 import build_cas
@@ -222,6 +224,19 @@ fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
                                                       builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
     return lil_bridge_check(status, cgu.error, "load LLVM IR")
+}
+
+// K1 hashes the rendered module before optimization. Reload into a fresh
+// context so profile hints are applied before either optimization or dumping.
+fn lil_profile_cgu(cgu: LilCgu, options: LilBackendOptions, storage: DomainVec[DomainBytes],
+                   pkg: String, profile: KpgoIndex, pic: bool) -> Result[LilCgu, String] {
+    let ir = kpgo_annotate(lil_cgu_render_ir(cgu)?, pkg, profile)?
+    let loaded = lil_cgu_open(options, pic, storage)?
+    lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir) catch err {
+        unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) }
+        return Err(err)
+    }
+    return Ok(loaded)
 }
 
 pub fn lil_cgu_optimize(cgu: LilCgu, opt: i64, sanitizer: u32) -> Result[void, String] {

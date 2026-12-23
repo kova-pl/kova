@@ -1,6 +1,7 @@
 //! LLVM backend API and zero-copy CBPIR v1 -> C++ IRBuilder lowering pipeline.
 package kova_stage1
 
+import stage1.pgo.kpgo_codec.{KpgoIndex}
 import runtime_abi
 import build_dag
 import build_cas
@@ -28,6 +29,8 @@ pub struct LilTarget {
 }
 
 pub struct LilLowerOptions {
+    pub profile: Option[KpgoIndex] = None,
+    pub profile_pkg: String = "",
     pub obs_mode: String = "lite",
     pub target: LilTarget,
     pub cpu: String = "generic",
@@ -217,12 +220,19 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
         false, legacy_spawn, true, None) catch message {
         return LilLowerResult { ll: "", diagnostic: message }
     }
-    if need_opt && options.optimized {
-        lil_cgu_optimize(cgu, backend_opts.opt_level, 0) catch message {
+    let mut loaded = cgu
+    if let Some(profile) = options.profile {
+        loaded = lil_profile_cgu(cgu, backend_opts, storage, options.profile_pkg, profile, false) catch message {
             return LilLowerResult { ll: "", diagnostic: message }
         }
     }
-    let ll = lil_cgu_render_ir(cgu) catch message {
+    defer { if options.profile.is_some() { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } } }
+    if need_opt && options.optimized {
+        lil_cgu_optimize(loaded, backend_opts.opt_level, 0) catch message {
+            return LilLowerResult { ll: "", diagnostic: message }
+        }
+    }
+    let ll = lil_cgu_render_ir(loaded) catch message {
         return LilLowerResult { ll: "", diagnostic: message }
     }
     return LilLowerResult { ll: ll, diagnostic: "" }

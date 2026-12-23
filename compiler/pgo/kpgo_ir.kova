@@ -1,13 +1,49 @@
 //! Instrument native LLVM assembly between CBPIR lowering and optimization.
-//! Only train builds render and reload the module. Keep numeric SSA ids intact
+//! Only profile builds render and reload the module. Keep numeric SSA ids intact
 //! by using named temporaries and private, per-site thread-local slots.
 package stage1.pgo.kpgo_ir
 
+import stage1.pgo.kpgo_codec.{KpgoIndex, KpgoCounts}
+import stage1.pir.cbpir_format.{CBPIR_FN_HOT, CBPIR_FN_COLD}
+import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
 import std.bytes.{Bytes}
 import std.crypto.{blake3_hex}
-import std.fmt.{fmt_i64}
+import std.fmt.{fmt_i64, fmt_u64}
 import std.text.{byte_slice, find_byte_offset, starts_with, replace_all, repeat, contains}
+
+fn kpgo_package(package_name: String) -> String {
+    // The query driver uses a source filename as the synthetic package
+    // name for a standalone program. Do not persist checkout paths.
+    return if package_name == "" || contains(package_name, "/") || contains(package_name, "\\") {
+        "main"
+    } else { package_name }
+}
+
+fn branch_hash(body: String, edge: i64) -> String {
+    return blake3_hex(body + ":branch:" + fmt_i64(edge))
+}
+
+struct Anchor { sig: String, body: String }
+
+fn kpgo_anchor(lines: DomainVec[String], i: i64, pkg: String, end: i64) -> Result[Anchor, String] {
+    let line = lines.index_get(i)
+    let signature_end = find_byte_offset(line, ")", end) ?? { return Err("invalid LLVM signature") }
+    let sig = blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + byte_slice(line, 7, signature_end + 1))
+    // Use pre-optimization structure, excluding debug metadata
+    // numbers, paths, instruction addresses and CGU numbering.
+    let mut structure = Bytes.new()
+    let mut j = i + 1
+    while j < lines.len() && lines.index_get(j) != "}" {
+        let op = lines.index_get(j)
+        let stop = find_byte_offset(op, ", !", 0) ?? { op.len() }
+        structure.append_str(byte_slice(op, 0, stop) + "\n") catch { return Err("profile structure") }
+        j += 1
+    }
+    let shape = structure.to_str() catch { return Err("profile structure") }
+    let body = blake3_hex("kova.pgo.hir.v1:" + shape)
+    return Ok(Anchor { sig: sig, body: body })
+}
 
 fn literal(name: String, value: String) -> String {
     let escaped = replace_all(replace_all(replace_all(value, "\\", "\\5C"), "\"", "\\22"), "\n", "\\0A")
@@ -17,7 +53,7 @@ fn literal(name: String, value: String) -> String {
 fn probe(mut out: Bytes, mut globals: Bytes, pkg: String, sig: String, body: String,
          id: i64, edge: i64, condition: String) -> Result[void, String] {
     let kind = if edge == 0 { "function" } else { "generic" }
-    let hash = if edge == 0 { repeat("0", 64) } else { blake3_hex(body + ":branch:" + fmt_i64(edge)) }
+    let hash = if edge == 0 { repeat("0", 64) } else { branch_hash(body, edge) }
     let key = pkg + "\n" + sig + body + kind + hash
     let site = "{\"anchor\":{\"fn_sig_hash\":\"" + sig + "\",\"hir_structural_hash\":\"" + body +
         "\",\"pkg_path\":\"" + pkg + "\"},\"site_hash\":\"" + hash + "\",\"site_kind\":\"" + kind + "\"}"
@@ -36,11 +72,7 @@ fn probe(mut out: Bytes, mut globals: Bytes, pkg: String, sig: String, body: Str
 
 pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: String,
                        build: String) -> Result[String, String] {
-    // The query driver uses a source filename as the synthetic package
-    // name for a standalone program. Do not persist checkout paths.
-    let pkg = if package_name == "" || contains(package_name, "/") || contains(package_name, "\\") {
-        "main"
-    } else { package_name }
+    let pkg = kpgo_package(package_name)
     if starts_with(pkg, "rt.") || starts_with(pkg, "std.") { return Ok(ir) }
     let mut out = Bytes.new()
     let mut globals = Bytes.new()
@@ -60,20 +92,9 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
             let name = byte_slice(line, start + 1, end)
             entry = name == "main"
             if !entry {
-                let signature_end = find_byte_offset(line, ")", end) ?? { return Err("invalid LLVM signature") }
-                sig = blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + byte_slice(line, 7, signature_end + 1))
-                // Use pre-optimization structure, excluding debug metadata
-                // numbers, paths, instruction addresses and CGU numbering.
-                let mut structure = Bytes.new()
-                let mut j = i + 1
-                while j < lines.len() && lines.index_get(j) != "}" {
-                    let op = lines.index_get(j)
-                    let stop = find_byte_offset(op, ", !", 0) ?? { op.len() }
-                    structure.append_str(byte_slice(op, 0, stop) + "\n") catch { return Err("training structure") }
-                    j += 1
-                }
-                let shape = structure.to_str() catch { return Err("training structure") }
-                body = blake3_hex("kova.pgo.hir.v1:" + shape)
+                let anchor = kpgo_anchor(lines, i, pkg, end)?
+                sig = anchor.sig
+                body = anchor.body
                 edge = 0
             }
         }
@@ -105,4 +126,63 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
     globals.append_str("declare void @kova_train_hit(ptr, ptr, ptr, i32)\n") catch { return Err("training declaration") }
     out.append_slice(globals.as_slice()) catch { return Err("training module") }
     return Ok(out.to_str() catch { return Err("invalid training IR") })
+}
+
+// Keep exact small counts. Scale both edges together to fit LLVM i32 weights.
+fn edge_metadata(counts: KpgoCounts) -> String {
+    let mut yes = counts.taken
+    let mut no = counts.calls - yes
+    while yes > 4294967295 || no > 4294967295 {
+        yes = yes / 2 + yes % 2
+        no = no / 2 + no % 2
+    }
+    return ", !kova.pgo !{i32 " + fmt_u64(yes) + ", i32 " + fmt_u64(no) + "}"
+}
+
+fn temperature(profile: KpgoIndex, prefix: String, name: String) -> u32 {
+    if contains(name, "refill") || contains(name, "Report") || contains(name, "_Err") {
+        return CBPIR_FN_COLD
+    }
+    let Some(row) = profile.sites.get(prefix + "function" + repeat("0", 64)) else { return 0 }
+    // Repeated functions within 10x of the peak are hot. Singletons and
+    // functions at or below one percent are cold.
+    if row.calls <= 1 || row.calls <= profile.peak / 100 { return CBPIR_FN_COLD }
+    if row.calls > (profile.peak - 1) / 10 { return CBPIR_FN_HOT }
+    return 0
+}
+
+pub fn kpgo_annotate(ir: String, package_name: String, profile: KpgoIndex) -> Result[String, String] {
+    let pkg = kpgo_package(package_name)
+    if starts_with(pkg, "rt.") || starts_with(pkg, "std.") { return Ok(ir) }
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    let mut out = Bytes.new()
+    let mut prefix = ""
+    let mut body = ""
+    let mut edge: i64 = 0
+    for i in 0..lines.len() {
+        let mut line = lines.index_get(i)
+        if starts_with(line, "define ") {
+            let start = find_byte_offset(line, "@", 0) ?? { return Err("missing LLVM function name") }
+            let end = find_byte_offset(line, "(", start) ?? { return Err("missing LLVM signature") }
+            let name = byte_slice(line, start + 1, end)
+            if name != "main" {
+                let anchor = kpgo_anchor(lines, i, pkg, end)?
+                body = anchor.body
+                prefix = pkg + "\n" + anchor.sig + body
+                edge = 0
+                let flag = temperature(profile, prefix, name)
+                if flag != 0 {
+                    line = byte_slice(line, 0, line.len() - 1) + "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](flag)) + "} {"
+                }
+            }
+        } else if prefix != "" && starts_with(line, "  br i1 ") {
+            edge += 1
+            if let Some(row) = profile.sites.get(prefix + "generic" + branch_hash(body, edge)) {
+                if row.calls != 0 { line = line + edge_metadata(row) }
+            }
+        } else if line == "}" { prefix = "" }
+        out.append_str(line + "\n") catch { return Err("profile IR allocation") }
+    }
+    return Ok(out.to_str() catch { return Err("invalid profile IR") })
 }

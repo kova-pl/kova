@@ -464,6 +464,12 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
     )?
+    if let Some(profile) = cfg.pgo_use {
+        let loaded = lil_profile_cgu(cgu, backend_opts, storage, pkg_name, profile, true)?
+        defer { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } }
+        if need_opt { lil_cgu_optimize(loaded, backend_opts.opt_level, backend_opts.sanitizer)? }
+        return lil_emit_loaded_object(loaded, backend_opts, out_obj_path, storage)
+    }
     if cfg.obs_mode == "train" {
         let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
         let trained = lil_cgu_open(backend_opts, true, storage)?
@@ -2448,6 +2454,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
     if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
+        profile: cfg.pgo_use, profile_pkg: db.pkgs.index_get(qdb_i64(pid)).pkg_name,
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only,
         line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,

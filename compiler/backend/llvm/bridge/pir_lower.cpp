@@ -34,6 +34,34 @@ namespace keel::pir {
 
 using namespace keel::cbpir;
 
+// Consume the private annotations from the K1 anchor pass before verification.
+void apply_kpgo(llvm::Module& module) {
+    llvm::MDBuilder md(module.getContext());
+    auto word = [](llvm::MDNode* node, unsigned i) -> uint32_t {
+        auto* n = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(i));
+        return n && n->getBitWidth() == 32 ? n->getZExtValue() : 0;
+    };
+    for (auto& fn : module) {
+        if (auto* hint = fn.getMetadata("kova.pgo")) {
+            auto flag = hint->getNumOperands() == 1 ? word(hint, 0) : 0;
+            fn.setMetadata("kova.pgo", nullptr);
+            if (flag == CBPIR_FN_HOT && !fn.hasFnAttribute(llvm::Attribute::Cold))
+                fn.addFnAttr(llvm::Attribute::Hot);
+            if (flag == CBPIR_FN_COLD && !fn.hasFnAttribute(llvm::Attribute::Hot))
+                fn.addFnAttr(llvm::Attribute::Cold);
+        }
+        for (auto& block : fn) {
+            auto* br = llvm::dyn_cast_or_null<llvm::BranchInst>(block.getTerminator());
+            if (!br || !br->isConditional()) continue;
+            auto* hint = br->getMetadata("kova.pgo");
+            if (!hint || hint->getNumOperands() != 2) continue;
+            auto yes = word(hint, 0), no = word(hint, 1);
+            br->setMetadata("kova.pgo", nullptr);
+            if (yes || no) br->setMetadata(llvm::LLVMContext::MD_prof, md.createBranchWeights(yes, no));
+        }
+    }
+}
+
 namespace {
 
 const llvm::Value* strip_ptr_base(const llvm::Value* p) noexcept {
