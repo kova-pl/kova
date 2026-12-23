@@ -41,7 +41,9 @@ class ComptimeDeriveTests(unittest.TestCase):
 
     def test_kova_suites(self):
         for suite, count in (("all_recipes", 5), ("extensible_custom_derive", 2),
-                             ("meta_primitives", 3), ("json_policy", 2), ("binary_frames", 1)):
+                             ("meta_primitives", 3), ("json_policy", 2),
+                             ("binary_frames", 1), ("reflection_counts", 1),
+                             ("none_default", 1)):
             with self.subTest(suite=suite):
                 output = self.invoke("test", HERE / f"{suite}_test.kova")
                 self.assertEqual(output.count("[PASS]"), count, output)
@@ -92,6 +94,16 @@ import std.derive.{{derive_eq}}
 @derive(Eq)
 struct Cycle {{ {fields} }}
 struct Link {{ back: Cycle }}
+""", "E0826")
+
+    def test_inline_container_cycles(self):
+        for name in ("Box", "Vec"):
+            with self.subTest(name=name):
+                self.check(f"""
+import std.derive.{{derive_eq}}
+struct {name}[T] {{ value: T }}
+@derive(Eq)
+struct Cycle {{ next: {name}[Cycle] }}
 """, "E0826")
 
     def test_vec_indirection(self):
