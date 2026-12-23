@@ -1969,6 +1969,7 @@ struct CtFrame {
     hir: TypedHir,
     cells: DomainVec[i64],
     getters: DomainVec[u32],
+    getter_bodies: DomainVec[u32],
     providers: DomainVec[TypedHir],
     upstream: bool,
     base: i64,
@@ -2199,6 +2200,12 @@ fn ct_global(c: CtFrame, id: u32) -> Result[i64, String] {
         if c.depth >= 128 { return Err("cyclic const initializer or recursion depth exceeded") }
         let mut next = c
         next.depth += 1
+        if c.upstream { return Err("unfolded provider initializer") }
+        let bid = c.getter_bodies.index_get(hir_i64(id))
+        if bid == HIR_NONE { return Err("missing const initializer body") }
+        let body = c.hir.bodies.index_get(hir_i64(bid))
+        let start = ct_alloc(c, hir_i64(body.local_len))?
+        next.base = start - hir_i64(body.local_start)
         return ct_expr(next, g.init_expr)
     }
     return Err("global has no constant value")
@@ -2399,8 +2406,8 @@ fn ct_write(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8]) -> Result[void,
     return Ok(void)
 }
 
-fn ct_fold(c: CtFrame, mut g: HirGlobal) -> Result[HirGlobal, String] {
-    let value = ct_expr(c, g.init_expr)?
+fn ct_fold(c: CtFrame, id: u32, mut g: HirGlobal) -> Result[HirGlobal, String] {
+    let value = ct_global(c, id)?
     if ct_width(c, g.type_id) > 0 {
         g.const_int = ct_cast(c, g.type_id, value)
         g.has_const_int = true
@@ -2424,6 +2431,9 @@ fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, provider
     if hir.globals.len() == 0 { return hir }
     let getters = DomainVec[u32].with_capacity(hir.funcs.len())
     defer getters.destroy()
+    let mut bodies = DomainVec[u32].with_capacity(hir.globals.len())
+    defer bodies.destroy()
+    for g in hir.globals { bodies.push(HIR_NONE) }
     let mut globals = hir.globals
     let mut pending = false
     for f in hir.funcs {
@@ -2437,6 +2447,7 @@ fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, provider
         let stmt = hir.stmts.index_get(hir_i64(sid))
         if stmt.kind != HIR_STMT_RETURN { continue }
         let mut g = globals.index_get(hir_i64(gid))
+        bodies.index_set(hir_i64(gid), f.body_id)
         g.init_expr = stmt.data0
         globals.index_set(hir_i64(gid), g)
         pending = true
@@ -2452,10 +2463,10 @@ fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, provider
         cells.push(0)
         cells.push(0)
         let c = CtFrame {
-            hir: hir, getters: getters, providers: providers, upstream: false,
+            hir: hir, getters: getters, getter_bodies: bodies, providers: providers, upstream: false,
             cells: cells, base: 0, depth: 0, ptr_size: hir_i64(ctx.target.ptr_size),
         }
-        let folded = ct_fold(c, mut g) catch err {
+        let folded = ct_fold(c, hir_u32(i), mut g) catch err {
             // Existing runtime-backed constants can use types outside CTFE.
             if cells.index_get(3) != 0 { hir.diags.error("E0202", g.span, err) }
             continue
