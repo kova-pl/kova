@@ -567,6 +567,10 @@ fn main() -> i64 {
     return 0
 }
 """)
+        with patch.dict(os.environ, KEEL_BENCH_FILTER="nonexistent"):
+            report = json.loads(self.bench("--runs=1", "--warmup=0", "--json"))
+            row, = report["benchmarks"]
+            self.assertEqual(row["name"], "alpha")
         self.assert_no_filter_matches()
 
     def test_filter_without_matches(self):
