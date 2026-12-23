@@ -1,6 +1,6 @@
 # Core pre-research wiring
 
-W11 starts from `80dfd76a`. The census covers the 63 tracked Keel sources in
+W11 starts from `80dfd76a`. The census covers the 63 tracked Kova sources in
 `stage1/arg_governor`, `stage1/compile_baseline`, `stage1/dev_cache`, and
 `stage1/opt`. The import closure from `stage1/kova_s1.kova` grew from **5/63**
 to **18/63**. Eight newly reachable modules have calls from the live compiler.

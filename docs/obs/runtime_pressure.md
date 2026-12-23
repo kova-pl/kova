@@ -1,5 +1,7 @@
 # Native scheduler pressure and drain
 
+> This page uses Kova names. Headers predating the rename use `keel_ws_sched_pressure` for `kova_ws_sched_pressure` and the same prefix change for other functions and constants.
+
 The native APIs are declared in [rt_coro.h](../../runtime/abi/include/keel/runtime/rt_coro.h).
 Keep the scheduler alive throughout sampling. Serialize destruction with external
 API calls, including readers and waiters.
@@ -7,9 +9,9 @@ API calls, including readers and waiters.
 ## Admission and dispatch
 
 For work-stealing, local and OS-thread schedulers, a positive `max_tasks` limits
-normal tasks. Zero now selects `KEEL_SCHED_DEFAULT_MAX_TASKS` (65,536). Parked
+normal tasks. Zero now selects `KOVA_SCHED_DEFAULT_MAX_TASKS` (65,536). Parked
 tasks and outstanding spawn permits retain their slots. A full normal lane
-returns `KEEL_SPAWN_OVERLOADED`. Each scheduler has one additional slot per
+returns `KOVA_SPAWN_OVERLOADED`. Each scheduler has one additional slot per
 cleanup class for cancellation propagation, I/O drain and resource release.
 
 Work-stealing workers check the shared cleanup FIFO before the handoff slot,
@@ -26,7 +28,7 @@ the budget. Pure computation has no added suspension points.
 
 ## Sampling for autoscaling
 
-Pass a 64-byte-aligned `RuntimePressureVector` to `keel_ws_sched_pressure`.
+Pass a 64-byte-aligned `RuntimePressureVector` to `kova_ws_sched_pressure`.
 A stack variable of this type has the required alignment. Sampling reads each
 worker shard once. Tasks can change phase between shard reads.
 
@@ -49,18 +51,18 @@ fraction. Use the vector alongside CPU utilization when configuring an HPA.
 
 ## Draining
 
-1. Call `keel_ws_sched_begin_drain` to close admission permanently. Repeated
-   calls are safe. New spawns return `KEEL_SPAWN_SHUTTING_DOWN`. Resolve every
+1. Call `kova_ws_sched_begin_drain` to close admission permanently. Repeated
+   calls are safe. New spawns return `KOVA_SPAWN_SHUTTING_DOWN`. Resolve every
    previously prepared permit by committing or aborting it.
-2. Call `keel_ws_sched_why_not_quiescent` with a caller-owned ID buffer. It
+2. Call `kova_ws_sched_why_not_quiescent` with a caller-owned ID buffer. It
    copies up to the supplied capacity in active task IDs. The returned
    `active_tasks` is the full count even if the buffer was too small. Pass
    `NULL, 0` for just the state and counts.
-3. Wait with `keel_ws_sched_wait_idle`. A timeout leaves the scheduler draining.
-   The state becomes `KEEL_SCHED_QUIESCENT` once active tasks and in-flight
+3. Wait with `kova_ws_sched_wait_idle`. A timeout leaves the scheduler draining.
+   The state becomes `KOVA_SCHED_QUIESCENT` once active tasks and in-flight
    wake publications both reach zero. An open idle scheduler remains
-   `KEEL_SCHED_RUNNING`.
-4. Stop external readers before calling `keel_ws_sched_destroy`.
+   `KOVA_SCHED_RUNNING`.
+4. Stop external readers before calling `kova_ws_sched_destroy`.
 
-The local equivalents use the `keel_local_sched_` prefix. The owner must
+The local equivalents use the `kova_local_sched_` prefix. The owner must
 drive the local queue with `wait_idle` or `destroy`.

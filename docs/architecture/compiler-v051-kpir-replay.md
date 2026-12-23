@@ -6,12 +6,12 @@
 
 ```sh
 export KOVA_KPIR_REPLAY=1 KOVA_KPIR_TRACE=1
-export KEEL_NOOP_FASTPATH=0 KEEL_FRONTEND_CACHE=0 KEEL_CGU_CACHE=1
-export KEEL_GLOBAL_CACHE_DIR="$(mktemp -d)"
+export KOVA_NOOP_FASTPATH=0 KOVA_FRONTEND_CACHE=0 KOVA_CGU_CACHE=1
+export KOVA_CACHE_DIR="$(mktemp -d)"
 export KOVA_CACHE_GC_INTERVAL_SECONDS=disabled
 build/kova build main.kova --opt=0 -o first
 build/kova build main.kova --opt=0 -o second
-KEEL_NO_CACHE=1 build/kova build main.kova --opt=0 -o uncached
+KOVA_NO_CACHE=1 build/kova build main.kova --opt=0 -o uncached
 ```
 
 | 诊断 | 含义 |

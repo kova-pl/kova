@@ -23,7 +23,7 @@ import tempfile
 SUITE = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT = REPO_ROOT
-PROFILES = {"keel-o3": "keel", "go": "go", "rust-release": "rs", "clang-o3": "c"}
+PROFILES = {"kova-o3": "kova", "go": "go", "rust-release": "rs", "clang-o3": "c"}
 WIDTHS = (1000, 5000, 10000)
 SMOKE_WIDTHS = (128, 512)
 REQUESTS_PER_ACTIVE = 48
@@ -40,7 +40,7 @@ SPAWN_MEASURES = ("wall_ms", "peak_rss_bytes")
 ACTIVE_PROCESS_GROUPS = {}
 TERMINATION_REQUESTED = False
 SPAWN_SCHEDULING = {
-    "keel-o3": "{tasks:,} fibers / 4-worker TaskMgr; caller reduction",
+    "kova-o3": "{tasks:,} fibers / 4-worker TaskMgr; caller reduction",
     "go": "{tasks:,} goroutines / GOMAXPROCS=4; caller reduction",
     "rust-release": "{tasks:,} queued tasks / 4 threads; caller reduction",
     "clang-o3": "{tasks:,} queued tasks / 4 threads; caller reduction",
@@ -176,7 +176,7 @@ def compiler_candidates():
     if kova_bin:
         candidates.append(Path(kova_bin).expanduser())
     roots = [REPO_ROOT]
-    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    external_root = os.environ.get("KOVA_ROOT")
     if external_root:
         roots.append(Path(external_root).expanduser())
     for root in roots:
@@ -277,15 +277,15 @@ def environment(work, cores):
         "GOMEMLIMIT": "off",
         "GOMAXPROCS": str(cores),
         "GODEBUG": "",
-        "KEEL_BENCH_BUILD": "",
-        "KEEL_CRASH_OUT": "",
+        "KOVA_BENCH_BUILD": "",
+        "KOVA_CRASH_OUT": "",
     }
 
 
 def provenance(args, source_compiler, source_runtime, source_compact, compiler, runtime, compact,
                toolchain, cores, work, env):
     # Older compilers identify themselves through the binary digest.
-    keel_version = subprocess.run(
+    kova_version = subprocess.run(
         [compiler, "--version"], cwd=work, env=env, capture_output=True, text=True, timeout=10,
     )
     head = value("git", "-C", ROOT, "rev-parse", "HEAD")
@@ -325,7 +325,7 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
                 "executed_runtime_archive": str(runtime),
                 "compact_runtime_archive": str(source_compact) if source_compact else None,
                 "executed_compact_runtime_archive": str(compact) if compact else None,
-                "version": keel_version.stdout.strip() if keel_version.returncode == 0 else None,
+                "version": kova_version.stdout.strip() if kova_version.returncode == 0 else None,
             },
             "go": value("go", "version", cwd=work, env=env) if shutil.which("go", path=env.get("PATH")) else None,
             "load_generator": "go" if shutil.which("go", path=env.get("PATH")) else "python asyncio",
@@ -353,11 +353,11 @@ def build(work, env, compiler):
         print(f"build {profile}", file=sys.stderr, flush=True)
         for workload in ("server", "spawn"):
             output = work / f"{profile}-{workload}"
-            if profile == "keel-o3":
+            if profile == "kova-o3":
                 stage = work / workload
                 stage.mkdir()
                 source = stage / f"{workload}.kova"
-                shutil.copyfile(SUITE / "keel" / source.name, source)
+                shutil.copyfile(SUITE / "kova" / source.name, source)
                 args = [compiler, "build", source, "-O3", "-o", output]
             elif profile == "go":
                 args = ["go", "build", "-trimpath", "-o", output, SUITE / f"go/{workload}.{extension}"]
@@ -639,7 +639,7 @@ def run(args):
         )
         head = value("git", "-C", ROOT, "rev-parse", "HEAD")
         extract_stdlib(work, env, head, toolchain)
-        env.update(KEEL_INSTALLED_ROOT=str(toolchain), KEEL_STD_DIR=str(toolchain / "std"))
+        env.update(KOVA_INSTALLED_ROOT=str(toolchain), KOVA_STD_DIR=str(toolchain / "std"))
         meta = provenance(
             args, source_compiler, source_runtime, source_compact,
             compiler, runtime, compact, toolchain, cores, work, env,
