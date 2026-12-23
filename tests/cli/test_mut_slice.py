@@ -97,6 +97,241 @@ fn main() {
 """,
                 "E0712",
             ),
+            # 1. Dynamic subslices violating noalias
+            (
+                "dynamic_subslice_noalias_overlap",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64, n: i64, m: i64) {
+    pair(s[0..n], s[0..m])
+}
+""",
+                "E0712",
+            ),
+            (
+                "inclusive_symbolic_subslice_overlap",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64, mid: i64, n: i64) {
+    pair(s[0..=mid], s[mid..n])
+}
+""",
+                "E0712",
+            ),
+            # 2. copy_from_slice element type validation
+            (
+                "copy_from_slice_elem_type_mismatch",
+                """fn main() {
+    let dst: []mut i64 = [1, 2]
+    let src: []u8 = [3, 4]
+    dst.copy_from_slice(src)
+}
+""",
+                "E0202",
+            ),
+            (
+                "copy_from_slice_non_slice_arg",
+                """fn main() {
+    let dst: []mut i64 = [1, 2]
+    dst.copy_from_slice(42)
+}
+""",
+                "E0202",
+            ),
+            # 3. Borrowed return values attributed to all borrowable parameters
+            (
+                "borrowed_return_second_param_mutated",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 {
+    return b
+}
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    let r = pick(x, y)
+    y[0] = 99
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "borrowed_return_non_slice_first_param",
+                """fn pick_cond(c: bool, a: []mut i64, b: []mut i64) -> []mut i64 {
+    if c { return a }
+    return b
+}
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    let r = pick_cond(false, x, y)
+    y[0] = 99
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "borrowed_return_direct_call_alias_second_arg",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn take2(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    take2(pick(x, y), y)
+}
+""",
+                "E0712",
+            ),
+            (
+                "borrowed_return_second_param_local_escape",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn bad(a: []mut i64) -> []mut i64 {
+    let mut local_arr: [i64; 2] = [1, 2]
+    let r = pick(a, local_arr.as_mut_slice())
+    return r
+}
+""",
+                "E0712",
+            ),
+            # 4. ChunksMut retains backing-storage loan
+            (
+                "chunks_mut_vec_push_while_iter_live",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = chunks_mut(v.as_mut_slice(), 1)
+    v.push(2)
+    let _ = it.next()
+}
+""",
+                "E0712",
+            ),
+            (
+                "chunks_mut_vec_push_while_chunk_live",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = chunks_mut(v.as_mut_slice(), 1)
+    let Some(c) = it.next() else { return }
+    v.push(2)
+    c[0] = 9
+}
+""",
+                "E0712",
+            ),
+            (
+                "chunks_mut_escape_local_array",
+                """import std.core.{ChunksMut, chunks_mut}
+fn bad() -> ChunksMut[i64] {
+    let mut arr: [i64; 4] = [1, 2, 3, 4]
+    return chunks_mut(arr.as_mut_slice(), 2)
+}
+""",
+                "E0712",
+            ),
+            # 5. Tuple/aggregate return checking validates every component
+            (
+                "return_tuple_second_component_escapes",
+                """fn bad(param: []mut i64) -> ([]mut i64, []mut i64) {
+    let mut local_arr: [i64; 2] = [1, 2]
+    return (param.subslice_mut(0, 1), local_arr.as_mut_slice())
+}
+""",
+                "E0712",
+            ),
+            (
+                "return_struct_second_field_escapes",
+                """struct Pair { a: []mut i64, b: []mut i64 }
+fn bad(param: []mut i64) -> Pair {
+    let mut local_arr: [i64; 2] = [1, 2]
+    return Pair { a: param.subslice_mut(0, 1), b: local_arr.as_mut_slice() }
+}
+""",
+                "E0712",
+            ),
+            (
+                "return_array_second_elem_escapes",
+                """fn bad(param: []mut i64) -> [[]mut i64; 2] {
+    let mut local_arr: [i64; 2] = [1, 2]
+    return [param.subslice_mut(0, 1), local_arr.as_mut_slice()]
+}
+""",
+                "E0712",
+            ),
+            (
+                "return_enum_payload_escapes",
+                """fn bad() -> Option[[]mut i64] {
+    let mut local_arr: [i64; 2] = [1, 2]
+    return Some(local_arr.as_mut_slice())
+}
+""",
+                "E0712",
+            ),
+            # 6. Mutable subslices derived from struct fields preserve provenance
+            (
+                "struct_field_subslice_mut_invalidated",
+                """struct Container { data: []mut i64 }
+fn bad(mut c: Container) {
+    let a = c.data.subslice_mut(0, 2)
+    c.data[0] = 9
+    a[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "struct_field_overlapping_subslice_call",
+                """struct Container { data: []mut i64 }
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(c: Container) {
+    pair(c.data.subslice_mut(0, 3), c.data.subslice_mut(2, 4))
+}
+""",
+                "E0712",
+            ),
+            (
+                "struct_field_local_subslice_escape",
+                """struct Holder { arr: [i64; 4] }
+fn bad() -> []mut i64 {
+    let mut h = Holder { arr: [1, 2, 3, 4] }
+    return h.arr.as_mut_slice().subslice_mut(0, 2)
+}
+""",
+                "E0712",
+            ),
+            # 7. User-defined function names do not bypass mutation checking
+            (
+                "user_fn_named_len_mutates_borrowed_slice",
+                """fn len(s: []mut i64) -> i64 {
+    s[0] = 99
+    return s.len()
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let r = s.as_slice()
+    let _ = len(s)
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "user_fn_named_get_mutates_borrowed_slice",
+                """fn get(s: []mut i64, i: i64) -> i64 {
+    s[0] = 99
+    return s[i]
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let r = s.as_slice()
+    let _ = get(s, 0)
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
         ]
         for name, src, expected_err in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as work:
@@ -105,6 +340,100 @@ fn main() {
                 res = self.run_kova("check", str(p), cwd=work)
                 self.assertNotEqual(res.returncode, 0, f"{name} unexpectedly succeeded:\n{res.stdout}\n{res.stderr}")
                 self.assertIn(expected_err, res.stdout + res.stderr)
+
+    def test_r1_positive_regressions(self):
+        cases = [
+            (
+                "disjoint_symbolic_and_const_subslice_calls",
+                """fn pair(a: []mut i64, b: []mut i64) {
+    if a.len() > 0 && b.len() > 0 { a[0] = b[0] }
+}
+fn ok(s: []mut i64, mid: i64, n: i64) {
+    pair(s[0..mid], s[mid..n])
+    pair(s[..mid], s[mid..])
+    pair(s[0..2], s[2..4])
+    pair(s[2..2], s[0..4])
+}
+""",
+            ),
+            (
+                "copy_from_slice_valid_slice_and_mut_slice",
+                """fn main() {
+    let dst: []mut i64 = [0, 0]
+    let ro: []i64 = [1, 2]
+    let rw: []mut i64 = [3, 4]
+    dst.copy_from_slice(ro)
+    dst.copy_from_slice(rw)
+}
+""",
+            ),
+            (
+                "borrowed_return_non_overlapping_nll",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    let r = pick(x, y)
+    r[0] = 7
+    y[0] = 8
+}
+""",
+            ),
+            (
+                "chunks_mut_scoped_then_vec_push",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    {
+        let mut it = chunks_mut(v.as_mut_slice(), 1)
+        let _ = it.next()
+    }
+    v.push(2)
+}
+""",
+            ),
+            (
+                "return_param_tuple_and_struct",
+                """struct Pair { a: []mut i64, b: []mut i64 }
+fn ok_tup(p: []mut i64) -> ([]mut i64, []mut i64) {
+    return (p.subslice_mut(0, 1), p.subslice_mut(1, 2))
+}
+fn ok_struct(p: []mut i64, q: []mut i64) -> Pair {
+    return Pair { a: p.subslice_mut(0, 1), b: q.subslice_mut(0, 1) }
+}
+""",
+            ),
+            (
+                "struct_field_disjoint_subslice_and_distinct_fields",
+                """struct Two { a: []mut i64, b: []mut i64 }
+fn pair(x: []mut i64, y: []mut i64) { x[0] = y[0] }
+fn ok(t: Two) {
+    pair(t.a.subslice_mut(0, 2), t.a.subslice_mut(2, 4))
+    pair(t.a.subslice_mut(0, 2), t.b.subslice_mut(0, 2))
+}
+""",
+            ),
+            (
+                "readonly_slice_param_and_builtin_len_while_borrowed",
+                """fn read_len(s: []i64) -> i64 { return s.len() }
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let r = s.as_slice()
+    let a = s.len()
+    let b = read_len(s)
+    let _c = r[0] + a + b
+}
+""",
+            ),
+        ]
+        for name, src in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as work:
+                p = Path(work) / f"{name}.kova"
+                p.write_text(src)
+                res = self.run_kova("check", str(p), cwd=work)
+                self.assertEqual(res.returncode, 0, f"{name} unexpectedly failed:\n{res.stdout}\n{res.stderr}")
 
     def test_llvm_noalias_and_autovectorization(self):
         src = """import std.core.{MutSlice}
