@@ -275,8 +275,8 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             let snapshot = trim(unsafe { keel_read_file(counters) })
             unsafe { keel_remove_file(counters) }
             if snapshot == "" { return Err("missing or empty benchmark counters: " + counters) }
-            let complete = bench_snapshot_complete(snapshot, opts.pmu, opts.native_alloc) catch {
-                return Err("invalid benchmark counters: " + counters)
+            let complete = bench_snapshot_complete(snapshot, opts.pmu, opts.native_alloc) catch err {
+                return Err(err + ": " + counters)
             }
             if !complete { return Err("incomplete counter snapshot: missing required section") }
             data = bench_counters(data, snapshot, opts.native_alloc, "") catch err {
@@ -346,13 +346,18 @@ fn bench_pmu_complete(value: String) -> Result[bool, JsonDecodeErr] {
     return Ok(status == "unavailable" || (status == "ok" && has_instructions))
 }
 
-fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, JsonDecodeErr] {
+fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
     let cursor = JsonCursor.new(value)
-    cursor.expect_object_start()?
+    cursor.expect_object_start() catch { return Err(invalid) }
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
     let mut calls = false
     let mut bytes = false
-    while let Some(key) = cursor.next_object_field()? {
-        let count = parse_i64(cursor.read_raw_value()?) ?? { return Ok(false) }
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        if !seen.insert(key) { return Err("duplicate logical counter field: " + key) }
+        let raw = cursor.read_raw_value() catch { return Err(invalid) }
+        let count = parse_i64(raw) ?? { return Ok(false) }
         if count < 0 && !ends_with(key, "_final") { return Ok(false) }
         if key == "native_alloc_calls" { calls = true }
         if key == "native_alloc_bytes" { bytes = true }
@@ -360,20 +365,21 @@ fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, Jso
     return Ok(!native_alloc || (calls && bytes))
 }
 
-fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bool) -> Result[bool, JsonDecodeErr] {
+fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
     let cursor = JsonCursor.new(snapshot)
-    cursor.expect_object_start()?
+    cursor.expect_object_start() catch { return Err(invalid) }
     let mut logical = false
     let mut pmu = false
-    while let Some(key) = cursor.next_object_field()? {
-        let value = cursor.read_raw_value()?
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        let value = cursor.read_raw_value() catch { return Err(invalid) }
         if key == "logical_counters" {
             if !starts_with(value, "{") || !bench_logical_complete(value, native_alloc)? { return Ok(false) }
             logical = true
         }
-        if require_pmu && key == "pmu" { pmu = bench_pmu_complete(value)? }
+        if require_pmu && key == "pmu" { pmu = bench_pmu_complete(value) catch { return Err(invalid) } }
     }
-    cursor.expect_eof()?
+    cursor.expect_eof() catch { return Err(invalid) }
     return Ok(logical && (!require_pmu || pmu))
 }
 

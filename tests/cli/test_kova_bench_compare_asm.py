@@ -235,6 +235,9 @@ fn main() -> i64 {
         self.assertIn(multi["pmu"]["status"], ("ok", "unavailable", "incomplete"))
 
     def write_counter_fixture(self, first, last):
+        def encode(snapshot):
+            return json.dumps(snapshot if isinstance(snapshot, str) else json.dumps(snapshot))
+
         marker = self.root / "ran"
         marker.unlink(missing_ok=True)
         self.main.write_text(f"""package workload
@@ -248,9 +251,9 @@ fn main() -> i64 {{
     let previous = read_to_string(marker) catch {{ "" }}
     write_string(marker, "ran") catch {{ return 1 }}
     let snapshot = if previous == "" {{
-        {json.dumps(json.dumps(first))}
+        {encode(first)}
     }} else {{
-        {json.dumps(json.dumps(last))}
+        {encode(last)}
     }}
     write_string(path, snapshot) catch {{ return 1 }}
     // Skip the runtime exit hook that would overwrite the fixture.
@@ -258,6 +261,21 @@ fn main() -> i64 {{
     return 1
 }}
 """)
+
+    def assert_duplicate_counter_rejected(self, snapshot, message, *args):
+        self.write_counter_fixture(snapshot, snapshot)
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0", "--json", *args],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
+
+    def test_duplicate_logical_counter(self):
+        self.assert_duplicate_counter_rejected(
+            '{"logical_counters":{"heap_alloc_total":10,"heap_alloc_total":17}}',
+            "duplicate logical counter field: heap_alloc_total",
+        )
 
     def test_missing_counter_section_on_second_run(self):
         first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}}
