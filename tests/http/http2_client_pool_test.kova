@@ -1,0 +1,123 @@
+package tests.http.http2_client_pool_test
+
+import std.bytes.{Bytes}
+import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, backend_name, encode_h2_header_block, decode_h2_header_block}
+import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
+import std.net.{TcpListener, TcpStream}
+
+fn exercise_h2() -> Result[void, H2Err] {
+    let request = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":scheme", value: "http" },
+        H2Header { name: ":authority", value: "example.test" },
+        H2Header { name: ":path", value: "/" },
+        H2Header { name: "x-empty", value: "" },
+    ]
+    let block = encode_h2_header_block(request[..])?
+    let decoded = decode_h2_header_block(block)?
+    assert(decoded.len() == 5)
+    assert(decoded.as_slice()[3].value == "/")
+    let truncated = Bytes.from_slice(block.as_slice()[..block.len() - 1])
+    assert(!decode_h2_header_block(truncated).is_ok())
+    let protocols = h2_alpn()?; assert(protocols.len() == 3)
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut client = H2ClientConn.new(config)?
+    let mut server = H2ServerConn.new(config)?
+    let a = client.submit_request(request[..], true)?
+    let b = client.submit_request(request[..], true)?
+    assert(a != b)
+    while true {
+        let data = client.drain_bytes(7)?
+        if data.is_empty() { break }
+        assert(server.feed_bytes(data.as_slice())? == data.len())
+    }
+    let mut count = 0
+    while count < 2 {
+        let event = server.poll_events()?
+        match event.kind {
+            H2EventKind.Headers => {
+                if event.payload.is_empty() {
+                    assert(event.detail == 1)
+                    count += 1
+                }
+            },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    let response = [H2Header { name: ":status", value: "200" }]
+    server.submit_response(b, response[..], true)?
+    server.submit_response(a, response[..], false)?
+    let mut sent = false
+    while true {
+        let data = server.drain_bytes(1024)?
+        if data.is_empty() {
+            if sent { break }
+            let body = Bytes.from_str("body") catch { return Err(H2Err.System) }
+            server.submit_data(a, body.as_slice(), true)?
+            sent = true
+        } else { assert(client.feed_bytes(data.as_slice())? == data.len()) }
+    }
+    let mut closed = 0
+    let mut got_body = false
+    while closed < 2 {
+        let event = client.poll_events()?
+        match event.kind {
+            H2EventKind.StreamClose => { assert(event.detail == 0); closed += 1 },
+            H2EventKind.Headers => {},
+            H2EventKind.Data => {
+                if !event.payload.is_empty() {
+                    assert(event.stream_id == a)
+                    assert((event.payload.to_str() catch { return Err(H2Err.Invalid) }) == "body")
+                    got_body = true
+                }
+            },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    assert(got_body)
+    return Ok(void)
+}
+
+@test("H2 fragmented headers, multiplexed responses and DATA")
+fn multiplex() -> void {
+    match exercise_h2() {
+        Ok(_) => {},
+        Err(H2Err.Unavailable) => assert(backend_name() == "none"),
+        Err(_) => assert(false),
+    }
+}
+
+fn drive_loopback() -> Result[void, H2Err] {
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut client = H2ClientConn.new(config)?
+    let mut server = H2ServerConn.new(config)?
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let mut tx = H2Transport.h2c(socket)
+    let peer = listener.accept() catch { return Err(H2Err.System) }
+    let mut rx = H2Transport.h2c(peer)
+    let request = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":scheme", value: "http" },
+        H2Header { name: ":authority", value: "localhost" },
+        H2Header { name: ":path", value: "/" },
+    ]
+    let id = client.submit_request(request[..], true)?
+    assert(client.pump_io(mut tx)?)
+    while true {
+        let event = server.poll_events()?
+        match event.kind {
+            H2EventKind.Headers => { assert(event.stream_id == id); break },
+            H2EventKind.WantRead => { assert(server.pump_io(mut rx)?) },
+            H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    return Ok(void)
+}
+
+@test("h2c prior knowledge over loopback")
+fn h2c() -> void {
+    if backend_name() != "none" { assert(drive_loopback().is_ok()) }
+}
