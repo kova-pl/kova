@@ -2117,12 +2117,14 @@ fn ct_place(c: CtFrame, e: HirExpr) -> Result[i64, String] {
     }
     if e.kind != HIR_EXPR_INDEX && e.kind != HIR_EXPR_FIELD { return Err("invalid const assignment target") }
     let base = ct_expr(c, e.data0)?
+    if c.cells.index_get(1) != 0 { return Ok(0) }
     let t = c.hir.exprs.index_get(hir_i64(e.data0)).type_id
     let row = c.hir.pool.type_row(t)
     let n = ct_count(c, t)
     let mut idx = hir_i64(e.data2)
     if e.kind == HIR_EXPR_INDEX {
         idx = ct_expr(c, e.data1)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
     } else if row.kind == HIR_TY_STRUCT && n >= 0 {
         let td = c.hir.types.index_get(hir_i64(row.def_id))
         idx = 0
@@ -2137,6 +2139,7 @@ fn ct_place(c: CtFrame, e: HirExpr) -> Result[i64, String] {
 fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
     if ct_conversion(c.hir, e) {
         let arg = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(e.data1)))?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         return Ok(ct_cast(c, e.type_id, arg))
     }
     if hir_i64(e.data0) >= c.hir.funcs.len() { return Err("non-const call in const evaluation") }
@@ -2179,6 +2182,7 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         let p = next.hir.params.index_get(hir_i64(f.param_start) + i)
         if p.is_mut { return Err("const fn cannot have mutable parameters") }
         let arg = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(e.data1) + i))?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         let v = ct_copy(next, p.type_id, arg)?
         let slot = next.base + hir_i64(p.local_id)
         if slot < start || slot >= start + hir_i64(body.local_len) { return Err("invalid const parameter") }
@@ -2231,21 +2235,25 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
     }
     if k == HIR_EXPR_LOCAL || k == HIR_EXPR_FIELD || k == HIR_EXPR_INDEX {
         let slot = ct_place(c, e)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         return Ok(c.cells.index_get(slot))
     }
     if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL { return ct_call(c, e) }
     if k == HIR_EXPR_BLOCK { return ct_block(c, e.data0) }
     if k == HIR_EXPR_IF {
         let cond = ct_expr(c, e.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         if cond != 0 { return ct_block(c, e.data1) }
         return ct_expr(c, e.data2)
     }
     if k == HIR_EXPR_CAST {
         let v = ct_expr(c, e.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         return Ok(ct_cast(c, e.type_id, v))
     }
     if k == HIR_EXPR_UNARY || k == HIR_EXPR_BINARY {
         let a = ct_expr(c, e.data1)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         let op = hir_i64(e.data0)
         if k == HIR_EXPR_UNARY {
             if op == TOK_MINUS { return ct_binary(c, e.type_id, op, 0, a) }
@@ -2256,6 +2264,7 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
         }
         if (op == TOK_ANDAND && a == 0) || (op == TOK_OROR && a != 0) { return Ok(a) }
         let b = ct_expr(c, e.data2)?
+        if c.cells.index_get(1) != 0 { return Ok(0) }
         return ct_binary(c, c.hir.exprs.index_get(hir_i64(e.data1)).type_id, op, a, b)
     }
     if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT {
@@ -2266,10 +2275,16 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
         let dst = ct_alloc(c, n)?
         let repeat = (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0
         let mut v: i64 = 0
-        if repeat { v = ct_expr(c, e.data2)? }
+        if repeat {
+            v = ct_expr(c, e.data2)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
+        }
         let mut cells = c.cells
         for i in 0..n {
-            if !repeat { v = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(start) + i))? }
+            if !repeat {
+                v = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(start) + i))?
+                if c.cells.index_get(1) != 0 { return Ok(0) }
+            }
             let item = ct_copy(c, ct_member(c, e.type_id, i), v)?
             cells.index_set(dst + i, item)
         }
@@ -2287,7 +2302,9 @@ fn ct_loop(c: CtFrame, s: HirStmt) -> Result[void, String] {
     if range {
         if s.data2 == HIR_NONE { return Err("const for requires a range") }
         let first = ct_expr(c, s.data0)?
+        if c.cells.index_get(1) != 0 { return Ok(void) }
         let last = ct_expr(c, s.data2)?
+        if c.cells.index_get(1) != 0 { return Ok(void) }
         i = ct_cast(c, s.type_id, first)
         end = ct_cast(c, s.type_id, last)
     }
@@ -2299,6 +2316,7 @@ fn ct_loop(c: CtFrame, s: HirStmt) -> Result[void, String] {
             if s.data3 != HIR_NONE { cells.index_set(c.base + hir_i64(s.data3), i) }
         } else {
             let cond = ct_expr(c, s.data0)?
+            if c.cells.index_get(1) != 0 { return Ok(void) }
             if cond == 0 { break }
         }
         let _ = ct_block(c, s.data1)?
@@ -2343,6 +2361,7 @@ fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
         let s = c.hir.stmts.index_get(hir_i64(sid))
         if s.kind == HIR_STMT_LET {
             let v = ct_expr(c, s.data1)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
             if s.data2 != HIR_NONE {
                 let value = ct_copy(c, s.type_id, v)?
                 cells.index_set(c.base + hir_i64(s.data2), value)
@@ -2352,7 +2371,9 @@ fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
         } else if s.kind == HIR_STMT_ASSIGN {
             let lhs = c.hir.exprs.index_get(hir_i64(s.data1))
             let slot = ct_place(c, lhs)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
             let mut v = ct_expr(c, s.data2)?
+            if c.cells.index_get(1) != 0 { return Ok(0) }
             if hir_i64(s.data0) != TOK_EQ {
                 v = ct_binary(c, lhs.type_id, hir_i64(s.data0), cells.index_get(slot), v)?
             }
@@ -2363,7 +2384,8 @@ fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
         } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_BREAK || s.kind == HIR_STMT_CONTINUE {
             if s.kind == HIR_STMT_RETURN {
                 let v = ct_expr(c, s.data0)?
-                if cells.index_get(1) == 0 { cells.index_set(2, v) }
+                if c.cells.index_get(1) != 0 { return Ok(0) }
+                cells.index_set(2, v)
             }
             cells.index_set(1, builtin.to[i64](s.kind))
         } else if s.kind == HIR_STMT_WHILE || s.kind == HIR_STMT_FOR {
