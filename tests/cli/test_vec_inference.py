@@ -20,6 +20,24 @@ class VecInferenceTests(unittest.TestCase):
                      KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std")),
         )
 
+    def test_inferred_element_types(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "inferred"
+            result = self.build(ROOT / "tests/fixtures/vec_inferred.kova", binary)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            subprocess.run([binary], check=True, timeout=30)
+
+    def test_missing_or_conflicting_constraints(self):
+        for body, message in (("v.len()", "cannot infer type arguments"),
+                              ('v.push(1)\n    v.push("text")', "argument 1 of method `push`")):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                source = Path(directory) / "invalid.kova"
+                source.write_text("import std.collections\nfn main() {\n"
+                                  "    let mut v = Vec.new()\n    " + body + "\n}\n")
+                result = self.build(source, Path(directory) / "invalid")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+
     def test_missing_method_diagnosed_before_lowering(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "missing.kova"
