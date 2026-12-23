@@ -6,6 +6,8 @@ package std.testing
 
 import std.time.{Duration}
 import std.collections.{Vec}
+import std.fs.mem.{MemFs}
+import std.mem.{ArenaMgr, ByteSize}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{env_get}
 import std.rand.{Rng}
@@ -91,6 +93,25 @@ impl TestDomain {
     pub fn stop_tracking(self) -> void {
         unsafe { keel_std_test_domain_stop_tracking() }
     }
+}
+
+/// Run a test with fresh in-memory files and a zero-based manual clock.
+/// The callback owns the MemFs and borrows the clock. Finish timers before
+/// returning. Scoped scratch allocations have a 1 MiB arena for this call.
+@callback_sync(body)
+@effects_of(body)
+pub fn with_deterministic(seed: u64, body: fn(MemFs, ManualClock) -> void) -> void {
+    let domain = TestDomain.new(seed)
+    defer domain.destroy()
+    let clock = domain.clock()
+    defer clock.destroy()
+    let fs = MemFs.new(1) catch { assert_msg(false, "could not create MemFs") return }
+    let scratch = ArenaMgr.new(ByteSize.b(1048576))
+    defer scratch.destroy()
+    with (mem: scratch) {
+        body(move fs, clock)
+    }
+    assert_msg(domain.audit(), "deterministic test left resources pending")
 }
 
 // A single-driver clock. A clock borrowed from TestDomain lives with its domain.

@@ -117,3 +117,21 @@ fn schedule_test() -> void {
             rejected = self.cli("test", self.source, "--replay", invalid)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertNotIn("[replay]", rejected.stderr)
+
+    def test_deterministic_scope_audits_pending_timers(self):
+        self.source.write_text("""
+import std.fs.mem.{MemFs}
+import std.testing.{ManualClock, with_deterministic}
+import std.time.{Duration}
+
+fn pending(move fs: MemFs, clock: ManualClock) -> void {
+    fs.close()
+    assert(clock.schedule_timer(Duration.from_ns(1)).is_some())
+}
+
+@test("unfinished timer")
+fn unfinished() -> void { with_deterministic(7, pending) }
+""")
+        run = self.cli("test", self.source)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("deterministic test left resources pending", run.stderr)
