@@ -522,7 +522,23 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     // A contextual .Variant(value) is a constructor, not an indirect call.
     if callee_ast.kind == AST_EXPR_INFERRED_VARIANT && expected != HIR_NONE &&
        hir.pool.type_row(expected).kind == HIR_TY_ENUM {
-        let variant = hir.pool.intern_sym(arena.str_at(callee_ast.data0))
+        let vname = arena.str_at(callee_ast.data0)
+        let variant = hir.pool.intern_sym(vname)
+        let owner_def = hir_base_type_def_id(hir, expected)
+        if owner_def != HIR_NONE && hir_i64(owner_def) < hir.types.len() {
+            if let Some(vd) = hir_find_variant_on_def(hir, owner_def, vname) {
+                if hir_i64(vd.payload_len) != a_len {
+                    hir.diags.error("E0202", node.span,
+                        "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                        " argument(s), found " + i64_text(a_len))
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                }
+            } else {
+                let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(owner_def)).name_sym)
+                hir.diags.error("E0201", node.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+            }
+        }
         let mut payload = HIR_NONE
         if a_len == 1 {
             let (arg, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
@@ -532,7 +548,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         } else if a_len > 1 {
             return check_multi_enum_ctor(arena, stream_opt, hir, ctx, st, node, expected, variant)
         }
-        return (hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, expected, node.span, variant, payload, 1, 0), st)
+        return (hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, expected, node.span, variant, payload, hir_u32(a_len), 0), st)
     }
 
     // 0. Check namespace builtins (`builtin.to[T](x)`, `builtin.addr(p)`, `ptr.from_addr[T](a)`, `ptr.null[T]()`, `meta.type_name[T]()`, `meta.field_count[T]()`)
@@ -654,7 +670,23 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             // Check enum variant constructor with payload (`Mode.Safe(42)`)
             let owner_def_id = hir_base_type_def_id(hir, static_owner_tid)
-            if method_fid == HIR_NONE && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
+            let is_deferred_generic_json = owner_def_id != HIR_NONE &&
+                hir.types.index_get(hir_i64(owner_def_id)).type_param_len > 0 &&
+                hir.attributes.contains(hir_attr_prefix(hir, hir.types.index_get(hir_i64(owner_def_id)), "") + "=json_derive") &&
+                (str_eq(mname, "from_json") || str_eq(mname, "from_json_typed") || str_eq(mname, "decode_json"))
+            if method_fid == HIR_NONE && !is_deferred_generic_json && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
+                if let Some(vd) = hir_find_variant_on_def(hir, owner_def_id, mname) {
+                    if hir_i64(vd.payload_len) != a_len {
+                        hir.diags.error("E0202", node.span,
+                            "enum variant `" + mname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                            " argument(s), found " + i64_text(a_len))
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
+                } else {
+                    let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(owner_def_id)).name_sym)
+                    hir.diags.error("E0201", node.span, "unknown enum variant `" + mname + "` on enum `" + ename + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                }
                 let mut cur_st = st
                 if a_len > 1 {
                     return check_multi_enum_ctor(arena, stream_opt, hir, ctx, st, node, static_inst_tid, hir.pool.intern_sym(mname))
