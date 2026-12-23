@@ -389,7 +389,7 @@ pub fn hir_check_pending_ctors(hir: TypedHir, st: FnCheckState) {
     }
 }
 
-pub fn hir_bind_receiver(hir: TypedHir, st: FnCheckState, tid: TypeId, arg: TypeId) -> TypeId {
+pub fn hir_bind_receiver(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState, tid: TypeId, arg: TypeId) -> TypeId {
     let variable = hir_receiver_variable(hir, tid)
     if variable == HIR_NONE || arg == HIR_NONE || hir.pool.is_error_or_unknown(arg) { return tid }
     for i in 0..st.pending_ctors.len() {
@@ -438,8 +438,25 @@ pub fn hir_bind_receiver(hir: TypedHir, st: FnCheckState, tid: TypeId, arg: Type
         for j in pending.site_start..hir.mono_sites.len() {
             let site = hir.mono_sites.index_get(j)
             let start = hir_i64(site.targ_start)
-            if site.targ_len == 1 && extra.index_get(start) == variable {
-                extra.index_set(start, arg)
+            let bound_args = DomainVec[u32].with_capacity(hir_i64(site.targ_len))
+            defer bound_args.destroy()
+            let mut changed = false
+            for k in 0..hir_i64(site.targ_len) {
+                let old = extra.index_get(start + k)
+                let ty = hir_subst_type(hir, old, args, variable)
+                bound_args.push(ty)
+                if old != ty { changed = true }
+            }
+            if !changed { continue }
+            // Keep failed sites unresolved so the mono worklist cannot enqueue them.
+            let callee = hir.funcs.index_get(hir_i64(site.generic_fn_id))
+            let span = exprs.index_get(hir_i64(site.expr_id)).span
+            if !check_call_trait_bounds(hir, ctx, site.caller_fn_id, site.generic_fn_id,
+                                        hir.pool.sym_text(callee.name_sym), bound_args, span) {
+                continue
+            }
+            for k in 0..bound_args.len() {
+                extra.index_set(start + k, bound_args.index_get(k))
             }
         }
         return resolved

@@ -39,6 +39,29 @@ class VecInferenceTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stdout + result.stderr)
 
+    def test_deferred_trait_bounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "bounds.kova"
+            source.write_text("""trait Step { fn step(self) -> i64 }
+struct Missing {}
+struct Holder[T] { count: i64 }
+impl[T: Step] Holder[T] {
+    fn new() -> Holder[T] { return Holder[T] { count: 0 } }
+    fn size(self) -> i64 { return self.count }
+}
+fn consume(value: Holder[Missing]) {}
+fn main() {
+    let value = Holder.new()
+    let count = value.size()
+    consume(value)
+}
+""")
+            result = self.build(source, Path(directory) / "bounds")
+            self.assertNotEqual(result.returncode, 0)
+            diagnostics = result.stdout + result.stderr
+            for name in ("new", "size"):
+                self.assertRegex(diagnostics, rf"E0210.*Missing.*Step.*`{name}`")
+
     def test_missing_method_diagnosed_before_lowering(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "missing.kova"
