@@ -38,6 +38,19 @@ python3 benchmarks/run_all_suites.py --suites cross_lang,b7_json_string_cow
 python3 benchmarks/run_all_suites.py --kova /path/to/kova --rounds 3
 ```
 
+The B11 freestanding comparison is an additional smoke gate. It builds
+`wasm32-unknown-unknown` Kova and Rust artifacts, checks that they have no host
+imports, records deterministic stdout digests, and executes them in ABBA order.
+The default result requires at least six paired runs. Fewer pairs are recorded
+as `Inconclusive`. Gzip sizes are checked against the 71–96 KiB Kova and
+52–70 KiB Rust ratchet windows.
+
+```sh
+python3 benchmarks/b11_wasm_runtime/run_freestanding.py \
+  --kova /path/to/kova --pairs 6 --out /tmp/b11-freestanding.json
+python3 benchmarks/b11_wasm_runtime/size_ratchet.py /tmp/b11-freestanding.json
+```
+
 The orchestrator never runs suites concurrently. It prints each suite's command,
 wall time, and exit status, continues through the selected list, and exits
 non-zero if any suite fails. `--list` always exits zero and reports whether each
