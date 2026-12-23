@@ -2,6 +2,7 @@
 package std.derive
 
 import std.collections.{Vec}
+import std.meta
 
 pub enum Ordering {
     Less,
@@ -29,3 +30,81 @@ pub trait Codec {
     fn encode_bytes(self) -> Vec[u8]
     fn decode_bytes(raw: []u8) -> Result[Self, String]
 }
+
+
+@annotation(targets: [.fn])
+pub struct comptime_derive {}
+// Reflect a single field so the same predicates work for top-level values.
+struct TypeOf[T] { value: T }
+
+fn compare_bytes(a: []u8, b: []u8) -> Ordering {
+    for i in 0..a.len() {
+        if i == b.len() { return Ordering.Greater }
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    return ordering_from_i64(a.len(), b.len())
+}
+
+@comptime_derive
+pub fn derive_eq[T](a: T, b: T) -> bool {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_vec {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !derive_eq(a[i], b[i]) { return false }
+            }
+        } else comptime if k.type_name == "Bytes" {
+            return compare_bytes(a.as_slice(), b.as_slice()) == Ordering.Equal
+        } else comptime if k.is_optional {
+            if let Some(x) = a {
+                if let Some(y) = b { return derive_eq(x, y) }
+                return false
+            }
+            return b.is_none()
+        } else comptime if k.is_struct {
+            comptime for f in meta.fields[T]() {
+                if !derive_eq[f.Type](f.get(a), f.get(b)) { return false }
+            }
+        } else {
+            return a == b
+        }
+    }
+    return true
+}
+
+@comptime_derive
+pub fn derive_ord[T](a: T, b: T) -> Ordering {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_vec {
+            for i in 0..a.len() {
+                if i == b.len() { return Ordering.Greater }
+                let order = derive_ord(a[i], b[i])
+                if order != Ordering.Equal { return order }
+            }
+            return ordering_from_i64(a.len(), b.len())
+        } else comptime if k.type_name == "Bytes" {
+            return compare_bytes(a.as_slice(), b.as_slice())
+        } else comptime if k.is_string {
+            return compare_bytes(a.as_bytes(), b.as_bytes())
+        } else comptime if k.is_optional {
+            if let Some(x) = a {
+                if let Some(y) = b { return derive_ord(x, y) }
+                return Ordering.Greater
+            }
+            if b.is_some() { return Ordering.Less }
+        } else comptime if k.is_struct {
+            comptime for f in meta.fields[T]() {
+                let order = derive_ord[f.Type](f.get(a), f.get(b))
+                if order != Ordering.Equal { return order }
+            }
+        } else comptime if k.is_bool {
+            if a != b { return if a { Ordering.Greater } else { Ordering.Less } }
+        } else {
+            if a < b { return Ordering.Less }
+            if a > b { return Ordering.Greater }
+        }
+    }
+    return Ordering.Equal
+}
+
