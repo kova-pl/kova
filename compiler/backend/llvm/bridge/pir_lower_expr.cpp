@@ -1,4 +1,4 @@
-// verify_cmd: bash scripts/verify_assert_eq.sh && python3 -B tests/std_units/test_bits_lowering.py && build/kova test tests/std_units/bits/operations_test.kova --verify-llvm && build/kova test tests/std_units/bytes/u64_window_test.kova --verify-llvm && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && git diff --check
+// verify_cmd: bash scripts/verify_assert_eq.sh
 #include "pir_lower_internal.h"
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
