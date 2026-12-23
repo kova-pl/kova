@@ -1,6 +1,5 @@
-// verify_cmd: cmake --build build --target kova_llvm_bridge && python3 -B tests/std_units/test_bits_lowering.py && build/kova test tests/std_units/bits/operations_test.kova --verify-llvm && build/kova test tests/std_units/bytes/u64_window_test.kova --verify-llvm && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && git diff --check && KOVA_NO_CACHE=1 ./build/kova run tests/kov_1796_indirect_fnptr_abi_test.kova
+// verify_cmd: export KOVA_BIN="$PWD/build/kova" KEEL_SOURCE_ROOT="$PWD" KOVA_RT_LIB="$PWD/build/libkeel_rt.a" KOVA_LLVM_BRIDGE_PATH="$PWD/build/libkova_llvm_bridge.dylib" KOVA_NO_CACHE=1 && cmake --build build --target kova_llvm_bridge keel_rt && "$KOVA_BIN" run tests/kov_1796_indirect_fnptr_abi_test.kova && "$KOVA_BIN" run tests/std_units/task/test_local_named_slots.kova && "$KOVA_BIN" run tests/std_units/task/test_local_named_slots.kova --release && uv run --no-project --with pytest python -B -m pytest -q tests/cli/test_assert_eq_diagnostics.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -B tests/std_units/test_bits_lowering.py && build/kova test tests/std_units/bits/operations_test.kova --verify-llvm && build/kova test tests/std_units/bytes/u64_window_test.kova --verify-llvm && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && git diff --check
 #include "pir_lower_internal.h"
-
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -1076,8 +1075,8 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             llvm::Value* v = av.v;
             if (types_.is_text(av.type_id) &&
                 (name == "println" || name == "keel_println" || name == "eprintln" ||
-                 name == "keel_eprintln" || name == "print_str" ||
-                 name == "keel_print_str" || name == "trap" || name == "keel_trap")) {
+                 name == "keel_eprintln" || name == "print_str" || name == "keel_print_str" ||
+                 name == "trap" || name == "keel_trap" || starts_with(name, "keel_assert_eq"))) {
                 if (!emit_string_as_cstr(fctx, av, v, err)) return false;
             }
             args.push_back(v);
