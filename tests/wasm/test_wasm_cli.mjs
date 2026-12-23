@@ -16,11 +16,11 @@ const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
-  "layered-2": ["externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
+  "layered-2": ["suppliedManifest", "externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedEagerImports", "selectiveImportedType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
-  "layered", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
+  "layered", "suppliedManifest", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
   "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker", "engineTrappedWaker",
   "layeredBuffer", "layeredCrypto",
   "projectSourceNamespace", "incompleteModularRuntime",
@@ -507,6 +507,58 @@ async function layered(compiler, work, t) {
   }
   t.diagnostic(`private edit changed 1 of ${Object.keys(edited.modules).length} chunks, cross-project CAS reused 3 L1 chunks`)
   assert.ok(totalGzip <= budget, sizeReport)
+}
+
+async function suppliedManifest(compiler, work) {
+  const app = join(work, "manifest-app")
+  await cp(join(fixtures, "layered"), app, {recursive: true})
+  const args = [`--target=${browserTarget}`, "--wasm-chunks=layered"]
+  const local = join(work, "local-base")
+  build(compiler, app, local, work, args)
+  const bundle = await readBundle(local)
+  const packages = {}
+  const baseURL = "https://static.example/base"
+  for (const name of ["keel_rt_core", "std_core", "std.json"]) {
+    const id = logicalId(bundle, name)
+    const {file, sha256, bytes} = bundle.modules[id]
+    assert.ok(file.endsWith(`.${sha256.slice(0, 16)}.wasm`))
+    packages[name] = {
+      logical_id: name === "std.json" ? "keel:std.json@pinned" : id,
+      url: file, sha256, preload: bundle.map.preload[id],
+      integrity: "sha256-" + createHash("sha256").update(bytes).digest("base64"),
+    }
+  }
+  const manifest = join(work, "supplied.json")
+  await writeFile(manifest, JSON.stringify({
+    schema: "keel.wasm-static-manifest.v1", target: browserTarget, base_url: baseURL, packages,
+  }))
+  const out = join(work, "external-output")
+  args.push(`--wasm-static-manifest=${manifest}`)
+  const log = build(compiler, app, out, work, args, {
+    KEEL_DEBUG_WASM_CACHE: "1", KEEL_GLOBAL_CACHE_DIR: join(work, "external-cas"),
+  })
+  assert.doesNotMatch(log, /\[wasm-cache\] (?:hit|miss) (?:keel_rt_core|std_core|std\.json)\n/)
+  const map = JSON.parse(await readFile(join(out, "importmap.json")))
+  const files = Object.values(map.imports).filter(file => !file.startsWith(baseURL))
+  assert.deepEqual((await readdir(out)).sort(), [...files, "importmap.json"].sort())
+  for (const pack of Object.values(packages)) {
+    assert.equal(map.imports[pack.logical_id], `${baseURL}/${pack.url}`)
+    assert.equal(map.integrity[pack.logical_id], pack.integrity)
+  }
+  const {createLoader} = await import(pathToFileURL(join(local, "keel-loader.mjs")).href)
+  const loader = await createLoader(map, {
+    async fetch(url, {integrity}) {
+      const external = url.startsWith(baseURL)
+      const bytes = external ? bundle.files[basename(url)] : await readFile(join(out, url))
+      assert.equal(integrity, external ? "sha256-" + createHash("sha256").update(bytes).digest("base64") : undefined)
+      return new Response(bytes, {headers: {"Content-Type": "application/wasm"}})
+    },
+  })
+  assert.equal(await loader.run(), 42n)
+  const mirror = "https://mirror.example/"
+  const check = JSON.parse(cli(compiler, ["check", app, ...args, `--wasm-base-url=${mirror}`], work).stdout)
+  assert.deepEqual(check.integrity, map.integrity)
+  for (const pack of Object.values(packages)) assert.equal(check.imports[pack.logical_id], mirror + pack.url)
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -1322,6 +1374,7 @@ const LAYERED_SCENARIO_GROUPS = {
   layered: {
     run: (compiler, work, t, stage1) => layered(compiler, work, t),
   },
+  suppliedManifest: {run: suppliedManifest},
   externalBase: {
     run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
     title: "immutable base across live application revisions",
