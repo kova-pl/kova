@@ -24,6 +24,8 @@
 
 namespace keel::pir {
 
+void apply_kpgo(llvm::Module& module);
+
 struct PirLowerConfig {
     uint32_t opt_level = 0;
     uint32_t flags = 0;

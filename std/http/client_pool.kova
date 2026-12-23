@@ -1,0 +1,407 @@
+//! Per-origin HTTP/1.1 keep-alive pool and failure policies.
+package std.http
+
+import std.time.{Instant, Duration}
+import std.io.{Reactor}
+import std.sync.{Mutex, LockSlot}
+import std.collections.{Vec}
+import std.tls.{TlsClientConfig}
+import std.text.{to_lower}
+import std.sync.atomic.owners.{LockRefs}
+import types
+import client
+import wire
+
+fn pool_now_ms() -> i64 {
+    return Instant.now().as_ns() / 1000000
+}
+
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Serialize access to a breaker. Only one caller may probe after cooldown.
+pub struct CircuitBreaker {
+    pub state: CircuitState,
+    threshold: i64,
+    cooldown_ms: i64,
+    failures: i64,
+    opened_ms: i64,
+}
+
+impl CircuitBreaker {
+    pub fn new(threshold: i64, cooldown_ms: i64) -> CircuitBreaker {
+        return CircuitBreaker { state: CircuitState.Closed, threshold: threshold,
+            cooldown_ms: cooldown_ms, failures: 0, opened_ms: 0 }
+    }
+
+    pub fn allow_request(mut self) -> bool {
+        if self.state == CircuitState.Closed { return true }
+        if self.state == CircuitState.HalfOpen || pool_now_ms() - self.opened_ms < self.cooldown_ms {
+            return false
+        }
+        self.state = CircuitState.HalfOpen
+        return true
+    }
+
+    pub fn record_success(mut self) -> void {
+        self.failures = 0
+        self.state = CircuitState.Closed
+    }
+
+    pub fn record_failure(mut self) -> void {
+        self.failures += 1
+        self.opened_ms = pool_now_ms()
+        if self.state == CircuitState.HalfOpen || self.failures >= self.threshold {
+            self.state = CircuitState.Open
+        }
+    }
+}
+
+pub struct RetryPolicy {
+    pub max_retries: i64,
+    pub initial_delay_ms: i64,
+    pub max_delay_ms: i64,
+}
+
+impl RetryPolicy {
+    pub fn defaults() -> RetryPolicy {
+        return RetryPolicy { max_retries: 1, initial_delay_ms: 25, max_delay_ms: 1000 }
+    }
+
+    /// Only retry safe reads. A failed write may have reached the peer.
+    pub fn should_retry(self, method: HttpMethod, retries: i64, error: HttpErr) -> bool {
+        if retries < 0 || retries >= self.max_retries { return false }
+        if method != HttpMethod.Get && method != HttpMethod.Head { return false }
+        return match error {
+            HttpErr.Network(_) => true,
+            HttpErr.Timeout => true,
+            HttpErr.Incomplete => true,
+            _ => false,
+        }
+    }
+
+    pub fn delay_ms(self, retries: i64) -> i64 {
+        let mut delay = self.initial_delay_ms
+        if delay <= 0 || self.max_delay_ms <= 0 { return 0 }
+        let mut i = 0
+        while i < retries && delay < self.max_delay_ms {
+            if delay > self.max_delay_ms / 2 { return self.max_delay_ms }
+            delay *= 2
+            i += 1
+        }
+        return if delay > self.max_delay_ms { self.max_delay_ms } else { delay }
+    }
+
+    fn pause(self, retries: i64) -> Result[void, HttpErr] {
+        let delay = self.delay_ms(retries)
+        if delay > 0 {
+            let reactor = Reactor.new()
+            defer reactor.destroy()
+            reactor.sleep(Duration.from_millis(delay)) catch { return Err(HttpErr.Canceled) }
+        }
+        return Ok(void)
+    }
+}
+
+pub struct PoolConfig {
+    pub idle_timeout_ms: i64,
+    pub max_idle_per_host: i64,
+    pub max_conns_per_host: i64,
+    pub failure_threshold: i64,
+    pub cooldown_ms: i64,
+    pub retry: RetryPolicy,
+    /// Per-request wire deadlines, independent of idle pool eviction.
+    pub timeouts: HttpTimeouts,
+}
+
+impl PoolConfig {
+    pub fn defaults() -> PoolConfig {
+        return PoolConfig { idle_timeout_ms: 30000, max_idle_per_host: 4, max_conns_per_host: 16,
+            failure_threshold: 5, cooldown_ms: 30000, retry: RetryPolicy.defaults(),
+            timeouts: HttpTimeouts { read_header_ns: 30000000000, idle_ns: 30000000000 } }
+    }
+}
+
+pub enum PoolErr {
+    AtCapacity,
+    CircuitOpen,
+    Http(HttpErr),
+}
+
+pub struct PoolStats {
+    pub active: i64,
+    pub idle: i64,
+    pub opened: i64,
+    pub reused: i64,
+    pub evicted: i64,
+}
+
+@unique
+struct IdleConn {
+    conn: HttpClientConn,
+    idle_since: i64,
+}
+
+impl Drop for IdleConn {
+    fn drop(move self) -> void {
+        let IdleConn { conn: move conn, .. } = move self
+        conn.drop()
+    }
+}
+
+enum LeaseOutcome { Unused, Succeeded, Failed }
+
+/// Exclusive checkout. Returning or dropping it releases the active slot.
+@unique
+pub struct PooledConn {
+    pool: HttpClientPool,
+    target: HttpUrl,
+    entry: IdleConn,
+    fresh: bool,
+    outcome: LeaseOutcome,
+}
+
+impl Drop for PooledConn {
+    fn drop(move self) -> void {
+        let PooledConn { pool: move owner, target: target, entry: move entry, fresh: fresh, outcome: outcome } = move self
+        if outcome != LeaseOutcome.Failed && entry.conn.socket.is_open() {
+            let mut idle = move entry
+            idle.idle_since = pool_now_ms()
+            owner.release(target, outcome, fresh, Some(move idle))
+        } else { owner.release(target, outcome, fresh, None) }
+    }
+}
+
+impl PooledConn {
+    pub fn release(move self) -> void { self.drop() }
+
+    pub fn request(mut self, method: HttpMethod, path: String, headers: String,
+        content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
+        // Local validation leaves both the wire and the previous lease outcome intact.
+        let request = self.entry.conn.prepare_with_headers(method, path, headers, content_type, body)?
+        let response = self.entry.conn.exchange(method, move request) catch error {
+            self.outcome = LeaseOutcome.Failed
+            self.entry.conn.socket.disconnect()
+            return Err(error)
+        }
+        self.outcome = LeaseOutcome.Succeeded
+        return Ok(move response)
+    }
+
+    pub fn get(mut self, path: String) -> Result[HttpResponse, HttpErr] {
+        return self.request(.Get, path, "", "", "")
+    }
+}
+
+struct Origin {
+    host: String,
+    port: u16,
+    secure: bool,
+    active: i64,
+    breaker: CircuitBreaker,
+    idle: Vec[IdleConn],
+}
+
+impl Origin {
+    fn matches(self, target: HttpUrl) -> bool {
+        return self.host == target.host && self.port == target.port && self.secure == target.secure
+    }
+}
+
+struct PoolState {
+    origins: Vec[Origin],
+    stats: PoolStats,
+}
+
+impl PoolState {
+    fn sweep(mut self, config: PoolConfig) -> void {
+        let now = pool_now_ms()
+        let mut i = self.origins.len()
+        while i > 0 {
+            i -= 1
+            let Some(row) = self.origins.get_mut(i) else { continue }
+            let mut j = row[0].idle.len()
+            while j > 0 {
+                j -= 1
+                if now - row[0].idle.as_slice()[j].idle_since >= config.idle_timeout_ms {
+                    if let Some(expired) = row[0].idle.swap_remove(j) { expired.drop() }
+                    self.stats.idle -= 1
+                    self.stats.evicted += 1
+                }
+            }
+            // Cooldown permits one probe. Only its success clears an open breaker.
+            if row[0].breaker.state == CircuitState.Closed && row[0].active == 0 && row[0].idle.len() == 0 &&
+                (row[0].breaker.failures == 0 || now - row[0].breaker.opened_ms >= config.cooldown_ms &&
+                    now - row[0].breaker.opened_ms >= config.idle_timeout_ms) {
+                if let Some(empty) = self.origins.swap_remove(i) { empty.idle.drop() }
+            }
+        }
+    }
+
+    fn reserve(mut self, target: HttpUrl, config: PoolConfig) -> Result[Option[IdleConn], PoolErr] {
+        self.sweep(config)
+        let mut i = 0
+        while i < self.origins.len() {
+            if self.origins.as_slice()[i].matches(target) { break }
+            i += 1
+        }
+        if i == self.origins.len() {
+            self.origins.push(Origin { host: target.host, port: target.port, secure: target.secure, active: 0,
+                breaker: CircuitBreaker.new(config.failure_threshold, config.cooldown_ms), idle: Vec[IdleConn].new() })
+        }
+        let Some(row) = self.origins.get_mut(i) else { return Err(PoolErr.AtCapacity) }
+        if row[0].active >= config.max_conns_per_host { return Err(PoolErr.AtCapacity) }
+        // Wait for outstanding calls to finish before admitting a recovery probe.
+        if row[0].breaker.state != CircuitState.Closed && row[0].active > 0 { return Err(PoolErr.CircuitOpen) }
+        if !row[0].breaker.allow_request() { return Err(PoolErr.CircuitOpen) }
+        row[0].active += 1
+        self.stats.active += 1
+        if row[0].idle.len() > 0 {
+            self.stats.reused += 1
+            self.stats.idle -= 1
+        }
+        return Ok(row[0].idle.pop())
+    }
+
+    fn finish(mut self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn],
+        config: PoolConfig) -> void {
+        let mut i = 0
+        while i < self.origins.len() {
+            let Some(row) = self.origins.get_mut(i) else { break }
+            if row[0].matches(target) {
+                row[0].active -= 1
+                self.stats.active -= 1
+                if fresh { self.stats.opened += 1 }
+                if row[0].breaker.state != CircuitState.Open {
+                    match outcome {
+                        LeaseOutcome.Succeeded => row[0].breaker.record_success(),
+                        LeaseOutcome.Failed => row[0].breaker.record_failure(),
+                        LeaseOutcome.Unused => {
+                            // Keep the original cooldown so the next caller can probe immediately.
+                            if row[0].breaker.state == CircuitState.HalfOpen {
+                                row[0].breaker.state = CircuitState.Open
+                            }
+                        },
+                    }
+                }
+                if let Some(conn) = move returned {
+                    if config.idle_timeout_ms > 0 && row[0].idle.len() < config.max_idle_per_host {
+                        row[0].idle.push(move conn)
+                        self.stats.idle += 1
+                    } else { self.stats.evicted += 1 }
+                }
+                return
+            }
+            i += 1
+        }
+    }
+}
+
+@unique
+pub struct HttpClientPool {
+    refs: LockRefs,
+    config: PoolConfig,
+    state: Mutex[PoolState],
+}
+
+impl Drop for HttpClientPool {
+    fn drop(move self) -> void { if self.refs.release_last() { self.state.destroy() } }
+}
+
+impl HttpClientPool {
+    pub fn new(config: PoolConfig) -> HttpClientPool {
+        let stats = PoolStats { active: 0, idle: 0, opened: 0, reused: 0, evicted: 0 }
+        let state = PoolState { origins: Vec[Origin].new(), stats: stats }
+        return HttpClientPool { refs: LockRefs.new(), config: config, state: Mutex[PoolState].new(move state) }
+    }
+
+    pub fn stats(self) -> PoolStats {
+        return self.state.with_lock[PoolStats](|mut state| { return state.stats })
+    }
+
+    pub fn evict_idle(self) -> void {
+        let config = self.config
+        self.state.with_lock[void](|mut state| { state.sweep(config) })
+    }
+
+    fn release(self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn]) -> void {
+        let config = self.config
+        // with_lock accepts a reusable closure. Transfer the unique connection once.
+        let slot = LockSlot[Option[IdleConn]].new(move returned)
+        defer slot.destroy()
+        self.state.with_lock[void](|mut state| { state.finish(target, outcome, fresh, slot.replace(None), config) })
+    }
+
+    pub fn retain(self) -> HttpClientPool {
+        return HttpClientPool { refs: self.refs.retain(), config: self.config, state: self.state }
+    }
+
+    /// Pending dials count toward the cap. Dialing and requests run outside the mutex.
+    pub fn acquire(self, url: String) -> Result[PooledConn, PoolErr] {
+        let target = parse_http_url(url) catch error { return Err(PoolErr.Http(error)) }
+        return self.checkout(target)
+    }
+
+    fn checkout(self, address: HttpUrl) -> Result[PooledConn, PoolErr] {
+        let mut target = address
+        target.host = to_lower(target.host)
+        let config: PoolConfig = self.config
+        let idle = self.state.with_lock[Result[Option[IdleConn], PoolErr]](|mut state| {
+            return state.reserve(target, config)
+        })?
+        let mut fresh = false
+        let lease: IdleConn = match move idle {
+            Some(conn) => move conn,
+            None => {
+                let dial = if target.secure {
+                    HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.new(target.host))
+                } else { HttpClientConn.connect(target.host, target.port) }
+                let conn = dial catch error {
+                    self.release(target, LeaseOutcome.Failed, false, None)
+                    return Err(PoolErr.Http(error))
+                }
+                conn.set_timeouts(config.timeouts)
+                fresh = true
+                IdleConn { conn: move conn, idle_since: 0 }
+            },
+        }
+        return Ok(PooledConn { pool: self.retain(), target: target, entry: move lease, fresh: fresh, outcome: LeaseOutcome.Unused })
+    }
+
+    fn attempt(self, method: HttpMethod, target: HttpUrl, headers: String, content_type: String,
+        body: String) -> Result[HttpResponse, PoolErr] {
+        let mut lease = self.checkout(target)?
+        let response = lease.request(method, target.path, headers, content_type, body) catch error {
+            return Err(PoolErr.Http(error))
+        }
+        return Ok(move response)
+    }
+
+    pub fn request(self, method: HttpMethod, url: String, headers: String, content_type: String,
+        body: String) -> Result[HttpResponse, PoolErr] {
+        let target = parse_http_url(url) catch error { return Err(PoolErr.Http(error)) }
+        let config: PoolConfig = self.config
+        let retry = config.retry
+        let mut retries = 0
+        while true {
+            let result = self.attempt(method, target, headers, content_type, body)
+            match move result {
+                Ok(response) => { return Ok(move response) },
+                Err(PoolErr.Http(error)) => {
+                    if !retry.should_retry(method, retries, error) { return Err(PoolErr.Http(error)) }
+                    retry.pause(retries) catch failure { return Err(PoolErr.Http(failure)) }
+                    retries += 1
+                },
+                Err(error) => { return Err(error) },
+            }
+        }
+        return Err(PoolErr.AtCapacity)
+    }
+
+    pub fn get(self, url: String) -> Result[HttpResponse, PoolErr] {
+        return self.request(.Get, url, "", "", "")
+    }
+}

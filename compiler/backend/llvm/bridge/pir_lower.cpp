@@ -34,6 +34,40 @@ namespace keel::pir {
 
 using namespace keel::cbpir;
 
+// Consume the private annotations from the K1 anchor pass before verification.
+void apply_kpgo(llvm::Module& module) {
+    llvm::MDBuilder md(module.getContext());
+    auto word = [](llvm::MDNode* node, unsigned i) -> uint32_t {
+        auto* n = llvm::mdconst::dyn_extract_or_null<llvm::ConstantInt>(node->getOperand(i));
+        return n && n->getBitWidth() == 32 ? n->getZExtValue() : 0;
+    };
+    for (auto& fn : module) {
+        if (auto* hint = fn.getMetadata("kova.pgo")) {
+            auto flag = hint->getNumOperands() == 1 ? word(hint, 0) : 0;
+            fn.setMetadata("kova.pgo", nullptr);
+            if (flag == CBPIR_FN_HOT && !fn.hasFnAttribute(llvm::Attribute::Cold))
+                fn.addFnAttr(llvm::Attribute::Hot);
+            if (flag == CBPIR_FN_COLD && !fn.hasFnAttribute(llvm::Attribute::Hot))
+                fn.addFnAttr(llvm::Attribute::Cold);
+        }
+        for (auto& block : fn) {
+            auto* br = llvm::dyn_cast_or_null<llvm::BranchInst>(block.getTerminator());
+            if (!br || !br->isConditional()) continue;
+            auto* hint = br->getMetadata("kova.pgo");
+            if (!hint || hint->getNumOperands() != 2) continue;
+            auto yes = word(hint, 0), no = word(hint, 1);
+            br->setMetadata("kova.pgo", nullptr);
+            if (yes || no) br->setMetadata(llvm::LLVMContext::MD_prof, md.createBranchWeights(yes, no));
+        }
+    }
+    // Stable within each tier, including the single-CGU and IR dump paths.
+    auto tier = [](const llvm::Function& fn) {
+        if (fn.hasFnAttribute(llvm::Attribute::Hot)) return 0;
+        return fn.hasFnAttribute(llvm::Attribute::Cold) ? 2 : 1;
+    };
+    module.getFunctionList().sort([&](const auto& a, const auto& b) { return tier(a) < tier(b); });
+}
+
 namespace {
 
 const llvm::Value* strip_ptr_base(const llvm::Value* p) noexcept {
@@ -100,13 +134,7 @@ bool is_safe_load_to_point(llvm::LoadInst* ld, llvm::BasicBlock* cur_bb,
 llvm::AllocaInst* create_fn_entry_alloca(llvm::Function* fn, llvm::Type* ty, uint64_t align,
                                          const llvm::Twine& name) {
     llvm::BasicBlock& entry = fn->getEntryBlock();
-    llvm::IRBuilder<> eb(fn->getContext());
-    auto it = entry.getFirstInsertionPt();
-    if (it != entry.end()) {
-        eb.SetInsertPoint(&*it);
-    } else {
-        eb.SetInsertPoint(&entry);
-    }
+    llvm::IRBuilder<> eb(&entry, entry.getFirstInsertionPt());
     auto* al = eb.CreateAlloca(ty, nullptr, name);
     al->setAlignment(llvm::Align(std::max<uint64_t>(1u, align)));
     return al;
@@ -204,81 +232,57 @@ void PirLowerer::emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_
 }
 
 bool PirLowerer::validate_tables(std::string& err) {
-    if (view_.header->entry_fn_id != CBPIR_NONE && view_.header->entry_fn_id >= view_.func_count) {
-        err = "cbpir: entry_fn_id out of bounds";
+    auto fail = [&](const char* message) {
+        err = message;
         return false;
-    }
+    };
+    if (view_.header->entry_fn_id != CBPIR_NONE && view_.header->entry_fn_id >= view_.func_count)
+        return fail("cbpir: entry_fn_id out of bounds");
     for (size_t i = 0; i < view_.sym_count; ++i) {
         const auto& s = view_.syms[i];
-        if (static_cast<size_t>(s.str_off) + static_cast<size_t>(s.str_len) > view_.strtab_len) {
-            err = "cbpir: symbol string slice out of bounds";
-            return false;
-        }
+        if (static_cast<size_t>(s.str_off) + static_cast<size_t>(s.str_len) > view_.strtab_len)
+            return fail("cbpir: symbol string slice out of bounds");
     }
     for (size_t i = 0; i < view_.func_count; ++i) {
         const auto& f = view_.funcs[i];
-        if (static_cast<size_t>(f.params_start) + static_cast<size_t>(f.params_len) > view_.field_count) {
-            err = "cbpir: function params out of bounds";
-            return false;
-        }
-        if (f.pod_index != CBPIR_NONE && f.pod_index >= view_.pod_count) {
-            err = "cbpir: function pod_index out of bounds";
-            return false;
-        }
-        if (f.tls_dtor_fn != CBPIR_NONE && f.tls_dtor_fn >= view_.func_count) {
-            err = "cbpir: function tls_dtor_fn out of bounds";
-            return false;
-        }
+        if (static_cast<size_t>(f.params_start) + static_cast<size_t>(f.params_len) > view_.field_count)
+            return fail("cbpir: function params out of bounds");
+        if (f.pod_index != CBPIR_NONE && f.pod_index >= view_.pod_count)
+            return fail("cbpir: function pod_index out of bounds");
+        if (f.tls_dtor_fn != CBPIR_NONE && f.tls_dtor_fn >= view_.func_count)
+            return fail("cbpir: function tls_dtor_fn out of bounds");
     }
     for (size_t i = 0; i < view_.global_count; ++i) {
         const auto& g = view_.globals[i];
-        if (static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) > view_.extra_u32_count) {
-            err = "cbpir: global extra_u32 range out of bounds";
-            return false;
-        }
+        if (static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) > view_.extra_u32_count)
+            return fail("cbpir: global extra_u32 range out of bounds");
     }
     for (size_t i = 0; i < view_.pod_count; ++i) {
         const auto& p = view_.pods[i];
-        if (p.fn_id >= view_.func_count) {
-            err = "cbpir: pod fn_id out of bounds";
-            return false;
-        }
-        if (static_cast<size_t>(p.blocks_start) + static_cast<size_t>(p.blocks_len) > view_.block_count) {
-            err = "cbpir: pod blocks out of bounds";
-            return false;
-        }
-        if (static_cast<size_t>(p.insts_start) + static_cast<size_t>(p.insts_len) > view_.inst_count) {
-            err = "cbpir: pod insts out of bounds";
-            return false;
-        }
-        if (p.blocks_len > 0u && p.entry_block >= p.blocks_len) {
-            err = "cbpir: pod entry_block out of bounds";
-            return false;
-        }
+        if (p.fn_id >= view_.func_count)
+            return fail("cbpir: pod fn_id out of bounds");
+        if (static_cast<size_t>(p.blocks_start) + static_cast<size_t>(p.blocks_len) > view_.block_count)
+            return fail("cbpir: pod blocks out of bounds");
+        if (static_cast<size_t>(p.insts_start) + static_cast<size_t>(p.insts_len) > view_.inst_count)
+            return fail("cbpir: pod insts out of bounds");
+        if (p.blocks_len > 0u && p.entry_block >= p.blocks_len)
+            return fail("cbpir: pod entry_block out of bounds");
     }
     for (size_t i = 0; i < view_.block_count; ++i) {
         const auto& b = view_.blocks[i];
-        if (static_cast<size_t>(b.insts_start) + static_cast<size_t>(b.insts_len) > view_.extra_u32_count) {
-            err = "cbpir: block inst list out of bounds";
-            return false;
-        }
-        if (static_cast<size_t>(b.cleanups_start) + static_cast<size_t>(b.cleanups_len) > view_.extra_u32_count) {
-            err = "cbpir: block cleanups list out of bounds";
-            return false;
-        }
+        if (static_cast<size_t>(b.insts_start) + static_cast<size_t>(b.insts_len) > view_.extra_u32_count)
+            return fail("cbpir: block inst list out of bounds");
+        if (static_cast<size_t>(b.cleanups_start) + static_cast<size_t>(b.cleanups_len) > view_.extra_u32_count)
+            return fail("cbpir: block cleanups list out of bounds");
     }
     for (size_t i = 0; i < view_.inst_count; ++i) {
-        if (view_.insts[i].opcode >= CBPIR_OP_COUNT) {
-            err = "cbpir: instruction opcode out of range";
-            return false;
-        }
+        if (view_.insts[i].opcode >= CBPIR_OP_COUNT)
+            return fail("cbpir: instruction opcode out of range");
     }
     for (uint32_t fid : config_.shard_fns) {
         if (fid == CBPIR_NONE) continue;
-        if (fid >= view_.func_count) {
-            err = "cbpir: shard_fn_id out of bounds";
-            return false;
-        }
+        if (fid >= view_.func_count)
+            return fail("cbpir: shard_fn_id out of bounds");
     }
     return true;
 }
@@ -678,6 +682,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
         const bool runtime_package = package_name == "rt" || package_name.starts_with("rt.") ||
                                      package_name == "core" || package_name.starts_with("core.");
+        const bool ordinary = f.export_sym == CBPIR_NONE && logical_name != "main" &&
+                              logical_name != "keel_vthread_entry" && logical_name != "keel_vthread_entry$sl_init";
         if (defined) {
             if (config_.export_only()) {
                 if (config_.package_object()) {
@@ -694,22 +700,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
                 }
-            } else if (runtime_package && config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() &&
-                       logical_name != "main" &&
-                       logical_name != "keel_vthread_entry" &&
-                       logical_name != "keel_vthread_entry$sl_init" &&
-                       f.export_sym == CBPIR_NONE) {
+            } else if (runtime_package && config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() && ordinary) {
                 linkage = llvm::GlobalValue::WeakODRLinkage;
                 vis = llvm::GlobalValue::HiddenVisibility;
-            } else if (config_.coff_exe() && logical_name != "main" &&
-                       logical_name != "keel_vthread_entry" &&
-                       logical_name != "keel_vthread_entry$sl_init" &&
-                       f.export_sym == CBPIR_NONE) {
+            } else if (config_.coff_exe() && ordinary) {
                 linkage = llvm::GlobalValue::InternalLinkage;
-            } else if ((config_.shared() || config_.has_shard) && logical_name != "main" &&
-                       logical_name != "keel_vthread_entry" &&
-                       logical_name != "keel_vthread_entry$sl_init" &&
-                       f.export_sym == CBPIR_NONE) {
+            } else if ((config_.shared() || config_.has_shard) && ordinary) {
                 vis = llvm::GlobalValue::HiddenVisibility;
             }
         }
@@ -813,6 +809,21 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
 
+        if (f.flags & CBPIR_FN_MV_TARGET_MASK) {
+            const llvm::Triple tr(mod_.getTargetTriple());
+            llvm::StringRef features;
+            if (tr.isX86()) {
+                if (f.flags & CBPIR_FN_MV_X86_V4) features = "+avx512f,+avx512bw,+avx512dq,+avx512vl,+avx2,+fma,+bmi,+bmi2,+popcnt,+sse4.2";
+                else if (f.flags & CBPIR_FN_MV_X86_V3) features = "+avx2,+fma,+bmi,+bmi2,+popcnt,+sse4.2,+lzcnt,+f16c,+movbe";
+                else if (f.flags & CBPIR_FN_MV_X86_V2) features = "+sse4.2,+popcnt,+sse3,+ssse3,+sse4.1,+cx16,+sahf";
+            } else if (tr.isAArch64()) {
+                if (f.flags & CBPIR_FN_MV_ARM64_SVE) features = "+sve,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_DOTPROD) features = "+dotprod,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_CRC32) features = "+crc,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_NEON) features = "+neon";
+            }
+            if (!features.empty()) fn->addFnAttr("target-features", features);
+        }
         // Function attributes
         if ((f.flags & CBPIR_FN_HOT) != 0u) fn->addFnAttr(llvm::Attribute::Hot);
         if ((f.flags & CBPIR_FN_COLD) != 0u) fn->addFnAttr(llvm::Attribute::Cold);
@@ -908,6 +919,12 @@ bool PirLowerer::emit_globals(std::string& err) {
     for (uint32_t i = 0; i < view_.global_count; ++i) {
         const auto& g = view_.globals[i];
         std::string_view gname = view_.sym_str(g.name_sym);
+        if (g.kind == CBPIR_GLOBAL_MV_CACHE) {
+            auto* cache = new llvm::GlobalVariable(mod_, llvm::Type::getInt64Ty(ctx_), false,
+                llvm::GlobalValue::InternalLinkage, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0), gname);
+            cache->setAlignment(llvm::Align(8));
+            continue;
+        }
         if (g.kind == CBPIR_GLOBAL_CTX_SLOT || g.kind == CBPIR_GLOBAL_CTX_KEY) {
             if (!gname.empty()) {
                 ctx_slot_ids_[std::string(gname)] = g.context_id;
@@ -1061,13 +1078,7 @@ bool PirLowerer::emit_globals(std::string& err) {
 
 llvm::Value* PirLowerer::create_entry_alloca(FnCtx& fctx, llvm::Type* ty, uint64_t align,
                                              const llvm::Twine& name) {
-    llvm::IRBuilder<> eb(ctx_);
-    auto it = fctx.entry_bb->getFirstInsertionPt();
-    if (it != fctx.entry_bb->end()) {
-        eb.SetInsertPoint(&*it);
-    } else {
-        eb.SetInsertPoint(fctx.entry_bb);
-    }
+    llvm::IRBuilder<> eb(fctx.entry_bb, fctx.entry_bb->getFirstInsertionPt());
     auto* alloca = eb.CreateAlloca(ty, nullptr, name);
     alloca->setAlignment(llvm::Align(std::max<uint64_t>(1u, align)));
     if (config_.optimized) {
