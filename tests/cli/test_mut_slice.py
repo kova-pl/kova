@@ -865,6 +865,125 @@ fn bad[T: ReadWrite](mut x: T) {
 """,
                 "E0712",
             ),
+            # R4-1: Non-builtin as_slice/as_mut_slice methods must not be unwrapped as zero-offset views
+            (
+                "r4_1_non_builtin_as_mut_slice_no_unwrap",
+                """struct OffsetView { buf: []mut i64 }
+impl OffsetView {
+    fn as_mut_slice(self) -> []mut i64 {
+        return self.buf[0..4]
+    }
+    fn as_slice(self) -> []i64 {
+        return self.buf[1..4].as_slice()
+    }
+}
+fn mix(a: []mut i64, b: []i64) { a[0] = b[0] }
+fn main() {
+    let s: []mut i64 = [1, 2, 3, 4]
+    let v = OffsetView { buf: s }
+    mix(v.as_mut_slice()[0..2], v.as_slice()[2..3])
+}
+""",
+                "E0712",
+            ),
+            # R4-2: HIR_EFLAG_BORROW_LOAN call returning []mut T from non-mut-self opaque trait receiver
+            (
+                "r4_2_opaque_trait_non_mut_self_view_mut_invalidates_view",
+                """trait DualView {
+    fn view(self) -> []i64
+    fn view_mut(self) -> []mut i64
+}
+fn bad[T: DualView](x: T) {
+    let r = x.view()
+    let m = x.view_mut()
+    m[0] = 9
+    let _v = r[0]
+}
+""",
+                "E0712",
+            ),
+            # R4-3: Static trait calls taking HIR_TY_PARAM
+            (
+                "r4_3_static_trait_call_param_ro_then_rw",
+                """trait StaticView {
+    fn ro(x: Self) -> []i64
+    fn rw(x: Self) -> []mut i64
+}
+fn bad[T: StaticView](x: T) {
+    let r = T.ro(x)
+    let m = T.rw(x)
+    m[0] = 9
+    let _v = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r4_3_static_trait_call_param_alias_pair",
+                """trait StaticMut {
+    fn rw(x: Self) -> []mut i64
+}
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad[T: StaticMut](x: T) {
+    pair(T.rw(x), T.rw(x))
+}
+""",
+                "E0712",
+            ),
+            # R4-4: Instance method borrowing non-self []mut T arg and returning []T
+            (
+                "r4_4_instance_method_borrowing_non_self_arg_ro_slice",
+                """struct Projector { scale: i64 }
+impl Projector {
+    fn view(self, s: []mut i64) -> []i64 {
+        return s.as_slice()
+    }
+}
+fn main() {
+    let p = Projector { scale: 1 }
+    let s: []mut i64 = [1, 2, 3]
+    let r = p.view(s)
+    s[0] = 9
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            # R4-5: Non-subslice HIR_EXPR_INDEX on arrays/slices of []mut T
+            (
+                "r4_5_non_subslice_index_call_aliasing",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    pair([s][0], s)
+}
+""",
+                "E0712",
+            ),
+            (
+                "r4_5_non_subslice_index_borrow_roots",
+                """fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let arr: [[]mut i64; 1] = [s]
+    let r = arr[0].as_slice()
+    s[0] = 9
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r4_5_non_subslice_index_loan_owners",
+                """fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let arr: [[]mut i64; 1] = [s]
+    let m = arr[0]
+    s[0] = 9
+    let _x = m[0]
+}
+""",
+                "E0712",
+            ),
         ]
         for name, src, expected_err in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as work:

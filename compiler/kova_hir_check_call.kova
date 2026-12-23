@@ -1903,7 +1903,8 @@ fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: Domai
             let ae = hir.exprs.index_get(hir_i64(ae_id))
             if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 { return true }
             let tk = hir.pool.type_row(ae.type_id).kind
-            if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF { return true }
+            if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+               tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
             if has_tm {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
@@ -1919,16 +1920,17 @@ fn hir_trait_call_has_borrowable_arg(hir: TypedHir, tm_idx: u32, args_out: Domai
     return false
 }
 
-fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u32]) -> bool {
+fn hir_call_has_borrowable_arg_from(hir: TypedHir, fid: DefId, args_out: DomainVec[u32], start_idx: i64) -> bool {
     let has_fn = fid != HIR_NONE && hir_i64(fid) < hir.funcs.len()
-    let mut ai: i64 = 0
+    let mut ai: i64 = start_idx
     while ai < args_out.len() {
         let ae_id = args_out.index_get(ai)
         if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
             let ae = hir.exprs.index_get(hir_i64(ae_id))
             if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 { return true }
             let tk = hir.pool.type_row(ae.type_id).kind
-            if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF { return true }
+            if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+               tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
             if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
             if has_fn {
                 let f = hir.funcs.index_get(hir_i64(fid))
@@ -1941,6 +1943,10 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
         ai += 1
     }
     return false
+}
+
+fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u32]) -> bool {
+    return hir_call_has_borrowable_arg_from(hir, fid, args_out, 0)
 }
 
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -2049,7 +2055,9 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let ret_kind = hir.pool.type_row(ret_ty).kind
     if (has_self && (hir_type_contains_mut_slice_call(hir, ret_ty, 0) ||
         (ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))) ||
-        (hir_ret_type_is_borrowed_slice(hir, ret_ty) && hir_type_contains_mut_slice_call(hir, recv_ty, 0)))) ||
+        (hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
+         (hir_type_contains_mut_slice_call(hir, recv_ty, 0) ||
+          (args_out.len() > 1 && hir_call_has_borrowable_arg_from(hir, method_fid, args_out, 1)))))) ||
        (!has_self && args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
         hir_call_has_borrowable_arg(hir, method_fid, args_out)) {
         cflags = cflags | HIR_EFLAG_BORROW_LOAN
