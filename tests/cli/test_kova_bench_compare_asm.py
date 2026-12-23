@@ -268,7 +268,8 @@ fn main() -> i64 {{
 
     def test_incomplete_pmu_on_second_run(self):
         first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}}
-        for pmu in ({}, {"status": ""}, {"status": "ok"}, {"status": "ok", "instructions_retired": "10"}):
+        for pmu in ({}, {"status": ""}, {"status": "incomplete"}, {"status": "unknown"},
+                    {"status": "ok"}, {"status": "ok", "instructions_retired": "10"}):
             with self.subTest(pmu=pmu):
                 self.write_counter_fixture(first, {"logical_counters": {}, "pmu": pmu})
                 result = subprocess.run(
