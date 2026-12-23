@@ -278,6 +278,23 @@ fn main() -> i64 {{
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("incomplete counter snapshot", result.stderr)
 
+    def test_negative_counter_values(self):
+        native = {"native_alloc_calls": 0, "native_alloc_bytes": 0}
+        for flag, snapshot in (
+            ("--pmu", {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": -1}}),
+            ("--alloc-audit", {"logical_counters": dict(native, native_alloc_calls=-1)}),
+            ("--alloc-audit", {"logical_counters": dict(native, native_alloc_bytes=-1)}),
+            ("--alloc-audit", {"logical_counters": dict(native, native_alloc_leak_bytes=-1)}),
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.write_counter_fixture(snapshot, snapshot)
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0", "--json", flag],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("incomplete counter snapshot", result.stderr)
+
     def test_missing_native_alloc_counters(self):
         counters = {"native_alloc_calls": 2, "native_alloc_bytes": 64}
         complete = {"logical_counters": counters}
