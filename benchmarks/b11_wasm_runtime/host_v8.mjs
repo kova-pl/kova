@@ -108,6 +108,9 @@ async function wasmRun(options) {
     numberOption(options, "rounds", 1),
     numberOption(options, "warmup", 0),
   )
+  if (options["stdout-only"] === "true") {
+    return encodeValue(samples[0].value)
+  }
   return {
     mode: "wasm-run",
     runtime: "node-v8",
@@ -154,7 +157,7 @@ async function main() {
   else if (options.mode === "wasm-run") result = await wasmRun(options)
   else if (options.mode === "native-run") result = await nativeRun(options)
   else throw new Error(`unknown --mode: ${options.mode}`)
-  process.stdout.write(`${JSON.stringify(result)}\n`)
+  process.stdout.write(typeof result === "string" ? `${result}\n` : `${JSON.stringify(result)}\n`)
 }
 
 main().catch(error => {

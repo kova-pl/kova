@@ -90,8 +90,15 @@ def wasm_result(path: Path, iterations: int) -> tuple[str, float, list]:
     sample = report.get("samples", [None])[0]
     if not isinstance(sample, dict) or "value" not in sample:
         raise ValueError(f"{path.name} did not return a workload value")
-    value = str(sample["value"])
-    digest = verify_stdout_sha256(value + "\n")
+    stdout = run_capture(
+        ["node", HOST, "--mode", "wasm-run", "--module", path,
+         "--export", "compute", "--iterations", str(iterations), "--rounds", "1",
+         "--stdout-only", "true"],
+        cwd=SUITE,
+    )
+    digest = verify_stdout_sha256(stdout)
+    if stdout.strip() != str(sample["value"]):
+        raise ValueError(f"{path.name} stdout does not match the measured result")
     return digest, float(sample["execution_ms"]), imports
 
 
