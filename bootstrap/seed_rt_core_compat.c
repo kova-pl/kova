@@ -3,6 +3,7 @@
  * the real runtime archive. */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SEED_WEAK __attribute__((weak))
@@ -66,6 +67,12 @@ SEED_WEAK int64_t keel_vthread_active(int64_t manager);
 int64_t keel_vthread_active(int64_t manager) {
     (void)manager;
     return 0;
+}
+
+SEED_WEAK bool keel_vthread_is_registered(int64_t manager);
+bool keel_vthread_is_registered(int64_t manager) {
+    (void)manager;
+    return false;
 }
 
 SEED_WEAK int64_t keel_tcp_listen_addr(const char* host, int64_t port);
