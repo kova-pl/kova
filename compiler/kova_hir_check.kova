@@ -2311,6 +2311,26 @@ fn ct_loop(c: CtFrame, s: HirStmt) -> Result[void, String] {
     return Ok(void)
 }
 
+fn ct_bind(c: CtFrame, id: PatId, v: i64) -> Result[void, String] {
+    let p = c.hir.pats.index_get(hir_i64(id))
+    if p.kind == HIR_PAT_WILDCARD { return Ok(void) }
+    if p.kind == HIR_PAT_BIND && p.local_id != HIR_NONE {
+        let value = ct_copy(c, p.type_id, v)?
+        let mut cells = c.cells
+        cells.index_set(c.base + hir_i64(p.local_id), value)
+    } else if p.kind == HIR_PAT_TUPLE {
+        let n = hir_i64(p.data1)
+        if ct_count(c, p.type_id) != n || v < 4 || v > c.cells.len() - n {
+            return Err("invalid tuple in const binding")
+        }
+        for i in 0..n {
+            let sub = c.hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            ct_bind(c, sub, c.cells.index_get(v + i))?
+        }
+    } else { return Err("unsupported pattern in const binding") }
+    return Ok(void)
+}
+
 fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
     let block = c.hir.blocks.index_get(hir_i64(id))
     let mut cells = c.cells
@@ -2320,10 +2340,7 @@ fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
         let s = c.hir.stmts.index_get(hir_i64(sid))
         if s.kind == HIR_STMT_LET {
             let v = ct_expr(c, s.data1)?
-            if s.data2 != HIR_NONE {
-                let value = ct_copy(c, s.type_id, v)?
-                cells.index_set(c.base + hir_i64(s.data2), value)
-            }
+            ct_bind(c, s.data0, v)?
         } else if s.kind == HIR_STMT_ASSIGN {
             let lhs = c.hir.exprs.index_get(hir_i64(s.data1))
             let slot = ct_place(c, lhs)?
