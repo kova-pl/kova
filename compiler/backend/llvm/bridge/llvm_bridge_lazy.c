@@ -188,6 +188,14 @@ static bool load_symbol(void *handle, const char *name, void *dst_fn_ptr)
     return true;
 }
 
+static void load_optional_symbol(void *handle, const char *name, void *dst_fn_ptr)
+{
+    void *sym = dlsym(handle, name);
+    if (sym != NULL) {
+        memcpy(dst_fn_ptr, &sym, sizeof(sym));
+    }
+}
+
 static void bridge_init_once(void)
 {
     char last_err[384];
@@ -263,6 +271,9 @@ static void bridge_init_once(void)
         memset(&g_bridge_vt, 0, sizeof(g_bridge_vt));
         return;
     }
+
+    load_optional_symbol(handle, "keel_llvm_bridge_cgu_create_with_cpu",
+                         &g_bridge_vt.cgu_create_with_cpu);
 
     g_bridge_handle = handle;
     g_bridge_ready = true;
