@@ -848,19 +848,7 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
         out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
         return true;
     }
-    if (kind == CBPIR_INTOP_CTZ) {
-        llvm::Type* ctz_ty = ty;
-        if (a.type_id == CBPIR_TY_U8) ctz_ty = llvm::Type::getInt8Ty(ctx_);
-        else if (a.type_id == CBPIR_TY_U16) ctz_ty = llvm::Type::getInt16Ty(ctx_);
-        else if (a.type_id == CBPIR_TY_U32) ctz_ty = llvm::Type::getInt32Ty(ctx_);
-        llvm::Value* operand = (a.v->getType() == ctz_ty) ? a.v : builder_.CreateZExtOrTrunc(a.v, ctz_ty);
-        auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ctz_ty});
-        llvm::Value* result = builder_.CreateCall(fn, {operand, llvm::ConstantInt::getFalse(ctx_)});
-        auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
-        if (result->getType() != i32_ty) result = builder_.CreateZExt(result, i32_ty);
-        out = {result, ins.type_id, 0};
-        return true;
-    }
+    if (kind == CBPIR_INTOP_CTZ) { llvm::Type* ctz_ty = a.type_id == CBPIR_TY_U8 ? llvm::Type::getInt8Ty(ctx_) : a.type_id == CBPIR_TY_U16 ? llvm::Type::getInt16Ty(ctx_) : llvm::Type::getInt32Ty(ctx_); llvm::Value* operand = a.v->getType() == ctz_ty ? a.v : builder_.CreateZExtOrTrunc(a.v, ctz_ty); auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ctz_ty}); llvm::Value* result = builder_.CreateCall(fn, {operand, llvm::ConstantInt::getFalse(ctx_)}); auto* i32_ty = llvm::Type::getInt32Ty(ctx_); if (result->getType() != i32_ty) result = builder_.CreateZExt(result, i32_ty); out = {result, ins.type_id, 0}; return true; }
     if (kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB) {
         auto iid = (kind == CBPIR_INTOP_SATURATING_ADD)
             ? (is_uns ? llvm::Intrinsic::uadd_sat : llvm::Intrinsic::sadd_sat)
