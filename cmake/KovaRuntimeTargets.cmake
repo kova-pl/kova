@@ -252,6 +252,7 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
 else()
 set(_keel_runtime_link_scope PUBLIC)
 add_library(keel_rt_core_objects OBJECT
+    runtime/core/cpu_features.c
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
     ${_kova_native_collections_sources}
