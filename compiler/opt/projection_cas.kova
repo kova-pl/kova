@@ -9,7 +9,8 @@ import build_dag.{build_digest_valid}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.fmt.{fmt_hex_lower}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_hex_lower}
 import std.text.{byte_slice}
 
 pub struct ProjectedFieldAccess {
@@ -52,13 +53,6 @@ fn projection_signature_less(left: ProjectedFnSigAccess, right: ProjectedFnSigAc
     return left.abi_sig_hash < right.abi_sig_hash
 }
 
-fn projection_splitmix(value: u64) -> u64 {
-    let next = value.wrapping_add(0x9e3779b97f4a7c15)
-    let a = (next ^ (next >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
-    let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb)
-    return b ^ (b >> 31)
-}
-
 pub const PROJECTION_FNV_OFFSET: u64 = 0xcbf29ce484222325
 pub const PROJECTION_FNV_PRIME: u64 = 0x100000001b3
 
@@ -91,19 +85,18 @@ pub fn projection_field_path_extend(base_path_id: u64, suffix_path: String) -> u
     return projection_fnv1a_bytes(h, suffix_path)
 }
 
-// C3-06 mixes the explicit little-endian wire bytes of each aligned record.
-// Reserved words are zero. The second lane uses a byte index within the record.
-fn projection_mix_word(mut key: ProjectionCasKey, value: u64, start: i64, width: i64) -> ProjectionCasKey {
-    let mut i = 0
-    let mut remaining = value
-    while i < width {
-        let byte = remaining & 255
-        key.hi = (key.hi ^ byte).wrapping_mul(0x100000001b3)
-        key.lo = projection_splitmix(key.lo ^ (byte + builtin.lossy_to[u64](start + i)))
-        remaining >>= 8
+fn projection_digest_word(text: String, start: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = start
+    while i < start + 16 {
+        let c = text[i]
+        let digit: u64 = if c >= 48 && c <= 57 { builtin.to[u64](c - 48) }
+            else if c >= 97 && c <= 102 { builtin.to[u64](c - 87) }
+            else { 0 }
+        value = (value << 4) | digit
         i += 1
     }
-    return key
+    return value
 }
 
 // The local digest must bind the HIR body, target, compiler and codegen
@@ -116,19 +109,22 @@ pub fn projection_cas_key(local_digest: u64, fields: DomainVec[ProjectedFieldAcc
     defer sorted_signatures.drop()
     sorted_fields.sort_by(projection_field_less)
     sorted_signatures.sort_by(projection_signature_less)
-    let mut key = ProjectionCasKey {
-        hi: 0xcbf29ce484222325 ^ local_digest,
-        lo: projection_splitmix(local_digest ^ 0xa5a55a5aa5a55a5a),
-    }
+    let mut material = Buf.new()
+    defer material.drop()
+    material.append("kova.projection-cas.v2\nlocal=")
+    material.append(projection_hex_word(local_digest))
     let mut i = 0
     while i < sorted_fields.len() {
         let field = sorted_fields.index_get(i)
         if i == 0 || projection_field_less(sorted_fields.index_get(i - 1), field) {
-            key = projection_mix_word(key, builtin.to[u64](field.struct_type_id), 0, 4)
-            key = projection_mix_word(key, builtin.to[u64](field.field_name_id), 4, 4)
-            key = projection_mix_word(key, builtin.to[u64](field.byte_offset), 8, 4)
-            key = projection_mix_word(key, 0, 12, 4)
-            key = projection_mix_word(key, field.field_type_hash, 16, 8)
+            material.append("\nF:")
+            material.append(projection_hex_word(builtin.to[u64](field.struct_type_id)))
+            material.append(":")
+            material.append(projection_hex_word(builtin.to[u64](field.field_name_id)))
+            material.append(":")
+            material.append(projection_hex_word(builtin.to[u64](field.byte_offset)))
+            material.append(":")
+            material.append(projection_hex_word(field.field_type_hash))
         }
         i += 1
     }
@@ -136,13 +132,15 @@ pub fn projection_cas_key(local_digest: u64, fields: DomainVec[ProjectedFieldAcc
     while i < sorted_signatures.len() {
         let signature = sorted_signatures.index_get(i)
         if i == 0 || projection_signature_less(sorted_signatures.index_get(i - 1), signature) {
-            key = projection_mix_word(key, builtin.to[u64](signature.fn_symbol_id), 0, 4)
-            key = projection_mix_word(key, 0, 4, 4)
-            key = projection_mix_word(key, signature.abi_sig_hash, 8, 8)
+            material.append("\nS:")
+            material.append(projection_hex_word(builtin.to[u64](signature.fn_symbol_id)))
+            material.append(":")
+            material.append(projection_hex_word(signature.abi_sig_hash))
         }
         i += 1
     }
-    return Ok(key)
+    let digest = blake3_hex(material.finish())
+    return Ok(ProjectionCasKey { hi: projection_digest_word(digest, 0), lo: projection_digest_word(digest, 16) })
 }
 
 // Each session has one writer. Copies of the session borrow all three

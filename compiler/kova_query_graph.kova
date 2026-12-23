@@ -79,15 +79,88 @@ struct QueryDbState {
 pub struct QueryDb {
     state: DomainVec[QueryDbState], // single-element mutable box so `self` methods update revision/stats cleanly
     pub files: DomainVec[FileTextEntry],
+    pub file_decl_indexes: DomainVec[DeclIndex],
+    pub file_body_hashes: DomainVec[BodyHashMap],
     pub file_by_path: DomainMap[String, u32],
     pub asts: DomainVec[FileAstEntry],
     ast_pin_counts: DomainVec[i64],
     pub pkgs: DomainVec[PkgRecord],
+    pub pkg_decl_indexes: DomainVec[DeclIndex],
+    pub pkg_body_hashes: DomainVec[BodyHashMap],
     pub pkg_by_name: DomainMap[String, u32],
     pub pkg_exports: DomainVec[PkgExportsEntry],
     pub pkg_hirs: DomainVec[PkgHirEntry],
     pub pkg_artifacts: DomainVec[PkgArtifactEntry],
     pkg_visiting: DomainVec[bool],
+}
+
+fn qdb_compute_pkg_identity(db: QueryDb, file_ids: DomainVec[u32]) -> (DeclIndex, BodyHashMap) {
+    let material = buf_new()
+    buf_push_str(material, "KOVA_DECL_INDEX_V1|")
+    let bodies = BodyHashMap.empty()
+    let mut source_digest: u64 = 0xcbf29ce484222325
+    let mut fi: i64 = 0
+    while fi < file_ids.len() {
+        let fid = qdb_i64(file_ids.index_get(fi))
+        if fid >= 0 && fid < db.files.len() {
+            let file = db.files.index_get(fid)
+            let decl = db.file_decl_indexes.index_get(fid)
+            buf_push_str(material, file.path)
+            buf_push_byte(material, 124)
+            buf_push_str(material, query_u64_hex(decl.digest))
+            buf_push_byte(material, 124)
+            source_digest = qdb_fnv_mix_u64(source_digest, decl.source_digest)
+            let file_bodies = db.file_body_hashes.index_get(fid)
+            let mut bi: i64 = 0
+            while bi < file_bodies.items.len() {
+                let body = file_bodies.items.index_get(bi)
+                bodies.items.push(BodyHashEntry {
+                    fn_name: file.path + "::" + body.fn_name,
+                    decl_index: qdb_u32(bodies.items.len()),
+                    digest: body.digest,
+                })
+                bi += 1
+            }
+        }
+        fi += 1
+    }
+    return (
+        DeclIndex { digest: query_hash_blake3_u64(buf_as_str(material)), source_digest: source_digest },
+        bodies,
+    )
+}
+
+pub fn query_current_pkg_identity(db: QueryDb, pkg_id: u32) -> (DeclIndex, BodyHashMap) {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= db.pkgs.len() {
+        return (DeclIndex { digest: 0, source_digest: 0 }, BodyHashMap.empty())
+    }
+    let pkg = db.pkgs.index_get(idx)
+    return qdb_compute_pkg_identity(db, pkg.file_ids)
+}
+
+pub fn query_commit_pkg_identity(db: QueryDb, pkg_id: u32) -> void {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= db.pkgs.len() { return }
+    let (decl, bodies) = query_current_pkg_identity(db, pkg_id)
+    db.pkg_body_hashes.index_get(idx).destroy()
+    let mut dm = db.pkg_decl_indexes
+    dm.index_set(idx, decl)
+    let mut bm = db.pkg_body_hashes
+    bm.index_set(idx, bodies)
+}
+
+pub fn query_set_pkg_identity(db: QueryDb, pkg_id: u32, decl: DeclIndex, bodies: BodyHashMap) -> void {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= db.pkgs.len() {
+        bodies.destroy()
+        return
+    }
+    db.pkg_body_hashes.index_get(idx).destroy()
+    let mut dm = db.pkg_decl_indexes
+    dm.index_set(idx, decl)
+    let mut bm = db.pkg_body_hashes
+    bm.index_set(idx, bodies)
 }
 
 fn qdb_u32_vecs_equal_ordered(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
@@ -116,10 +189,14 @@ impl QueryDb {
         return QueryDb {
             state: st,
             files: DomainVec[FileTextEntry].with_capacity(32),
+            file_decl_indexes: DomainVec[DeclIndex].with_capacity(32),
+            file_body_hashes: DomainVec[BodyHashMap].with_capacity(32),
             file_by_path: DomainMap[String, u32].with_capacity(32),
             asts: DomainVec[FileAstEntry].with_capacity(32),
             ast_pin_counts: DomainVec[i64].with_capacity(32),
             pkgs: DomainVec[PkgRecord].with_capacity(16),
+            pkg_decl_indexes: DomainVec[DeclIndex].with_capacity(16),
+            pkg_body_hashes: DomainVec[BodyHashMap].with_capacity(16),
             pkg_by_name: DomainMap[String, u32].with_capacity(16),
             pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
             pkg_hirs: DomainVec[PkgHirEntry].with_capacity(16),
@@ -145,6 +222,13 @@ impl QueryDb {
             i += 1
         }
         i = 0
+        while i < self.pkg_body_hashes.len() {
+            self.pkg_body_hashes.index_get(i).destroy()
+            i += 1
+        }
+        self.pkg_decl_indexes.destroy()
+        self.pkg_body_hashes.destroy()
+        i = 0
         while i < self.pkg_exports.len() {
             let e = self.pkg_exports.index_get(i)
             if e.has_exports { e.exports.destroy() }
@@ -167,6 +251,13 @@ impl QueryDb {
             i += 1
         }
         self.files.destroy()
+        i = 0
+        while i < self.file_body_hashes.len() {
+            self.file_body_hashes.index_get(i).destroy()
+            i += 1
+        }
+        self.file_decl_indexes.destroy()
+        self.file_body_hashes.destroy()
         self.file_by_path.destroy()
         self.asts.destroy()
         self.ast_pin_counts.destroy()
@@ -248,6 +339,7 @@ impl QueryDb {
         let fsize = if size >= 0 { size } else { str_len(content) }
         let chash = query_hash_fnv64(content)
         let b3 = query_hash_blake3_hex(content)
+        let source_id = scan_source_identity(content)
         self.files.push(FileTextEntry {
             file_id: fid,
             path: path,
@@ -265,6 +357,8 @@ impl QueryDb {
             mode: 0,
             has_identity: false,
         })
+        self.file_decl_indexes.push(source_id.decl_index)
+        self.file_body_hashes.push(source_id.body_hashes)
         self.asts.push(FileAstEntry {
             file_id: fid,
             has_arena: false,
@@ -299,6 +393,7 @@ impl QueryDb {
             return false
         }
         let new_rev = self.bump_revision()
+        let source_id = scan_source_identity(content)
         entry.content = content
         entry.content_hash = new_hash
         entry.blake3_hex = query_hash_blake3_hex(content)
@@ -306,6 +401,11 @@ impl QueryDb {
         entry.verified_at = new_rev
         let mut fm = self.files
         fm.index_set(idx, entry)
+        self.file_body_hashes.index_get(idx).destroy()
+        let mut dm = self.file_decl_indexes
+        dm.index_set(idx, source_id.decl_index)
+        let mut bm = self.file_body_hashes
+        bm.index_set(idx, source_id.body_hashes)
         return true
     }
 
@@ -340,6 +440,7 @@ impl QueryDb {
             return false
         }
         let new_rev = self.bump_revision()
+        let source_id = scan_source_identity(content)
         entry.content = content
         entry.content_hash = new_hash
         entry.blake3_hex = query_hash_blake3_hex(content)
@@ -347,6 +448,11 @@ impl QueryDb {
         entry.verified_at = new_rev
         let mut fm = self.files
         fm.index_set(idx, entry)
+        self.file_body_hashes.index_get(idx).destroy()
+        let mut dm = self.file_decl_indexes
+        dm.index_set(idx, source_id.decl_index)
+        let mut bm = self.file_body_hashes
+        bm.index_set(idx, source_id.body_hashes)
         return true
     }
 
@@ -459,6 +565,9 @@ impl QueryDb {
                 }
                 let _inv = self.invalidate_transitive_dependents(existing)
             }
+            // The package identity remains the last committed identity.  The
+            // executor compares it with the current file identities before it
+            // decides whether body-only lowering is safe.
             return existing
         }
         let pid = qdb_u32(self.pkgs.len())
@@ -473,6 +582,8 @@ impl QueryDb {
             dep_pkg_ids: dcopy,
             rdep_pkg_ids: DomainVec[u32].new(),
         })
+        self.pkg_decl_indexes.push(DeclIndex { digest: 0, source_digest: 0 })
+        self.pkg_body_hashes.push(BodyHashMap.empty())
         let _old = self.pkg_by_name.insert(pkg_name, pid)
 
         self.pkg_exports.push(PkgExportsEntry {

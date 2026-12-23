@@ -1,0 +1,72 @@
+// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
+//! PubGrub third-party capability isolation primitives.
+package stage1.storage.supply_chain_caps
+
+import stage1.storage.vec.{DomainVec}
+
+pub struct SupplyChainGrant {
+    pub package: String,
+    pub via: DomainVec[String],
+}
+
+pub struct SupplyChainPolicy {
+    pub grants: DomainVec[SupplyChainGrant],
+}
+
+pub fn supply_chain_policy() -> SupplyChainPolicy {
+    return SupplyChainPolicy { grants: DomainVec[SupplyChainGrant].new() }
+}
+
+pub fn supply_chain_contains(values: DomainVec[String], value: String) -> bool {
+    let mut i = 0
+    while i < values.len() {
+        if values.index_get(i) == value { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn supply_chain_grant_matches(grants: DomainVec[SupplyChainGrant], chain: DomainVec[String]) -> bool {
+    for grant in grants {
+        if grant.via.len() != chain.len() { continue }
+        let mut matches = true
+        let mut i = 0
+        while i < chain.len() {
+            if grant.via.index_get(i) != chain.index_get(i) { matches = false; break }
+            i += 1
+        }
+        if matches { return true }
+    }
+    return false
+}
+
+fn supply_chain_path(chain: DomainVec[String]) -> String {
+    let mut path = ""
+    for item in chain { if path != "" { path = path + " -> " }; path = path + item }
+    return if path == "" { "<root>" } else { path }
+}
+
+pub fn supply_chain_authorize(root_capabilities: DomainVec[String], root_allow_unsafe: DomainVec[String],
+                              grants: DomainVec[SupplyChainGrant], package: String,
+                              package_capabilities: DomainVec[String], package_allow_unsafe: DomainVec[String],
+                              chain: DomainVec[String]) -> Result[void, String] {
+    let path = supply_chain_path(chain)
+    let granted = supply_chain_grant_matches(grants, chain)
+    for capability in package_capabilities {
+        if !supply_chain_contains(root_capabilities, capability) {
+            return Err("E0983 supply_chain.capability_unauthorized: package `" + package + "` requests capability `" + capability + "`, but root manifest does not declare it")
+        }
+        if !granted {
+            return Err("E0985 supply_chain.delegation_unauthorized: package `" + package + "` requests capability `" + capability + "` through `" + path + "`, but no root Grant authorizes that exact via chain")
+        }
+    }
+    for category in package_allow_unsafe {
+        if !supply_chain_contains(root_allow_unsafe, category) {
+            return Err("E0984 supply_chain.unsafe_unauthorized: package `" + package + "` requests unsafe `" + category + "`, but root manifest does not authorize it")
+        }
+        if !granted {
+            return Err("E0985 supply_chain.delegation_unauthorized: package `" + package + "` requests unsafe `" + category + "` through `" + path + "`, but no root Grant authorizes that exact via chain")
+        }
+    }
+    return Ok(void)
+}

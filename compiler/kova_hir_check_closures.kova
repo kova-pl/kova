@@ -260,6 +260,21 @@ pub fn hir_find_field_on_def(hir: TypedHir, def_id: DefId, fname: String) -> Opt
     return None
 }
 
+pub fn hir_find_variant_on_def(hir: TypedHir, def_id: DefId, vname: String) -> Option[HirVariantDef] {
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return None }
+    let td = hir.types.index_get(hir_i64(def_id))
+    if td.kind != HIR_TY_ENUM { return None }
+    let mut i: i64 = 0
+    while i < hir_i64(td.variant_len) {
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + i)
+        if str_eq(hir.pool.sym_text(vd.name_sym), vname) {
+            return Some(vd)
+        }
+        i += 1
+    }
+    return None
+}
+
 pub fn hir_subst_type_param(hir: TypedHir, tid: TypeId, param_idx: u32, replacement: TypeId) -> TypeId {
     if tid == HIR_NONE { return HIR_TID_VOID }
     let r = hir.pool.type_row(tid)
@@ -1573,7 +1588,78 @@ pub fn cur_frames_ref(frames: DomainVec[ClosureCaptureFrame]) -> DomainVec[Closu
 
 // ── Pattern & Statement & Block Checking ──────────────────────────────────────
 
+fn hir_fmt_u64_pat(v: u64) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut out = ""
+    while n > 0 {
+        let d = n % 10
+        let ch = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" } else { "9" }
+        out = ch + out
+        n = n / 10
+    }
+    return out
+}
+
+fn hir_const_int_fits_type(hir: TypedHir, tid: TypeId, val: i64, is_unsigned_hi: bool) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return true }
+    let k = hir.pool.type_row(tid).kind
+    if k == HIR_TY_I8 { return !is_unsigned_hi && val >= -128 && val <= 127 }
+    if k == HIR_TY_I16 { return !is_unsigned_hi && val >= -32768 && val <= 32767 }
+    if k == HIR_TY_I32 { return !is_unsigned_hi && val >= -2147483648 && val <= 2147483647 }
+    if k == HIR_TY_I64 || k == HIR_TY_ISIZE { return !is_unsigned_hi }
+    if k == HIR_TY_I128 { return true }
+    if k == HIR_TY_U8 { return !is_unsigned_hi && val >= 0 && val <= 255 }
+    if k == HIR_TY_U16 { return !is_unsigned_hi && val >= 0 && val <= 65535 }
+    if k == HIR_TY_U32 { return !is_unsigned_hi && val >= 0 && val <= 4294967295 }
+    if k == HIR_TY_U64 || k == HIR_TY_USIZE || k == HIR_TY_U128 { return is_unsigned_hi || val >= 0 }
+    return true
+}
+
+fn hir_try_resolve_const_int_pat(hir: TypedHir, ctx: HirResolveContext, name: String, span: AstSpan, eff_exp: TypeId) -> Option[PatId] {
+    if let Some(gid) = ctx.global_by_name.get(name) {
+        if hir_i64(gid) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(gid))
+            if g.is_const && g.has_const_int && !g.is_tls {
+                let pat_ty = if g.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(g.type_id) {
+                    g.type_id
+                } else {
+                    eff_exp
+                }
+                if eff_exp != HIR_NONE && !hir.pool.is_error_or_unknown(eff_exp) &&
+                   !hir.pool.types_compatible(eff_exp, pat_ty) {
+                    hir.diags.error("E0202", span,
+                        "match pattern constant `" + name + "` has type `" +
+                        hir.pool.canonical_type_key(pat_ty) + "`, expected `" +
+                        hir.pool.canonical_type_key(eff_exp) + "`")
+                }
+                if !hir_const_int_fits_type(hir, pat_ty, g.const_int, g.is_unsigned_hi) {
+                    hir.diags.error("E0202", span,
+                        "match pattern constant `" + name + "` value out of range for type `" +
+                        hir.pool.canonical_type_key(pat_ty) + "`")
+                }
+                let lit_str = if g.is_unsigned_hi {
+                    hir_fmt_u64_pat(builtin.bitcast[u64](g.const_int))
+                } else {
+                    hir_fmt_i64(g.const_int)
+                }
+                let lit_sym = hir.pool.intern_sym(lit_str)
+                return Some(hir.alloc_pat(HIR_PAT_LIT, 0, pat_ty, HIR_NONE, span, hir_u32(TOK_INT), lit_sym))
+            }
+        }
+    }
+    return None
+}
+
 pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
+    return check_pattern_with_ctx(arena, hir, None, st, pat_id, expected)
+}
+
+pub fn check_match_pattern(arena: AstArena, hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
+    return check_pattern_with_ctx(arena, hir, Some(ctx), st, pat_id, expected)
+}
+
+fn check_pattern_with_ctx(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
     if pat_id == AST_NONE {
         return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, expected, HIR_NONE, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }, 0, 0), st)
     }
@@ -1585,8 +1671,46 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
     }
     if pn.kind == AST_PAT_PATH {
         let raw_name = arena.str_at(pn.data0)
+        if let Some(ctx) = ctx_opt {
+            if let Some(cpat) = hir_try_resolve_const_int_pat(hir, ctx, raw_name, pn.span, eff_exp) {
+                return (cpat, st)
+            }
+        }
         let vname = hir_last_dot_segment(raw_name)
         let vsym = hir.pool.intern_sym(vname)
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, vname) {
+                if vd.payload_len != 0 {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                        " payload field(s), found 0")
+                    return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+                }
+                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+            }
+            let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
+        if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "None") {
+                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
+            }
+            if str_eq(vname, "Some") {
+                hir.diags.error("E0202", pn.span, "enum variant `Some` expects 1 payload field(s), found 0")
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+            }
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
+        if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+                hir.diags.error("E0202", pn.span, "enum variant `" + vname + "` expects 1 payload field(s), found 0")
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+            }
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
         return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
     }
     if pn.kind == AST_PAT_BIND {
@@ -1596,15 +1720,19 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, hir.pool.intern_sym("None"), 0), st)
         }
         // Unit enum variant matching expected enum type
-        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(erow.def_id))
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
-                if str_eq(hir.pool.sym_text(v.name_sym), name) {
-                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, v.name_sym, 0), st)
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE {
+            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, name) {
+                if vd.payload_len == 0 {
+                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
                 }
-                vi += 1
+            }
+        }
+        // Integer `const` identifier in match / refutable pattern (KOV-1794)
+        if (pn.flags & AST_FLAG_MUT) == 0 {
+            if let Some(ctx) = ctx_opt {
+                if let Some(cpat) = hir_try_resolve_const_int_pat(hir, ctx, name, pn.span, eff_exp) {
+                    return (cpat, st)
+                }
             }
         }
         let lid = hir_u32(hir.locals.len())
@@ -1636,7 +1764,7 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             let ety = if erow.kind == HIR_TY_TUPLE && i < hir_i64(erow.extra_len) {
                 hir.pool.extra_at(erow.extra_start + hir_u32(i))
             } else { HIR_TID_UNKNOWN }
-            let (sub, next_st) = check_pattern(arena, hir, cur_st, arena.extra_at(hir_u32(s + i)), ety)
+            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, arena.extra_at(hir_u32(s + i)), ety)
             subs.push(sub)
             cur_st = next_st
             i += 1
@@ -1691,7 +1819,7 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
                         }
                     }
                 }
-                let (sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, fty)
+                let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, target_pat, fty)
                 pairs.push(hir.pool.intern_sym(fname))
                 pairs.push(sub)
                 cur_st = next_st
@@ -1701,18 +1829,63 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             let pair_cnt_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](pairs.len() / 2))
             return (hir.alloc_pat(HIR_PAT_STRUCT, pair_cnt_u16, eff_exp, HIR_NONE, pn.span, ps, erow.def_id), cur_st)
         }
-        // Find matching enum variant definition if expected is an enum
-        let mut found_var_idx: i64 = -1
+        // Validate enum variant existence and payload arity
+        let mut has_rest = false
+        let mut non_rest_cnt: i64 = 0
+        let mut ri: i64 = 0
+        while ri < l {
+            let sub_n = arena.node(arena.extra_at(hir_u32(s + ri)))
+            if sub_n.kind == AST_PAT_REST {
+                has_rest = true
+            } else {
+                non_rest_cnt += 1
+            }
+            ri += 1
+        }
+        let mut pat_invalid = false
+        let mut found_var: Option[HirVariantDef] = None
         if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(erow.def_id))
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
-                if str_eq(hir.pool.sym_text(v.name_sym), vname) {
-                    found_var_idx = hir_i64(td.variant_start) + vi
-                    break
+            found_var = hir_find_variant_on_def(hir, erow.def_id, vname)
+            if let Some(fv) = found_var {
+                let expected_cnt = hir_i64(fv.payload_len)
+                if (!has_rest && non_rest_cnt != expected_cnt) || (has_rest && non_rest_cnt > expected_cnt) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects " + i64_text(expected_cnt) +
+                        " payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
                 }
-                vi += 1
+            } else {
+                let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "Some") {
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `Some` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else if str_eq(vname, "None") {
+                if non_rest_cnt != 0 {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `None` expects 0 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+                pat_invalid = true
             }
         }
         let subs = DomainVec[u32].with_capacity(l)
@@ -1723,21 +1896,25 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             let sub_id = arena.extra_at(hir_u32(s + i))
             let sub_n = arena.node(sub_id)
             let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
-            let mut pay_ty = HIR_TID_UNKNOWN
-            if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
-                pay_ty = erow.first
-            } else if erow.kind == HIR_TY_RES {
-                pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
-            } else if found_var_idx >= 0 {
-                let fv = hir.variants.index_get(found_var_idx)
-                if i < hir_i64(fv.payload_len) {
-                    pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
+            let mut pay_ty = if pat_invalid { HIR_TID_ERROR } else { HIR_TID_UNKNOWN }
+            if !pat_invalid {
+                if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
+                    pay_ty = erow.first
+                } else if erow.kind == HIR_TY_RES {
+                    pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
+                } else if let Some(fv) = found_var {
+                    if i < hir_i64(fv.payload_len) {
+                        pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
+                    }
                 }
             }
-            let (sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, pay_ty)
+            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, target_pat, pay_ty)
             subs.push(sub)
             cur_st = next_st
             i += 1
+        }
+        if pat_invalid {
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
         }
         let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
         let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))
@@ -1780,7 +1957,7 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
                     subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, eff_exp, lid, sub_n.span, 0, 0))
                 }
             } else {
-                let (sub, next_st) = check_pattern(arena, hir, cur_st, sub_id, elem_ty)
+                let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, sub_id, elem_ty)
                 subs.push(sub)
                 cur_st = next_st
             }
@@ -1797,7 +1974,7 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
         let mut cur_st = st
         let mut i: i64 = 0
         while i < l {
-            let (sub, next_st) = check_pattern(arena, hir, cur_st, arena.extra_at(hir_u32(s + i)), eff_exp)
+            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, arena.extra_at(hir_u32(s + i)), eff_exp)
             alts.push(sub)
             cur_st = next_st
             i += 1

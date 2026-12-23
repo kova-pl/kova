@@ -477,6 +477,7 @@ class WorkflowContractTests(unittest.TestCase):
                 check(False, skipped, event="pull_request")
                 check(True, skipped, event="pull_request", lane="lightweight", required="false")
                 check(suffix != "linux", skipped, event="pull_request", lane="fast_linux", required="false")
+                check(platform != "linux-x64", skipped, event="pull_request", lane="targeted", required="false")
                 check(False, skipped, lane="lightweight", required="false")
                 check(False, skipped, event="pull_request", lane="full", required="false")
                 check(False, success, required="")

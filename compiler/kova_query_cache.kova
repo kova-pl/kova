@@ -18,8 +18,8 @@ pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 // KQEX v2 carries KGTM templates. Keep the Zero-KIR cache epoch in the
 // reserved header word to reject historical v2 sidecars and v10 artifacts.
 pub const KQEX_VERSION: u16 = 2
-// Epoch 19 adds the unsigned-high-bit flag to each exported integer constant.
-const KQEX_EPOCH: u16 = 19
+// Epoch 20 adds declaration and per-function body identity metadata.
+const KQEX_EPOCH: u16 = 20
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -71,14 +71,14 @@ struct KqcReader {
 }
 
 fn kqc_read_u8(mut r: KqcReader) -> Result[(u8, KqcReader), String] {
-    if r.pos + 1 > r.len { return Err("cache: unexpected eof reading u8") }
+    if r.pos < 0 || r.len < 0 || r.pos >= r.len { return Err("cache: unexpected eof reading u8") }
     let v = unsafe { ptr_load[u8](r.base, r.pos) }
     r.pos += 1
     return Ok((v, r))
 }
 
 fn kqc_read_u16(mut r: KqcReader) -> Result[(u16, KqcReader), String] {
-    if r.pos + 2 > r.len { return Err("cache: unexpected eof reading u16") }
+    if r.pos < 0 || r.len < 0 || r.pos > r.len || 2 > r.len - r.pos { return Err("cache: unexpected eof reading u16") }
     let b0 = builtin.to[u16](unsafe { ptr_load[u8](r.base, r.pos) })
     let b1 = builtin.to[u16](unsafe { ptr_load[u8](r.base, r.pos + 1) })
     r.pos += 2
@@ -86,7 +86,7 @@ fn kqc_read_u16(mut r: KqcReader) -> Result[(u16, KqcReader), String] {
 }
 
 fn kqc_read_u32(mut r: KqcReader) -> Result[(u32, KqcReader), String] {
-    if r.pos + 4 > r.len { return Err("cache: unexpected eof reading u32") }
+    if r.pos < 0 || r.len < 0 || r.pos > r.len || 4 > r.len - r.pos { return Err("cache: unexpected eof reading u32") }
     let b0 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos) })
     let b1 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos + 1) })
     let b2 = builtin.to[u32](unsafe { ptr_load[u8](r.base, r.pos + 2) })
@@ -96,7 +96,7 @@ fn kqc_read_u32(mut r: KqcReader) -> Result[(u32, KqcReader), String] {
 }
 
 fn kqc_read_u64(mut r: KqcReader) -> Result[(u64, KqcReader), String] {
-    if r.pos + 8 > r.len { return Err("cache: unexpected eof reading u64") }
+    if r.pos < 0 || r.len < 0 || r.pos > r.len || 8 > r.len - r.pos { return Err("cache: unexpected eof reading u64") }
     let mut v: u64 = 0
     let mut i: i64 = 0
     while i < 8 {
@@ -112,7 +112,7 @@ fn kqc_read_str(mut r: KqcReader) -> Result[(String, KqcReader), String] {
     let (ulen, r1) = kqc_read_u32(r)?
     r = r1
     let n = qdb_i64(ulen)
-    if n < 0 || r.pos + n > r.len { return Err("cache: string out of bounds") }
+    if n < 0 || r.pos < 0 || r.pos > r.len || n > r.len - r.pos { return Err("cache: string out of bounds") }
     if n == 0 { return Ok(("", r)) }
     let sl = r.bytes.slice_owned(r.pos, r.pos + n) catch { return Err("cache: oom string slice") }
     defer sl.drop()
@@ -123,6 +123,8 @@ fn kqc_read_str(mut r: KqcReader) -> Result[(String, KqcReader), String] {
 
 fn kqc_hash_range(bytes: DomainBytes, start: i64, count: i64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
+    let n = bytes.len()
+    if start < 0 || count < 0 || start > n || count > n - start { return 1 }
     h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](count))
     if count > 0 {
         let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
@@ -149,6 +151,8 @@ pub struct HydratedPkgSidecar {
     pub exports_digest: u64,
     pub hir_digest: u64,
     pub cbpir_digest: u64,
+    pub decl_index_digest: u64,
+    pub body_hashes: BodyHashMap,
     pub exports: PkgExports,
     pub cgus: DomainVec[CguObjectHandle],
 }
@@ -157,13 +161,26 @@ impl HydratedPkgSidecar {
     pub fn destroy(self) -> void {
         self.exports.destroy()
         self.cgus.destroy()
+        self.body_hashes.destroy()
     }
 }
 
 pub fn encode_pkg_exports_sidecar(exports: PkgExports, input_digest: u64, hir_digest: u64,
                                   cbpir_digest: u64, cgus: DomainVec[CguObjectHandle]) -> Result[DomainBytes, String] {
+    let empty_bodies = BodyHashMap.empty()
+    let result = encode_pkg_exports_sidecar_with_identity(
+        exports, input_digest, hir_digest, cbpir_digest, cgus, 0, empty_bodies,
+    )
+    empty_bodies.destroy()
+    return result
+}
+
+pub fn encode_pkg_exports_sidecar_with_identity(exports: PkgExports, input_digest: u64, hir_digest: u64,
+                                                cbpir_digest: u64, cgus: DomainVec[CguObjectHandle],
+                                                decl_index_digest: u64, body_hashes: BodyHashMap) -> Result[DomainBytes, String] {
     let out = DomainBytes.owned_with_capacity(512) catch { return Err("cache: oom encode") }
-    let res = encode_pkg_exports_sidecar_into(out, exports, input_digest, hir_digest, cbpir_digest, cgus)
+    let res = encode_pkg_exports_sidecar_into(out, exports, input_digest, hir_digest, cbpir_digest, cgus,
+                                              decl_index_digest, body_hashes)
     match res {
         Ok(_) => { return Ok(out) },
         Err(e) => {
@@ -175,7 +192,8 @@ pub fn encode_pkg_exports_sidecar(exports: PkgExports, input_digest: u64, hir_di
 
 fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_digest: u64,
                                    hir_digest: u64, cbpir_digest: u64,
-                                   cgus: DomainVec[CguObjectHandle]) -> Result[void, String] {
+                                   cgus: DomainVec[CguObjectHandle], decl_index_digest: u64,
+                                   body_hashes: BodyHashMap) -> Result[void, String] {
     kqc_put_u32(out, KQEX_MAGIC)?
     kqc_put_u16(out, KQEX_VERSION)?
     kqc_put_u16(out, KQEX_EPOCH)?
@@ -326,6 +344,18 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         out.append_bytes(exports.generic_templates) catch { return Err("cache: oom generic_templates") }
     }
 
+    // Source identity metadata for body-only incremental cutoff.
+    kqc_put_u64(out, decl_index_digest)?
+    kqc_put_u32(out, qdb_u32(body_hashes.items.len()))?
+    i = 0
+    while i < body_hashes.items.len() {
+        let body = body_hashes.items.index_get(i)
+        kqc_put_str(out, body.fn_name)?
+        kqc_put_u32(out, body.decl_index)?
+        kqc_put_u64(out, body.digest)?
+        i += 1
+    }
+
     // Trailer integrity checksum
     let csum = kqc_hash_prefix(out, out.len())
     kqc_put_u64(out, csum)?
@@ -372,15 +402,33 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
     let parsed = decode_pkg_exports_tables(r, exports, cgus)
     match parsed {
         Ok(end_r) => {
-            if end_r.pos != payload_end {
+            let mut identity_r = end_r
+            let (decl_index_digest, r9) = kqc_read_u64(identity_r)?; identity_r = r9
+            let (body_n, r10) = kqc_read_u32(identity_r)?; identity_r = r10
+            let body_hashes = BodyHashMap.empty()
+            let mut bi: i64 = 0
+            while bi < qdb_i64(body_n) {
+                let (fn_name, ra) = kqc_read_str(identity_r)?; identity_r = ra
+                let (decl_index, rb) = kqc_read_u32(identity_r)?; identity_r = rb
+                let (digest, rc) = kqc_read_u64(identity_r)?; identity_r = rc
+                body_hashes.items.push(BodyHashEntry {
+                    fn_name: fn_name,
+                    decl_index: decl_index,
+                    digest: digest,
+                })
+                bi += 1
+            }
+            if identity_r.pos != payload_end {
                 exports.destroy()
                 cgus.destroy()
+                body_hashes.destroy()
                 return Err("cache: trailing bytes in sidecar")
             }
             let recomputed = exports.compute_digest()
             if recomputed != exports_digest {
                 exports.destroy()
                 cgus.destroy()
+                body_hashes.destroy()
                 return Err("cache: exports_digest mismatch on hydrate")
             }
             exports.exports_digest = exports_digest
@@ -389,6 +437,8 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
                 exports_digest: exports_digest,
                 hir_digest: hir_digest,
                 cbpir_digest: cbpir_digest,
+                decl_index_digest: decl_index_digest,
+                body_hashes: body_hashes,
                 exports: exports,
                 cgus: cgus,
             })
@@ -594,6 +644,81 @@ pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
     return buf_as_str(b)
 }
 
+fn cache_pkg_identity_stem(pkg_name: String) -> String {
+    return cache_pkg_stem(pkg_name, 0) + ".identity"
+}
+
+fn cache_encode_pkg_identity(decl_index_digest: u64, body_hashes: BodyHashMap) -> Result[DomainBytes, String] {
+    let out = DomainBytes.owned_with_capacity(128) catch { return Err("cache: oom identity encode") }
+    kqc_put_u32(out, KQEX_MAGIC)?
+    kqc_put_u64(out, decl_index_digest)?
+    kqc_put_u32(out, qdb_u32(body_hashes.items.len()))?
+    let mut i: i64 = 0
+    while i < body_hashes.items.len() {
+        let body = body_hashes.items.index_get(i)
+        kqc_put_str(out, body.fn_name)?
+        kqc_put_u32(out, body.decl_index)?
+        kqc_put_u64(out, body.digest)?
+        i += 1
+    }
+    let checksum = kqc_hash_prefix(out, out.len())
+    kqc_put_u64(out, checksum)?
+    return Ok(out)
+}
+
+fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), String] {
+    let n = bytes.len()
+    if n < 24 { return Err("cache: identity too short") }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    let payload_end = n - 8
+    let expected = kqc_hash_range(bytes, 0, payload_end)
+    let mut tail = KqcReader { bytes: bytes, base: base, len: n, pos: payload_end }
+    let (stored, _) = kqc_read_u64(tail)?
+    if stored != expected { return Err("cache: identity checksum mismatch") }
+    let mut r = KqcReader { bytes: bytes, base: base, len: payload_end, pos: 0 }
+    let (magic, r1) = kqc_read_u32(r)?; r = r1
+    if magic != KQEX_MAGIC { return Err("cache: invalid identity magic") }
+    let (decl, r2) = kqc_read_u64(r)?; r = r2
+    let (count, r3) = kqc_read_u32(r)?; r = r3
+    let bodies = BodyHashMap.empty()
+    let mut i: i64 = 0
+    while i < qdb_i64(count) {
+        let (name, ra) = kqc_read_str(r)?; r = ra
+        let (decl_index, rb) = kqc_read_u32(r)?; r = rb
+        let (digest, rc) = kqc_read_u64(r)?; r = rc
+        bodies.items.push(BodyHashEntry { fn_name: name, decl_index: decl_index, digest: digest })
+        i += 1
+    }
+    if r.pos != payload_end {
+        bodies.destroy()
+        return Err("cache: trailing identity bytes")
+    }
+    return Ok((decl, bodies))
+}
+
+fn hydrate_pkg_identity_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> void {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= db.pkgs.len() { return }
+    let fs = match BuildCacheFs.open(cache_dir) {
+        Ok(value) => value,
+        Err(_) => { return },
+    }
+    defer fs.destroy()
+    let pkg = db.pkgs.index_get(idx)
+    let path = cache_pkg_identity_stem(pkg.pkg_name)
+    if !fs.is_file(path) { return }
+    let bytes = match fs.read_bytes(path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) {
+        Ok(value) => value,
+        Err(_) => { return },
+    }
+    defer bytes.drop()
+    let (decl, bodies) = match cache_decode_pkg_identity(bytes) {
+        Ok(value) => value,
+        Err(_) => { return },
+    }
+    query_set_pkg_identity(db, pkg_id, DeclIndex { digest: decl, source_digest: 0 }, bodies)
+}
+
 fn cache_write_domain_bytes(fs: BuildCacheFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
     fs.write_bytes_atomic(rel_path, data) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
     return Ok(void)
@@ -671,8 +796,11 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
         return Err("cache: missing upstream exports for " + rec.pkg_name)
     }
     let stem = cache_pkg_stem(rec.pkg_name, input_digest)
-    let sidecar_bytes = encode_pkg_exports_sidecar(
+    let pkg_decl_index = db.pkg_decl_indexes.index_get(idx)
+    let pkg_body_hashes = db.pkg_body_hashes.index_get(idx)
+    let sidecar_bytes = encode_pkg_exports_sidecar_with_identity(
         ee.exports, input_digest, he.meta.value_digest, ae.cbpir_digest, ae.cgu_handles,
+        pkg_decl_index.digest, pkg_body_hashes,
     )?
     defer sidecar_bytes.drop()
 
@@ -680,6 +808,9 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     defer fs.destroy()
     cache_write_domain_bytes(fs, stem + ".bpir", ae.cbpir_bytes)?
     cache_write_domain_bytes(fs, stem + ".exports", sidecar_bytes)?
+    let identity = cache_encode_pkg_identity(pkg_decl_index.digest, pkg_body_hashes)?
+    defer identity.drop()
+    cache_write_domain_bytes(fs, cache_pkg_identity_stem(rec.pkg_name), identity)?
     return Ok(stem)
 }
 
@@ -716,8 +847,9 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
 
     let sidecar_raw = cache_read_domain_bytes(fs, exp_rel)?
     defer sidecar_raw.drop()
-    let sidecar = decode_pkg_exports_sidecar(sidecar_raw) catch {
-        return Ok(false)
+    let sidecar = match decode_pkg_exports_sidecar(sidecar_raw) {
+        Ok(value) => value,
+        Err(_) => { return Ok(false) },
     }
     if sidecar.input_digest != input_digest {
         sidecar.destroy()
@@ -738,6 +870,9 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         sidecar.destroy()
         return Ok(false)
     }
+
+    let cached_decl_index = sidecar.decl_index_digest
+    let cached_body_hashes = sidecar.body_hashes
 
     let upstream = query_upstream_packages(db, pkg_id)
     defer upstream.destroy()
@@ -773,6 +908,9 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         sidecar.cgus,
         deps,
     )
+    query_set_pkg_identity(
+        db, pkg_id, DeclIndex { digest: cached_decl_index, source_digest: 0 }, cached_body_hashes,
+    )
     return Ok(true)
 }
 
@@ -781,6 +919,7 @@ pub fn hydrate_db_from_cache(cache_dir: String, db: QueryDb, topo_order: DomainV
     let mut i: i64 = 0
     while i < topo_order.len() {
         let pid = topo_order.index_get(i)
+        hydrate_pkg_identity_from_cache(cache_dir, db, pid)
         if hydrate_pkg_from_cache(cache_dir, db, pid)? {
             hydrated += 1
         }

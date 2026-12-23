@@ -1,11 +1,13 @@
+// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 // Parsed manifests own their vectors. Freeze once at the compiler boundary.
 // The request domain owns the resulting tables. Passes borrow their handles.
 // Explicit release is reserved for the root that received the snapshot.
 package stage1.storage.manifest
 
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.supply_chain_caps.{SupplyChainGrant}
 import std.collections.{Vec}
-import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestDependency, BuildManifest,
+import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestDependency, ManifestGrant, BuildManifest,
     WorkspaceManifest, manifest_new, parse_manifest, parse_mod_kova, inherit_workspace_dependency}
 import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_segments, workspace_host_build_allowed}
 
@@ -29,6 +31,7 @@ pub struct DomainBuildManifest {
     pub allow_experimental: DomainVec[String],
     pub has_allow_unsafe: bool = false,
     pub allow_unsafe: DomainVec[String],
+    pub grants: DomainVec[SupplyChainGrant],
     pub lint: Option[DomainLint] = None,
     pub has_explicit_version: bool = false,
     pub publish: bool = true,
@@ -69,6 +72,13 @@ fn freeze_dependencies(rows: []ManifestDependency) -> DomainVec[DomainDependency
     }
     return out
 }
+fn freeze_grants(rows: []ManifestGrant) -> DomainVec[SupplyChainGrant] {
+    let out = DomainVec[SupplyChainGrant].with_capacity(rows.len())
+    for row in rows {
+        out.push(SupplyChainGrant { via: freeze_rows(row.via.as_slice()) })
+    }
+    return out
+}
 
 pub fn freeze_manifest(move raw: BuildManifest) -> DomainBuildManifest {
     let mut lint: Option[DomainLint] = None
@@ -88,6 +98,7 @@ pub fn freeze_manifest(move raw: BuildManifest) -> DomainBuildManifest {
     let dev_deps = freeze_dependencies(raw.dev_deps.as_slice())
     let allow_experimental = freeze_rows(raw.allow_experimental.as_slice())
     let allow_unsafe = freeze_rows(raw.allow_unsafe.as_slice())
+    let grants = freeze_grants(raw.grants.as_slice())
     return DomainBuildManifest {
         name: raw.name, version: raw.version, fingerprint: raw.fingerprint, min_keel_version: raw.min_keel_version,
         paths: paths, capabilities: capabilities,
@@ -96,6 +107,7 @@ pub fn freeze_manifest(move raw: BuildManifest) -> DomainBuildManifest {
         dev_deps: dev_deps, capability_record: raw.capability_record,
         edition: raw.edition, allow_experimental: allow_experimental,
         has_allow_unsafe: raw.has_allow_unsafe, allow_unsafe: allow_unsafe,
+        grants: grants,
         lint: lint, has_explicit_version: raw.has_explicit_version, publish: raw.publish,
         record_start: raw.record_start, record_end: raw.record_end,
     }
@@ -149,6 +161,8 @@ pub fn domain_manifest_release(m: DomainBuildManifest) {
     m.dependencies.drop()
     m.allow_experimental.drop()
     m.allow_unsafe.drop()
+    for grant in m.grants { grant.via.drop() }
+    m.grants.drop()
     domain_deps_release(m.deps)
     domain_deps_release(m.build_deps)
     domain_deps_release(m.dev_deps)

@@ -135,16 +135,23 @@ impl HirResolveContext {
 
 // ── String & Integer Parsing Helpers ──────────────────────────────────────────
 
-fn hir_is_valid_int_suffix(suf: String) -> bool {
-    return str_eq(suf, "i8") || str_eq(suf, "i16") || str_eq(suf, "i32") ||
-           str_eq(suf, "i64") || str_eq(suf, "isize") ||
-           str_eq(suf, "u8") || str_eq(suf, "u16") || str_eq(suf, "u32") ||
-           str_eq(suf, "u64") || str_eq(suf, "usize")
+pub struct HirParsedInt128 {
+    pub ok: bool,
+    pub overflow: bool,
+    pub hi: u64,
+    pub lo: u64,
 }
 
-pub fn hir_parse_int_literal(raw: String) -> Option[i64] {
+fn hir_is_valid_int_suffix(suf: String) -> bool {
+    return str_eq(suf, "i8") || str_eq(suf, "i16") || str_eq(suf, "i32") ||
+           str_eq(suf, "i64") || str_eq(suf, "i128") || str_eq(suf, "isize") ||
+           str_eq(suf, "u8") || str_eq(suf, "u16") || str_eq(suf, "u32") ||
+           str_eq(suf, "u64") || str_eq(suf, "u128") || str_eq(suf, "usize")
+}
+
+pub fn hir_parse_int_literal_128(raw: String) -> HirParsedInt128 {
     let n = str_len(raw)
-    if n == 0 { return None }
+    if n == 0 { return HirParsedInt128 { ok: false, overflow: false, hi: 0, lo: 0 } }
     let mut i: i64 = 0
     let mut base: u64 = 10
     if n >= 2 && str_at(raw, 0) == 48 {
@@ -154,32 +161,50 @@ pub fn hir_parse_int_literal(raw: String) -> Option[i64] {
         else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
     }
     let u64_max: u64 = builtin.bitcast[u64](-1)
-    let mut acc: u64 = 0
+    let mask32: u64 = 4294967295
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
     let mut digits: i64 = 0
     while i < n {
         let ch = str_at(raw, i)
         if ch == 95 { i += 1; continue } // '_'
-        // Validate type suffix like `i64` / `u32` / `u64` / `usize`
+        // Validate type suffix like `i64` / `i128` / `u32` / `u64` / `u128` / `usize`
         if ch == 105 || ch == 117 {
-            if digits == 0 { return None }
-            if !hir_is_valid_int_suffix(str_slice(raw, i, n)) { return None }
+            if digits == 0 { return HirParsedInt128 { ok: false, overflow: false, hi: 0, lo: 0 } }
+            if !hir_is_valid_int_suffix(str_slice(raw, i, n)) {
+                return HirParsedInt128 { ok: false, overflow: false, hi: 0, lo: 0 }
+            }
             break
         }
         let mut d: i64 = -1
         if ch >= 48 && ch <= 57 { d = ch - 48 }
         else if ch >= 97 && ch <= 102 && base == 16 { d = 10 + (ch - 97) }
         else if ch >= 65 && ch <= 70 && base == 16 { d = 10 + (ch - 65) }
-        if d < 0 || builtin.bitcast[u64](d) >= base { return None }
+        if d < 0 || builtin.bitcast[u64](d) >= base {
+            return HirParsedInt128 { ok: false, overflow: false, hi: 0, lo: 0 }
+        }
         let du = builtin.bitcast[u64](d)
-        if acc > u64_max / base { return None }
-        let prod = acc * base
-        if du > u64_max - prod { return None }
-        acc = prod + du
+        let lo_lo = lo & mask32
+        let lo_hi = lo >> 32
+        let p_lo = lo_lo * base + du
+        let p_mid = lo_hi * base + (p_lo >> 32)
+        let carry = p_mid >> 32
+        if hi > (u64_max - carry) / base {
+            return HirParsedInt128 { ok: false, overflow: true, hi: 0, lo: 0 }
+        }
+        hi = hi * base + carry
+        lo = ((p_mid & mask32) << 32) | (p_lo & mask32)
         digits += 1
         i += 1
     }
-    if digits == 0 { return None }
-    return Some(builtin.bitcast[i64](acc))
+    if digits == 0 { return HirParsedInt128 { ok: false, overflow: false, hi: 0, lo: 0 } }
+    return HirParsedInt128 { ok: true, overflow: false, hi: hi, lo: lo }
+}
+
+pub fn hir_parse_int_literal(raw: String) -> Option[i64] {
+    let parsed = hir_parse_int_literal_128(raw)
+    if !parsed.ok || parsed.hi != 0 { return None }
+    return Some(builtin.bitcast[i64](parsed.lo))
 }
 
 fn hir_hex_val(b: i64) -> i64 {
@@ -277,6 +302,14 @@ pub struct ParsedAnnInfo {
     pub cfg_disabled: bool,
 }
 
+fn hir_checked_alignment(mut hir: TypedHir, span: AstSpan, value: i64) -> u32 {
+    if value < 1 || value > 4096 || (value & (value - 1)) != 0 {
+        hir.diags.error("E0816", span, "alignment must be a power of two between 1 and 4096")
+        return 0
+    }
+    return hir_u32(value)
+}
+
 impl ParsedAnnInfo {
     pub fn new() -> ParsedAnnInfo {
         return ParsedAnnInfo {
@@ -356,6 +389,16 @@ fn hir_cfg_eval_raw(raw: String) -> bool {
         if (str_eq(key, "target_pointer_width") || str_eq(key, "pointer_width")) && !str_eq(val, "64") { return false }
     }
     return true
+}
+
+fn hir_is_trusted_std_pkg(pkg: String) -> bool {
+    return str_eq(pkg, "std") || str_starts_with(pkg, "std.") ||
+        str_eq(pkg, "core") || str_starts_with(pkg, "core.")
+}
+
+fn hir_is_compiler_owned_std_annotation(name: String) -> bool {
+    return str_eq(name, "lang") || str_eq(name, "trusted_sync") ||
+        str_eq(name, "model_invariant")
 }
 
 pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, hir: TypedHir) -> ParsedAnnInfo {
@@ -469,7 +512,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                 }
                                 if aidx < arg_end && aidx < st.len() {
                                     if let Some(v) = hir_parse_int_literal(st.texts.index_get(aidx)) {
-                                        if v > 0 { info.align = hir_u32(v) }
+                                        info.align = hir_checked_alignment(mut hir, ann.span, v)
                                     }
                                     k = aidx
                                 }
@@ -500,7 +543,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                                     while rpos < rlen && str_at(raw, rpos) >= 48 && str_at(raw, rpos) <= 57 { rpos += 1 }
                                     if rpos > astart {
                                         if let Some(v) = hir_parse_int_literal(str_slice(raw, astart, rpos)) {
-                                            if v > 0 { info.align = hir_u32(v) }
+                                            info.align = hir_checked_alignment(mut hir, ann.span, v)
                                         }
                                     }
                                 }
@@ -518,7 +561,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         while k < arg_end && k < st.len() {
                             if st.kinds.index_get(k) == TOK_INT {
                                 if let Some(v) = hir_parse_int_literal(st.texts.index_get(k)) {
-                                    if v > 0 { info.align = hir_u32(v) }
+                                    info.align = hir_checked_alignment(mut hir, ann.span, v)
                                 }
                                 break
                             }
@@ -526,7 +569,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                         }
                     } else if ann.data3 != AST_NONE {
                         if let Some(v) = hir_parse_int_literal(arena.str_at(ann.data3)) {
-                            if v > 0 { info.align = hir_u32(v) }
+                            info.align = hir_checked_alignment(mut hir, ann.span, v)
                         }
                     } else {
                         info.align = 16
@@ -645,6 +688,8 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             } else if str_eq(name, "callback_sync") {
                 info.is_callback_sync = true
             }
+        } else if hir_is_trusted_std_pkg(hir.module.pkg_name) && hir_is_compiler_owned_std_annotation(name) {
+            info.stripped_count += 1
         } else {
             let mut declared = false
             for td in hir.types {
@@ -881,11 +926,21 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                 return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation steps")
             }
             if node.kind == AST_EXPR_INT {
-                if let Some(v) = hir_parse_int_literal(arena.str_at(node.data0)) {
-                    values.push(HirConstStackVal { bits: v, is_unsigned_hi: v < 0 })
-                    continue
+                let parsed = hir_parse_int_literal_128(arena.str_at(node.data0))
+                if parsed.ok {
+                    if parsed.hi == 0 {
+                        let v = builtin.bitcast[i64](parsed.lo)
+                        values.push(HirConstStackVal { bits: v, is_unsigned_hi: v < 0 })
+                        continue
+                    }
+                    // Valid >64-bit 128-bit integer literal: defer to typed const-getter lowering
+                    // so `const` declarations of type `i128`/`u128` preserve all 128 bits.
+                    return hir_const_eval_unfoldable()
                 }
-                return hir_const_eval_invalid(node.span, "integer literal overflows 64-bit integer range")
+                if parsed.overflow {
+                    return hir_const_eval_invalid(node.span, "integer literal overflows 128-bit integer range")
+                }
+                return hir_const_eval_invalid(node.span, "invalid integer literal")
             }
             if node.kind == AST_EXPR_BOOL {
                 values.push(hir_const_val_signed(if node.flags != 0 { 1 } else { 0 }))
