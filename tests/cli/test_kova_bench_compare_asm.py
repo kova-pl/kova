@@ -112,6 +112,7 @@ class BenchTests(unittest.TestCase):
         for item in (report, row):
             self.assertEqual((item["runs"], item["warmup"]), (3, 1))
         self.assertEqual(row["name"], self.pkg.name)
+        self.assertEqual(row["unit"], "process_ns")
         samples = row["samples_ns"]
         self.assertEqual(len(samples), 3)
         self.assertEqual(samples, sorted(samples))
@@ -206,6 +207,23 @@ fn main() -> i64 {{
                 self.assertIn("fixed |", table)
                 self.assertEqual("REGRESSION" in table, status == 1)
 
+    def test_compare_rejects_incompatible_units(self):
+        base = self.root / "process.json"
+        args = ("--runs=1", "--warmup=0")
+        self.bench(*args, "--out", base)
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench workload: 4 iterations, 200 ns total, 50 ns/op")
+    return 0
+}
+""")
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--compare", base],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("incompatible measurement units for workload", result.stderr)
+
     def test_fail_regression_requires_matching_benchmark(self):
         base = self.root / "base.json"
         base.write_text(json.dumps({"benchmarks": [{"name": "other", "median_ns": 10}]}))
@@ -292,6 +310,7 @@ fn main() -> i64 {{
         report = json.loads(self.bench("--filter=nonexistent", "--runs=1", "--warmup=0", "--json"))
         row, = report["benchmarks"]
         self.assertEqual(row["name"], self.pkg.name)
+        self.assertEqual(row["unit"], "process_ns")
         sample, = row["samples_ns"]
         self.assertGreater(sample, 0)
 
@@ -389,6 +408,7 @@ fn main() -> i64 {
         report = json.loads(self.bench("--filter=sum", "--runs", "2", "--json"))
         row, = report["benchmarks"]
         self.assertEqual(row["name"], "sum32")
+        self.assertEqual(row["unit"], "ns_per_op")
         self.assertEqual(row["samples_ns"], [50, 50])
         self.assertEqual(row["ops_per_sec"], 20_000_000)
 

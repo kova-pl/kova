@@ -164,14 +164,14 @@ fn bench_cpu() -> String {
 }
 
 struct BenchSeries {
-    name: String, last_run: i64, samples: DomainVec[f64],
+    name: String, unit: String, last_run: i64, samples: DomainVec[f64],
 }
 
-fn bench_record(mut rows: DomainVec[BenchSeries], name: String, ns: f64, run: i64) {
+fn bench_record(mut rows: DomainVec[BenchSeries], name: String, unit: String, ns: f64, run: i64) {
     let mut i = 0
     while i < rows.len() && rows.index_get(i).name != name { i += 1 }
     if i == rows.len() {
-        rows.push(BenchSeries { name: name, last_run: run, samples: DomainVec[f64].new() })
+        rows.push(BenchSeries { name: name, unit: unit, last_run: run, samples: DomainVec[f64].new() })
     } else {
         let mut row = rows.index_get(i)
         row.last_run = run
@@ -227,7 +227,7 @@ fn bench_parse(text: String, filter: String, run: i64, rows: DomainVec[BenchSeri
         if filter != "" && !contains(name, filter) { continue }
         matched_count += 1
         let per_op = builtin.lossy_to[f64](ns) / builtin.lossy_to[f64](iters)
-        bench_record(rows, name, per_op, run)
+        bench_record(rows, name, "ns_per_op", per_op, run)
     }
     return BenchParseResult { saw_any_bench_line: saw_any_bench_line, matched_count: matched_count }
 }
@@ -276,7 +276,7 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             }
             if !named_timings {
                 let name = host_path_basename(unsafe { keel_rt_host_realpath(opts.target) })
-                bench_record(rows, name, builtin.lossy_to[f64](elapsed), i)
+                bench_record(rows, name, "process_ns", builtin.lossy_to[f64](elapsed), i)
             }
         }
         i += 1
@@ -368,6 +368,7 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
         let rate = if median == 0.0 { 0.0 } else { 1000000000.0 / median }
         json.begin_object()
         json.field_str("name", row.name)
+        json.field_str("unit", row.unit)
         json.field_i64("runs", n)
         json.field_i64("warmup", opts.warmup)
         json.field_f64("median_ns", median)
@@ -462,7 +463,7 @@ pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
 }
 
 struct BenchBase {
-    name: String, median: f64,
+    name: String, unit: String, median: f64,
 }
 
 fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
@@ -477,14 +478,16 @@ fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, Jso
         while cursor.next_array_elem()? {
             cursor.expect_object_start()?
             let mut name = ""
+            let mut unit = ""
             let mut median = -1.0
             while let Some(key) = cursor.next_object_field()? {
                 if key == "name" { name = cursor.read_string()? }
+                else if key == "unit" { unit = cursor.read_string()? }
                 else if key == "median_ns" { median = cursor.read_f64()? }
                 else { cursor.skip_value()? }
             }
             if name == "" || median < 0.0 { return Ok(false) }
-            base.push(BenchBase { name: name, median: median })
+            base.push(BenchBase { name: name, unit: unit, median: median })
         }
     }
     cursor.expect_eof()?
@@ -510,7 +513,12 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
         let mut prior = -1.0
         for j in 0..base.len() {
             let entry = base.index_get(j)
-            if entry.name == row.name { prior = entry.median; break }
+            if entry.name != row.name { continue }
+            if entry.unit != "" && row.unit != "" && entry.unit != row.unit {
+                return Err("incompatible measurement units for " + row.name)
+            }
+            prior = entry.median
+            break
         }
         if prior <= 0.0 {
             let label = if prior == 0.0 { "0 ns" } else { "-" }
