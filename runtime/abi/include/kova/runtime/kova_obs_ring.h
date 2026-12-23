@@ -1,3 +1,4 @@
+/* verify_cmd: python3 -B -m unittest -v tests/tooling/test_obs_ring_abi_parity.py tests/tooling/test_obs_zero_cost_asm_gate.py && python3 -B scripts/ci_obs_zero_cost_asm_gate.py && git diff --check */
 #ifndef KOVA_RUNTIME_OBS_RING_H
 #define KOVA_RUNTIME_OBS_RING_H
 
