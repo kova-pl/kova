@@ -1144,9 +1144,7 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
         wrapper->addFnAttr(llvm::Attribute::NoUnwind);
     }
     // Keep runtime C ABI wrappers linkable without making them wasm-ld GC roots.
-    if (config_.is_wasm && !runtime_package) {
-        wrapper->addFnAttr("wasm-export-name", ename);
-    }
+    if (config_.is_wasm && !runtime_package) wrapper->addFnAttr("wasm-export-name", ename);
 
     auto saved_ip = builder_.saveIP();
     auto* entry_bb = llvm::BasicBlock::Create(ctx_, "entry", wrapper);
