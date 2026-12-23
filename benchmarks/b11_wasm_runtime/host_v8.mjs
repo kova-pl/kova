@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// verify_cmd: PYTHONPATH=. python3 -B -m unittest -v benchmarks.test_benchmark_discipline benchmarks.test_run_all_suites benchmarks.b7_json_string_cow.test_run benchmarks.b11_wasm_runtime.test_freestanding benchmarks.b11_wasm_runtime.test_run && git diff --check
 
 import {readFileSync} from "node:fs"
 import {performance} from "node:perf_hooks"
@@ -108,6 +109,9 @@ async function wasmRun(options) {
     numberOption(options, "rounds", 1),
     numberOption(options, "warmup", 0),
   )
+  if (options["stdout-only"] === "true") {
+    return samples[0].value
+  }
   return {
     mode: "wasm-run",
     runtime: "node-v8",
@@ -154,7 +158,7 @@ async function main() {
   else if (options.mode === "wasm-run") result = await wasmRun(options)
   else if (options.mode === "native-run") result = await nativeRun(options)
   else throw new Error(`unknown --mode: ${options.mode}`)
-  process.stdout.write(`${JSON.stringify(result)}\n`)
+  process.stdout.write(typeof result === "string" ? `${result}\n` : `${JSON.stringify(result)}\n`)
 }
 
 main().catch(error => {

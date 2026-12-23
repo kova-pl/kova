@@ -102,6 +102,10 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
         self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 19)
 
+    def test_par_is_classified_as_core_concurrency(self):
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["packages"]["std.par"]["tier"], "TIER1_FREEZE")
+
     def test_resource_failure_and_policy_contracts(self):
         self.write_manifest()
         self.write("runtime/main.kova", "package rt")
