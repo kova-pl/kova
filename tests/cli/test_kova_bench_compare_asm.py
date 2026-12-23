@@ -202,7 +202,9 @@ fn main() -> i64 {
         base.write_text(original)
         alias = self.root / "alias.json"
         alias.symlink_to(base)
-        for output in (base, alias):
+        hard_link = self.root / "hard link.json"
+        os.link(base, hard_link)
+        for output in (base, alias, hard_link):
             with self.subTest(output=output):
                 result = subprocess.run(
                     [KOVA, "bench", self.pkg, "--compare", base, "--out", output],
