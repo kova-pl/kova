@@ -848,7 +848,7 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
         out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
         return true;
     }
-    if (kind == CBPIR_INTOP_CTZ) { unsigned bits = types_.integer_bits(a.type_id); if (bits == 0u) bits = a.v->getType()->getIntegerBitWidth(); if (bits == 0u) bits = 32u; auto* ctz_ty = llvm::Type::getIntNTy(ctx_, bits); llvm::Value* operand = a.v->getType() == ctz_ty ? a.v : builder_.CreateZExtOrTrunc(a.v, ctz_ty); auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ctz_ty}); llvm::Value* result = builder_.CreateCall(fn, {operand, llvm::ConstantInt::getFalse(ctx_)}); auto* i32_ty = llvm::Type::getInt32Ty(ctx_); if (result->getType() != i32_ty) result = builder_.CreateZExt(result, i32_ty); out = {result, ins.type_id, 0}; return true; }
+    if (kind == CBPIR_INTOP_CTZ) { unsigned bits = types_.integer_bits(a.type_id); if (bits == 0u) bits = a.v->getType()->getIntegerBitWidth(); if (bits == 0u) bits = 32u; auto* ctz_ty = llvm::Type::getIntNTy(ctx_, bits); llvm::Value* operand = a.v->getType() == ctz_ty ? a.v : builder_.CreateZExtOrTrunc(a.v, ctz_ty); auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ctz_ty}); llvm::Value* result = builder_.CreateCall(fn, {operand, llvm::ConstantInt::getFalse(ctx_)}); auto* i32_ty = llvm::Type::getInt32Ty(ctx_); if (result->getType() != i32_ty) result = builder_.CreateZExtOrTrunc(result, i32_ty); out = {result, ins.type_id, 0}; return true; }
     if (kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB) {
         auto iid = (kind == CBPIR_INTOP_SATURATING_ADD)
             ? (is_uns ? llvm::Intrinsic::uadd_sat : llvm::Intrinsic::sadd_sat)
