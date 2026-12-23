@@ -276,6 +276,9 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
                 is_err_ret = builder_.CreateICmpEQ(
                     nullable_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
             }
+        } else if (rt && rt->kind == CBPIR_TY_OPT && types_.is_niche_opt(fd.ret_type)) {
+            is_err_ret = niche_is_none(builder_, types_, rt->first, coerced.v, err);
+            if (!is_err_ret) return false;
         } else if (rt && (rt->kind == CBPIR_TY_RES || rt->kind == CBPIR_TY_OPT) &&
                    coerced.v && coerced.v->getType()->isStructTy()) {
             llvm::Value* tag = builder_.CreateExtractValue(coerced.v, {0u});
