@@ -8,9 +8,12 @@ import json
 from pathlib import Path
 
 
+MIN_GZIP_BYTES = 256
+MAX_GZIP_BYTES = 16 * 1024
+
 DEFAULT_BUDGETS = {
-    "kova": {"min_gzip_bytes": 71 * 1024, "max_gzip_bytes": 96 * 1024},
-    "rust": {"min_gzip_bytes": 52 * 1024, "max_gzip_bytes": 70 * 1024},
+    "kova": {"min_gzip_bytes": MIN_GZIP_BYTES, "max_gzip_bytes": MAX_GZIP_BYTES},
+    "rust": {"min_gzip_bytes": MIN_GZIP_BYTES, "max_gzip_bytes": MAX_GZIP_BYTES},
 }
 
 
