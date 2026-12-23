@@ -820,18 +820,18 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                                 view_.extra_u32[ins.op0 + 1u] == st->name_sym &&
                                 ins.op1 != sinfo->fields.size());
         PirPlace slot{};
+        llvm::Value* acc = nullptr;
+        std::vector<uint8_t> written;
         if (large_agg) {
             slot = alloc_local(fctx, ins.type_id, err, "agg.tmp");
             if (!slot.ptr) return false;
+            written.resize(sinfo->fields.size(), 0u);
+        } else {
+            acc = make_default_value(builder_, types_, ins.type_id, err);
+            if (!acc) return fail_null(err, "make_default_value", ins.type_id);
         }
-        auto* acc = make_default_value(builder_, types_, ins.type_id, err);
-        if (!acc) return fail_null(err, "make_default_value", ins.type_id);
-        if (large_agg) emit_store_val(fctx, acc, slot.ptr, slot.align);
-        auto store_field = [&](const PirStructFieldInfo& f, const PirVal& fv) {
-            PirVal coerced{};
-            if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
-            auto* val = coerced.v;
-            if (!val) return true;
+        auto store_field = [&](size_t fi, llvm::Value* val) {
+            const auto& f = sinfo->fields[fi];
             if (large_agg) {
                 auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
                 llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
@@ -840,12 +840,20 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 auto* fptr = builder_.CreateInBoundsGEP(agg_ty, slot.ptr, idx);
                 const auto align = field_access_align(mod_.getDataLayout(), fptr, val->getType(), f.field_align);
                 emit_store_val(fctx, val, fptr, align.value());
+                written[fi] = 1u;
             } else {
                 llvm::SmallVector<unsigned, 2> path;
                 if (f.custom_layout) path.push_back(0u);
                 path.push_back(f.phys_index);
                 acc = builder_.CreateInsertValue(acc, val, path);
             }
+        };
+        auto set_field = [&](size_t fi, const PirVal& fv) {
+            const auto& f = sinfo->fields[fi];
+            if (types_.is_void(f.type_id)) return true;
+            PirVal coerced{};
+            if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
+            if (coerced.v) store_field(fi, coerced.v);
             return true;
         };
         if (is_tagged) {
@@ -856,9 +864,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 if (!key.empty() && key.back() == '=') key.remove_suffix(1);
                 PirVal fv{};
                 if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
-                for (const auto& f : sinfo->fields) {
-                    if (f.name == key) {
-                        if (!store_field(f, fv)) return false;
+                for (size_t fi = 0; fi < sinfo->fields.size(); ++fi) {
+                    if (sinfo->fields[fi].name == key) {
+                        if (!set_field(fi, fv)) return false;
                         break;
                     }
                 }
@@ -867,13 +875,22 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             for (uint32_t i = 0; i < ins.op1 && i < sinfo->fields.size(); ++i) {
                 const uint32_t vid = view_.extra_u32[ins.op0 + i];
                 if (vid == CBPIR_NONE) continue;
-                const auto& f = sinfo->fields[i];
                 PirVal fv{};
                 if (!eval_val(fctx, vid, fv, err)) return false;
-                if (!store_field(f, fv)) return false;
+                if (!set_field(i, fv)) return false;
             }
         }
-        if (large_agg) acc = builder_.CreateAlignedLoad(agg_ty, slot.ptr, llvm::Align(slot.align));
+        if (large_agg) {
+            // Default only omitted fields so fully written aggregates need no initial memset.
+            for (size_t fi = 0; fi < written.size(); ++fi) {
+                const auto type_id = sinfo->fields[fi].type_id;
+                if (written[fi] || types_.is_void(type_id)) continue;
+                auto* def = make_default_value(builder_, types_, type_id, err);
+                if (!def) return fail_null(err, "make_default_value", type_id);
+                store_field(fi, def);
+            }
+            acc = builder_.CreateAlignedLoad(agg_ty, slot.ptr, llvm::Align(slot.align));
+        }
         record_ssa({acc, ins.type_id, 0});
         return true;
     }
@@ -1255,6 +1272,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 PirVal coerced{};
                 if (!coerce_val(fctx, val, at_raw->first, coerced, err)) return false;
                 val = coerced;
+            }
+            if (llvm::isa<llvm::UndefValue>(val.v)) {
+                record_ssa({llvm::PoisonValue::get(aty), ins.type_id, 0});
+                return true;
             }
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "arr.rep");
             if (!slot.ptr) return false;

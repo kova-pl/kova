@@ -325,7 +325,8 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "builtin.ptr_add") || str_eq(bname, "builtin.ptr_offset") ||
         str_eq(bname, "builtin.stack_addr") || str_eq(bname, "builtin.rotl") ||
         str_eq(bname, "builtin.rotr") || str_eq(bname, "builtin.ctz_u8") ||
-        str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32")
+        str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32") ||
+        str_eq(bname, "builtin.uninit")
     let is_simd = str_eq(bname, "builtin.splat_u8x16") || str_eq(bname, "builtin.splat_u16x8") ||
         str_eq(bname, "builtin.splat_u32x4") || str_eq(bname, "builtin.splat_u16x16") ||
         str_eq(bname, "builtin.splat_u32x8") || str_eq(bname, "builtin.simd_splat_u8x16") ||
@@ -461,6 +462,9 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     let mut flags: u16 = HIR_EFLAG_BUILTIN
     if is_typed_alloc && (targs.len() != 1 || a_len != 1) {
         hir.diags.error("E0202", node.span, "typed allocation requires one element type and one count")
+    }
+    if str_eq(bname, "builtin.uninit") && (targs.len() != 1 || a_len != 0) {
+        hir.diags.error("E0202", node.span, "builtin.uninit requires one type argument and zero value arguments")
     }
     if is_size || is_typed_alloc {
         ret_ty = HIR_TID_I64
@@ -1026,6 +1030,24 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_bname = "$prim.slice_as_mut_ptr"
                 prim_ret = hir.pool.intern_ptr(rrow.first, true)
             }
+        } else if rrow.kind == HIR_TY_MAYBE_UNINIT {
+            if str_eq(mname, "as_mut_ptr") && a_len == 0 {
+                prim_bname = "$prim.maybe_uninit_as_mut_ptr"
+                prim_ret = hir.pool.intern_ptr(rrow.first, true)
+            } else if str_eq(mname, "as_ptr") && a_len == 0 {
+                prim_bname = "$prim.maybe_uninit_as_ptr"
+                prim_ret = hir.pool.intern_ptr(rrow.first, false)
+            } else if str_eq(mname, "write") && a_len == 1 {
+                prim_bname = "$prim.maybe_uninit_write"
+                prim_ret = hir.pool.intern_ptr(rrow.first, true)
+                prim_arg_exp = rrow.first
+            } else if str_eq(mname, "assume_init") && a_len == 0 {
+                if cur_st.unsafe_mem_level != cur_st.closure_level {
+                    hir.diags.error("E0224", node.span, "MaybeUninit.assume_init requires unsafe")
+                }
+                prim_bname = "$prim.maybe_uninit_assume_init"
+                prim_ret = rrow.first
+            }
         } else if rrow.kind == HIR_TY_ARRAY {
             if str_eq(mname, "len") && a_len == 0 {
                 prim_bname = "$prim.len"
@@ -1077,6 +1099,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             ai += 1
         }
         if !str_eq(prim_bname, "") {
+            if str_eq(prim_bname, "$prim.maybe_uninit_write") && args_out.len() >= 2 {
+                let val_ty = hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id
+                if !hir.pool.types_compatible(rrow.first, val_ty) {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.write argument type mismatch")
+                }
+            }
             let as_ = hir.push_extra_vec(args_out)
             let bsym = hir.pool.intern_sym(prim_bname)
             let pflags = HIR_EFLAG_BUILTIN | (if str_eq(prim_bname, "$prim.str_as_bytes") { HIR_EFLAG_BORROW_LOAN } else { 0 })

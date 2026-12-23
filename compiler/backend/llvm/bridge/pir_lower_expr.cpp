@@ -105,6 +105,10 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {llvm::Constant::getNullValue(dst_ty), dst_type_id, 0};
         return true;
     }
+    if (llvm::isa<llvm::UndefValue>(in.v)) {
+        out = {llvm::PoisonValue::get(dst_ty), dst_type_id, 0};
+        return true;
+    }
     const auto* src_t = types_.raw_type(in.type_id);
     const auto* dst_t = types_.raw_type(dst_type_id);
     if (in.v->getType() == dst_ty) {
@@ -1436,6 +1440,12 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         }
         const auto& c = view_.consts[ins.op0];
         uint32_t tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : c.type_id;
+        if ((ins.flags & CBPIR_IF_AUX_A) != 0u && c.len_or_hi == CBPIR_CONST_UNDEF) {
+            llvm::Type* ty = types_.get_type(tid, err);
+            if (!ty) return false;
+            record_ssa({ty->isVoidTy() ? nullptr : static_cast<llvm::Value*>(llvm::PoisonValue::get(ty)), tid, 0});
+            return true;
+        }
         if (types_.is_text(tid)) {
             std::string_view raw;
             if (!resolve_cbpir_strtab_span(view_.strtab, view_.strtab_len,
@@ -1466,6 +1476,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!ty) return false;
         if (ty->isVoidTy()) {
             record_ssa({nullptr, tid, 0});
+            return true;
+        }
+        if (c.len_or_hi == CBPIR_CONST_UNDEF) {
+            record_ssa({llvm::PoisonValue::get(ty), tid, 0});
             return true;
         }
         if (ty->isFloatTy()) {

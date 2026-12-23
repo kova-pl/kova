@@ -204,6 +204,7 @@ bool PirLowerer::is_large_agg_type(llvm::Type* ty) const noexcept {
 
 void PirLowerer::emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_ptr, uint64_t dst_align) {
     if (!val || !dst_ptr) return;
+    if (llvm::isa<llvm::UndefValue>(val)) return;
     const uint64_t eff_align = std::max<uint64_t>(1u, dst_align);
     llvm::Type* vty = val->getType();
     if (is_large_agg_type(vty)) {
@@ -1570,6 +1571,13 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.sp = dwarf_.create_subprogram(fn, logical_name, fn->getName(), fctx.fn_file_id, fn_line, false);
 
     // Entry block
+    llvm::IRBuilderBase::FastMathFlagGuard fmf_guard(builder_);
+    llvm::FastMathFlags fmf;
+    if ((fd.flags & CBPIR_FN_FAST_MATH) != 0u) {
+        fmf.setAllowReassoc(true);
+        fmf.setAllowContract(true);
+    }
+    builder_.setFastMathFlags(fmf);
     fctx.entry_bb = llvm::BasicBlock::Create(ctx_, "entry", fn);
     builder_.SetInsertPoint(fctx.entry_bb);
     dwarf_.set_location(builder_, fctx.sp, fctx.fn_file_id, fn_line, 1u, fctx.fn_file_id);
