@@ -188,6 +188,7 @@ async function standaloneBridge(compiler, work) {
 
 async function standalonePruning(compiler, work, t) {
   const input = join(work, "pure.kova")
+  await writeFile(input, "fn main() -> i64 { return 42 }")
   const targetArg = `--target=${browserTarget}`
   const output = join(work, "min-size.wasm")
   build(compiler, input, output, work, [targetArg, "-Oz", "--wasm-bridge=full"])
@@ -216,10 +217,28 @@ async function standalonePruning(compiler, work, t) {
   const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
   assert.deepEqual(exported.sort(), ["keel_fn_main", "memory"])
   assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
-  const layered = join(work, "min-size-layered")
-  build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
-  const mapping = JSON.parse(await readFile(join(layered, "importmap.json")))
-  assert.ok(WebAssembly.validate(await readFile(join(layered, mapping.imports[mapping.entry]))))
+  // Pull the arena member out of the archive. Its C ABI must still work
+  // without exposing the manager, DMA and island wrappers to JavaScript.
+  const arena = join(work, "arena.kova")
+  await writeFile(arena, `extern "C" fn keel_chunk_mgr_create(budget: i64) -> usize
+extern "C" fn keel_chunk_mgr_dispose(manager: usize)
+@export("probe")
+fn probe() -> i64 {
+    let manager = unsafe { keel_chunk_mgr_create(65536) }
+    if manager == 0 { return 0 }
+    unsafe { keel_chunk_mgr_dispose(manager) }
+    return 42
+}
+`)
+  for (const level of ["-Os", "-Oz"]) {
+    build(compiler, arena, small, work, [targetArg, level, "--wasm-bridge=none"])
+    const {instance} = await WebAssembly.instantiate(await readFile(small))
+    assert.deepEqual(Object.keys(instance.exports).sort(), ["memory", "probe"])
+    assert.equal(instance.exports.probe(), 42n)
+    const {stdout} = cli(compiler, ["check", arena, targetArg, level, "--emit-llvm"], work)
+    assert.match(stdout, /\boptsize\b/)
+    assert.equal(/\bminsize\b/.test(stdout), level === "-Oz")
+  }
   t.diagnostic(`-Oz standalone raw/gzip bytes: ${bytes.length}/${gzip}`)
   t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
 }
@@ -1362,6 +1381,16 @@ async function runLayeredSelection(compiler, work, t, stage1) {
 
 for (const compilerPath of compilers) {
   const compiler = basename(compilerPath) === compilerPath ? compilerPath : resolve(compilerPath)
+  if (target === browserTarget) {
+    test(`${basename(compiler)} size optimization and standalone bridge`, async t => {
+      const work = await mkdtemp(join(process.cwd(), "wasm-size-"))
+      try {
+        await standalonePruning(compiler, work, t)
+      } finally {
+        await rm(work, {recursive: true, force: true, maxRetries: 3})
+      }
+    })
+  }
   test(`${basename(compiler)} ${target}`, async t => {
     const wasm64Probe = Uint8Array.of(
       0, 97, 115, 109, 1, 0, 0, 0,
@@ -1389,7 +1418,12 @@ for (const compilerPath of compilers) {
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
           await mutableIsland(compiler, work, stage1)
-          await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))
+          const input = join(work, "pure.kova")
+          const targetArg = `--target=${browserTarget}`
+          const layered = join(work, "min-size-layered")
+          build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
+          const mapping = JSON.parse(await readFile(join(layered, "importmap.json")))
+          assert.ok(WebAssembly.validate(await readFile(join(layered, mapping.imports[mapping.entry]))))
         }
         if (target === "wasm32-wasip2") await wasip2Stdout(compiler, work)
       }
