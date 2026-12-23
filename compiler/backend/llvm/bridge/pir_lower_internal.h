@@ -350,6 +350,7 @@ private:
 
         std::vector<llvm::Value*> ssa_vals;
         std::vector<uint32_t> ssa_types;
+        std::vector<uint8_t> ssa_void_done;
         std::vector<uint32_t> result_to_inst;
         std::vector<llvm::BasicBlock*> cfg_bbs;
         std::vector<llvm::Value*> param_vals;
@@ -375,12 +376,16 @@ private:
     void record_ssa_val(FnCtx& fctx, uint32_t inst_local, bool as_stmt,
                         const PirVal& v, PirVal& out) noexcept {
         out = v;
-        if (as_stmt || fctx.is_raw_ssa) {
-            if (inst_local < fctx.ssa_vals.size() && v.v) {
-                fctx.ssa_vals[inst_local] = v.v;
-                fctx.ssa_types[inst_local] = v.type_id;
-            }
+        if ((!as_stmt && !fctx.is_raw_ssa) || inst_local >= fctx.ssa_vals.size()) return;
+        if (v.v) {
+            fctx.ssa_vals[inst_local] = v.v;
+        } else if (inst_local < fctx.ssa_void_done.size() && types_.is_void(v.type_id)) {
+            // Void instructions can have side effects even without an LLVM value.
+            fctx.ssa_void_done[inst_local] = 1u;
+        } else {
+            return;
         }
+        fctx.ssa_types[inst_local] = v.type_id;
     }
 
     static constexpr uint64_t kLargeAggThreshold = 64u;

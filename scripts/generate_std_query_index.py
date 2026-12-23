@@ -42,6 +42,9 @@ ALIASES = {
     "tcplistener": "std.net.TcpListener",
     "file": "std.fs.File",
     "channel": "std.sync.Channel",
+    "popcnt": "std.bits.count_ones_u64",
+    "tzcnt": "std.bits.trailing_zeros_u64",
+    "lzcnt": "std.bits.leading_zeros_u64",
 }
 # Compiler syntax with a std entry point. The parser supplies the surface
 # spelling, the std scan supplies the import, and the doc runner checks usage.

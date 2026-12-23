@@ -1,0 +1,250 @@
+//! HTTP/2 over the native sans-IO engine. Keep one transport per session.
+//! Submit headers, pump until they drain, then submit DATA on that stream.
+//! Poll until WantRead or WantWrite before pumping again. Retire both
+//! session and transport on EOF or a pump error.
+package std.http.h2
+
+import std.http.h2_sansio.{H2Session, H2Config, H2Err, H2Event, h2_backend_name}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_len, byte_at}
+import std.net.{TcpStream}
+import std.tls.{TlsStream, TlsClientConfig, TlsServerConfig}
+import std.time.{Deadline, Instant}
+import std.io.{Reader, Writer, write_all}
+
+pub struct H2Header {
+    pub name: String,
+    pub value: String,
+}
+
+@unique
+pub struct H2ClientConn {
+    session: H2Session,
+}
+
+@unique
+pub struct H2ServerConn {
+    session: H2Session,
+}
+
+pub fn backend_name() -> String { return h2_backend_name() }
+
+fn valid_field(text: String, name: bool) -> bool {
+    if name && text == "" { return false }
+    let mut i = 0
+    while i < byte_len(text) {
+        let c = byte_at(text, i)
+        if c == 0 || c == 10 || c == 13 { return false }
+        if name && (c <= 32 || c >= 127 || (c >= 65 && c <= 90) || (c == 58 && i != 0)) { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn encode_h2_header_block(headers: []H2Header) -> Result[Bytes, H2Err] {
+    if headers.len() == 0 || headers.len() > 128 { return Err(H2Err.Invalid) }
+    let mut out = Bytes.new()
+    let mut i = 0
+    let mut regular = false
+    while i < headers.len() {
+        let h = headers[i]
+        if !valid_field(h.name, true) || !valid_field(h.value, false) { return Err(H2Err.Invalid) }
+        if byte_at(h.name, 0) == 58 {
+            if regular || byte_len(h.name) == 1 { return Err(H2Err.Invalid) }
+        } else { regular = true }
+        if byte_len(h.name) + byte_len(h.value) + out.len() + 2 > 65536 { return Err(H2Err.Limit(65536)) }
+        out.append_str(h.name) catch { return Err(H2Err.System) }
+        out.push_byte(0) catch { return Err(H2Err.System) }
+        out.append_str(h.value) catch { return Err(H2Err.System) }
+        out.push_byte(0) catch { return Err(H2Err.System) }
+        i += 1
+    }
+    return Ok(move out)
+}
+
+pub fn decode_h2_header_block(block: Bytes) -> Result[Vec[H2Header], H2Err] {
+    if block.len() > 65536 { return Err(H2Err.Limit(65536)) }
+    let mut fields = Vec[H2Header].new()
+    let mut pos = 0
+    while pos < block.len() {
+        let Some(k) = block.index_of_byte(0, pos) else { return Err(H2Err.Invalid) }
+        let Some(v) = block.index_of_byte(0, k + 1) else { return Err(H2Err.Invalid) }
+        let name = Bytes.from_slice(block.as_slice()[pos..k]).to_str() catch { return Err(H2Err.Invalid) }
+        let value = Bytes.from_slice(block.as_slice()[k + 1..v]).to_str() catch { return Err(H2Err.Invalid) }
+        if !valid_field(name, true) || !valid_field(value, false) || fields.len() == 128 { return Err(H2Err.Invalid) }
+        fields.push(H2Header { name: name, value: value })
+        pos = v + 1
+    }
+    return Ok(move fields)
+}
+
+/// Pass this wire-format list to either TLS config's prepare_with_alpn.
+pub fn h2_alpn() -> Result[Bytes, H2Err] {
+    let mut list = Bytes.new()
+    list.push_byte(2) catch { return Err(H2Err.System) }
+    list.append_str("h2") catch { return Err(H2Err.System) }
+    return Ok(move list)
+}
+
+enum Channel {
+    Clear(TcpStream),
+    Secure(TlsStream),
+}
+
+@unique
+pub struct H2Transport {
+    channel: Channel,
+    retired: bool,
+}
+
+fn handshake_deadline(ticks: i64) -> Deadline {
+    if ticks == 0 { return Deadline.none() }
+    return Deadline.new(Instant.from_raw_ns(ticks))
+}
+
+impl H2Transport {
+    /// Takes ownership of the TCP stream on every path. Only advertise h2.
+    pub fn connect_tls(stream: TcpStream, config: TlsClientConfig) -> Result[H2Transport, H2Err] {
+        let mut tcp = stream
+        let protocols = h2_alpn() catch error { tcp.close(); return Err(error) }
+        let prepared = config.prepare_with_alpn(protocols) catch { tcp.close(); return Err(H2Err.System) }
+        defer prepared.destroy()
+        let tls = TlsStream.connect_prepared(tcp, prepared, handshake_deadline(config.deadline_ns)) catch {
+            tcp.close()
+            return Err(H2Err.System)
+        }
+        return H2Transport.tls(tls)
+    }
+
+    /// Same ownership contract as connect_tls, for an accepted TCP stream.
+    pub fn accept_tls(stream: TcpStream, config: TlsServerConfig) -> Result[H2Transport, H2Err] {
+        let mut tcp = stream
+        let protocols = h2_alpn() catch error { tcp.close(); return Err(error) }
+        let prepared = config.prepare_with_alpn(protocols) catch { tcp.close(); return Err(H2Err.System) }
+        defer prepared.destroy()
+        let tls = TlsStream.accept_prepared(tcp, prepared, handshake_deadline(config.deadline_ns)) catch {
+            tcp.close()
+            return Err(H2Err.System)
+        }
+        return H2Transport.tls(tls)
+    }
+
+    /// Takes ownership. Prior knowledge only, without HTTP/1 Upgrade.
+    pub fn h2c(stream: TcpStream) -> H2Transport {
+        return H2Transport { channel: Channel.Clear(stream), retired: false }
+    }
+
+    /// Takes ownership even if negotiation failed.
+    pub fn tls(stream: TlsStream) -> Result[H2Transport, H2Err] {
+        let transport = H2Transport { channel: Channel.Secure(stream), retired: false }
+        let Some(protocol) = stream.selected_alpn() catch { return Err(H2Err.System) } else { return Err(H2Err.Invalid) }
+        let name = protocol.to_str() catch { return Err(H2Err.Invalid) }
+        if name != "h2" { return Err(H2Err.Invalid) }
+        return Ok(move transport)
+    }
+
+    fn pump(mut self, mut session: H2Session) -> Result[bool, H2Err] {
+        if self.retired { return Err(H2Err.Invalid) }
+        self.retired = true
+        let live = match self.channel {
+            Channel.Clear(tcp) => { let mut socket = tcp; pump_stream(mut session, mut socket)? },
+            Channel.Secure(tls) => { let mut socket = tls; pump_stream(mut session, mut socket)? },
+        }
+        self.retired = !live
+        return Ok(live)
+    }
+}
+
+impl Drop for H2Transport {
+    fn drop(move self) -> void {
+        match self.channel {
+            Channel.Clear(tcp) => { let mut socket = tcp; socket.close() },
+            Channel.Secure(tls) => { if self.retired { tls.abort() } else { tls.close() catch {} } },
+        }
+    }
+}
+
+// Flush before reading. Return after progress so a writer never blocks
+// waiting for a response to a still-incomplete stream. False means EOF.
+fn pump_stream[S: Reader + Writer](mut session: H2Session, mut socket: S) -> Result[bool, H2Err] {
+    let mut wrote = false
+    while true {
+        let data = session.drain_bytes(16384)?
+        if data.is_empty() { break }
+        write_all(mut socket, data.as_slice()) catch { return Err(H2Err.System) }
+        wrote = true
+    }
+    if wrote { return Ok(true) }
+    let mut input = Bytes.try_with_capacity(16384) catch { return Err(H2Err.System) }
+    input.set_len(16384)
+    let n = socket.read(input.as_mut_slice()) catch { return Err(H2Err.System) }
+    if n == 0 { return Ok(false) }
+    input.set_len(builtin.lossy_to[i64](n))
+    let mut pos = 0
+    while pos < input.len() {
+        let used = session.feed_bytes(input.as_slice()[pos..])?
+        if used == 0 { return Err(H2Err.Invalid) }
+        pos += used
+    }
+    return Ok(true)
+}
+
+// The native queue retains an oversized event until it is read successfully.
+fn next_event(mut session: H2Session) -> Result[H2Event, H2Err] {
+    match session.poll_event(16384) {
+        Ok(event) => { return Ok(move event) },
+        Err(H2Err.Limit(required)) => { return session.poll_event(required) },
+        Err(error) => { return Err(error) },
+    }
+}
+
+impl H2ClientConn {
+    pub fn new(config: H2Config) -> Result[H2ClientConn, H2Err] {
+        return Ok(H2ClientConn { session: config.client()? })
+    }
+
+    pub fn submit_request(mut self, headers: []H2Header, fin: bool) -> Result[i32, H2Err] {
+        let block = encode_h2_header_block(headers)?
+        return self.session.submit_request(block.as_slice(), fin)
+    }
+
+    pub fn submit_data(mut self, id: i32, data: []u8, fin: bool) -> Result[void, H2Err] {
+        return self.session.submit_data(id, data, fin)
+    }
+
+    pub fn feed_bytes(mut self, data: []u8) -> Result[i64, H2Err] { return self.session.feed_bytes(data) }
+    pub fn drain_bytes(mut self, cap: i64) -> Result[Bytes, H2Err] { return self.session.drain_bytes(cap) }
+
+    /// Poll one event at a time until WantRead, WantWrite or Done.
+    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return next_event(mut self.session) }
+
+    pub fn pump_io(mut self, mut transport: H2Transport) -> Result[bool, H2Err] {
+        return transport.pump(mut self.session)
+    }
+}
+
+impl H2ServerConn {
+    pub fn new(config: H2Config) -> Result[H2ServerConn, H2Err] {
+        return Ok(H2ServerConn { session: config.server()? })
+    }
+
+    pub fn submit_response(mut self, id: i32, headers: []H2Header, fin: bool) -> Result[void, H2Err] {
+        let block = encode_h2_header_block(headers)?
+        return self.session.submit_response(id, block.as_slice(), fin)
+    }
+
+    pub fn submit_data(mut self, id: i32, data: []u8, fin: bool) -> Result[void, H2Err] {
+        return self.session.submit_data(id, data, fin)
+    }
+
+    pub fn feed_bytes(mut self, data: []u8) -> Result[i64, H2Err] { return self.session.feed_bytes(data) }
+    pub fn drain_bytes(mut self, cap: i64) -> Result[Bytes, H2Err] { return self.session.drain_bytes(cap) }
+
+    /// Poll one event at a time until WantRead, WantWrite or Done.
+    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return next_event(mut self.session) }
+
+    pub fn pump_io(mut self, mut transport: H2Transport) -> Result[bool, H2Err] {
+        return transport.pump(mut self.session)
+    }
+}
