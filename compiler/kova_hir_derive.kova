@@ -2167,6 +2167,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let budgets = DomainSet[String].new()
     defer budgets.destroy()
     defer test_names.destroy()
+    let mut first_test_span: Option[AstSpan] = None
     let mut fi: i64 = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -2300,6 +2301,9 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 if has_t && !cfg_off && hdrv_extract_named_str(traw, "todo").is_none() {
                     test_names.push(fname)
                     if budget { let _ = budgets.insert(fname) }
+                    if first_test_span.is_none() && !hir_is_synthetic_span(decl.span) {
+                        first_test_span = Some(decl.span)
+                    }
                 }
             }
             i += 1
@@ -2410,7 +2414,7 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         return (hir, None, None)
     }
 
-    let syn_file_id: u16 = builtin.lossy_to[u16](asts.len())
+    let syn_file_id: u16 = HIR_SYNTHETIC_FILE_ID
     let syn_stream = lex_syntax_source(source, "<hir-derived>", syn_file_id)
     let syn_arena = parse_syntax_tokens(syn_stream, 0, syn_file_id)
     if syn_arena.root == AST_NONE {
@@ -2438,7 +2442,11 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             let target_tid = hir_resolve_ast_type(syn_arena, syn_stream_opt, hir, ctx, itmap, HIR_NONE, target_ty_node)
             let target_row = hir.pool.type_row(target_tid)
             let owner_tid = if target_row.def_id != HIR_NONE {
-                hir.types.index_get(hir_i64(target_row.def_id)).type_id
+                let origin_td = hir.types.index_get(hir_i64(target_row.def_id))
+                if !origin_td.is_imported && !hir_is_synthetic_span(origin_td.span) {
+                    hir.record_synthetic_span_origin(decl.span, origin_td.span)
+                }
+                origin_td.type_id
             } else {
                 target_tid
             }
@@ -2480,6 +2488,11 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             method_ids.destroy()
             itmap.destroy()
         } else if decl.kind == AST_FN_DECL {
+            if test_names.len() == 1 {
+                if let Some(t_origin) = first_test_span {
+                    hir.record_synthetic_span_origin(decl.span, t_origin)
+                }
+            }
             let _fid = register_fn_decl(syn_arena, syn_stream_opt, mut hir, mut ctx, syn_file_idx, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
         }
         si += 1

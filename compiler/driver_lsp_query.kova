@@ -1125,6 +1125,12 @@ pub fn lspq_is_ident_char(ch: i64) -> bool {
 
 // ── Span-to-Byte Mapping & Doc Comment Extraction ─────────────────────────────
 
+pub fn lspq_is_real_span_file(engine: LspQueryEngine, file_id: u16) -> bool {
+    if hir_is_synthetic_file_id(file_id) { return false }
+    let fidx = qdb_i64(builtin.to[u32](file_id))
+    return fidx >= 0 && fidx < engine.db.files.len()
+}
+
 fn lspq_tok_len(stream: SyntaxTokenStream, idx: i64) -> i64 {
     if idx >= 0 && idx < stream.lengths.len() {
         let n = stream.lengths.index_get(idx)
@@ -1142,6 +1148,7 @@ fn lspq_diag_bytes(diag: AstDiagnostic, src_len: i64) -> (i64, i64) {
 }
 
 pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -> (i64, i64) {
+    if hir_is_synthetic_span(span) { return (0, 0) }
     let count = stream.len()
     if count == 0 { return (0, 0) }
     let mut ts = syn_to_i64(span.tok_start)
@@ -1169,6 +1176,7 @@ pub fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -
 }
 
 pub fn lspq_find_name_token(stream: SyntaxTokenStream, span: AstSpan, name: String, src_len: i64) -> (i64, i64) {
+    if hir_is_synthetic_span(span) { return (0, 0) }
     let count = stream.len()
     if count == 0 || str_eq(name, "") {
         return lspq_span_bytes(stream, span, src_len)
@@ -1219,6 +1227,7 @@ pub fn lspq_find_name_token(stream: SyntaxTokenStream, span: AstSpan, name: Stri
 }
 
 pub fn lspq_find_member_token(stream: SyntaxTokenStream, span: AstSpan, member_name: String, src_len: i64) -> (i64, i64) {
+    if hir_is_synthetic_span(span) { return (0, 0) }
     let count = stream.len()
     if count == 0 || str_eq(member_name, "") {
         return lspq_span_bytes(stream, span, src_len)
@@ -1292,10 +1301,11 @@ pub fn lspq_extract_doc_comment(source: String, decl_offset: i64) -> String {
 pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_id: u32,
                                  out: DomainVec[LspQueryDiag]) -> (i64, i64) {
     let fidx = qdb_i64(file_id)
+    let fid16 = builtin.truncate[u16](fidx)
+    if hir_is_synthetic_file_id(fid16) || fidx < 0 || fidx >= engine.db.files.len() { return (0, 0) }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(file_id)
     let src_len = byte_len(ft.content)
-    let fid16 = builtin.truncate[u16](fidx)
 
     let seen = DomainMap[String, bool].with_capacity(16)
     defer seen.destroy()
@@ -1432,8 +1442,17 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
         let mut i: i64 = 0
         while i < he.hir.diags.items.len() {
             let hd = he.hir.diags.items.index_get(i)
-            if hd.span.file_id == fid16 {
-                let (off, len) = lspq_span_bytes(st, hd.span, src_len)
+            let mut diag_span = hd.span
+            if hir_is_synthetic_span(diag_span) {
+                if let Some(orig) = he.hir.resolve_synthetic_origin(diag_span) {
+                    diag_span = orig
+                } else {
+                    i += 1
+                    continue
+                }
+            }
+            if !hir_is_synthetic_span(diag_span) && diag_span.file_id == fid16 {
+                let (off, len) = lspq_span_bytes(st, diag_span, src_len)
                 let key = hd.code + ":" + fmt_i64(off) + ":" + hd.msg
                 if !seen.contains(key) {
                     let _old = seen.insert(key, true)

@@ -49,6 +49,24 @@ pub const HIR_SUSP_MAY: u8 = 2
 pub const HIR_XFER_SEND: u8 = 0
 pub const HIR_XFER_THREAD_BOUND: u8 = 1
 
+// Reserved file_id for HIR-synthesized AST nodes (derives, @test entrypoints).
+// Must never collide with real QueryDb / AstArena file IDs.
+pub const HIR_SYNTHETIC_FILE_ID: u16 = 65535
+
+pub fn hir_is_synthetic_file_id(file_id: u16) -> bool {
+    return file_id == HIR_SYNTHETIC_FILE_ID
+}
+
+pub fn hir_is_synthetic_span(span: AstSpan) -> bool {
+    return span.file_id == HIR_SYNTHETIC_FILE_ID
+}
+
+pub struct HirSyntheticSpanOrigin {
+    pub syn_tok_start: u32,
+    pub syn_tok_end: u32,
+    pub origin_span: AstSpan,
+}
+
 // ── HIR Statement Kinds ───────────────────────────────────────────────────────
 
 pub const HIR_STMT_EMPTY: u16 = 0
@@ -284,6 +302,7 @@ pub struct HirGlobal {
     pub type_id: TypeId,
     pub kind: u8,
     pub is_pub: bool,
+    pub is_imported: bool,
     pub is_const: bool,
     pub is_tls: bool,
     pub has_const_int: bool,
@@ -644,6 +663,7 @@ pub struct TypedHir {
     pub imported_shared_monos: DomainMap[String, bool],
     pub extra_u32: DomainVec[u32],
     pub diags: HirDiagnostics,
+    pub synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin],
     // Annotation stripping audit counters (zero raw frontend annotations retained!)
     pub stripped_frontend_annotations: u32,
     pub preserved_abi_flags_count: u32,
@@ -702,6 +722,7 @@ impl TypedHir {
             imported_shared_monos: DomainMap[String, bool].with_capacity(16),
             extra_u32: DomainVec[u32].with_capacity(128),
             diags: HirDiagnostics.new(),
+            synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin].with_capacity(4),
             stripped_frontend_annotations: 0,
             preserved_abi_flags_count: 0,
             xpkg_site_index_builds: 0,
@@ -749,6 +770,33 @@ impl TypedHir {
         self.imported_shared_monos.destroy()
         self.extra_u32.destroy()
         self.diags.destroy()
+        self.synthetic_span_origins.destroy()
+    }
+
+    pub fn record_synthetic_span_origin(self, syn_span: AstSpan, origin_span: AstSpan) -> void {
+        if !hir_is_synthetic_span(syn_span) || hir_is_synthetic_span(origin_span) { return }
+        self.synthetic_span_origins.push(HirSyntheticSpanOrigin {
+            syn_tok_start: syn_span.tok_start,
+            syn_tok_end: syn_span.tok_end,
+            origin_span: origin_span,
+        })
+    }
+
+    pub fn resolve_synthetic_origin(self, span: AstSpan) -> Option[AstSpan] {
+        if !hir_is_synthetic_span(span) { return Some(span) }
+        let mut i: i64 = 0
+        while i < self.synthetic_span_origins.len() {
+            let entry = self.synthetic_span_origins.index_get(i)
+            if span.tok_start >= entry.syn_tok_start &&
+                (span.tok_start < entry.syn_tok_end ||
+                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) {
+                if !hir_is_synthetic_span(entry.origin_span) {
+                    return Some(entry.origin_span)
+                }
+            }
+            i += 1
+        }
+        return None
     }
 
     pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {

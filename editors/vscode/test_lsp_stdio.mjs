@@ -346,7 +346,7 @@ try {
     for (const symbol of symbols) assertContained(symbol, symbol.name);
     const point = symbols.find((item) => item.name === 'Point');
     assert.ok(point && point.kind === 23, JSON.stringify(symbols.map((item) => [item.name, item.kind])));
-    assert.deepEqual(point.children.map((item) => item.name), ['x', 'y', 'sum', 'scaled', 'name', 'to_json']);
+    assert.deepEqual(point.children.map((item) => item.name), ['x', 'y', 'sum', 'scaled', 'name']);
     assert.ok(point.children.some((item) => item.name === 'sum'));
     const shape = symbols.find((item) => item.name === 'Shape' && item.kind === 10);
     assert.deepEqual(shape.children.map((item) => item.name), ['Circle', 'Square']);
