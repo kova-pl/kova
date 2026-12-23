@@ -129,7 +129,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
-    wasm_bridge: bool,
+    wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
     env: BackendEnvOptions,
 }
 
@@ -397,7 +397,7 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
         target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
-        direct_backend: cfg.direct_backend,
+        direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
     }
 }
 
@@ -485,7 +485,8 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
         backend_opts.split_dwarf_output = out_obj_path + ".dwo"
     }
-    let cgu = lil_cgu_open(backend_opts, true, storage)?
+    let pic = !str_starts_with(cfg.target_triple, "wasm") || cfg.shared || cfg.freestanding_archive == "layered"
+    let cgu = lil_cgu_open(backend_opts, pic, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
@@ -2505,8 +2506,9 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
-        entry: is_entry && !cfg.shared && !cfg.export_only,
-        line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
+        freestanding_archive: cfg.freestanding_archive,
+        line_tables: cfg.wasm_debug, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
     })
     if result.diagnostic != "" { return Err(result.diagnostic) }
@@ -2596,6 +2598,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
     let output_early = qbuild_resolved_output(plan, if plan.output_specified { driver_output_path(plan) } else { "" })
     let is_wasm_target = str_starts_with(target_triple, "wasm")
+    let wasm_debug = is_wasm_target && driver_has_option(plan, "--wasm-debug")
+    let archive = driver_option(plan, "--freestanding-archive") ?? { "" }
     let bridge = driver_option(plan, "--wasm-bridge") ?? { unsafe { keel_env_get("KOVA_WASM_BRIDGE") } }
     let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
@@ -2603,10 +2607,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         pgo_key +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
-        "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
+        "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
+        (if is_wasm_target { "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
-        pgo_use: pgo_use, wasm_bridge: wasm_bridge, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use,
+        wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         env: plan.session.opts,
@@ -2725,13 +2732,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
-    let cfg = QbuildBackendConfig {
-        pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
-        pgo_use: pgo_use, wasm_bridge: wasm_bridge, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
-        shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
-        env: plan.session.opts,
-    }
+    let mut cfg = cfg_early
+    cfg.fallback_obj_dir = fallback_obj_dir
+    if obs_mode == "train" { cfg.pgo_build_id = qbuild_training_id(db, graph, target_triple) }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: builtin.size_of[QbuildBackendConfig](), align: builtin.align_of[QbuildBackendConfig]() }
     let cfg_addr = cfg_alloc.alloc(cfg_lay) catch { return qbuild_err("oom backend config") }
@@ -2873,7 +2876,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if plan.command == "check" || (plan.command == "build" && emit_llvm) {
         if emit_llvm {
             let ll_target = LilTarget {
-                kind: if is_wasm_target { 2 } else { 1 },
+                kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
                 triple: target_triple,
                 data_layout: "",
             }
@@ -2940,7 +2943,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let roots = host_llvm_default_roots()
     let backend_opts = LilBackendOptions {
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
-        wasm_bridge: wasm_bridge, release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
+        wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
+        release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
     }
 
