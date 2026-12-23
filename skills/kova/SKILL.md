@@ -67,8 +67,10 @@ Each line below is a checked positive API entry.
 PR-D1 marks `TaskScope`, `TestDomain`, `ManualClock`, `SimUniverse`, and
 `AnyError` with `@unique` and supplies `impl Drop`. Let automatic cleanup run
 for those handles. `Channel[T]` and `ByteBoundedChannel[T]` are shared handles
-for `select` and tasks, so they are not `Drop` types. Release them explicitly
-with `destroy(move self)` or `close(move self)`, for example `defer ch.destroy()`.
+for `select` and tasks, so they are not `Drop` types. `Channel.close` and
+`ByteBoundedChannel.close` only close the channel by performing its state
+transition. Owner resource cleanup requires `destroy(move self)`, for example
+`defer ch.destroy()`.
 
 Use `with (mem: arena) { ... }` for an arena-backed memory scope. Use `select`
 for channel readiness. Use `match` for enum and `Result` branches. Propagate a
