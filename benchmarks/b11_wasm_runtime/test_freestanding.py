@@ -1,0 +1,51 @@
+import importlib.util
+import unittest
+from pathlib import Path
+from unittest import mock
+
+
+SUITE = Path(__file__).resolve().parent
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+RUN = load_module("b11_freestanding_run", SUITE / "run_freestanding.py")
+RATCHET = load_module("b11_size_ratchet", SUITE / "size_ratchet.py")
+
+
+class FreestandingRunnerTest(unittest.TestCase):
+    def test_abba_measurement_reports_inconclusive_below_six_pairs(self):
+        with mock.patch.object(RUN, "wasm_result", return_value=("digest", 1.0, [])):
+            report = RUN.measure(
+                {"kova": Path("kova.wasm"), "rust": Path("rust.wasm")},
+                5,
+                1,
+            )
+
+        self.assertEqual(report["discipline"]["status"], "Inconclusive")
+        self.assertEqual(
+            report["schedule"],
+            ["kova", "rust", "rust", "kova", "kova", "rust", "rust", "kova", "kova", "rust"],
+        )
+
+    def test_size_ratchet_accepts_target_window(self):
+        report = {
+            "size_ratchet": [
+                {"family": "kova", "gzip_bytes": 80 * 1024},
+                {"family": "rust", "gzip_bytes": 60 * 1024},
+            ]
+        }
+        self.assertEqual(RATCHET.check_sizes(report), [])
+
+    def test_size_ratchet_rejects_outside_window(self):
+        report = {"size_ratchet": [{"family": "kova", "gzip_bytes": 1}]}
+        self.assertEqual(len(RATCHET.check_sizes(report)), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
