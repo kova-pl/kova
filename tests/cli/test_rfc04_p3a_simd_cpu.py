@@ -1,3 +1,4 @@
+# verify_cmd: cmake --build build/l1-cpu --target kova kova_llvm_bridge_abi_tests && ctest --test-dir build/l1-cpu -R kova_llvm_bridge --output-on-failure && KOVA_BIN="$PWD/build/l1-cpu/self-hosted-bin/kova" python3 -B tests/cli/test_rfc04_p3a_simd_cpu.py && git diff --check -- compiler/backend/llvm/bridge/cbpir_wire.h
 """RFC-04 P3a coverage for CPU selection and portable scalar SIMD fallback."""
 
 import os
