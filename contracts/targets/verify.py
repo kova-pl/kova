@@ -1062,7 +1062,7 @@ def check_descriptor(
     archives = runtime.get("archives", [])
     names = [archive.get("name") for archive in archives]
     if target == "wasm32-wasip2":
-        findings.equal(names, ["libkeel_rt_wasip2.a"], f"{prefix} WASI runtime archive")
+        findings.equal(names, ["libkova_rt_wasip2.a"], f"{prefix} WASI runtime archive")
     else:
         findings.require("libkeel_rt.a" in names, f"{prefix}: missing default runtime archive")
         default_archives = [archive for archive in archives if archive.get("profile") == "default"]

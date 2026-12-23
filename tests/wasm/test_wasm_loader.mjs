@@ -42,7 +42,7 @@ function makeChunk({dependency, seed, memorySize = 4, memoryAlign = 2, tableAlig
     imports.push([...string(dependency), ...string("base"), 0, 0])
     functions.push(["readDependency", 0, [0x10, 0, ...load]])
   }
-  if (runtime) functions.push(["keel_wasm_wake", 1, functions[3][2]])
+  if (runtime) functions.push(["kova_wasm_wake", 1, functions[3][2]])
   if (useRuntime) {
     imports.push([...string("env"), ...string("read"), 0, 0])
     functions.push(["readRuntime", 0, [0x10, Number(Boolean(dependency))]])
@@ -166,7 +166,7 @@ test("one streaming batch links a route and three transitive dependencies in sha
   assert.equal(editor.readDependency(), 33)
   uiExports.write(99)
   assert.equal(editor.readDependency(), 99, "a WASM store is visible across instances")
-  assert.equal(runtime.read(), 37, "successful instantiation calls keel_wasm_wake")
+  assert.equal(runtime.read(), 37, "successful instantiation calls kova_wasm_wake")
 
   server.reset()
   assert.equal(loader.ensureLoaded(route), editor, "warm ensureLoaded returns the existing exports synchronously")
@@ -225,7 +225,7 @@ test("poll results are read from the slot before it is freed", async () => {
       },
     }
     const freed = []
-    const runtime = {keel_wasm_free_bytes(address) {
+    const runtime = {kova_wasm_free_bytes(address) {
       freed.push(address)
       new Uint8Array(memory.buffer, address, 8 + size).fill(0)
     }}

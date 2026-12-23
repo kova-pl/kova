@@ -5,7 +5,7 @@ constant-time lookup, promotion, and eviction. The hash index maps a key to a
 node index; the node arena maintains an intrusive MRU/oldest list and a free
 list, so neither promotion nor eviction walks the cache.
 
-```keel
+```kova
 import std.collections.lru.{LruCache}
 
 let mut cache = LruCache[i64, i64].with_capacity(2)
