@@ -202,6 +202,7 @@ keel_llvm_bridge_status keel_llvm_bridge_layout_query(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
     const keel_llvm_bridge_cgu_options *options,
     keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options *options, const char *target_cpu, keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
     const keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_target_info *out_target,
     keel_llvm_bridge_error *error);
@@ -327,17 +328,10 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_layout_query(
     return keel_llvm_bridge_stub_error(error);
 }
 
-static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
-    const keel_llvm_bridge_cgu_options *options,
-    keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error)
-{
-    (void)options;
-    if (out_cgu != NULL) {
-        *out_cgu = NULL;
-    }
-    return keel_llvm_bridge_stub_error(error);
-}
-
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options *options, const char *target_cpu, keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error)
+{ (void)options; (void)target_cpu; if (out_cgu != NULL) *out_cgu = NULL; return keel_llvm_bridge_stub_error(error); }
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options *options, keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error)
+{ return keel_llvm_bridge_cgu_create_with_cpu(options, NULL, out_cgu, error); }
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
     const keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_target_info *out_target,
     keel_llvm_bridge_error *error)

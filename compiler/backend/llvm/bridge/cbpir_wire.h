@@ -359,6 +359,7 @@ enum CbpirIntOpKind : uint32_t {
     CBPIR_INTOP_OVERFLOWING_MUL = 12u,
     CBPIR_INTOP_ROTL            = 13u,
     CBPIR_INTOP_ROTR            = 14u,
+    CBPIR_INTOP_CTZ             = 15u,
 };
 
 enum CbpirUpdateOp : uint32_t {

@@ -821,7 +821,7 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
 bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, const PirVal& b,
                             PirVal& out, std::string& err) {
     (void)fctx;
-    if (!a.v || !b.v || !a.v->getType()->isIntegerTy() || !b.v->getType()->isIntegerTy()) {
+    if (!a.v || (!b.v && ins.op2 != CBPIR_INTOP_CTZ) || !a.v->getType()->isIntegerTy() || (b.v && !b.v->getType()->isIntegerTy())) {
         err = "cbpir: intop requires integer operands";
         return false;
     }
@@ -848,6 +848,7 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
         out = {builder_.CreateCall(fn, {a.v, a.v, shift}), ins.type_id, 0};
         return true;
     }
+    if (kind == CBPIR_INTOP_CTZ) { unsigned bits = types_.integer_bits(a.type_id); if (bits == 0u) bits = a.v->getType()->getIntegerBitWidth(); if (bits == 0u) bits = 32u; auto* ctz_ty = llvm::Type::getIntNTy(ctx_, bits); llvm::Value* operand = a.v->getType() == ctz_ty ? a.v : builder_.CreateZExtOrTrunc(a.v, ctz_ty); auto* fn = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::cttz, {ctz_ty}); llvm::Value* result = builder_.CreateCall(fn, {operand, llvm::ConstantInt::getFalse(ctx_)}); auto* i32_ty = llvm::Type::getInt32Ty(ctx_); if (result->getType() != i32_ty) result = builder_.CreateZExtOrTrunc(result, i32_ty); out = {result, ins.type_id, 0}; return true; }
     if (kind == CBPIR_INTOP_SATURATING_ADD || kind == CBPIR_INTOP_SATURATING_SUB) {
         auto iid = (kind == CBPIR_INTOP_SATURATING_ADD)
             ? (is_uns ? llvm::Intrinsic::uadd_sat : llvm::Intrinsic::sadd_sat)
@@ -1674,8 +1675,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         PirVal a{}, b{};
         if (!eval_val(fctx, ins.op0, a, err)) return false;
         if (is_block_terminated()) { out = {}; return true; }
-        if (!eval_val(fctx, ins.op1, b, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (ins.op2 != CBPIR_INTOP_CTZ) { if (!eval_val(fctx, ins.op1, b, err)) return false; if (is_block_terminated()) { out = {}; return true; } }
         PirVal res{};
         if (!emit_intop(fctx, ins, a, b, res, err)) return false;
         record_ssa(res);
