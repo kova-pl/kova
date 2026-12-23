@@ -28,7 +28,7 @@ ROOT = REPO_ROOT
 HOST = SUITE / "host_v8.mjs"
 JS_COMPUTE = SUITE / "js" / "compute.mjs"
 
-KEEL_TARGET = "wasm32-wasip2"
+KOVA_TARGET = "wasm32-wasip2"
 RUST_TARGET = "wasm32-wasip1"
 
 B_FULL_ITERATIONS = 2_000
@@ -37,14 +37,14 @@ C_FULL_ITERATIONS = 500_000
 C_SMOKE_ITERATIONS = 20_000
 MATH_TOLERANCE = 1e-9
 
-KEEL_PROFILES = (("keel-o3", "-O3"), ("keel-oz", "-Oz"))
+KOVA_PROFILES = (("kova-o3", "-O3"), ("kova-oz", "-Oz"))
 RUST_PROFILES = (("rust-o3", "3"), ("rust-oz", "z"))
-WASM_PROFILES = tuple(profile for profile, _ in KEEL_PROFILES) + tuple(
+WASM_PROFILES = tuple(profile for profile, _ in KOVA_PROFILES) + tuple(
     profile for profile, _ in RUST_PROFILES
 )
 PROFILE_LABELS = {
-    "keel-o3": "Keel -O3",
-    "keel-oz": "Keel -Oz",
+    "kova-o3": "Kova -O3",
+    "kova-oz": "Kova -Oz",
     "rust-o3": "Rust opt-level=3",
     "rust-oz": "Rust opt-level=z",
     "js-v8": "Native JS (V8)",
@@ -150,14 +150,15 @@ def default_kova() -> Path:
 
 def wasm_runtime_archive(kova: Path) -> Path:
     compiler_dir = kova.resolve().parent
-    search_dirs = (compiler_dir, compiler_dir.parent / "lib")
-    for name in ("libkeel_rt_wasip2.a", "libkeel_rt.a"):
+    lib = compiler_dir.parent / "lib"
+    search_dirs = (lib / "wasm32", compiler_dir, lib)
+    for name in ("libkova_rt_wasip2.a", "libkeel_rt.a"):
         for directory in search_dirs:
             candidate = directory / name
             if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
-        f"no libkeel_rt_wasip2.a or libkeel_rt.a found beside {kova} "
+        f"no libkova_rt_wasip2.a or libkeel_rt.a found beside {kova} "
         f"or in {compiler_dir.parent / 'lib'}"
     )
 
@@ -169,8 +170,8 @@ def build_environment(work: Path) -> dict[str, str]:
         "TMPDIR": str(work),
         "TMP": str(work),
         "TEMP": str(work),
-        "KEEL_GLOBAL_CACHE_DIR": str(work / "keel-cache"),
-        "KEEL_LOCAL_CACHE_DIR": str(work / "keel-local-cache"),
+        "KEEL_GLOBAL_CACHE_DIR": str(work / "kova-cache"),
+        "KEEL_LOCAL_CACHE_DIR": str(work / "kova-local-cache"),
     }
 
 
@@ -252,7 +253,7 @@ def toolchain_provenance(kova: Path) -> dict:
             "path": str(kova),
             "sha256": sha256_file(kova),
             "version": kova_version,
-            "target": KEEL_TARGET,
+            "target": KOVA_TARGET,
         },
         "node": {
             "path": shutil.which("node") or "node",
@@ -272,10 +273,10 @@ def toolchain_provenance(kova: Path) -> dict:
 def build_artifacts(kova: Path, work: Path) -> dict[str, dict[str, Path]]:
     env = build_environment(work)
     artifacts: dict[str, dict[str, Path]] = {}
-    for profile, optimization in KEEL_PROFILES:
+    for profile, optimization in KOVA_PROFILES:
         artifacts[profile] = {}
         for artifact in ("minimal", "compute"):
-            source = SUITE / "keel" / f"{artifact}.kova"
+            source = SUITE / "kova" / f"{artifact}.kova"
             output = work / f"{profile}-{artifact}.wasm"
             print(f"B11 build {profile} {artifact}", file=sys.stderr, flush=True)
             run_capture(
@@ -283,7 +284,7 @@ def build_artifacts(kova: Path, work: Path) -> dict[str, dict[str, Path]]:
                     str(kova),
                     "build",
                     str(source),
-                    f"--target={KEEL_TARGET}",
+                    f"--target={KOVA_TARGET}",
                     "--wasm-chunks=single",
                     optimization,
                     "-o",
@@ -535,7 +536,7 @@ def wasmtime_checks(
     if not wasmtime.get("available"):
         return {"status": "skipped", "reason": wasmtime.get("reason", "not available")}
     checks = []
-    for profile in ("keel-o3", "rust-o3"):
+    for profile in ("kova-o3", "rust-o3"):
         module = artifacts[profile]["compute"]
         try:
             output = run_capture(
@@ -601,7 +602,7 @@ def provenance(
         "git_head_sha": git_value("rev-parse", "HEAD"),
         "git_dirty": bool(git_value("status", "--porcelain", "--untracked-files=normal")),
         "kova_sha256": sha256_file(kova),
-        "libkeel_rt_sha256": sha256_file(runtime_archive),
+        "libkova_rt_sha256": sha256_file(runtime_archive),
         "platform": platform.platform(),
         "cpu": cpu_name(),
         "logical_cpus": os.cpu_count() or 1,
@@ -611,7 +612,7 @@ def provenance(
         "smoke": smoke,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "toolchains": toolchains,
-        "libkeel_rt_archive": runtime_archive.name,
+        "libkova_rt_archive": runtime_archive.name,
     }
 
 
@@ -639,7 +640,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         f"{meta['warmup']} warmup and {meta['rounds']} measured rounds per profile. "
         "Tables show medians of per-round measurements.",
         "",
-        f"- Keel target `{KEEL_TARGET}` · Rust target `{RUST_TARGET}` · `{meta['libkeel_rt_archive']}`",
+        f"- Kova target `{KOVA_TARGET}` · Rust target `{RUST_TARGET}` · `{meta['libkova_rt_archive']}`",
         f"- {meta['toolchains']['node']['version']} (V8 {meta['toolchains']['node']['v8']}) · "
         f"{meta['toolchains']['rustc']['version']}",
         "",

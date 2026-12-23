@@ -24,7 +24,7 @@ def sample_report():
         "git_head_sha": "1" * 40,
         "git_dirty": False,
         "kova_sha256": "2" * 64,
-        "libkeel_rt_sha256": "3" * 64,
+        "libkova_rt_sha256": "3" * 64,
         "platform": "test-platform",
         "cpu": "Test CPU",
         "logical_cpus": 8,
@@ -34,13 +34,13 @@ def sample_report():
         "smoke": True,
         "timestamp_utc": "2026-01-01T00:00:00.000000+00:00",
         "toolchains": {
-            "kova": {"version": "kova test", "target": RUN.KEEL_TARGET},
+            "kova": {"version": "kova test", "target": RUN.KOVA_TARGET},
             "node": {"version": "v-test", "v8": "v8-test"},
             "rustc": {"version": "rustc test", "target": RUN.RUST_TARGET},
             "wasmtime": {"available": False, "status": "skipped"},
             "tinygo": {"available": False, "status": "skipped"},
         },
-        "libkeel_rt_archive": "libkeel_rt_wasip2.a",
+        "libkova_rt_archive": "libkova_rt_wasip2.a",
     }
     return {
         "schema_version": "1.0",
@@ -50,7 +50,7 @@ def sample_report():
         "metrics": {
             "a_cold_start": [
                 {
-                    "profile": "keel-o3",
+                    "profile": "kova-o3",
                     "artifact": "minimal",
                     "raw_bytes": 2220,
                     "gzip_bytes": 1194,
@@ -63,7 +63,7 @@ def sample_report():
             ],
             "b_crypto_automata": [
                 {
-                    "profile": "keel-o3",
+                    "profile": "kova-o3",
                     "iterations": 100,
                     "execution_ms": metric(0.5),
                     "iterations_per_second": metric(200_000.0),
@@ -72,7 +72,7 @@ def sample_report():
             ],
             "c_math_kernel": [
                 {
-                    "profile": "keel-o3",
+                    "profile": "kova-o3",
                     "iterations": 20_000,
                     "execution_ms": metric(33.0),
                     "iterations_per_second": metric(600_000.0),
@@ -84,17 +84,17 @@ def sample_report():
             "workload_b": {
                 "checksum": "-828574509080201277",
                 "exact_parity": True,
-                "profiles": ["keel-o3", "js-v8"],
+                "profiles": ["kova-o3", "js-v8"],
             },
             "workload_c": {
-                "reference_profile": "keel-o3",
+                "reference_profile": "kova-o3",
                 "reference_value": 8772.838271527366,
                 "tolerance_abs": 8.772838271527366e-6,
                 "tolerance_relative": 1e-9,
                 "max_abs_error": 0.0,
                 "max_relative_error": 0.0,
                 "bit_exact": True,
-                "profiles": [{"profile": "keel-o3", "relative_error": 0.0}],
+                "profiles": [{"profile": "kova-o3", "relative_error": 0.0}],
             },
         },
         "optional_engines": {
@@ -246,10 +246,10 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.touch()
-            adjacent = compiler_dir / "libkeel_rt_wasip2.a"
+            adjacent = compiler_dir / "libkova_rt_wasip2.a"
             adjacent.touch()
             (compiler_dir.parent / "lib").mkdir()
-            (compiler_dir.parent / "lib" / "libkeel_rt_wasip2.a").touch()
+            (compiler_dir.parent / "lib" / "libkova_rt_wasip2.a").touch()
             self.assertEqual(RUN.wasm_runtime_archive(kova), adjacent.resolve())
 
     def test_finds_packaged_lib_wasip2_archive(self):
@@ -259,10 +259,22 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir(parents=True)
             kova = compiler_dir / "kova"
             kova.touch()
-            packaged = package / "lib" / "libkeel_rt_wasip2.a"
+            packaged = package / "lib" / "libkova_rt_wasip2.a"
             packaged.parent.mkdir()
             packaged.touch()
             self.assertEqual(RUN.wasm_runtime_archive(kova), packaged.resolve())
+
+    def test_prefers_target_directory_like_the_linker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            kova = package / "bin" / "kova"
+            kova.parent.mkdir()
+            kova.touch()
+            archive = package / "lib" / "wasm32" / "libkova_rt_wasip2.a"
+            archive.parent.mkdir(parents=True)
+            archive.touch()
+            (kova.parent / archive.name).touch()
+            self.assertEqual(RUN.wasm_runtime_archive(kova), archive.resolve())
 
     def test_falls_back_to_native_runtime_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -280,7 +292,7 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.touch()
-            (compiler_dir / "libkeel_rt_math_wasm32.a").touch()
+            (compiler_dir / "libkova_rt_math_wasm32.a").touch()
             with self.assertRaises(FileNotFoundError):
                 RUN.wasm_runtime_archive(kova)
 
@@ -373,7 +385,7 @@ class FairnessTest(unittest.TestCase):
     def test_wasmtime_requires_matching_single_checksum(self):
         toolchains = {"wasmtime": {"available": True, "path": "/usr/bin/wasmtime"}}
         artifacts = {
-            "keel-o3": {"compute": Path("keel.wasm")},
+            "kova-o3": {"compute": Path("kova.wasm")},
             "rust-o3": {"compute": Path("rust.wasm")},
         }
         with mock.patch.object(RUN, "run_capture", return_value="-7\n"):
@@ -390,12 +402,12 @@ class FairnessTest(unittest.TestCase):
 class ParityTest(unittest.TestCase):
     def test_exact_checksum_and_tolerant_math(self):
         b_rows = [
-            {"profile": "keel-o3", "checksum": "-7"},
+            {"profile": "kova-o3", "checksum": "-7"},
             {"profile": "rust-o3", "checksum": "-7"},
             {"profile": "js-v8", "checksum": "-7"},
         ]
         c_rows = [
-            {"profile": "keel-o3", "value": 1.0},
+            {"profile": "kova-o3", "value": 1.0},
             {"profile": "rust-o3", "value": 1.0},
             {"profile": "js-v8", "value": 1.0 + 5e-10},
         ]
@@ -406,17 +418,17 @@ class ParityTest(unittest.TestCase):
 
     def test_checksum_mismatch_fails(self):
         b_rows = [
-            {"profile": "keel-o3", "checksum": "-7"},
+            {"profile": "kova-o3", "checksum": "-7"},
             {"profile": "rust-o3", "checksum": "-8"},
         ]
-        c_rows = [{"profile": "keel-o3", "value": 1.0}]
+        c_rows = [{"profile": "kova-o3", "value": 1.0}]
         with self.assertRaises(ValueError):
             RUN.verify_parity(b_rows, c_rows)
 
     def test_math_outside_tolerance_fails(self):
-        b_rows = [{"profile": "keel-o3", "checksum": "-7"}]
+        b_rows = [{"profile": "kova-o3", "checksum": "-7"}]
         c_rows = [
-            {"profile": "keel-o3", "value": 1.0},
+            {"profile": "kova-o3", "value": 1.0},
             {"profile": "js-v8", "value": 1.0 + 2e-9},
         ]
         with self.assertRaises(ValueError):
