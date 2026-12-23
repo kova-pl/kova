@@ -99,7 +99,9 @@ pub fn derive_eq[T](a: T, b: T) -> bool {
 @comptime_derive
 pub fn derive_ord[T](a: T, b: T) -> Ordering {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if meta.kind[T]() == TypeKind.Vec {
+        comptime if k.type_name == "char" {
+            return derive_ord[u32](builtin.bitcast[u32](a), builtin.bitcast[u32](b))
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
             for i in 0..a.len() {
                 if i == b.len() { return Ordering.Greater }
                 let order = derive_ord(a[i], b[i])
@@ -172,7 +174,9 @@ fn mix_bytes(mut state: u64, data: []u8) -> u64 {
 // Feed nested members into one FNV-1a stream. Lengths delimit variable-size values.
 fn hash_into[T](mut state: u64, val: T) -> u64 {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string {
+        comptime if k.type_name == "char" {
+            return hash_into[u32](state, builtin.bitcast[u32](val))
+        } else comptime if k.is_string {
             return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_bytes())
         } else comptime if meta.kind[T]() == TypeKind.Bytes {
             return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_slice())
@@ -335,7 +339,9 @@ pub fn derive_display[T](val: T) -> String { return format_value[T](val, false) 
 @comptime_derive
 pub fn derive_default[T]() -> T {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string { return "" }
+        comptime if k.type_name == "char" {
+            return builtin.bitcast[char](builtin.to[u32](0))
+        } else comptime if k.is_string { return "" }
         else comptime if k.is_bool { return false }
         else comptime if k.is_int { return 0 }
         else comptime if k.is_float { return 0.0 }
@@ -380,7 +386,9 @@ fn write_fields[T](val: T, mut out: JsonBuilder) {
 @comptime_derive
 pub fn derive_encode_json[T](val: T) -> String {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string { return quote_string(val) }
+        comptime if k.type_name == "char" {
+            return derive_encode_json[u32](builtin.bitcast[u32](val))
+        } else comptime if k.is_string { return quote_string(val) }
         else comptime if k.is_optional {
             if let Some(x) = val { return derive_encode_json(x) }
             return "null"
@@ -512,7 +520,9 @@ fn read_wide[T](raw: String, signed: bool) -> Result[T, String] {
 
 fn read_json[T](cur: JsonCursor) -> Result[T, String] {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string {
+        comptime if k.type_name == "char" {
+            return scalar_char(read_json[u32](cur)?)
+        } else comptime if k.is_string {
             return Ok(cur.read_string() catch { return Err("expected string") })
         } else comptime if k.is_bool {
             return Ok(cur.read_bool() catch { return Err("expected bool") })
@@ -600,7 +610,9 @@ fn put_frame[T](mut out: Vec[u8], val: T) {
 pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
     let mut out = Vec[u8].new()
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string { put_data(mut out, val.as_bytes()) }
+        comptime if k.type_name == "char" {
+            return derive_encode_bytes[u32](builtin.bitcast[u32](val))
+        } else comptime if k.is_string { put_data(mut out, val.as_bytes()) }
         else comptime if meta.kind[T]() == TypeKind.Bytes { put_data(mut out, val.as_slice()) }
         else comptime if meta.kind[T]() == TypeKind.Vec {
             for i in 0..val.len() { put_frame(mut out, val.index_get(i)) }
@@ -699,7 +711,9 @@ fn decode_record[T](raw: []u8) -> Result[T, String] {
 @comptime_derive
 pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
     comptime for k in meta.fields[TypeOf[T]]() {
-        comptime if k.is_string {
+        comptime if k.type_name == "char" {
+            return scalar_char(derive_decode_bytes[u32](raw)?)
+        } else comptime if k.is_string {
             let data = Bytes.from_slice(raw)
             return Ok(data.to_string() catch { return Err("invalid UTF-8") })
         } else comptime if meta.kind[T]() == TypeKind.Bytes {
@@ -819,4 +833,10 @@ fn decode_result[A, E](hint: Option[Result[A, E]], raw: []u8) -> Result[Result[A
     if raw[0] == 0 { return Ok(Ok(derive_decode_bytes[A](raw[9..end])?)) }
     if raw[0] == 1 { return Ok(Err(derive_decode_bytes[E](raw[9..end])?)) }
     return Err("unknown result tag")
+}
+
+// Encode characters as Unicode scalar numbers, excluding surrogate code points.
+fn scalar_char(n: u32) -> Result[char, String] {
+    if n > 1114111 || (n >= 55296 && n <= 57343) { return Err("invalid Unicode scalar") }
+    return Ok(builtin.bitcast[char](n))
 }
