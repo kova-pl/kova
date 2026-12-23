@@ -29,9 +29,9 @@ using namespace keel::cbpir;
 llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
-    if (t->kind == CBPIR_TY_BOOL) { if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); } if (t->kind == CBPIR_TY_CHAR) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u));
+    if (t->kind == CBPIR_TY_BOOL) { if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); } if (t->kind == CBPIR_TY_CHAR) { if (value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) value = builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u)); }
     if (t->kind == CBPIR_TY_ENUM) {
-        if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u}); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), t->extra_len));
+        if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u}); auto* tag_ty = types.get_enum_tag_type(*t); if (value->getType() != tag_ty) value = builder.CreateIntCast(value, tag_ty, false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(tag_ty, t->extra_len));
     }
     if (t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT) return builder.CreateICmpEQ(value, llvm::ConstantPointerNull::get(types.ptr_type()));
     const auto* fields = (t->kind == CBPIR_TY_STRUCT) ? types.get_struct_fields(type_id, err) : nullptr; if (!fields) return nullptr;
@@ -56,9 +56,9 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
 llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
                            llvm::Value* value, std::string& err) {
     const auto* inner = types.raw_type(inner_id);
-    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 1u) return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext()));
+    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 1u) return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext())); if (inner && inner->kind == CBPIR_TY_CHAR && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) return builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false);
     if (inner && inner->kind == CBPIR_TY_ENUM && value->getType()->isIntegerTy()) {
-        auto* et = types.get_type(inner_id, err); if (!et) return nullptr;
+        auto* et = types.get_type(inner_id, err); if (!et) return nullptr; auto* tag_ty = types.get_enum_tag_type(*inner); if (value->getType() != tag_ty) value = builder.CreateIntCast(value, tag_ty, false);
         return builder.CreateInsertValue(llvm::Constant::getNullValue(et), value, {0u});
     }
     return value;
