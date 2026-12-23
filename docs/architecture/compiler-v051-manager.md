@@ -55,7 +55,7 @@ bash scripts/verify_manager_bootstrap.sh build
 | 种子与自举 | UnsafeCell 的作用域、别名与分配失败探针通过。Stage-2、Stage-3 的 KIR、对象归档、可执行文件分别逐字节相同。两份程序和链接响应文件通过 Stage-0 排除审计 |
 | Stage-1 | 116 项测试、82 个子用例通过，包括 KIR 解析器、所有权移交、跨域迁移及泛型来源 |
 | Stage-3 | 重跑目录一致性与循环存活期 10 项通过。该组与 Stage-1 有重叠 |
-| UI 消费者 | keel-ui 的 da37158 用同一 Stage-1 执行 run --sanitize=mem --verify-llvm，controller_entity_store、subscription_owner_rollback、drawn_component_lifecycle、async_badge 均退出 0。Reactor 仍有实验性警告 |
+| UI 消费者 | kova-ui 的 da37158 用同一 Stage-1 执行 run --sanitize=mem --verify-llvm，controller_entity_store、subscription_owner_rollback、drawn_component_lifecycle、async_badge 均退出 0。Reactor 仍有实验性警告 |
 | 原生进程 | tests/tooling/probe_cli_leaks.py 的 11 项退出扫描各为 0 泄漏、0 字节。未开启 --self-link，不涵盖常驻服务增长、工作子进程或可达缓存 |
 
 两份自举可执行文件的 SHA-256 均为 `2e8f607c4ec52a6c6c0f92f20a9b26c074c5103a951cbace6bff650085840466`。该值只标识本次产物。
