@@ -665,7 +665,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
@@ -708,7 +708,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!eval_place(fctx, targs[0].payload, base, err)) return false;
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
         llvm::Type* arr_ty = types_.get_type(base.type_id, err);
         if (!arr_ty) return false;
         uint32_t elem_tid = ins.type_id;
