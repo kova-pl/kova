@@ -1,11 +1,16 @@
+//! HTTP/2 over the native sans-IO engine. Keep one transport per session.
+//! Submit headers, pump until they drain, then submit DATA on that stream.
+//! Poll until WantRead or WantWrite before pumping again. Retire both
+//! session and transport on EOF or a pump error.
 package std.http.h2
 
-import std.http.h2_sansio.{H2Session, H2Config, H2Err, H2Event, H2EventKind, h2_backend_name}
+import std.http.h2_sansio.{H2Session, H2Config, H2Err, H2Event, h2_backend_name}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_len, byte_at}
 import std.net.{TcpStream}
-import std.tls.{TlsStream}
+import std.tls.{TlsStream, TlsClientConfig, TlsServerConfig}
+import std.time.{Deadline, Instant}
 import std.io.{Reader, Writer, write_all}
 
 pub struct H2Header {
@@ -93,7 +98,38 @@ pub struct H2Transport {
     retired: bool,
 }
 
+fn handshake_deadline(ticks: i64) -> Deadline {
+    if ticks == 0 { return Deadline.none() }
+    return Deadline.new(Instant.from_raw_ns(ticks))
+}
+
 impl H2Transport {
+    /// Takes ownership of the TCP stream on every path. Only advertise h2.
+    pub fn connect_tls(stream: TcpStream, config: TlsClientConfig) -> Result[H2Transport, H2Err] {
+        let mut tcp = stream
+        let protocols = h2_alpn() catch error { tcp.close(); return Err(error) }
+        let prepared = config.prepare_with_alpn(protocols) catch { tcp.close(); return Err(H2Err.System) }
+        defer prepared.destroy()
+        let tls = TlsStream.connect_prepared(tcp, prepared, handshake_deadline(config.deadline_ns)) catch {
+            tcp.close()
+            return Err(H2Err.System)
+        }
+        return H2Transport.tls(tls)
+    }
+
+    /// Same ownership contract as connect_tls, for an accepted TCP stream.
+    pub fn accept_tls(stream: TcpStream, config: TlsServerConfig) -> Result[H2Transport, H2Err] {
+        let mut tcp = stream
+        let protocols = h2_alpn() catch error { tcp.close(); return Err(error) }
+        let prepared = config.prepare_with_alpn(protocols) catch { tcp.close(); return Err(H2Err.System) }
+        defer prepared.destroy()
+        let tls = TlsStream.accept_prepared(tcp, prepared, handshake_deadline(config.deadline_ns)) catch {
+            tcp.close()
+            return Err(H2Err.System)
+        }
+        return H2Transport.tls(tls)
+    }
+
     /// Takes ownership. Prior knowledge only, without HTTP/1 Upgrade.
     pub fn h2c(stream: TcpStream) -> H2Transport {
         return H2Transport { channel: Channel.Clear(stream), retired: false }
@@ -124,7 +160,7 @@ impl Drop for H2Transport {
     fn drop(move self) -> void {
         match self.channel {
             Channel.Clear(tcp) => { let mut socket = tcp; socket.close() },
-            Channel.Secure(tls) => { tls.close() catch {} },
+            Channel.Secure(tls) => { if self.retired { tls.abort() } else { tls.close() catch {} } },
         }
     }
 }
@@ -154,6 +190,15 @@ fn pump_stream[S: Reader + Writer](mut session: H2Session, mut socket: S) -> Res
     return Ok(true)
 }
 
+// The native queue retains an oversized event until it is read successfully.
+fn next_event(mut session: H2Session) -> Result[H2Event, H2Err] {
+    match session.poll_event(16384) {
+        Ok(event) => { return Ok(move event) },
+        Err(H2Err.Limit(required)) => { return session.poll_event(required) },
+        Err(error) => { return Err(error) },
+    }
+}
+
 impl H2ClientConn {
     pub fn new(config: H2Config) -> Result[H2ClientConn, H2Err] {
         return Ok(H2ClientConn { session: config.client()? })
@@ -172,7 +217,7 @@ impl H2ClientConn {
     pub fn drain_bytes(mut self, cap: i64) -> Result[Bytes, H2Err] { return self.session.drain_bytes(cap) }
 
     /// Poll one event at a time until WantRead, WantWrite or Done.
-    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return self.session.poll_event(65536) }
+    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return next_event(mut self.session) }
 
     pub fn pump_io(mut self, mut transport: H2Transport) -> Result[bool, H2Err] {
         return transport.pump(mut self.session)
@@ -197,7 +242,7 @@ impl H2ServerConn {
     pub fn drain_bytes(mut self, cap: i64) -> Result[Bytes, H2Err] { return self.session.drain_bytes(cap) }
 
     /// Poll one event at a time until WantRead, WantWrite or Done.
-    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return self.session.poll_event(65536) }
+    pub fn poll_events(mut self) -> Result[H2Event, H2Err] { return next_event(mut self.session) }
 
     pub fn pump_io(mut self, mut transport: H2Transport) -> Result[bool, H2Err] {
         return transport.pump(mut self.session)

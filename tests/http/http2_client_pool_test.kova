@@ -3,6 +3,7 @@ package tests.http.http2_client_pool_test
 import std.bytes.{Bytes}
 import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, backend_name, encode_h2_header_block, decode_h2_header_block}
 import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
+import std.tls.{TlsClientConfig}
 import std.net.{TcpListener, TcpStream}
 import std.http.{CircuitBreaker, CircuitState, RetryPolicy, HttpMethod, HttpErr}
 import std.http.{HttpClient, HttpClientPool, PoolConfig, PoolErr}
@@ -29,8 +30,15 @@ fn exercise_h2() -> Result[void, H2Err] {
     assert(decoded.as_slice()[3].value == "/")
     let truncated = Bytes.from_slice(block.as_slice()[..block.len() - 1])
     assert(!decode_h2_header_block(truncated).is_ok())
-    let protocols = h2_alpn()?; assert(protocols.len() == 3)
+    let protocols = h2_alpn()?
+    assert(protocols.len() == 3)
+    assert(protocols.at(0) == Some(2))
+    assert(protocols.at(1) == Some(104))
+    assert(protocols.at(2) == Some(50))
     let config = H2Config.new(10, 65535, 16384)?
+    let mut raw = config.client()?
+    let preface = raw.drain_bytes(24)?
+    assert(preface.len() == 24)
     let mut client = H2ClientConn.new(config)?
     let mut server = H2ServerConn.new(config)?
     let a = client.submit_request(request[..], true)?
@@ -271,4 +279,45 @@ fn broken_response() -> void {
     let before = unsafe { keel_rt_audit_live_handles() }
     assert(failed_exchange().is_ok())
     assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn expired_handshake() -> Result[void, H2Err] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let mut peer = listener.accept() catch { return Err(H2Err.System) }
+    defer peer.close()
+    let mut config = TlsClientConfig.new("localhost")
+    config.deadline_ns = 1
+    assert(!H2Transport.connect_tls(socket, config).is_ok())
+    return Ok(void)
+}
+
+@test("H2 ALPN handshake failure releases the socket")
+fn handshake_timeout() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(expired_handshake().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn eof_after_settings() -> Result[void, H2Err] {
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut server = H2ServerConn.new(config)?
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let mut socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let peer = listener.accept() catch { return Err(H2Err.System) }
+    let mut transport = H2Transport.h2c(peer)
+    assert(server.pump_io(mut transport)?)
+    let settings = socket.recv_bytes(ByteSize.b(4096)) catch { return Err(H2Err.System) }
+    assert(!settings.is_empty())
+    socket.close()
+    assert(!server.pump_io(mut transport)?)
+    assert(!server.pump_io(mut transport).is_ok())
+    return Ok(void)
+}
+
+@test("EOF retires an H2 transport")
+fn clean_eof() -> void {
+    if backend_name() != "none" { assert(eof_after_settings().is_ok()) }
 }
