@@ -2465,7 +2465,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    if plan.command == "build" && !no_cache && !str_eq(cas_root, "") &&
+    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && !no_cache && !str_eq(cas_root, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -2571,11 +2571,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name) } }
     defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
 
-    let need_objects = plan.command == "build" || plan.command == "run" || is_test_cmd
+    let emit_llvm = driver_has_option(plan, "--emit-llvm")
+    let need_objects = (plan.command == "build" && !emit_llvm) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
-    let emit_llvm = driver_has_option(plan, "--emit-llvm")
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
         obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
@@ -2721,7 +2721,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    if plan.command == "check" {
+    if plan.command == "check" || (plan.command == "build" && emit_llvm) {
         if emit_llvm {
             let ll_target = LilTarget {
                 kind: if is_wasm_target { 2 } else { 1 },
@@ -2735,7 +2735,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
                     target: ll_target,
                     cpu: plan.session.opts.cpu,
-                    entry: !shared && !export_only,
+                    obs_mode: obs_mode, entry: !shared && !export_only,
                     line_tables: false,
                     optimized: opt_level > 0,
                     size_level: opt_level,
@@ -2744,7 +2744,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     package_object: false,
                 })
                 if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
-                println(ll_res.ll)
+                if plan.command == "build" && plan.output_specified {
+                    let ir = DomainBytes.from_str(ll_res.ll) catch { return qbuild_err("cannot allocate LLVM output") }
+                    defer ir.drop()
+                    qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
+                } else { println(ll_res.ll) }
             } else {
                 if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
                 let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
