@@ -148,8 +148,21 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(row["min_ns"], samples[0])
         self.assertEqual(row["max_ns"], samples[2])
         self.assertEqual(row["median_ns"], samples[1])
-        self.assertEqual(row["p95_ns"], samples[1])
+        self.assertEqual(row["p95_ns"], samples[2])
         self.assertAlmostEqual(row["ops_per_sec"], 1e9 / samples[1], places=4)
+
+    def test_two_sample_p95(self):
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench pair: 1 iterations, 20 ns total, 20 ns/op")
+    println("bench pair: 1 iterations, 10 ns total, 10 ns/op")
+    return 0
+}
+""")
+        row, = json.loads(self.bench("--runs=1", "--warmup=0", "--json"))["benchmarks"]
+        self.assertEqual(row["samples_ns"], [10, 20])
+        self.assertLessEqual(row["median_ns"], row["p95_ns"])
+        self.assertEqual(row["p95_ns"], row["max_ns"])
 
     def standalone_counters(self, flag):
         output = self.bench(flag, "--runs=1", "--warmup=0")
@@ -821,7 +834,7 @@ fn main() -> i64 {
         row, = json.loads(self.bench(*args, "--json"))["benchmarks"]
         self.assertEqual(row["samples_ns"], [10, 10.5, 11])
         self.assertEqual((row["min_ns"], row["median_ns"], row["p95_ns"], row["max_ns"]),
-                         (10, 10.5, 10.5, 11))
+                         (10, 10.5, 11, 11))
         self.assertAlmostEqual(row["ops_per_sec"], 1e9 / 10.5, places=4)
         base = self.root / "adaptive.json"
         base.write_text(json.dumps({"benchmarks": [{"name": "adaptive", "median_ns": 10.5}]}))
