@@ -260,6 +260,21 @@ pub fn hir_find_field_on_def(hir: TypedHir, def_id: DefId, fname: String) -> Opt
     return None
 }
 
+pub fn hir_find_variant_on_def(hir: TypedHir, def_id: DefId, vname: String) -> Option[HirVariantDef] {
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return None }
+    let td = hir.types.index_get(hir_i64(def_id))
+    if td.kind != HIR_TY_ENUM { return None }
+    let mut i: i64 = 0
+    while i < hir_i64(td.variant_len) {
+        let vd = hir.variants.index_get(hir_i64(td.variant_start) + i)
+        if str_eq(hir.pool.sym_text(vd.name_sym), vname) {
+            return Some(vd)
+        }
+        i += 1
+    }
+    return None
+}
+
 pub fn hir_subst_type_param(hir: TypedHir, tid: TypeId, param_idx: u32, replacement: TypeId) -> TypeId {
     if tid == HIR_NONE { return HIR_TID_VOID }
     let r = hir.pool.type_row(tid)
@@ -1587,6 +1602,39 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
         let raw_name = arena.str_at(pn.data0)
         let vname = hir_last_dot_segment(raw_name)
         let vsym = hir.pool.intern_sym(vname)
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, vname) {
+                if vd.payload_len != 0 {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                        " payload field(s), found 0")
+                    return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+                }
+                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
+            }
+            let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+            hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
+        if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "None") {
+                return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
+            }
+            if str_eq(vname, "Some") {
+                hir.diags.error("E0202", pn.span, "enum variant `Some` expects 1 payload field(s), found 0")
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+            }
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
+        if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+                hir.diags.error("E0202", pn.span, "enum variant `" + vname + "` expects 1 payload field(s), found 0")
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+            }
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), st)
+        }
         return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vsym, 0), st)
     }
     if pn.kind == AST_PAT_BIND {
@@ -1596,15 +1644,11 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, hir.pool.intern_sym("None"), 0), st)
         }
         // Unit enum variant matching expected enum type
-        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(erow.def_id))
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
-                if str_eq(hir.pool.sym_text(v.name_sym), name) {
-                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, v.name_sym, 0), st)
+        if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE {
+            if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, name) {
+                if vd.payload_len == 0 {
+                    return (hir.alloc_pat(HIR_PAT_VARIANT, 0, eff_exp, HIR_NONE, pn.span, vd.name_sym, 0), st)
                 }
-                vi += 1
             }
         }
         let lid = hir_u32(hir.locals.len())
@@ -1701,18 +1745,63 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             let pair_cnt_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](pairs.len() / 2))
             return (hir.alloc_pat(HIR_PAT_STRUCT, pair_cnt_u16, eff_exp, HIR_NONE, pn.span, ps, erow.def_id), cur_st)
         }
-        // Find matching enum variant definition if expected is an enum
-        let mut found_var_idx: i64 = -1
+        // Validate enum variant existence and payload arity
+        let mut has_rest = false
+        let mut non_rest_cnt: i64 = 0
+        let mut ri: i64 = 0
+        while ri < l {
+            let sub_n = arena.node(arena.extra_at(hir_u32(s + ri)))
+            if sub_n.kind == AST_PAT_REST {
+                has_rest = true
+            } else {
+                non_rest_cnt += 1
+            }
+            ri += 1
+        }
+        let mut pat_invalid = false
+        let mut found_var: Option[HirVariantDef] = None
         if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
-            let td = hir.types.index_get(hir_i64(erow.def_id))
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
-                if str_eq(hir.pool.sym_text(v.name_sym), vname) {
-                    found_var_idx = hir_i64(td.variant_start) + vi
-                    break
+            found_var = hir_find_variant_on_def(hir, erow.def_id, vname)
+            if let Some(fv) = found_var {
+                let expected_cnt = hir_i64(fv.payload_len)
+                if (!has_rest && non_rest_cnt != expected_cnt) || (has_rest && non_rest_cnt > expected_cnt) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects " + i64_text(expected_cnt) +
+                        " payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
                 }
-                vi += 1
+            } else {
+                let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_OPT {
+            if str_eq(vname, "Some") {
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `Some` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else if str_eq(vname, "None") {
+                if non_rest_cnt != 0 {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `None` expects 0 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Option`")
+                pat_invalid = true
+            }
+        } else if erow.kind == HIR_TY_RES {
+            if str_eq(vname, "Ok") || str_eq(vname, "Err") {
+                if (!has_rest && non_rest_cnt != 1) || (has_rest && non_rest_cnt > 1) {
+                    hir.diags.error("E0202", pn.span,
+                        "enum variant `" + vname + "` expects 1 payload field(s), found " + i64_text(non_rest_cnt))
+                    pat_invalid = true
+                }
+            } else {
+                hir.diags.error("E0201", pn.span, "unknown enum variant `" + vname + "` on `Result`")
+                pat_invalid = true
             }
         }
         let subs = DomainVec[u32].with_capacity(l)
@@ -1723,21 +1812,25 @@ pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_i
             let sub_id = arena.extra_at(hir_u32(s + i))
             let sub_n = arena.node(sub_id)
             let target_pat = if sub_n.kind == AST_PAT_FIELD { sub_n.data1 } else { sub_id }
-            let mut pay_ty = HIR_TID_UNKNOWN
-            if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
-                pay_ty = erow.first
-            } else if erow.kind == HIR_TY_RES {
-                pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
-            } else if found_var_idx >= 0 {
-                let fv = hir.variants.index_get(found_var_idx)
-                if i < hir_i64(fv.payload_len) {
-                    pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
+            let mut pay_ty = if pat_invalid { HIR_TID_ERROR } else { HIR_TID_UNKNOWN }
+            if !pat_invalid {
+                if erow.kind == HIR_TY_OPT && str_eq(vname, "Some") {
+                    pay_ty = erow.first
+                } else if erow.kind == HIR_TY_RES {
+                    pay_ty = if str_eq(vname, "Err") { erow.second } else { erow.first }
+                } else if let Some(fv) = found_var {
+                    if i < hir_i64(fv.payload_len) {
+                        pay_ty = hir.extra_u32.index_get(hir_i64(fv.payload_start) + i)
+                    }
                 }
             }
             let (sub, next_st) = check_pattern(arena, hir, cur_st, target_pat, pay_ty)
             subs.push(sub)
             cur_st = next_st
             i += 1
+        }
+        if pat_invalid {
+            return (hir.alloc_pat(HIR_PAT_WILDCARD, 0, HIR_TID_ERROR, HIR_NONE, pn.span, 0, 0), cur_st)
         }
         let ss = if subs.len() > 0 { hir.push_extra_vec(subs) } else { 0 }
         let sub_len_u16: u16 = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))

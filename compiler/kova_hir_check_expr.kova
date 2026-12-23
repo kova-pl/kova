@@ -726,6 +726,24 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     if node.kind == AST_EXPR_INFERRED_VARIANT {
         let vname = arena.str_at(node.data0)
         let tid = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+        if expected != HIR_NONE {
+            let erow = hir.pool.type_row(expected)
+            if erow.kind == HIR_TY_ENUM && erow.def_id != HIR_NONE && hir_i64(erow.def_id) < hir.types.len() {
+                if let Some(vd) = hir_find_variant_on_def(hir, erow.def_id, vname) {
+                    if vd.payload_len != 0 {
+                        hir.diags.error("E0202", node.span,
+                            "enum variant `" + vname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                            " argument(s), found 0")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
+                    let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, tid, node.span, vd.name_sym, 0, 0, 0)
+                    return (eid, st)
+                }
+                let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(erow.def_id)).name_sym)
+                hir.diags.error("E0201", node.span, "unknown enum variant `" + vname + "` on enum `" + ename + "`")
+                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+            }
+        }
         let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, tid, node.span, hir.pool.intern_sym(vname), 0, 0, 0)
         return (eid, st)
     }
@@ -942,16 +960,31 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_FIELD {
-        let recv_ast = arena.node(node.data0)
         let fname = arena.str_at(node.data1)
-        // Check for `Enum.Variant` path expression
-        if recv_ast.kind == AST_EXPR_IDENT {
-            let rname = arena.str_at(recv_ast.data0)
-            if let Some(tdid) = ctx.type_by_name.get(rname) {
+        // Check for `Enum.Variant` / `pkg.Enum.Variant` / `Enum[T].Variant` path expression
+        let recv_targs = DomainVec[u32].with_capacity(4)
+        defer recv_targs.destroy()
+        let (is_static_type, static_owner_tid, static_inst_tid) = hir_try_resolve_static_type_recv(arena, stream_opt, hir, ctx, st, node.data0, recv_targs)
+        if is_static_type {
+            let tdid = hir_base_type_def_id(hir, static_owner_tid)
+            if tdid != HIR_NONE && hir_i64(tdid) < hir.types.len() {
                 let td = hir.types.index_get(hir_i64(tdid))
                 if td.kind == HIR_TY_ENUM {
-                    let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, td.type_id, node.span, hir.pool.intern_sym(fname), tdid, 0, 0)
-                    return (eid, st)
+                    if let Some(vd) = hir_find_variant_on_def(hir, tdid, fname) {
+                        if vd.payload_len != 0 {
+                            hir.diags.error("E0202", node.span,
+                                "enum variant `" + fname + "` expects " + i64_text(hir_i64(vd.payload_len)) +
+                                " argument(s), found 0")
+                            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                        }
+                        let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, static_inst_tid, node.span, vd.name_sym, tdid, 0, 0)
+                        return (eid, st)
+                    }
+                    if hir.find_method_on_type(static_owner_tid, fname) == HIR_NONE {
+                        let ename = hir.pool.sym_text(td.name_sym)
+                        hir.diags.error("E0201", node.span, "unknown enum variant `" + fname + "` on enum `" + ename + "`")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
                 }
             }
         }
