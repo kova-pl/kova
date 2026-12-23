@@ -426,6 +426,12 @@ async function runBundle(bundle, expected, t) {
 
   if (t) {
     assert.deepEqual(await Promise.all([loader.run(), loader.run()]), [expected, expected])
+    const runtime = await loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
+    for (const name of ["wake", "step", "alloc_bytes", "free_bytes", "register_waker",
+      "last_trap_kind", "last_trap_message"])
+      assert.equal(typeof runtime["kova_wasm_" + name], "function", name)
+    await loader.loadChunk(route, 0)
+    assert.equal(runtime.kova_wasm_step(), 0)
     assert.deepEqual(requests, batch)
     assert.equal(peak, batch.length)
     assert.equal(waves - 1, 0, "every eager dependency fetch starts in the first batch")
