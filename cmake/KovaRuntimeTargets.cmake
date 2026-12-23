@@ -246,6 +246,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         keel_add_wasm_archive("trace_${arch}" ${trace})
     endforeach()
 endif()
+# Out-of-tree compilers also need the loader when invoked outside the source tree.
+foreach(loader IN ITEMS keel-loader.mjs keel-wasm-host.mjs)
+    configure_file("runtime/wasm/loader/${loader}" "runtime/wasm/loader/${loader}" COPYONLY)
+endforeach()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
 
 if(KEEL_PREBUILT_RUNTIME_DIR)
