@@ -13,6 +13,7 @@ import driver_fmt_lint
 import driver_doc
 import driver_check
 import runtime_abi
+import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
 import std.process.{Cmd, CmdOutput}
 import std.text.{contains, starts_with}
@@ -50,7 +51,7 @@ fn tools_test_format(root: String, fs: i64) {
     }
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "format/not.kova.txt", "bad") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "format/empty.kova", "") }, 0)
-    let paths = Vec[String].new(); defer paths.drop(); paths.push(root + "/format"); paths.push(root + "/format/nested/a.kova")
+    let paths = DomainVec[String].new(); defer paths.drop(); paths.push(root + "/format"); paths.push(root + "/format/nested/a.kova")
     let check = driver_format_paths(paths, DriverFmtOptions { check: true, diff: true }, tools_format)
     defer driver_fmt_report_destroy(check)
     assert_eq(check.status, 1); assert_eq(check.changed.len(), 2); assert_eq(check.diagnostics.len(), 0)
@@ -90,12 +91,12 @@ fn tools_lint_snapshot(file: String) -> String {
 }
 
 fn tools_test_lint(root: String, fs: i64) {
-    let findings = Vec[DriverToolDiagnostic].new(); defer findings.drop(); let file = root + "/lint.kova"
+    let findings = DomainVec[DriverToolDiagnostic].new(); defer findings.drop(); let file = root + "/lint.kova"
     tools_ok(driver_collect_lint(tools_lint_snapshot(file), file, findings))
     tools_ok(driver_collect_lint(tools_lint_snapshot(file), file, findings)); assert_eq(findings.len(), 1)
     tools_ok(driver_collect_lint("{\"diagnostics\":[{\"file\":\"lint.kova\",\"code\":\"E0200\",\"severity\":\"error\",\"message\":\"bad type\",\"offset\":1}]}", file, findings))
     assert_eq(findings.len(), 2); assert_msg(findings.index_get(1).file == file, "snapshot path resolved against target")
-    let semantic = Vec[DriverToolDiagnostic].new(); defer semantic.drop()
+    let semantic = DomainVec[DriverToolDiagnostic].new(); defer semantic.drop()
     tools_ok(driver_collect_lint("{\"diagnostics\":[" +
         "{\"code\":\"E0712\",\"severity\":\"error\",\"reason\":\"borrow_return\",\"hint\":\"use Span\"}," +
         "{\"code\":\"E0844\",\"severity\":\"error\",\"reason\":\"literal_range\",\"origin_code\":\"E0202\"}]}", file, semantic))
@@ -111,7 +112,7 @@ fn tools_test_lint(root: String, fs: i64) {
     tools_ok(driver_collect_lint("{\"diagnostics\":[{\"file\":\"lint.kova\",\"code\":\"W0999\",\"severity\":\"warning\",\"message\":\"compiler warning\"}]}", file, findings))
     assert_eq(findings.len(), 3)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "lint.kova", "fn main() {}\n") }, 0)
-    let paths = Vec[String].new(); defer paths.drop(); paths.push(file)
+    let paths = DomainVec[String].new(); defer paths.drop(); paths.push(file)
     let warning = driver_lint_paths(paths, false, |path: String| { return Ok(tools_lint_snapshot(path)) })
     assert_eq(warning.status, 0); assert_eq(warning.diagnostics.len(), 1); driver_lint_report_destroy(warning)
     let denied = driver_lint_paths(paths, true, |path: String| { return Ok(tools_lint_snapshot(path)) })
@@ -140,8 +141,8 @@ fn tools_test_docs(root: String) {
 fn tools_test_doc_sources(root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "docs/tests") }, 0)
     for name in ["docs/api.kova", "docs/tests/api_test.kova"] { assert_eq(unsafe { keel_fs_os_write_atomic(fs, name, "") }, 0) }
-    let inputs = Vec[String].new(); defer inputs.drop(); inputs.push(root + "/docs/...")
-    let errors = Vec[DriverToolDiagnostic].new(); defer errors.drop()
+    let inputs = DomainVec[String].new(); defer inputs.drop(); inputs.push(root + "/docs/...")
+    let errors = DomainVec[DriverToolDiagnostic].new(); defer errors.drop()
     let docs = driver_doc_sources(inputs, errors); assert_eq(docs.len(), 1); docs.drop()
     let tests = driver_tool_sources(inputs, errors); assert_eq(tests.len(), 2); tests.drop()
     inputs.push(root + "/docs/tests/api_test.kova")
@@ -167,7 +168,35 @@ fn tools_test_snippets() {
     assert_msg(driver_prepare_doc_test(explicit) == explicit, "existing main retained")
     assert_msg(contains(driver_prepare_doc_test("// fn main() {}\nlet s = \"fn main() {}\""), "fn main() {\n"), "main detection ignores comments and strings")
     let gap = driver_scan_doc_tests("//! ```keel\n//! assert_eq(1, 1)\nfn stop() {}\n/// ```keel\n/// assert_eq(2, 2)\n", "gap.kova")
-    assert_eq(gap.len(), 2); gap.drop()
+    assert_eq(gap.len(), 2)
+    assert_msg(contains(gap.index_get(0).error, "unclosed") && contains(gap.index_get(1).error, "unclosed"), "unclosed fences report diagnostics")
+    let gap_report = driver_run_doc_tests(gap, |test: DriverDocTest, code: String| {
+        assert_msg(false, "unclosed fence must not invoke runner")
+        return Ok(0)
+    })
+    assert_eq(gap_report.status, 1); assert_eq(gap_report.failed, 2); assert_eq(gap_report.passed, 0)
+    gap.drop()
+    let hardened = driver_scan_doc_tests(
+        "///   ```keel\n///   assert_eq(1, 1)\n///  `````\n" +
+        "/// ~~~keel,no_run\n/// let s = \"```\"\n/// ~~~~~\n" +
+        "///     ```keel\n///     not_fence()\n///     ```\n" +
+        "/// ```keel `bad`\n/// not_opened()\n",
+        "hardened.kova"
+    )
+    assert_eq(hardened.len(), 2)
+    assert_msg(hardened.index_get(0).mode == "run" && hardened.index_get(0).code == "assert_eq(1, 1)", "indented backtick fence closed by longer fence")
+    assert_msg(hardened.index_get(1).mode == "no_run" && hardened.index_get(1).code == "let s = \"```\"", "tilde fence closed by longer fence")
+    hardened.drop()
+    let sep_out = DomainVec[String].new(); defer sep_out.drop()
+    let sep_err = DomainVec[String].new(); defer sep_err.drop()
+    let sep_argv = DomainVec[String].new(); defer sep_argv.drop()
+    for arg in ["kova", "test", "--doc", "--", "--help"] { sep_argv.push(arg) }
+    let sep_status = driver_doc_cli(sep_argv, "unused-compiler",
+        |file: String| -> Result[String, String] { return Err("unused") },
+        |text: String| -> Result[void, String] { sep_out.push(text); return Ok(void) },
+        |text: String| -> Result[void, String] { sep_err.push(text); return Ok(void) })
+    assert_msg(sep_status == Some(1), "-- --help does not trigger help")
+    assert_msg(sep_out.len() == 1 && !contains(sep_out.index_get(0), "Usage:"), "-- --help skips help branch")
     let tabbed = driver_scan_doc_tests("/// ```keel\tno_run\n/// assert_eq(1, 1)\n/// ```\n", "tabs.kova")
     assert_eq(tabbed.len(), 1); assert_msg(tabbed.index_get(0).mode == "no_run", "tab-separated flags"); tabbed.drop()
     assert_msg(starts_with(driver_prepare_doc_test("@pure fn helper() -> i64 { return 1 }\nassert_eq(helper(), 1)"), "@pure fn helper"), "inline annotated declaration stays outside main")
@@ -184,8 +213,8 @@ fn tools_test_snippets() {
 }
 
 fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
-    let format = |source: String| {
-        let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(source)
+    let format = |source: String| -> String {
+        let mut arguments = Vec[String].new(); defer arguments.drop(); arguments.push(source)
         let output = tools_capture(worker, arguments, 1048576, 60000) catch { return "KEELFMTE1\nworker failed" }
         defer output.drop()
         if output.exit_code != 0 || output.timed_out || output.signaled { return "KEELFMTE1\nworker failed" }
@@ -193,7 +222,7 @@ fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
         return str_slice(text, 0, str_len(text) - 1)
     }
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "live.kova", "pub fn twice(x:i64)->i64{return x*2}\nfn main(){let unused = 1; assert_eq(twice(2),4)}") }, 0)
-    let paths = Vec[String].new(); defer paths.drop(); paths.push(root + "/live.kova")
+    let paths = DomainVec[String].new(); defer paths.drop(); paths.push(root + "/live.kova")
     let check = driver_format_paths(paths, DriverFmtOptions { check: true, diff: true }, format)
     assert_eq(check.status, 1); driver_fmt_report_destroy(check)
     let write = driver_format_paths(paths, DriverFmtOptions { check: false, diff: false }, format)
@@ -202,7 +231,7 @@ fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
     assert_eq(clean.status, 0); driver_fmt_report_destroy(clean)
     assert_msg(driver_format_source("fn main() {", format).is_err(), "real core rejects unbalanced source")
     let analyze = |file: String| -> Result[String, String] {
-        let arguments = Vec[String].new(); defer arguments.drop(); arguments.push("check"); arguments.push(file); arguments.push("--emit-sema-json")
+        let mut arguments = Vec[String].new(); defer arguments.drop(); arguments.push("check"); arguments.push(file); arguments.push("--emit-sema-json")
         let output = tools_capture(compiler, arguments, 1048576, 60000) catch { return Err("analyzer failed") }
         defer output.drop(); if output.timed_out || output.signaled { return Err("analyzer timed out") }
         let text = output.stdout_str() catch { return Err("invalid snapshot UTF-8") }
@@ -211,7 +240,7 @@ fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
     let doc = driver_doc_paths(paths, false, analyze)
     assert_eq(doc.status, 0); assert_msg(contains(doc.output, "twice"), "live semantic symbol rendering"); driver_doc_report_destroy(doc)
     let lint_analyze = |file: String| -> Result[String, String] {
-        let arguments = Vec[String].new(); defer arguments.drop(); arguments.push("--lint-snapshot"); arguments.push(file)
+        let mut arguments = Vec[String].new(); defer arguments.drop(); arguments.push("--lint-snapshot"); arguments.push(file)
         let output = tools_capture(worker, arguments, 1048576, 60000) catch { return Err("lint worker failed") }
         defer output.drop()
         if output.exit_code != 0 || output.timed_out || output.signaled { return Err("lint worker failed") }
@@ -245,7 +274,7 @@ fn main() -> i64 {
     let root = unsafe { keel_path_realpath(root) }
     let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem"); defer { unsafe { keel_fs_os_destroy(fs) } }
     tools_test_format(root, fs); tools_test_lint(root, fs); tools_test_docs(root); tools_test_doc_sources(root, fs); tools_test_snippets()
-    let argv = Vec[String].new(); defer argv.drop()
+    let mut argv = Vec[String].new(); defer argv.drop()
     let argc = unsafe { keel_argc() }
     for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
     if argv.len() > 2 { tools_live(root, fs, argv.index_get(1), argv.index_get(2)) }
