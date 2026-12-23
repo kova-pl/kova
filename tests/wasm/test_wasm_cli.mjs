@@ -1382,6 +1382,41 @@ async function runLayeredSelection(compiler, work, t, stage1) {
 for (const compilerPath of compilers) {
   const compiler = basename(compilerPath) === compilerPath ? compilerPath : resolve(compilerPath)
   if (target === browserTarget) {
+    test(`${basename(compiler)} switches between standalone and layered Wasm in one cache`, async () => {
+      const work = await mkdtemp(join(process.cwd(), "wasm-chunks-"))
+      try {
+        const input = fileURLToPath(new URL("../../benchmarks/b11_wasm_runtime/kova/compute.kova", import.meta.url))
+        const flags = [`--target=${browserTarget}`, "-Oz", "--wasm-bridge=none"]
+        const single = join(work, "compute.wasm")
+        build(compiler, input, single, work, flags)
+        const bytes = await readFile(single)
+        const standalone = await WebAssembly.compile(bytes)
+        assert.deepEqual(WebAssembly.Module.imports(standalone), [])
+        const {exports} = await WebAssembly.instantiate(standalone)
+
+        const output = join(work, "bundle")
+        const layered = [...flags, "--wasm-chunks=layered"]
+        build(compiler, input, output, work, layered)
+        const bundle = await readBundle(output)
+        const runtime = logicalId(bundle, "keel_rt_core")
+        assert.ok(bundle.map.preload[bundle.map.entry].includes(runtime))
+        const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
+        const loader = await createLoader(bundle.map, {
+          fetch: async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+        })
+        const entry = await loader.loadChunk(bundle.map.entry)
+        assert.equal(entry.compute(3n), exports.compute(3n))
+        assert.equal(entry.math_kernel(3n), exports.math_kernel(3n))
+
+        await rm(join(output, bundle.map.imports[runtime]))
+        build(compiler, input, output, work, layered)
+        await readBundle(output)
+        build(compiler, input, single, work, [...flags, "--wasm-chunks=single"])
+        assert.deepEqual(await readFile(single), bytes)
+      } finally {
+        await rm(work, {recursive: true, force: true, maxRetries: 3})
+      }
+    })
     test(`${basename(compiler)} size optimization and standalone bridge`, async t => {
       const work = await mkdtemp(join(process.cwd(), "wasm-size-"))
       try {
