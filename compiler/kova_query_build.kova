@@ -44,9 +44,9 @@ import llvm_lower_link
 import runtime_abi
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
 import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
-import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest}
+import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
-import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_shadow_counters, parse_shadow_test_outcomes}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
@@ -2325,6 +2325,42 @@ fn qbuild_rts_workspace_fingerprint(db: QueryDb, graph: QbuildGraphInfo) -> Stri
     return out
 }
 
+// Cache the package analysis before applying the current workspace fingerprint.
+fn qbuild_package_rts(db: QueryDb, pid: u32, cache_dir: String) -> Result[RtsSidecarV1, String] {
+    let pkg_name = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    let input_digest = compute_pkg_cache_input_digest(db, pid) ?? {
+        return Err("missing RTS package inputs for " + pkg_name)
+    }
+    let stem = cache_pkg_stem(pkg_name, input_digest)
+    let he = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !he.has_hir {
+        let cached = load_package_rts(cache_dir, stem, pkg_name) ?? {
+            return Err("missing or invalid cached RTS analysis for " + pkg_name)
+        }
+        return Ok(cached)
+    }
+    let mut hashes = DomainVec[RtsBodyHash].new()
+    defer hashes.destroy()
+    let body_hashes = db.pkg_body_hashes.index_get(qdb_i64(pid))
+    for body in body_hashes.items {
+        hashes.push(RtsBodyHash {
+            symbol: he.hir.module.pkg_name + "::" + body.fn_name,
+            digest: body.digest,
+        })
+    }
+    let analyzed = rts_analyze_hir_with_body_hashes(he.hir, hashes) catch {
+        return Err("failed to analyze TypedHir for RTS graph")
+    }
+    analyzed.symbols.symbols.destroy()
+    let sidecar = analyzed.rts
+    if cache_dir != "" && !persist_package_rts(cache_dir, stem, sidecar) {
+        sidecar.nodes.drop()
+        sidecar.edges.destroy()
+        return Err("failed to persist RTS analysis for " + pkg_name)
+    }
+    return Ok(sidecar)
+}
+
 fn qbuild_rts_cli_plan(
     plan: DriverCommandPlan,
     db: QueryDb,
@@ -2340,31 +2376,19 @@ fn qbuild_rts_cli_plan(
     defer test_symbols.drop()
     let mut outcomes = Vec[ShadowTestOutcome].new()
     defer outcomes.drop()
+    let rts_cache_dir = if qdb_cache_dir == "" { "" } else { host_path_join(qdb_cache_dir, "rts-v1") }
+    if rts_cache_dir != "" { let _ = qbuild_ensure_dir(rts_cache_dir) }
     let workspace_fingerprint = qbuild_rts_workspace_fingerprint(db, graph)
     for pid in graph.topo_order {
         if qbuild_is_sysroot_pkg(db, pid) { continue }
-        let he = db.pkg_hirs.index_get(qdb_i64(pid))
-        if !he.has_hir { continue }
-        let mut hashes = DomainVec[RtsBodyHash].new()
-        hashes.reserve(4)
-        let body_hashes = db.pkg_body_hashes.index_get(qdb_i64(pid))
-        for body in body_hashes.items {
-            hashes.push(RtsBodyHash {
-                symbol: he.hir.module.pkg_name + "::" + body.fn_name,
-                digest: body.digest,
-            })
-        }
-        let analyzed = rts_analyze_hir_with_body_hashes(he.hir, hashes) catch {
-            hashes.destroy()
-            return Err("failed to analyze TypedHir for RTS graph")
-        }
-        let analyzed_nodes = analyzed.rts.nodes
-        for node in analyzed_nodes {
+        let sidecar = qbuild_package_rts(db, pid, rts_cache_dir)?
+        defer sidecar.nodes.drop()
+        defer sidecar.edges.destroy()
+        for node in sidecar.nodes.as_slice() {
             let h_trans = rts_pir_body_digest(
                 node.symbol,
                 digest_to_hex(node.h_trans) + "|workspace:" + workspace_fingerprint,
             ) catch {
-                hashes.destroy()
                 return Err("failed to hash transitive RTS dependency graph")
             }
             let adjusted = RtsNodeDigest {
@@ -2384,7 +2408,6 @@ fn qbuild_rts_cli_plan(
             }
             nodes.push(adjusted)
         }
-        hashes.destroy()
     }
     if nodes.len() == 0 { return Err("TypedHir produced no RTS nodes") }
     if runner_output != "" {
@@ -2398,8 +2421,6 @@ fn qbuild_rts_cli_plan(
     }
     let io_digests = Vec[IoManifestDigestEntry].new()
     defer io_digests.drop()
-    let rts_cache_dir = if qdb_cache_dir == "" { "" } else { host_path_join(qdb_cache_dir, "rts-v1") }
-    if rts_cache_dir != "" { let _ = qbuild_ensure_dir(rts_cache_dir) }
     let mut cas = TestCasStore.with_persistence(
         db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name + "",
         rts_cache_dir + "",
