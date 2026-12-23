@@ -102,6 +102,17 @@ class BenchTests(unittest.TestCase):
         self.assertGreater(audit["instructions"], 0)
         self.assertGreater(audit["bytes"], 0)
 
+    def test_compare_with_asm_json(self):
+        base = self.root / "base.json"
+        self.bench("--runs=1", "--out", base)
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--asm=hot_sum", "--asm-json", f"--compare={base}"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["schema"], "kova.bench.asm.v1")
+        self.assertIn("Current (median)", result.stderr)
+
     def test_filtered_bench_lines(self):
         self.main.write_text('''package workload
 import std.process.{env_get}
