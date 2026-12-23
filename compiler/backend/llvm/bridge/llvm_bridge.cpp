@@ -764,7 +764,7 @@ Status resolve_layout(const char* requested, std::string& triple, std::string& l
     const keel_llvm_bridge_target_kind kind = target.isWasm()
         ? (target.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32)
         : KEEL_LLVM_BRIDGE_NATIVE;
-    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr, nullptr};
+    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
     const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
     if (status == KEEL_LLVM_BRIDGE_OK) {
@@ -852,6 +852,12 @@ extern "C" {
 
 Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
+    return keel_llvm_bridge_cgu_create_with_cpu(options, nullptr, out_cgu, error);
+}
+
+Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* options,
+                                            const char* target_cpu,
+                                            keel_llvm_bridge_cgu** out_cgu, Error* error) {
     if (out_cgu)
         *out_cgu = nullptr;
     return call_bridge(error, [&]() -> Status {
@@ -885,14 +891,22 @@ Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
         }
-        std::string cpu = nonempty(options->target_cpu) ? options->target_cpu : "generic";
+        const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
+        const bool explicit_cpu = nonempty(target_cpu) && std::strcmp(target_cpu, "generic") != 0;
+        std::string cpu = explicit_cpu ? target_cpu : (apple_arm ? "apple-m1" : "generic");
         std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "";
         if (!wasm && cpu == "native") {
             cpu = llvm::sys::getHostCPUName().str();
             const auto host_features = llvm::sys::getHostCPUFeatures();
-            for (const auto& feature : host_features) features += (feature.getValue() ? ",+" : ",-"), features += feature.getKey().str();
+            if (!features.empty()) features += ',';
+            bool first_feature = true;
+            for (const auto& feature : host_features) {
+                if (!first_feature) features += ',';
+                first_feature = false;
+                features += feature.getValue() ? "+" : "-";
+                features += feature.getKey().str();
+            }
         }
-        const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
         cgu->machine.reset(target->createTargetMachine(
             triple, cpu, features, machine_options,
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
@@ -2112,7 +2126,7 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     keel_llvm_bridge_target_kind kind = KEEL_LLVM_BRIDGE_NATIVE;
     if (triple.isWasm())
         kind = triple.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
-    const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr, nullptr};
+    const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
     const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
     if (status != KEEL_LLVM_BRIDGE_OK)
