@@ -1,19 +1,20 @@
-"""Regression tests for the zero-name ratchet."""
+"""Regression tests for the Zero-Keel ratchet."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[2]
-SOURCE = next((ROOT / "scripts").glob("check_zero_*_ratchet.py"))
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "scripts" / "check_zero_keel_ratchet.py"
 
 
-class ZeroNameRatchetTests(unittest.TestCase):
+class ZeroKeelRatchetTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -26,8 +27,9 @@ class ZeroNameRatchetTests(unittest.TestCase):
         scripts.mkdir()
         self.script = scripts / SOURCE.name
         source = SOURCE.read_text(encoding="utf-8")
-        self.assertIn("CEILING = 1500", source)
-        self.script.write_text(source.replace("CEILING = 1500", "CEILING = 2", 1),
+        ceiling = re.search(r"^CEILING = \d+$", source, re.MULTILINE)
+        self.assertIsNotNone(ceiling)
+        self.script.write_text(source.replace(ceiling.group(0), "CEILING = 2", 1),
                                encoding="utf-8")
         legacy = self.root / "legacy" / "legacy.txt"
         legacy.parent.mkdir()
