@@ -428,17 +428,29 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
     return json.finish() + "\n"
 }
 
-fn bench_write_report(path: String, content: String) -> Result[void, String] {
+extern "C" fn rename(source: String, destination: String) -> i32
+
+fn bench_write_report(opts: BenchOptions, content: String) -> Result[void, String] {
+    let path = opts.path
+    let tmp = path + ".tmp"
     let buffer = buf_new()
     defer { unsafe { keel_buf_free(buffer) } }
     buf_push_str(buffer, content)
-    let file = unsafe { fopen(path, "wb") }
+    // Exclusive creation prevents following a pre-existing link to the baseline.
+    let file = unsafe { fopen(tmp, "wbx") }
     if file == 0 { return Err("cannot write " + path) }
+    let mut published = false
+    defer { if !published { unsafe { keel_remove_file(tmp) } } }
     let size = byte_len(content)
     let written = unsafe { fwrite(keel_buf_data_address(buffer), 1, size, file) }
     let flushed = unsafe { fflush(file) }
     let closed = unsafe { fclose(file) }
     if written != size || flushed != 0 || closed != 0 { return Err("cannot write " + path) }
+    bench_check_output(opts)?
+    // Avoid replacing a device such as /dev/full when running with elevated privileges.
+    if unsafe { keel_file_exists(path) } != 0 && !hps_regular(path) { return Err("cannot write " + path) }
+    if unsafe { rename(tmp, path) } != 0 { return Err("cannot write " + path) }
+    published = true
     return Ok(void)
 }
 
@@ -488,9 +500,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     if print_json || opts.path != "" {
         let report = bench_report(data, opts, rows)
         if opts.path != "" {
-            // The benchmark may have created a link to the baseline.
-            bench_check_output(opts)?
-            bench_write_report(opts.path, report)?
+            bench_write_report(opts, report)?
         }
         if print_json && !out(report) { return Ok(false) }
     } else if opts.baseline == "" && opts.symbol == "" {

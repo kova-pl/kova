@@ -106,6 +106,25 @@ class BenchTests(unittest.TestCase):
     def test_bench_out_device_full(self):
         self.assert_report_write_fails("/dev/full")
 
+    def test_report_replaces_only_output_directory_entry(self):
+        original = self.root / "original"
+        original.write_text("preserve")
+        output = self.root / "report.json"
+        os.link(original, output)
+        self.bench("--runs=1", "--warmup=0", "--out", output)
+        self.assertEqual(original.read_text(), "preserve")
+        self.assertEqual(json.loads(output.read_text())["schema"], "kova.bench.v1")
+
+    def test_report_temp_link_cannot_truncate_baseline(self):
+        base = self.root / "base.json"
+        original = json.dumps({"benchmarks": [{"name": self.pkg.name, "median_ns": 1}]})
+        base.write_text(original)
+        output = self.root / "report.json"
+        os.link(base, self.root / "report.json.tmp")
+        self.bench("--runs=1", "--warmup=0", "--compare", base, "--out", output, status=1)
+        self.assertEqual(base.read_text(), original)
+        self.assertFalse(output.exists())
+
     def test_bench_out_json(self):
         path = self.root / "report.json"
         text = self.bench("--runs=3", "--warmup=1", "--out", path, "--json")
@@ -286,6 +305,7 @@ fn main() -> i64 {{
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("--compare and --out cannot point to the same file", result.stderr)
         self.assertTrue(output.samefile(base))
+        self.assertFalse((self.root / "output.json.tmp").exists())
         self.assertEqual(base.read_text(), original)
 
     def test_compare_rejects_duplicate_baseline_names_in_both_orders(self):
