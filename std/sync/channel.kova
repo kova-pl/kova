@@ -1,3 +1,4 @@
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/channel_overaligned_payload.kova && "${KOVA_BIN:-./build/kova}" test tests/conformance/std_prod_primitives.kova
 //! Typed channels, one-shot channels, and shared wait status.
 
 package std.sync
@@ -143,7 +144,7 @@ impl[T] Channel[T] {
         return Ok(SendPermit[T] { handle: unsafe { keel_vthread_slot_value(slot) } })
     }
 
-    pub fn send(self, value: T) -> Result[void, SyncErr] {
+    pub fn send(self, move value: T) -> Result[void, SyncErr] {
         let slot = channel_pack[T](move value)
         let status = unsafe { keel_sync_chan_send(self.handle, slot) }
         if status != 1 {
@@ -221,7 +222,7 @@ pub struct SendPermit[T] {
 impl[T] SendPermit[T] {
     @no_suspend
     @no_alloc
-    pub fn send(move self, value: T) -> void {
+    pub fn send(move self, move value: T) -> void {
         let SendPermit { handle: handle } = move self
         let raw = unsafe { keel_sync_permit_storage(handle) }
         let storage = if builtin.size_of[T]() <= 8 { raw } else { channel_payload_addr[T](raw) }
@@ -279,14 +280,16 @@ impl[T] Oneshot[T] {
     @doc(hidden)
     pub fn create() -> Oneshot[T] { return Oneshot[T].new() }
 
-    pub fn send(self, value: T) -> Result[void, SyncErr] {
+    pub fn send(self, move value: T) -> Result[void, SyncErr] {
         self.gate.lock()
-        defer self.gate.unlock()
         if self.state.get() != 0 {
+            self.gate.unlock()
+            drop(move value)
             return Err(SyncErr.Closed)
         }
+        defer self.gate.unlock()
         self.state.set(ONESHOT_SENT)
-        let status = self.channel.send(value)
+        let status = self.channel.send(move value)
         if match status { Ok(_) => false, Err(_) => true } {
             self.state.set(0)
         }
