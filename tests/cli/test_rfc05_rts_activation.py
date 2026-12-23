@@ -66,6 +66,7 @@ class Rfc05RtsActivationTests(unittest.TestCase):
             verify = self.run_kova(root, "test", root / "main.kova", "--verify-rts", "--json")
             self.assertEqual(verify["false_negatives"], 0)
             self.assertTrue(verify["gate_passed"])
+            self.assertEqual(verify["change_groups_verified"], 1)
 
     def test_io_taint_is_forced_to_run_after_a_pass(self):
         with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-io-") as directory:
@@ -94,6 +95,7 @@ class Rfc05RtsActivationTests(unittest.TestCase):
                 status=1,
             )
             self.assertGreater(report["false_negatives"], 0)
+            self.assertEqual(counter_files[0].read_text(encoding="utf-8"), "0\n1\n1\n")
             self.assertFalse(report["gate_passed"])
 
 
