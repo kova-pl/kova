@@ -1,6 +1,6 @@
 # B11 · WASM runtime execution and cold instantiation
 
-Dedicated WebAssembly benchmark for Node.js V8. It compares Keel `-O3`/`-Oz`,
+Dedicated WebAssembly benchmark for Node.js V8. It compares Kova `-O3`/`-Oz`,
 Rust `opt-level=3`/`opt-level=z`, and a native JavaScript baseline on identical
 deterministic workloads.
 
@@ -10,18 +10,18 @@ deterministic workloads.
 | --- | --- |
 | A · Cold startup | `WebAssembly.compile` + `WebAssembly.instantiate` in a fresh Node.js subprocess for a minimal `return 42` export and for the full B+C module. Also records raw and gzip artifact bytes. |
 | B · Crypto + automata | A 32-byte SHA-256 chain, Thompson NFA membership for `^(a+)+b$` / `^(ab\|a)c$`, and a wrapping 64-bit LCG recurrence. Every profile must produce the exact same signed 64-bit checksum. |
-| C · Binary64 math | `sin`, `cos`, `exp`, `log`, `sqrt`, and `pow` accumulation through Keel's freestanding `rt_wasm_math.c`, Rust's `f64` implementations, and JavaScript `Math.*`. Results must agree within `1e-9` relative tolerance. |
+| C · Binary64 math | `sin`, `cos`, `exp`, `log`, `sqrt`, and `pow` accumulation through Kova's freestanding `rt_wasm_math.c`, Rust's `f64` implementations, and JavaScript `Math.*`. Results must agree within `1e-9` relative tolerance. |
 
 Full mode uses `2_000` iterations for B and `500_000` for C. `--smoke` uses
 one measured round and reduces B to `100` iterations and C to `20_000`.
 
 ## Profiles and targets
 
-- Keel: `kova build ... --target=wasm32-wasip2 --wasm-chunks=single -O3|-Oz`
+- Kova: `kova build ... --target=wasm32-wasip2 --wasm-chunks=single -O3|-Oz`
 - Rust: `rustc --target wasm32-wasip1 -C opt-level=3|z -C strip=symbols`
 - Native JS: `js/compute.mjs`, executed by the same V8 host
 
-Keel uses `wasm32-wasip2` because that prebuilt runtime archive contains the
+Kova uses `wasm32-wasip2` because that prebuilt runtime archive contains the
 freestanding `rt_wasm_math.c` symbols used by Workload C. Both WASM profiles
 produce standalone modules with no host imports.
 
@@ -73,4 +73,4 @@ the CLI is available.
 
 - `run.py` and `host_v8.mjs` — build, measurement, parity, and provenance driver
 - `test_run.py` — CLI, provenance, atomic report, sync, and parity tests
-- `keel/`, `rust/`, `js/` — identical workload implementations
+- `kova/`, `rust/`, `js/` — identical workload implementations
