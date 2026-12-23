@@ -16,11 +16,11 @@ const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
   "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes", "layeredCrypto", "projectSourceNamespace"],
-  "layered-2": ["suppliedManifest", "externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
+  "layered-2": ["suppliedManifest", "externalCores", "externalBase", "trappedWaker", "engineTrappedWaker", "layeredBuffer", "incompleteModularRuntime"],
   "layered-3": ["nestedEagerImports", "selectiveImportedType", "entryResultLayouts"],
 }
 const layeredOriginalOrder = [
-  "layered", "suppliedManifest", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
+  "layered", "suppliedManifest", "externalCores", "externalBase", "nestedEagerImports", "stage1ComptimeLoop",
   "selectiveImportedType", "genericHomes", "entryResultLayouts", "trappedWaker", "engineTrappedWaker",
   "layeredBuffer", "layeredCrypto",
   "projectSourceNamespace", "incompleteModularRuntime",
@@ -565,6 +565,47 @@ async function suppliedManifest(compiler, work) {
   const check = JSON.parse(cli(compiler, ["check", app, ...args, `--wasm-base-url=${mirror}`], work).stdout)
   assert.deepEqual(check.integrity, map.integrity)
   for (const pack of Object.values(packages)) assert.equal(check.imports[pack.logical_id], mirror + pack.url)
+}
+
+async function externalCores(compiler, work) {
+  const input = join(work, "consumer.kova")
+  await writeFile(input, `package consumer
+extern "C" fn keel_bytes_create(capacity: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64)
+fn main() -> i64 {
+    let handle = unsafe { keel_bytes_create(1) }
+    if handle == 0 { return 0 }
+    unsafe { keel_bytes_destroy(handle) }
+    return 42
+}
+`)
+  const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered"]
+  const local = join(work, "cores")
+  build(compiler, input, local, work, flags)
+  const bundle = await readBundle(local)
+  const packages = {}
+  for (const name of ["keel_rt_core", "std_core"]) {
+    const id = logicalId(bundle, name)
+    const {file, bytes} = bundle.modules[id]
+    packages[name] = {
+      logical_id: name === "std_core" ? "custom:std@2" : id,
+      url: file, preload: bundle.map.preload[id],
+      integrity: "sha256-" + createHash("sha256").update(bytes).digest("base64"),
+    }
+  }
+  const manifest = join(work, "cores.json")
+  await writeFile(manifest, JSON.stringify({
+    schema: "keel.wasm-static-manifest.v1", target: browserTarget, packages,
+  }))
+  const out = join(work, "consumer")
+  build(compiler, input, out, work, [...flags, `--wasm-static-manifest=${manifest}`])
+  const map = JSON.parse(await readFile(join(out, "importmap.json")))
+  const {createLoader} = await import(pathToFileURL(join(local, "keel-loader.mjs")).href)
+  const loader = await createLoader(map, {
+    fetch: async file => new Response(file === map.imports[map.entry]
+      ? await readFile(join(out, file)) : bundle.files[file], {headers: {"Content-Type": "application/wasm"}}),
+  })
+  assert.equal(await loader.run(), 42n)
 }
 
 async function externalBase(compiler, work, t, stage1) {
@@ -1381,6 +1422,7 @@ const LAYERED_SCENARIO_GROUPS = {
     run: (compiler, work, t, stage1) => layered(compiler, work, t),
   },
   suppliedManifest: {run: suppliedManifest},
+  externalCores: {run: externalCores},
   externalBase: {
     run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
     title: "immutable base across live application revisions",

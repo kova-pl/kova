@@ -14,9 +14,9 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const memory = new wasm.Memory({initial: 1}), table = new wasm.Table({element: "anyfunc", initial: 1})
   const stack = new wasm.Global({value: "i32", mutable: true}, page)
   const live = Object.create(null), rtEnv = Object.create(null), pending = new Map()
-  let next = page, limit = page, runtime
+  let next = page, limit = page
 
-  const host = bindHost(memory, stack, live, loadChunk, () => runtime, compile, source.prefetch, rtEnv)
+  const host = bindHost(memory, stack, live, loadChunk, () => rtEnv, compile, source.prefetch, rtEnv)
 
   function install(id, module) {
     const [size, ma, slots, ta] = layout(module)
@@ -37,11 +37,10 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     ex.__wasm_apply_data_relocs?.()
     ex.__wasm_call_ctors?.()
     live[id] = ex
-    if (id.startsWith("keel:keel_rt_")) Object.assign(rtEnv, ex)
+    if (source.runtime?.includes(id) || id.startsWith("keel:keel_rt_")) Object.assign(rtEnv, ex)
     if (id.startsWith("keel:std.")) for (const key in ex)
       if (/^keel_(bytes|collection|typed_buf|cold_err|json|buf_push_json)_/.test(key))
         rtEnv[key] = ex[key]
-    if (id.startsWith("keel:keel_rt_core@")) runtime = ex
   }
 
   async function compile(id) {
@@ -67,7 +66,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
         pending.delete(dep)
       })
     }
-    if (wakerId !== undefined) runtime.kova_wasm_wake(wakerId)
+    if (wakerId !== undefined) rtEnv.kova_wasm_wake(wakerId)
     return live[id]
   }
   return {memory, table, loadChunk, prefetch: host.prefetch, run: (id = source.entry) => host.run(id),
