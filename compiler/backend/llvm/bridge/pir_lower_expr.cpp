@@ -895,6 +895,47 @@ bool PirLowerer::emit_intop(FnCtx& fctx, const CbpirInst& ins, const PirVal& a, 
     return true;
 }
 
+static bool is_pointer_param(const CbpirType* t) {
+    return t && (t->kind == CBPIR_TY_REF || t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT);
+}
+
+bool PirLowerer::eval_mut_arg(FnCtx& fctx, uint32_t id, bool wants_ptr_slot, llvm::Value*& ptr, std::string& err) {
+    PirPlace pl{};
+    if (eval_place(fctx, id, pl, err)) {
+        if (is_block_terminated()) return true;
+        ptr = pl.ptr;
+        if (!wants_ptr_slot && is_pointer_param(types_.raw_type(pl.type_id)))
+            ptr = builder_.CreateAlignedLoad(types_.ptr_type(), ptr, llvm::Align(std::max<uint64_t>(1, pl.align)));
+        return true;
+    }
+    err.clear();
+    PirVal v{};
+    if (!eval_val(fctx, id, v, err)) return false;
+    if (is_block_terminated()) return true;
+    ptr = v.v ? v.v : llvm::ConstantPointerNull::get(types_.ptr_type());
+    if (ptr->getType()->isPointerTy()) return true;
+    auto tmp = alloc_local(fctx, v.type_id, err, "mut.tmp");
+    if (!tmp.ptr) return false;
+    builder_.CreateAlignedStore(v.v, tmp.ptr, llvm::Align(tmp.align));
+    ptr = tmp.ptr;
+    return true;
+}
+
+llvm::Value* PirLowerer::abi_arg(FnCtx& fctx, llvm::Value* v, llvm::Type* dst, bool is_signed) {
+    auto* src = v->getType();
+    if (src == dst) return v;
+    if (src->isIntegerTy() && dst->isIntegerTy()) return builder_.CreateIntCast(v, dst, is_signed);
+    if (src->isPointerTy() && dst->isIntegerTy()) return builder_.CreatePtrToInt(v, dst);
+    if (src->isIntegerTy() && dst->isPointerTy()) return builder_.CreateIntToPtr(v, dst);
+    const auto& dl = mod_.getDataLayout();
+    if (src->isStructTy() && dst->isStructTy() && dl.getTypeStoreSize(src) == dl.getTypeStoreSize(dst)) {
+        auto* tmp = create_entry_alloca(fctx, dst, 8, "arg.bitcast");
+        builder_.CreateAlignedStore(v, tmp, llvm::Align(1));
+        return builder_.CreateAlignedLoad(dst, tmp, llvm::Align(1));
+    }
+    return v;
+}
+
 bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
                            PirVal& out, std::string& err) {
     if (static_cast<size_t>(ins.op0) + static_cast<size_t>(ins.op1) > view_.extra_u32_count) {
@@ -1198,32 +1239,11 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             (i == 0u && borrowed) ||
             (i < cf.params_len && (view_.fields[cf.params_start + i].flags & CBPIR_FIELDF_SCOPED_MUT) != 0u);
         if (param_is_mut) {
-            PirPlace pl{};
-            if (eval_place(fctx, arg_id, pl, err)) { if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
-                const auto* pt = types_.raw_type(pl.type_id);
-                const auto* exp_t = (i < cf.params_len)
-                    ? types_.raw_type(view_.fields[cf.params_start + i].type_id) : nullptr;
-                const bool pl_is_ptr = pt && (pt->kind == CBPIR_TY_REF || pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT);
-                const bool exp_is_ptr = exp_t && (exp_t->kind == CBPIR_TY_REF || exp_t->kind == CBPIR_TY_PTR || exp_t->kind == CBPIR_TY_PTR_MUT);
-                if (pl_is_ptr && !exp_is_ptr) {
-                    call_args.push_back(builder_.CreateAlignedLoad(
-                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))));
-                } else {
-                    call_args.push_back(pl.ptr);
-                }
-                continue;
-            }
-            err.clear(); PirVal v{};
-            if (!eval_val(fctx, arg_id, v, err)) return false;
-            if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
-            if (v.v->getType()->isPointerTy()) {
-                call_args.push_back(v.v);
-            } else {
-                PirPlace tmp = alloc_local(fctx, v.type_id, err, "self.tmp");
-                if (!tmp.ptr) return false;
-                builder_.CreateAlignedStore(v.v, tmp.ptr, llvm::Align(tmp.align));
-                call_args.push_back(tmp.ptr);
-            }
+            const auto* param = i < cf.params_len ? types_.raw_type(view_.fields[cf.params_start + i].type_id) : nullptr;
+            llvm::Value* ptr = nullptr;
+            if (!eval_mut_arg(fctx, arg_id, is_pointer_param(param), ptr, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+            call_args.push_back(ptr);
             continue;
         }
         PirVal av{};
@@ -1246,26 +1266,8 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
     if (call_args.size() > ft->getNumParams() && !ft->isVarArg()) {
         call_args.resize(ft->getNumParams());
     }
-    for (unsigned pi = 0; pi < ft->getNumParams(); ++pi) {
-        llvm::Type* exp_ty = ft->getParamType(pi);
-        if (call_args[pi]->getType() != exp_ty) {
-            if (call_args[pi]->getType()->isIntegerTy() && exp_ty->isIntegerTy()) {
-                call_args[pi] = builder_.CreateIntCast(call_args[pi], exp_ty, true);
-            } else if (call_args[pi]->getType()->isPointerTy() && exp_ty->isIntegerTy()) {
-                call_args[pi] = builder_.CreatePtrToInt(call_args[pi], exp_ty);
-            } else if (call_args[pi]->getType()->isIntegerTy() && exp_ty->isPointerTy()) {
-                call_args[pi] = builder_.CreateIntToPtr(call_args[pi], exp_ty);
-            } else if (call_args[pi]->getType()->isStructTy() && exp_ty->isStructTy()) {
-                auto ssz = mod_.getDataLayout().getTypeStoreSize(call_args[pi]->getType()).getFixedValue();
-                auto esz = mod_.getDataLayout().getTypeStoreSize(exp_ty).getFixedValue();
-                if (ssz == esz) {
-                    auto* tmp = create_entry_alloca(fctx, exp_ty, 8, "arg.bitcast");
-                    builder_.CreateAlignedStore(call_args[pi], tmp, llvm::Align(1));
-                    call_args[pi] = builder_.CreateAlignedLoad(exp_ty, tmp, llvm::Align(1));
-                }
-            }
-        }
-    }
+    for (unsigned pi = 0; pi < ft->getNumParams(); ++pi)
+        call_args[pi] = abi_arg(fctx, call_args[pi], ft->getParamType(pi), true);
 
     auto* call = builder_.CreateCall(callee, call_args);
     if (dps_sret) {
@@ -1352,41 +1354,10 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         const bool param_is_mut = exp_t && exp_t->kind == CBPIR_TY_REF;
 
         if (param_is_mut) {
-            PirPlace pl{};
-            if (eval_place(fctx, arg_id, pl, err)) {
-                if (is_block_terminated()) {
-                    out = {nullptr, CBPIR_NONE, 0};
-                    return true;
-                }
-                const auto* pt = types_.raw_type(pl.type_id);
-                const bool pl_is_ptr = pt && (pt->kind == CBPIR_TY_REF || pt->kind == CBPIR_TY_PTR ||
-                                              pt->kind == CBPIR_TY_PTR_MUT);
-                if (pl_is_ptr) {
-                    args.push_back(builder_.CreateAlignedLoad(
-                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))));
-                } else {
-                    args.push_back(pl.ptr);
-                }
-                arg_tys.push_back(types_.ptr_type());
-                continue;
-            }
-            err.clear();
-            PirVal av{};
-            if (!eval_val(fctx, arg_id, av, err)) return false;
-            if (is_block_terminated()) {
-                out = {nullptr, CBPIR_NONE, 0};
-                return true;
-            }
-            if (av.v && av.v->getType()->isPointerTy()) {
-                args.push_back(av.v);
-            } else if (!av.v) {
-                args.push_back(llvm::ConstantPointerNull::get(types_.ptr_type()));
-            } else {
-                PirPlace tmp = alloc_local(fctx, av.type_id, err, "invoke.mut.tmp");
-                if (!tmp.ptr) return false;
-                builder_.CreateAlignedStore(av.v, tmp.ptr, llvm::Align(tmp.align));
-                args.push_back(tmp.ptr);
-            }
+            llvm::Value* ptr = nullptr;
+            if (!eval_mut_arg(fctx, arg_id, false, ptr, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+            args.push_back(ptr);
             arg_tys.push_back(types_.ptr_type());
             continue;
         }
@@ -1413,25 +1384,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 continue;
             }
             if (!coerce_val(fctx, av, exp_tid, av, err)) return false;
-            llvm::Value* arg_v = av.v;
-            if (arg_v->getType() != exp_ty) {
-                if (arg_v->getType()->isIntegerTy() && exp_ty->isIntegerTy()) {
-                    arg_v = builder_.CreateIntCast(arg_v, exp_ty, !types_.is_unsigned(av.type_id));
-                } else if (arg_v->getType()->isPointerTy() && exp_ty->isIntegerTy()) {
-                    arg_v = builder_.CreatePtrToInt(arg_v, exp_ty);
-                } else if (arg_v->getType()->isIntegerTy() && exp_ty->isPointerTy()) {
-                    arg_v = builder_.CreateIntToPtr(arg_v, exp_ty);
-                } else if (arg_v->getType()->isStructTy() && exp_ty->isStructTy()) {
-                    const auto ssz = mod_.getDataLayout().getTypeStoreSize(arg_v->getType()).getFixedValue();
-                    const auto esz = mod_.getDataLayout().getTypeStoreSize(exp_ty).getFixedValue();
-                    if (ssz == esz) {
-                        auto* tmp = create_entry_alloca(fctx, exp_ty, 8, "invoke.arg.bitcast");
-                        builder_.CreateAlignedStore(arg_v, tmp, llvm::Align(1));
-                        arg_v = builder_.CreateAlignedLoad(exp_ty, tmp, llvm::Align(1));
-                    }
-                }
-            }
-            args.push_back(arg_v);
+            args.push_back(abi_arg(fctx, av.v, exp_ty, !types_.is_unsigned(av.type_id)));
             arg_tys.push_back(exp_ty);
         } else {
             if (!av.v) {

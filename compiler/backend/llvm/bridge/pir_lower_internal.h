@@ -417,6 +417,8 @@ private:
     bool emit_intop(FnCtx& fctx, const cbpir::CbpirInst& ins, const PirVal& a, const PirVal& b,
                     PirVal& out, std::string& err);
     bool emit_atomic(FnCtx& fctx, const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
+    bool eval_mut_arg(FnCtx&, uint32_t arg_id, bool wants_ptr_slot, llvm::Value*&, std::string&);
+    llvm::Value* abi_arg(FnCtx&, llvm::Value*, llvm::Type*, bool is_signed);
     bool emit_call(FnCtx& fctx, const cbpir::CbpirInst& ins, bool musttail, PirVal& out, std::string& err);
     bool emit_invoke(FnCtx& fctx, const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
     bool emit_dyn_call(FnCtx& fctx, const cbpir::CbpirInst& ins, PirVal& out, std::string& err);
