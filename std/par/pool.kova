@@ -79,6 +79,8 @@ pub struct ParPool {
 impl ParPool {
     pub fn new(num_threads: i64) -> ParPool {
         assert_msg(num_threads > 0, "positive thread count required")
+        assert_msg(num_threads <= (9223372036854775807 - 127) / builtin.size_of[Worker](),
+            "worker allocation size overflow")
         let count = num_threads as usize
         let allocation = __alloc_state(num_threads * builtin.size_of[Worker]() + 127)
         assert_msg(allocation != 0, "worker allocation failed")
@@ -96,7 +98,11 @@ impl ParPool {
             let w = worker(base, i as usize)
             let mut thread: usize = 0
             unsafe {
-                if !keel_os_thread_start(builtin.stack_addr(thread), driver, builtin.addr(w)) { break }
+                if !keel_os_thread_start(builtin.stack_addr(thread), driver, builtin.addr(w)) {
+                    // A smaller pool could deadlock branches expecting a peer.
+                    release(allocation, base, i as usize)
+                    assert_msg(false, "could not start parallel worker")
+                }
                 (*w).thread = thread
             }
         }
