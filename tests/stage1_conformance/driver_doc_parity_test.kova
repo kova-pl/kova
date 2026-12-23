@@ -8,6 +8,7 @@ import driver_doc
 import driver_check
 import driver_fmt_lint
 import runtime_abi
+import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
 import std.process.{Cmd}
 import std.mem.{ByteSize, ArenaMgr}
@@ -56,7 +57,7 @@ fn parity_item(name: String, kind: String, owner: String, public: bool) -> Drive
 
 fn parity_rendering(root: String) {
     assert_msg(driver_doc_escape("<>&\"'") == "&lt;&gt;&amp;&quot;&#39;", "all HTML metacharacters escaped")
-    let module = DriverDocModule { file: root + "/a/api.kova", items: Vec[DriverDocItem].new(),
+    let module = DriverDocModule { file: root + "/a/api.kova", items: DomainVec[DriverDocItem].new(),
         doc: "# Guide\n\n中文 `示例` & café\n\n- `one`\n- <two>\n\nline one\nline two\n\n````keel\n```\n<script>&\n````\n" }
     defer driver_doc_module_destroy(module)
     module.items.push(parity_item("Visible", "struct", "", true))
@@ -80,9 +81,9 @@ fn parity_rendering(root: String) {
         assert_msg(!contains(markdown, hidden), "private owners, implementation details and locals excluded")
     }
     assert_msg(contains(markdown, "## Trait.method"), "trait members inherit visibility")
-    let other = DriverDocModule { file: root + "/b/api.kova", doc: "", items: Vec[DriverDocItem].new() }
+    let other = DriverDocModule { file: root + "/b/api.kova", doc: "", items: DomainVec[DriverDocItem].new() }
     defer driver_doc_module_destroy(other); other.items.push(parity_item("alpha", "fn", "", true))
-    let modules = Vec[DriverDocModule].new(); defer modules.drop(); modules.push(other); modules.push(module)
+    let modules = DomainVec[DriverDocModule].new(); defer modules.drop(); modules.push(other); modules.push(module)
     let first = driver_doc_search_index(modules); modules.clear(); modules.push(module); modules.push(other)
     assert_msg(first == driver_doc_search_index(modules), "index independent of module order")
     assert_msg(!contains(first, "private_method") && !contains(first, "secret"), "index obeys rendering visibility")
@@ -112,23 +113,24 @@ fn parity_doc_tests() {
     let fake = "/* outer /* nested */\n/// ```keel\n/// fake()\n/// ```\n*/\n" +
         "let s = \"escaped \\\" quote\n/// ```keel\n/// fake()\n/// ```\n\"\n" +
         "// ordinary /// ```keel\nlet x = 1 // /// ```keel\n"
-    let source = fake + "//! ````KeEl, no_run\r\n//!   let s = \"```\"\r\n//! ````\r\n" +
+    let source = fake + "//! ````KeEl, no_run\r\n//!   let s = \"```\"\r\n//! `````\r\n" +
         "/// ```compile_fail,keel\n///   let n: i64 = \"bad\"\n/// ```\n" +
         "/// ```ignore,keel,no_run,compile_fail\n/// bad code\n/// ```\n" +
         "/// ```python\n/// print(1)\n/// ```\n" +
-        "/// ```\n///   assert_eq(1, 1)\n/// ```\n" +
-        "/// ```keel\tno_run\n/// let n = 1\nfn gap() {}\n" +
-        "/// ```keel\n/// assert_eq(2, 2)"
+        "///   ```\n///   assert_eq(1, 1)\n///    ````\n" +
+        "/// ~~~keel\tno_run\n/// let n = \"```\"\n/// ~~~~~\n" +
+        "///     ```keel\n///     not_a_fence()\n///     ```\n" +
+        "/// ```keel `invalid`\n/// not_opened()\n"
     let tests = driver_scan_doc_tests(source, "modes.kova"); defer tests.drop()
-    assert_eq(tests.len(), 6)
+    assert_eq(tests.len(), 5)
     let mut opening_line = 1; let mut i = 0
     while i < str_len(fake) { if str_at(fake, i) == 10 { opening_line += 1 }; i += 1 }
     assert_eq(tests.index_get(0).line, opening_line)
     assert_msg(tests.index_get(0).file == "modes.kova" && tests.index_get(0).mode == "no_run", "position and normalized mode")
-    assert_msg(tests.index_get(0).code == "let s = \"```\"", "dedent and CRLF normalization without extra newline")
+    assert_msg(tests.index_get(0).code == "let s = \"```\"", "dedent, longer closing fence and CRLF normalization")
     assert_msg(tests.index_get(1).mode == "compile_fail" && tests.index_get(2).mode == "ignore", "flags and ignore precedence")
-    assert_msg(tests.index_get(3).mode == "run" && tests.index_get(5).mode == "run", "bare and unterminated fences")
-    assert_msg(tests.index_get(4).code == "let n = 1", "source gap flushes an open example")
+    assert_msg(tests.index_get(3).mode == "run" && tests.index_get(3).code == "assert_eq(1, 1)", "indented bare fence with longer closing fence")
+    assert_msg(tests.index_get(4).mode == "no_run" && tests.index_get(4).code == "let n = \"```\"", "tilde fence with longer closing fence and tab flags")
     let explicit = "// fake fn main() {}\nfn /* comment */ main() {}"
     assert_msg(driver_prepare_doc_test(explicit) == explicit, "explicit main with comments preserved")
     let wrapped = driver_prepare_doc_test("// fn main() {}\nlet s = \"fn main() {}\"\n/* fn main() {} */\nassert_eq(1, 1)")
@@ -142,17 +144,28 @@ fn parity_doc_tests() {
         assert_msg(contains(snippet, "fn main()"), "runner receives wrapped snippet")
         return Ok(if test.mode == "compile_fail" { 1 } else { 0 })
     })
-    assert_eq(pass.status, 0); assert_eq(pass.passed, 5); assert_eq(pass.failed, 0); assert_eq(pass.ignored, 1)
+    assert_eq(pass.status, 0); assert_eq(pass.passed, 4); assert_eq(pass.failed, 0); assert_eq(pass.ignored, 1)
     assert_msg(contains(pass.output, "modes.kova:" + i64_text(opening_line) + " ... ok"), "report retains source location")
-    assert_msg(contains(pass.output, "5 passed; 0 failed; 1 ignored"), "success summary")
+    assert_msg(contains(pass.output, "4 passed; 0 failed; 1 ignored"), "success summary")
     let failure = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Err("spawn failed") })
-    assert_eq(failure.status, 1); assert_eq(failure.failed, 5); assert_eq(failure.ignored, 1)
+    assert_eq(failure.status, 1); assert_eq(failure.failed, 4); assert_eq(failure.ignored, 1)
     assert_msg(contains(failure.output, "spawn failed") && contains(failure.output, "doc-test result: FAILED."), "infrastructure error fails compile_fail too")
     let missing = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Ok(127) })
-    assert_eq(missing.failed, 5)
+    assert_eq(missing.failed, 4)
     let zero = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| { return Ok(0) })
-    assert_eq(zero.passed, 4); assert_eq(zero.failed, 1)
-    let empty = Vec[DriverDocTest].new(); defer empty.drop()
+    assert_eq(zero.passed, 3); assert_eq(zero.failed, 1)
+    let unclosed = driver_scan_doc_tests("/// ```keel\tno_run\n/// let n = 1\nfn gap() {}\n/// ```keel\n/// assert_eq(2, 2)", "unclosed.kova")
+    defer unclosed.drop()
+    assert_eq(unclosed.len(), 2)
+    assert_msg(contains(unclosed.index_get(0).error, "unclosed") && unclosed.index_get(0).code == "", "source gap reports unclosed fence diagnostic")
+    assert_msg(contains(unclosed.index_get(1).error, "unclosed") && unclosed.index_get(1).code == "", "EOF reports unclosed fence diagnostic")
+    let unclosed_report = driver_run_doc_tests(unclosed, |test: DriverDocTest, snippet: String| {
+        assert_msg(false, "unclosed doc-test fence must not execute")
+        return Ok(0)
+    })
+    assert_eq(unclosed_report.status, 1); assert_eq(unclosed_report.passed, 0); assert_eq(unclosed_report.failed, 2)
+    assert_msg(contains(unclosed_report.output, "unclosed doc-test code fence"), "unclosed fence diagnostic emitted in report")
+    let empty = DomainVec[DriverDocTest].new(); defer empty.drop()
     let none = driver_run_doc_tests(empty, |test: DriverDocTest, snippet: String| { return Err("unreachable") })
     assert_eq(none.status, 0); assert_eq(none.passed, 0)
 }
@@ -168,12 +181,12 @@ fn parity_paths(root: String) {
     for path in ["a/api.kova", "b/api.kova", "a/tests/skip.kova"] {
         assert_eq(unsafe { keel_fs_os_write_atomic(fs, path, "//! Module docs\npub fn alpha() {}\n") }, 0)
     }
-    let inputs = Vec[String].new(); defer inputs.drop(); inputs.push(root); inputs.push(root + "/a/api.kova")
+    let inputs = DomainVec[String].new(); defer inputs.drop(); inputs.push(root); inputs.push(root + "/a/api.kova")
     let report = driver_doc_paths(inputs, true, |file: String| { return Ok(parity_snapshot(file)) })
     defer driver_doc_report_destroy(report)
     assert_eq(report.status, 0); assert_eq(report.diagnostics.len(), 0)
     assert_msg(!contains(report.output, "skip.kova"), "directory documentation omits tests")
-    let reordered = Vec[String].new(); defer reordered.drop(); reordered.push(root + "/b"); reordered.push(root + "/a")
+    let reordered = DomainVec[String].new(); defer reordered.drop(); reordered.push(root + "/b"); reordered.push(root + "/a")
     let again = driver_doc_paths(reordered, true, |file: String| { return Ok(parity_snapshot(file)) })
     assert_msg(report.output == again.output, "aggregate output independent of input ordering and overlap")
     driver_doc_report_destroy(again)
@@ -270,9 +283,9 @@ fn parity_site(root: String) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/b/api.kova", "//! Right API\n") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/index.kova", "//! Reserved index name\n") }, 0)
 
-    let messages = Vec[String].new()
-    let errors = Vec[String].new()
-    let calls = Vec[String].new()
+    let messages = DomainVec[String].new()
+    let errors = DomainVec[String].new()
+    let calls = DomainVec[String].new()
     defer messages.drop(); defer errors.drop(); defer calls.drop()
     let analyze = |file: String| -> Result[String, String] {
         calls.push(file)
@@ -280,7 +293,7 @@ fn parity_site(root: String) {
     }
     let write = |text: String| -> Result[void, String] { messages.push(text); return Ok(void) }
     let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
-    let mut argv = Vec[String].new()
+    let mut argv = DomainVec[String].new()
     defer argv.drop()
     for arg in ["kova", "doc", root + "/source", "--format=json"] { argv.push(arg) }
     assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "bdoc through CLI")
@@ -371,13 +384,13 @@ fn parity_live(root: String, compiler: String) {
         "@pure\n@no_alloc\n@no_suspend\npub fn api() -> i64 { return 42 }\npub fn fresh() -> i64 { return 42 }\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "live.kova", source) }, 0)
     defer { let _removed = unsafe { keel_fs_os_remove(fs, "live.kova") } }
-    let output = Vec[String].new(); defer output.drop()
-    let errors = Vec[String].new(); defer errors.drop()
-    let argv = Vec[String].new(); defer argv.drop()
+    let output = DomainVec[String].new(); defer output.drop()
+    let errors = DomainVec[String].new(); defer errors.drop()
+    let argv = DomainVec[String].new(); defer argv.drop()
     let out = |text: String| -> Result[void, String] { output.push(text); return Ok(void) }
     let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
     let analyze = |path: String| -> Result[String, String] {
-        let arguments = Vec[String].new(); defer arguments.drop()
+        let mut arguments = Vec[String].new(); defer arguments.drop()
         for arg in ["check", path, "--emit-sema-json"] { arguments.push(arg) }
         let command = Cmd.new(compiler) catch { return Err("cannot start analyzer") }
         let child = command.args(arguments).timeout(Duration.from_ms(60000)).output() catch { return Err("cannot start analyzer") }
@@ -397,10 +410,49 @@ fn parity_live(root: String, compiler: String) {
     assert_msg(parity_json(bdoc, "payload.symbols.0.effect_mask") == "7" &&
         parity_json(bdoc, "payload.symbols.0.deprecated.since") == "\"2.0\"", "live effects and deprecation")
     assert_eq(errors.len(), 0)
-    let parent = unsafe { keel_fs_os_open(path_dirname(root)) }; assert_msg(parent != 0, "parent capability")
+    let parent = unsafe { keel_fs_os_open(host_path_dirname(root)) }; assert_msg(parent != 0, "parent capability")
     defer { unsafe { keel_fs_os_destroy(parent) } }
-    let remaining = unsafe { keel_fs_os_read_dir(parent, path_basename(root)) }
+    let remaining = unsafe { keel_fs_os_read_dir(parent, host_path_basename(root)) }
     assert_msg(remaining == "live.kova\n", "temporary snippets and directories released: [" + remaining + "]")
+}
+
+fn parity_cli_separator() {
+    let analyze = |file: String| -> Result[String, String] { return Err("unused") }
+    let cli_out = DomainVec[String].new(); defer cli_out.drop()
+    let cli_err = DomainVec[String].new(); defer cli_err.drop()
+    let cli_write = |text: String| -> Result[void, String] { cli_out.push(text); return Ok(void) }
+    let cli_fail = |text: String| -> Result[void, String] { cli_err.push(text); return Ok(void) }
+    let sep_argv = DomainVec[String].new(); defer sep_argv.drop()
+    for arg in ["kova", "test", "--doc", "--", "--help"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(1), "-- --help treated as input path, not help")
+    assert_msg(cli_out.len() == 1 && !contains(cli_out.index_get(0), "Usage:") && contains(cli_out.index_get(0), "FAILED"), "-- --help reports missing path instead of usage")
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "test", "--doc", "--", "--compiler=bad"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(1), "-- --compiler= treated as input path")
+    assert_eq(cli_err.len(), 0)
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "test", "--doc", "--", "--compiler", "bad"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(1), "-- --compiler value treated as input paths")
+    assert_eq(cli_err.len(), 0)
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "test", "--doc", "--", "-unknown"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(1), "-- -unknown treated as input path")
+    assert_eq(cli_err.len(), 0)
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "test", "--doc", "--help"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(0), "--help before -- preserves usage")
+    assert_msg(cli_out.len() == 1 && contains(cli_out.index_get(0), "Usage: kova test --doc"), "usage output before -- preserved")
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "test", "--doc", "-unknown"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(2), "unknown option before -- still exits 2")
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "doc", "--", "--help"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(1), "doc -- --help treated as input path")
+    assert_msg(cli_out.len() == 0 && cli_err.len() == 1 && !contains(cli_err.index_get(0), "Usage:"), "doc -- --help skips usage")
+    cli_out.clear(); cli_err.clear(); sep_argv.clear()
+    for arg in ["kova", "doc", "--help"] { sep_argv.push(arg) }
+    assert_msg(driver_doc_cli(sep_argv, "unused-compiler", analyze, cli_write, cli_fail) == Some(0), "doc --help before -- preserves usage")
+    assert_msg(cli_out.len() == 1 && contains(cli_out.index_get(0), "Usage: kova doc"), "doc usage before -- preserved")
 }
 
 fn parity_suite() -> i64 {
@@ -408,7 +460,7 @@ fn parity_suite() -> i64 {
     assert_msg(root != "", "private fixture directory")
     defer { let _removed = unsafe { keel_remove_dir(root) } }
     let root = unsafe { keel_path_realpath(root) }
-    parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_paths(root); parity_site(root)
+    parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_cli_separator(); parity_paths(root); parity_site(root)
     if unsafe { keel_argc() } > 1 { parity_live(root, unsafe { keel_argv(1) }) }
     return 0
 }
