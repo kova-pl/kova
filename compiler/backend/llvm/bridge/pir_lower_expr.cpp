@@ -294,28 +294,26 @@ bool PirLowerer::emit_math_intrinsic(FnCtx& fctx, std::string_view name, const C
         return true;
     };
 
-    if (ins.op1 == 1u && (rty->isIntegerTy(32) || rty->isIntegerTy(64))) {
-        std::string_view suffix = rty->isIntegerTy(32) ? "32" : "64";
-        if (op.size() > 2u && op.substr(op.size() - 2u) == suffix) {
-            std::string_view base = op.substr(0, op.size() - 2u);
+    if (ins.op1 == 1u && rty->isIntegerTy()) {
+        unsigned width = rty->getIntegerBitWidth();
+        auto suffix = std::to_string(width);
+        if ((width == 8 || width == 16 || width == 32 || width == 64) &&
+            op.size() > suffix.size() && op.substr(op.size() - suffix.size()) == suffix) {
+            auto base = op.substr(0, op.size() - suffix.size());
             llvm::Intrinsic::ID iid = llvm::Intrinsic::not_intrinsic;
-            bool zero_undef = false;
-            if (base == "ctlz") { iid = llvm::Intrinsic::ctlz; zero_undef = true; }
-            else if (base == "cttz") { iid = llvm::Intrinsic::cttz; zero_undef = true; }
+            bool has_zero_flag = false;
+            if (base == "ctlz") { iid = llvm::Intrinsic::ctlz; has_zero_flag = true; }
+            else if (base == "cttz") { iid = llvm::Intrinsic::cttz; has_zero_flag = true; }
             else if (base == "ctpop") { iid = llvm::Intrinsic::ctpop; }
             else if (base == "bitreverse") { iid = llvm::Intrinsic::bitreverse; }
-            else if (base == "bswap") { iid = llvm::Intrinsic::bswap; }
+            else if (base == "bswap" && width != 8) { iid = llvm::Intrinsic::bswap; }
             if (iid != llvm::Intrinsic::not_intrinsic) {
                 llvm::SmallVector<llvm::Value*, 4> vals;
                 if (!eval_args(vals)) return false;
                 auto* intr = llvm::Intrinsic::getOrInsertDeclaration(&mod_, iid, {rty});
-                if (zero_undef) {
-                    out = {builder_.CreateCall(intr, {vals[0], llvm::ConstantInt::getFalse(ctx_)}),
-                           ins.type_id != CBPIR_NONE ? ins.type_id : cf.ret_type, 0};
-                } else {
-                    out = {builder_.CreateCall(intr, {vals[0]}),
-                           ins.type_id != CBPIR_NONE ? ins.type_id : cf.ret_type, 0};
-                }
+                if (has_zero_flag) vals.push_back(llvm::ConstantInt::getFalse(ctx_));
+                out = {builder_.CreateCall(intr, vals),
+                       ins.type_id != CBPIR_NONE ? ins.type_id : cf.ret_type, 0};
                 return true;
             }
         }
