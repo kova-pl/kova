@@ -1,7 +1,9 @@
+// verify_cmd: build/kova check compiler/kova_s1.kova && build/kova test tests/mut_aggregate_param_test.kova && KOVA_BIN="$PWD/build/kova" uv run --no-project --with pytest python -B -m pytest -q tests/cli/test_c4_scoped_mut_fn.py -k implicit_aggregate && git diff --check
 //! HIR Call, Method, Builtin, and Generic Resolution Checking.
 //! Split from `kova_hir_check_expr.kova` to keep compiler modules under 1,500 LOC.
 //! Pass 3 expression, call, method-call, and generic/`$poly` witness checking
 //! for `kova_hir`. Imports `kova_hir_check_closures` (no cycle back to `kova_hir_check`).
+// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
@@ -659,6 +661,15 @@ fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, owner, node.span, 0, 0, 0, 0), st)
 }
 
+// Unresolved methods on nominal generic types cannot share a CBPIR callee
+// across instantiations. Diagnose the failed lookup at the source call.
+fn diagnose_missing_generic_method(hir: TypedHir, ty: TypeId, name: String, span: AstSpan) {
+    let def = hir_base_type_def_id(hir, ty)
+    if def != HIR_NONE && hir.types.index_get(hir_i64(def)).type_param_len > 0 {
+        hir.diags.error("E0202", span, "no method `" + name + "` on `" + hir.pool.canonical_type_key(ty) + "`")
+    }
+}
+
 pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                    ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId) -> (ExprId, FnCheckState) {
     let callee_ast_id = node.data0
@@ -871,6 +882,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 ai += 1
             }
             if hir_type_has_param(hir, static_inst_tid) || hir.pool.type_row(static_owner_tid).kind == HIR_TY_PARAM {
+                diagnose_missing_generic_method(hir, static_inst_tid, mname, node.span)
                 let as_ = hir.push_extra_vec(args_out)
                 let eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_NONE, static_inst_tid, node.span, HIR_NONE, as_, hir_u32(args_out.len()), 0)
                 return (eid, cur_st)
@@ -958,11 +970,9 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     } else { HIR_NONE }
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
-                    if is_mut_arg {
-                        let mut ex = hir.exprs.index_get(hir_i64(ae))
-                        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-                        let mut es = hir.exprs
-                        es.index_set(hir_i64(ae), ex)
+                    if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
+                        implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
+                        mark_mut_argument(hir, ae, is_mut_arg)
                     }
                     args_out.push(ae)
                     ai += 1
@@ -1142,6 +1152,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             return (eid, cur_st)
         }
         if base_rrow.kind == HIR_TY_PARAM || hir_type_has_param(hir, rty) {
+            diagnose_missing_generic_method(hir, rty, mname, node.span)
             let as_ = hir.push_extra_vec(args_out)
             let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_NONE, HIR_TID_UNKNOWN, node.span, HIR_NONE, as_, hir_u32(args_out.len()), 0)
             return (eid, cur_st)
@@ -1392,6 +1403,39 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     let as_ = hir.push_extra_vec(args_out)
     let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, span, callee_e, as_, hir_u32(args_out.len()), callee_local_id)
     return (eid, st)
+}
+
+// A mutable aggregate place uses the same scoped loan as an explicit
+// `mut arg`. Keep value temporaries and scalar parameters on the copy path.
+pub fn hir_implicit_mut_kind(kind: u8) -> bool {
+    return kind == HIR_TY_STRUCT || kind == HIR_TY_STRING || kind == HIR_TY_BYTES ||
+        kind == HIR_TY_ENUM || kind == HIR_TY_ARRAY || kind == HIR_TY_TUPLE ||
+        kind == HIR_TY_OPT || kind == HIR_TY_RES
+}
+
+fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
+    let mut es = hir.exprs
+    let mut ex = es.index_get(hir_i64(eid))
+    // A generic place becomes an implicit loan only in aggregate specializations.
+    if !is_explicit && hir.pool.type_row(ex.type_id).kind == HIR_TY_PARAM {
+        ex.flags = ex.flags | HIR_EFLAG_DEFERRED_MUT_ARG
+    } else {
+        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+    }
+    es.index_set(hir_i64(eid), ex)
+}
+
+fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId, param_index: i64) -> bool {
+    let pm = hir.params.index_get(param_index)
+    if !pm.is_mut || pm.is_move || pm.is_self || eid == HIR_NONE { return false }
+    let ex = hir.exprs.index_get(hir_i64(eid))
+    if (ex.flags & HIR_EFLAG_MOVE) != 0 || ex.type_id == HIR_NONE { return false }
+    let kind = hir.pool.type_row(ex.type_id).kind
+    if kind != HIR_TY_PARAM && !hir_implicit_mut_kind(kind) { return false }
+    let place = ex.kind == HIR_EXPR_LOCAL || ex.kind == HIR_EXPR_FIELD ||
+        ex.kind == HIR_EXPR_GLOBAL || ex.kind == HIR_EXPR_INDEX ||
+        (ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR)
+    return place && receiver_expr_is_mutable(hir, eid)
 }
 
 fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
@@ -1821,7 +1865,7 @@ fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_i
     return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, actual_ty, trait_id, 0, active)
 }
 
-fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                            callee_fid: DefId, callee_name: String,
                            inferred_targs: DomainVec[u32], span: AstSpan) -> bool {
     let mut all_ok = true
@@ -1863,11 +1907,21 @@ fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: 
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                               ctx: HirResolveContext, mut cur_st: FnCheckState, node: AstNode,
                               mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool,
-                              targs: DomainVec[u32], a_start: i64, a_len: i64,
+                              mut targs: DomainVec[u32], a_start: i64, a_len: i64,
                               expected: TypeId) -> (ExprId, FnCheckState) {
     let mf = hir.funcs.index_get(hir_i64(method_fid))
+    let recv_ty = if allow_self { hir.exprs.index_get(hir_i64(recv_e)).type_id } else { HIR_NONE }
+    let variable = hir_receiver_variable(hir, recv_ty)
+    let result = hir.pool.type_row(mf.ret_type)
+    let infer_ctor = !allow_self && mf.type_param_len == 1 && targs.len() == 0 &&
+        result.kind == HIR_TY_STRUCT && result.extra_len == 1 && result.first == mf.owner_type_id &&
+        hir.pool.type_row(hir.pool.extra_at(result.extra_start)).kind == HIR_TY_PARAM
+    if variable != HIR_NONE { targs.index_set(0, HIR_NONE) }
     while targs.len() < hir_i64(mf.type_param_len) {
         targs.push(HIR_NONE)
+    }
+    if infer_ctor || variable != HIR_NONE {
+        hir_unify_generic_param(hir, mf.ret_type, expected, targs)
     }
     let mut ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
@@ -1935,11 +1989,9 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                 hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
             had_arg_error = true
         }
-        if is_mut_arg {
-            let mut ex = hir.exprs.index_get(hir_i64(ae))
-            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-            let mut es = hir.exprs
-            es.index_set(hir_i64(ae), ex)
+        if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
+            implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
+            mark_mut_argument(hir, ae, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
@@ -1968,8 +2020,29 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     let as_ = hir.push_extra_vec(args_out)
+    if infer_ctor && targs.index_get(0) == HIR_NONE {
+        targs.index_set(0, hir.pool.fresh_infer())
+        ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+    } else if variable != HIR_NONE {
+        if targs.index_get(0) == HIR_NONE {
+            targs.index_set(0, variable)
+            ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+        } else {
+            let _ = hir_bind_receiver(hir, ctx, cur_st, recv_ty, targs.index_get(0))
+        }
+    }
     let call_kind: u16 = if has_self { HIR_EXPR_METHOD_CALL } else { HIR_EXPR_CALL }
     let eid = hir.alloc_expr(call_kind, cflags, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
+    if (infer_ctor || variable != HIR_NONE) && hir.pool.type_row(targs.index_get(0)).kind == HIR_TY_INFER {
+        if infer_ctor {
+            cur_st.pending_ctors.push(PendingConstructor {
+                expr: eid, stmt_start: hir.stmts.len(), pat_start: hir.pats.len(),
+                local_start: hir.locals.len(), site_start: hir.mono_sites.len(),
+            })
+        }
+        hir_record_effect_mono_call(hir, eid, method_fid, cur_st.fn_def_id, targs, cb_susp_mask)
+        return (eid, cur_st)
+    }
     finalize_generic_call_mono(hir, cur_st, eid, method_fid, mname, true, targs, cb_susp_mask, had_arg_error, node.span)
     return (eid, cur_st)
 }
@@ -2042,11 +2115,9 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if hir.pool.is_error_or_unknown(aty) {
             had_arg_error = true
         }
-        if is_mut_arg {
-            let mut ex = hir.exprs.index_get(hir_i64(ae))
-            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-            let mut es = hir.exprs
-            es.index_set(hir_i64(ae), ex)
+        if is_mut_arg || (!f.is_extern && has_fixed_sig && ai < expected_arity &&
+            implicit_mut_aggregate(hir, ae, hir_i64(f.param_start) + ai)) {
+            mark_mut_argument(hir, ae, is_mut_arg)
             any_callback_loan = true
         }
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {

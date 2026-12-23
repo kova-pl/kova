@@ -1,6 +1,7 @@
 //! verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova >/tmp/kova-update-build.log 2>&1 && KOVA_BIN=build/local-dev/kova python3 -B -m unittest tests/cli/test_kova_update_toolchain.py && git diff --check
 package kova_stage1
 
+import build_options.{build_pgo_profile}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains}
 import dev_cache.feature_gate.{DEV_MIN_MAX_DISK_BYTES, dev_parse_mode_token}
@@ -65,7 +66,7 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
     for name in ["-o", "-p", "--package", "--format", "--emit-c-header", "--check", "--global-cache-dir", "--backend", "--target",
         "--keep-obj", "--emit-depfile", "--hotpatch-sock", "--emit-analysis", "--analysis-filter", "--link-lib", "--seed", "--track-alloc",
         "--release-symbols", "--obs-anchors", "--probe", "--wasm-chunks", "--wasm-bridge", "--wasm-split-plan",
-        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--sanitize", "--timings-chrome", "--watch-cycles",
+        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
         "--diagnostic-page", "--explain-trace", "--compiler-dev", "--dev-cache-max-bytes", "--emit-ir-diff", "--libc", "--cpu", "--emit-cbpir",
         "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D"] {
@@ -295,7 +296,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
     if name == "--probe" { return command == "run" || command == "test" }
-    if name == "--obs" || name == "--sanitize" { return driver_compile_command(command) }
+    if name == "--obs" || name == "--pgo-profile" || name == "--sanitize" { return driver_compile_command(command) }
     if name == "--freestanding-archive" { return command == "build" || command == "check" }
     if name == "--top-unknowns" { return command == "diff" }
     if name == "--ack-all" { return command == "check" || command == "lint" }
@@ -305,7 +306,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 }
 
 fn driver_option_schema_cmd_mask(name: String) -> u64 {
-    if name == "--backend" || name == "--obs" || name == "--sanitize" { return CMD_COMPILE }
+    if name == "--backend" || name == "--obs" || name == "--pgo-profile" || name == "--sanitize" { return CMD_COMPILE }
     if name == "--daemon" { return CMD_COMPILE }
     if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--sim" { return CMD_TEST }
     if name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
@@ -375,6 +376,11 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
 
 fn driver_validate_plan(plan: DriverCommandPlan) {
     if plan.action == "help" { return }
+    if let Some(path) = driver_option(plan, "--pgo-profile") {
+        if path == "" { driver_bad(plan, -1, "missing --pgo-profile path") }
+        let mode = driver_option(plan, "--obs") ?? { "lite" }
+        let _ = build_pgo_profile(mode, path) catch err { driver_bad(plan, -1, err); return }
+    }
     let agent = driver_option(plan, "--format") == Some("agent")
     let page = driver_has_option(plan, "--diagnostic-page")
     let trace = driver_has_option(plan, "--explain-trace")
@@ -409,6 +415,9 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         driver_bad(plan, -1, "--emit-analysis requires one typed check or build input")
     }
     if driver_has_option(plan, "--probe") && plan.opt_level != 0 { driver_bad(plan, -1, "--probe requires -O0") }
+    if plan.command == "run" && driver_has_option(plan, "--emit-llvm") {
+        driver_bad(plan, -1, "run does not support --emit-llvm")
+    }
     if plan.command == "check" && driver_has_option(plan, "--shared") && !driver_has_option(plan, "--emit-llvm") {
         driver_bad(plan, -1, "check --shared requires --emit-llvm")
     }

@@ -75,6 +75,12 @@ void keel_rt_domain_boot(void) {
     atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
 }
 
+#if !defined(KEEL_WASM_MINIMAL)
+bool keel_rt_on_flush(keel_shutdown_fn fn, void* ctx) {
+    return keel_domain_on_shutdown(&g_default_domain, KEEL_SHUTDOWN_FLUSH_TRACE, fn, ctx);
+}
+#endif
+
 void keel_rt_domain_shutdown(void) {
     keel_lock_default_domain();
     if (atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {

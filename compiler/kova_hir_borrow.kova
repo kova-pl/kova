@@ -1,4 +1,4 @@
-//! verify_cmd: python3 -m unittest tests/web_kova/test_kov_333_action_fingerprint.py && kova test tests/r37_b/f3_f4_f8_ownership_arena.kova
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test --sanitize=mem tests/std_units/core/files_test.kova && KOVA_BIN="${KOVA_BIN:-./build/kova}" python3 -B -m unittest tests.cli.test_kov1792_borrowed_escapes && python3 -B scripts/check_cpp_loc_guard.py
 //! Pass 4 for `kova_hir`: CFG lowering + `hir_facts.lifetime_flow.check_live_loans`,
 //! `@unique` affine move-flow, `once fn` linearity, `CALLBACK_ARGUMENT_LOAN`
 //! exclusivity (incl. `Field.read`/`borrow` and `mut` args), drop/defer/errdefer
@@ -26,6 +26,11 @@ const OWN_UNINIT: u8 = 0
 const OWN_ALIVE: u8 = 1
 const OWN_MOVED: u8 = 2
 const OWN_MAYBE_MOVED: u8 = 3
+
+const BORROW_PARAM_NONE: u8 = 0
+const BORROW_PARAM_ARG: u8 = 1
+const BORROW_PARAM_MUT_SELF: u8 = 2
+const BORROW_PARAM_SELF: u8 = 3
 
 struct LoopContext {
     depth: i64,
@@ -59,6 +64,7 @@ struct BorrowState {
     allow_arena_growth: bool,
     allow_unbounded_arena: bool,
     unbounded_arena_locals: DomainVec[u8],
+    borrowed_param_kind: DomainVec[u8],
     // CFG + lifetime_flow tables (packed into contiguous HirSourceBlock CSR before check_live_loans)
     cfg_edge_from: DomainVec[i64],
     cfg_edge_to: DomainVec[i64],
@@ -73,13 +79,35 @@ impl BorrowState {
         let states = DomainVec[u8].with_capacity(count + 4)
         let ldepths = DomainVec[i64].with_capacity(count + 4)
         let unbounded_locals = DomainVec[u8].with_capacity(count + 4)
+        let borrowed_params = DomainVec[u8].with_capacity(count + 4)
         let mut i: i64 = 0
         while i < count {
             let loc = hir.locals.index_get(hir_i64(body.local_start) + i)
             states.push(if loc.is_param { OWN_ALIVE } else { OWN_UNINIT })
             ldepths.push(0)
             unbounded_locals.push(0)
+            borrowed_params.push(BORROW_PARAM_NONE)
             i += 1
+        }
+        if body.fn_id != HIR_NONE && hir_i64(body.fn_id) < hir.funcs.len() {
+            let fn_row = hir.funcs.index_get(hir_i64(body.fn_id))
+            let mut bp_i: i64 = 0
+            while bp_i < hir_i64(fn_row.param_len) && hir_i64(fn_row.param_start) + bp_i < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(fn_row.param_start) + bp_i)
+                if !pm.is_move && pm.local_id != HIR_NONE {
+                    let pslot = hir_i64(pm.local_id) - hir_i64(body.local_start)
+                    if pslot >= 0 && pslot < count {
+                        let bkind = if pm.is_self {
+                            if pm.is_mut { BORROW_PARAM_MUT_SELF } else { BORROW_PARAM_SELF }
+                        } else {
+                            BORROW_PARAM_ARG
+                        }
+                        let mut bp_mut = borrowed_params
+                        bp_mut.index_set(pslot, bkind)
+                    }
+                }
+                bp_i += 1
+            }
         }
         let starts = DomainVec[i64].with_capacity(count + 1)
         let names = DomainVec[SymId].new()
@@ -122,6 +150,7 @@ impl BorrowState {
             allow_arena_growth: false,
             allow_unbounded_arena: false,
             unbounded_arena_locals: unbounded_locals,
+            borrowed_param_kind: borrowed_params,
             cfg_edge_from: edge_from,
             cfg_edge_to: edge_to,
             cfg_events: events,
@@ -137,6 +166,7 @@ impl BorrowState {
         self.field_owners.destroy()
         self.decl_loop_depth.destroy()
         self.unbounded_arena_locals.destroy()
+        self.borrowed_param_kind.destroy()
         self.active_locals.destroy()
         let mut li: i64 = 0
         while li < self.loop_stack.len() {
@@ -266,16 +296,72 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     }
 }
 
+fn peel_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
+    let mut cur = expr_id
+    let mut depth: i64 = 0
+    while cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() && depth < 16 {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_LOCAL { return e.data0 }
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            cur = e.data0
+        } else if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+            cur = e.data1
+        } else {
+            return HIR_NONE
+        }
+        depth += 1
+    }
+    return HIR_NONE
+}
+
+fn hir_name_is_slice_borrow(name: String) -> bool {
+    return str_eq(name, "as_slice") || str_eq(name, "as_mut_slice") || str_eq(name, "as_bytes") ||
+        starts_with(name, "as_slice$m$") || starts_with(name, "as_mut_slice$m$") || starts_with(name, "as_bytes$m$") ||
+        hir_str_ends_with(name, ".as_slice") || hir_str_ends_with(name, ".as_mut_slice") ||
+        hir_str_ends_with(name, ".as_bytes") || contains(name, ".as_slice$m$") ||
+        contains(name, ".as_mut_slice$m$") || contains(name, ".as_bytes$m$")
+}
+
+fn expr_is_slice_borrow_loan(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 { return true }
+    if (e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_CALL) &&
+       e.data1 != HIR_NONE && e.data2 > 0 && e.type_id != HIR_NONE {
+        let rk = hir.pool.type_row(e.type_id).kind
+        if rk == HIR_TY_SLICE || rk == HIR_TY_SLICE_MUT {
+            let cname = hir_resolved_callee_name(hir, e)
+            if hir_name_is_slice_borrow(cname) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn is_borrowed_param_slice_return(hir: TypedHir, body_id: BodyId, owner_lid: LocalId) -> bool {
+    if owner_lid == HIR_NONE || body_id == HIR_NONE || hir_i64(body_id) >= hir.bodies.len() { return false }
+    let body = hir.bodies.index_get(hir_i64(body_id))
+    if body.fn_id == HIR_NONE || hir_i64(body.fn_id) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(body.fn_id))
+    let mut i: i64 = 0
+    while i < hir_i64(f.param_len) && hir_i64(f.param_start) + i < hir.params.len() {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        if p.local_id == owner_lid { return !p.is_move }
+        i += 1
+    }
+    return false
+}
+
 fn expr_loan_owner_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
     let e = hir.exprs.index_get(hir_i64(expr_id))
-    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+    if expr_is_slice_borrow_loan(hir, e) &&
        (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && e.data1 != HIR_NONE {
         let root_id = hir.extra_u32.index_get(hir_i64(e.data1))
-        if root_id != HIR_NONE && hir_i64(root_id) < hir.exprs.len() {
-            let root = hir.exprs.index_get(hir_i64(root_id))
-            if root.kind == HIR_EXPR_LOCAL { return root.data0 }
-        }
+        return peel_place_root_local(hir, root_id)
+    }
+    if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        let base_owner = expr_loan_owner_local(hir, e.data0)
+        if base_owner != HIR_NONE { return base_owner }
     }
     if e.kind == HIR_EXPR_LOCAL && hir_i64(e.data0) < hir.locals.len() {
         return hir.locals.index_get(hir_i64(e.data0)).loan_owner_local
@@ -442,7 +528,7 @@ struct PlaceStep {
 }
 
 struct LoanedPlace {
-    root_local: LocalId,
+    root_id: u32,
     step_start: i64,
     step_len: i64,
 }
@@ -593,11 +679,15 @@ fn subslice_step_overlaps(hir: TypedHir, sub: PlaceStep, other: PlaceStep) -> bo
     return false
 }
 
-fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> LocalId {
+fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> u32 {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_LOCAL {
         return e.data0
+    }
+    // Paths live for a single call check, during which the local table is fixed.
+    if e.kind == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
+        return hir_u32(hir.locals.len()) + e.data0
     }
     if e.kind == HIR_EXPR_FIELD {
         let root = extract_place_path(hir, e.data0, steps_out)
@@ -678,7 +768,7 @@ fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[Place
 }
 
 fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: DomainVec[PlaceStep]) -> bool {
-    if a.root_local == HIR_NONE || b.root_local == HIR_NONE || a.root_local != b.root_local {
+    if a.root_id == HIR_NONE || b.root_id == HIR_NONE || a.root_id != b.root_id {
         return false
     }
     let min_len = if a.step_len < b.step_len { a.step_len } else { b.step_len }
@@ -737,17 +827,17 @@ fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
     if cid == HIR_NONE { return }
     let mut mi: i64 = 0
     while mi < loaned.len() {
-        let loaned_lid = loaned.index_get(mi).root_local
+        let loaned_lid = loaned.index_get(mi).root_id
         let mut seen = false
         let mut prev: i64 = 0
         while prev < mi {
-            if loaned.index_get(prev).root_local == loaned_lid {
+            if loaned.index_get(prev).root_id == loaned_lid {
                 seen = true
                 break
             }
             prev += 1
         }
-        if !seen {
+        if !seen && hir_i64(loaned_lid) < hir.locals.len() {
             let (captured, _bm, _mv) = closure_captures_local(hir, cid, loaned_lid)
             if captured {
                 let lname = if hir_i64(loaned_lid) < hir.locals.len() {
@@ -780,7 +870,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
                 let root = extract_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
                     loaned.push(LoanedPlace {
-                        root_local: root,
+                        root_id: root,
                         step_start: step_start,
                         step_len: steps.len() - step_start,
                     })
@@ -804,7 +894,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
                 let move_root = extract_place_path(hir, ae_id, steps)
                 if move_root != HIR_NONE {
                     let moved = LoanedPlace {
-                        root_local: move_root,
+                        root_id: move_root,
                         step_start: move_start,
                         step_len: steps.len() - move_start,
                     }
@@ -823,7 +913,7 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
         i += 1
     }
 
-    // 1. Pairwise exclusive `mut` argument overlap check (locals, field projections, known-overlapping index projections).
+    // 1. Pairwise exclusive `mut` argument overlap check (locals, globals, field projections, known-overlapping index projections).
     let mut j: i64 = 0
     while j < loaned.len() {
         let lp_j = loaned.index_get(j)
@@ -831,8 +921,8 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
         while k < loaned.len() {
             let lp_k = loaned.index_get(k)
             if loaned_places_overlap(hir, lp_j, lp_k, steps) {
-                let lname = if hir_i64(lp_j.root_local) < hir.locals.len() {
-                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lp_j.root_local)).name_sym)
+                let lname = if hir_i64(lp_j.root_id) < hir.locals.len() {
+                    hir.pool.sym_text(hir.locals.index_get(hir_i64(lp_j.root_id)).name_sym)
                 } else { "value" }
                 hir.diags.error("E0944", e.span,
                     "overlapping exclusive `mut` arguments borrow `" + lname +
@@ -1022,6 +1112,21 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
     let is_once = is_once_fn_local(hir, lid)
 
+    let bkind = bs.borrowed_param_kind.index_get(s)
+    if is_consuming_use && loc.is_unique && bkind != BORROW_PARAM_NONE {
+        let pname = hir.pool.sym_text(loc.name_sym)
+        if bkind == BORROW_PARAM_MUT_SELF {
+            hir.diags.error("E0713", span,
+                "cannot move or return borrowed `mut self`; take `move self` (or `move mut self`) instead")
+        } else if bkind == BORROW_PARAM_SELF {
+            hir.diags.error("E0713", span,
+                "cannot move or return borrowed `self`; take `move self` instead")
+        } else {
+            hir.diags.error("E0713", span,
+                "cannot move borrowed non-Copy parameter `" + pname + "`; mark the parameter `move " + pname + "` or `.clone()` it")
+        }
+    }
+
     if (loc.is_unique || is_once) && (cur == OWN_MOVED || cur == OWN_MAYBE_MOVED) {
         if is_once {
             hir.diags.error("E0941", span,
@@ -1133,6 +1238,12 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
                     if is_unique_field_move {
+                        if bs.borrowed_param_kind.index_get(slot) != BORROW_PARAM_NONE {
+                            let bname = hir.pool.sym_text(hir.locals.index_get(hir_i64(base.data0)).name_sym)
+                            hir.diags.error("E0713", e.span,
+                                "cannot move non-Copy field `" + hir.pool.sym_text(e.data1) +
+                                "` out of borrowed parameter `" + bname + "`")
+                        }
                         let mut states = bs.own_states
                         states.index_set(index, OWN_MOVED)
                         // Record the moved field index (1-based) so PIR clears only this field's drop flag.
@@ -1154,6 +1265,10 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     }
 
     if e.kind == HIR_EXPR_INDEX {
+        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
+            hir.diags.error("E0713", e.span,
+                "cannot move non-Copy element out of indexed container; borrow in place or `.clone()` instead")
+        }
         bs = borrow_check_expr(hir, bs, e.data0, false)
         if e.data1 != HIR_NONE { bs = borrow_check_expr(hir, bs, e.data1, false) }
         if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
@@ -1673,9 +1788,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if (vrow.flags & HIR_EFLAG_TLS_ADDR) != 0 {
                     hir.diags.error("E0981", st.span, "thread-local address cannot be returned from function")
                 }
-                if expr_loan_owner_local(hir, val_e) != HIR_NONE {
+                let ret_loan_owner = expr_loan_owner_local(hir, val_e)
+                if ret_loan_owner != HIR_NONE && !is_borrowed_param_slice_return(hir, bs.body_id, ret_loan_owner) {
                     hir.diags.error("E0712", st.span,
-                        "cannot move or modify an owner while its slice is borrowed")
+                        "cannot return a borrowed slice from `" +
+                        hir.pool.sym_text(hir.locals.index_get(hir_i64(ret_loan_owner)).name_sym) + "`")
                 }
                 bs = borrow_check_expr(hir, bs, val_e, true)
             }
@@ -1869,6 +1986,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let trow = hir.exprs.index_get(hir_i64(blk.tail_expr))
             if (trow.flags & HIR_EFLAG_TLS_ADDR) != 0 && blk.scope_depth <= 1 {
                 hir.diags.error("E0981", blk.span, "thread-local address cannot escape function tail expression")
+            }
+            if blk.scope_depth <= 1 {
+                let tail_loan_owner = expr_loan_owner_local(hir, blk.tail_expr)
+                if tail_loan_owner != HIR_NONE && !is_borrowed_param_slice_return(hir, bs.body_id, tail_loan_owner) {
+                    hir.diags.error("E0712", blk.span,
+                        "cannot return a borrowed slice from `" +
+                        hir.pool.sym_text(hir.locals.index_get(hir_i64(tail_loan_owner)).name_sym) + "`")
+                }
             }
             bs = borrow_check_expr(hir, bs, blk.tail_expr, true)
         }
