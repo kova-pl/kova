@@ -246,7 +246,7 @@ fn main() -> i64 {{
 """)
 
     def test_missing_counter_section_on_second_run(self):
-        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions": 10}}
+        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}}
         for missing in first:
             with self.subTest(missing=missing):
                 self.write_counter_fixture(first, {k: v for k, v in first.items() if k != missing})
@@ -258,9 +258,17 @@ fn main() -> i64 {{
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("incomplete counter snapshot: missing required section", result.stderr)
 
+    def test_pmu_instructions_across_runs(self):
+        self.write_counter_fixture(
+            {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}},
+            {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 17}},
+        )
+        data = json.loads(self.bench("--runs=2", "--warmup=0", "--json", "--pmu"))["data"]
+        self.assertEqual(data["pmu"], {"status": "ok", "instructions_retired": 27})
+
     def test_incomplete_pmu_on_second_run(self):
-        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions": 10}}
-        for pmu in ({}, {"status": ""}, {"status": "ok"}, {"status": "ok", "instructions": "10"}):
+        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}}
+        for pmu in ({}, {"status": ""}, {"status": "ok"}, {"status": "ok", "instructions_retired": "10"}):
             with self.subTest(pmu=pmu):
                 self.write_counter_fixture(first, {"logical_counters": {}, "pmu": pmu})
                 result = subprocess.run(
