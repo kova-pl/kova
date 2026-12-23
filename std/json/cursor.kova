@@ -3,9 +3,11 @@
 package std.json
 
 import std.internal.rt
+import std.mem.buffer
 import builder
 import document
 import project
+import std.simd.{splat_u8x16, load_u8x16, eq_u8x16, lt_u8x16, or_u8x16, bitmask_u8x16, ctz_u16}
 
 pub enum JsonErr {
     UnexpectedEof,
@@ -189,9 +191,31 @@ fn json_value_delimiter(ch: i64) -> bool {
     return ch < 0 || is_ws(ch) || ch == 44 || ch == 93 || ch == 125
 }
 
+@no_alloc
+@no_suspend
+fn json_input_bytes(input: JsonInput) -> []u8 {
+    let [..bytes] = buffer_slice[u8](input.address, input.size)
+    return bytes
+}
+
+@no_alloc
 @no_suspend
 fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
     let mut pos = start
+    let bytes = json_input_bytes(input)
+    let spaces = splat_u8x16(32)
+    let tabs = splat_u8x16(9)
+    let returns = splat_u8x16(13)
+    let newlines = splat_u8x16(10)
+    while input.size - pos >= 16 {
+        let Some(window) = load_u8x16(bytes, pos) else { break }
+        let whitespace = or_u8x16(
+            or_u8x16(eq_u8x16(window, spaces), eq_u8x16(window, tabs)),
+            or_u8x16(eq_u8x16(window, returns), eq_u8x16(window, newlines)),
+        )
+        if bitmask_u8x16(whitespace) != 0xffff { break }
+        pos += 16
+    }
     while pos < input.size {
         let ch = unsafe { ptr_load[u8](input.address, pos) }
         if ch > 32 || (ch != 32 && ch != 9 && ch != 13 && ch != 10) { break }
@@ -240,26 +264,36 @@ fn json_scan_literal(input: JsonInput, start: i64, text: String) -> i64 {
 
 @no_suspend
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
-@pure
-@no_suspend
-extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i64
 
+@no_alloc
 @no_suspend
 @inline(always)
 fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
-    // Remaining document length is only an upper bound on token length.
-    // Probe the first 32 bytes locally, even in a large enclosing object.
     let mut pos = start
-    let limit = if input.size - start >= 32 { start + 32 } else { input.size }
-    while pos < input.size {
-        if pos >= limit {
-            // A short tail can share the validated prefix to fill the
-            // minimum native window. Never start inside a UTF-8 scalar.
-            let scan = if input.size - pos >= 32 { pos } else { start }
-            return unsafe { keel_json_scan_string_run(input.address, input.size, scan) }
+    let bytes = json_input_bytes(input)
+    let quote = splat_u8x16(34)
+    let slash = splat_u8x16(92)
+    let control_limit = splat_u8x16(32)
+    let ascii_limit = splat_u8x16(127)
+    while input.size - pos >= 16 {
+        let Some(window) = load_u8x16(bytes, pos) else { break }
+        let stop = or_u8x16(
+            or_u8x16(eq_u8x16(window, quote), eq_u8x16(window, slash)),
+            or_u8x16(lt_u8x16(window, control_limit), lt_u8x16(ascii_limit, window)),
+        )
+        let mask = bitmask_u8x16(stop)
+        if mask == 0 {
+            pos += 16
+            continue
         }
-        pos = json_plain_end(input.address, pos, limit, true)
-        if pos == limit { continue }
+        let hit = pos + builtin.to[i64](ctz_u16(mask))
+        let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, hit)) }
+        if ch == 34 || ch == 92 || ch < 32 { return hit }
+        let scalar = json_utf8_char(input, hit, ch)
+        if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+        pos = scalar.end
+    }
+    while pos < input.size {
         let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
         if ch == 34 || ch == 92 { return pos }
         if ch < 32 { return JSON_CURSOR_SYNTAX }
@@ -587,6 +621,21 @@ impl JsonCursor {
         if decoded.end < 0 { return Err(json_cursor_error(decoded.end)) }
         self.did_read(decoded.end)
         return Ok(decoded.value)
+    }
+
+    /// Borrow the bytes of an unescaped JSON string without allocating.
+    @no_alloc
+    @no_suspend
+    pub fn read_str_slice(self) -> Result[[]u8, JsonDecodeErr] {
+        let start = self.value_start_offset()
+        if start < 0 { return Err(json_cursor_error(start)) }
+        if self.peek_byte() != 34 { return Err(JsonDecodeErr.TypeMismatch) }
+        let end = json_unescaped_end(self.state[0].input, start + 1)
+        if end < 0 { return Err(json_cursor_error(end)) }
+        if self.state[0].input.byte(end) != 34 { return Err(JsonDecodeErr.InvalidEscape) }
+        let source = self.state[0].source
+        self.did_read(end + 1)
+        return Ok(source.as_bytes()[start + 1..end])
     }
 
     @no_suspend
