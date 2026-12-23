@@ -1558,7 +1558,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
             const auto* pt = types_.raw_type(addr.type_id);
             if (pt && (pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT) &&
                 pt->first != CBPIR_NONE && !types_.is_void(pt->first)) {
-                if (!coerce_val(fctx, val, pt->first, val, err)) return false;
+                if (val.type_id != pt->first && !coerce_val(fctx, val, pt->first, val, err)) return false;
             }
             if (val.v && !llvm::isa<llvm::UndefValue>(val.v)) {
                 uint64_t align = 1u;
