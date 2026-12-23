@@ -7,6 +7,11 @@
 package kova_stage1
 
 import runtime_abi
+import stage1.pir.cbpir_format.{
+    cbpir_simd_builtin, CBPIR_SIMD_SPLAT, CBPIR_SIMD_LOAD, CBPIR_SIMD_STORE,
+    CBPIR_SIMD_FMA, CBPIR_SIMD_AND, CBPIR_SIMD_SHL, CBPIR_SIMD_ROTL,
+    CBPIR_SIMD_REDUCE_SUM, CBPIR_SIMD_SHUFFLE, CBPIR_SIMD_MOVEMASK,
+}
 import kinds
 import kova_syntax_arena
 import kova_hir_pool
@@ -293,15 +298,43 @@ fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, s
     }
 }
 
-fn hir_normalize_simd_builtin(name: String) -> String {
-    if starts_with(name, "builtin.simd_") { return "builtin." + byte_slice(name, 13, byte_len(name)) }
-    return name
+fn hir_parse_simd_builtin(hir: TypedHir, name: String, span: AstSpan, argc: i64) -> (u16, TypeId, TypeId) {
+    let (op, shape) = cbpir_simd_builtin(name)
+    if op == 0 { return (0, HIR_NONE, HIR_NONE) }
+    let vec = hir.pool.lookup_primitive(shape)
+    if vec == HIR_NONE || hir.pool.type_row(vec).kind != HIR_TY_ARRAY { return (0, HIR_NONE, HIR_NONE) }
+    let row = hir.pool.type_row(vec)
+    let fp = hir.pool.is_float(row.first)
+    if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) || (!fp && op == CBPIR_SIMD_FMA) {
+        hir.diags.error("E0202", span, "invalid SIMD operation for lane type")
+    }
+    let arity: i64 = if op == CBPIR_SIMD_STORE || op == CBPIR_SIMD_FMA { 3 }
+        else if op == CBPIR_SIMD_SPLAT || op == CBPIR_SIMD_REDUCE_SUM || op == CBPIR_SIMD_MOVEMASK { 1 }
+        else { 2 }
+    if argc != arity { hir.diags.error("E0202", span, "wrong number of SIMD operands") }
+    let result = if op == CBPIR_SIMD_STORE { HIR_TID_VOID }
+        else if op == CBPIR_SIMD_REDUCE_SUM { row.first }
+        else if op >= CBPIR_SIMD_MOVEMASK { if row.second > 8 { HIR_TID_U16 } else { HIR_TID_U8 } }
+        else { vec }
+    return (op, vec, result)
+}
+
+fn hir_simd_argument(hir: TypedHir, op: u16, vec: TypeId, index: i64) -> TypeId {
+    let row = hir.pool.type_row(vec)
+    if op == CBPIR_SIMD_SPLAT { return row.first }
+    if op == CBPIR_SIMD_LOAD || op == CBPIR_SIMD_STORE {
+        if index == 0 { return hir.pool.intern_slice(row.first, op == CBPIR_SIMD_STORE) }
+        if index == 1 { return HIR_TID_I64 }
+    }
+    if index == 1 && op == CBPIR_SIMD_SHUFFLE { return hir.pool.intern_array(HIR_TID_U32, row.second) }
+    if index == 1 && op >= CBPIR_SIMD_SHL && op <= CBPIR_SIMD_ROTL { return HIR_TID_U32 }
+    return vec
 }
 
 fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
                       raw_bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
-    let bname = hir_normalize_simd_builtin(raw_bname)
+    let bname = raw_bname
     let is_io_or_ctrl = str_eq(bname, "println") || str_eq(bname, "print") || str_eq(bname, "print_str") ||
         str_eq(bname, "print_i64") || str_eq(bname, "print_bool") || str_eq(bname, "print_f64") ||
         str_eq(bname, "eprintln") || str_eq(bname, "trap") || str_eq(bname, "assert") ||
@@ -326,20 +359,8 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "builtin.stack_addr") || str_eq(bname, "builtin.rotl") ||
         str_eq(bname, "builtin.rotr") || str_eq(bname, "builtin.ctz_u8") ||
         str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32")
-    let is_simd = str_eq(bname, "builtin.splat_u8x16") || str_eq(bname, "builtin.splat_u16x8") ||
-        str_eq(bname, "builtin.splat_u32x4") || str_eq(bname, "builtin.splat_u16x16") ||
-        str_eq(bname, "builtin.splat_u32x8") || str_eq(bname, "builtin.simd_splat_u8x16") ||
-        str_eq(bname, "builtin.simd_splat_u16x8") || str_eq(bname, "builtin.simd_splat_u32x4") ||
-        str_eq(bname, "builtin.simd_splat_u16x16") || str_eq(bname, "builtin.simd_splat_u32x8") ||
-        str_eq(bname, "builtin.load_u8x16") || str_eq(bname, "builtin.load_u16x8") ||
-        str_eq(bname, "builtin.load_u32x4") || str_eq(bname, "builtin.load_u16x16") ||
-        str_eq(bname, "builtin.load_u32x8") || str_eq(bname, "builtin.eq_u8x16") ||
-        str_eq(bname, "builtin.lt_u8x16") || str_eq(bname, "builtin.or_u8x16") ||
-        str_eq(bname, "builtin.and_u8x16") || str_eq(bname, "builtin.bitmask_u8x16") ||
-        str_eq(bname, "builtin.eq_mask_u16x8") || str_eq(bname, "builtin.lt_mask_u16x8") ||
-        str_eq(bname, "builtin.eq_mask_u32x4") || str_eq(bname, "builtin.lt_mask_u32x4") ||
-        str_eq(bname, "builtin.eq_mask_u16x16") || str_eq(bname, "builtin.lt_mask_u16x16") ||
-        str_eq(bname, "builtin.eq_mask_u32x8") || str_eq(bname, "builtin.lt_mask_u32x8")
+    let (simd_op, simd_vec, simd_result) = hir_parse_simd_builtin(hir, bname, node.span, a_len)
+    let is_simd = simd_op != 0
     let is_ptr_ns = str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null") || str_eq(bname, "ptr.null_mut")
     let is_atomic = str_eq(bname, "atomic_load_u64") || str_eq(bname, "atomic_store_u64") ||
         str_eq(bname, "atomic_fetch_add_u64") || str_eq(bname, "atomic_fetch_sub_u64") ||
@@ -416,7 +437,16 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
                 aexp = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
             }
         }
+        else if is_simd { aexp = hir_simd_argument(hir, simd_op, simd_vec, ai) }
         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, aexp)
+        if is_simd {
+            let actual = hir.exprs.index_get(hir_i64(ae)).type_id
+            let shift = ai == 1 && simd_op >= CBPIR_SIMD_SHL && simd_op <= CBPIR_SIMD_ROTL
+            let read_mut = ai == 0 && simd_op == CBPIR_SIMD_LOAD && actual == hir.pool.intern_slice(hir.pool.type_row(simd_vec).first, true)
+            if actual != aexp && !read_mut && !(shift && (actual == simd_vec || hir.pool.is_int(actual))) {
+                hir.diags.error("E0202", arena.node(arg_ast).span, "invalid SIMD operand type")
+            }
+        }
         cur_st = next_st
         if same_type_arith && ai == 1 && args_out.len() > 0 {
             let first_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
@@ -486,20 +516,7 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     } else if str_eq(bname, "builtin.ctz_u8") || str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32") {
         ret_ty = HIR_TID_U32
     } else if is_simd {
-        if str_eq(bname, "builtin.splat_u8x16") || str_eq(bname, "builtin.simd_splat_u8x16") { ret_ty = hir.pool.lookup_primitive("u8x16") }
-        else if str_eq(bname, "builtin.splat_u16x8") || str_eq(bname, "builtin.simd_splat_u16x8") { ret_ty = hir.pool.lookup_primitive("u16x8") }
-        else if str_eq(bname, "builtin.splat_u32x4") || str_eq(bname, "builtin.simd_splat_u32x4") { ret_ty = hir.pool.lookup_primitive("u32x4") }
-        else if str_eq(bname, "builtin.splat_u16x16") || str_eq(bname, "builtin.simd_splat_u16x16") { ret_ty = hir.pool.lookup_primitive("u16x16") }
-        else if str_eq(bname, "builtin.bitmask_u8x16") || str_eq(bname, "builtin.eq_mask_u16x8") ||
-                str_eq(bname, "builtin.lt_mask_u16x8") || str_eq(bname, "builtin.eq_mask_u32x4") ||
-                str_eq(bname, "builtin.lt_mask_u32x4") || str_eq(bname, "builtin.eq_mask_u16x16") ||
-                str_eq(bname, "builtin.lt_mask_u16x16") || str_eq(bname, "builtin.eq_mask_u32x8") ||
-                str_eq(bname, "builtin.lt_mask_u32x8") { ret_ty = if str_eq(bname, "builtin.bitmask_u8x16") || str_eq(bname, "builtin.eq_mask_u16x16") || str_eq(bname, "builtin.lt_mask_u16x16") { HIR_TID_U16 } else { HIR_TID_U8 } }
-        else if str_eq(bname, "builtin.load_u8x16") || str_eq(bname, "builtin.eq_u8x16") || str_eq(bname, "builtin.lt_u8x16") || str_eq(bname, "builtin.or_u8x16") || str_eq(bname, "builtin.and_u8x16") { ret_ty = hir.pool.lookup_primitive("u8x16") }
-        else if str_eq(bname, "builtin.load_u16x8") { ret_ty = hir.pool.lookup_primitive("u16x8") }
-        else if str_eq(bname, "builtin.load_u32x4") { ret_ty = hir.pool.lookup_primitive("u32x4") }
-        else if str_eq(bname, "builtin.load_u16x16") { ret_ty = hir.pool.lookup_primitive("u16x16") }
-        else { ret_ty = hir.pool.lookup_primitive("u32x8") }
+        ret_ty = simd_result
     } else if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
         ret_ty = hir.pool.intern_opt(targ0)
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
