@@ -1104,25 +1104,24 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         if (!rty) return false;
         auto* fn = get_runtime_fn(sym, rty, arg_tys);
         auto* call = create_coerced_call(fn, args);
-        if (sym == "keel_trap") {
-            builder_.CreateUnreachable();
-            out = {nullptr, ins.type_id, 0};
-            return true;
+        // C bool arguments require zero extension even for computed i1 values.
+        if (starts_with(sym, "keel_assert_eq")) {
+            for (auto& arg : fn->args()) {
+                if (!arg.getType()->isIntegerTy(1)) continue;
+                arg.addAttr(llvm::Attribute::ZExt);
+                call->addParamAttr(arg.getArgNo(), llvm::Attribute::ZExt);
+            }
         }
-        if (rty->isVoidTy()) {
+        if (sym == "keel_trap") builder_.CreateUnreachable();
+        if (sym == "keel_trap" || rty->isVoidTy()) {
             out = {nullptr, ins.type_id, 0};
             return true;
         }
         PirVal raw_res{call, ins.type_id, 0};
-        if (call->getType() != rty) {
-            if (!coerce_val(fctx, raw_res, ins.type_id, out, err)) {
-                err = "runtime " + std::string(name) + ": " + err;
-                return false;
-            }
-            return true;
-        }
-        out = raw_res;
-        return true;
+        if (call->getType() == rty) { out = raw_res; return true; }
+        if (coerce_val(fctx, raw_res, ins.type_id, out, err)) return true;
+        err = "runtime " + std::string(name) + ": " + err;
+        return false;
     }
 
     // Resolved FuncId call
