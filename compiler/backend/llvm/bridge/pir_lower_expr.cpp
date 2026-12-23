@@ -522,8 +522,8 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
     }
     if (const auto* t = types_.raw_type(a.type_id);
         t && (t->kind == CBPIR_TY_ENUM || t->kind == CBPIR_TY_ERRUNION)) {
-        auto* t0 = builder_.CreateExtractValue(a.v, {0u});
-        auto* t1 = builder_.CreateExtractValue(b.v, {0u});
+        auto* t0 = a.v->getType()->isStructTy() ? builder_.CreateExtractValue(a.v, {0u}) : a.v;
+        auto* t1 = b.v->getType()->isStructTy() ? builder_.CreateExtractValue(b.v, {0u}) : b.v;
         auto* tag_eq = builder_.CreateICmpEQ(t0, t1);
         const bool is_errunion = (t->kind == CBPIR_TY_ERRUNION);
         bool has_payload = false;
