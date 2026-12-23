@@ -73,6 +73,16 @@ fn property_test() -> void {
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("no matching test", json.loads(run.stdout)["data"]["stderr"])
 
+    def test_replay_rejects_modes_that_skip_matching(self):
+        self.source.write_text('@test("plain") fn plain() -> void {}\n')
+        for mode in ("--doc", "--affected", "--verify-rts"):
+            replay = ("--replay", "prop-v1:1:0:1.")
+            for flags in [(mode, *replay), (*replay, mode)]:
+                with self.subTest(flags=flags):
+                    run = self.cli("test", self.source, *flags)
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertIn("--replay", run.stderr)
+
     def test_schedule_replays_payload_and_failure_identity(self):
         source = """
 import std.bytes.{Bytes}
