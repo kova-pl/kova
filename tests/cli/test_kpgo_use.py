@@ -61,7 +61,7 @@ class KpgoUse(unittest.TestCase):
         _, attrs, mix = function(ir, "mix")
         self.assertIn("hot", attrs)
         _, attrs, refill = function(ir, "refill")
-        self.assertIn("cold", attrs)
+        self.assertFalse({"hot", "cold"}.intersection(attrs))
         _, attrs, report = function(ir, "Report")
         self.assertIn("cold", attrs)
         self.assertLess(choose, mix)
@@ -74,6 +74,19 @@ class KpgoUse(unittest.TestCase):
         for name in ("choose", "mix", "refill", "Report"):
             self.assertFalse({"hot", "cold"}.intersection(function(plain, name)[1]))
         self.assertLess(function(plain, "refill")[2], function(plain, "choose")[2])
+
+    def test_temperature_uses_matching_counts_only(self):
+        source = self.source.read_text().replace("mix", "refillReport_Err")
+        self.source.write_text(source)
+        self.train()
+        ir = self.build("--emit-llvm", self.use).read_text()
+        self.assertIn("hot", function(ir, "refillReport_Err")[1])
+
+        # Keep the symbol but invalidate its structural anchor.
+        self.source.write_text(source.replace("x ^ 7", "x ^ 8"))
+        ir = self.build("--emit-llvm", self.use).read_text()
+        self.assertIn("hot", function(ir, "choose")[1])
+        self.assertFalse({"hot", "cold"}.intersection(function(ir, "refillReport_Err")[1]))
 
     def test_rejects_bad_profiles_even_on_cache_hits(self):
         self.build(self.use, ok=False)
