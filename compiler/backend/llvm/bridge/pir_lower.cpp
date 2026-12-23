@@ -887,8 +887,8 @@ bool PirLowerer::emit_globals(std::string& err) {
         const auto& g = view_.globals[i];
         std::string_view gname = view_.sym_str(g.name_sym);
         if (g.kind == CBPIR_GLOBAL_MV_CACHE) {
-            auto* cache = new llvm::GlobalVariable(mod_, types_.ptr_type(), false,
-                llvm::GlobalValue::InternalLinkage, llvm::ConstantPointerNull::get(types_.ptr_type()), gname);
+            auto* cache = new llvm::GlobalVariable(mod_, llvm::Type::getInt64Ty(ctx_), false,
+                llvm::GlobalValue::InternalLinkage, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0), gname);
             cache->setAlignment(llvm::Align(8));
             continue;
         }
