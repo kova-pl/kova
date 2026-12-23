@@ -39,6 +39,36 @@ class M24DeriveTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(res.stdout.strip(), "m24 derives ok")
 
+    def test_derive_json_unique_from_json_forwards_owned_result(self):
+        with tempfile.TemporaryDirectory(prefix="m24-json-unique-") as tmp:
+            src = Path(tmp) / "unique_from_json.kova"
+            src.write_text(
+                '''\
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+@derive(Json)
+pub struct Payload {
+    pub label: String,
+    pub values: Vec[i64],
+}
+
+fn main() {
+    let decoded = Payload.from_json("{\\"label\\":\\"ok\\",\\"values\\":[1,2]}") catch {
+        assert(false)
+        return
+    }
+    assert_eq(decoded.label, "ok")
+    assert_eq(decoded.values.len(), 2)
+    println("unique from_json ok")
+}
+''',
+                encoding="utf-8",
+            )
+            res = self.run_kova(["run", str(src)], tmp)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(res.stdout.strip(), "unique from_json ok")
+
     def test_derive_error_diagnostics(self):
         cases = [
             (
