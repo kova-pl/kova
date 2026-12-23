@@ -57,6 +57,10 @@ class BenchTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Usage: kova bench", result.stdout)
+        self.assertIn("Examples\n"
+                      "  kova bench bench.kova --iterations=3\n"
+                      "  kova bench . --link-lib=./libpal.a --system-libs --filter=read "
+                      "--track-alloc=native --json\n", result.stdout)
         for flag in ("--alloc-audit", "--runs", "--warmup", "--out", "--compare",
                      "--fail-regression", "--asm", "--asm-json", "--cpu"):
             self.assertIn(flag, result.stdout)
