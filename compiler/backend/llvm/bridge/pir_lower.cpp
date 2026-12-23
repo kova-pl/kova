@@ -1963,6 +1963,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                         calls_to_rewrite.push_back({ci, cf});
                     }
                 } else if (ci->isIndirectCall()) {
+                    if (ci->hasFnAttr("keel.c_abi_indirect")) continue;
                     llvm::FunctionType* cft = ci->getFunctionType();
                     if (cft->isVarArg()) continue;
                     bool needs = is_large_agg_type(cft->getReturnType());
