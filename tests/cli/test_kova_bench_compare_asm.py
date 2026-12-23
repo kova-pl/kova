@@ -360,6 +360,21 @@ fn main() -> i64 {{
                 self.assertIn(f"duplicate benchmark name in baseline: {self.pkg.name}", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_compare_rejects_duplicate_baseline_fields(self):
+        base = self.root / "base.json"
+        fields = '"name": "workload", "median_ns": 1, "unit": "process_ns"'
+        for key, value in (("name", "other"), ("median_ns", 42), ("unit", "ns_per_op")):
+            with self.subTest(key=key):
+                duplicate = f'"{key}": {json.dumps(value)}'
+                base.write_text('{"benchmarks": [{' + fields + ', ' + duplicate + '}]}')
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--compare", base],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"duplicate field in baseline benchmark: {key}", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_bench_compare_and_fail_regression(self):
         path = self.root / "base.json"
         args = ("--iterations", "1", "--warmup", "0", "--compare", path)

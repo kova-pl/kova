@@ -589,7 +589,7 @@ struct BenchInstrumentation {
 fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[BenchInstrumentation, String] {
     let text = unsafe { keel_read_file(path) }
     let mut instrumentation = BenchInstrumentation { enabled: None, mode: None, has_filter: false, filter: "" }
-    let valid = bench_parse_base(text, base, mut instrumentation) catch { false }
+    let valid = bench_parse_base(text, base, mut instrumentation)?
     if !valid { return Err("cannot read or invalid baseline " + path) }
     let mut seen = DomainSet[String].create()
     defer seen.drop()
@@ -600,47 +600,62 @@ fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[BenchInst
     return Ok(instrumentation)
 }
 
-fn bench_parse_base(text: String, base: DomainVec[BenchBase], mut instrumentation: BenchInstrumentation) -> Result[bool, JsonDecodeErr] {
+fn bench_parse_base(text: String, base: DomainVec[BenchBase], mut instrumentation: BenchInstrumentation) -> Result[bool, String] {
     let cursor = JsonCursor.new(text)
-    cursor.expect_object_start()?
+    cursor.expect_object_start() catch { return Ok(false) }
     let mut found = false
-    while let Some(field) = cursor.next_object_field()? {
+    while let Some(field) = cursor.next_object_field() catch { return Ok(false) } {
         if field == "filter" {
             if instrumentation.has_filter { return Ok(false) }
-            instrumentation.filter = cursor.read_string()?
+            instrumentation.filter = cursor.read_string() catch { return Ok(false) }
             instrumentation.has_filter = true
             continue
         }
         if field == "instrumentation_mode" {
             if let Some(_) = instrumentation.mode { return Ok(false) }
-            instrumentation.mode = Some(cursor.read_string()?)
+            instrumentation.mode = Some(cursor.read_string() catch { return Ok(false) })
             continue
         }
         if field == "instrumented" {
             if let Some(_) = instrumentation.enabled { return Ok(false) }
-            instrumentation.enabled = Some(cursor.read_bool()?)
+            instrumentation.enabled = Some(cursor.read_bool() catch { return Ok(false) })
             continue
         }
-        if field != "benchmarks" { cursor.skip_value()?; continue }
+        if field != "benchmarks" { cursor.skip_value() catch { return Ok(false) }; continue }
         if found { return Ok(false) }
         found = true
-        cursor.expect_array_start()?
-        while cursor.next_array_elem()? {
-            cursor.expect_object_start()?
+        cursor.expect_array_start() catch { return Ok(false) }
+        while cursor.next_array_elem() catch { return Ok(false) } {
+            cursor.expect_object_start() catch { return Ok(false) }
             let mut name = ""
             let mut unit = ""
             let mut median = -1.0
-            while let Some(key) = cursor.next_object_field()? {
-                if key == "name" { name = cursor.read_string()? }
-                else if key == "unit" { unit = cursor.read_string()? }
-                else if key == "median_ns" { median = cursor.read_f64()? }
-                else { cursor.skip_value()? }
+            let mut seen_name = false
+            let mut seen_median = false
+            let mut seen_unit = false
+            while let Some(key) = cursor.next_object_field() catch { return Ok(false) } {
+                if (key == "name" && seen_name) || (key == "median_ns" && seen_median) ||
+                   (key == "unit" && seen_unit) {
+                    return Err("duplicate field in baseline benchmark: " + key)
+                }
+                if key == "name" {
+                    seen_name = true
+                    name = cursor.read_string() catch { return Ok(false) }
+                } else if key == "unit" {
+                    seen_unit = true
+                    unit = cursor.read_string() catch { return Ok(false) }
+                } else if key == "median_ns" {
+                    seen_median = true
+                    median = cursor.read_f64() catch { return Ok(false) }
+                } else {
+                    cursor.skip_value() catch { return Ok(false) }
+                }
             }
             if name == "" || median < 0.0 { return Ok(false) }
             base.push(BenchBase { name: name, unit: unit, median: median })
         }
     }
-    cursor.expect_eof()?
+    cursor.expect_eof() catch { return Ok(false) }
     return Ok(found)
 }
 
