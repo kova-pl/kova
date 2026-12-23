@@ -315,6 +315,14 @@ fn main() -> i64 {
         self.assertEqual(audit["simd_ops"], 1)
 
     @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_packed_integer_xmm_is_simd(self):
+        audit = self.audit_instructions([
+            "   0: 66 0f 38 1e c1   pabsd %xmm1, %xmm0",
+            "   5: c4 e2 79 1e c1   vpabsd %xmm1, %xmm0",
+        ])
+        self.assertEqual(audit["simd_ops"], 2)
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
     def test_scalar_transfers_and_symbols_are_not_simd(self):
         audit = self.audit_instructions([
             "   0: 66 48 0f 7e c0   movq %xmm0, %rax",
