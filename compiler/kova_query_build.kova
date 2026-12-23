@@ -2433,6 +2433,22 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
+fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
+                            cfg: QbuildBackendConfig) -> Result[String, String] {
+    let art = db.pkg_artifacts.index_get(qdb_i64(pid))
+    if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
+    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
+        target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
+        entry: is_entry && !cfg.shared && !cfg.export_only,
+        line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+    })
+    if result.diagnostic != "" { return Err(result.diagnostic) }
+    if cfg.obs_mode != "train" { return Ok(result.ll) }
+    let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
+}
+
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
@@ -2776,24 +2792,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
             let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
             if emit_llvm_dir == "" {
-                let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
-                if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
-                let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
-                    target: ll_target,
-                    cpu: plan.session.opts.cpu,
-                    obs_mode: obs_mode, entry: !shared && !export_only,
-                    line_tables: false,
-                    optimized: opt_level > 0,
-                    size_level: opt_level,
-                    split_dwarf_name: "",
-                    export_only: export_only,
-                    package_object: false,
-                })
-                if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
-                let rendered = if obs_mode == "train" {
-                    let pkg = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name
-                    kpgo_instrument(ll_res.ll, pkg, pgo_profile, target_triple, cfg.pgo_build_id) catch err { return qbuild_err(err) }
-                } else { ll_res.ll }
+                let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
                 if plan.command == "build" && plan.output_specified {
                     let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                     defer ir.drop()
@@ -2808,24 +2807,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     let pid = graph.topo_order.index_get(ti)
                     ti += 1
                     if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
-                    let package_art = db.pkg_artifacts.index_get(qdb_i64(pid))
-                    if !package_art.has_artifact { return qbuild_err("missing CBPIR artifact for package LLVM emission") }
-                    let ll_res = lil_lower_pir_blob_to_ll(package_art.cbpir_bytes, LilLowerOptions {
-                        target: ll_target,
-                        cpu: plan.session.opts.cpu,
-                        entry: pid == graph.entry_pkg_id,
-                        line_tables: false,
-                        optimized: opt_level > 0,
-                        size_level: opt_level,
-                        split_dwarf_name: "",
-                        export_only: export_only,
-                        package_object: pid != graph.entry_pkg_id,
-                    })
-                    if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                    let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg) catch err { return qbuild_err(err) }
                     let index_text = i64_text(package_index)
                     let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
                     let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
-                    let output_bytes = DomainBytes.from_str(ll_res.ll) catch { return qbuild_err("cannot allocate LLVM package output") }
+                    let output_bytes = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM package output") }
                     qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
                     output_bytes.drop()
                     package_index += 1

@@ -131,3 +131,22 @@ class KpgoTrain(unittest.TestCase):
         self.assertNotEqual(original, build_id())
         helper.write_text(helper.read_text().replace("return 8", "return 7"))
         self.assertEqual(original, build_id())
+
+    def test_llvm_directory_modes(self):
+        helper = self.make_project()
+        helper.write_text('package helper\n@no_suspend\nextern "C" fn kova_obs_caller_rva() -> u32\n'
+                          'pub fn value() -> i64 { let _ = unsafe { kova_obs_caller_rva() }; return 7 }\n')
+        for mode in ("train", "off"):
+            with self.subTest(mode=mode):
+                directory = self.root / mode
+                self.env["KOVA_EMIT_LLVM_DIR"] = str(directory)
+                self.build("--emit-llvm", "--obs=" + mode)
+                modules = [p.read_text() for p in directory.glob("pkg_*.ll")]
+                self.assertEqual(len(modules), 2)
+                ir = "".join(modules)
+                self.assertEqual("call i32 @kova_obs_caller_rva(" in ir, mode == "train")
+                if mode == "train":
+                    self.assertTrue(all("call void @kova_train_hit(" in m for m in modules))
+                    self.assertEqual(ir.count("call void @kova_train_register("), 1)
+                else:
+                    self.assertNotIn("kova_train_", ir)
