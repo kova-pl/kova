@@ -1,0 +1,97 @@
+package tests.std_units.obs.report_failure_test
+
+import std.err.{AnyError, ErrorDisplay, ErrorStatus, Report}
+import std.mem.{ArenaMgr, ByteSize}
+import std.obs.{
+    ReportFailureSink, poll_event, record_failure_at, set_log_manual_polling,
+}
+import std.text.{contains}
+
+struct WorkerError { code: String, message: String }
+
+impl ErrorDisplay for WorkerError {
+    pub fn error_code(self) -> String { return self.code }
+    pub fn error_message(self) -> String { return self.message }
+}
+
+fn with_test_arena(check: fn() -> void) {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) { check() }
+}
+
+@test("record_failure_at emits structured failure fields")
+fn record_failure_emits_structured_event() { with_test_arena(assert_record_failure_emits_structured_event) }
+
+fn assert_record_failure_emits_structured_event() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let report = Report[WorkerError].new(WorkerError { code: "WORK", message: "failed" })
+        .with_status(ErrorStatus.Persistent)
+    let receipt = record_failure_at(move report, 41)
+    assert(receipt.admitted)
+
+    let Some(event) = poll_event() else { assert(false); return }
+    assert(event.name == "report_failure")
+    assert(event.site_id == 41)
+    assert((event.fields.get_str("error_code") ?? "") == "WORK")
+    assert((event.fields.get_str("error_status") ?? "") == "persistent")
+    assert((event.fields.get_int("site_id") ?? 0) == 41)
+    assert((event.fields.get_str("error_message") ?? "") == "failed")
+    assert(AnyError.live_count() == 0)
+}
+
+@test("record_failure_at maps temporary status")
+fn record_failure_maps_temporary_status() { with_test_arena(assert_record_failure_maps_temporary_status) }
+
+fn assert_record_failure_maps_temporary_status() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let report = Report[WorkerError].new(WorkerError { code: "TEMP", message: "retry" })
+        .with_status(ErrorStatus.Temporary)
+    let receipt = record_failure_at(move report, 42)
+    assert(receipt.admitted)
+
+    let Some(event) = poll_event() else { assert(false); return }
+    assert(event.name == "report_failure")
+    assert((event.fields.get_str("error_code") ?? "") == "TEMP")
+    assert((event.fields.get_str("error_status") ?? "") == "temporary")
+    assert((event.fields.get_int("site_id") ?? 0) == 42)
+    assert((event.fields.get_str("error_message") ?? "") == "retry")
+    assert(AnyError.live_count() == 0)
+}
+
+
+@test("record_failure_at retains complete nested report JSON")
+fn record_failure_retains_nested_json() { with_test_arena(assert_record_failure_retains_nested_json) }
+
+fn assert_record_failure_retains_nested_json() {
+    set_log_manual_polling(true)
+    defer set_log_manual_polling(false)
+    while poll_event().is_some() {}
+
+    let long_message = "nested cause message with enough detail to exceed the legacy observation field limit when serialized into a complete report payload"
+    let report = Report[WorkerError].new(WorkerError { code: "ROOT", message: long_message })
+        .with_field("root_field", "root value")
+        .raise(WorkerError { code: "CAUSE", message: long_message })
+        .with_field("cause_field", "cause value")
+    let expected = report.format_json()
+    assert(expected.len() > 128)
+    assert(contains(expected, "root_field"))
+    assert(contains(expected, "cause_field"))
+
+    let mut sink = ReportFailureSink.new()
+    let receipt = sink.record_at(move report, 43)
+    assert(receipt.admitted)
+    let reports = sink.take_reports()
+    assert(reports.len() == 1)
+    assert(reports[0] == expected)
+    assert(contains(reports[0], "ROOT"))
+    assert(contains(reports[0], "CAUSE"))
+    assert(contains(reports[0], long_message))
+    assert(AnyError.live_count() == 0)
+}

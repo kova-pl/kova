@@ -4,6 +4,7 @@
 package std.obs
 
 import std.bytes.{Bytes, BytesErr}
+import std.err.{ErrorDisplay, ErrorStatus, Report}
 import std.collections.{Vec}
 import std.internal.sync.{CoMutex}
 import std.sync.{LockSlot}
@@ -22,12 +23,14 @@ import std.obs.span.{
 import fields
 import progress
 import std.text
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_as_str, keel_buf_push_byte}
 import std.time.{unix_now_ms}
 import core.obs.task_context.{current_task_envelope}
 
 import core.obs.log_export.{
     ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
-    empty_export_record, empty_export_text, export_log_submit_bounded, export_log_poll, export_log_dropped,
+    empty_export_record, empty_export_text, export_log_submit_bounded,
+    export_log_poll, export_log_dropped,
     export_log_set_manual_polling,
 }
 
@@ -79,6 +82,14 @@ fn level_name(level: LogLevel) -> String {
         LogLevel.Info => "info",
         LogLevel.Warn => "warn",
         LogLevel.Error => "error",
+    }
+}
+
+fn error_status_name(status: ErrorStatus) -> String {
+    return match status {
+        ErrorStatus.Permanent => "permanent",
+        ErrorStatus.Temporary => "temporary",
+        ErrorStatus.Persistent => "persistent",
     }
 }
 
@@ -183,6 +194,7 @@ fn level_from_severity(severity: u32) -> LogLevel {
 /// Poll one structured event while retaining the runtime trace anchor.
 pub fn poll_event() -> Option[ObsEvent] {
     let Some(record) = export_log_poll() else { return None }
+    if record.anchor.log_seq == 0 { return None }
     let mut fields = LogFields.empty()
     let mut i = 0
     let count = builtin.to[i64](record.field_count)
@@ -209,7 +221,6 @@ pub fn poll_event() -> Option[ObsEvent] {
     })
 }
 
-@inline(.never)
 fn log_anchor_context() -> i64 {
     let envelope = current_task_envelope()
     let trace = if envelope.trace_id_hi != 0 || envelope.trace_id_lo != 0 { 1 } else { 0 }
@@ -405,7 +416,7 @@ impl Logger {
     }
 }
 
-pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
+fn emit_bounded_inner(ev: ObsEvent, capacity: u32) -> EmitReceipt {
     let cap = if capacity > 0 && capacity < LOG_EXPORT_CAPACITY { capacity } else { LOG_EXPORT_CAPACITY }
     let anchor = log_anchor_context()
     let merged = scoped_log_fields(ev.fields, (anchor & 1) == 0, (anchor & 2) == 0)
@@ -429,8 +440,62 @@ pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
     }
 }
 
+pub fn emit_bounded(ev: ObsEvent, capacity: u32) -> EmitReceipt {
+    return emit_bounded_inner(ev, capacity)
+}
+
 pub fn emit(ev: ObsEvent) -> EmitReceipt {
     return emit_bounded(ev, LOG_EXPORT_CAPACITY)
+}
+
+/// Record an error report as one standard structured observation event.
+pub fn record_failure_at[E: ErrorDisplay](move report: Report[E], site_id: u32) -> EmitReceipt {
+    let status_name = error_status_name(report.status())
+    let current = report.current()
+    let code = current.error_code()
+    let fields = LogFields.empty()
+        .str("error_code", code)
+        .str("error_status", status_name)
+        .int("site_id", builtin.lossy_to[i64](site_id))
+        .str("error_message", current.error_message())
+    let event = ObsEvent.new("report_failure")
+        .with_site(site_id)
+        .with_fields(fields)
+    return emit(event)
+}
+
+pub fn record_failure[E: ErrorDisplay](move report: Report[E]) -> EmitReceipt {
+    let site_id = report.site_id()
+    return record_failure_at(move report, site_id)
+}
+
+/// Caller-owned capture for complete report JSON. Structured observation is
+/// still emitted through `record_failure_at`.
+pub struct ReportFailureSink {
+    reports: Vec[String],
+}
+
+const FAILURE_REPORT_CAPACITY: i64 = 64
+
+impl ReportFailureSink {
+    pub fn new() -> ReportFailureSink {
+        return ReportFailureSink { reports: Vec[String].new() }
+    }
+
+    pub fn record_at[E: ErrorDisplay](mut self, move report: Report[E], site_id: u32) -> EmitReceipt {
+        let json = report.format_json()
+        let receipt = record_failure_at(move report, site_id)
+        if receipt.admitted {
+            if self.reports.len() >= FAILURE_REPORT_CAPACITY { let _ = self.reports.remove(0) }
+            self.reports.push(move json)
+        }
+        return receipt
+    }
+
+    pub fn take_reports(move self) -> Vec[String] {
+        let ReportFailureSink { reports: move reports } = move self
+        return reports
+    }
 }
 
 pub struct Span {

@@ -197,6 +197,54 @@ fn hdrv_has_method(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
     return false
 }
 
+fn hdrv_method_is_valid(hir: TypedHir, owner_tid: TypeId, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
+            if f.param_len != 1 { return false }
+            let first_param = hir.params.index_get(hir_i64(f.param_start))
+            if !first_param.is_self || first_param.is_mut || first_param.is_move { return false }
+            return hir.pool.type_row(f.ret_type).kind == HIR_TY_STRING
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hdrv_validate_method(hir: TypedHir, owner_tid: TypeId, name: String, span: AstSpan) -> bool {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), name) {
+            if f.param_len != 1 {
+                hir.diags.error("E0827", span,
+                    "@derive(Error) requires `kind." + name + "` to accept only `self`")
+                return false
+            }
+            let first_param = hir.params.index_get(hir_i64(f.param_start))
+            if !first_param.is_self {
+                hir.diags.error("E0827", span,
+                    "@derive(Error) requires `kind." + name + "` to accept only `self`")
+                return false
+            }
+            if first_param.is_mut || first_param.is_move {
+                hir.diags.error("E0827", span,
+                    "@derive(Error) requires `kind." + name + "` to accept shared `self`")
+                return false
+            }
+            if hir.pool.type_row(f.ret_type).kind != HIR_TY_STRING {
+                hir.diags.error("E0827", span,
+                    "@derive(Error) requires `kind." + name + "` to return String")
+                return false
+            }
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_I8 { return "i8" }
@@ -678,6 +726,92 @@ fn hdrv_emit_json(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveC
 
 // ── @derive(Error) Synthesis for TypedHir ─────────────────────────────────────
 
+fn hdrv_find_struct_field(hir: TypedHir, td: HirTypeDef, name: String) -> Option[HirFieldDef] {
+    let mut i: i64 = 0
+    while i < hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if str_eq(hir.pool.sym_text(field.name_sym), name) { return Some(field) }
+        i += 1
+    }
+    return None
+}
+
+fn hdrv_emit_error_struct(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
+    let tname = hir.pool.sym_text(td.name_sym)
+    if td.type_param_len > 0 {
+        hir.diags.error("E0827", td.span, "@derive(Error) does not support generic structs")
+        return
+    }
+    let message = hdrv_find_struct_field(hir, td, "message")
+    let mut message_field = ""
+    if let Some(field) = message {
+        if hir.pool.type_row(field.type_id).kind != HIR_TY_STRING {
+            hir.diags.error("E0827", td.span, "@derive(Error) requires `message: String`")
+            return
+        }
+        message_field = "message"
+    } else {
+        hir.diags.error("E0827", td.span, "@derive(Error) requires a `message: String` field")
+        return
+    }
+
+    let code = hdrv_find_struct_field(hir, td, "code")
+    let kind = hdrv_find_struct_field(hir, td, "kind")
+    let mut code_expr = ""
+    if let Some(field) = code {
+        if hir.pool.type_row(field.type_id).kind != HIR_TY_STRING {
+            hir.diags.error("E0827", td.span, "@derive(Error) requires `code: String`")
+            return
+        }
+        code_expr = "self.code"
+    } else if let Some(field) = kind {
+        let row = hir.pool.type_row(field.type_id)
+        if row.kind == HIR_TY_STRING {
+            code_expr = "self.kind"
+        } else if hdrv_method_is_valid(hir, field.type_id, "error_code") {
+            code_expr = "self.kind.error_code()"
+        } else if hdrv_method_is_valid(hir, field.type_id, "to_string") {
+            code_expr = "self.kind.to_string()"
+        } else {
+            if hdrv_has_method(hir, field.type_id, "error_code") {
+                hdrv_validate_method(hir, field.type_id, "error_code", td.span)
+            } else if hdrv_has_method(hir, field.type_id, "to_string") {
+                hdrv_validate_method(hir, field.type_id, "to_string", td.span)
+            } else {
+                hir.diags.error("E0827", td.span, "@derive(Error) requires `kind` to implement ErrorDisplay or Display")
+            }
+            return
+        }
+    } else {
+        hir.diags.error("E0827", td.span, "@derive(Error) requires a `kind` or `code` field")
+        return
+    }
+
+    let impl_head = if ctx.trait_by_name.contains("ErrorDisplay") { "impl ErrorDisplay for " + tname } else { "impl " + tname }
+    buf_push_str(out, impl_head + " {\n    pub fn error_code(self) -> String { return " + code_expr + " }\n    pub fn error_message(self) -> String { return self." + message_field + " }\n}\n")
+
+    if let Some(status) = hdrv_find_struct_field(hir, td, "status") {
+        let status_row = hir.pool.type_row(status.type_id)
+        if (status_row.kind != HIR_TY_STRUCT && status_row.kind != HIR_TY_ENUM) ||
+           hir.pool.sym_text(status_row.pkg_sym) != "std.err" ||
+           hir.pool.sym_text(status_row.name_sym) != "ErrorStatus" {
+            hir.diags.error("E0827", td.span, "@derive(Error) requires `status: ErrorStatus`")
+            return
+        }
+        let provider_id = ctx.trait_by_name.get("std.err.ErrorStatusProvider") ?? HIR_NONE
+        let provider_is_std_err = provider_id != HIR_NONE &&
+            hir_i64(provider_id) < hir.traits.len() &&
+            hir.traits.index_get(hir_i64(provider_id)).is_imported &&
+            hir.pool.sym_text(hir.traits.index_get(hir_i64(provider_id)).name_sym) == "ErrorStatusProvider"
+        if !provider_is_std_err {
+            hir.diags.error("E0827", td.span,
+                "@derive(Error) with `status: ErrorStatus` requires importing `std.err.ErrorStatusProvider`")
+            return
+        }
+        buf_push_str(out, "impl std.err.ErrorStatusProvider for " + tname + " {\n    pub fn error_status(self) -> std.err.ErrorStatus { return self.status }\n}\n")
+    }
+}
+
 fn hdrv_emit_error_msg_expr(hir: TypedHir, out: i64, tmpl: String, v: HirVariantDef) {
     buf_push_str(out, "let mut __m = \"\"\n")
     let mut lit = buf_new()
@@ -721,7 +855,12 @@ fn hdrv_emit_error_msg_expr(hir: TypedHir, out: i64, tmpl: String, v: HirVariant
 }
 
 fn hdrv_emit_error(arena: AstArena, decl_id: u32, hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, out: i64) {
-    if td.kind != HIR_TY_ENUM || td.type_param_len > 0 { return }
+    if td.kind != HIR_TY_ENUM && td.kind != HIR_TY_STRUCT { return }
+    if td.kind == HIR_TY_STRUCT {
+        hdrv_emit_error_struct(hir, ctx, td, out)
+        return
+    }
+    if td.type_param_len > 0 { return }
     let tname = hir.pool.sym_text(td.name_sym)
     let decl = arena.node(decl_id)
     let hdr = hir_i64(decl.data1)
