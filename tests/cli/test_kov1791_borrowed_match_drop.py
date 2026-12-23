@@ -260,6 +260,18 @@ fn bad(v: Option[Vec[bool]]) -> void {
 }
 fn main() -> i64 { return 0 }
 """),
+            ("return_unique_field_from_borrowed_payload", """
+import std.collections.{Vec}
+@unique
+struct Payload { items: Vec[bool] }
+fn bad(v: Option[Payload]) -> Vec[bool] {
+    match v {
+        Some(payload) => { return payload.items }
+        None => { return Vec[bool].new() }
+    }
+}
+fn main() -> i64 { return 0 }
+"""),
             ("return_borrowed_node_children", """
 import std.collections.{Vec}
 enum Node { Lit(i64), Add(Vec[Node]) }
