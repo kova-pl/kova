@@ -52,6 +52,8 @@ class ComptimeDeriveTests(unittest.TestCase):
         for kind, declaration in (
             ("variant", "enum Wire { @codec(tag: 1) First, Second }"),
             ("variant", "enum Wire { @codec(tag: 7) First, @codec(tag: 7) Second }"),
+            ("variant", "enum Wire { @codec(skip: true, tag: 1) First, Second }"),
+            ("variant", "enum Wire { @codec(tag: 1) First, @codec(skip: true) Second }"),
             ("field", "struct Wire { @codec(tag: 2) pub a: i64, pub b: i64 }"),
             ("field", "struct Wire { pub a: i64, @codec(tag: 1) pub b: i64 }"),
             ("field", "struct Wire { @codec(tag: 7) pub a: i64, @codec(tag: 7) pub b: i64 }"),
