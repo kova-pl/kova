@@ -182,6 +182,22 @@ fn main() -> i64 {
         self.assertEqual(multi["logical_counters"]["heap_alloc_total"], 3 * allocations)
         self.assertIn(multi["pmu"]["status"], ("ok", "unavailable", "incomplete"))
 
+    def test_compare_preserves_baseline_when_output_aliases_it(self):
+        base = self.root / "base.json"
+        original = json.dumps({"benchmarks": [{"name": self.pkg.name, "median_ns": 1}]})
+        base.write_text(original)
+        alias = self.root / "alias.json"
+        alias.symlink_to(base)
+        for output in (base, alias):
+            with self.subTest(output=output):
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--compare", base, "--out", output],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("--compare and --out cannot point to the same file", result.stderr)
+                self.assertEqual(base.read_text(), original)
+
     def test_bench_compare_and_fail_regression(self):
         path = self.root / "base.json"
         args = ("--iterations", "1", "--warmup", "0", "--compare", path)
