@@ -316,6 +316,31 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("--offline requires --archive FILE", result.stderr)
 
+    def test_offline_nightly_channel_reuses_current_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "mod.kova").write_text(
+                'Mod {name: "app", version: "0.1.0"}\n',
+                encoding="utf-8",
+            )
+            cache = root / "cache"
+            cache.mkdir()
+            (cache / "current.json").write_text(
+                json.dumps({
+                    "version": "nightly-2026-12-22",
+                    "target": "test-target",
+                    "path": str(root / "toolchain"),
+                }),
+                encoding="utf-8",
+            )
+
+            result = run_update(project, cache, "--channel", "nightly", "--offline")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"version":"nightly-2026-12-22"', result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
