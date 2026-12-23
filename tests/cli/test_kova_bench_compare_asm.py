@@ -174,6 +174,18 @@ fn main() -> i64 {
         self.assertEqual(row["samples_ns"], [50, 50])
         self.assertEqual(row["ops_per_sec"], 20_000_000)
 
+    def test_benchmark_name_with_colon(self):
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench sort: random: 4 iterations, 200 ns total, 50 ns/op")
+    return 0
+}
+""")
+        report = json.loads(self.bench("--runs=1", "--warmup=0", "--json"))
+        row, = report["benchmarks"]
+        self.assertEqual(row["name"], "sort: random")
+        self.assertEqual(row["samples_ns"], [50])
+
     def test_adaptive_per_op_comparison(self):
         self.main.write_text("""package workload
 fn main() -> i64 {
