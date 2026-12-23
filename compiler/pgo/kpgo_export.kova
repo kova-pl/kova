@@ -1,0 +1,66 @@
+//! Train archive entry. The collector has sorted and merged all worker
+//! shards by semantic key, so indices are assigned only after that merge.
+package stage1.pgo.kpgo_export
+
+import stage1.pgo.kpgo_codec.{kpgo_encode}
+import std.bytes.{Bytes}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.fs.{write_bytes}
+import std.text.{byte_slice}
+
+@repr(.c)
+struct TrainRow {
+    key: i64, site: i64, missed: u64, taken: u64,
+}
+
+fn text(p: i64) -> String {
+    let mut data = Bytes.new()
+    let mut i: i64 = 0
+    while unsafe { ptr_load[u8](p, i) } != 0 {
+        data.push_byte(unsafe { ptr_load[u8](p, i) }) catch { return "" }
+        i += 1
+    }
+    return data.to_str() catch { return "" }
+}
+
+@export("kova_train_export")
+fn export_profile(rows: i64, size: i64, path: i64, target: i64, workers: u32) -> i32 {
+    let mut sites = Bytes.new()
+    let mut calls = Bytes.new()
+    let mut total: u64 = 0
+    let limit: u64 = 18446744073709551615
+    let empty = blake3_hex("[]")
+    for i in 0..size {
+        let row = unsafe { ptr_load[TrainRow](rows, i) }
+        if row.missed > limit - row.taken { return 1 }
+        let n = row.missed + row.taken
+        if total > limit - n { return 1 }
+        total += n
+        let sep = if i == 0 { "" } else { "," }
+        sites.append_str(sep + text(row.site)) catch { return 1 }
+        // Function rows count calls. Branch rows count evaluations and
+        // attribute one call unit to each taken edge (misses = n - taken).
+        calls.append_str(sep + "{\"attributed_cost\":\"" + fmt_u64(row.taken) +
+            "\",\"cost_metric\":\"calls\",\"sampled_calls\":\"" + fmt_u64(n) +
+            "\",\"site_index\":" + fmt_i64(i) + ",\"type_args_hash\":\"" + empty + "\"}") catch { return 1 }
+    }
+    let refs = sites.to_str() catch { return 1 }
+    let counts = calls.to_str() catch { return 1 }
+    let triple = text(target)
+    let build = blake3_hex(triple + refs)
+    let workload = blake3_hex(counts)
+    let run = byte_slice(blake3_hex(build + workload), 0, 32)
+    let w = fmt_u64(builtin.to[u64](workers))
+    let t = fmt_u64(total)
+    let payload = "{\"anchor_version\":1,\"arena_rows\":[],\"build_id\":\"" + build +
+        "\",\"compiler_revision\":\"kpgo-v1\",\"coro_rows\":[],\"coverage\":{\"accepted\":\"" + t +
+        "\",\"armed_workers\":" + w + ",\"attempts\":\"" + t + "\",\"complete\":true,\"dropped\":\"0\",\"expected_workers\":" +
+        w + ",\"overflow_rows\":\"0\",\"reason\":null,\"sample_period\":1,\"unresolved_sites\":\"0\"},\"cpu_features_hash\":\"" +
+        blake3_hex("generic") + "\",\"duration_ns\":\"0\",\"generic_rows\":[" + counts +
+        "],\"metrics\":[],\"run_id\":\"" + run + "\",\"runtime_abi\":\"1\",\"schema\":\"kova.kpgo\",\"sites\":[" + refs +
+        "],\"split\":\"train\",\"target_triple\":\"" + triple + "\",\"version\":1,\"workload_digest\":\"" + workload + "\"}"
+    let data = kpgo_encode(payload) catch { return 1 }
+    write_bytes(text(path), data.as_slice()) catch { return 1 }
+    return 0
+}

@@ -3,3 +3,18 @@ project(kova VERSION 0.5.0 LANGUAGES NONE)
 
 # The project implementation is organized into focused CMake modules.
 include(cmake/KovaProject.cmake)
+
+# Keep the training collector and its Kova codec out of normal runtime links.
+if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
+    set(kpgo_export_obj "${CMAKE_CURRENT_BINARY_DIR}/kpgo_export${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(OUTPUT "${kpgo_export_obj}"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build
+            compiler/pgo/kpgo_export.kova --emit-obj --export-only --release -o "${kpgo_export_obj}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
+        VERBATIM)
+    add_library(kova_train STATIC runtime/obs/kpgo.c "${kpgo_export_obj}")
+    set_target_properties(kova_train PROPERTIES PREFIX "lib" SUFFIX ".a")
+    add_dependencies(kova kova_train)
+    install(TARGETS kova_train ARCHIVE DESTINATION lib)
+endif()
