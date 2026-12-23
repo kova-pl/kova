@@ -1248,6 +1248,10 @@ bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std
         return true;
     }
     auto use_cached = [&](uint32_t inst_local) {
+        if (inst_local < fctx.ssa_void_done.size() && fctx.ssa_void_done[inst_local]) {
+            out = {nullptr, fctx.ssa_types[inst_local], 0};
+            return true;
+        }
         if (inst_local >= fctx.ssa_vals.size() || !fctx.ssa_vals[inst_local]) return false;
         const uint32_t type_id = fctx.ssa_types[inst_local];
         if (type_id != CBPIR_NONE) { std::string cache_err; llvm::Type* expected = types_.get_type(type_id, cache_err);
@@ -1303,13 +1307,7 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     dwarf_.set_span_location(builder_, fctx.sp, fctx.fn_file_id, *fctx.pod, ins.span_id);
 
     auto record_ssa = [&](const PirVal& v) {
-        out = v;
-        if (as_stmt || fctx.is_raw_ssa) {
-            if (inst_local < fctx.ssa_vals.size() && v.v) {
-                fctx.ssa_vals[inst_local] = v.v;
-                fctx.ssa_types[inst_local] = v.type_id;
-            }
-        }
+        record_ssa_val(fctx, inst_local, as_stmt, v, out);
     };
 
     switch (ins.opcode) {
@@ -1522,6 +1520,7 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.shield_cleanup = !config_.is_wasm;
     fctx.ssa_vals.assign(pod.insts_len, nullptr);
     fctx.ssa_types.assign(pod.insts_len, CBPIR_NONE);
+    fctx.ssa_void_done.assign(pod.insts_len, 0u);
 
     // Map result_id -> inst_local and detect raw SSA CFG vs structured PIR pod.
     uint32_t max_res = pod.insts_len;
