@@ -272,7 +272,7 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
             let snapshot = trim(unsafe { keel_read_file(counters) })
             unsafe { keel_remove_file(counters) }
             if snapshot == "" { return Err("missing or empty benchmark counters: " + counters) }
-            let complete = bench_snapshot_complete(snapshot, opts.pmu) catch {
+            let complete = bench_snapshot_complete(snapshot, opts.pmu, opts.native_alloc) catch {
                 return Err("invalid benchmark counters: " + counters)
             }
             if !complete { return Err("incomplete counter snapshot: missing required section") }
@@ -341,14 +341,34 @@ fn bench_pmu_complete(value: String) -> Result[bool, JsonDecodeErr] {
     return Ok(status != "" && (status != "ok" || has_instructions))
 }
 
-fn bench_snapshot_complete(snapshot: String, require_pmu: bool) -> Result[bool, JsonDecodeErr] {
+fn bench_native_alloc_complete(value: String) -> Result[bool, JsonDecodeErr] {
+    let cursor = JsonCursor.new(value)
+    cursor.expect_object_start()?
+    let mut calls = false
+    let mut bytes = false
+    while let Some(key) = cursor.next_object_field()? {
+        if key == "native_alloc_calls" || key == "native_alloc_bytes" {
+            if let Some(_) = parse_i64(cursor.read_raw_value()?) {
+                if key == "native_alloc_calls" { calls = true } else { bytes = true }
+            } else { return Ok(false) }
+        } else {
+            cursor.skip_value()?
+        }
+    }
+    return Ok(calls && bytes)
+}
+
+fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bool) -> Result[bool, JsonDecodeErr] {
     let cursor = JsonCursor.new(snapshot)
     cursor.expect_object_start()?
     let mut logical = false
     let mut pmu = false
     while let Some(key) = cursor.next_object_field()? {
         let value = cursor.read_raw_value()?
-        if key == "logical_counters" { logical = starts_with(value, "{") }
+        if key == "logical_counters" {
+            logical = starts_with(value, "{")
+            if logical && native_alloc { logical = bench_native_alloc_complete(value)? }
+        }
         if require_pmu && key == "pmu" { pmu = bench_pmu_complete(value)? }
     }
     cursor.expect_eof()?

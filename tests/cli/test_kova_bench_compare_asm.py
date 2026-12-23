@@ -278,6 +278,24 @@ fn main() -> i64 {{
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("incomplete counter snapshot", result.stderr)
 
+    def test_missing_native_alloc_counters(self):
+        counters = {"native_alloc_calls": 2, "native_alloc_bytes": 64}
+        complete = {"logical_counters": counters}
+        for flag in ("--alloc-audit", "--track-alloc=native"):
+            for missing in counters:
+                partial = {"logical_counters": {k: v for k, v in counters.items() if k != missing}}
+                for run in (1, 2):
+                    with self.subTest(flag=flag, missing=missing, run=run):
+                        snapshots = [complete, complete]
+                        snapshots[run - 1] = partial
+                        self.write_counter_fixture(*snapshots)
+                        result = subprocess.run(
+                            [KOVA, "bench", self.pkg, "--runs=2", "--warmup=0", "--json", flag],
+                            capture_output=True, text=True, timeout=240,
+                        )
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn("incomplete counter snapshot", result.stderr)
+
     def test_final_gauges_use_last_snapshot(self):
         last = {"heap_live_bytes_final": 32, "heap_live_handles_final": 2, "cold_err_live_final": 1}
         first = {key: 3 * value for key, value in last.items()}
