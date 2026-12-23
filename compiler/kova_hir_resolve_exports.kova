@@ -817,10 +817,8 @@ fn hir_const_unsigned(tid: TypeId) -> bool {
            tid == HIR_TID_U64 || tid == HIR_TID_USIZE || tid == HIR_TID_U128
 }
 
-// Arithmetic uses at least 64 bits, even for narrow suffixes.
 fn hir_const_sign_bit(width: i64) -> u128 {
-    let shift: i64 = if width == 128 { 127 } else { 63 }
-    return builtin.to[u128](1) << builtin.to[u128](shift)
+    return builtin.to[u128](1) << builtin.to[u128](width - 1)
 }
 
 fn hir_const_u128_max() -> u128 {
@@ -890,6 +888,9 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                 let parsed = hir_parse_int_literal_128(arena.str_at(node.data0))
                 if parsed.ok {
                     let tid = if node.data1 == 0 { HIR_NONE } else { hir_int_suffix_type(arena.str_at(node.data1 - 1)) }
+                    if node.data1 != 0 && tid == HIR_NONE {
+                        return hir_const_eval_invalid(node.span, "invalid integer suffix `" + arena.str_at(node.data1 - 1) + "`")
+                    }
                     if parsed.hi != 0 && tid != HIR_TID_I128 && tid != HIR_TID_U128 {
                         return hir_const_eval_unfoldable()
                     }
@@ -981,7 +982,7 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
             let span = arena.node(frame.node_id).span
             if frame.op == TOK_MINUS {
                 let limit = hir_const_sign_bit(hir_const_width(v.tid, ctx.target))
-                if v.mag > limit || (v.neg && v.mag == limit) {
+                if (hir_const_unsigned(v.tid) && v.mag != 0) || v.mag > limit || (v.neg && v.mag == limit) {
                     return hir_const_eval_invalid(span, "integer overflow in constant negation")
                 }
                 values.push(HirConstStackVal { tid: v.tid, mag: v.mag, neg: !v.neg && v.mag != 0 })
@@ -1009,7 +1010,7 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
             let width = hir_const_width(tid, ctx.target)
             // Unsuffixed arithmetic stays checked at i64 unless an operand
             // already occupies the upper half of u64.
-            let hi = width <= 64 && (hir_const_unsigned_hi(lhs) || (!shift && hir_const_unsigned_hi(rhs)))
+            let hi = tid == HIR_NONE && (hir_const_unsigned_hi(lhs) || (!shift && hir_const_unsigned_hi(rhs)))
             if shift {
                 if rhs.neg || rhs.mag >= builtin.to[u128](width) {
                     return hir_const_eval_invalid(span, "shift count out of range in constant expression")
@@ -1057,13 +1058,11 @@ pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_
                     mag = lhs.mag % rhs.mag
                 }
                 let sign = hir_const_sign_bit(width)
+                let unsigned = hir_const_unsigned(tid)
                 let limit = if neg { sign }
-                    else if tid == HIR_TID_U128 { hir_const_u128_max() }
-                    else if hi || (width <= 64 && (hir_const_unsigned(lhs.tid) || hir_const_unsigned(rhs.tid))) {
-                        builtin.to[u128](builtin.bitcast[u64](-1))
-                    }
+                    else if unsigned || hi { hir_const_u128_max() >> builtin.to[u128](128 - width) }
                     else { sign - 1 }
-                if overflow || mag > limit {
+                if overflow || mag > limit || (unsigned && neg && mag != 0) {
                     let message = if op == TOK_PLUS { "integer overflow in constant addition" }
                         else if op == TOK_MINUS { "integer overflow in constant subtraction" }
                         else if op == TOK_STAR { "integer overflow in constant multiplication" }
