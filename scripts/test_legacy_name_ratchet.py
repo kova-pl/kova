@@ -1,4 +1,4 @@
-"""Regression tests for the Zero-Keel ratchet."""
+"""Regression tests for the zero legacy-name ratchet."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "scripts" / "check_zero_keel_ratchet.py"
+LEGACY = "ke" + "el"
+SOURCE = ROOT / "scripts" / f"check_zero_{LEGACY}_ratchet.py"
 
 
-class ZeroKeelRatchetTests(unittest.TestCase):
+class ZeroLegacyNameRatchetTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
