@@ -858,6 +858,43 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     return true;
 }
 
+// Decode the little-endian wire words independently of host byte order.
+// LLVM supplies the actual field offsets and array stride, including padding.
+static llvm::Constant* rodata_constant(llvm::Type* ty, const llvm::DataLayout& dl,
+                                       const uint32_t* words, uint64_t offset) {
+    if (auto* it = llvm::dyn_cast<llvm::IntegerType>(ty)) {
+        if (it->getBitWidth() > 64) return nullptr;
+        uint64_t bits = 0;
+        for (unsigned i = 0; i * 8 < it->getBitWidth(); ++i) {
+            const auto pos = offset + i;
+            bits |= uint64_t((words[pos / 4] >> (8 * (pos % 4))) & 255u) << (8 * i);
+        }
+        return llvm::ConstantInt::get(it, bits);
+    }
+    std::vector<llvm::Constant*> values;
+    if (auto* arr = llvm::dyn_cast<llvm::ArrayType>(ty)) {
+        auto* elem = arr->getElementType();
+        const auto stride = dl.getTypeAllocSize(elem).getFixedValue();
+        if (!stride) return llvm::Constant::getNullValue(ty);
+        for (uint64_t i = 0; i < arr->getNumElements(); ++i) {
+            auto* item = rodata_constant(elem, dl, words, offset + i * stride);
+            if (!item) return nullptr;
+            values.push_back(item);
+        }
+        return llvm::ConstantArray::get(arr, values);
+    }
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(ty)) {
+        const auto* layout = dl.getStructLayout(st);
+        for (unsigned i = 0; i < st->getNumElements(); ++i) {
+            auto* item = rodata_constant(st->getElementType(i), dl, words, offset + layout->getElementOffset(i));
+            if (!item) return nullptr;
+            values.push_back(item);
+        }
+        return llvm::ConstantStruct::get(st, values);
+    }
+    return nullptr;
+}
+
 bool PirLowerer::emit_globals(std::string& err) {
     // Track private-trait vtable counts for devirtualization.
     std::unordered_map<std::string, uint32_t> trait_vtable_count;
@@ -892,6 +929,23 @@ bool PirLowerer::emit_globals(std::string& err) {
             if (!gname.empty()) {
                 ctx_slot_ids_[std::string(gname)] = g.context_id;
             }
+            continue;
+        }
+        if (g.kind == CBPIR_GLOBAL_RODATA) {
+            auto* ty = types_.get_type(g.type_id, err);
+            const auto& dl = mod_.getDataLayout();
+            if (!ty || !ty->isSized() || g.context_id > UINT32_MAX ||
+                (g.context_id + 3) / 4 != g.extra_len || dl.getTypeAllocSize(ty) != g.context_id) {
+                err = "cbpir: invalid rodata layout for " + std::string(gname);
+                return false;
+            }
+            auto* init = rodata_constant(ty, dl, view_.extra_u32 + g.extra_start, 0);
+            if (!init) { err = "cbpir: unsupported rodata element type"; return false; }
+            auto* gv = new llvm::GlobalVariable(mod_, ty, true, llvm::GlobalValue::InternalLinkage, init, gname);
+            gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            const auto align = dl.getABITypeAlign(ty);
+            gv->setAlignment(align);
+            rodata_by_sym_[g.name_sym] = PirPlace{gv, g.type_id, align.value()};
             continue;
         }
         if (g.kind == CBPIR_GLOBAL_TLS) {
@@ -1143,9 +1197,8 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     } else {
         wrapper->addFnAttr(llvm::Attribute::NoUnwind);
     }
-    if (config_.is_wasm) {
-        wrapper->addFnAttr("wasm-export-name", ename);
-    }
+    // Keep runtime C ABI wrappers linkable without making them wasm-ld GC roots.
+    if (config_.is_wasm && !runtime_package) wrapper->addFnAttr("wasm-export-name", ename);
 
     auto saved_ip = builder_.saveIP();
     auto* entry_bb = llvm::BasicBlock::Create(ctx_, "entry", wrapper);
@@ -1335,6 +1388,8 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
             auto tit = tls_by_sym_.find(ins.op0);
             if (tit != tls_by_sym_.end()) {
                 pl = tit->second;
+            } else if (auto it = rodata_by_sym_.find(ins.op0); it != rodata_by_sym_.end()) {
+                pl = it->second;
             } else {
                 const auto& fd = view_.funcs[fctx.fn_id];
                 for (uint32_t pi = 0; pi < fd.params_len && pi < fctx.param_vals.size(); ++pi) {

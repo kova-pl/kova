@@ -1,0 +1,65 @@
+import std.meta
+import std.meta.{TypeKind}
+import std.derive.{comptime_derive}
+
+@annotation(targets: [.field])
+pub struct column { pub name: String }
+
+@comptime_derive
+pub trait FieldSchema {
+    fn columns(self) -> String
+    fn rebuild(self) -> Self
+}
+
+@comptime_derive
+pub fn derive_field_schema_columns[T](value: T) -> String {
+    let mut out = ""
+    comptime if meta.kind[T]() == TypeKind.Struct {
+        comptime for (i, f) in meta.fields[T]() {
+            comptime if i != 0 { out = out + "," }
+            comptime if f.has_attr("column") {
+                let c = f.attr[column]() ?? column { name: "unknown" }
+                out = out + c.name
+            } else {
+                out = out + f.name
+            }
+            out = out + ":" + f.type_name
+        }
+    }
+    return out
+}
+
+@comptime_derive
+pub fn derive_field_schema_rebuild[T](value: T) -> T {
+    return meta.construct_struct[T](|f| meta.field_get(value, f))
+}
+
+@derive(FieldSchema)
+struct Row {
+    @column(name: "pk")
+    pub id: i64,
+    pub title: String,
+}
+
+@derive(FieldSchema)
+struct Entry[T] {
+    pub sequence: i64,
+    @column(name: "payload")
+    pub item: T,
+}
+
+@test("custom names and original values")
+fn concrete_schema() {
+    let row = Row { id: 19, title: "draft" }
+    assert(row.columns() == "pk:i64,title:String")
+    let copy = row.rebuild()
+    assert(copy.id == 19 && copy.title == "draft")
+}
+
+@test("generic schema reflects the specialized member")
+fn generic_schema() {
+    let entry = Entry[Row] { sequence: 7, item: Row { id: 4, title: "ready" } }
+    assert(entry.columns() == "sequence:i64,payload:Row")
+    let copy = entry.rebuild()
+    assert(copy.sequence == 7 && copy.item.id == 4 && copy.item.title == "ready")
+}

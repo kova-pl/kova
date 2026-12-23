@@ -37,7 +37,18 @@ pub struct ClosureCaptureFrame {
     pub inferred_ret_type: TypeId,
 }
 
+// Each variant pattern allocates its payload locals consecutively.
+pub struct MetaPayloads {
+    pub name: String,
+    pub owner: TypeId,
+    pub variant: u32,
+    pub start: LocalId,
+    pub count: u32,
+}
+
 pub struct MetaBinding {
+    pub payload_local: LocalId,
+    pub payload_variant: u32,
     pub owner: TypeId,
     pub prefix: String,
     pub operation: String,
@@ -64,6 +75,7 @@ pub struct FnCheckState {
     pub shape_calls: DomainMap[u32, u32],
     pub builders: DomainMap[String, bool],
     pub template_pkg: Option[String],
+    pub payloads: DomainVec[MetaPayloads],
     pub descriptors: DomainVec[MetaBinding],
     pub fn_def_id: DefId,
     pub body_id: BodyId,
@@ -96,6 +108,7 @@ impl FnCheckState {
             shape_calls: DomainMap[u32, u32].new(),
             builders: DomainMap[String, bool].new(),
             template_pkg: None,
+            payloads: DomainVec[MetaPayloads].new(),
             descriptors: DomainVec[MetaBinding].new(),
             fn_def_id: fn_def_id,
             body_id: body_id,
@@ -126,6 +139,7 @@ impl FnCheckState {
         self.pending_ctors.destroy()
         self.shape_calls.destroy()
         self.builders.destroy()
+        self.payloads.destroy()
         self.descriptors.destroy()
         self.scopes.destroy()
         self.tparams.destroy()
@@ -147,6 +161,32 @@ impl FnCheckState {
             depth: self.scope_depth,
             closure_level: self.closure_level,
         })
+    }
+
+    pub fn lookup_payloads(self, name: String) -> Option[MetaPayloads] {
+        let mut i = self.payloads.len()
+        while i > 0 {
+            i -= 1
+            let list = self.payloads.index_get(i)
+            if list.name == name { return Some(list) }
+        }
+        return None
+    }
+
+    pub fn push_meta(self, hir: TypedHir, d: MetaBinding) -> (Option[TypeId], Option[TypeId]) {
+        let tr = hir.pool.type_row(d.type_id)
+        let elem = if tr.kind == HIR_TY_OPT || tr.kind == HIR_TY_ARRAY || tr.kind == HIR_TY_SLICE || tr.kind == HIR_TY_SLICE_MUT { tr.first }
+            else if tr.extra_len > 0 { hir.pool.extra_at(tr.extra_start) } else { HIR_NONE }
+        self.descriptors.push(d)
+        return (self.tparams.insert(d.name + ".Type", d.type_id), self.tparams.insert(d.name + ".Element", elem))
+    }
+
+    pub fn pop_meta(self, name: String, old_ty: Option[TypeId], old_elem: Option[TypeId]) -> void {
+        let _ = self.descriptors.pop()
+        let _ = self.tparams.remove(name + ".Type")
+        let _ = self.tparams.remove(name + ".Element")
+        if let Some(t) = old_ty { let _ = self.tparams.insert(name + ".Type", t) }
+        if let Some(t) = old_elem { let _ = self.tparams.insert(name + ".Element", t) }
     }
 
     pub fn pop_scope(mut self) -> void {

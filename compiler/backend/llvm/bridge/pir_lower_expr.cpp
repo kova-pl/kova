@@ -1,6 +1,5 @@
-// verify_cmd: cmake --build build --target kova_llvm_bridge && python3 -B tests/std_units/test_bits_lowering.py && build/kova test tests/std_units/bits/operations_test.kova --verify-llvm && build/kova test tests/std_units/bytes/u64_window_test.kova --verify-llvm && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && git diff --check && KOVA_NO_CACHE=1 ./build/kova run tests/kov_1796_indirect_fnptr_abi_test.kova
+// verify_cmd: bash scripts/verify_assert_eq.sh
 #include "pir_lower_internal.h"
-
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -1076,8 +1075,8 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             llvm::Value* v = av.v;
             if (types_.is_text(av.type_id) &&
                 (name == "println" || name == "keel_println" || name == "eprintln" ||
-                 name == "keel_eprintln" || name == "print_str" ||
-                 name == "keel_print_str" || name == "trap" || name == "keel_trap")) {
+                 name == "keel_eprintln" || name == "print_str" || name == "keel_print_str" ||
+                 name == "trap" || name == "keel_trap" || starts_with(name, "keel_assert_eq"))) {
                 if (!emit_string_as_cstr(fctx, av, v, err)) return false;
             }
             args.push_back(v);
@@ -1105,25 +1104,24 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         if (!rty) return false;
         auto* fn = get_runtime_fn(sym, rty, arg_tys);
         auto* call = create_coerced_call(fn, args);
-        if (sym == "keel_trap") {
-            builder_.CreateUnreachable();
-            out = {nullptr, ins.type_id, 0};
-            return true;
+        // C bool arguments require zero extension even for computed i1 values.
+        if (starts_with(sym, "keel_assert_eq")) {
+            for (auto& arg : fn->args()) {
+                if (!arg.getType()->isIntegerTy(1)) continue;
+                arg.addAttr(llvm::Attribute::ZExt);
+                call->addParamAttr(arg.getArgNo(), llvm::Attribute::ZExt);
+            }
         }
-        if (rty->isVoidTy()) {
+        if (sym == "keel_trap") builder_.CreateUnreachable();
+        if (sym == "keel_trap" || rty->isVoidTy()) {
             out = {nullptr, ins.type_id, 0};
             return true;
         }
         PirVal raw_res{call, ins.type_id, 0};
-        if (call->getType() != rty) {
-            if (!coerce_val(fctx, raw_res, ins.type_id, out, err)) {
-                err = "runtime " + std::string(name) + ": " + err;
-                return false;
-            }
-            return true;
-        }
-        out = raw_res;
-        return true;
+        if (call->getType() == rty) { out = raw_res; return true; }
+        if (coerce_val(fctx, raw_res, ins.type_id, out, err)) return true;
+        err = "runtime " + std::string(name) + ": " + err;
+        return false;
     }
 
     // Resolved FuncId call

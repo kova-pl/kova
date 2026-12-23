@@ -67,12 +67,12 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
   let scheduled
   function wake(waker) {
     const rt = runtime()
-    rt.keel_wasm_wake(waker)
+    rt.kova_wasm_wake(waker)
     scheduled ??= Promise.resolve().then(() => {
       scheduled = undefined
       for (;;) {
         try {
-          if (!enter(rt.keel_wasm_step)) return
+          if (!enter(rt.kova_wasm_step)) return
         } catch (error) {
           const slot = rt.keel_wasm_take_trap_slot() >>> 0
           if (!slot) throw error
@@ -126,7 +126,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
         })
       } finally {
         pending.delete(slot)
-        runtime().keel_wasm_free_bytes(slot)
+        runtime().kova_wasm_free_bytes(slot)
       }
     },
   }

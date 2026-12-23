@@ -1,0 +1,100 @@
+//! Fixed-capacity FIFO. Only the length slots starting at head own values.
+package std.collections
+
+import std.mem.buffer
+
+@unique
+pub struct RingBuf[T, const N: usize] {
+    slots: [N]MaybeUninit[T],
+    head: i64,
+    length: i64,
+}
+
+impl[T, const N: usize] RingBuf[T, N] {
+    @no_alloc
+    pub fn new() -> RingBuf[T, N] {
+        // As in ArrayVec, None supplies aligned storage without constructing T.
+        let empty: [1]Option[[N]MaybeUninit[T]] = [None]
+        let bytes = empty[0..1]
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
+        return RingBuf[T, N] {
+            slots: unsafe { ptr_load[[N]MaybeUninit[T]](address, 0) },
+            head: 0, length: 0,
+        }
+    }
+
+    @no_alloc
+    pub fn len(self) -> i64 { return self.length }
+    @no_alloc
+    pub fn capacity(self) -> i64 { return inline_cap_to_i64(N) }
+    @no_alloc
+    pub fn is_empty(self) -> bool { return self.length == 0 }
+    @no_alloc
+    pub fn is_full(self) -> bool { return self.length == self.capacity() }
+    @no_alloc
+    pub fn remaining(self) -> i64 { return self.capacity() - self.length }
+
+    @no_alloc
+    fn storage(mut self) -> RawSlots[T] {
+        return RawSlots[T] { address: inline_address[T, N](mut self.slots) }
+    }
+
+    @no_alloc
+    pub fn push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        if self.is_full() {
+            return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
+        }
+        self.append_reserved(move value)
+        return Ok(void)
+    }
+
+    @no_alloc
+    fn append_reserved(mut self, move value: T) -> void {
+        let tail = (self.head + self.length) % self.capacity()
+        self.storage().write(tail, move value)
+        self.length += 1
+    }
+
+    @no_alloc
+    pub fn push_overwrite(mut self, move value: T) -> Option[T] {
+        if self.capacity() == 0 { return Some(move value) }
+        let old = if self.is_full() { self.pop() } else { None }
+        self.append_reserved(move value)
+        return move old
+    }
+
+    @no_alloc
+    pub fn pop(mut self) -> Option[T] {
+        if self.is_empty() { return None }
+        let old = self.storage().read(self.head)
+        self.head = (self.head + 1) % self.capacity()
+        self.length -= 1
+        return Some(move old)
+    }
+
+    // Borrow the caller's storage. A by-value receiver would return a dangling slice.
+    @no_alloc
+    pub fn peek_front(mut self) -> Option[[]T] {
+        if self.is_empty() { return None }
+        let address = self.storage().address + self.head * builtin.size_of[T]()
+        let [..view] = buffer_slice[T](address, 1)
+        return Some(view)
+    }
+
+    @no_alloc
+    pub fn clear(mut self) -> void {
+        while let Some(move value) = self.pop() { builtin.drop_in_place[T](move value) }
+    }
+}
+
+impl[T, const N: usize] Drop for RingBuf[T, N] {
+    @no_alloc
+    fn drop(move self) -> void {
+        let RingBuf { slots: storage, head: start, length: count } = move self
+        let mut data = storage
+        let slots = RawSlots[T] { address: inline_address[T, N](mut data) }
+        for i in 0..count {
+            builtin.drop_in_place[T](slots.read((start + i) % inline_cap_to_i64(N)))
+        }
+    }
+}

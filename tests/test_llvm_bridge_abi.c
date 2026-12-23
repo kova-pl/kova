@@ -605,6 +605,19 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     CHECK(strncmp(info.triple, name, strlen(name)) == 0);
     keel_llvm_bridge_cgu_destroy(cgu);
     triple[0] = 'w';
+    for (uint32_t level = 4; level <= 5; ++level) {
+        options.codegen_opt_level = level;
+        cgu = create(&options);
+        load_plain(cgu);
+        STATUS(keel_llvm_bridge_cgu_optimize(cgu, 6, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(keel_llvm_bridge_cgu_optimize(cgu, level, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, output, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(file_contains(output, "optsize", 7));
+        CHECK(file_contains(output, "minsize", 7) == (level == 5));
+        CHECK(remove(output) == 0);
+        keel_llvm_bridge_cgu_destroy(cgu);
+    }
+    options.codegen_opt_level = 3;
 
     make_path(response_arg + 1, sizeof(response_arg) - 1, directory, "wasm inputs.rsp");
     response = fopen(response_arg + 1, "w");

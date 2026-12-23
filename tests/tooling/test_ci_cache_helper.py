@@ -973,8 +973,8 @@ class ArtifactFixture(RepositoryFixture):
             for base in helper.RUNTIME_BASES:
                 name = f"{base}.lib" if windows else f"lib{base}.a"
                 self.artifact(name, base.encode())
-            self.artifact("libkeel_rt_core_wasm32.a", b"wasm32")
-            self.artifact("libkeel_rt_wasip2.a", b"wasip2")
+            self.artifact("libkova_rt_core_wasm32.a", b"wasm32")
+            self.artifact("libkova_rt_wasip2.a", b"wasip2")
         else:
             self.fail(f"unknown layer {layer}")
 

@@ -390,11 +390,18 @@ KEEL_WASM_ABI void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 KEEL_WASM_ABI void keel_trap(const char* msg) { wasm_trap(KEEL_TRAP_KIND_RUNTIME, msg); }
 KEEL_WASM_ABI void keel_rt_fatal_trap(const char* msg) { keel_trap(msg); }
 
+KEEL_WASM_ABI void keel_test_set_current(const char* name) { (void)name; }
 KEEL_WASM_ABI void keel_assert_eq(int64_t lhs, int64_t rhs) { if (lhs != rhs) keel_trap("assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_i64(const char* loc, const char* ctx, int64_t a, int64_t b) { (void)ctx; if (a != b) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_u64(const char* loc, const char* ctx, uint64_t a, uint64_t b) { (void)ctx; if (a != b) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_f64(const char* loc, const char* ctx, double a, double b) { (void)ctx; if (!(a == b)) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_bool(const char* loc, const char* ctx, bool a, bool b) { (void)ctx; if (a != b) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_str(const char* loc, const char* ctx, bool eq, const char* a, const char* b) { (void)ctx; (void)a; (void)b; if (!eq) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
+KEEL_WASM_ABI void keel_assert_eq_check(const char* loc, const char* ctx, bool eq) { (void)ctx; if (!eq) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, (loc && loc[0]) ? loc : "assertion failed"); }
 
-KEEL_WASM_ABI int32_t keel_wasm_last_trap_kind(void) { return wasm_trap_kind; }
+KEEL_WASM_ABI int32_t kova_wasm_last_trap_kind(void) { return wasm_trap_kind; }
 
-KEEL_WASM_ABI const char* keel_wasm_last_trap_message(void) { return wasm_trap_kind < 0 ? NULL : wasm_trap_message; }
+KEEL_WASM_ABI const char* kova_wasm_last_trap_message(void) { return wasm_trap_kind < 0 ? NULL : wasm_trap_message; }
 
 /* Track active scopes through the cleanup chain so unwinding restores the
  * previous arena automatically. Explicit evidence nodes live in the caller. */
@@ -572,9 +579,9 @@ KEEL_WASM_ABI char* keel_rt_alloc_cstr(size_t len) {
 }
 #endif
 
-KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
+KEEL_WASM_ABI void* kova_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
 
-KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
+KEEL_WASM_ABI void kova_wasm_free_bytes(void* ptr) { free(ptr); }
 
 #if defined(__wasm__) && !defined(__wasm_atomics__)
 /* Resource gates protect non-suspending operations on the event-loop thread. */

@@ -267,7 +267,18 @@ pub struct HirImplDef {
     pub span: AstSpan,
 }
 
+// Package export flags share the function flag word. Strip this bit on import.
+pub const HIR_EXPORT_CONST_FN: u32 = 0x80000000
+
+pub struct HirRodataBlob {
+    pub type_id: TypeId,
+    pub align: u32,
+    pub byte_len: u32,
+    pub byte_start: u32,
+}
+
 pub struct HirGlobal {
+    pub rodata_id: u32,
     pub def_id: DefId,
     pub name_sym: SymId,
     pub type_id: TypeId,
@@ -306,6 +317,7 @@ pub struct HirFunc {
     pub is_imported: bool,
     pub is_method: bool,
     pub is_extern: bool,
+    pub is_const_fn: bool,
     pub is_comptime: bool,
     pub is_generic: bool,
     pub is_poly_witness: bool,
@@ -608,6 +620,8 @@ pub struct TypedHir {
     pub impls: DomainVec[HirImplDef],
     pub impl_head_types: DomainMap[i64, TypeId],
     pub impl_trait_ids: DomainMap[i64, DefId],
+    pub rodata_blobs: DomainVec[HirRodataBlob],
+    pub rodata_bytes: DomainVec[u8],
     pub globals: DomainVec[HirGlobal],
     pub funcs: DomainVec[HirFunc],
     pub params: DomainVec[HirParam],
@@ -663,6 +677,8 @@ impl TypedHir {
             impls: DomainVec[HirImplDef].with_capacity(8),
             impl_head_types: DomainMap[i64, TypeId].with_capacity(8),
             impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
+            rodata_blobs: DomainVec[HirRodataBlob].with_capacity(4),
+            rodata_bytes: DomainVec[u8].with_capacity(64),
             globals: DomainVec[HirGlobal].with_capacity(8),
             funcs: DomainVec[HirFunc].with_capacity(32),
             params: DomainVec[HirParam].with_capacity(64),
@@ -708,6 +724,8 @@ impl TypedHir {
         self.impls.destroy()
         self.impl_head_types.destroy()
         self.impl_trait_ids.destroy()
+        self.rodata_blobs.destroy()
+        self.rodata_bytes.destroy()
         self.globals.destroy()
         self.funcs.destroy()
         self.params.destroy()
@@ -937,6 +955,20 @@ impl TypedHir {
         return HIR_NONE
     }
 
+    pub fn import_rodata(self, src: TypedHir, id: u32, tid: TypeId) -> u32 {
+        if id == HIR_NONE { return HIR_NONE }
+        let mut blob = src.rodata_blobs.index_get(hir_i64(id))
+        let start = hir_i64(blob.byte_start)
+        blob.type_id = tid
+        blob.byte_start = hir_u32(self.rodata_bytes.len())
+        for i in 0..hir_i64(blob.byte_len) {
+            self.rodata_bytes.push(src.rodata_bytes.index_get(start + i))
+        }
+        let result = hir_u32(self.rodata_blobs.len())
+        self.rodata_blobs.push(blob)
+        return result
+    }
+
     pub fn find_global_by_name(self, name: String) -> DefId {
         let mut i: i64 = 0
         while i < self.globals.len() {
@@ -1018,6 +1050,273 @@ pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, 
     return base
 }
 
+pub const HIR_CONST_I64_MAX: i64 = 9223372036854775807
+pub const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
+
+// A signed minimum literal already carries its sign bit in the magnitude.
+pub fn hir_is_min_magnitude(ty: TypeId, magnitude: i64) -> bool {
+    return (ty == HIR_TID_I8 && magnitude == 128) ||
+           (ty == HIR_TID_I16 && magnitude == 32768) ||
+           (ty == HIR_TID_I32 && magnitude == 2147483648) ||
+           (ty == HIR_TID_I64 && magnitude == HIR_CONST_I64_MIN)
+}
+
+pub fn hir_checked_neg_i64(v: i64) -> Option[i64] {
+    if v == HIR_CONST_I64_MIN { return None }
+    return Some(-v)
+}
+
+pub fn hir_checked_add_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if rhs > 0 && lhs > HIR_CONST_I64_MAX - rhs { return None }
+    if rhs < 0 && lhs < HIR_CONST_I64_MIN - rhs { return None }
+    return Some(lhs + rhs)
+}
+
+pub fn hir_checked_sub_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if rhs < 0 && lhs > HIR_CONST_I64_MAX + rhs { return None }
+    if rhs > 0 && lhs < HIR_CONST_I64_MIN + rhs { return None }
+    return Some(lhs - rhs)
+}
+
+pub fn hir_checked_mul_i64(lhs: i64, rhs: i64) -> Option[i64] {
+    if lhs == 0 || rhs == 0 { return Some(0) }
+    if lhs == HIR_CONST_I64_MIN {
+        if rhs == 1 { return Some(HIR_CONST_I64_MIN) }
+        return None
+    }
+    if rhs == HIR_CONST_I64_MIN {
+        if lhs == 1 { return Some(HIR_CONST_I64_MIN) }
+        return None
+    }
+    if lhs > 0 && rhs > 0 {
+        if lhs > HIR_CONST_I64_MAX / rhs { return None }
+    } else if lhs > 0 && rhs < 0 {
+        if rhs < HIR_CONST_I64_MIN / lhs { return None }
+    } else if lhs < 0 && rhs > 0 {
+        if lhs < HIR_CONST_I64_MIN / rhs { return None }
+    } else {
+        if lhs < HIR_CONST_I64_MAX / rhs { return None }
+    }
+    return Some(lhs * rhs)
+}
+
+pub fn hir_validate_const_args(hir: TypedHir, start: u32, count: u32, args: DomainVec[u32], span: AstSpan) -> void {
+    if hir_i64(start) + hir_i64(count) > hir.extra_u32.len() { return }
+    let mut i: i64 = 0
+    while i < hir_i64(count) && i < args.len() {
+        let param = hir.pool.type_row(hir.extra_u32.index_get(hir_i64(start) + i))
+        let arg = args.index_get(i)
+        i += 1
+        if param.kind != HIR_TY_PARAM || param.tag_bits != 1 || arg == HIR_NONE || arg == HIR_TID_ERROR { continue }
+        let row = hir.pool.type_row(arg)
+        let name = if row.kind == HIR_TY_PARAM { hir.pool.sym_text(row.name_sym) } else { "" }
+        let symbolic = row.kind == HIR_TY_PARAM && row.tag_bits == 1
+        if !symbolic && !str_starts_with(name, "$const$") && !str_starts_with(name, "$cexpr$") {
+            hir.diags.error("E0202", span, "expected constant argument for const generic parameter")
+            continue
+        }
+        let is_bool = name == "$const$true" || name == "$const$false" ||
+                      (symbolic && row.second == HIR_TID_BOOL) ||
+                      (str_starts_with(name, "$cexpr$") && row.first == HIR_TID_BOOL)
+        if is_bool != (param.second == HIR_TID_BOOL) {
+            hir.diags.error("E0202", span, "const generic argument type mismatch")
+        } else if param.second == HIR_TID_USIZE && str_starts_with(name, "$const$-") {
+            hir.diags.error("E0202", span, "const generic argument for `usize` cannot be negative")
+        }
+    }
+}
+
+pub fn hir_checked_generic_inst(hir: TypedHir, base: TypeId, args: DomainVec[u32], span: AstSpan) -> TypeId {
+    let row = hir.pool.type_row(base)
+    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.def_id != HIR_NONE {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        if !td.is_imported {
+            hir_validate_const_args(hir, td.type_param_start, td.type_param_len, args, span)
+        } else if td.kind == HIR_TY_STRUCT {
+            // Imported types have no parameter table. A symbolic array field
+            // still identifies a const slot, even for an unresolved argument
+            // that would otherwise prevent specialization and skip validation.
+            for i in 0..hir_i64(td.field_len) {
+                let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+                let ty = hir.pool.type_row(field.type_id)
+                if ty.kind != HIR_TY_ARRAY || (ty.second & 3221225472) != 2147483648 { continue }
+                let idx = hir_i64(ty.second & 1073741823)
+                if idx < args.len() && hir.pool.is_error_or_unknown(args.index_get(idx)) {
+                    hir.diags.error("E0202", span, "const generic argument must be a compile-time constant")
+                    break
+                }
+            }
+        }
+    }
+    return hir.pool.intern_generic_inst(base, args)
+}
+
+// Prefix terms are read right-to-left so operands are on the stack at the
+// operator. Keep unresolved subtrees as terms for partial specializations.
+fn const_decimal(s: String) -> Option[i64] {
+    if s == "true" { return Some(1) }
+    if s == "false" { return Some(0) }
+    let neg = str_starts_with(s, "-")
+    let mut i: i64 = if neg { 1 } else { 0 }
+    if i >= str_len(s) { return None }
+    // Accumulate negatively to include i64::MIN.
+    let mut n: i64 = 0
+    while i < str_len(s) {
+        let d = str_at(s, i) - 48
+        if d < 0 || d > 9 || n < HIR_CONST_I64_MIN / 10 { return None }
+        let Some(next) = hir_checked_sub_i64(n * 10, d) else { return None }
+        n = next
+        i += 1
+    }
+    if neg { return Some(n) }
+    return hir_checked_neg_i64(n)
+}
+
+fn const_arithmetic(op: String, a: i64, b: i64) -> Option[i64] {
+    if op == "neg" { return hir_checked_neg_i64(a) }
+    if op == "+" { return hir_checked_add_i64(a, b) }
+    if op == "-" { return hir_checked_sub_i64(a, b) }
+    if op == "*" { return hir_checked_mul_i64(a, b) }
+    if op == "/" || op == "%" {
+        if b == 0 || (a == HIR_CONST_I64_MIN && b == -1) { return None }
+        if op == "/" { return Some(a / b) }
+        return Some(a % b)
+    }
+    if op == "<<" || op == ">>" {
+        if b < 0 || b >= 64 { return None }
+        if op == ">>" { return Some(a >> b) }
+        let shifted = a << b
+        if (shifted >> b) != a { return None }
+        return Some(shifted)
+    }
+    if op == "&" { return Some(a & b) }
+    if op == "|" { return Some(a | b) }
+    if op == "^" { return Some(a ^ b) }
+    if op == "~" { return Some(a ^ -1) }
+    return None
+}
+
+pub fn hir_const_term(hir: TypedHir, tid: TypeId) -> String {
+    let row = hir.pool.type_row(tid)
+    if row.kind != HIR_TY_PARAM { return "" }
+    let name = hir.pool.sym_text(row.name_sym)
+    if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") {
+        return str_slice(name, 7, str_len(name))
+    }
+    if row.tag_bits == 1 { return "$p" + hir_fmt_u32(row.first) }
+    return ""
+}
+
+pub fn hir_const_bool_op(op: String) -> bool {
+    return op == "!" || op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">="
+}
+
+fn const_eval_term(hir: TypedHir, name: String, targs: DomainVec[u32], span: AstSpan) -> String {
+    let stack = DomainVec[String].with_capacity(8)
+    defer stack.destroy()
+    let mut i = str_len(name)
+    while i > 7 {
+        let end = i
+        let ch = str_at(name, i - 1)
+        if ch == 32 || ch == 41 { i -= 1; continue }
+        while i > 7 && str_at(name, i - 1) != 32 && str_at(name, i - 1) != 40 { i -= 1 }
+        let token = str_slice(name, i, end)
+        if i == 7 || str_at(name, i - 1) != 40 {
+            let mut term = token
+            if str_starts_with(token, "$p") {
+                let Some(idx) = const_decimal(str_slice(token, 2, str_len(token))) else { return "" }
+                if idx >= 0 && idx < targs.len() && targs.index_get(idx) != HIR_NONE {
+                    term = hir_const_term(hir, targs.index_get(idx))
+                    if term == "" { return "" }
+                }
+            }
+            stack.push(term)
+            continue
+        }
+        i -= 1
+        let unary = token == "neg" || token == "!" || token == "~"
+        let Some(lhs) = stack.pop() else { return "" }
+        let mut rhs = "0"
+        if !unary {
+            let Some(right) = stack.pop() else { return "" }
+            rhs = right
+        }
+        if str_starts_with(lhs, "$") || str_starts_with(lhs, "(") ||
+           str_starts_with(rhs, "$") || str_starts_with(rhs, "(") {
+            let suffix = if unary { ")" } else { " " + rhs + ")" }
+            stack.push("(" + token + " " + lhs + suffix)
+            continue
+        }
+        let Some(a) = const_decimal(lhs) else { return "" }
+        let Some(b) = const_decimal(rhs) else { return "" }
+        if hir_const_bool_op(token) {
+            let flag = if token == "!" { a == 0 }
+                       else if token == "==" { a == b }
+                       else if token == "!=" { a != b }
+                       else if token == "<" { a < b }
+                       else if token == ">" { a > b }
+                       else if token == "<=" { a <= b }
+                       else { a >= b }
+            stack.push(if flag { "true" } else { "false" })
+        } else {
+            let Some(value) = const_arithmetic(token, a, b) else {
+                let zero = (token == "/" || token == "%") && b == 0
+                hir.diags.error("E0202", span, if zero { "division by zero in constant expression" } else { "integer overflow or invalid shift in constant expression" })
+                return ""
+            }
+            stack.push(hir_fmt_i64(value))
+        }
+    }
+    if stack.len() != 1 { return "" }
+    return stack.index_get(0)
+}
+
+fn subst_const_expr(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+    let row = hir.pool.type_row(tid)
+    let span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
+    let term = const_eval_term(hir, hir.pool.sym_text(row.name_sym), targs, span)
+    if term == "" { return HIR_TID_ERROR }
+    if str_starts_with(term, "(") { return hir.pool.intern_type_param("$cexpr$" + term, row.first) }
+    let Some(value) = const_decimal(term) else { return HIR_TID_ERROR }
+    return hir.pool.intern_type_param("$const$" + term, hir_u32(value))
+}
+
+pub fn hir_array_const_len(hir: TypedHir, tid: TypeId, span: AstSpan) -> u32 {
+    let row = hir.pool.type_row(tid)
+    let term = hir_const_term(hir, tid)
+    if (row.tag_bits == 1 && row.second == HIR_TID_BOOL) ||
+       (str_starts_with(term, "(") && row.first == HIR_TID_BOOL) || term == "true" || term == "false" || term == "" {
+        if tid != HIR_TID_ERROR { hir.diags.error("E0202", span, "array length must be an integer constant") }
+        return HIR_NONE
+    }
+    if str_starts_with(term, "(") { return 3221225472 | tid }
+    if str_starts_with(term, "$p") { return 2147483648 | row.first }
+    let Some(value) = const_decimal(term) else { return HIR_NONE }
+    if value < 0 || value >= 2147483648 {
+        hir.diags.error("E0202", span, if value < 0 { "array length cannot be negative" } else { "array length exceeds maximum supported length (2147483647)" })
+        return HIR_NONE
+    }
+    return hir_u32(value)
+}
+
+pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) -> u32 {
+    let mut arg = HIR_NONE
+    if (length & 3221225472) == 3221225472 {
+        arg = subst_const_expr(hir, length & 1073741823, targs)
+    } else if (length & 2147483648) != 0 {
+        let idx = hir_i64(length & 2147483647)
+        if idx < targs.len() { arg = targs.index_get(idx) }
+    }
+    if arg == HIR_NONE { return length }
+    // PkgExports preserves the parameter index but loses the const tag.
+    // Only recover it when substituting an already symbolic array length.
+    let row = hir.pool.type_row(arg)
+    if row.kind == HIR_TY_PARAM && row.tag_bits == 0 && hir_const_term(hir, arg) == "" {
+        return 2147483648 | row.first
+    }
+    return hir_array_const_len(hir, arg, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+}
+
 pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
     return hir_subst_type(hir, tid, targs, HIR_NONE)
 }
@@ -1029,6 +1328,9 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
     if tid == variable { return targs.index_get(0) }
     let r = hir.pool.type_row(tid)
     if variable == HIR_NONE && r.kind == HIR_TY_PARAM {
+        let name = hir.pool.sym_text(r.name_sym)
+        if str_starts_with(name, "$const$") { return tid }
+        if str_starts_with(name, "$cexpr$") { return subst_const_expr(hir, tid, targs) }
         let pidx = hir_i64(r.first)
         if pidx >= 0 && pidx < targs.len() {
             let sub = targs.index_get(pidx)
@@ -1058,16 +1360,8 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
         return hir.pool.intern_maybe_uninit(hir_subst_type(hir, r.first, targs, variable))
     }
     if r.kind == HIR_TY_ARRAY {
-        let mut arr_len = r.second
-        if variable == HIR_NONE && (arr_len & 2147483648) != 0 {
-            let pidx = hir_i64(arr_len & 2147483647)
-            if pidx >= 0 && pidx < targs.len() {
-                let tr = hir.pool.type_row(targs.index_get(pidx))
-                if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
-                    arr_len = tr.first
-                }
-            }
-        }
+        let arr_len = if variable == HIR_NONE { hir_subst_array_len(hir, r.second, targs) } else { r.second }
+        if arr_len == HIR_NONE { return HIR_TID_ERROR }
         return hir.pool.intern_array(hir_subst_type(hir, r.first, targs, variable), arr_len)
     }
     if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
@@ -1089,7 +1383,7 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
             new_args.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
             i += 1
         }
-        return hir.pool.intern_generic_inst(base_tid, new_args)
+        return hir_checked_generic_inst(hir, base_tid, new_args, hir.types.index_get(hir_i64(r.def_id)).span)
     }
     if r.kind == HIR_TY_FIELD_PROJ {
         return hir.pool.intern_field_proj(
@@ -1141,7 +1435,8 @@ pub fn hir_subst_closure_type(hir: TypedHir, tid: TypeId, new_closure_id: u32, t
 pub fn hir_type_contains_param(pool: HirInternPool, tid: TypeId) -> bool {
     if tid == HIR_NONE { return false }
     let r = pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_PARAM { return !str_starts_with(pool.sym_text(r.name_sym), "$const$") }
+    if r.kind == HIR_TY_ARRAY && (r.second & 2147483648) != 0 { return true }
     if r.kind <= HIR_TY_UNKNOWN || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_INFER { return false }
     if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_SLICE ||
        r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT ||
@@ -1176,6 +1471,8 @@ pub fn hir_match_impl_head_rec(pool: HirInternPool, pat_tid: TypeId, concrete_ti
     if pat_tid == HIR_NONE || concrete_tid == HIR_NONE { return false }
     let pr = pool.type_row(pat_tid)
     if pr.kind == HIR_TY_PARAM {
+        let name = pool.sym_text(pr.name_sym)
+        if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") { return pat_tid == concrete_tid }
         let key = hir_i64(pr.first)
         if let Some(prev) = bindings.get(key) {
             return prev == concrete_tid || str_eq(pool.canonical_type_key(prev), pool.canonical_type_key(concrete_tid))

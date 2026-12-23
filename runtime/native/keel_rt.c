@@ -557,13 +557,81 @@ void keel_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void keel_print_f64(double v) { printf("%g\n", v); }
 void keel_print_bool(bool b) { puts(b ? "true" : "false"); }
 
-void keel_assert_eq(int64_t a, int64_t b) {
-    if (a != b) {
-        fflush(NULL);
-        fprintf(stderr, "assertion failed: %lld != %lld\n", (long long)a, (long long)b);
-        fflush(NULL);
-        exit(1);
+static _Thread_local char g_keel_current_test_name[128];
+
+void keel_test_set_current(const char* name) {
+    if (name && name[0]) {
+        snprintf(g_keel_current_test_name, sizeof(g_keel_current_test_name), "%s", name);
+    } else {
+        g_keel_current_test_name[0] = '\0';
     }
+}
+
+static void keel_assert_eq_fail_fmt(const char* loc, const char* ctx, const char* detail) {
+    fflush(NULL);
+    const char* test_ctx = g_keel_current_test_name[0] ? g_keel_current_test_name
+                                                       : ((ctx && ctx[0]) ? ctx : NULL);
+    char buf[256];
+    if (loc && loc[0] && test_ctx) {
+        snprintf(buf, sizeof(buf), "%s (%s): assertion failed: %s", loc, test_ctx, detail);
+    } else if (loc && loc[0]) {
+        snprintf(buf, sizeof(buf), "%s: assertion failed: %s", loc, detail);
+    } else if (test_ctx) {
+        snprintf(buf, sizeof(buf), "(%s): assertion failed: %s", test_ctx, detail);
+    } else {
+        snprintf(buf, sizeof(buf), "assertion failed: %s", detail);
+    }
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, buf);
+}
+
+void keel_assert_eq_i64(const char* loc, const char* ctx, int64_t a, int64_t b) {
+    if (a != b) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%lld != %lld", (long long)a, (long long)b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_u64(const char* loc, const char* ctx, uint64_t a, uint64_t b) {
+    if (a != b) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%llu != %llu", (unsigned long long)a, (unsigned long long)b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_f64(const char* loc, const char* ctx, double a, double b) {
+    if (!(a == b)) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%g != %g", a, b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_bool(const char* loc, const char* ctx, bool a, bool b) {
+    if (a != b) {
+        char detail[32];
+        snprintf(detail, sizeof(detail), "%s != %s", a ? "true" : "false", b ? "true" : "false");
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_str(const char* loc, const char* ctx, bool eq, const char* a, const char* b) {
+    if (!eq) {
+        char detail[192];
+        snprintf(detail, sizeof(detail), "\"%.64s\" != \"%.64s\"", a ? a : "", b ? b : "");
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_check(const char* loc, const char* ctx, bool eq) {
+    if (!eq) {
+        keel_assert_eq_fail_fmt(loc, ctx, "left != right");
+    }
+}
+
+void keel_assert_eq(int64_t a, int64_t b) {
+    keel_assert_eq_i64(NULL, NULL, a, b);
 }
 
 /* ============================================================

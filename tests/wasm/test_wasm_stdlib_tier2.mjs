@@ -700,7 +700,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const exports = ["keel_monotonic_now_ns", "keel_wall_now_ns", "keel_crypto_random_buffer",
       "keel_bytes_create_owned", "keel_bytes_destroy", "keel_bytes_len", "keel_bytes_data"]
     const linkArgs = ["--no-entry", ...exports.map(name => `--export=${name}`), wasiObject,
-      ...["bytes", "micro"].map(pack => join(buildDir, `libkeel_rt_${pack}_wasm32.a`))]
+      ...["bytes", "micro"].map(pack => join(buildDir, `libkova_rt_${pack}_wasm32.a`))]
     run(linker, [...linkArgs, "-o", wasmPath], work)
     await verifyWasiShim(wasmPath)
     const cappedPath = join(work, "wasi-shim-capped.wasm")
@@ -716,16 +716,16 @@ test("Tier 2 WebAssembly stdlib", async t => {
     run(linker, [
       "--no-entry", "--gc-sections", "--max-memory=2097152",
       ...allocExports.map(name => `--export=${name}`),
-      join(buildDir, "libkeel_rt_micro_wasm32.a"),
+      join(buildDir, "libkova_rt_micro_wasm32.a"),
       "-o", wasmPath,
     ], work)
     const {exports} = await WebAssembly.instantiate(await loadModule(wasmPath))
     verifyAlignedAlloc(exports, {wasm64: false})
   })
   await t.test("wasm64 aligned allocator ABI validation and overflow bounds", async t => {
-    const archive = join(buildDir, "libkeel_rt_micro_wasm64.a")
+    const archive = join(buildDir, "libkova_rt_micro_wasm64.a")
     if (!existsSync(archive)) {
-      t.skip("libkeel_rt_micro_wasm64.a is not present in build directory")
+      t.skip("libkova_rt_micro_wasm64.a is not present in build directory")
       return
     }
     if (!WebAssembly.validate(wasm64Probe())) {
@@ -752,7 +752,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
     const isStage1 = label === "Stage-1"
     await t.test(`${label} native f64 math instructions`, async () => {
       const targets = [wasmTarget, wasiTarget]
-      if (existsSync(join(buildDir, "libkeel_rt_micro_wasm64.a")) && WebAssembly.validate(wasm64Probe()))
+      if (existsSync(join(buildDir, "libkova_rt_micro_wasm64.a")) && WebAssembly.validate(wasm64Probe()))
         targets.push("wasm64-unknown-unknown")
       await verifyNativeMath(work, compiler, targets, objdump, isStage1)
     })
