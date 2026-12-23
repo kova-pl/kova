@@ -374,10 +374,18 @@ pub fn derive_default[T]() -> T {
 fn write_fields[T](val: T, mut out: JsonBuilder) {
     comptime for f in meta.serialize_shape[T]() {
         comptime if !f.skipped {
-            comptime if f.flatten {
-                write_fields[f.Type](meta.field_get(val, f), mut out)
-            } else {
-                out.field_raw(f.wire_name, derive_encode_json[f.Type](meta.field_get(val, f)))
+            let mut emit = true
+            comptime if f.omit_none && f.is_optional {
+                emit = meta.field_get(val, f).is_some()
+            }
+            if emit {
+                comptime if f.sensitive {
+                    out.field_raw(f.wire_name, "\"[REDACTED]\"")
+                } else comptime if f.flatten {
+                    write_fields[f.Type](meta.field_get(val, f), mut out)
+                } else {
+                    out.field_raw(f.wire_name, derive_encode_json[f.Type](meta.field_get(val, f)))
+                }
             }
         }
     }
@@ -481,7 +489,11 @@ fn read_record[T](fields: Vec[Member]) -> Result[T, String] {
                 }
             }
             if let Some(text) = value {
-                out.set(f, derive_decode_json[f.Type](text)?)
+                comptime if f.custom_decoder {
+                    out.set(f, f.decode(text)?)
+                } else {
+                    out.set(f, derive_decode_json[f.Type](text)?)
+                }
             } else {
                 comptime if f.has_default { out.set(f, f.default_value) }
                 else comptime if f.skipped || !f.required { out.set(f, derive_default[f.Type]()) }
