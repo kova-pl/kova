@@ -70,7 +70,7 @@ import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
-import std.text.{copy_string, ends_with, starts_with}
+import std.text.{contains, copy_string, ends_with, starts_with}
 import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
@@ -2954,20 +2954,32 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KOVA_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
-        if is_test_cmd && driver_has_option(plan, "--json") {
+        let replay = driver_option(plan, "--replay") ?? { "" }
+        let test_json = driver_has_option(plan, "--json")
+        if is_test_cmd && (test_json || replay != "") {
             let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
             let configured = if track == "" { child } else { child.env("KEEL_TRACK_ALLOC", track).env("KOVA_TRACK_ALLOC", track) }
+            let test_cmd = if replay == "" { configured } else { configured.env("KOVA_TEST_REPLAY", replay) }
             let test_args = qbuild_test_program_args(plan)
             defer test_args.drop()
-            let result = domain_command(configured, test_args).max_output_bytes(9223372036854775807).output() catch {
+            let result = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807).output() catch {
                 return qbuild_err("cannot capture test output")
             }
             defer result.drop()
-            let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+            let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
             let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
-            let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
+            let mut stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
+            if replay != "" && !contains(stderr, "[replay] " + replay + "\n") {
+                stderr = stderr + "kova: invalid --replay token or no matching test\n"
+                if status == 0 { status = 1 }
+            }
+            if !test_json {
+                let _ = stage1_stdout(stdout)
+                let _ = stage1_stderr(stderr)
+                return status
+            }
             println("{\"success\":" + (if status == 0 { "true" } else { "false" }) +
                 ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr) + "}}")
             return status

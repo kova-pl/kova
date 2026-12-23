@@ -7,8 +7,11 @@ package std.testing.snapshot.prop
 import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{FormatWriter, Buf, fmt_u64}
+import std.crypto.{blake3_hex}
+import std.io.{eprintln}
+import std.process.{env_get}
 import std.rand.{Rng}
-import std.text.{byte_at, lines, split_once, strip_prefix}
+import std.text.{byte_at, lines, parse_i64, replace_all, split_once, strip_prefix}
 
 // Keep property choices independent of the smaller native schedule log.
 // A sequence uses one choice for its length and one for each element.
@@ -407,6 +410,36 @@ impl ShrinkState {
     }
 }
 
+// Keep the serialized tape authoritative. Only separators change for argv.
+// The outer seed selects a check, even when the failing case has a later seed.
+fn report_property(prefix: String, index: i64, tape: PropReplay) -> void {
+    let text = tape.serialize()
+    let body = strip_prefix(text, REPLAY_HEADER) ?? { "" }
+    let token = prefix + f"{index}:" + replace_all(replace_all(body, " ", ","), "\n", ".")
+    eprintln("property failed trace_hash=" + blake3_hex(text) + " --replay " + token)
+}
+
+fn replay_check(prefix: String, body: String, property: Property) -> Result[Option[PropFailure], PropError] {
+    let Some(pair) = split_once(body, ":") else { return Err(PropError.InvalidReplay) }
+    let Some(index) = parse_i64(pair.0) else { return Err(PropError.InvalidReplay) }
+    if index < 0 { return Err(PropError.InvalidReplay) }
+    let text = REPLAY_HEADER + replace_all(replace_all(pair.1, ".", "\n"), ",", " ")
+    let tape = PropReplay.parse(text)?
+    let passed = replay_property(tape, property) catch error {
+        tape.destroy()
+        return Err(error)
+    }
+    eprintln("[replay] " + prefix + body)
+    if passed {
+        tape.destroy()
+        return Ok(None)
+    }
+    report_property(prefix, index, tape)
+    return Ok(Some(PropFailure {
+        case_index: index, original_choices: tape.len(), candidates_tested: 0, replay: tape,
+    }))
+}
+
 // Check cases from a deterministic seed. True passes and false fails.
 // shrink_budget counts re-evaluations after the first failure. The callback
 // must be deterministic and may be invoked repeatedly with the same choices.
@@ -417,6 +450,11 @@ pub fn check_property(
     property: Property,
 ) -> Result[Option[PropFailure], PropError] {
     if cases < 0 || shrink_budget < 0 { return Err(PropError.InvalidConfig) }
+    let prefix = "prop-v1:" + fmt_u64(seed) + ":"
+    let token = env_get("KOVA_TEST_REPLAY") ?? { "" }
+    if let Some(body) = strip_prefix(token, prefix) {
+        return replay_check(prefix, body, property)
+    }
     let mut seeds = Rng.seeded(seed)
     let mut case_seed = seed
     let mut case_index = 0
@@ -438,6 +476,7 @@ pub fn check_property(
                 state.shrink_values(property)
                 if state.accepted == before && !state.probe_skipped_values(property) { break }
             }
+            report_property(prefix, case_index, state.best)
             return Ok(Some(PropFailure {
                 case_index: case_index,
                 original_choices: original_choices,
