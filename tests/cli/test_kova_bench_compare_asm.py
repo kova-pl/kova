@@ -225,6 +225,22 @@ fn main() -> i64 {{
         self.assertEqual(json.loads(result.stdout)["schema"], "kova.bench.asm.v1")
         self.assertIn("Current (median)", result.stderr)
 
+    def test_filter_without_matches(self):
+        args = ("--filter=nonexistent", "--runs=1", "--warmup=0")
+        for output in ("", "bench other: 5 iterations, 500 ns total, 100 ns/op"):
+            with self.subTest(output=output):
+                self.main.write_text(f'''package workload
+fn main() -> i64 {{
+    println("{output}")
+    return 0
+}}
+''')
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, *args], capture_output=True, text=True, timeout=240
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no benchmarks matched filter: nonexistent", result.stderr)
+
     def test_filtered_bench_lines(self):
         self.main.write_text('''package workload
 import std.process.{env_get}
