@@ -427,8 +427,16 @@ fn cbpir_const_semantic_hash(blob: DomainBytes, c: CbpirConst) -> u64 {
     let ty = cbpir_read_type(blob, c.type_id) catch { return c.bits_or_off }
     if ty.kind != CBPIR_TY_STRING { return c.bits_or_off }
     let dir = cbpir_read_section_dir(blob, 0) catch { return c.bits_or_off }
-    let start = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](c.bits_or_off)
-    let slice = blob.slice(start, start + builtin.to[i64](c.len_or_hi)) catch { return c.bits_or_off }
+    let max_i64: u64 = 0x7fffffffffffffff
+    let dir_offset = builtin.to[u64](dir.offset)
+    let value_offset = builtin.to[u64](c.bits_or_off)
+    let value_len = builtin.to[u64](c.len_or_hi)
+    if dir_offset > max_i64 || value_offset > max_i64 - dir_offset { return c.bits_or_off }
+    let start_u = dir_offset + value_offset
+    if value_len > max_i64 - start_u { return c.bits_or_off }
+    let start = builtin.bitcast[i64](start_u)
+    let end = builtin.bitcast[i64](start_u + value_len)
+    let slice = blob.slice(start, end) catch { return c.bits_or_off }
     defer slice.drop()
     let text = slice.to_str() catch { return c.bits_or_off }
     return cbpir_hash_str(text)
@@ -472,7 +480,11 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             while bi < builtin.to[i64](pod.blocks_len) {
                 let block = cbpir_read_block(blob, pod.blocks_start + builtin.to[u32](bi)) catch { return h }
                 h = (h ^ builtin.to[u64](block.insts_len)).wrapping_mul(prime)
-                let tail = if block.tail_inst == CBPIR_NONE { 0 } else { block.tail_inst - pod.insts_start + 1 }
+                let tail = if block.tail_inst == CBPIR_NONE || block.tail_inst < pod.insts_start {
+                    0
+                } else {
+                    (block.tail_inst - pod.insts_start).wrapping_add(1)
+                }
                 h = (h ^ builtin.to[u64](tail)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](block.flags)).wrapping_mul(prime)
                 bi += 1
