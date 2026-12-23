@@ -33,7 +33,7 @@ import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.encoding.{hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice, find_byte_offset, parse_i64}
+import std.text.{byte_slice, contains, find_byte_offset, parse_i64}
 import runtime_abi.{host_path_dirname, host_path_join}
 
 pub extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -97,6 +97,7 @@ pub struct ShadowGateReport {
 pub struct TestCasStore {
     receipts: HashMap[String, ByteString],
     cache_dir: String,
+    package_name: String,
     cumulative_verified_skips: i64,
     cumulative_false_negatives: i64,
 }
@@ -110,6 +111,11 @@ pub struct ShadowCounters {
 fn tc_receipt_path(test_symbol: String) -> String {
     let digest = rts_blake3_str(test_symbol) catch { return "" }
     return host_path_join("receipts", digest_to_hex(digest) + ".hex")
+}
+
+fn tc_receipt_key(package_name: String, test_symbol: String) -> String {
+    if contains(test_symbol, "::") || package_name == "" { return test_symbol }
+    return package_name + "::" + test_symbol
 }
 
 fn tc_write_text(cache_dir: String, relative_path: String, text: String) -> bool {
@@ -174,9 +180,15 @@ impl TestCasStore {
         return TestCasStore {
             receipts: HashMap[String, ByteString].new(),
             cache_dir: "",
+            package_name: "",
             cumulative_verified_skips: 0,
             cumulative_false_negatives: 0,
         }
+    }
+
+    pub fn with_package_name(mut self, package_name: String) -> TestCasStore {
+        self.package_name = package_name
+        return self
     }
 
     /// Configures the on-disk RTS cache root. Persistence is added by the
@@ -191,7 +203,8 @@ impl TestCasStore {
         let mut i = 0
         while i < test_symbols.len() {
             let symbol = test_symbols[i]
-            let path = tc_receipt_path(symbol)
+            let key = tc_receipt_key(self.package_name, symbol)
+            let path = tc_receipt_path(key)
             let encoded_text = tc_read_text(self.cache_dir, path) ?? {
                 i += 1
                 continue
@@ -210,7 +223,8 @@ impl TestCasStore {
                 continue
             }
             raw.drop()
-            let _ = self.receipts.insert(receipt.test_symbol + "", encoded)
+            let key = tc_receipt_key(self.package_name, receipt.test_symbol)
+            let _ = self.receipts.insert(key, encoded)
             i += 1
         }
         return self
@@ -239,12 +253,12 @@ impl TestCasStore {
         if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
             return Err(SidecarError.UncacheableFailure)
         }
-        let key = receipt.test_symbol + ""
+        let key = tc_receipt_key(self.package_name, receipt.test_symbol)
         let encoded = encode_test_receipt_v1(receipt)?
         let disk_text = hex_encode_bytes(ByteString.from_slice(encoded.as_slice()))
         let bs = ByteString.from_bytes(move encoded)
         let _ = self.receipts.insert(key, bs)
-        let path = tc_receipt_path(receipt.test_symbol)
+        let path = tc_receipt_path(key)
         if self.cache_dir != "" && (path == "" || !tc_write_text(self.cache_dir, path, disk_text)) {
             return Err(SidecarError.InvalidRecord)
         }
@@ -261,7 +275,8 @@ impl TestCasStore {
         io_manifest_digest: RtsDigest,
         toolchain_digest: RtsDigest,
     ) -> Result[bool, SidecarError] {
-        let Some(encoded_view) = self.receipts.get(test_symbol) else { return Ok(false) }
+        let key = tc_receipt_key(self.package_name, test_symbol)
+        let Some(encoded_view) = self.receipts.get(key) else { return Ok(false) }
         let bs = encoded_view[0]
         let raw = bs.to_bytes() catch { return Err(SidecarError.OutOfMemory) }
         defer raw.drop()
@@ -277,7 +292,8 @@ impl TestCasStore {
 
     /// Returns whether any receipt (possibly stale) exists for `test_symbol`.
     pub fn has_any_receipt(self, test_symbol: String) -> bool {
-        return self.receipts.get(test_symbol).is_some()
+        let key = tc_receipt_key(self.package_name, test_symbol)
+        return self.receipts.get(key).is_some()
     }
 
     /// Computes the deterministic RTS/TIA affected test selection plan.
