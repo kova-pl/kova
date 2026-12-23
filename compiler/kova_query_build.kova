@@ -125,6 +125,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
+    pgo_build_id: String,
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     env: BackendEnvOptions,
@@ -228,6 +229,26 @@ fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
 }
 
+// Hash the discovered inputs before DAG workers can lower any package.
+// Packages are registered in name order and file IDs in discovery order.
+// Include every file before CGU partitioning, without synthetic path names.
+fn qbuild_training_id(db: QueryDb, graph: QbuildGraphInfo, target: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "kova.pgo.build.v1\n" + qbuild_resolve_direct_triple(target) + "\n")
+    for i in 0..graph.user_pkg_ids.len() {
+        let pid = graph.user_pkg_ids.index_get(i)
+        let pkg = db.pkgs.index_get(qdb_i64(pid))
+        let name = if contains(pkg.pkg_name, "/") || contains(pkg.pkg_name, "\\") { "main" } else { pkg.pkg_name }
+        buf_push_str(b, (if pid == graph.entry_pkg_id { "entry=" } else { "pkg=" }) + name + "\n")
+        for j in 0..pkg.file_ids.len() {
+            let file = db.files.index_get(qdb_i64(pkg.file_ids.index_get(j)))
+            buf_push_str(b, blake3_hex(file.content) + "\n")
+        }
+    }
+    return blake3_hex(buf_as_str(b))
+}
+
 fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                               shard_id: u32, shard_count: i64, is_entry: bool,
                               shard_fn_digest: u64, is_pruned: bool) -> String {
@@ -236,6 +257,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "kova-m31-obj-v6\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
+        (if is_entry && cfg.obs_mode == "train" { "\nkpgo=" + cfg.pgo_build_id } else { "" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
         "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
         "\ncpu=" + cfg.env.cpu +
@@ -433,7 +455,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
     )?
     if cfg.obs_mode == "train" {
-        let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple)?
+        let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
         let trained = lil_cgu_open(backend_opts, true, storage)?
         defer { unsafe { keel_llvm_bridge_cgu_destroy(trained.handle) } }
         lil_cgu_parse(trained, ir)?
@@ -2476,10 +2498,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let is_wasm_target = str_starts_with(target_triple, "wasm")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
-        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r3=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
+        pgo_build_id: "",
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
@@ -2600,6 +2623,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
+        pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
@@ -2768,7 +2792,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
                 let rendered = if obs_mode == "train" {
                     let pkg = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name
-                    kpgo_instrument(ll_res.ll, pkg, pgo_profile, target_triple) catch err { return qbuild_err(err) }
+                    kpgo_instrument(ll_res.ll, pkg, pgo_profile, target_triple, cfg.pgo_build_id) catch err { return qbuild_err(err) }
                 } else { ll_res.ll }
                 if plan.command == "build" && plan.output_specified {
                     let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }

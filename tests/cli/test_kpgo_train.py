@@ -103,3 +103,31 @@ class KpgoTrain(unittest.TestCase):
         doc = json.loads(self.fallback.read_bytes()[64:])
         self.assertIn(("8", "4"), [(r["sampled_calls"], r["attributed_cost"])
                                    for r in doc["generic_rows"]])
+
+    def make_project(self):
+        src = self.root / "src"
+        src.mkdir()
+        (self.root / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        self.source = src / "main.kova"
+        self.source.write_text("package app\nimport helper.{value}\n"
+                               "fn main() { assert(value() > 0) }\n")
+        helper = src / "helper.kova"
+        helper.write_text("package helper\npub fn value() -> i64 { return 7 }\n")
+        return helper
+
+    def test_imported_body_changes_build_id(self):
+        helper = self.make_project()
+
+        def build_id():
+            self.build("--obs=train")
+            self.invoke(self.app, cwd=self.root)
+            doc = json.loads(self.fallback.read_bytes()[64:])
+            self.fallback.unlink()
+            self.assertIn("helper", {s["anchor"]["pkg_path"] for s in doc["sites"]})
+            return doc["build_id"]
+
+        original = build_id()
+        helper.write_text(helper.read_text().replace("return 7", "return 8"))
+        self.assertNotEqual(original, build_id())
+        helper.write_text(helper.read_text().replace("return 8", "return 7"))
+        self.assertEqual(original, build_id())
