@@ -1,11 +1,12 @@
 # Public annotations
 
-Application source can use these 26 built-in annotations.
+Application source can use these 27 built-in annotations.
 
 | Annotation | Purpose |
 | --- | --- |
 | `@allow` | Suppress a lint in the annotated scope. |
 | `@annotation` | Declare a user-defined annotation schema on a pure struct. |
+| `@budget(max_heap_allocs: 0)` | Fail a [native test](deterministic-testing.md) if its thread allocates on the heap. |
 | `@callback_send(job)` | Require Send evidence for the callback environment. |
 | `@callback_sync(job)` | Require Sync evidence for the callback environment. |
 | `@cfg` | Include a declaration for the matching build configuration. |
