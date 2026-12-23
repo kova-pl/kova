@@ -25,16 +25,37 @@ def load_report(path: Path) -> dict:
 def check_sizes(report: dict, budgets: dict = DEFAULT_BUDGETS) -> list[str]:
     """Return one diagnostic for every artifact outside its gzip budget."""
     diagnostics: list[str] = []
-    for row in report.get("size_ratchet", []):
+    rows = report.get("size_ratchet")
+    if not isinstance(rows, list):
+        return ["size_ratchet must contain exactly one row for every budget family"]
+
+    seen_families: set[str] = set()
+    valid_rows: list[dict] = []
+    for row in rows:
         if not isinstance(row, dict):
             diagnostics.append("size_ratchet contains a non-object row")
             continue
         family = row.get("family")
+        if family in budgets:
+            if family in seen_families:
+                diagnostics.append(f"{family}: duplicate size ratchet row")
+            else:
+                seen_families.add(family)
+                valid_rows.append(row)
+        else:
+            diagnostics.append(f"{family}: no size budget")
+
+    for family in budgets:
+        if family not in seen_families:
+            diagnostics.append(f"{family}: missing size ratchet row")
+
+    if diagnostics:
+        return diagnostics
+
+    for row in valid_rows:
+        family = row["family"]
         gzip_bytes = row.get("gzip_bytes")
         budget = budgets.get(family)
-        if budget is None:
-            diagnostics.append(f"{family}: no size budget")
-            continue
         if not isinstance(gzip_bytes, int):
             diagnostics.append(f"{family}: gzip_bytes must be an integer")
             continue
