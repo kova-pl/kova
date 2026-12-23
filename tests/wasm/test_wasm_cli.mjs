@@ -66,7 +66,7 @@ async function simulationCapabilities(compiler, work) {
   })
 
   // Zero the rt.debug.sim.Chaos record including the optional event sink.
-  const pointer = exports.keel_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
+  const pointer = exports.kova_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
   const handle = BigInt(pointer)
   assert.notEqual(handle, 0n)
   const state = new DataView(exports.memory.buffer, Number(pointer), 112)
@@ -116,7 +116,7 @@ async function standalone(compiler, work, stage1) {
   })
   assert.equal(exports.keel_fn_main(), 42n)
 
-  const pointer = exports.keel_wasm_alloc_bytes(word(48))
+  const pointer = exports.kova_wasm_alloc_bytes(word(48))
   exports.german_strings(pointer)
   const memory = new Uint8Array(exports.memory.buffer)
   const address = Number(pointer)
@@ -136,12 +136,12 @@ async function standalone(compiler, work, stage1) {
   memory[address] = 0
   assert.throws(() => exports.trap_with_cleanup(pointer), WebAssembly.RuntimeError)
   assert.equal(memory[address], 42, "errdefer writes 41 before defer increments it")
-  assert.equal(exports.keel_wasm_last_trap_kind(), 8)
-  const message = Number(exports.keel_wasm_last_trap_message())
+  assert.equal(exports.kova_wasm_last_trap_kind(), 8)
+  const message = Number(exports.kova_wasm_last_trap_message())
   assert.equal(decoder.decode(memory.subarray(message, memory.indexOf(0, message))), "wasm cleanup fixture")
   assert.throws(() => exports.trap_with_mutable_cleanup(pointer), WebAssembly.RuntimeError)
   assert.deepEqual([...memory.subarray(address, address + 2)], [42, 37])
-  exports.keel_wasm_free_bytes(pointer)
+  exports.kova_wasm_free_bytes(pointer)
 
   const bufferSource = join(work, "single-buffer.kova")
   const bufferOutput = join(work, "single-buffer.wasm")
@@ -176,12 +176,12 @@ async function standaloneBridge(compiler, work) {
   build(compiler, source, output, work, [...flags, "--wasm-bridge=full"])
   const {instance: {exports}} = await WebAssembly.instantiate(await readFile(output))
   assert.equal(exports.keel_fn_main(), 42n)
-  exports.keel_wasm_wake(0)
-  assert.equal(exports.keel_wasm_step(), 0)
+  exports.kova_wasm_wake(0)
+  assert.equal(exports.kova_wasm_step(), 0)
   const size = target.startsWith("wasm64-") ? 8n : 8
-  const ptr = exports.keel_wasm_alloc_bytes(size)
+  const ptr = exports.kova_wasm_alloc_bytes(size)
   assert.ok(ptr)
-  exports.keel_wasm_free_bytes(ptr)
+  exports.kova_wasm_free_bytes(ptr)
   build(compiler, source, output, work, [...flags, "--wasm-bridge=none"], {KOVA_WASM_BRIDGE: "full"})
   assert.deepEqual(await readFile(output), pure)
 }
@@ -199,7 +199,7 @@ async function standalonePruning(compiler, work, t) {
   assert.equal(exports.keel_fn_main(), 42n)
   for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
                         "last_trap_kind", "last_trap_message"])
-    assert.equal(typeof exports[`keel_wasm_${bridge}`], "function")
+    assert.equal(typeof exports[`kova_wasm_${bridge}`], "function")
   assert.ok(gzip <= 2048, `minimal standalone WASM weighs ${gzip} bytes gzip`)
   const debug = join(work, "min-size-debug.wasm")
   build(compiler, input, debug, work, [targetArg, "--opt=z", "--wasm-debug"])
@@ -913,7 +913,7 @@ fn main() -> ${type} { ${body} }
     const runtime = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
     let guard, snapshot
     if (type === "Big") {
-      guard = runtime.keel_wasm_alloc_bytes(16) >>> 0
+      guard = runtime.kova_wasm_alloc_bytes(16) >>> 0
       new Uint8Array(loader.memory.buffer, guard, 16).fill(0x5a)
       snapshot = new Uint8Array(loader.memory.buffer, guard, 16).slice()
     }
@@ -924,7 +924,7 @@ fn main() -> ${type} { ${body} }
       const view = new DataView(result.buffer, result.byteOffset, result.byteLength)
       assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
       assert.deepEqual(new Uint8Array(loader.memory.buffer, guard, 16), snapshot)
-      runtime.keel_wasm_free_bytes(guard)
+      runtime.kova_wasm_free_bytes(guard)
     } else {
       assert.equal(result, expected)
     }
@@ -967,25 +967,25 @@ fn main() -> i64 {
   })
   await loader.loadChunk(bundle.map.entry)
   rt = loader.ensureLoaded(logicalId(bundle, "keel_rt_core"))
-  frame = rt.keel_wasm_alloc_bytes(16)
-  name = rt.keel_wasm_alloc_bytes(8)
+  frame = rt.kova_wasm_alloc_bytes(16)
+  name = rt.kova_wasm_alloc_bytes(8)
   new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
   const [first, second] = await Promise.allSettled([loader.run(), loader.run()])
   assert.equal(calls, 2)
   assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42n})
-  const message = rt.keel_wasm_last_trap_message() >>> 0
+  const message = rt.kova_wasm_last_trap_message() >>> 0
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), "first waker trapped")
-  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  const backtrace = rt.kova_wasm_alloc_bytes(128)
   const debugId = Object.keys(bundle.modules).find(id => id.startsWith("keel:keel_rt_debug@"))
   const debug = debugId ? loader.ensureLoaded(debugId) : rt
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
-  rt.keel_wasm_free_bytes(backtrace)
-  rt.keel_wasm_free_bytes(name)
-  rt.keel_wasm_free_bytes(frame)
-  assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
+  rt.kova_wasm_free_bytes(backtrace)
+  rt.kova_wasm_free_bytes(name)
+  rt.kova_wasm_free_bytes(frame)
+  assert.equal(rt.kova_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
 function makeEngineTrapChunk(depId, trapMessage) {
@@ -1031,7 +1031,7 @@ function makeEngineTrapChunk(depId, trapMessage) {
     [...str("env"), ...str("__indirect_function_table"), 1, 0x70, 0, 1],
     [...str("env"), ...str("__memory_base"), 3, 0x7f, 0],
     [...str("env"), ...str("__table_base"), 3, 0x7f, 0],
-    [...str("env"), ...str("keel_wasm_alloc_bytes"), 0, 0],   // func 0
+    [...str("env"), ...str("kova_wasm_alloc_bytes"), 0, 0],   // func 0
     [...str("env"), ...str("keel_wasm_run"), 0, 1],           // func 1
     [...str("env"), ...str("keel_wasm_request_chunk"), 0, 0], // func 2
     [...str("env"), ...str("keel_trap_with_kind"), 0, 1],     // func 3
@@ -1142,9 +1142,9 @@ async function engineTrappedWaker(compiler, work) {
   await loader.loadChunk(entryId)
   rt = loader.ensureLoaded(coreId)
   const debug = debugId ? loader.ensureLoaded(debugId) : rt
-  frame = rt.keel_wasm_alloc_bytes(16)
-  name = rt.keel_wasm_alloc_bytes(8)
-  const backtrace = rt.keel_wasm_alloc_bytes(128)
+  frame = rt.kova_wasm_alloc_bytes(16)
+  name = rt.kova_wasm_alloc_bytes(8)
+  const backtrace = rt.kova_wasm_alloc_bytes(128)
   new Uint8Array(loader.memory.buffer, name >>> 0, 8).set(new TextEncoder().encode("orphan\0"))
 
   // Two concurrent calls suspend on depId and wake in the same step batch:
@@ -1158,11 +1158,11 @@ async function engineTrappedWaker(compiler, work) {
   assert.equal(first.status, "rejected", `first=${first.status}, second=${second.status}`)
   assert.ok(first.reason instanceof WebAssembly.RuntimeError, first.reason)
   assert.deepEqual(second, {status: "fulfilled", value: 42})
-  assert.equal(rt.keel_wasm_last_trap_kind(), -1, "native engine trap bypasses Kova wasm_trap")
-  assert.equal(rt.keel_wasm_last_trap_message(), 0, "native engine trap leaves no Kova trap message")
+  assert.equal(rt.kova_wasm_last_trap_kind(), -1, "native engine trap bypasses Kova wasm_trap")
+  assert.equal(rt.kova_wasm_last_trap_message(), 0, "native engine trap leaves no Kova trap message")
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0, "async frame head recovered after engine trap")
   assert.equal(rt.keel_wasm_ready_count(), 0)
-  assert.equal(rt.keel_wasm_step(), 0)
+  assert.equal(rt.kova_wasm_step(), 0)
 
   // Fresh call on the same instance after the waker engine trap succeeds.
   assert.equal(await loader.run(entryId), 42)
@@ -1171,7 +1171,7 @@ async function engineTrappedWaker(compiler, work) {
   // Synchronous native engine trap during keel_wasm_start also recovers cleanly.
   await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
   assert.equal(decideCalls, 4)
-  assert.equal(rt.keel_wasm_last_trap_kind(), -1)
+  assert.equal(rt.kova_wasm_last_trap_kind(), -1)
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
   assert.equal(await loader.run(entryId), 42)
   assert.equal(decideCalls, 5)
@@ -1179,17 +1179,17 @@ async function engineTrappedWaker(compiler, work) {
   // Subsequent ordinary Kova runtime trap preserves trap kind, message, and recovery.
   await assert.rejects(loader.run(entryId), WebAssembly.RuntimeError)
   assert.equal(decideCalls, 6)
-  assert.equal(rt.keel_wasm_last_trap_kind(), 8)
-  const message = rt.keel_wasm_last_trap_message() >>> 0
+  assert.equal(rt.kova_wasm_last_trap_kind(), 8)
+  const message = rt.kova_wasm_last_trap_message() >>> 0
   const bytes = new Uint8Array(loader.memory.buffer)
   assert.equal(decoder.decode(bytes.subarray(message, bytes.indexOf(0, message))), runtimeTrapMsg)
   assert.equal(debug.keel_async_backtrace_format(backtrace, 128), 0)
   assert.equal(await loader.run(entryId), 42)
   assert.equal(decideCalls, 7)
 
-  rt.keel_wasm_free_bytes(backtrace)
-  rt.keel_wasm_free_bytes(name)
-  rt.keel_wasm_free_bytes(frame)
+  rt.kova_wasm_free_bytes(backtrace)
+  rt.kova_wasm_free_bytes(name)
+  rt.kova_wasm_free_bytes(frame)
 }
 
 async function layeredBuffer(compiler, work, stage1) {

@@ -67,7 +67,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
         pending.delete(dep)
       })
     }
-    if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
+    if (wakerId !== undefined) runtime.kova_wasm_wake(wakerId)
     return live[id]
   }
   return {memory, table, loadChunk, prefetch: host.prefetch, run: (id = source.entry) => host.run(id),
