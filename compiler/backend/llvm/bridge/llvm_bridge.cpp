@@ -1047,6 +1047,7 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
+        if (bytes.starts_with("; kova.pgo.v1\n")) keel::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KEEL_LLVM_BRIDGE_OK)
             return status;

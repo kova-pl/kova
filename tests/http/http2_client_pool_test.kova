@@ -1,0 +1,465 @@
+package tests.http.http2_client_pool_test
+
+import std.bytes.{Bytes}
+import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, backend_name, encode_h2_header_block, decode_h2_header_block}
+import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
+import std.tls.{TlsClientConfig}
+import std.net.{TcpListener, TcpStream}
+import std.http.{CircuitBreaker, CircuitState, RetryPolicy, HttpMethod, HttpErr}
+import std.http.{HttpClient, HttpClientPool, PoolConfig, PoolErr}
+import std.fmt.{fmt_i64}
+import std.io.{write_all, Reactor}
+import std.time.{Duration}
+import std.obs.trace.{trace_id, span_id}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{parse_http_request, header_value}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn exercise_h2() -> Result[void, H2Err] {
+    let request = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":scheme", value: "http" },
+        H2Header { name: ":authority", value: "example.test" },
+        H2Header { name: ":path", value: "/" },
+        H2Header { name: "x-empty", value: "" },
+    ]
+    let block = encode_h2_header_block(request[..])?
+    let decoded = decode_h2_header_block(block)?
+    assert(decoded.len() == 5)
+    assert(decoded.as_slice()[3].value == "/")
+    let truncated = Bytes.from_slice(block.as_slice()[..block.len() - 1])
+    assert(!decode_h2_header_block(truncated).is_ok())
+    let protocols = h2_alpn()?
+    assert(protocols.len() == 3)
+    assert(protocols.at(0) == Some(2))
+    assert(protocols.at(1) == Some(104))
+    assert(protocols.at(2) == Some(50))
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut raw = config.client()?
+    let preface = raw.drain_bytes(24)?
+    assert(preface.len() == 24)
+    let mut client = H2ClientConn.new(config)?
+    let mut server = H2ServerConn.new(config)?
+    let a = client.submit_request(request[..], true)?
+    let b = client.submit_request(request[..], true)?
+    assert(a != b)
+    while true {
+        let data = client.drain_bytes(7)?
+        if data.is_empty() { break }
+        assert(server.feed_bytes(data.as_slice())? == data.len())
+    }
+    let mut count = 0
+    while count < 2 {
+        let event = server.poll_events()?
+        match event.kind {
+            H2EventKind.Headers => {
+                if event.payload.is_empty() {
+                    assert(event.detail == 1)
+                    count += 1
+                }
+            },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    let response = [H2Header { name: ":status", value: "200" }]
+    server.submit_response(b, response[..], true)?
+    server.submit_response(a, response[..], false)?
+    let mut sent = false
+    while true {
+        let data = server.drain_bytes(1024)?
+        if data.is_empty() {
+            if sent { break }
+            let body = Bytes.from_str("body") catch { return Err(H2Err.System) }
+            server.submit_data(a, body.as_slice(), true)?
+            sent = true
+        } else { assert(client.feed_bytes(data.as_slice())? == data.len()) }
+    }
+    let mut closed = 0
+    let mut got_body = false
+    while closed < 2 {
+        let event = client.poll_events()?
+        match event.kind {
+            H2EventKind.StreamClose => { assert(event.detail == 0); closed += 1 },
+            H2EventKind.Headers => {},
+            H2EventKind.Data => {
+                if !event.payload.is_empty() {
+                    assert(event.stream_id == a)
+                    assert((event.payload.to_str() catch { return Err(H2Err.Invalid) }) == "body")
+                    got_body = true
+                }
+            },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    assert(got_body)
+    return Ok(void)
+}
+
+@test("H2 fragmented headers, multiplexed responses and DATA")
+fn multiplex() -> void {
+    match exercise_h2() {
+        Ok(_) => {},
+        Err(H2Err.Unavailable) => assert(backend_name() == "none"),
+        Err(_) => assert(false),
+    }
+}
+
+fn drive_loopback() -> Result[void, H2Err] {
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut client = H2ClientConn.new(config)?
+    let mut server = H2ServerConn.new(config)?
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let mut tx = H2Transport.h2c(socket)
+    let peer = listener.accept() catch { return Err(H2Err.System) }
+    let mut rx = H2Transport.h2c(peer)
+    let request = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":scheme", value: "http" },
+        H2Header { name: ":authority", value: "localhost" },
+        H2Header { name: ":path", value: "/" },
+    ]
+    let id = client.submit_request(request[..], true)?
+    assert(client.pump_io(mut tx)?)
+    while true {
+        let event = server.poll_events()?
+        match event.kind {
+            H2EventKind.Headers => { assert(event.stream_id == id); break },
+            H2EventKind.WantRead => { assert(server.pump_io(mut rx)?) },
+            H2EventKind.WantWrite => { assert(server.pump_io(mut rx)?) },
+            _ => { return Err(H2Err.Invalid) },
+        }
+    }
+    return Ok(void)
+}
+
+@test("h2c prior knowledge over loopback")
+fn h2c() -> void {
+    if backend_name() != "none" { assert(drive_loopback().is_ok()) }
+}
+
+@test("single half-open probe and bounded safe retries")
+fn policies() -> void {
+    let mut breaker = CircuitBreaker.new(2, 0)
+    assert(breaker.state == CircuitState.Closed)
+    breaker.record_failure()
+    assert(breaker.allow_request())
+    breaker.record_failure()
+    assert(breaker.state == CircuitState.Open)
+    assert(breaker.allow_request())
+    assert(breaker.state == CircuitState.HalfOpen)
+    assert(!breaker.allow_request())
+    breaker.record_success()
+    assert(breaker.state == CircuitState.Closed)
+    let retry = RetryPolicy { max_retries: 3, initial_delay_ms: 10, max_delay_ms: 25 }
+    assert(retry.delay_ms(1) == 20)
+    assert(retry.delay_ms(2) == 25)
+    assert(retry.should_retry(HttpMethod.Get, 1, HttpErr.Timeout))
+    assert(!retry.should_retry(HttpMethod.Get, 3, HttpErr.Incomplete))
+    assert(!retry.should_retry(HttpMethod.Post, 0, HttpErr.Timeout))
+    assert(!retry.should_retry(HttpMethod.Get, 0, HttpErr.Malformed))
+}
+
+fn pool_exchange() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port)) + "/path"
+    let mut config = PoolConfig.defaults()
+    config.max_conns_per_host = 1
+    let pool = HttpClient.pool(config)
+    let warm = pool.acquire(url)?
+    warm.release()
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer peer.close()
+    let data = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let trace = trace_id().__push("0123456789abcdef0123456789abcdef")
+    defer trace_id().__pop(trace)
+    let span = span_id().__push("1234567890abcdef")
+    defer span_id().__pop(span)
+    let resp = HttpClient.get_pooled(pool, url)?
+    let raw = peer.recv_bounded(ByteSize.b(4096)) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    let parsed = parse_http_request(raw) catch error { return Err(PoolErr.Http(error)) }
+    assert(header_value(parsed.headers, "traceparent") == Some("00-0123456789abcdef0123456789abcdef-1234567890abcdef-00"))
+    assert(resp.status == 200)
+    let stats = pool.stats()
+    assert(stats.opened == 1)
+    assert(stats.reused == 1)
+    assert(stats.active == 0)
+    assert(stats.idle == 1)
+    let close = Bytes.from_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, close.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let final_response = HttpClient.post_pooled(pool, url, "text/plain", "msg")?
+    assert(final_response.status == 200)
+    let after_close = pool.stats()
+    assert(after_close.idle == 0)
+    return Ok(void)
+}
+
+@test("pool reuses a live connection")
+fn reuse() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(pool_exchange().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_limits() -> Result[void, PoolErr] {
+    let mut first = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer first.close()
+    let mut second = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer second.close()
+    let a = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](first.port))
+    let b = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](second.port))
+    let mut config = PoolConfig.defaults()
+    config.max_conns_per_host = 1
+    config.idle_timeout_ms = 10
+    let pool = HttpClientPool.new(config)
+    let held = pool.acquire(a)?
+    match pool.acquire(a + "/other") {
+        Err(PoolErr.AtCapacity) => {},
+        _ => assert(false),
+    }
+    let other = pool.acquire(b)?
+    other.release()
+    held.release()
+    let before_eviction = pool.stats()
+    assert(before_eviction.idle == 2)
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    reactor.sleep(Duration.from_millis(20)) catch { return Err(PoolErr.Http(HttpErr.Timeout)) }
+    pool.evict_idle()
+    let after_eviction = pool.stats()
+    assert(after_eviction.idle == 0)
+    assert(after_eviction.evicted == 2)
+    config.max_idle_per_host = 0
+    let no_idle = HttpClientPool.new(config)
+    let disposable = no_idle.acquire(a)?
+    disposable.release()
+    let disabled = no_idle.stats()
+    assert(disabled.idle == 0)
+    let last = pool.acquire(a)?
+    last.release()
+    return Ok(void)
+}
+
+@test("per-origin active and idle caps, expiry and drop")
+fn limits() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(check_limits().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn trip_origin(pool: HttpClientPool, url: String, mut listener: TcpListener) -> Result[void, PoolErr] {
+    let mut lease = pool.acquire(url)?
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    let partial = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, partial.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    peer.close()
+    assert(!lease.get("/").is_ok())
+    lease.release()
+    let stats = pool.stats()
+    assert(stats.active == 0 && stats.idle == 0)
+    return Ok(void)
+}
+
+fn assert_circuit_open(pool: HttpClientPool, url: String) -> void {
+    match pool.acquire(url) {
+        Err(PoolErr.CircuitOpen) => {},
+        _ => assert(false),
+    }
+}
+
+fn failed_exchange() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    assert_circuit_open(pool, url)
+    return Ok(void)
+}
+
+fn check_evicted_probe() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    config.cooldown_ms = 0
+    config.idle_timeout_ms = 0
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    pool.evict_idle()
+    let probe = pool.acquire(url)?
+    pool.evict_idle()
+    assert_circuit_open(pool, url)
+    probe.release()
+    return Ok(void)
+}
+
+@test("idle sweeps preserve single-probe recovery after cooldown")
+fn eviction_during_recovery() -> void {
+    assert(check_evicted_probe().is_ok())
+}
+
+@test("partial response retires the lease and trips its origin breaker")
+fn broken_response() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(failed_exchange().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn expired_handshake() -> Result[void, H2Err] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let mut peer = listener.accept() catch { return Err(H2Err.System) }
+    defer peer.close()
+    let mut config = TlsClientConfig.new("localhost")
+    config.deadline_ns = 1
+    assert(!H2Transport.connect_tls(socket, config).is_ok())
+    return Ok(void)
+}
+
+@test("H2 ALPN handshake failure releases the socket")
+fn handshake_timeout() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(expired_handshake().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn eof_after_settings() -> Result[void, H2Err] {
+    let config = H2Config.new(10, 65535, 16384)?
+    let mut server = H2ServerConn.new(config)?
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { return Err(H2Err.System) }
+    defer listener.close()
+    let mut socket = TcpStream.connect("127.0.0.1", listener.port) catch { return Err(H2Err.System) }
+    let peer = listener.accept() catch { return Err(H2Err.System) }
+    let mut transport = H2Transport.h2c(peer)
+    assert(server.pump_io(mut transport)?)
+    let settings = socket.recv_bytes(ByteSize.b(4096)) catch { return Err(H2Err.System) }
+    assert(!settings.is_empty())
+    socket.close()
+    assert(!server.pump_io(mut transport)?)
+    assert(!server.pump_io(mut transport).is_ok())
+    return Ok(void)
+}
+
+@test("EOF retires an H2 transport")
+fn clean_eof() -> void {
+    if backend_name() != "none" { assert(eof_after_settings().is_ok()) }
+}
+
+fn retry_timeout() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.timeouts.read_header_ns = 50000000
+    config.timeouts.idle_ns = 50000000
+    let pool = HttpClientPool.new(config)
+    let ready = pool.acquire(url)?
+    let mut responder = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer responder.close()
+    let slow = pool.acquire(url)?
+    let mut stalled = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer stalled.close()
+    let data = Bytes.from_str("HTTP/1.1 204 No Content\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut responder, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    // Checkout is LIFO. The first attempt will wait for a missing response.
+    ready.release()
+    slow.release()
+    let response = pool.get(url)?
+    assert(response.status == 204)
+    let stats = pool.stats()
+    assert(stats.reused == 2 && stats.idle == 1 && stats.active == 0)
+    return Ok(void)
+}
+
+@test("GET retires a timed-out wire and retries on a healthy connection")
+fn retry_read() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(retry_timeout().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_unused_probe() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    config.cooldown_ms = 0
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    let first = pool.acquire(url)?
+    first.release()
+    let second = pool.acquire(url)?
+    assert_circuit_open(pool, url)
+    second.drop()
+    let mut probe = pool.acquire(url)?
+    assert_circuit_open(pool, url)
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer peer.close()
+    let data = Bytes.from_str("HTTP/1.1 204 No Content\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let response = probe.get("/") catch error { return Err(PoolErr.Http(error)) }
+    assert(response.status == 204)
+    probe.release()
+    let a = pool.acquire(url)?
+    let b = pool.acquire(url)?
+    a.release()
+    b.release()
+    return Ok(void)
+}
+
+@test("unused probe release and drop allow another single probe until a request succeeds")
+fn unused_probe() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(check_unused_probe().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
+
+fn check_local_validation() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    let pool = HttpClientPool.new(config)
+    match pool.request(.Post, url, "", "text/plain\r\nInjected: yes", "") {
+        Err(PoolErr.Http(HttpErr.Malformed)) => {},
+        _ => assert(false),
+    }
+    let mut lease = pool.acquire(url)?
+    assert(pool.stats().reused == 1)
+    match lease.get("/bad path") {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+    lease.release()
+    let mut valid = pool.acquire(url)?
+    assert(pool.stats().reused == 2)
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer peer.close()
+    let data = Bytes.from_str("HTTP/1.1 xxx Invalid\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    match valid.get("/") {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+    valid.release()
+    assert_circuit_open(pool, url)
+    return Ok(void)
+}
+
+@test("only malformed peer responses trip the breaker on a reusable wire")
+fn local_validation() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(check_local_validation().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
