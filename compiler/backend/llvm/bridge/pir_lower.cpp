@@ -1245,13 +1245,9 @@ bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std
     auto use_cached = [&](uint32_t inst_local) {
         if (inst_local >= fctx.ssa_vals.size() || !fctx.ssa_vals[inst_local]) return false;
         const uint32_t type_id = fctx.ssa_types[inst_local];
-        if (type_id != CBPIR_NONE) {
-            std::string cache_err;
-            llvm::Type* expected = types_.get_type(type_id, cache_err);
-            if (!expected || expected != fctx.ssa_vals[inst_local]->getType()) return false;
-        }
-        out = {fctx.ssa_vals[inst_local], type_id, 0};
-        return true;
+        if (type_id != CBPIR_NONE) { std::string cache_err; llvm::Type* expected = types_.get_type(type_id, cache_err);
+            if (!expected || expected != fctx.ssa_vals[inst_local]->getType()) return false; }
+        out = {fctx.ssa_vals[inst_local], type_id, 0}; return true;
     };
     uint32_t inst_local = val_or_inst_id;
     if (val_or_inst_id < fctx.result_to_inst.size() && fctx.result_to_inst[val_or_inst_id] != CBPIR_NONE) {
