@@ -686,6 +686,11 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 } else {
                     linkage = llvm::GlobalValue::InternalLinkage;
                 }
+            } else if ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0u &&
+                       (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
+                                   CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN)) == 0u) {
+                // Only the defining package emits code for an imported inline body.
+                linkage = llvm::GlobalValue::AvailableExternallyLinkage;
             } else if ((f.flags & CBPIR_FN_WEAK_ODR) != 0u) {
                 if (!config_.has_shard && is_prunable_local(i)) {
                     linkage = llvm::GlobalValue::InternalLinkage;
