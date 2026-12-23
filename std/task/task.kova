@@ -354,6 +354,19 @@ pub struct TaskScope {
     guarded: bool,
 }
 
+// A non-owning scope capability can be copied into child closures. The
+// TaskScope owner still performs the single join and destruction.
+pub struct TaskScopeHandle {
+    handle: TaskScopeWord,
+}
+
+impl TaskScopeHandle {
+    @no_suspend
+    pub fn cancel(self) -> void {
+        unsafe { keel_vthread_scope_cancel(self.handle) }
+    }
+}
+
 impl TaskScope {
     // The manager must outlive this scope. Deadline.none() still inherits
     // the parent deadline. Use the earlier nonzero bound.
@@ -361,6 +374,10 @@ impl TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
+    }
+
+    pub fn handle(self) -> TaskScopeHandle {
+        return TaskScopeHandle { handle: self.handle }
     }
 
     @internal
@@ -600,16 +617,17 @@ impl LimitMgr {
         return max_concurrent
     }
 
-    pub fn inner(self) -> TaskMgr {
+    pub fn inner(move self) -> TaskMgr {
         return self.inner
     }
 
     fn retire(move self) -> void {
         let state = self.state.raw()
-        if unsafe { !keel_vthread_is_registered(self.inner.handle) } { return }
+        let manager = self.inner.handle
+        if unsafe { !keel_vthread_is_registered(manager) } { return }
         if !limit_retire(state) { return }
         self.inner.destroy()
-        if unsafe { keel_vthread_is_retired(self.inner.handle) } {
+        if unsafe { keel_vthread_is_retired(manager) } {
             while limit_users(state) != 0 {}
             __free_state(state)
             return
@@ -645,35 +663,44 @@ impl LimitMgr {
     }
 
     fn reserve_slot(self) -> Result[void, SpawnErr] {
-        if !limit_enter(self.state.raw()) { return Err(SpawnErr.Overloaded) }
-        let gate = self.lock()
-        let mut state = limit_state(self.state.raw())
-        if state.inflight >= state.max_concurrent {
-            state.rejected += 1
-            limit_store(self.state.raw(), state)
-            unsafe { keel_sync_resource_unlock(gate) }
-            limit_exit(self.state.raw())
-            return Err(SpawnErr.Overloaded)
-        }
-        state.inflight += 1
-        limit_store(self.state.raw(), state)
-        unsafe { keel_sync_resource_unlock(gate) }
+        if !limit_reserve_slot(self.state.raw()) { return Err(SpawnErr.Overloaded) }
         return Ok(void)
     }
 
     // reserve_slot holds the state lease while the scheduler publishes the
     // permit. Keep that lease through this update and the done callback.
     fn record_admission(self) -> void {
-        let gate = self.lock()
-        let mut state = limit_state(self.state.raw())
-        state.admitted += 1
-        limit_store(self.state.raw(), state)
-        unsafe { keel_sync_resource_unlock(gate) }
+        limit_record_admission(self.state.raw())
     }
 
     fn release_slot(self) -> void {
         limit_release_slot(self.state.raw())
     }
+}
+
+fn limit_reserve_slot(address: i64) -> bool {
+    if !limit_enter(address) { return false }
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    if state.inflight >= state.max_concurrent {
+        state.rejected += 1
+        limit_store(address, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        limit_exit(address)
+        return false
+    }
+    state.inflight += 1
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return true
+}
+
+fn limit_record_admission(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let mut state = limit_state(address)
+    state.admitted += 1
+    limit_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
 }
 
 fn limit_release_slot(address: i64) -> void {
@@ -692,39 +719,30 @@ fn limit_release_slot(address: i64) -> void {
 extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, alignment: i64, done: extern "C" fn(i64) -> void, ctx: i64) -> i64
 
 fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
-    if manager.reserve_slot().is_err() { return -1 }
-    limit_retain(manager.state.raw())
+    let state = manager.state.raw()
+    let inner = manager.inner.handle
+    if !limit_reserve_slot(state) { return -1 }
+    limit_retain(state)
     let done: extern "C" fn(i64) -> void = |address: i64| {
         limit_release_slot(address)
     }
     let permit = unsafe {
-        keel_vthread_spawn_prepare_notified(manager.inner.handle, size, alignment, done, manager.state.raw())
+        keel_vthread_spawn_prepare_notified(inner, size, alignment, done, state)
     }
     if permit <= 0 {
-        manager.release_slot()
-        limit_exit(manager.state.raw())
+        limit_release_slot(state)
         return permit
     }
-    manager.record_admission()
-    limit_exit(manager.state.raw())
+    limit_record_admission(state)
+    limit_exit(state)
     return permit
 }
 
 // Compatibility entry for compilers that still box plain closures.
 fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
-    manager.reserve_slot()?
-    limit_retain(manager.state.raw())
-    manager.inner.spawn(move || {
-        defer manager.release_slot()
-        unsafe { run(env) }
-    }) catch error {
-        manager.release_slot()
-        limit_exit(manager.state.raw())
-        return Err(error)
-    }
-    manager.record_admission()
-    limit_exit(manager.state.raw())
-    return Ok(void)
+    assert_msg(false, "limit closure spawning requires a direct call")
+    unsafe { run(env) }
+    return Err(SpawnErr.Other)
 }
 
 impl TaskManager for LimitMgr {
@@ -824,12 +842,13 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 // Zero workers is an empty batch. A negative count is invalid.
 @scoped(worker)
 @callback_sync(worker)
-pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
+pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScopeHandle) -> void) -> Result[void, SpawnErr] {
     if count < 0 { return Err(SpawnErr.Other) }
     if count == 0 { return Ok(void) }
     return with_task_scope[Result[void, SpawnErr]](mgr, Deadline.none(), |children| {
+        let child_handle = children.handle()
         for _ in 0..count {
-            children.spawn(move || { worker(children) }) catch error {
+            children.spawn(move || { worker(child_handle) }) catch error {
                 children.cancel()
                 // The original admission error takes precedence over cancellation.
                 let _ = children.join().is_ok()
@@ -944,7 +963,7 @@ fn par_output[T, E](storage: i64) -> Result[T, E] {
 @scoped(body)
 @callback_send(body)
 @callback_sync(body)
-fn par_execute[T: Send, E: Send](children: TaskScope, start: Completion, batch_address: i64,
+fn par_execute[T: Send, E: Send](children: TaskScopeHandle, start: Completion, batch_address: i64,
                                   storage: i64, index: i64, body: fn() -> Result[T, E]) {
     // No branch executes until the entire batch has been admitted.
     start.wait() catch { return }
@@ -1008,8 +1027,9 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     defer par_batch_destroy(batch)
     let start = par_start(batch)
     return with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        children.spawn(move || { par_execute[A, E](children, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
-        children.spawn(move || { par_execute[B, E](children, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
+        let child_handle = children.handle()
+        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
+        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
         return par_join(children, batch)
     })?
 }
@@ -1061,9 +1081,10 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     defer par_batch_destroy(batch)
     let start = par_start(batch)
     let winner = (with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        children.spawn(move || { par_execute[A, E](children, start, batch, a, 1, first) })?
-        children.spawn(move || { par_execute[B, E](children, start, batch, b, 2, second) })?
-        children.spawn(move || { par_execute[C, E](children, start, batch, c, 3, third) })?
+        let child_handle = children.handle()
+        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, 1, first) })?
+        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, 2, second) })?
+        children.spawn(move || { par_execute[C, E](child_handle, start, batch, c, 3, third) })?
         return par_join(children, batch)
     })?)?
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
