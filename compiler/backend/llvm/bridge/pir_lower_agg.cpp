@@ -29,7 +29,7 @@ using namespace keel::cbpir;
 llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
-    if (t->kind == CBPIR_TY_BOOL) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); if (t->kind == CBPIR_TY_CHAR) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u));
+    if (t->kind == CBPIR_TY_BOOL) { if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); } if (t->kind == CBPIR_TY_CHAR) return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u));
     if (t->kind == CBPIR_TY_ENUM) {
         if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u}); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), t->extra_len));
     }
@@ -56,7 +56,7 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
 llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
                            llvm::Value* value, std::string& err) {
     const auto* inner = types.raw_type(inner_id);
-    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy(8)) return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext()));
+    if (inner && inner->kind == CBPIR_TY_BOOL && value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 1u) return builder.CreateTrunc(value, llvm::Type::getInt1Ty(builder.getContext()));
     if (inner && inner->kind == CBPIR_TY_ENUM && value->getType()->isIntegerTy()) {
         auto* et = types.get_type(inner_id, err); if (!et) return nullptr;
         return builder.CreateInsertValue(llvm::Constant::getNullValue(et), value, {0u});

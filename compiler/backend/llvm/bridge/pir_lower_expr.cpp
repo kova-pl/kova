@@ -203,10 +203,8 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
         return true;
     }
     llvm::Type* src_ty = src.v->getType();
-    const bool src_uns = types_.is_unsigned(src.type_id);
-    const bool dst_uns = types_.is_unsigned(dst_tid);
-    const auto* src_t = types_.raw_type(src.type_id);
-    const auto* dst_t = types_.raw_type(dst_tid);
+    const auto* src_t = types_.raw_type(src.type_id); const auto* dst_t = types_.raw_type(dst_tid);
+    const bool src_uns = types_.is_unsigned(src.type_id) || (src_t && src_t->kind == CBPIR_TY_OPT && types_.is_niche_opt(src.type_id)); const bool dst_uns = types_.is_unsigned(dst_tid) || (dst_t && dst_t->kind == CBPIR_TY_OPT && types_.is_niche_opt(dst_tid));
 
     // Unicode scalar check for char casts (must run before the same-LLVM-type
     // shortcut because i32/u32 and char share LLVM i32).
