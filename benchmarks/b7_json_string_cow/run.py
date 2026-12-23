@@ -196,7 +196,22 @@ def provenance(args, compiler, archive, compact_archive, env):
             "rustc": value("rustc", "-vV", env=env),
             "clang": clang,
         },
-        "source_sha256": {path: sha256(SUITE / path) for path in ("run.py", *SOURCES.values())},
+        "source_sha256": {
+            path: sha256(SUITE / path)
+            for path in (
+                "run.py",
+                *SOURCES.values(),
+                *(
+                    (
+                        "rust/serde_json_specimen/main.rs",
+                        "rust/serde_json_specimen/Cargo.toml",
+                        "rust/serde_json_specimen/Cargo.lock",
+                    )
+                    if args.serde_json
+                    else ()
+                ),
+            )
+        },
         "load_average_start": list(os.getloadavg()),
     }
 

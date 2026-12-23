@@ -110,7 +110,7 @@ async function wasmRun(options) {
     numberOption(options, "warmup", 0),
   )
   if (options["stdout-only"] === "true") {
-    return encodeValue(samples[0].value)
+    return samples[0].value
   }
   return {
     mode: "wasm-run",
