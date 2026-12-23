@@ -3007,13 +3007,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
             let test_args = qbuild_test_program_args(plan)
             defer test_args.drop()
-            let result = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807).output() catch {
-                return qbuild_err("cannot capture test output")
+            let mut command = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807)
+            if !test_json {
+                command.stdout_inherit()
+                command.stderr_inherit()
+            }
+            let result = command.output() catch {
+                return qbuild_err("cannot run test program")
             }
             defer result.drop()
             let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
-            let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
-            let mut stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
+            let mut diagnostic = ""
             if replay != "" {
                 let matches = progress.matches
                 matches.push(unsafe { keel_read_file(ack) } == replay)
@@ -3023,18 +3027,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                         if matches.index_get(i) { matched = true; break }
                     }
                     if !matched {
-                        stderr = stderr + "kova: invalid --replay token or no matching test\n"
+                        diagnostic = "kova: invalid --replay token or no matching test\n"
                         if status == 0 { status = 1 }
                     }
                 }
             }
             if !test_json {
-                let _ = stage1_stdout(stdout)
-                let _ = stage1_stderr(stderr)
+                if diagnostic != "" { let _ = stage1_stderr(diagnostic) }
                 return status
             }
+            let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
+            let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
             println("{\"success\":" + (if status == 0 { "true" } else { "false" }) +
-                ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr) + "}}")
+                ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr + diagnostic) + "}}")
             return status
         }
         return host_run_inherited(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" })

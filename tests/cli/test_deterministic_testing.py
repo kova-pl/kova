@@ -20,9 +20,9 @@ class DeterministicTesting(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.source = Path(directory.name) / "example_test.kova"
 
-    def cli(self, *args):
+    def cli(self, *args, text=True):
         return subprocess.run(
-            [KOVA, *args], cwd=self.source.parent, text=True, capture_output=True,
+            [KOVA, *args], cwd=self.source.parent, text=text, capture_output=True,
             env={**os.environ, "KOVA_STD_DIR": str(ROOT / "std")}, timeout=300,
         )
 
@@ -129,6 +129,32 @@ fn plain() -> void {{
         self.assertIn("[replay] " + token, run.stderr)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("no matching test", run.stderr)
+
+    def test_replay_preserves_binary_output(self):
+        self.source.write_text("""
+import std.io.{stdout, stderr, write_all}
+import std.testing.snapshot.prop.{check_property, PropCtx}
+
+fn passes(ctx: PropCtx) -> bool { return true }
+
+@test("binary")
+fn binary() -> void {
+    let mut out = stdout()
+    let mut err = stderr()
+    let data: []u8 = [255, 0, 128]
+    write_all(mut out, data) catch { assert(false) return }
+    write_all(mut err, data) catch { assert(false) return }
+    let _ = check_property(1, 0, 0, passes) catch { assert(false) return }
+}
+""")
+        for seed in (1, 2):
+            with self.subTest(seed=seed):
+                token = f"prop-v1:{seed}:0:{seed}."
+                run = self.cli("test", self.source, "--replay", token, text=False)
+                self.assertIn(bytes([255, 0, 128]), run.stdout)
+                self.assertIn(bytes([255, 0, 128]), run.stderr)
+                self.assertEqual(run.returncode, 0 if seed == 1 else 1, run.stderr)
+                self.assertEqual(b"no matching test" in run.stderr, seed != 1)
 
     def test_replay_rejects_modes_that_skip_matching(self):
         self.source.write_text('@test("plain") fn plain() -> void {}\n')
