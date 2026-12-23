@@ -356,6 +356,24 @@ fn main() -> i64 {{
                 self.assertIn("fixed |", table)
                 self.assertEqual("REGRESSION" in table, status == 1)
 
+    def test_process_comparison_rejects_different_filters(self):
+        base = self.root / "process.json"
+        args = ("--runs=1", "--warmup=0")
+        self.bench(*args, "--filter=read", "--out", base)
+        report = json.loads(base.read_text())
+        self.assertEqual(report["benchmarks"][0]["unit"], "process_ns")
+        self.assertEqual(report.pop("filter"), "read")
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--filter=write", "--compare", base],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("incompatible process timing comparison: filter mismatch", result.stderr)
+
+        # Legacy reports did not record the filter.
+        base.write_text(json.dumps(report))
+        self.bench(*args, "--filter=write", "--compare", base)
+
     def test_process_comparison_rejects_different_instrumentation(self):
         base = self.root / "process.json"
         args = ("--runs=1", "--warmup=0")

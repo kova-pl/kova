@@ -392,6 +392,7 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
     json.begin_object()
     json.field_str("schema", "kova.bench.v1")
     json.field_str("target", opts.target)
+    json.field_str("filter", opts.filter)
     json.field_bool("instrumented", bench_instrumented(opts))
     json.field_str("instrumentation_mode", bench_instrumentation_mode(opts))
     let sha = bench_git()
@@ -478,7 +479,7 @@ fn bench_check_output(opts: BenchOptions) -> Result[void, String] {
 fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[bool, String] {
     let base = DomainVec[BenchBase].new()
     defer base.drop()
-    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None }
+    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None, has_filter: false, filter: "" }
     if opts.baseline != "" {
         bench_check_output(opts)?
         instrumentation = bench_read_base(opts.baseline, base)?
@@ -544,12 +545,12 @@ struct BenchBase {
 }
 
 struct BenchInstrumentation {
-    enabled: Option[bool], mode: Option[String],
+    enabled: Option[bool], mode: Option[String], has_filter: bool, filter: String,
 }
 
 fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[BenchInstrumentation, String] {
     let text = unsafe { keel_read_file(path) }
-    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None }
+    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None, has_filter: false, filter: "" }
     let valid = bench_parse_base(text, base, mut instrumentation) catch { false }
     if !valid { return Err("cannot read or invalid baseline " + path) }
     let mut seen = DomainSet[String].create()
@@ -566,6 +567,12 @@ fn bench_parse_base(text: String, base: DomainVec[BenchBase], mut instrumentatio
     cursor.expect_object_start()?
     let mut found = false
     while let Some(field) = cursor.next_object_field()? {
+        if field == "filter" {
+            if instrumentation.has_filter { return Ok(false) }
+            instrumentation.filter = cursor.read_string()?
+            instrumentation.has_filter = true
+            continue
+        }
         if field == "instrumentation_mode" {
             if let Some(_) = instrumentation.mode { return Ok(false) }
             instrumentation.mode = Some(cursor.read_string()?)
@@ -625,6 +632,9 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase],
                 return Err("incompatible measurement units for " + row.name)
             }
             if row.unit == "process_ns" {
+                if instrumentation.has_filter && instrumentation.filter != opts.filter {
+                    return Err("incompatible process timing comparison: filter mismatch")
+                }
                 if let Some(mode) = instrumentation.mode {
                     if mode != bench_instrumentation_mode(opts) {
                         return Err("incompatible process timing comparison: instrumentation_mode mismatch")
