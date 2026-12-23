@@ -521,6 +521,105 @@ fn meta_error(hir: TypedHir, st: FnCheckState, span: AstSpan, msg: String) -> (E
     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
 }
 
+fn meta_param(arena: AstArena, closure: AstNode, i: u32) -> String {
+    let param = arena.node(arena.extra_at(arena.extra_at(closure.data0) + i))
+    return arena.str_at(param.data0)
+}
+
+fn meta_variant_index(arena: AstArena, ctx: HirResolveContext, st: FnCheckState, arg: u32, owner: TypeId) -> i64 {
+    let node = arena.node(arg)
+    if node.kind == AST_EXPR_COMPTIME || node.kind == AST_EXPR_GROUP {
+        return meta_variant_index(arena, ctx, st, node.data0, owner)
+    }
+    if let Some(d) = meta_descriptor(arena, st, arg) {
+        if d.owner == owner && d.type_id == owner && d.operation != "payload" { return hir_i64(d.index) }
+        return -1
+    }
+    if node.kind == AST_EXPR_FIELD && arena.str_at(node.data1) == "index" {
+        if let Some(d) = meta_descriptor(arena, st, node.data0) { return hir_i64(d.index) }
+    }
+    if node.kind == AST_EXPR_IDENT {
+        let mut i = st.descriptors.len()
+        while i > 0 {
+            i -= 1
+            let d = st.descriptors.index_get(i)
+            if d.index_name == arena.str_at(node.data0) { return hir_i64(d.index) }
+        }
+    }
+    let n = hir_eval_const_int_checked(arena, ctx, arg)
+    if n.status == HIR_CONST_EVAL_OK && !n.is_unsigned_hi { return n.value }
+    return -1
+}
+
+fn check_meta_construct(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
+                        ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, owner: TypeId,
+                        variant: bool) -> (ExprId, FnCheckState) {
+    let row = hir.pool.type_row(owner)
+    let argc: u32 = if variant { 2 } else { 1 }
+    let kind = if variant { HIR_TY_ENUM } else { HIR_TY_STRUCT }
+    if node.data2 != argc || row.kind != kind || row.def_id == HIR_NONE {
+        return meta_error(hir, st, node.span, "invalid target type or arguments for meta constructor")
+    }
+    let closure = arena.node(meta_arg(arena, node, argc - 1))
+    if closure.kind != AST_EXPR_CLOSURE || arena.extra_at(closure.data0 + 1) != 1 {
+        return meta_error(hir, st, closure.span, "expected a single descriptor parameter")
+    }
+    let name = meta_param(arena, closure, 0)
+    let body = arena.extra_at(closure.data0 + 3)
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    let mut count = td.field_len
+    let mut sym = HIR_NONE
+    let mut start = td.field_start
+    if variant {
+        let idx = meta_variant_index(arena, ctx, st, meta_arg(arena, node, 0), owner)
+        if idx < 0 || idx >= hir_i64(td.variant_len) {
+            return meta_error(hir, st, node.span, "expected a variant descriptor or in-range comptime index")
+        }
+        let v = hir.variants.index_get(hir_i64(td.variant_start) + idx)
+        sym = v.name_sym
+        start = v.payload_start
+        count = v.payload_len
+    }
+    let args = DomainVec[u32].new()
+    let values = DomainVec[u32].new()
+    defer args.destroy()
+    defer values.destroy()
+    for j in 0..hir_i64(row.extra_len) { args.push(hir.pool.extra_at(row.extra_start + hir_u32(j))) }
+    for j in 0..hir_i64(count) {
+        let mut ty = HIR_NONE
+        let mut member = ""
+        let mut public = true
+        let mut has_default = false
+        if variant {
+            ty = hir.extra_u32.index_get(hir_i64(start) + j)
+        } else {
+            let f = hir.fields.index_get(hir_i64(start) + j)
+            ty = f.type_id
+            member = hir.pool.sym_text(f.name_sym)
+            public = f.is_pub
+            has_default = f.has_default
+        }
+        ty = hir_subst_type_list(hir, ty, args)
+        let (old_ty, old_elem) = st.push_meta(hir, MetaBinding {
+            owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: if variant { "payload" } else { "fields" },
+            name: name, index_name: "", index: hir_u32(j), member: member, type_id: ty, arity: 0,
+            is_pub: public, has_default: has_default })
+        // Check inline so try expressions propagate through the enclosing function.
+        let (value, next) = check_expr(arena, stream, hir, ctx, st, body, ty)
+        st = next
+        st.pop_meta(name, old_ty, old_elem)
+        if !hir.pool.types_compatible(ty, hir.exprs.index_get(hir_i64(value)).type_id) {
+            hir.diags.error("E0202", closure.span, "meta constructor value type mismatch at index " + i64_text(j))
+        }
+        values.push(value)
+    }
+    if variant {
+        let payload = if count == 1 { values.index_get(0) } else if count == 0 { 0 } else { hir.push_extra_vec(values) }
+        return (hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, owner, node.span, sym, payload, count, 0), st)
+    }
+    return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, owner, node.span, row.def_id, hir.push_extra_vec(values), count, 0), st)
+}
+
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, st_in: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     let mut st = st_in
@@ -1482,6 +1581,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if op == "construct_struct" || op == "construct_variant" {
+            return check_meta_construct(arena, stream_opt, hir, ctx, st, node, tid, op == "construct_variant")
+        }
         if op == "field_get" {
             if node.data2 == 2 {
                 if let Some(d) = meta_descriptor(arena, st, meta_arg(arena, node, 1)) {
