@@ -1,3 +1,4 @@
+# verify_cmd: ctest --test-dir build -R kova_m24_combined_e2e_mem --output-on-failure && KOVA_BIN="${KOVA_BIN:-./build/kova}" python3 -B -m unittest tests.cli.test_m24_derives.M24DeriveTests.test_derive_json_unique_from_json_forwards_owned_result && git diff --check
 """M24 Track E2 tests: native @derive(Json), @derive(Error), @derive(SqlRow), and kova_hir_derive."""
 
 import json
