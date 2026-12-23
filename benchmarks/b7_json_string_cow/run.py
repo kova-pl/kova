@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B -m unittest benchmarks.b7_json_string_cow.test_run && git diff --check
 """Run the B7 JSON and copy-on-write benchmark on macOS arm64."""
 
 import argparse
@@ -32,6 +33,7 @@ LABELS = {
     "go": "Go",
     "rust-release": "Rust release",
     "c": "Apple Clang -O3",
+    "rust-serde-json": "Rust serde_json",
 }
 PHASES = ("unique_inplace", "shared_read", "fork_write")
 WORKLOADS = ("json", *PHASES)
@@ -77,6 +79,7 @@ def parse_args(argv=None):
     parser.add_argument("--rounds", type=positive_int, default=3, help="measured rounds (default 3)")
     parser.add_argument("--smoke", action="store_true", help="smaller inputs and one measured round")
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing report pair")
+    parser.add_argument("--serde-json", action="store_true", help="include the Rust serde_json rival specimen")
     parser.add_argument("--out-dir", type=Path, default=SUITE, help="report directory")
     args = parser.parse_args(argv)
     if args.smoke:
@@ -272,9 +275,12 @@ def cow_reference(count):
     return {phase: {"checksum": checksum} for phase, checksum in zip(PHASES, (unique, shared, fork))}
 
 
-def build(compiler, archive, work, env):
-    binaries = {profile: work / profile for profile in SOURCES}
-    for profile, source in SOURCES.items():
+def build(compiler, archive, work, env, include_serde_json=False):
+    sources = dict(SOURCES)
+    if include_serde_json:
+        sources["rust-serde-json"] = "rust/serde_json_specimen/main.rs"
+    binaries = {profile: work / profile for profile in sources}
+    for profile, source in sources.items():
         source = SUITE / source
         binary = binaries[profile]
         if profile == "kova-o3":
@@ -285,6 +291,14 @@ def build(compiler, archive, work, env):
         elif profile == "rust-release":
             args = ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "debug-assertions=no",
                     "-o", binary, source]
+        elif profile == "rust-serde-json":
+            command(["cargo", "build", "--release", "--offline", "--manifest-path",
+                     SUITE / "rust/serde_json_specimen/Cargo.toml"], cwd=SUITE, env=env, timeout=300)
+            built = SUITE / "rust/serde_json_specimen/target/release/b7-serde-json"
+            require(built.is_file(), f"cargo did not produce {built}")
+            binary.write_bytes(built.read_bytes())
+            binary.chmod(0o755)
+            continue
         else:
             args = ["clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", "-o", binary, source]
         command(args, env=env, timeout=300)
@@ -477,7 +491,7 @@ def run(args):
         meta["fixture_sha256"] = sha256(fixture)
         checksums = {"json": json_reference(records), **cow_reference(operations)}
         print("Building Kova, Go, Rust, and C benchmarks", flush=True)
-        binaries = build(compiler, archive, work, env)
+        binaries = build(compiler, archive, work, env, args.serde_json)
         profiles = tuple(binaries)
         metrics = {}
         for workload in WORKLOADS:

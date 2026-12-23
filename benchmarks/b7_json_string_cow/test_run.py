@@ -52,6 +52,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.out_dir, run.SUITE)
         self.assertFalse(args.smoke)
         self.assertFalse(args.verify_sync)
+        self.assertFalse(args.serde_json)
 
     def test_explicit_options_and_smoke_override(self):
         args = run.parse_args(["--kova", "/tmp/kova", "--out-dir", "out", "--rounds", "5"])
