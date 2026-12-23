@@ -2910,21 +2910,33 @@ fn qbuild_package_rts(db: QueryDb, pid: u32, cache_dir: String) -> Result[RtsSid
     let stem = cache_pkg_stem(pkg_name, input_digest)
     let he = db.pkg_hirs.index_get(qdb_i64(pid))
     if !he.has_hir {
-        let cached = load_package_rts(cache_dir, stem, pkg_name) ?? {
-            return Err("missing or invalid cached RTS analysis for " + pkg_name)
+        if let Some(cached) = load_package_rts(cache_dir, stem, pkg_name) {
+            return Ok(cached)
         }
-        return Ok(cached)
+        // Ordinary builds can populate the package cache without RTS sidecars.
+        // Recover test symbols and taint without invalidating the CBPIR needed for linking.
+        let hir = db.lower_pkg_hir_for_analysis(pid)
+        defer hir.destroy()
+        if hir.error_count() != 0 {
+            return Err("failed to lower TypedHir for RTS analysis of " + pkg_name)
+        }
+        return qbuild_analyze_package_rts(db, pid, cache_dir, stem, hir)
     }
+    return qbuild_analyze_package_rts(db, pid, cache_dir, stem, he.hir)
+}
+
+fn qbuild_analyze_package_rts(db: QueryDb, pid: u32, cache_dir: String, stem: String, hir: TypedHir) -> Result[RtsSidecarV1, String] {
+    let pkg_name = db.pkgs.index_get(qdb_i64(pid)).pkg_name
     let mut hashes = DomainVec[RtsBodyHash].new()
     defer hashes.destroy()
     let body_hashes = db.pkg_body_hashes.index_get(qdb_i64(pid))
     for body in body_hashes.items {
         hashes.push(RtsBodyHash {
-            symbol: he.hir.module.pkg_name + "::" + body.fn_name,
+            symbol: hir.module.pkg_name + "::" + body.fn_name,
             digest: body.digest,
         })
     }
-    let analyzed = rts_analyze_hir_with_body_hashes(he.hir, hashes) catch {
+    let analyzed = rts_analyze_hir_with_body_hashes(hir, hashes) catch {
         return Err("failed to analyze TypedHir for RTS graph")
     }
     analyzed.symbols.symbols.destroy()
