@@ -344,22 +344,18 @@ fn bench_pmu_complete(value: String) -> Result[bool, JsonDecodeErr] {
     return Ok(status == "unavailable" || (status == "ok" && has_instructions))
 }
 
-fn bench_native_alloc_complete(value: String) -> Result[bool, JsonDecodeErr] {
+fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, JsonDecodeErr] {
     let cursor = JsonCursor.new(value)
     cursor.expect_object_start()?
     let mut calls = false
     let mut bytes = false
     while let Some(key) = cursor.next_object_field()? {
-        if starts_with(key, "native_") {
-            let count = parse_i64(cursor.read_raw_value()?) ?? { return Ok(false) }
-            if count < 0 { return Ok(false) }
-            if key == "native_alloc_calls" { calls = true }
-            if key == "native_alloc_bytes" { bytes = true }
-        } else {
-            cursor.skip_value()?
-        }
+        let count = parse_i64(cursor.read_raw_value()?) ?? { return Ok(false) }
+        if count < 0 && !ends_with(key, "_final") { return Ok(false) }
+        if key == "native_alloc_calls" { calls = true }
+        if key == "native_alloc_bytes" { bytes = true }
     }
-    return Ok(calls && bytes)
+    return Ok(!native_alloc || (calls && bytes))
 }
 
 fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bool) -> Result[bool, JsonDecodeErr] {
@@ -370,8 +366,8 @@ fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bo
     while let Some(key) = cursor.next_object_field()? {
         let value = cursor.read_raw_value()?
         if key == "logical_counters" {
-            logical = starts_with(value, "{")
-            if logical && native_alloc { logical = bench_native_alloc_complete(value)? }
+            if !starts_with(value, "{") || !bench_logical_complete(value, native_alloc)? { return Ok(false) }
+            logical = true
         }
         if require_pmu && key == "pmu" { pmu = bench_pmu_complete(value)? }
     }
