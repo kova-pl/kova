@@ -14,7 +14,7 @@ import stage1.direct_aarch64.arm64_isa.{
 }
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, is_pool_fp, is_pool_gp}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED, CBPIR_IF_NUW, CBPIR_IF_NSW,
+    CBPIR_CONST_UNDEF, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED, CBPIR_IF_NUW, CBPIR_IF_NSW,
     CBPIR_FLAG_NO_OVERFLOW,
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_SUB, CBPIR_INTOP_CHECKED_MUL,
     CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_SATURATING_MUL,
@@ -983,6 +983,9 @@ pub fn emit_const_op(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
                      ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let c = cur.const_row(ins.op0)?
     let tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { c.type_id }
+    if (ins.flags & CBPIR_IF_AUX_A) != 0 && c.len_or_hi == CBPIR_CONST_UNDEF {
+        return Err(DirectError.Fallback("undef const"))
+    }
     if cur.is_text(tid) {
         let text = cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))?
         let slot = emit_keel_text_const_slot(fctx, unit, text)?
@@ -990,13 +993,16 @@ pub fn emit_const_op(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
     }
     let tl = cur.type_layout(tid)?
     if tl.is_void { return Ok(EvalVal { op: Operand.Void, type_id: tid }) }
-    if tl.is_float {
-        return Ok(EvalVal { op: Operand.FImm(c.bits_or_off, tl.size == 8), type_id: tid })
-    }
     if cur.is_ptr_like(tid) && c.len_or_hi > 0 &&
         builtin.bitcast[i64](c.bits_or_off) + a64_u32_i64(c.len_or_hi) <= cur.strtab_len {
         let text = cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))?
         return Ok(EvalVal { op: Operand.GlobalSym(unit.intern_cstr(text)?), type_id: tid })
+    }
+    if c.len_or_hi == CBPIR_CONST_UNDEF {
+        return Err(DirectError.Fallback("undef const"))
+    }
+    if tl.is_float {
+        return Ok(EvalVal { op: Operand.FImm(c.bits_or_off, tl.size == 8), type_id: tid })
     }
     let op = Operand.Imm(builtin.bitcast[i64](c.bits_or_off), a64_i64_u32(tl.size), tl.is_signed)
     return Ok(EvalVal { op: op, type_id: tid })

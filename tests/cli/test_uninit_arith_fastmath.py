@@ -1,0 +1,584 @@
+"""Pillar 4 CLI/LLVM IR coverage for MaybeUninit, WriteBuf, std.math arith, and @fast_math."""
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+
+def extract_llvm_fn(ir: str, name_fragment: str) -> str:
+    pattern = re.compile(
+        rf"^define\b[^\n]*@[^\s(]*{re.escape(name_fragment)}[^\s(]*\([^\n]*\n.*?\n\}}",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(ir)
+    if match is None:
+        raise AssertionError(f"LLVM function matching {name_fragment!r} not found in IR")
+    return match.group(0)
+
+
+class UninitArithFastMathTests(unittest.TestCase):
+    def run_kova(self, work, *args, status=0):
+        result = subprocess.run(
+            [str(KOVA), *map(str, args)],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if status is not None:
+            self.assertEqual(
+                result.returncode,
+                status,
+                f"command failed ({result.returncode})\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+            )
+        return result
+
+    def test_maybe_uninit_emits_zero_memset(self):
+        source = r'''
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit, uninit_array, write, assume_init, slice_assume_init}
+import std.io.{WriteBuf}
+
+fn make_uninit_slot(v: u64) -> u64 {
+    let mut slot = uninit[u64]()
+    let _ = write[u64](mut slot, v)
+    return assume_init[u64](slot)
+}
+
+fn make_uninit_array(v: u8) -> u8 {
+    let mut buf = uninit_array[u8, 1024]()
+    let _ = buf[0].write(v)
+    return unsafe { buf[0].assume_init() }
+}
+
+fn make_repeat_array(v: u8) -> u8 {
+    let mut buf: [1024]MaybeUninit[u8] = [uninit[u8](); 1024]
+    let _ = buf[7].write(v)
+    return unsafe { buf[7].assume_init() }
+}
+
+fn use_write_buf_uninit(b: u8) -> u8 {
+    let mut buf = uninit_array[u8, 2048]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 2048](mut buf))
+    let _ = wb.put_byte(b)
+    return wb.filled()[0]
+}
+
+fn main() -> i64 {
+    assert(make_uninit_slot(7) == 7)
+    assert(make_uninit_array(9) == 9)
+    assert(make_repeat_array(11) == 11)
+    assert(use_write_buf_uninit(13) == 13)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-uninit-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            for opt in ("--opt=0", "--opt=2"):
+                with self.subTest(opt=opt):
+                    ir = self.run_kova(work, "check", opt, "--emit-llvm", entry).stdout
+                    for fn_name in (
+                        "make_uninit_slot",
+                        "make_uninit_array",
+                        "make_repeat_array",
+                        "use_write_buf_uninit",
+                    ):
+                        fn_ir = extract_llvm_fn(ir, fn_name)
+                        self.assertNotIn("llvm.memset", fn_ir, f"unexpected memset in {fn_name} ({opt}):\n{fn_ir}")
+                        self.assertNotIn("@memset", fn_ir, f"unexpected @memset in {fn_name} ({opt}):\n{fn_ir}")
+
+    def test_maybe_uninit_assume_init_requires_unsafe(self):
+        source = r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write(5)
+    return slot.assume_init()
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-uninit-unsafe-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            result = self.run_kova(work, "check", entry, status=None)
+            self.assertNotEqual(result.returncode, 0, "assume_init outside unsafe should be rejected")
+            combined = result.stdout + result.stderr
+            self.assertIn("E0224", combined)
+
+    def test_maybe_uninit_assume_init_unsafe_boundaries(self):
+        # assume_init inside unsafe(mem) is allowed
+        mem_source = r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write(5)
+    let v = unsafe(mem) { slot.assume_init() }
+    assert(v == 5)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-uninit-unsafe-mem-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(mem_source, encoding="utf-8")
+            self.run_kova(work, "check", entry, status=0)
+
+        # assume_init inside unsafe(ffi) or inside a closure within unsafe is rejected with E0224
+        rejected_cases = {
+            "unsafe_ffi": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write(5)
+    return unsafe(ffi) { slot.assume_init() }
+}
+''',
+            "closure_in_unsafe": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    return unsafe {
+        let f = || -> i64 {
+            let mut slot = uninit[i64]()
+            let _ = slot.write(5)
+            return slot.assume_init()
+        }
+        f()
+    }
+}
+''',
+        }
+        for name, source in rejected_cases.items():
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(prefix=f"kova-p4-uninit-{name}-") as directory:
+                    work = Path(directory)
+                    entry = work / "main.kova"
+                    entry.write_text(source, encoding="utf-8")
+                    result = self.run_kova(work, "check", entry, status=None)
+                    self.assertNotEqual(result.returncode, 0, f"{name} should be rejected")
+                    combined = result.stdout + result.stderr
+                    self.assertIn("E0224", combined, f"expected E0224 for {name}:\n{combined}")
+
+    def test_maybe_uninit_immutable_mutating_methods_rejected(self):
+        cases = {
+            "immutable_write": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let slot = uninit[i64]()
+    let _ = slot.write(42)
+    return 0
+}
+''',
+            "immutable_as_mut_ptr": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let slot = uninit[i64]()
+    let _ = slot.as_mut_ptr()
+    return 0
+}
+''',
+            "temporary_write": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let _ = uninit[i64]().write(42)
+    return 0
+}
+''',
+            "temporary_as_mut_ptr": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let _ = uninit[i64]().as_mut_ptr()
+    return 0
+}
+''',
+        }
+        for name, source in cases.items():
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(prefix=f"kova-p4-uninit-mut-{name}-") as directory:
+                    work = Path(directory)
+                    entry = work / "main.kova"
+                    entry.write_text(source, encoding="utf-8")
+                    result = self.run_kova(work, "check", entry, status=None)
+                    self.assertNotEqual(result.returncode, 0, f"{name} should be rejected")
+                    combined = result.stdout + result.stderr
+                    self.assertIn("E0203", combined, f"expected E0203 for {name}:\n{combined}")
+
+    def test_maybe_uninit_wrong_arity_rejected(self):
+        cases = {
+            "as_ptr_extra": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.as_ptr(1)
+    return 0
+}
+''',
+            "as_mut_ptr_extra": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.as_mut_ptr(1)
+    return 0
+}
+''',
+            "write_missing": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write()
+    return 0
+}
+''',
+            "write_extra": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write(1, 2)
+    return 0
+}
+''',
+            "assume_init_extra": r'''
+import std.mem.maybe_uninit.{uninit}
+
+fn main() -> i64 {
+    let mut slot = uninit[i64]()
+    let _ = slot.write(5)
+    let _ = unsafe { slot.assume_init(1) }
+    return 0
+}
+''',
+        }
+        for name, source in cases.items():
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(prefix=f"kova-p4-uninit-arity-{name}-") as directory:
+                    work = Path(directory)
+                    entry = work / "main.kova"
+                    entry.write_text(source, encoding="utf-8")
+                    result = self.run_kova(work, "check", entry, status=None)
+                    self.assertNotEqual(result.returncode, 0, f"{name} should be rejected")
+                    combined = result.stdout + result.stderr
+                    self.assertIn("E0202", combined, f"expected E0202 for {name}:\n{combined}")
+
+    def test_write_buf_oob_advance_and_set_init_trap(self):
+        cases = {
+            "advance_oob": (
+                r'''
+import std.io.{WriteBuf}
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
+
+fn main() -> i64 {
+    let mut raw = uninit_array[u8, 4]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
+    wb.advance(5)
+    return 0
+}
+''',
+                "WriteBuf.advance exceeds remaining capacity",
+            ),
+            "set_init_oob": (
+                r'''
+import std.io.{WriteBuf}
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
+
+fn main() -> i64 {
+    let mut raw = uninit_array[u8, 4]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
+    wb.set_init(5)
+    return 0
+}
+''',
+                "WriteBuf.set_init exceeds capacity",
+            ),
+            "zero_cap_advance_oob": (
+                r'''
+import std.io.{WriteBuf}
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
+
+fn main() -> i64 {
+    let mut raw = uninit_array[u8, 1]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 1](mut raw)[0..0])
+    wb.advance(1)
+    return 0
+}
+''',
+                "WriteBuf.advance exceeds remaining capacity",
+            ),
+            "zero_cap_set_init_oob": (
+                r'''
+import std.io.{WriteBuf}
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
+
+fn main() -> i64 {
+    let mut raw = uninit_array[u8, 1]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 1](mut raw)[0..0])
+    wb.set_init(1)
+    return 0
+}
+''',
+                "WriteBuf.set_init exceeds capacity",
+            ),
+        }
+        for name, (source, expected_msg) in cases.items():
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory(prefix=f"kova-p4-wb-{name}-") as directory:
+                    work = Path(directory)
+                    entry = work / "main.kova"
+                    entry.write_text(source, encoding="utf-8")
+                    result = self.run_kova(work, "run", entry, status=None)
+                    self.assertNotEqual(result.returncode, 0, f"{name} should trap at runtime")
+                    combined = result.stdout + result.stderr
+                    self.assertIn(expected_msg, combined, f"expected {expected_msg!r} for {name}:\n{combined}")
+
+    def test_arith_llvm_intrinsics_and_no_nsw_nuw_for_wrapping(self):
+        source = r'''
+import std.math.{
+    wrapping_add,
+    wrapping_sub,
+    wrapping_mul,
+    saturating_add,
+    saturating_sub,
+    checked_add,
+    checked_sub,
+    checked_mul,
+}
+
+fn wrap_u32(a: u32, b: u32) -> u32 {
+    let s = wrapping_add[u32](a, b)
+    let d = wrapping_sub[u32](s, b)
+    return wrapping_mul[u32](d, a)
+}
+
+fn wrap_i64(a: i64, b: i64) -> i64 {
+    let s = wrapping_add[i64](a, b)
+    let d = wrapping_sub[i64](s, b)
+    return wrapping_mul[i64](d, a)
+}
+
+fn sat_u32(a: u32, b: u32) -> u32 {
+    return saturating_sub[u32](saturating_add[u32](a, b), b)
+}
+
+fn sat_i64(a: i64, b: i64) -> i64 {
+    return saturating_sub[i64](saturating_add[i64](a, b), b)
+}
+
+fn chk_u32(a: u32, b: u32) -> u32 {
+    let x = checked_add[u32](a, b) ?? 0
+    let y = checked_sub[u32](x, b) ?? 0
+    return checked_mul[u32](y, a) ?? 0
+}
+
+fn chk_i64(a: i64, b: i64) -> i64 {
+    let x = checked_add[i64](a, b) ?? 0
+    let y = checked_sub[i64](x, b) ?? 0
+    return checked_mul[i64](y, a) ?? 0
+}
+
+fn main() -> i64 {
+    assert(wrap_u32(4294967295, 1) == 0)
+    assert(wrap_i64(9223372036854775807, 1) != 0)
+    assert(sat_u32(4294967295, 10) == 4294967285)
+    assert(sat_i64(9223372036854775807, 10) == 9223372036854775797)
+    assert(chk_u32(10, 5) == 100)
+    assert(chk_i64(10, 5) == 100)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-arith-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
+
+            # Saturating intrinsics
+            self.assertIn("llvm.uadd.sat.i32", ir)
+            self.assertIn("llvm.usub.sat.i32", ir)
+            self.assertIn("llvm.sadd.sat.i64", ir)
+            self.assertIn("llvm.ssub.sat.i64", ir)
+
+            # Checked overflow intrinsics
+            self.assertIn("llvm.uadd.with.overflow.i32", ir)
+            self.assertIn("llvm.usub.with.overflow.i32", ir)
+            self.assertIn("llvm.umul.with.overflow.i32", ir)
+            self.assertIn("llvm.sadd.with.overflow.i64", ir)
+            self.assertIn("llvm.ssub.with.overflow.i64", ir)
+            self.assertIn("llvm.smul.with.overflow.i64", ir)
+
+            # Wrapping arithmetic must lower without nsw/nuw flags
+            for op_name, llvm_op in (
+                ("wrapping_add", "add"),
+                ("wrapping_sub", "sub"),
+                ("wrapping_mul", "mul"),
+            ):
+                fn_ir = extract_llvm_fn(ir, op_name)
+                self.assertRegex(fn_ir, rf"\b{llvm_op}\s+i(32|64)\b", f"missing plain {llvm_op} in {op_name}:\n{fn_ir}")
+                self.assertNotIn(f"{llvm_op} nsw", fn_ir, f"unexpected nsw on {op_name}:\n{fn_ir}")
+                self.assertNotIn(f"{llvm_op} nuw", fn_ir, f"unexpected nuw on {op_name}:\n{fn_ir}")
+
+    def test_fast_math_reassoc_contract_scoped_strictly_to_annotated_fn(self):
+        source = r'''
+fn strict_before(a: f64, b: f64, c: f64) -> f64 {
+    return a * b + c
+}
+
+@fast_math
+fn fast_kernel(a: f64, b: f64, c: f64) -> f64 {
+    return a * b + c
+}
+
+fn strict_after(a: f64, b: f64, c: f64) -> f64 {
+    return a * b + c
+}
+
+fn main() -> i64 {
+    let x = strict_before(2.0, 3.0, 4.0)
+    let y = fast_kernel(2.0, 3.0, 4.0)
+    let z = strict_after(2.0, 3.0, 4.0)
+    assert(x == 10.0 && y == 10.0 && z == 10.0)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-fastmath-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
+
+            fast_ir = extract_llvm_fn(ir, "fast_kernel")
+            self.assertIn("fmul reassoc contract", fast_ir)
+            self.assertIn("fadd reassoc contract", fast_ir)
+
+            before_ir = extract_llvm_fn(ir, "strict_before")
+            self.assertIn("fmul double", before_ir)
+            self.assertIn("fadd double", before_ir)
+            self.assertNotIn("reassoc", before_ir)
+            self.assertNotIn("contract", before_ir)
+
+            after_ir = extract_llvm_fn(ir, "strict_after")
+            self.assertIn("fmul double", after_ir)
+            self.assertIn("fadd double", after_ir)
+            self.assertNotIn("reassoc", after_ir)
+            self.assertNotIn("contract", after_ir)
+
+    def test_fast_math_impl_methods_and_fsub_fdiv_f32(self):
+        source = r'''
+struct VecMath {
+    bias: f32,
+}
+
+impl VecMath {
+    @fast_math
+    fn fast_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
+        return (a * b - c) / (self.bias + 1.0)
+    }
+
+    fn strict_mix_f32(self, a: f32, b: f32, c: f32) -> f32 {
+        return (a * b - c) / (self.bias + 1.0)
+    }
+}
+
+@fast_math
+fn fast_sub_div_f64(a: f64, b: f64, c: f64) -> f64 {
+    return (a - b) / c
+}
+
+fn strict_sub_div_f64(a: f64, b: f64, c: f64) -> f64 {
+    return (a - b) / c
+}
+
+fn main() -> i64 {
+    let vm = VecMath { bias: 1.0 }
+    let r1 = vm.fast_mix_f32(3.0, 4.0, 2.0)
+    let r2 = vm.strict_mix_f32(3.0, 4.0, 2.0)
+    let d1 = fast_sub_div_f64(10.0, 4.0, 2.0)
+    let d2 = strict_sub_div_f64(10.0, 4.0, 2.0)
+    assert(r1 > 4.99 && r1 < 5.01)
+    assert(r2 > 4.99 && r2 < 5.01)
+    assert(d1 == 3.0 && d2 == 3.0)
+    return 0
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="kova-p4-fastmath-impl-") as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            entry.write_text(source, encoding="utf-8")
+            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
+
+            fast_f32_ir = extract_llvm_fn(ir, "fast_mix_f32")
+            self.assertIn("fmul reassoc contract float", fast_f32_ir)
+            self.assertIn("fsub reassoc contract float", fast_f32_ir)
+            self.assertIn("fadd reassoc contract float", fast_f32_ir)
+            self.assertIn("fdiv reassoc contract float", fast_f32_ir)
+
+            strict_f32_ir = extract_llvm_fn(ir, "strict_mix_f32")
+            self.assertIn("fmul float", strict_f32_ir)
+            self.assertIn("fsub float", strict_f32_ir)
+            self.assertIn("fadd float", strict_f32_ir)
+            self.assertIn("fdiv float", strict_f32_ir)
+            self.assertNotIn("reassoc", strict_f32_ir)
+            self.assertNotIn("contract", strict_f32_ir)
+
+            fast_f64_ir = extract_llvm_fn(ir, "fast_sub_div_f64")
+            self.assertIn("fsub reassoc contract double", fast_f64_ir)
+            self.assertIn("fdiv reassoc contract double", fast_f64_ir)
+
+            strict_f64_ir = extract_llvm_fn(ir, "strict_sub_div_f64")
+            self.assertIn("fsub double", strict_f64_ir)
+            self.assertIn("fdiv double", strict_f64_ir)
+            self.assertNotIn("reassoc", strict_f64_ir)
+            self.assertNotIn("contract", strict_f64_ir)
+
+    def test_fast_math_rejected_on_non_function_items(self):
+        cases = {
+            "package": "@fast_math\npackage bad_pkg\nfn main() -> i64 { return 0 }\n",
+            "struct": "@fast_math\nstruct Bad { x: f64 }\nfn main() -> i64 { return 0 }\n",
+            "enum": "@fast_math\nenum Bad { A, B }\nfn main() -> i64 { return 0 }\n",
+            "trait": "@fast_math\ntrait Bad { fn f(self) -> f64 }\nfn main() -> i64 { return 0 }\n",
+            "type_alias": "@fast_math\ntype Bad = f64\nfn main() -> i64 { return 0 }\n",
+            "const": "@fast_math\nconst BAD: f64 = 1.0\nfn main() -> i64 { return 0 }\n",
+            "field": "struct S {\n    @fast_math\n    x: f64,\n}\nfn main() -> i64 { return 0 }\n",
+            "variant": "enum E {\n    @fast_math\n    A,\n}\nfn main() -> i64 { return 0 }\n",
+            "impl": "struct S { x: f64 }\n@fast_math\nimpl S {\n    fn get(self) -> f64 { return self.x }\n}\nfn main() -> i64 { return 0 }\n",
+        }
+        for name, source in cases.items():
+            with self.subTest(item=name):
+                with tempfile.TemporaryDirectory(prefix=f"kova-p4-fastmath-neg-{name}-") as directory:
+                    work = Path(directory)
+                    entry = work / "main.kova"
+                    entry.write_text(source, encoding="utf-8")
+                    result = self.run_kova(work, "check", entry, status=None)
+                    self.assertNotEqual(result.returncode, 0, f"@fast_math on {name} should be rejected")
+                    combined = result.stdout + result.stderr
+                    self.assertIn("E0201", combined, f"expected E0201 for @fast_math on {name}:\n{combined}")
+
+    def test_conformance_suites(self):
+        for rel in (
+            "tests/conformance/maybe_uninit_write_buf_test.kova",
+            "tests/conformance/arith_wrapping_sat_checked_test.kova",
+            "tests/conformance/fast_math_test.kova",
+        ):
+            with self.subTest(test=rel):
+                self.run_kova(ROOT, "test", ROOT / rel)
+
+
+if __name__ == "__main__":
+    unittest.main()

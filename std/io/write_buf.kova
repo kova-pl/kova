@@ -1,0 +1,261 @@
+//! Borrowed write buffer tracking filled and initialized high-water marks
+//! without eager zero-initialization.
+
+package std.io
+
+import std.io.{IoErr, Reader}
+
+@inline
+@no_alloc
+@no_suspend
+fn write_buf_slice(data: usize, count: usize) -> []u8 {
+    let words: [2]usize = [data, count]
+    let header = words[0..2]
+    let address = unsafe { builtin.addr(header.as_ptr()) }
+    return unsafe { *ptr.from_addr[*const []u8](address) }
+}
+
+@inline
+@no_alloc
+@no_suspend
+fn write_buf_slice_mut(data: usize, count: usize) -> []mut u8 {
+    let words: [2]usize = [data, count]
+    let header = words[0..2]
+    let address = unsafe { builtin.addr(header.as_ptr()) }
+    return unsafe { *ptr.from_addr[*const []mut u8](address) }
+}
+
+/// Safe cursor over a caller-owned byte buffer (`[]mut MaybeUninit[u8]` or
+/// `[]mut u8`) that tracks both `filled` and `initialized` high-water marks
+/// (`0 <= filled <= initialized <= capacity`).
+pub struct WriteBuf {
+    data: usize,
+    cap: usize,
+    filled: usize,
+    initialized: usize,
+}
+
+impl WriteBuf {
+    /// Wrap an uninitialized byte slice with zero `memset(0)` overhead.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn uninit(buf: []mut MaybeUninit[u8]) -> WriteBuf {
+        let cap = builtin.lossy_to[usize](buf.len())
+        let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
+        return WriteBuf {
+            data: data,
+            cap: cap,
+            filled: 0,
+            initialized: 0,
+        }
+    }
+
+    /// Wrap an already-initialized byte slice (`initialized == capacity`, `filled == 0`).
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn new(buf: []mut u8) -> WriteBuf {
+        let cap = builtin.lossy_to[usize](buf.len())
+        let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
+        return WriteBuf {
+            data: data,
+            cap: cap,
+            filled: 0,
+            initialized: cap,
+        }
+    }
+
+    /// Total capacity of the backing buffer in bytes.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> usize {
+        return self.cap
+    }
+
+    /// Number of filled bytes currently committed in the buffer.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> usize {
+        return self.filled
+    }
+
+    /// Number of filled bytes currently committed in the buffer.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn filled_len(self) -> usize {
+        return self.filled
+    }
+
+    /// High-water mark of bytes known to be initialized from index 0.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn initialized_len(self) -> usize {
+        return self.initialized
+    }
+
+    /// Number of unfilled bytes remaining before reaching `capacity()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn remaining(self) -> usize {
+        return self.cap - self.filled
+    }
+
+    /// Read-only view of the filled prefix `0..filled_len()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn filled(self) -> []u8 {
+        return write_buf_slice(self.data, self.filled)
+    }
+
+    /// Mutable view of the filled prefix `0..filled_len()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn filled_mut(mut self) -> []mut u8 {
+        return write_buf_slice_mut(self.data, self.filled)
+    }
+
+    /// Read-only view of all initialized bytes `0..initialized_len()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn initialized(self) -> []u8 {
+        return write_buf_slice(self.data, self.initialized)
+    }
+
+    /// Copy as many bytes from `src` as fit into the remaining unfilled space,
+    /// returning the number of bytes appended.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn append(mut self, src: []u8) -> usize {
+        let src_len = builtin.lossy_to[usize](src.len())
+        let rem = self.cap - self.filled
+        let n = if src_len < rem { src_len } else { rem }
+        if n > 0 {
+            let dst = write_buf_slice_mut(self.data + self.filled, n)
+            let count = builtin.lossy_to[i64](n)
+            let mut i: i64 = 0
+            while i < count {
+                dst[i] = src[i]
+                i += 1
+            }
+            self.filled += n
+            if self.filled > self.initialized {
+                self.initialized = self.filled
+            }
+        }
+        return n
+    }
+
+    /// Append a single byte if capacity remains, returning `false` when full.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn put_byte(mut self, b: u8) -> bool {
+        if self.filled >= self.cap {
+            return false
+        }
+        let slot = unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
+        unsafe { *slot = b }
+        self.filled += 1
+        if self.filled > self.initialized {
+            self.initialized = self.filled
+        }
+        return true
+    }
+
+    /// Reset `filled_len()` to zero while preserving `initialized_len()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.filled = 0
+    }
+
+    /// Return a mutable initialized view of the unfilled tail `filled..capacity`.
+    ///
+    /// Zero-initializes ONLY the uninitialized suffix `initialized..capacity`
+    /// when `initialized < capacity`, leaving `0..initialized` untouched.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn unfilled_mut(mut self) -> []mut u8 {
+        if self.initialized < self.cap {
+            let uninit_len = self.cap - self.initialized
+            let tail = write_buf_slice_mut(self.data + self.initialized, uninit_len)
+            let count = builtin.lossy_to[i64](uninit_len)
+            let mut i: i64 = 0
+            while i < count {
+                tail[i] = 0
+                i += 1
+            }
+            self.initialized = self.cap
+        }
+        return write_buf_slice_mut(self.data + self.filled, self.cap - self.filled)
+    }
+
+    /// Read bytes from `reader` into the unfilled portion of this buffer and
+    /// advance `filled_len()` by the number of bytes read.
+    pub fn read_from[R: Reader](mut self, mut reader: R) -> Result[usize, IoErr] {
+        let rem = self.remaining()
+        if rem == 0 {
+            return Ok(0)
+        }
+        let dst = self.unfilled_mut()
+        let n = reader.read(dst)?
+        if n > rem {
+            return Err(IoErr.InvalidInput)
+        }
+        self.filled += n
+        if self.filled > self.initialized {
+            self.initialized = self.filled
+        }
+        return Ok(n)
+    }
+
+    /// Raw mutable pointer to the start of the unfilled region (`data + filled`).
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn unfilled_ptr(mut self) -> *mut u8 {
+        return unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
+    }
+
+    /// Advance `filled_len()` by `n` bytes after writing directly through `unfilled_ptr()`.
+    ///
+    /// Unsafe precondition: the caller must have initialized `n` bytes starting
+    /// at `unfilled_ptr()`, and `n <= self.remaining()`.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn advance(mut self, n: usize) -> void {
+        assert_msg(n <= self.cap - self.filled, "WriteBuf.advance exceeds remaining capacity")
+        self.filled += n
+        if self.filled > self.initialized {
+            self.initialized = self.filled
+        }
+    }
+
+    /// Raise the initialized high-water mark to at least `n` bytes from index 0.
+    ///
+    /// Unsafe precondition: the caller must have initialized at least `0..n`,
+    /// and `n <= self.capacity()`. Calling with `n <= self.initialized_len()`
+    /// is a no-op because initialized bytes are never de-initialized.
+    @inline
+    @no_alloc
+    @no_suspend
+    pub fn set_init(mut self, n: usize) -> void {
+        assert_msg(n <= self.cap, "WriteBuf.set_init exceeds capacity")
+        if n > self.initialized {
+            self.initialized = n
+        }
+    }
+}

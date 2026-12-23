@@ -20,7 +20,7 @@ import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
     CbpirScope, CbpirSpan, CbpirType, CbpirVariant,
-    CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP, CBPIR_CONST_BOOL, CBPIR_CONST_INT,
+    CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP, CBPIR_CONST_BOOL, CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
     CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
@@ -601,6 +601,10 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     }
     if bname == "builtin.align_of" {
         return Ok((pb.emit_val(CBPIR_OP_ALIGNOF, 0, ctx.i64_tid, targ_cb, 0, 0, span), pb))
+    }
+    if bname == "builtin.uninit" {
+        let ucid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_UNDEF, ret_cb_ty)?
+        return Ok((pb.emit_val(CBPIR_OP_CONST, CBPIR_IF_AUX_A, ret_cb_ty, ucid, 0, 0, span), pb))
     }
     if starts_with(bname, "builtin.splat_u8x16") || starts_with(bname, "builtin.simd_splat_u8x16") ||
        starts_with(bname, "builtin.splat_u16x8") || starts_with(bname, "builtin.simd_splat_u16x8") ||
@@ -1246,6 +1250,72 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let wstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?; let _ = ctx.pool.push_extra(outer)?
         return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, wstart, 2, 0, span), pb))
+    }
+    if (bname == "$prim.maybe_uninit_as_mut_ptr" || bname == "$prim.maybe_uninit_as_ptr") && args_len >= 1 {
+        let a0_eid = ctx.hir.extra_u32.index_get(args_start)
+        let a0 = ctx.hir.exprs.index_get(hir_i64(a0_eid))
+        if a0.kind == HIR_EXPR_LOCAL {
+            let sr = h2c_local_sym(mut ctx, pb, a0.data0)?
+            pb = sr.1
+            return Ok((pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ret_cb_ty, sr.0, 0, 0, span), pb))
+        }
+        let r0 = pb.invoke_lower_expr(mut ctx, a0_eid)?
+        pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+        return Ok((pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ret_cb_ty, r0.0, 1, 0, span), pb))
+    }
+    if bname == "$prim.maybe_uninit_write" && args_len >= 2 {
+        let a0_eid = ctx.hir.extra_u32.index_get(args_start)
+        let a0 = ctx.hir.exprs.index_get(hir_i64(a0_eid))
+        let mut ptr_v = CBPIR_NONE
+        if a0.kind == HIR_EXPR_LOCAL {
+            let sr = h2c_local_sym(mut ctx, pb, a0.data0)?
+            pb = sr.1
+            ptr_v = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ret_cb_ty, sr.0, 0, 0, span)
+        } else {
+            let r0 = pb.invoke_lower_expr(mut ctx, a0_eid)?
+            pb = r0.1
+            if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+            ptr_v = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ret_cb_ty, r0.0, 1, 0, span)
+        }
+        let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        pb = r1.1
+        if h2c_is_unreachable_inst(ctx, pb, r1.0) {
+            return h2c_seq1_before_unreachable(mut ctx, pb, ptr_v, r1.0, ret_cb_ty, span)
+        }
+        let blk = pb.reserve_block(0)
+        let ptr_sym = ctx.pool.intern_sym("$mu_ptr_" + hir_fmt_u32(blk))?
+        let let_p = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, ptr_sym, ptr_v, ret_cb_ty, span)
+        let p_ref = pb.emit_val(CBPIR_OP_VAR, 0, ret_cb_ty, ptr_sym, 0, 0, span)
+        let st_ins = pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, p_ref, r1.0, 0, span)
+        let ret_p = pb.emit_val(CBPIR_OP_VAR, 0, ret_cb_ty, ptr_sym, 0, 0, span)
+        let sstart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(let_p)?
+        let _ = ctx.pool.push_extra(st_ins)?
+        pb.patch_block(blk, CbpirBlock {
+            insts_start: sstart,
+            insts_len: 2,
+            tail_inst: ret_p,
+            cleanups_start: 0,
+            cleanups_len: 0,
+            flags: 0,
+        })
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(blk)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ret_cb_ty, estart, 2, 0, span), pb))
+    }
+    if bname == "$prim.maybe_uninit_assume_init" && args_len >= 1 {
+        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = r0.1
+        if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+        if ret_cb_ty == ctx.void_tid {
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(r0.0)?
+            return Ok((pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, estart, 2, 0, span), pb))
+        }
+        return Ok((pb.emit_val(CBPIR_OP_EXTRACT, 0, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
     if (bname == "$prim.arr_as_slice" || bname == "$prim.arr_as_mut_slice") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
