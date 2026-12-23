@@ -21,17 +21,19 @@ pub fn driver_bench_usage() -> String {
 
 struct BenchOptions {
     target: String, path: String, cpu: String, opt: String, filter: String,
+    symbol: String, asm_json: bool,
     baseline: String, threshold: f64,
     runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
 }
 
 fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
     let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
-        filter: "", baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
+        filter: "", symbol: "", asm_json: false, baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
     let mut i = 2
     while i < argv.len() {
         let arg = argv.index_get(i)
         i += 1
+        if arg == "--asm-json" { opts.asm_json = true; continue }
         if arg == "--json" { opts.json = true; continue }
         if arg == "--system-libs" || starts_with(arg, "-D") { forwarded.push(arg); continue }
         if !starts_with(arg, "-") {
@@ -59,6 +61,7 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
             opts.warmup = parse_i64(value) ?? { -1 }
             if opts.warmup < 0 { return Err("expected nonnegative warmup") }
         } else if key == "--out" { opts.path = value }
+        else if key == "--asm" { opts.symbol = value }
         else if key == "--compare" { opts.baseline = value }
         else if key == "--fail-regression" {
             let cursor = JsonCursor.new(value)
@@ -80,7 +83,8 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
     }
     if opts.threshold >= 0.0 && opts.baseline == "" { return Err("--fail-regression requires --compare") }
     if opts.target == "" { opts.target = "." }
-    if opts.runs == 0 { opts.runs = 5 }
+    if opts.asm_json && opts.symbol == "" { return Err("--asm-json requires --asm") }
+    if opts.runs == 0 { opts.runs = if opts.symbol == "" { 5 } else { 1 } }
     return Ok(opts)
 }
 
@@ -250,16 +254,18 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool) -> R
         rows.drop()
     }
     bench_measure(bin, opts, rows)?
-    if opts.json || opts.path != "" {
+    let print_json = opts.json && !opts.asm_json
+    if print_json || opts.path != "" {
         let report = bench_report(opts, rows)
         if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
-        if opts.json { out(report) }
-    } else if opts.baseline == "" {
+        if print_json { out(report) }
+    } else if opts.baseline == "" && opts.symbol == "" {
         for i in 0..rows.len() {
             let row = rows.index_get(i)
             out(row.name + ": median " + i64_text(bench_median(row.samples)) + " ns\n")
         }
     }
+    if opts.symbol != "" { bench_asm(bin, opts, out)? }
     if opts.baseline != "" && bench_compare(rows, base, opts.threshold, out) {
         return Err("regression threshold exceeded")
     }
@@ -347,4 +353,140 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
             bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n")
     }
     return failed
+}
+
+struct BenchAudit {
+    instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
+}
+
+fn bench_hex(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn bench_header(line: String, otool: bool) -> String {
+    let n = str_len(line)
+    if n < 2 || str_at(line, n - 1) != 58 || str_at(line, 0) <= 32 { return "" }
+    if otool { return str_slice(line, 0, n - 1) }
+    if str_at(line, n - 2) != 62 { return "" }
+    let Some(pair) = split_once(line, " <") else { return "" }
+    return str_slice(pair.1, 0, str_len(pair.1) - 2)
+}
+
+fn bench_vector(op: String, args: String) -> bool {
+    if contains(args, "xmm") || contains(args, "ymm") || contains(args, "zmm") { return true }
+    if op == "ld1" || op == "st1" || op == "fmla" || op == "fadd" || op == "dup" { return true }
+    if contains(args, ".16b") || contains(args, ".8h") || contains(args, ".4s") ||
+        contains(args, ".2d") || contains(args, ".2s") || contains(args, ".4h") || contains(args, ".8b") { return true }
+    let mut i = 0
+    while i + 1 < str_len(args) {
+        let ch = str_at(args, i)
+        if ch == 113 || ch == 118 {
+            let digit = str_at(args, i + 1)
+            if digit >= 48 && digit <= 57 { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bench_instruction(line: String, arm: bool, otool: bool, mut audit: BenchAudit) {
+    let n = str_len(line)
+    let mut i = 0
+    while i < n && str_at(line, i) <= 32 { i += 1 }
+    let address = i
+    while i < n && bench_hex(str_at(line, i)) { i += 1 }
+    if i == address || i == n { return }
+    if !otool {
+        if str_at(line, i) != 58 { return }
+        i += 1
+    }
+    // GNU objdump can wrap a long x86 encoding onto a byte-only line.
+    let mut start = i
+    while i < n {
+        while i < n && str_at(line, i) <= 32 { i += 1 }
+        start = i
+        while i < n && bench_hex(str_at(line, i)) { i += 1 }
+        let digits = i - start
+        if otool || (digits != 2 && digits != 8) || (i < n && str_at(line, i) > 32) { break }
+        if !arm { audit.bytes += digits / 2 }
+        start = i
+    }
+    if start >= n { return }
+    while i < n && str_at(line, i) > 32 { i += 1 }
+    let op = str_slice(line, start, i)
+    let args = str_slice(line, i, n)
+    audit.instructions += 1
+    if arm { audit.bytes += 4 }
+    let call = op == "call" || op == "callq" || op == "bl" || op == "blr"
+    if call { audit.calls += 1 }
+    if bench_vector(op, args) { audit.simd += 1 }
+    if op == "ud2" || op == "brk" || (call && (contains(args, "keel_panic") ||
+        contains(args, "keel_bounds_check") || contains(args, "__kova_trap") || contains(args, "abort"))) {
+        audit.traps += 1
+    }
+}
+
+fn bench_dump(bin: String) -> Result[(String, String), String] {
+    let tools = DomainVec[String].new()
+    defer tools.drop()
+    tools.push("llvm-objdump")
+    tools.push("/opt/homebrew/opt/llvm/bin/llvm-objdump")
+    tools.push("/usr/local/opt/llvm/bin/llvm-objdump")
+    if host_os() == "macos" || host_os() == "darwin" { tools.push("otool") }
+    else { tools.push("objdump") }
+    for i in 0..tools.len() {
+        let tool = tools.index_get(i)
+        let cmd = Cmd.new(tool) catch { continue }
+        let flag = if tool == "otool" { "-tV" } else { "-d" }
+        let dump = bench_capture(cmd.arg(flag).arg(bin), tool) catch { continue }
+        if dump != "" { return Ok((tool, dump)) }
+    }
+    return Err("no usable disassembler")
+}
+
+fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result[void, String] {
+    let (tool, dump) = bench_dump(bin)?
+    let otool = tool == "otool"
+    let arm = host_arch() == "aarch64" || host_arch() == "arm64"
+    let mut audit = BenchAudit { instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.bench.asm.v1")
+    json.field_str("symbol_filter", opts.symbol)
+    json.field_str("disassembler", tool)
+    json.begin_field_array("functions")
+    let mut matched = false
+    let mut active = false
+    let mut lines = split(dump, "\n")
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let line = part.value
+        let symbol = bench_header(line, otool)
+        if symbol != "" {
+            active = contains(symbol, opts.symbol)
+            if active {
+                matched = true
+                json.elem_str(symbol)
+            }
+        } else if active {
+            bench_instruction(line, arm, otool, mut audit)
+        }
+        if active && !opts.asm_json { out(line + "\n") }
+    }
+    if !matched { return Err("no symbol matching " + opts.symbol) }
+    json.end_array()
+    json.field_i64("instructions", audit.instructions)
+    json.field_i64("bytes", audit.bytes)
+    json.field_i64("out_of_line_calls", audit.calls)
+    json.field_i64("simd_ops", audit.simd)
+    json.field_i64("bounds_traps", audit.traps)
+    json.end_object()
+    if opts.asm_json { out(json.finish() + "\n") }
+    else {
+        out("Codegen Audit (" + opts.symbol + "): instructions=" + i64_text(audit.instructions) +
+            " bytes=" + i64_text(audit.bytes) + " out_of_line_calls=" + i64_text(audit.calls) +
+            " simd_ops=" + i64_text(audit.simd) + " bounds_traps=" + i64_text(audit.traps) + "\n")
+    }
+    return Ok(void)
 }
