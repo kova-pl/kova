@@ -612,6 +612,259 @@ fn main() {
 """,
                 "E0712",
             ),
+            # R3-1: extract_slice_place_path allowlist & collect_slice_place_paths fallback
+            (
+                "r3_1_tail_call_subslice_overlap",
+                """fn tail(s: []mut i64) -> []mut i64 { return s[1..] }
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64) {
+    pair(tail(s)[0..2], s[2..4])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_1_pick_call_subslice_second_arg_alias",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(x: []mut i64, y: []mut i64) {
+    pair(pick(x, y)[0..1], y[2..3])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_1_pick_call_subslice_mut_second_arg_alias",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(x: []mut i64, y: []mut i64) {
+    pair(pick(x, y).subslice_mut(0, 1), y[2..3])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_1_if_expr_subslice_branch_alias",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(x: []mut i64, y: []mut i64, c: bool) {
+    pair((if c { x } else { y })[0..1], y[2..3])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_1_if_expr_field_branch_alias",
+                """struct Wrap { data: []mut i64 }
+fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(w1: Wrap, w2: Wrap, c: bool) {
+    pair((if c { w1 } else { w2 }).data, w2.data)
+}
+""",
+                "E0712",
+            ),
+            # R3-2: collect_expr_borrow_roots traverses control-flow and aggregates
+            (
+                "r3_2_if_expr_field_borrow_root",
+                """struct Container { data: []mut i64 }
+fn bad(mut c1: Container, mut c2: Container, flag: bool) {
+    let r = (if flag { c1 } else { c2 }).data
+    c2.data[0] = 9
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_2_if_expr_subslice_borrow_root",
+                """fn bad(x: []mut i64, y: []mut i64, flag: bool) {
+    let r = (if flag { x } else { y })[0..2]
+    y[0] = 9
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_2_block_expr_as_mut_slice_escape",
+                """fn bad() -> []mut i64 {
+    return ({
+        let mut arr: [i64; 2] = [1, 2]
+        arr
+    }).as_mut_slice()
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_2_match_expr_subslice_borrow_root",
+                """fn bad(x: []mut i64, y: []mut i64, flag: bool) {
+    let r = (match flag { true => x, false => y })[0..2]
+    y[0] = 9
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            # R3-3: Trait method calls set HIR_EFLAG_BORROW_LOAN (static, generic, dyn)
+            (
+                "r3_3_generic_trait_method_borrow_invalidated",
+                """trait BufView {
+    fn view_mut(mut self) -> []mut i64
+    fn mutate(mut self)
+}
+fn bad[T: BufView](mut x: T) {
+    let s = x.view_mut()
+    x.mutate()
+    s[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_3_dyn_trait_method_borrow_invalidated",
+                """trait BufView {
+    fn view_mut(mut self) -> []mut i64
+    fn mutate(mut self)
+}
+fn bad(mut x: dyn BufView) {
+    let s = x.view_mut()
+    x.mutate()
+    s[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_3_static_trait_call_borrow_invalidated",
+                """trait Picker {
+    fn pick(a: []mut i64, b: []mut i64) -> []mut i64
+}
+fn bad[T: Picker](x: []mut i64, y: []mut i64) {
+    let r = T.pick(x, y)
+    y[0] = 9
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            # R3-4: HIR_PAT_STRUCT in collect_pat_locals_b
+            (
+                "r3_4_struct_pattern_destructure_invalidated",
+                """import std.collections.{Vec}
+struct Wrap { data: []mut i64 }
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let w = Wrap { data: v.as_mut_slice() }
+    let Wrap { data: d } = w
+    v.push(2)
+    d[0] = 9
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_4_match_struct_pattern_invalidated",
+                """struct Wrap { data: []mut i64 }
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let w = Wrap { data: s }
+    match w {
+        Wrap { data: d } => {
+            s[0] = 9
+            d[0] = 1
+        }
+    }
+}
+""",
+                "E0712",
+            ),
+            # R3-5: HIR_TY_ENUM in slice-containment helpers
+            (
+                "r3_5_enum_with_mut_slice_by_value_invalidates",
+                """enum Slot {
+    Mut([]mut i64),
+    Empty,
+}
+fn mutate_slot(m: Slot) {
+    match m {
+        Slot.Mut(s) => { s[0] = 99 }
+        Slot.Empty => {}
+    }
+}
+fn view_slot(m: Slot) -> []i64 {
+    match m {
+        Slot.Mut(s) => { return s.as_slice() }
+        Slot.Empty => {
+            let empty: []i64 = []
+            return empty
+        }
+    }
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let m = Slot.Mut(s)
+    let r = view_slot(m)
+    mutate_slot(m)
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_5_generic_enum_ro_slice_return_loan",
+                """enum MaybeView[T] {
+    View(T),
+    Empty,
+}
+fn wrap_view(s: []mut i64) -> MaybeView[[]i64] {
+    return MaybeView[[]i64].View(s.as_slice())
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let mv = wrap_view(s)
+    s[0] = 9
+    match mv {
+        MaybeView.View(r) => { let _x = r[0] }
+        MaybeView.Empty => {}
+    }
+}
+""",
+                "E0712",
+            ),
+            # R3-6: Instance methods on []mut T-bearing structs and traits returning []T
+            (
+                "r3_6_mut_slice_struct_method_returning_ro_slice",
+                """struct Wrap { data: []mut i64 }
+impl Wrap {
+    fn view(self) -> []i64 {
+        return self.data.as_slice()
+    }
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let mut w = Wrap { data: s }
+    let r = w.view()
+    w.data[0] = 9
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r3_6_trait_method_returning_ro_slice_invalidated",
+                """trait ReadWrite {
+    fn view(self) -> []i64
+    fn mutate(mut self)
+}
+fn bad[T: ReadWrite](mut x: T) {
+    let r = x.view()
+    x.mutate()
+    let _v = r[0]
+}
+""",
+                "E0712",
+            ),
         ]
         for name, src, expected_err in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as work:
@@ -736,6 +989,15 @@ fn main() {
                 """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
 fn ok(s: []mut i64, c: bool) {
     pair(if c { s[0..2] } else { s[0..1] }, s[2..4])
+}
+""",
+            ),
+            (
+                "r3_positive_zero_offset_view_disjoint_subslice",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn ok() {
+    let mut arr: [i64; 4] = [1, 2, 3, 4]
+    pair(arr.as_mut_slice()[0..2], arr.as_mut_slice()[2..4])
 }
 """,
             ),
