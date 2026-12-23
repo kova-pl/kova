@@ -1,3 +1,4 @@
+/* verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check */
 #pragma once
 
 #include "keel/runtime/rt_alloc.h"
@@ -116,7 +117,7 @@ int64_t keel_cold_err_test_alloc_failures(void);
 uint64_t keel_task_causal_test_admission_count(void);
 #endif
 
-/* A process-wide capture window. Enable selects one category or "all".
+/* A thread-local capture window. Enable selects one category or "all".
  * Disable stops new captures. Existing entries still follow release/transfer.
  * Reset discards all entries and dropped records, retaining the category mask. */
 bool keel_alloc_track_enable(const char* category);

@@ -166,6 +166,39 @@ def test_offline_explain_scoped_callback(kova):
     assert "visit(|item| { item.count += 1 })" in card["right"]
 
 
+@pytest.mark.parametrize("second", ["item", "mut item"])
+def test_implicit_aggregate_loan_rejects_overlap(kova, second):
+    source = kova.source("overlap.kova", """package main
+struct Item { label: String }
+fn update(mut first: Item, mut second: Item) {
+    first.label = "first"
+    second.label = "second"
+}
+fn main() -> i64 {
+    let mut item = Item { label: "initial" }
+    update(item, """ + second + """)
+    return 0
+}
+""")
+    assert any(d["code"] == "E0944" for d in kova.diagnostics(source))
+
+
+def test_thread_local_aggregate_loans(kova):
+    declarations = """struct Item { label: String }
+struct Pair { left: Item, right: Item }
+@thread_local
+let mut pair: Pair = Pair { left: Item { label: "l" }, right: Item { label: "r" } }
+fn update(mut first: Item, mut second: Item) {
+    first.label = "first"
+    second.label = "second"
+}
+"""
+    good = kova.source("distinct.kova", declarations + "fn main() { update(pair.left, pair.right) }")
+    kova.run("check", good)
+    bad = kova.source("overlap.kova", declarations + "fn main() { update(pair.left, pair.left) }")
+    assert any(d["code"] == "E0944" for d in kova.diagnostics(bad))
+
+
 def test_overlapping_mutable_arguments(kova):
     source = kova.source("overlap.kova", """fn invoke(callback: fn(mut i64, mut i64) -> i64) -> i64 {
     let mut value: i64 = 1

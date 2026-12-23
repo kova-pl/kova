@@ -1,0 +1,55 @@
+import stage1.pgo.kpgo_codec.{kpgo_encode, kpgo_decode, kpgo_validate}
+import std.text.{replace_all}
+
+const H: String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn fixture() -> String {
+    let mut bins = "\"1\""
+    for i in 0..64 { bins = bins + ",\"0\"" }
+    let anchor = "{\"fn_sig_hash\":\"" + H + "\",\"hir_structural_hash\":\"" + H + "\",\"pkg_path\":\"app\"}"
+    let site = "{\"anchor\":" + anchor + ",\"site_hash\":\"" + H + "\",\"site_kind\":\""
+    return "{\"anchor_version\":1,\"arena_rows\":[{\"growth_events\":\"1\",\"histogram\":[" + bins +
+        "],\"oversized_events\":\"0\",\"peak_bytes\":\"0\",\"retirements\":\"1\",\"site_index\":0,\"used_sum_bytes\":\"0\"}]," +
+        "\"build_id\":\"" + H + "\",\"compiler_revision\":\"dev\",\"coro_rows\":[{\"attempts\":\"4\",\"pending\":\"2\"," +
+        "\"site_index\":1,\"sync_completed\":\"1\",\"unknown\":\"1\"}],\"coverage\":{\"accepted\":\"1\",\"armed_workers\":1," +
+        "\"attempts\":\"1\",\"complete\":true,\"dropped\":\"0\",\"expected_workers\":1,\"overflow_rows\":\"0\",\"reason\":null," +
+        "\"sample_period\":1,\"unresolved_sites\":\"0\"},\"cpu_features_hash\":\"" + H + "\",\"duration_ns\":\"18446744073709551615\"," +
+        "\"generic_rows\":[{\"attributed_cost\":\"9\",\"cost_metric\":\"calls\",\"sampled_calls\":\"9\",\"site_index\":2,\"type_args_hash\":\"" +
+        H + "\"}],\"metrics\":[{\"available\":false,\"metric\":\"cpu\",\"reason\":\"unavailable\",\"scope\":\"process\",\"site_index\":null," +
+        "\"unit\":\"cycles\",\"value\":null}],\"run_id\":\"0123456789abcdef0123456789abcdef\",\"runtime_abi\":\"1\",\"schema\":\"kova.kpgo\"," +
+        "\"sites\":[" + site + "arena\"}," + site + "coro\"}," + site + "generic\"}],\"split\":\"holdout\",\"target_triple\":\"native\"," +
+        "\"version\":1,\"workload_digest\":\"" + H + "\"}"
+}
+
+fn reject(s: String, old: String, bad: String) {
+    assert(kpgo_validate(replace_all(s, old, bad)).is_err())
+}
+
+fn main() {
+    let s = fixture()
+    let mut binary = kpgo_encode(s) catch err { assert_msg(false, err); return }
+    let text = kpgo_decode(binary.as_slice()) catch err { assert_msg(false, err); return }
+    assert(text == s)
+    for i in 0..64 {
+        let v = binary.as_slice()[i]
+        assert(binary.set(i, v ^ 1).is_ok())
+        assert(kpgo_decode(binary.as_slice()).is_err())
+        assert(binary.set(i, v).is_ok())
+    }
+    assert(binary.push_byte(0).is_ok())
+    assert(kpgo_decode(binary.as_slice()).is_err())
+    assert(kpgo_validate(s + " ").is_err())
+    reject(s, H, "A" + H)
+    reject(s, "abcdef", "abcdeF")
+    reject(s, "\"version\":1", "\"version\":2")
+    reject(s, "\"version\":1", "\"version\":1,\"version\":1")
+    reject(s, "\"site_index\":2", "\"site_index\":3")
+    reject(s, "\"retirements\":\"1\"", "\"retirements\":\"2\"")
+    reject(s, "\"pending\":\"2\"", "\"pending\":\"02\"")
+    reject(s, "\"pending\":\"2\"", "\"pending\":\"3\"")
+    reject(s, "18446744073709551615", "18446744073709551616")
+    reject(s, "holdout", "validation")
+    reject(s, "\"arena\"", "\"generic\"")
+    reject(s, "\"histogram\":[", "\"histogram\":[\"0\",")
+    reject(s, "\"histogram\":[\"1\",\"0\"", "\"histogram\":[\"1\",\"18446744073709551615\"")
+}

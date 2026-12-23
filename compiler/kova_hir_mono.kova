@@ -2,6 +2,7 @@
 //! for `kova_hir`. Specializes generic functions & generic struct/impl methods into
 //! concrete package-mangled `HirFunc` + `HirBody` entries while resolving bounded
 //! trait method calls (`T: Step` -> `Op0N0.step`) to direct `DefId`s.
+// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import runtime_abi
@@ -404,6 +405,101 @@ pub fn hir_record_effect_mono_call(hir: TypedHir, expr_id: ExprId, fn_def_id: De
 
 pub fn hir_record_mono_call(hir: TypedHir, expr_id: ExprId, fn_def_id: DefId, targs: DomainVec[u32]) -> void {
     hir_record_effect_mono_call(hir, expr_id, fn_def_id, HIR_NONE, targs, 0)
+}
+
+// Each unannotated constructor gets its own inference variable. Only revisit
+// uses between that constructor and its first constraining method/argument.
+pub fn hir_receiver_variable(hir: TypedHir, tid: TypeId) -> TypeId {
+    if tid == HIR_NONE { return HIR_NONE }
+    let r = hir.pool.type_row(tid)
+    if r.kind != HIR_TY_STRUCT || r.extra_len != 1 { return HIR_NONE }
+    let arg = hir.pool.extra_at(r.extra_start)
+    return if hir.pool.type_row(arg).kind == HIR_TY_INFER { arg } else { HIR_NONE }
+}
+
+pub fn hir_check_pending_ctors(hir: TypedHir, st: FnCheckState) {
+    for i in 0..st.pending_ctors.len() {
+        let e = hir.exprs.index_get(hir_i64(st.pending_ctors.index_get(i).expr))
+        if hir_receiver_variable(hir, e.type_id) != HIR_NONE {
+            hir.diags.error("E0202", e.span, "cannot infer type arguments for generic method `" +
+                hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym) + "`; specify explicit type arguments")
+        }
+    }
+}
+
+pub fn hir_bind_receiver(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState, tid: TypeId, arg: TypeId) -> TypeId {
+    let variable = hir_receiver_variable(hir, tid)
+    if variable == HIR_NONE || arg == HIR_NONE || hir.pool.is_error_or_unknown(arg) { return tid }
+    for i in 0..st.pending_ctors.len() {
+        let pending = st.pending_ctors.index_get(i)
+        let ctor = hir.exprs.index_get(hir_i64(pending.expr))
+        if ctor.type_id != tid { continue }
+        let args = DomainVec[u32].with_capacity(1)
+        defer args.destroy()
+        args.push(arg)
+        let resolved = hir_subst_type(hir, tid, args, variable)
+        let mut exprs = hir.exprs
+        for j in hir_i64(pending.expr)..exprs.len() {
+            let mut row = exprs.index_get(j)
+            let ty = hir_subst_type(hir, row.type_id, args, variable)
+            if ty == row.type_id { continue }
+            row.type_id = ty
+            exprs.index_set(j, row)
+        }
+        let mut stmts = hir.stmts
+        for j in pending.stmt_start..stmts.len() {
+            let mut row = stmts.index_get(j)
+            let ty = hir_subst_type(hir, row.type_id, args, variable)
+            if ty == row.type_id { continue }
+            row.type_id = ty
+            stmts.index_set(j, row)
+        }
+        let mut pats = hir.pats
+        for j in pending.pat_start..pats.len() {
+            let mut row = pats.index_get(j)
+            let ty = hir_subst_type(hir, row.type_id, args, variable)
+            if ty == row.type_id { continue }
+            row.type_id = ty
+            pats.index_set(j, row)
+        }
+        let mut locals = hir.locals
+        for j in pending.local_start..locals.len() {
+            let mut row = locals.index_get(j)
+            let ty = hir_subst_type(hir, row.type_id, args, variable)
+            if ty == row.type_id { continue }
+            row.type_id = ty
+            row.is_unique = hir.pool.is_unique(ty)
+            locals.index_set(j, row)
+        }
+        // Include earlier calls such as len() that supplied no constraint.
+        let mut extra = hir.extra_u32
+        for j in pending.site_start..hir.mono_sites.len() {
+            let site = hir.mono_sites.index_get(j)
+            let start = hir_i64(site.targ_start)
+            let bound_args = DomainVec[u32].with_capacity(hir_i64(site.targ_len))
+            defer bound_args.destroy()
+            let mut changed = false
+            for k in 0..hir_i64(site.targ_len) {
+                let old = extra.index_get(start + k)
+                let ty = hir_subst_type(hir, old, args, variable)
+                bound_args.push(ty)
+                if old != ty { changed = true }
+            }
+            if !changed { continue }
+            // Keep failed sites unresolved so the mono worklist cannot enqueue them.
+            let callee = hir.funcs.index_get(hir_i64(site.generic_fn_id))
+            let span = exprs.index_get(hir_i64(site.expr_id)).span
+            if !check_call_trait_bounds(hir, ctx, site.caller_fn_id, site.generic_fn_id,
+                                        hir.pool.sym_text(callee.name_sym), bound_args, span) {
+                continue
+            }
+            for k in 0..bound_args.len() {
+                extra.index_set(start + k, bound_args.index_get(k))
+            }
+        }
+        return resolved
+    }
+    return tid
 }
 
 // ── Generic Monomorphization Worklist ─────────────────────────────────────────
@@ -1061,6 +1157,13 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     let mut nty = mono_subst_type(hir, mctx, e.type_id)
     let mut nty_overridden = false
     let mut nflags = e.flags
+    if (nflags & HIR_EFLAG_DEFERRED_MUT_ARG) != 0 {
+        let kind = hir.pool.type_row(nty).kind
+        if kind != HIR_TY_PARAM {
+            nflags = nflags & ~HIR_EFLAG_DEFERRED_MUT_ARG
+            if hir_implicit_mut_kind(kind) { nflags = nflags | HIR_EFLAG_MUT_ARG }
+        }
+    }
     let mut d0 = e.data0
     let mut d1 = e.data1
     let mut d2 = e.data2
