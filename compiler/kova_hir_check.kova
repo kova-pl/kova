@@ -1738,6 +1738,24 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    // Hydrate exported tables before checking consumers, so reads never
+    // become calls to the provider's runtime accessor.
+    for src in upstream_hirs {
+        if src.rodata_blobs.len() == 0 { continue }
+        for sg in src.globals {
+            if !sg.is_pub || sg.rodata_id == HIR_NONE { continue }
+            let name = src.pool.sym_text(sg.name_sym)
+            let Some(gid) = ctx.global_by_name.get(name) else { continue }
+            let Some(fid) = ctx.func_by_name.get("__kova_const_" + name) else { continue }
+            let getter = hir.funcs.index_get(hir_i64(fid))
+            if !getter.is_imported || hir.pool.sym_text(getter.link_sym) !=
+               hir_mangle_fn_link(src.module.pkg_name, "__kova_const_" + name, false, false, false) { continue }
+            let mut globals = hir.globals
+            let mut g = globals.index_get(hir_i64(gid))
+            g.rodata_id = hir.import_rodata(src, sg.rodata_id, g.type_id)
+            globals.index_set(hir_i64(gid), g)
+        }
+    }
     let fn_count_before = hir.funcs.len()
     let direct_susp = DomainVec[bool].with_capacity(fn_count_before + 16)
     let direct_reasons = DomainVec[String].with_capacity(fn_count_before + 16)
@@ -1885,7 +1903,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
     // Run generic + `@effects_of` monomorphization worklist (with cross-package templates) BEFORE final SCC suspend propagation!
     hir = hir_mono_with_checker(hir, upstream_hirs, ctx, Some(check_meta_instance))
-    hir = hir_eval_const_fn_globals(hir, ctx)
+    if hir.error_count() == 0 { hir = hir_eval_const_fn_globals(hir, ctx, upstream_hirs) }
     while direct_susp.len() < hir.funcs.len() {
         let idx = direct_susp.len()
         let f_mono = hir.funcs.index_get(idx)
@@ -1951,6 +1969,8 @@ struct CtFrame {
     hir: TypedHir,
     cells: DomainVec[i64],
     getters: DomainVec[u32],
+    providers: DomainVec[TypedHir],
+    upstream: bool,
     base: i64,
     depth: i64,
     ptr_size: i64,
@@ -2116,9 +2136,28 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         return Ok(ct_cast(c, e.type_id, arg))
     }
     if hir_i64(e.data0) >= c.hir.funcs.len() { return Err("non-const call in const evaluation") }
-    let f = c.hir.funcs.index_get(hir_i64(e.data0))
-    let gid = c.getters.index_get(hir_i64(e.data0))
-    if gid != HIR_NONE { return ct_global(c, gid) }
+    let mut f = c.hir.funcs.index_get(hir_i64(e.data0))
+    if !c.upstream {
+        let gid = c.getters.index_get(hir_i64(e.data0))
+        if gid != HIR_NONE { return ct_global(c, gid) }
+    }
+    let mut next = c
+    // Evaluate against the provider's own type, expression and local IDs.
+    // Argument expressions still belong to the caller.
+    if f.is_const_fn && f.is_imported && f.body_id == HIR_NONE {
+        let link = c.hir.pool.sym_text(f.link_sym)
+        for src in c.providers {
+            for candidate in src.funcs {
+                if !candidate.is_imported && candidate.is_const_fn && src.pool.sym_text(candidate.link_sym) == link {
+                    next.hir = src
+                    next.upstream = true
+                    f = candidate
+                    break
+                }
+            }
+            if f.body_id != HIR_NONE { break }
+        }
+    }
     if f.is_const_fn {
         let mut state = c.cells
         state.index_set(3, 1)
@@ -2127,16 +2166,15 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         return Err("const function body unavailable")
     }
     if c.depth >= 128 { return Err("const evaluation exceeded recursion depth of 128") }
-    let body = c.hir.bodies.index_get(hir_i64(f.body_id))
+    let body = next.hir.bodies.index_get(hir_i64(f.body_id))
     let start = ct_alloc(c, hir_i64(body.local_len))?
-    let mut next = c
     next.base = start - hir_i64(body.local_start)
     next.depth += 1
     let mut cells = c.cells
     for i in 0..hir_i64(f.param_len) {
-        let p = c.hir.params.index_get(hir_i64(f.param_start) + i)
+        let p = next.hir.params.index_get(hir_i64(f.param_start) + i)
         let arg = ct_expr(c, c.hir.extra_u32.index_get(hir_i64(e.data1) + i))?
-        let v = ct_copy(c, p.type_id, arg)?
+        let v = ct_copy(next, p.type_id, arg)?
         let slot = next.base + hir_i64(p.local_id)
         if slot < start || slot >= start + hir_i64(body.local_len) { return Err("invalid const parameter") }
         cells.index_set(slot, v)
@@ -2152,6 +2190,11 @@ fn ct_call(c: CtFrame, e: HirExpr) -> Result[i64, String] {
 fn ct_global(c: CtFrame, id: u32) -> Result[i64, String] {
     let g = c.hir.globals.index_get(hir_i64(id))
     if g.is_const && g.has_const_int { return Ok(g.const_int) }
+    if g.is_const && g.rodata_id != HIR_NONE {
+        let blob = c.hir.rodata_blobs.index_get(hir_i64(g.rodata_id))
+        let item = ct_read(c, g.type_id, blob, 0)?
+        return Ok(item.0)
+    }
     if g.is_const && g.init_expr != HIR_NONE {
         if c.depth >= 128 { return Err("cyclic const initializer or recursion depth exceeded") }
         let mut next = c
@@ -2313,6 +2356,32 @@ fn ct_align(c: CtFrame, t: TypeId, depth: i64) -> Result[i64, String] {
     return Ok(align)
 }
 
+// Decode previously folded tables, including data copied from another
+// package. Offsets are relative to the blob, not the shared byte arena.
+fn ct_read(c: CtFrame, t: TypeId, blob: HirRodataBlob, offset: i64) -> Result[(i64, i64), String] {
+    let align = ct_align(c, t, 0)?
+    let mut pos = ((offset + align - 1) / align) * align
+    let width = ct_width(c, t)
+    if width > 0 {
+        if pos + width > hir_i64(blob.byte_len) { return Err("truncated const data") }
+        let mut bits: i64 = 0
+        for i in 0..width {
+            let b = c.hir.rodata_bytes.index_get(hir_i64(blob.byte_start) + pos + i)
+            bits = bits | (builtin.to[i64](b) << (i * 8))
+        }
+        return Ok((ct_cast(c, t, bits), pos + width))
+    }
+    let n = ct_count(c, t)
+    let dst = ct_alloc(c, n)?
+    let mut cells = c.cells
+    for i in 0..n {
+        let item = ct_read(c, ct_member(c, t, i), blob, pos)?
+        cells.index_set(dst + i, item.0)
+        pos = item.1
+    }
+    return Ok((dst, ((pos + align - 1) / align) * align))
+}
+
 fn ct_write(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8]) -> Result[void, String] {
     let align = ct_align(c, t, 0)?
     while bytes.len() % align != 0 { bytes.push(0) }
@@ -2351,7 +2420,7 @@ fn ct_fold(c: CtFrame, mut g: HirGlobal) -> Result[HirGlobal, String] {
     return Ok(g)
 }
 
-fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext) -> TypedHir {
+fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext, providers: DomainVec[TypedHir]) -> TypedHir {
     if hir.globals.len() == 0 { return hir }
     let getters = DomainVec[u32].with_capacity(hir.funcs.len())
     defer getters.destroy()
@@ -2382,7 +2451,10 @@ fn hir_eval_const_fn_globals(mut hir: TypedHir, ctx: HirResolveContext) -> Typed
         cells.push(0)
         cells.push(0)
         cells.push(0)
-        let c = CtFrame { hir: hir, getters: getters, cells: cells, base: 0, depth: 0, ptr_size: hir_i64(ctx.target.ptr_size) }
+        let c = CtFrame {
+            hir: hir, getters: getters, providers: providers, upstream: false,
+            cells: cells, base: 0, depth: 0, ptr_size: hir_i64(ctx.target.ptr_size),
+        }
         let folded = ct_fold(c, mut g) catch err {
             // Existing runtime-backed constants can use types outside CTFE.
             if cells.index_get(3) != 0 { hir.diags.error("E0202", g.span, err) }
