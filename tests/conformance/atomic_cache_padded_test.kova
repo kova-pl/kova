@@ -169,3 +169,32 @@ fn inline_atomics() {
     exercise_all(.SeqCst, .Acquire)
     exercise_all(.SeqCst, .SeqCst)
 }
+
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+
+@test("native threads contend on a padded atomic counter")
+fn shared_counter() {
+    let mut counter = CachePadded[AtomicU64].new(AtomicU64.new(0))
+    let mut first: usize = 0
+    let mut second: usize = 0
+    let increment: extern "C" fn(*mut void) -> void = |arg| {
+        unsafe {
+            let cell = ptr.from_addr[*mut AtomicU64](builtin.addr(arg))
+            for i in 0..100000 {
+                let _ = (*cell).fetch_add(1, .Relaxed)
+            }
+        }
+    }
+    // Keep the stack cell alive and stationary until both workers have joined.
+    unsafe {
+        let arg = ptr.from_addr[*mut void](builtin.addr(counter.as_ptr()))
+        assert(keel_os_thread_start(builtin.stack_addr(first), increment, arg))
+        let started = keel_os_thread_start(builtin.stack_addr(second), increment, arg)
+        increment(arg)
+        keel_os_thread_join(first)
+        if started { keel_os_thread_join(second) }
+        assert(started)
+    }
+    assert(counter.value.load(.Acquire) == 300000)
+}
