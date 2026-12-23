@@ -173,7 +173,7 @@ def benchmark_env(work):
         "TMPDIR": str(work),
         "TMP": str(work),
         "TEMP": str(work),
-        "KOVA_GLOBAL_CACHE_DIR": str(work / "kova-cas"),
+        "KOVA_CACHE_DIR": str(work / "kova-cas"),
         "KOVA_LOCAL_CACHE_DIR": str(work / "kova-local"),
         "GOPATH": str(work / "go"),
         "GOCACHE": str(work / "go-cache"),
