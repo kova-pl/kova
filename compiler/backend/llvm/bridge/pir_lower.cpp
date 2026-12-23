@@ -1263,7 +1263,16 @@ bool PirLowerer::eval_val(FnCtx& fctx, uint32_t val_or_inst_id, PirVal& out, std
               std::string(fctx.fn ? fctx.fn->getName() : "<null>");
         return false;
     }
-    return lower_stmt_or_expr(fctx, inst_local, /*as_stmt=*/false, out, err);
+    const bool lowered = lower_stmt_or_expr(fctx, inst_local, /*as_stmt=*/false, out, err);
+    if (lowered && !out.v && !is_block_terminated()) {
+        const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
+        err = "cbpir: value operand lowered without an LLVM value (id=" +
+              std::to_string(val_or_inst_id) + ", inst=" + std::to_string(inst_local) +
+              ", opcode=" + std::to_string(ins.opcode) + ") in fn " +
+              std::string(fctx.fn ? fctx.fn->getName() : "<null>");
+        return false;
+    }
+    return lowered;
 }
 
 bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_stmt,
