@@ -172,3 +172,27 @@ fn limited() -> void {
         run = self.cli("test", self.source)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("@budget(max_heap_allocs: 0)", run.stderr)
+
+    def test_static_proof_counts_survive_caching_and_leave_stdout_clean(self):
+        loop = """
+fn count(text: String) -> i64 {
+    let mut i: i64 = 0
+    while i < text.len() { i += 1 }
+    return i
+}
+fn main() { assert(count("abc") == 3) }
+"""
+        self.source.write_text(loop)
+        plain = self.cli("check", self.source)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotIn("prove-stats", plain.stderr)
+        for command in ["check", "build", "build", "run"]:
+            result = self.cli(command, self.source, "--prove-stats")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("prove-stats: traps_eliminated=1 bounds=0 overflow=1", result.stderr)
+            self.assertNotIn("prove-stats", result.stdout)
+        self.source.write_text(loop.replace("i += 1", "i -= 1"))
+        result = self.cli("check", self.source, "--prove-stats", "--emit-llvm")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("traps_eliminated=0 bounds=0 overflow=0", result.stderr)
+        self.assertIn("llvm.ssub.with.overflow", result.stdout)

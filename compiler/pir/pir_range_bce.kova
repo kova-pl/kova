@@ -1,8 +1,10 @@
 //! Conservative PIR range facts for monotone induction variables and indexing.
 package stage1.pir.pir_range_bce
 
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.pir.cbpir_format.{
+    CBPIR_SEC_INSTTAB, cbpir_read_inst, cbpir_read_section_dir,
     CbpirBlock, CbpirInst, CbpirInternPool, CbpirPod,
     CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_LET, CBPIR_OP_LT,
@@ -428,4 +430,27 @@ pub fn pir_range_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
         fi += 1
     }
     return Ok(void)
+}
+
+pub struct PirProofStats {
+    pub bounds: i64,
+    pub overflow: i64,
+}
+
+// Read the finalized artifact so a cache hit has exactly the same counts as
+// a cold compile. Count each proven check once, regardless of loop trips.
+pub fn pir_proof_stats(blob: DomainBytes) -> Result[PirProofStats, String] {
+    let instructions = cbpir_read_section_dir(blob, rb_i64(CBPIR_SEC_INSTTAB) - 1)?
+    let mut stats = PirProofStats { bounds: 0, overflow: 0 }
+    for i in 0..builtin.bitcast[i64](instructions.count) {
+        let ins = cbpir_read_inst(blob, builtin.truncate[u32](i))?
+        if ins.opcode == CBPIR_OP_SLICE_INDEX && (ins.flags & CBPIR_FLAG_INBOUNDS) != 0 {
+            stats.bounds += 1
+        }
+        if (ins.opcode == CBPIR_OP_ADD || (ins.opcode == CBPIR_OP_UPDATE && ins.op2 == CBPIR_UPD_ADD)) &&
+            (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 {
+            stats.overflow += 1
+        }
+    }
+    return Ok(stats)
 }

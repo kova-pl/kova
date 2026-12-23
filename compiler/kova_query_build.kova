@@ -48,6 +48,7 @@ import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_ar
 import stage1.rts.sidecars.{RtsNodeDigest}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
+import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
@@ -2536,6 +2537,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let lock_check = qbuild_validate_project_lock(roots.project_root)
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
+    let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_cbpir_raw = driver_option(plan, "--emit-cbpir") ?? { "" }
     let emit_cbpir_path = if emit_cbpir_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_cbpir_raw) {
         scan_path_join(plan.session.cwd, emit_cbpir_raw)
@@ -2621,7 +2623,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && !no_cache && !str_eq(cas_root, "") &&
+    if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && !no_cache && !str_eq(cas_root, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -2732,7 +2734,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
-    let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
+    let need_artifacts = need_objects || prove_stats || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
         pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
         pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
@@ -2851,6 +2853,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             } else if check_json { qbuild_check_json(db, rep, input) }
             return 1
         }
+    }
+    if prove_stats {
+        let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
+        if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
+        let stats = pir_proof_stats(entry.cbpir_bytes) catch err { return qbuild_err(err) }
+        let _ = stage1_stderr(f"prove-stats: traps_eliminated={stats.bounds + stats.overflow} bounds={stats.bounds} overflow={stats.overflow}\n")
     }
     if plan.command == "test" &&
        (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
