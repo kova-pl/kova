@@ -189,12 +189,7 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
     const auto* idx_type = types.raw_type(idx.type_id);
     llvm::Value* idx_value = idx.v && idx.v->getType()->isStructTy() && idx_type && idx_type->kind == CBPIR_TY_ENUM ?
         builder.CreateExtractValue(idx.v, {0u}) : idx.v;
-    if (!idx_value || !idx_value->getType()->isIntegerTy()) {
-        std::string llvm_type = "<null>"; if (idx_value) { llvm::raw_string_ostream os(llvm_type); idx_value->getType()->print(os); }
-        err = "cbpir: index operand must be an integer (tid=" + std::to_string(idx.type_id) +
-            ", kind=" + (idx_type ? std::to_string(idx_type->kind) : "<null>") + ", llvm=" + llvm_type + ")";
-        return false;
-    }
+    if (!idx_value || !idx_value->getType()->isIntegerTy()) { err = "cbpir: index operand must be an integer"; return false; }
     if (!len || !len->getType()->isIntegerTy()) { err = "cbpir: length operand must be an integer"; return false; }
     const unsigned idx_bits = idx_value->getType()->getIntegerBitWidth();
     const unsigned len_bits = len->getType()->getIntegerBitWidth();
@@ -670,6 +665,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
@@ -712,6 +708,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!eval_place(fctx, targs[0].payload, base, err)) return false;
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         llvm::Type* arr_ty = types_.get_type(base.type_id, err);
         if (!arr_ty) return false;
         uint32_t elem_tid = ins.type_id;
@@ -1360,6 +1357,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         }
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         llvm::Type* aty = types_.get_type(slot.type_id, err);
         if (!aty) return false;
         auto* arr_ty = llvm::cast<llvm::ArrayType>(aty);
@@ -1437,6 +1435,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
