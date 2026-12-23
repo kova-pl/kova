@@ -251,13 +251,7 @@ fn limits() -> void {
     assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
 }
 
-fn failed_exchange() -> Result[void, PoolErr] {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
-    defer listener.close()
-    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
-    let mut config = PoolConfig.defaults()
-    config.failure_threshold = 1
-    let pool = HttpClientPool.new(config)
+fn trip_origin(pool: HttpClientPool, url: String, mut listener: TcpListener) -> Result[void, PoolErr] {
     let mut lease = pool.acquire(url)?
     let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
     let partial = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
@@ -267,11 +261,49 @@ fn failed_exchange() -> Result[void, PoolErr] {
     lease.release()
     let stats = pool.stats()
     assert(stats.active == 0 && stats.idle == 0)
+    return Ok(void)
+}
+
+fn assert_circuit_open(pool: HttpClientPool, url: String) -> void {
     match pool.acquire(url) {
         Err(PoolErr.CircuitOpen) => {},
         _ => assert(false),
     }
+}
+
+fn failed_exchange() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    assert_circuit_open(pool, url)
     return Ok(void)
+}
+
+fn check_evicted_probe() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    config.cooldown_ms = 0
+    config.idle_timeout_ms = 0
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    pool.evict_idle()
+    let probe = pool.acquire(url)?
+    pool.evict_idle()
+    assert_circuit_open(pool, url)
+    probe.release()
+    return Ok(void)
+}
+
+@test("idle sweeps preserve single-probe recovery after cooldown")
+fn eviction_during_recovery() -> void {
+    assert(check_evicted_probe().is_ok())
 }
 
 @test("partial response retires the lease and trips its origin breaker")
