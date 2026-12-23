@@ -4,6 +4,7 @@ import driver_cli
 import driver_stdio
 import host_platform
 import runtime_abi
+import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.process.{Cmd}
@@ -422,9 +423,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
                 return Err("--compare and --out cannot point to the same file")
             }
         }
-        let text = unsafe { keel_read_file(opts.baseline) }
-        let valid = bench_read_base(text, base) catch { false }
-        if !valid { return Err("cannot read or invalid baseline " + opts.baseline) }
+        bench_read_base(opts.baseline, base)?
     }
     let dir = unsafe { keel_make_temp_dir("kova-bench-") }
     if dir == "" { return Err("cannot create temporary directory") }
@@ -484,7 +483,20 @@ struct BenchBase {
     name: String, unit: String, median: f64,
 }
 
-fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
+fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[void, String] {
+    let text = unsafe { keel_read_file(path) }
+    let valid = bench_parse_base(text, base) catch { false }
+    if !valid { return Err("cannot read or invalid baseline " + path) }
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
+    for i in 0..base.len() {
+        let name = base.index_get(i).name
+        if !seen.insert(name) { return Err("duplicate benchmark name in baseline: " + name) }
+    }
+    return Ok(void)
+}
+
+fn bench_parse_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
     let cursor = JsonCursor.new(text)
     cursor.expect_object_start()?
     let mut found = false

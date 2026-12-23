@@ -242,6 +242,20 @@ fn main() -> i64 {{
                 self.assertIn("--compare and --out cannot point to the same file", result.stderr)
                 self.assertEqual(base.read_text(), original)
 
+    def test_compare_rejects_duplicate_baseline_names_in_both_orders(self):
+        base = self.root / "base.json"
+        for medians in ((1, 10**12), (10**12, 1)):
+            with self.subTest(medians=medians):
+                rows = [{"name": self.pkg.name, "median_ns": n} for n in medians]
+                base.write_text(json.dumps({"benchmarks": rows}))
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--compare", base],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"duplicate benchmark name in baseline: {self.pkg.name}", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_bench_compare_and_fail_regression(self):
         path = self.root / "base.json"
         args = ("--iterations", "1", "--warmup", "0", "--compare", path)
