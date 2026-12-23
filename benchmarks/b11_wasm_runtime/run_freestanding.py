@@ -114,6 +114,8 @@ def measure(artifacts: dict[str, Path], pairs: int, iterations: int) -> dict:
         digests[profile] = digest
         durations[profile].append(elapsed)
         order.append(profile)
+    if digests["kova"] != digests["rust"]:
+        raise ValueError("Kova and Rust stdout SHA-256 digests differ")
     return {
         "schedule": order,
         "paired_runs": pairs,

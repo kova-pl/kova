@@ -33,6 +33,20 @@ class FreestandingRunnerTest(unittest.TestCase):
             ["kova", "rust", "rust", "kova", "kova", "rust", "rust", "kova", "kova", "rust"],
         )
 
+    def test_abba_measurement_rejects_kova_rust_digest_mismatch(self):
+        with mock.patch.object(RUN, "wasm_result",
+                               side_effect=lambda path, *_: (
+                                   "kova-digest" if path.name.startswith("kova") else "rust-digest",
+                                   1.0,
+                                   [],
+                               )):
+            with self.assertRaisesRegex(ValueError, "digests differ"):
+                RUN.measure(
+                    {"kova": Path("kova.wasm"), "rust": Path("rust.wasm")},
+                    1,
+                    1,
+                )
+
     def test_size_ratchet_accepts_target_window(self):
         report = {
             "size_ratchet": [
