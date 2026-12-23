@@ -186,11 +186,18 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           llvm::Value* len,
                           CheckedIndex& out,
                           std::string& err) {
-    if (!idx.v || !idx.v->getType()->isIntegerTy()) {
+    llvm::Value* idx_value = idx.v;
+    if (idx_value && idx_value->getType()->isStructTy()) {
+        const auto* idx_type = types.raw_type(idx.type_id);
+        if (idx_type && idx_type->kind == CBPIR_TY_ENUM) {
+            idx_value = builder.CreateExtractValue(idx_value, {0u});
+        }
+    }
+    if (!idx_value || !idx_value->getType()->isIntegerTy()) {
         std::string idx_type;
-        if (idx.v) {
+        if (idx_value) {
             llvm::raw_string_ostream os(idx_type);
-            idx.v->getType()->print(os);
+            idx_value->getType()->print(os);
         } else {
             idx_type = "<null>";
         }
@@ -202,13 +209,15 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
         err = "cbpir: length operand must be an integer";
         return false;
     }
-    const unsigned idx_bits = idx.v->getType()->getIntegerBitWidth();
+    const unsigned idx_bits = idx_value->getType()->getIntegerBitWidth();
     const unsigned len_bits = len->getType()->getIntegerBitWidth();
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, idx_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-    const bool is_unsigned = types.is_unsigned(idx.type_id);
-    llvm::Value* idx_cmp = extend_index_to_width(builder, idx.v, is_unsigned, cmp_ty);
+    const auto* idx_type_info = types.raw_type(idx.type_id);
+    const bool is_unsigned = types.is_unsigned(idx.type_id) ||
+                             (idx_type_info && idx_type_info->kind == CBPIR_TY_ENUM);
+    llvm::Value* idx_cmp = extend_index_to_width(builder, idx_value, is_unsigned, cmp_ty);
     llvm::Value* len_cmp = (len->getType() == cmp_ty) ? len : builder.CreateZExt(len, cmp_ty);
     llvm::Value* oob = builder.CreateICmpUGE(idx_cmp, len_cmp);
     if (!is_unsigned) {
