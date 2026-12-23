@@ -17,6 +17,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import build_cas
 import stage1.pkg.solver
+import stage1.pkg.supply_chain_caps.{supply_chain_authorize}
 import std.process.{Cmd}
 import std.text.{replace_all, to_lower}
 import std.internal.rt
@@ -663,6 +664,7 @@ struct FetchState {
     result: FetchLock, sources: DomainVec[DependencySource], candidate_sources: DomainVec[DependencySource], candidate_entries: DomainVec[FetchLockEntry], visiting: DomainVec[String], selected: DomainVec[String], links: DomainVec[ManifestEntry],
     solver_requirements: DomainVec[solver.SolverRequirement], solver_candidates: DomainVec[solver.SolverCandidate],
     solver_candidate_identities: DomainVec[String],
+    grant_chain: DomainVec[String],
     root_package: String = "", root_links_native: String = "",
     candidate_identity_error: String = "",
     load_manifest: Option[fn(String) -> Result[FetchManifest, String]] = None,
@@ -677,7 +679,7 @@ pub fn loaded_dependency_sources_destroy(value: LoadedDependencySources) {
 fn fetch_state_destroy(state: FetchState) {
     let result = state.result; let sources = state.sources; let candidate_sources = state.candidate_sources; let candidate_entries = state.candidate_entries; let visiting = state.visiting; let selected = state.selected; let links = state.links
     let requirements = state.solver_requirements; let candidates = state.solver_candidates; let identities = state.solver_candidate_identities
-    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); let mut s = 0; while s < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(s).staging); s += 1 }; dependency_sources_destroy(candidate_sources); let mut j = 0; while j < candidate_entries.len() { fetch_lock_entry_destroy(candidate_entries.index_get(j)); j += 1 }; candidate_entries.drop(); visiting.drop(); selected.drop(); requirements.drop(); identities.drop()
+    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); let mut s = 0; while s < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(s).staging); s += 1 }; dependency_sources_destroy(candidate_sources); let mut j = 0; while j < candidate_entries.len() { fetch_lock_entry_destroy(candidate_entries.index_get(j)); j += 1 }; candidate_entries.drop(); visiting.drop(); selected.drop(); requirements.drop(); identities.drop(); state.grant_chain.drop()
     let mut i = 0; while i < candidates.len() { candidates.index_get(i).dependencies.drop(); i += 1 }; candidates.drop()
 }
 fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[FetchState, String] {
@@ -699,7 +701,7 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
     } else { build_cache_root_path(host_path_join(root, ".kova-cache"))? }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), candidate_sources: DomainVec[DependencySource].new(), candidate_entries: DomainVec[FetchLockEntry].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new(),
-        solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new(), solver_candidate_identities: DomainVec[String].new() })
+        solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new(), solver_candidate_identities: DomainVec[String].new(), grant_chain: DomainVec[String].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch {
@@ -992,6 +994,12 @@ fn fetch_solver_apply(mut state: FetchState) -> Result[void, String] {
     return Ok(void)
 }
 
+fn fetch_supply_chain_check(domain: DomainBuildManifest, package: DomainBuildManifest,
+                            chain: DomainVec[String]) -> Result[void, String] {
+    return supply_chain_authorize(domain.capabilities, domain.allow_unsafe, domain.grants,
+        package.name, package.capabilities, package.allow_unsafe, chain)
+}
+
 fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildManifest, importer: DomainBuildManifest,
     git_root: String, dep: DomainDependency, selections: DomainVec[FetchGitSource], group: String) -> Result[String, String] {
     let requester = fetch_requester(importer, dep)
@@ -1041,6 +1049,10 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
     defer nested_sources.drop(); let mut package_owned = true; defer { if package_owned { domain_manifest_release(package) } }
     if package.name != dep.package || (dep.fingerprint != 0 && package.fingerprint != dep.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias) }
+    if !package.grants.is_empty() {
+        return Err("E0985 supply_chain.delegation_unauthorized: package `" + package.name + "` declares Grant, but only the root manifest may authorize capability delegation")
+    }
+    fetch_supply_chain_check(domain, package, state.grant_chain)?
     let compatible = fetch_version_matches(dep.version, package.version)
     let mut i = 0
     while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
@@ -1092,7 +1104,10 @@ fn fetch_visit_in_domain(state: FetchState, root: String, manifest: DomainBuildM
         let label = if group == 0 { "deps" } else if group == 1 { "build_deps" } else { "dev_deps" }; let mut i = 0
         while i < items.len() { let dep = items.index_get(i)
             if manifest.name == domain.name { fetch_solver_add_requirement(state, dep)? }
-            match fetch_collect_one(state, root, domain, manifest, git_root, dep, sources, label) {
+            state.grant_chain.push(dep.alias)
+            let collected = fetch_collect_one(state, root, domain, manifest, git_root, dep, sources, label)
+            let _grant = state.grant_chain.pop()
+            match collected {
                 Ok(version) => {
                     let mut found = false; let mut j = 0
                     while j < deps.len() { let prior = deps.index_get(j)

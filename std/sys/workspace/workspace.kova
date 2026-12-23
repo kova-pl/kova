@@ -97,6 +97,7 @@ pub struct ManifestLint {
     pub warn: Vec[String],
     pub allow: Vec[String],
 }
+pub struct ManifestGrant { pub via: Vec[String], }
 pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
@@ -106,6 +107,7 @@ pub struct BuildManifest {
     pub allow_experimental: Vec[String],
     pub has_allow_unsafe: bool = false,
     pub allow_unsafe: Vec[String],
+    pub grants: Vec[ManifestGrant],
     pub lint: Option[ManifestLint] = None,
     pub has_explicit_version: bool = false,
     pub publish: bool = true,
@@ -245,7 +247,8 @@ pub fn manifest_value(mut r: ManifestReader, depth: i64) -> Result[i64, String] 
                     if keys.index_get(i) == key { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "duplicate field `" + key + "`")) }
                     i += 1
                 }
-                keys.push(key); manifest_expect(mut r, 58, ":")?
+                keys.push(key)
+                if !manifest_take(mut r, 58)? { manifest_expect(mut r, 61, "=")? }
             }
             let child = manifest_value(mut r, depth + 1)?; children.push(child)
             if manifest_take(mut r, close)? { done = true }
@@ -406,6 +409,35 @@ fn manifest_strings(mut r: ManifestReader, id: i64, paths: bool, glob: bool, ext
     }
     return Ok(move out)
 }
+fn manifest_grant(mut r: ManifestReader, id: i64) -> Result[ManifestGrant, String] {
+    let n = manifest_require(mut r, id, 0, "Grant record")?
+    let mut via = Vec[String].new()
+    let mut found = false
+    for i in 0..n.keys.len() {
+        let key = n.keys.index_get(i)
+        if key != "via" { return Err(manifest_error(r.source, r.file, n.offset, "unknown Grant field `" + key + "`")) }
+        if found { return Err(manifest_error(r.source, r.file, n.offset, "duplicate Grant via field")) }
+        via = manifest_strings(mut r, n.children.index_get(i), false, false, false)?
+        found = true
+    }
+    if !found || via.is_empty() { return Err(manifest_error(r.source, r.file, n.offset, "Grant requires a non-empty via array")) }
+    for package in via.as_slice() {
+        if !manifest_name_valid(package) { return Err(manifest_error(r.source, r.file, n.offset, "invalid Grant package `" + package + "`")) }
+    }
+    return Ok(ManifestGrant { via: via })
+}
+fn manifest_grants(mut r: ManifestReader, id: i64) -> Result[Vec[ManifestGrant], String] {
+    let node = manifest_snapshot(r.nodes.as_slice(), id)
+    let mut out = Vec[ManifestGrant].new()
+    if node.kind == 0 {
+        out.push(manifest_grant(mut r, id)?)
+    } else {
+        let list = manifest_require(mut r, id, 1, "Grant array")?
+        for child in list.children.as_slice() { out.push(manifest_grant(mut r, child)?) }
+    }
+    if out.is_empty() { return Err(manifest_error(r.source, r.file, node.offset, "Grant array must not be empty")) }
+    return Ok(move out)
+}
 fn manifest_options(mut r: ManifestReader, id: i64) -> Result[Vec[ManifestOption], String] {
     let n = manifest_require(mut r, id, 0, "options record")?; let mut out = Vec[ManifestOption].new()
     let mut i = 0
@@ -564,7 +596,7 @@ fn manifest_dependencies(mut r: ManifestReader, id: i64, refs: i64) -> Result[Ve
 }
 pub fn manifest_new() -> BuildManifest {
     return BuildManifest { name: "", version: "0.1.0", fingerprint: 0, min_keel_version: "0.1.0", paths: Vec[String].new(),
-        allow_experimental: Vec[String].new(), has_allow_unsafe: false, allow_unsafe: Vec[String].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
+        allow_experimental: Vec[String].new(), has_allow_unsafe: false, allow_unsafe: Vec[String].new(), grants: Vec[ManifestGrant].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
         build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new() }
 }
 pub fn build_manifest_destroy(move _manifest: BuildManifest) -> void {}
@@ -728,6 +760,7 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
                 j += 1
             }
         }
+        else if key == "grant" || key == "grants" { m.grants = manifest_grants(mut r, child)? }
         else if key == "keel" { let version = manifest_version(mut r, child)?
             if !has_kova_version { m.min_keel_version = version } }
         else if key == "fingerprint" {
@@ -978,7 +1011,15 @@ pub fn parse_mod_kova(source: String) -> Result[ModKovaManifest, String] {
                     else { if binding == "workspace" { "Workspace" } else { "Mod" } }
             }
         }
-        if word != "Mod" && word != "Workspace" { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected Mod or Workspace literal")) }
+        if word == "Grant" {
+            let id = manifest_value(mut r, 0)?
+            let Some(mut package) = move out.package else { return Err(manifest_error(r.source, r.file, start, "Grant requires a preceding root Mod declaration")) }
+            package.grants.push(manifest_grant(mut r, id)?)
+            out.package = Some(move package)
+            let _semi = manifest_take(mut r, 59)?; manifest_skip(mut r)?
+            continue
+        }
+        if word != "Mod" && word != "Workspace" { return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "expected Mod, Grant or Workspace literal")) }
         let is_mod = word == "Mod"
         if binding != "" && (if is_mod { binding != "mod" && binding != "mod_info" } else { binding != "workspace" }) {
             return Err(manifest_error(r.source, r.file, manifest_pos(mut r), "manifest type does not match its declaration"))
