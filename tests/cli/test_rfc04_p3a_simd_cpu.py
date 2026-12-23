@@ -1,10 +1,12 @@
 """RFC-04 P3a coverage for CPU selection and portable scalar SIMD fallback."""
 
 import os
+import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,16 +34,75 @@ fn main() -> i64 {
             entry = work / "main.kova"
             entry.write_text(source, encoding="utf-8")
             generic = self.run_kova(work, "check", "--emit-llvm", "--cpu=generic", entry).stdout
-            self.assertIn('target-cpu="generic"', generic)
+            self.assertIn('"target-cpu"="generic"', generic)
+            self.assertIn('"target-features"', generic)
 
-    def test_cpu_native_is_accepted(self):
-        source = "fn main() -> i64 { return 0 }\n"
-        with tempfile.TemporaryDirectory(prefix="kova-rfc04-p3a-native-") as directory:
-            work = Path(directory)
-            entry = work / "main.kova"
-            entry.write_text(source, encoding="utf-8")
-            result = self.run_kova(work, "check", "--cpu=native", entry)
-            self.assertEqual(result.returncode, 0)
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="kova-cpu-")
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.entry = self.work / "main.kova"
+        self.entry.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
+
+    def profile(self, command, *options):
+        ir = self.run_kova(self.work, command, "--emit-llvm", *options, self.entry).stdout
+        definitions = re.findall(r"^define .* #([0-9]+).*", ir, re.M)
+        self.assertTrue(definitions, ir[:500])
+        profiles = set()
+        for group in set(definitions):
+            attrs = re.search(rf"^attributes #{group} = .*", ir, re.M).group()
+            self.assertIn('"target-features"', attrs)
+            profiles.add(re.search(r'"target-cpu"="([^"]+)"', attrs).group(1))
+        self.assertEqual(len(profiles), 1)
+        return profiles.pop()
+
+    def test_x86_profiles_and_release_object(self):
+        target = "--target=x86_64-unknown-linux-gnu"
+        for cpu in ("generic", "x86-64-v2", "x86-64-v3", "x86-64-v4"):
+            with self.subTest(cpu=cpu):
+                self.assertEqual(self.profile("check", target, "--cpu=" + cpu), cpu)
+        self.assertEqual(self.profile("check", target), "generic")
+        self.assertEqual(self.profile("check", target, "-O2"), "x86-64-v2")
+        self.assertEqual(self.profile("build", target, "--release", "--emit-obj",
+                                      "-o", "release.o"), "x86-64-v2")
+        self.assertTrue((self.work / "release.o").is_file())
+
+    def test_apple_profiles(self):
+        target = "--target=aarch64-apple-macosx"
+        self.assertEqual(self.profile("check", target, "--cpu=apple-m2"), "apple-m2")
+        self.assertEqual(self.profile("check", target, "--release"), "apple-m1")
+
+    def test_native_commands_and_run_default(self):
+        native = self.profile("check", "--cpu=native")
+        self.assertEqual(self.profile("run"), native)
+        for command in ("build", "run", "test", "compile"):
+            with self.subTest(command=command):
+                self.run_kova(self.work, command, "--cpu=native", self.entry)
+
+    def test_manifest_and_override(self):
+        manifest = self.work / "mod.kova"
+        target = "--target=x86_64-unknown-linux-gnu"
+        for text in ('Mod { name: "probe", cpu: "x86-64-v3" }',
+                     'Mod { name: "probe" }\n[build]\ncpu = "x86-64-v3"'):
+            with self.subTest(text=text):
+                manifest.write_text(text, encoding="utf-8")
+                self.assertEqual(self.profile("check", target, "--release"), "x86-64-v3")
+                self.assertEqual(self.profile("check", target, "--cpu=generic"), "generic")
+
+    @unittest.skipIf(os.name == "nt", "POSIX plugin fixture")
+    def test_bench_cpu_forwarding(self):
+        plugin = self.work / "kova-bench"
+        plugin.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+        plugin.chmod(0o755)
+        with patch.dict(os.environ, KOVA_TOOL_PATH=str(self.work),
+                        PATH=str(self.work) + os.pathsep + os.environ["PATH"]):
+            def bench(*args):
+                return self.run_kova(self.work, "bench", self.entry, *args).stdout.splitlines()
+            self.assertEqual(bench("--", "arg")[1:], ["--cpu=native", "--", "arg"])
+            self.assertEqual(bench("--target=wasm32-unknown-unknown")[-1], "--cpu=generic")
+            (self.work / "mod.kova").write_text('Mod { name: "probe", cpu: "generic" }')
+            self.assertEqual(bench()[-1], "--cpu=generic")
+            self.assertEqual(bench("--cpu=native")[1:], ["--cpu=native"])
 
 
 if __name__ == "__main__":
