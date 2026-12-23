@@ -1,0 +1,80 @@
+import std.meta
+import std.meta.{TypeKind}
+import std.derive.{derive_decode_json, derive_display, derive_eq}
+
+struct Point { pub x: i64, pub y: i64 }
+enum Action { Stop, Move(i64, String) }
+
+fn shape[T]() -> String {
+    comptime if meta.kind[T]() == TypeKind.Struct { return "record" }
+    else comptime if meta.kind[T]() == TypeKind.Enum { return "tagged" }
+    else { return "other" }
+}
+
+fn offset[T](value: T, dx: String, dy: String) -> Result[T, String] {
+    let point = meta.construct_struct[T](|f| {
+        let delta = if f.index == 0 { dx } else { dy }
+        let n = derive_decode_json[f.Type](delta)?
+        meta.field_get(value, f) + n
+    })
+    return Ok(point)
+}
+
+fn movement[T](distance: String, direction: String) -> Result[T, String] {
+    let action = meta.construct_variant[T](1, |p| {
+        let raw = if p.index == 0 { distance } else { direction }
+        derive_decode_json[p.Type](raw)?
+    })
+    return Ok(action)
+}
+
+fn describe[T](action: T) -> String {
+    return meta.match_variant(action, |v, payloads| {
+        let mut out = v.name
+        comptime for p in payloads {
+            out = out + "/" + derive_display[p.Type](p.value)
+        }
+        out
+    })
+}
+
+fn differences[T](a: T, b: T) -> i64 {
+    return meta.match_variant_pair(a, b, |v, left, right| {
+        let mut count: i64 = 0
+        comptime for p in left {
+            if !derive_eq[p.Type](p.value, meta.payload_get(right, p)) { count += 1 }
+        }
+        count
+    }, |x, y| (x.index - y.index) * 10)
+}
+
+@test("kind and fallible field construction")
+fn fields() {
+    assert(shape[Point]() == "record")
+    assert(shape[Action]() == "tagged")
+    assert(shape[i64]() == "other")
+    let p = Point { x: 2, y: 9 }
+    let moved = offset(p, "3", "4") catch { assert(false); return }
+    assert(moved.x == 5 && moved.y == 13)
+    assert(offset(p, "3", "invalid").is_err())
+}
+
+@test("variant payload types and early errors")
+fn variants() {
+    let a = movement[Action]("4", "\"east\"") catch { assert(false); return }
+    assert(describe(a) == "Move/4/east")
+    assert(describe(Action.Stop) == "Stop")
+    assert(movement[Action]("bad", "\"east\"").is_err())
+    assert(movement[Action]("4", "bad").is_err())
+}
+
+@test("equal tags visit both payloads and mismatched tags preserve order")
+fn paired() {
+    let a = Action.Move(1, "west")
+    assert(differences(a, a) == 0)
+    assert(differences(Action.Stop, Action.Stop) == 0)
+    assert(differences(a, Action.Move(1, "east")) == 1)
+    assert(differences(a, Action.Move(2, "east")) == 2)
+    assert(differences(Action.Stop, a) == -10)
+    assert(differences(a, Action.Stop) == 10)
+}

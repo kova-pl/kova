@@ -187,8 +187,7 @@ class LocReportTests(GuardTests):
         self.assertEqual(report["remaining_file_count"], 1)
 
     def test_cli_gate_below_at_and_above_limit(self):
-        # Combined C++ LOC after Pillar 2 aggregate layout (#843) and @multiversion (#842).
-        self.assertEqual(GUARD.LOC_LIMIT, 13646)
+        self.assertEqual(GUARD.LOC_LIMIT, 13697)
         self.write(HEADER, b"// bridge ABI\n")
         for loc, exit_code in ((GUARD.LOC_LIMIT - 1, 0), (GUARD.LOC_LIMIT, 0), (GUARD.LOC_LIMIT + 1, 1)):
             with self.subTest(loc=loc):

@@ -592,6 +592,10 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
     const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
     if (ins.opcode == CBPIR_OP_VAR) {
         if (find_local(fctx, ins.op0, out)) return true;
+        if (auto it = rodata_by_sym_.find(ins.op0); it != rodata_by_sym_.end()) {
+            out = it->second;
+            return true;
+        }
         auto tit = tls_by_sym_.find(ins.op0);
         if (tit != tls_by_sym_.end()) {
             out = tit->second;

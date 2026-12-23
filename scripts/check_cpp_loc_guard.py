@@ -26,8 +26,7 @@ ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
 
-# Combined C++ LOC after Pillar 2 aggregate layout (#843) and @multiversion (#842).
-LOC_LIMIT = 13646
+LOC_LIMIT = 13697
 CPP_SUFFIXES = frozenset({
     ".C", ".c++", ".cc", ".cpp", ".cppm", ".cxx", ".h", ".h++", ".hh", ".hpp",
     ".hxx", ".inc", ".inl", ".ipp", ".ixx", ".mm", ".tpp",

@@ -453,6 +453,7 @@ private:
     std::vector<bool> fn_is_compact_res_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
     std::unordered_map<uint32_t, PirPlace> tls_by_sym_;
+    std::unordered_map<uint32_t, PirPlace> rodata_by_sym_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> vtable_globals_;
     std::unordered_map<std::string, uint64_t> ctx_slot_ids_;
     std::unordered_map<std::string, uint32_t> private_trait_vtable_; // trait_name -> unique vtable global idx
