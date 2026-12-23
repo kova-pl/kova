@@ -112,6 +112,18 @@ class BenchTests(unittest.TestCase):
         path.write_text('{"benchmarks":[{}]}')
         self.bench(*args, status=1)
 
+    def test_fail_regression_requires_matching_benchmark(self):
+        base = self.root / "base.json"
+        base.write_text(json.dumps({"benchmarks": [{"name": "other", "median_ns": 10}]}))
+        args = ("--runs=1", "--warmup=0", "--compare", base)
+        self.assertIn("N/A", self.bench(*args))
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--fail-regression=5"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no comparable benchmarks matched baseline for --fail-regression", result.stderr)
+
     def test_bench_asm_and_asm_json(self):
         text = self.bench("--asm", "hot_sum", "--runs=1", "--warmup=0")
         self.assertRegex(text, r"(?m)^.*hot_sum.*>?:$")
