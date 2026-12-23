@@ -1012,6 +1012,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         // (e.g., 8 KiB entities behind $scoped_mut.*) are never loaded by value.
         PirPlace base_pl{};
         if (eval_place(fctx, ins.op0, base_pl, err)) {
+            if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base_pl.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
                 base_ptr = builder_.CreateAlignedLoad(types_.ptr_type(), base_pl.ptr,

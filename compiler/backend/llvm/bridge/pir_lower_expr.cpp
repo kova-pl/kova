@@ -1645,6 +1645,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
     case CBPIR_OP_DEREF: {
         PirPlace pl{};
         if (!eval_place(fctx, inst_local, pl, err)) return false;
+        if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty || ty->isVoidTy()) { out = {}; return true; }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
