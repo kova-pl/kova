@@ -162,6 +162,7 @@ inline constexpr uint32_t CBPIR_FN_MV_ARM64_DOTPROD  = 1u << 28;
 inline constexpr uint32_t CBPIR_FN_MV_ARM64_CRC32    = 1u << 29;
 inline constexpr uint32_t CBPIR_FN_MV_ARM64_SVE      = 1u << 30;
 inline constexpr uint32_t CBPIR_FN_MV_TARGET_MASK    = 127u << 24;
+inline constexpr uint32_t CBPIR_FN_FAST_MATH       = 1u << 22;
 inline constexpr uint32_t CBPIR_FN_OPTSIZE         = 1u << 23;
 
 // ---------------------------------------------------------------------------
@@ -434,6 +435,7 @@ enum CbpirConstSubKind : uint32_t {
     CBPIR_CONST_STR  = 3u,
     CBPIR_CONST_BOOL = 4u,
     CBPIR_CONST_CHAR = 5u,
+    CBPIR_CONST_UNDEF = 6u,
 };
 
 // Tagged generic operand words in ExtraU32Tab (2 words: [tag, payload])
