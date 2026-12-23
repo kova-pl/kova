@@ -297,6 +297,25 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", result.stderr)
             self.assertFalse((root / "cache" / "v0.5.0" / "test-target" / "toolchain").exists())
 
+    def test_offline_current_marker_must_match_exact_selector(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "mod.kova").write_text(
+                'Mod {name: "app", version: "0.1.0", toolchain: "v0.5.0"}\n',
+                encoding="utf-8",
+            )
+            cache = root / "cache"
+            cache.mkdir()
+            (cache / "current.json").write_text(
+                json.dumps({"version": "v0.5.2", "target": "test-target", "path": str(root / "toolchain")}),
+                encoding="utf-8",
+            )
+            result = run_update(project, cache, "--offline")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--offline requires --archive FILE", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
