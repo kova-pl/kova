@@ -1,0 +1,122 @@
+import std.collections.{RingBuf, SmallVec, ArrayVec}
+import std.ffi.{out_i64}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn sum_fixed[const N: usize](arr: [N]i64) -> i64 {
+    let mut sum: i64 = 0
+    for i in 0..arr.len() { sum += arr[i] }
+    return sum
+}
+
+const fn signed[const K: i64]() -> i64 { return K }
+const MIN_ARG: i64 = signed[-9223372036854775808]()
+fn flag[const B: bool]() -> bool { return B }
+
+fn comparisons[const N: i64]() {
+    assert(flag[N < 3]() && flag[N > 1]())
+    assert(flag[N <= 2]() && flag[N >= 2]())
+    assert(flag[N == 2]() && !flag[N != 2]())
+}
+
+fn power_of_two[const N: usize]() -> bool {
+    if N == 0 { return false }
+    return (N & (N - 1)) == 0 && N > 0
+}
+
+fn symbolic[const N: usize]() -> void {
+    let a: [N + 1]i64 = [7; N + 1]
+    let b: [N * 2]u8 = [0; N * 2]
+    let mut v = SmallVec[i64, N + 1].new()
+    assert(a.len() == N.lossy_to[i64]() + 1)
+    assert(b.len() == N.lossy_to[i64]() * 2)
+    assert(v.inline_capacity() == a.len())
+    v.drop()
+}
+
+@unique
+struct Token { id: i64, log: *mut i64 }
+
+impl Drop for Token {
+    fn drop(move self) -> void {
+        unsafe { *self.log = *self.log * 10 + self.id }
+    }
+}
+
+fn check_tuple_drop() -> void {
+    let mut log = out_i64()
+    let a = Token { id: 1, log: log.as_mut_ptr() }
+    let b = Token { id: 2, log: log.as_mut_ptr() }
+    let ((_, x), _) = ((move a, 1), move b)
+    assert(x == 1)
+    assert(log.get() == 21)
+}
+
+fn check_drop() -> void {
+    let mut log = out_i64()
+    let mut r = RingBuf[Token, 3].new()
+    for i in 1..4 {
+        assert(r.push(Token { id: i, log: log.as_mut_ptr() }).is_ok())
+    }
+    let Some(move old) = r.push_overwrite(Token { id: 4, log: log.as_mut_ptr() }) else { assert(false); return }
+    assert(log.get() == 0)
+    drop(move old)
+    assert(log.get() == 1)
+    r.clear()
+    assert(log.get() == 1234)
+    for i in 5..8 {
+        assert(r.push(Token { id: i, log: log.as_mut_ptr() }).is_ok())
+    }
+    r.drop()
+    assert(log.get() == 1234567)
+}
+
+fn check_ring() -> void {
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut r = RingBuf[i64, 4].new()
+    assert(r.capacity() == 4 && r.remaining() == 4 && r.is_empty())
+    assert(r.pop() == None && r.peek_front().is_none())
+    assert(r.push_overwrite(1) == None)
+    for i in 2..5 { assert(r.push(i).is_ok()) }
+    assert(r.is_full() && r.remaining() == 0)
+    assert(match r.push(9) { Err(err) => err.value == 9, Ok(_) => false })
+    assert(r.pop() == Some(1) && r.pop() == Some(2))
+    assert(r.remaining() == 2)
+    assert(r.push(5).is_ok() && r.push(6).is_ok())
+    assert(r.push_overwrite(7) == Some(3))
+    let Some(front) = r.peek_front() else { assert(false); return }
+    assert(front.len() == 1 && front[0] == 4)
+    for i in 4..8 { assert(r.pop() == Some(i)) }
+    assert(r.len() == 0)
+    r.drop()
+
+    let mut zero = RingBuf[i64, 0].new()
+    assert(zero.is_full() && zero.is_empty() && zero.remaining() == 0)
+    assert(match zero.push(8) { Err(err) => err.value == 8, Ok(_) => false })
+    assert(zero.push_overwrite(9) == Some(9))
+    assert(zero.pop() == None && zero.peek_front().is_none())
+    zero.clear()
+    zero.drop()
+    assert(unsafe { keel_rt_audit_alloc_total() } == before)
+}
+
+fn main() -> i64 {
+    check_ring()
+    check_drop()
+    check_tuple_drop()
+    let mut a = ArrayVec[i64, 2].new()
+    assert(a.capacity() == 2 && a.push(7).is_ok() && a.pop() == Some(7))
+    a.drop()
+    assert(sum_fixed([1, 2, 3]) == 6 && sum_fixed[2]([4, 5]) == 9)
+    assert(MIN_ARG == -9223372036854775808 && signed[-9223372036854775808]() == MIN_ARG)
+    assert(signed[-7]() == -7 && signed[12]() == 12)
+    comparisons[2]()
+    assert(flag[1 < 2]() && !flag[1 > 2]())
+    assert(flag[2 <= 2]() && flag[2 >= 2]())
+    assert(flag[1 != 2]() && !flag[1 == 2]())
+    assert(flag[true]() && !flag[false]())
+    assert(power_of_two[8]() && !power_of_two[6]() && !power_of_two[0]())
+    symbolic[3]()
+    symbolic[5]()
+    return 0
+}
