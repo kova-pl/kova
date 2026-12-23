@@ -417,6 +417,8 @@ private:
                           llvm::Value* is_err_ret = nullptr);
     bool emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, std::string& err);
     bool emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid, PirVal& out, std::string& err);
+    llvm::Value* emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* result, llvm::Value* x,
+                              llvm::Value* y, llvm::Value* z, bool uns);
     bool emit_binary(FnCtx& fctx, const cbpir::CbpirInst& ins, const PirVal& lhs, const PirVal& rhs,
                      PirVal& out, std::string& err);
     bool emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b, PirVal& out, std::string& err);

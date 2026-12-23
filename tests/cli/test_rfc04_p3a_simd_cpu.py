@@ -49,6 +49,20 @@ fn main() -> i64 {
         self.entry = self.work / "main.kova"
         self.entry.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
 
+    def assert_trap(self, body, message):
+        self.entry.write_text("fn main() -> i64 {\n" + body + "\nreturn 0\n}\n")
+        result = self.run_kova(self.work, "run", self.entry, status=101)
+        self.assertIn(message, result.stderr)
+
+    def test_direct_simd_window_traps(self):
+        for kind, value in (("i32", "-1"), ("i64", "0"), ("u64", "4294967296")):
+            for op in ("load", "store"):
+                with self.subTest(kind=kind, op=op):
+                    body = f"let data: []mut u8 = [1, 2]\nlet offset: {kind} = {value}\n"
+                    body += ("let _ = builtin.load_u8x16(data, offset)" if op == "load" else
+                             "builtin.store_u8x16(data, offset, builtin.splat_u8x16(9))")
+                    self.assert_trap(body, "slice index out of bounds")
+
     def profile(self, command, *options):
         ir = self.run_kova(self.work, command, "--emit-llvm", *options, self.entry).stdout
         definitions = re.findall(r"^define .* #([0-9]+).*", ir, re.M)
