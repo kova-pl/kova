@@ -1,10 +1,12 @@
-//! Owned atomic cells. retain() shares the same storage across tasks.
+//! Inline atomic values and owned atomic cells. retain() shares the same storage across tasks.
 //! Invalid orderings fail before accessing the value. Strong CAS returns
 //! (observed value, exchanged), including on a comparison mismatch.
 package std.sync.atomic
 
 import core.atomic.{MemoryOrder, valid_load_order, valid_store_order,
     valid_rmw_order, valid_cmpxchg_orders, atomic_load_i64, atomic_store_i64,
+    atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64,
+    atomic_load_usize, atomic_store_usize, atomic_load_bool, atomic_store_bool,
     atomic_fetch_add_i64_ordered, atomic_cmpxchg_i64_relaxed_failure}
 import std.mem.{__alloc_state, __free_state}
 
@@ -289,4 +291,930 @@ impl SyncAtomicBool {
 
 impl Drop for SyncAtomicBool {
     fn drop(move self) { self.cell.drop() }
+}
+
+/// Inline cells must stay at a stable address during concurrent access.
+/// Use only atomic methods until every other user of the address has finished.
+/// Loads accept Relaxed, Acquire or SeqCst. Stores accept Relaxed, Release
+/// or SeqCst. CAS failure must be a valid load no stronger than success.
+pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn memory_order(order: Ordering) -> MemoryOrder {
+    return match order {
+        .Relaxed => MemoryOrder.Relaxed,
+        .Acquire => MemoryOrder.Acquire,
+        .Release => MemoryOrder.Release,
+        .AcqRel => MemoryOrder.AcqRel,
+        .SeqCst => MemoryOrder.SeqCst,
+    }
+}
+
+// Intrinsic orders must be literals at lowering time. The core RMW wrappers
+// use fixed orders, so dispatch here to preserve the requested ordering.
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_exchange_u32(addr: usize, value: u32, order: MemoryOrder) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_add_u32(addr: usize, value: u32, order: MemoryOrder) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_sub_u32(addr: usize, value: u32, order: MemoryOrder) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_and_u32(addr: usize, value: u32, order: MemoryOrder) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_or_u32(addr: usize, value: u32, order: MemoryOrder) -> u32
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_cmpxchg_u32(addr: usize, expected: u32, desired: u32,
+    out: usize, success: MemoryOrder, failure: MemoryOrder) -> bool
+
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_exchange_u64(addr: usize, value: u64, order: MemoryOrder) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_add_u64(addr: usize, value: u64, order: MemoryOrder) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_sub_u64(addr: usize, value: u64, order: MemoryOrder) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_and_u64(addr: usize, value: u64, order: MemoryOrder) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_or_u64(addr: usize, value: u64, order: MemoryOrder) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_cmpxchg_u64(addr: usize, expected: u64, desired: u64,
+    out: usize, success: MemoryOrder, failure: MemoryOrder) -> bool
+
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_exchange_usize(addr: usize, value: usize, order: MemoryOrder) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_add_usize(addr: usize, value: usize, order: MemoryOrder) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_sub_usize(addr: usize, value: usize, order: MemoryOrder) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_and_usize(addr: usize, value: usize, order: MemoryOrder) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_or_usize(addr: usize, value: usize, order: MemoryOrder) -> usize
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_cmpxchg_usize(addr: usize, expected: usize, desired: usize,
+    out: usize, success: MemoryOrder, failure: MemoryOrder) -> bool
+
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_exchange_u8(addr: usize, value: u8, order: MemoryOrder) -> u8
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_and_u8(addr: usize, value: u8, order: MemoryOrder) -> u8
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_fetch_or_u8(addr: usize, value: u8, order: MemoryOrder) -> u8
+@no_alloc
+@no_suspend
+extern "C" fn __kova_atomic_cmpxchg_u8(addr: usize, expected: u8, desired: u8,
+    out: usize, success: MemoryOrder, failure: MemoryOrder) -> bool
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn bool_byte(value: bool) -> u8 {
+    return if value { 1 } else { 0 }
+}
+
+@repr(.c, align: 4)
+pub struct AtomicU32 {
+    value: u32,
+}
+
+impl AtomicU32 {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn new(value: u32) -> AtomicU32 {
+        return AtomicU32 { value: value }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn addr(mut self) -> usize {
+        return unsafe { builtin.addr(builtin.stack_addr(self)) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn load(mut self, order: Ordering) -> u32 {
+        let mode = memory_order(order)
+        assert(valid_load_order(mode))
+        let addr = self.addr()
+        return match order {
+            .Relaxed => atomic_load_u32(addr, .Relaxed),
+            .Acquire => atomic_load_u32(addr, .Acquire),
+            _ => atomic_load_u32(addr, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn store(mut self, value: u32, order: Ordering) -> void {
+        let mode = memory_order(order)
+        assert(valid_store_order(mode))
+        let addr = self.addr()
+        match order {
+            .Relaxed => atomic_store_u32(addr, value, .Relaxed),
+            .Release => atomic_store_u32(addr, value, .Release),
+            _ => atomic_store_u32(addr, value, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn swap(mut self, value: u32, order: Ordering) -> u32 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_exchange_u32(addr, value, .Relaxed),
+                .Acquire => __kova_atomic_exchange_u32(addr, value, .Acquire),
+                .Release => __kova_atomic_exchange_u32(addr, value, .Release),
+                .AcqRel => __kova_atomic_exchange_u32(addr, value, .AcqRel),
+                .SeqCst => __kova_atomic_exchange_u32(addr, value, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_add(mut self, val: u32, order: Ordering) -> u32 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_add_u32(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_add_u32(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_add_u32(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_add_u32(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_add_u32(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_sub(mut self, val: u32, order: Ordering) -> u32 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_sub_u32(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_sub_u32(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_sub_u32(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_sub_u32(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_sub_u32(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_and(mut self, val: u32, order: Ordering) -> u32 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_and_u32(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_and_u32(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_and_u32(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_and_u32(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_and_u32(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_or(mut self, val: u32, order: Ordering) -> u32 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_or_u32(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_or_u32(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_or_u32(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_or_u32(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_or_u32(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn compare_exchange(mut self, current: u32, desired_value: u32,
+        success: Ordering, failure: Ordering) -> Result[u32, u32] {
+        assert(valid_cmpxchg_orders(memory_order(success), memory_order(failure)))
+        let addr = self.addr()
+        let expected = current
+        let desired = desired_value
+        let mut observed: u32 = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let exchanged = unsafe {
+            match success {
+                .Relaxed => __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .Relaxed, .Relaxed),
+                .Acquire => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .Acquire, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .Acquire, .Acquire)
+                },
+                .Release => __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .Release, .Relaxed),
+                .AcqRel => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .AcqRel, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .AcqRel, .Acquire)
+                },
+                .SeqCst => match failure {
+                    .Relaxed => __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .SeqCst, .Relaxed),
+                    .Acquire => __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .SeqCst, .Acquire),
+                    _ => __kova_atomic_cmpxchg_u32(addr, expected, desired, out, .SeqCst, .SeqCst),
+                },
+            }
+        }
+        if exchanged { return Ok(current) }
+        return Err(observed)
+    }
+}
+
+@repr(.c, align: 8)
+pub struct AtomicU64 {
+    value: u64,
+}
+
+impl AtomicU64 {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn new(value: u64) -> AtomicU64 {
+        return AtomicU64 { value: value }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn addr(mut self) -> usize {
+        return unsafe { builtin.addr(builtin.stack_addr(self)) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn load(mut self, order: Ordering) -> u64 {
+        let mode = memory_order(order)
+        assert(valid_load_order(mode))
+        let addr = self.addr()
+        return match order {
+            .Relaxed => atomic_load_u64(addr, .Relaxed),
+            .Acquire => atomic_load_u64(addr, .Acquire),
+            _ => atomic_load_u64(addr, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn store(mut self, value: u64, order: Ordering) -> void {
+        let mode = memory_order(order)
+        assert(valid_store_order(mode))
+        let addr = self.addr()
+        match order {
+            .Relaxed => atomic_store_u64(addr, value, .Relaxed),
+            .Release => atomic_store_u64(addr, value, .Release),
+            _ => atomic_store_u64(addr, value, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn swap(mut self, value: u64, order: Ordering) -> u64 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_exchange_u64(addr, value, .Relaxed),
+                .Acquire => __kova_atomic_exchange_u64(addr, value, .Acquire),
+                .Release => __kova_atomic_exchange_u64(addr, value, .Release),
+                .AcqRel => __kova_atomic_exchange_u64(addr, value, .AcqRel),
+                .SeqCst => __kova_atomic_exchange_u64(addr, value, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_add(mut self, val: u64, order: Ordering) -> u64 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_add_u64(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_add_u64(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_add_u64(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_add_u64(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_add_u64(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_sub(mut self, val: u64, order: Ordering) -> u64 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_sub_u64(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_sub_u64(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_sub_u64(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_sub_u64(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_sub_u64(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_and(mut self, val: u64, order: Ordering) -> u64 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_and_u64(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_and_u64(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_and_u64(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_and_u64(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_and_u64(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_or(mut self, val: u64, order: Ordering) -> u64 {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_or_u64(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_or_u64(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_or_u64(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_or_u64(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_or_u64(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn compare_exchange(mut self, current: u64, desired_value: u64,
+        success: Ordering, failure: Ordering) -> Result[u64, u64] {
+        assert(valid_cmpxchg_orders(memory_order(success), memory_order(failure)))
+        let addr = self.addr()
+        let expected = current
+        let desired = desired_value
+        let mut observed: u64 = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let exchanged = unsafe {
+            match success {
+                .Relaxed => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Relaxed, .Relaxed),
+                .Acquire => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Acquire, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Acquire, .Acquire)
+                },
+                .Release => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Release, .Relaxed),
+                .AcqRel => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .AcqRel, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .AcqRel, .Acquire)
+                },
+                .SeqCst => match failure {
+                    .Relaxed => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .Relaxed),
+                    .Acquire => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .Acquire),
+                    _ => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .SeqCst),
+                },
+            }
+        }
+        if exchanged { return Ok(current) }
+        return Err(observed)
+    }
+}
+
+@repr(.c, align: 8)
+pub struct AtomicI64 {
+    value: i64,
+}
+
+impl AtomicI64 {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn new(value: i64) -> AtomicI64 {
+        return AtomicI64 { value: value }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn addr(mut self) -> usize {
+        return unsafe { builtin.addr(builtin.stack_addr(self)) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn load(mut self, order: Ordering) -> i64 {
+        let mode = memory_order(order)
+        assert(valid_load_order(mode))
+        let addr = self.addr()
+        return match order {
+            .Relaxed => atomic_load_i64(addr, .Relaxed),
+            .Acquire => atomic_load_i64(addr, .Acquire),
+            _ => atomic_load_i64(addr, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn store(mut self, value: i64, order: Ordering) -> void {
+        let mode = memory_order(order)
+        assert(valid_store_order(mode))
+        let addr = self.addr()
+        match order {
+            .Relaxed => atomic_store_i64(addr, value, .Relaxed),
+            .Release => atomic_store_i64(addr, value, .Release),
+            _ => atomic_store_i64(addr, value, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn swap(mut self, value: i64, order: Ordering) -> i64 {
+        let addr = self.addr()
+        let bits = builtin.bitcast[u64](value)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_exchange_u64(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_exchange_u64(addr, bits, .Acquire),
+                .Release => __kova_atomic_exchange_u64(addr, bits, .Release),
+                .AcqRel => __kova_atomic_exchange_u64(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_exchange_u64(addr, bits, .SeqCst),
+            }
+        }
+        return builtin.bitcast[i64](old)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_add(mut self, val: i64, order: Ordering) -> i64 {
+        let addr = self.addr()
+        let bits = builtin.bitcast[u64](val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_add_u64(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_add_u64(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_add_u64(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_add_u64(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_add_u64(addr, bits, .SeqCst),
+            }
+        }
+        return builtin.bitcast[i64](old)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_sub(mut self, val: i64, order: Ordering) -> i64 {
+        let addr = self.addr()
+        let bits = builtin.bitcast[u64](val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_sub_u64(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_sub_u64(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_sub_u64(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_sub_u64(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_sub_u64(addr, bits, .SeqCst),
+            }
+        }
+        return builtin.bitcast[i64](old)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_and(mut self, val: i64, order: Ordering) -> i64 {
+        let addr = self.addr()
+        let bits = builtin.bitcast[u64](val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_and_u64(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_and_u64(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_and_u64(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_and_u64(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_and_u64(addr, bits, .SeqCst),
+            }
+        }
+        return builtin.bitcast[i64](old)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_or(mut self, val: i64, order: Ordering) -> i64 {
+        let addr = self.addr()
+        let bits = builtin.bitcast[u64](val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_or_u64(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_or_u64(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_or_u64(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_or_u64(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_or_u64(addr, bits, .SeqCst),
+            }
+        }
+        return builtin.bitcast[i64](old)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn compare_exchange(mut self, current: i64, desired_value: i64,
+        success: Ordering, failure: Ordering) -> Result[i64, i64] {
+        assert(valid_cmpxchg_orders(memory_order(success), memory_order(failure)))
+        let addr = self.addr()
+        let expected = builtin.bitcast[u64](current)
+        let desired = builtin.bitcast[u64](desired_value)
+        let mut observed: u64 = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let exchanged = unsafe {
+            match success {
+                .Relaxed => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Relaxed, .Relaxed),
+                .Acquire => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Acquire, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Acquire, .Acquire)
+                },
+                .Release => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .Release, .Relaxed),
+                .AcqRel => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .AcqRel, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .AcqRel, .Acquire)
+                },
+                .SeqCst => match failure {
+                    .Relaxed => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .Relaxed),
+                    .Acquire => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .Acquire),
+                    _ => __kova_atomic_cmpxchg_u64(addr, expected, desired, out, .SeqCst, .SeqCst),
+                },
+            }
+        }
+        if exchanged { return Ok(current) }
+        return Err(builtin.bitcast[i64](observed))
+    }
+}
+
+@repr(.c, align: 8)
+pub struct AtomicUsize {
+    value: usize,
+}
+
+impl AtomicUsize {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn new(value: usize) -> AtomicUsize {
+        return AtomicUsize { value: value }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn addr(mut self) -> usize {
+        return unsafe { builtin.addr(builtin.stack_addr(self)) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn load(mut self, order: Ordering) -> usize {
+        let mode = memory_order(order)
+        assert(valid_load_order(mode))
+        let addr = self.addr()
+        return match order {
+            .Relaxed => atomic_load_usize(addr, .Relaxed),
+            .Acquire => atomic_load_usize(addr, .Acquire),
+            _ => atomic_load_usize(addr, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn store(mut self, value: usize, order: Ordering) -> void {
+        let mode = memory_order(order)
+        assert(valid_store_order(mode))
+        let addr = self.addr()
+        match order {
+            .Relaxed => atomic_store_usize(addr, value, .Relaxed),
+            .Release => atomic_store_usize(addr, value, .Release),
+            _ => atomic_store_usize(addr, value, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn swap(mut self, value: usize, order: Ordering) -> usize {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_exchange_usize(addr, value, .Relaxed),
+                .Acquire => __kova_atomic_exchange_usize(addr, value, .Acquire),
+                .Release => __kova_atomic_exchange_usize(addr, value, .Release),
+                .AcqRel => __kova_atomic_exchange_usize(addr, value, .AcqRel),
+                .SeqCst => __kova_atomic_exchange_usize(addr, value, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_add(mut self, val: usize, order: Ordering) -> usize {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_add_usize(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_add_usize(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_add_usize(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_add_usize(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_add_usize(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_sub(mut self, val: usize, order: Ordering) -> usize {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_sub_usize(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_sub_usize(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_sub_usize(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_sub_usize(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_sub_usize(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_and(mut self, val: usize, order: Ordering) -> usize {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_and_usize(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_and_usize(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_and_usize(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_and_usize(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_and_usize(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_or(mut self, val: usize, order: Ordering) -> usize {
+        let addr = self.addr()
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_or_usize(addr, val, .Relaxed),
+                .Acquire => __kova_atomic_fetch_or_usize(addr, val, .Acquire),
+                .Release => __kova_atomic_fetch_or_usize(addr, val, .Release),
+                .AcqRel => __kova_atomic_fetch_or_usize(addr, val, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_or_usize(addr, val, .SeqCst),
+            }
+        }
+        return old
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn compare_exchange(mut self, current: usize, desired_value: usize,
+        success: Ordering, failure: Ordering) -> Result[usize, usize] {
+        assert(valid_cmpxchg_orders(memory_order(success), memory_order(failure)))
+        let addr = self.addr()
+        let expected = current
+        let desired = desired_value
+        let mut observed: usize = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let exchanged = unsafe {
+            match success {
+                .Relaxed => __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .Relaxed, .Relaxed),
+                .Acquire => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .Acquire, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .Acquire, .Acquire)
+                },
+                .Release => __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .Release, .Relaxed),
+                .AcqRel => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .AcqRel, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .AcqRel, .Acquire)
+                },
+                .SeqCst => match failure {
+                    .Relaxed => __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .SeqCst, .Relaxed),
+                    .Acquire => __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .SeqCst, .Acquire),
+                    _ => __kova_atomic_cmpxchg_usize(addr, expected, desired, out, .SeqCst, .SeqCst),
+                },
+            }
+        }
+        if exchanged { return Ok(current) }
+        return Err(observed)
+    }
+}
+
+@repr(.c, align: 1)
+pub struct AtomicBool {
+    value: u8,
+}
+
+impl AtomicBool {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn new(value: bool) -> AtomicBool {
+        return AtomicBool { value: bool_byte(value) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn addr(mut self) -> usize {
+        return unsafe { builtin.addr(builtin.stack_addr(self)) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn load(mut self, order: Ordering) -> bool {
+        let mode = memory_order(order)
+        assert(valid_load_order(mode))
+        let addr = self.addr()
+        return match order {
+            .Relaxed => atomic_load_bool(addr, .Relaxed),
+            .Acquire => atomic_load_bool(addr, .Acquire),
+            _ => atomic_load_bool(addr, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn store(mut self, value: bool, order: Ordering) -> void {
+        let mode = memory_order(order)
+        assert(valid_store_order(mode))
+        let addr = self.addr()
+        match order {
+            .Relaxed => atomic_store_bool(addr, value, .Relaxed),
+            .Release => atomic_store_bool(addr, value, .Release),
+            _ => atomic_store_bool(addr, value, .SeqCst),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn swap(mut self, value: bool, order: Ordering) -> bool {
+        let addr = self.addr()
+        let bits = bool_byte(value)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_exchange_u8(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_exchange_u8(addr, bits, .Acquire),
+                .Release => __kova_atomic_exchange_u8(addr, bits, .Release),
+                .AcqRel => __kova_atomic_exchange_u8(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_exchange_u8(addr, bits, .SeqCst),
+            }
+        }
+        return old != 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_and(mut self, val: bool, order: Ordering) -> bool {
+        let addr = self.addr()
+        let bits = bool_byte(val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_and_u8(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_and_u8(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_and_u8(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_and_u8(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_and_u8(addr, bits, .SeqCst),
+            }
+        }
+        return old != 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn fetch_or(mut self, val: bool, order: Ordering) -> bool {
+        let addr = self.addr()
+        let bits = bool_byte(val)
+        let old = unsafe {
+            match order {
+                .Relaxed => __kova_atomic_fetch_or_u8(addr, bits, .Relaxed),
+                .Acquire => __kova_atomic_fetch_or_u8(addr, bits, .Acquire),
+                .Release => __kova_atomic_fetch_or_u8(addr, bits, .Release),
+                .AcqRel => __kova_atomic_fetch_or_u8(addr, bits, .AcqRel),
+                .SeqCst => __kova_atomic_fetch_or_u8(addr, bits, .SeqCst),
+            }
+        }
+        return old != 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn compare_exchange(mut self, current: bool, desired_value: bool,
+        success: Ordering, failure: Ordering) -> Result[bool, bool] {
+        assert(valid_cmpxchg_orders(memory_order(success), memory_order(failure)))
+        let addr = self.addr()
+        let expected = bool_byte(current)
+        let desired = bool_byte(desired_value)
+        let mut observed: u8 = 0
+        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+        let exchanged = unsafe {
+            match success {
+                .Relaxed => __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .Relaxed, .Relaxed),
+                .Acquire => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .Acquire, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .Acquire, .Acquire)
+                },
+                .Release => __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .Release, .Relaxed),
+                .AcqRel => if failure == .Relaxed {
+                    __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .AcqRel, .Relaxed)
+                } else {
+                    __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .AcqRel, .Acquire)
+                },
+                .SeqCst => match failure {
+                    .Relaxed => __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .SeqCst, .Relaxed),
+                    .Acquire => __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .SeqCst, .Acquire),
+                    _ => __kova_atomic_cmpxchg_u8(addr, expected, desired, out, .SeqCst, .SeqCst),
+                },
+            }
+        }
+        if exchanged { return Ok(current) }
+        return Err(observed != 0)
+    }
 }
