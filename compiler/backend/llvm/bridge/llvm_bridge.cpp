@@ -126,6 +126,7 @@ struct keel_llvm_bridge_cgu {
     std::string triple;
     std::string data_layout;
     std::string split_dwarf_name;
+    std::string cpu_profile;
     std::string llvm_error;
     // Reverse member order releases the module, context, then target machine.
     std::unique_ptr<llvm::TargetMachine> machine;
@@ -551,8 +552,8 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
         return status;
     const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
     const char* pic = cgu.machine->getRelocationModel() == llvm::Reloc::PIC_ ? "1" : "0";
-    return run_worker(files, "emit-v1", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
-                       cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : ""},
+    return run_worker(files, "emit-v2", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
+                       cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : "", cgu.cpu_profile.c_str()},
                       KEEL_LLVM_BRIDGE_EMIT_FAILED, error);
 }
 
@@ -907,6 +908,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
         std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", cpu;
         cpu = nonempty(target_cpu) ? target_cpu : (apple_arm ? "apple-m1" : "generic");
+        cgu->cpu_profile = cpu;
         if (cpu == "default-release")
             cpu = triple.getArch() == llvm::Triple::x86_64 ? "x86-64-v2" :
                   triple.isAArch64() ? (triple.isOSDarwin() ? "apple-m1" : "armv8.2-a") : "generic";
@@ -2138,7 +2140,7 @@ auto native_link() {
 Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     unsigned level;
     unsigned pic;
-    if (args.size() != 7 || llvm::StringRef(args[2]).getAsInteger(10, level) ||
+    if ((args.size() != 7 && args.size() != 8) || llvm::StringRef(args[2]).getAsInteger(10, level) ||
         llvm::StringRef(args[3]).getAsInteger(10, pic))
         return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker emission request");
     const llvm::Triple triple(args[1]);
@@ -2147,7 +2149,7 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
         kind = triple.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
     const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
-    const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
+    const auto status = keel_llvm_bridge_cgu_create_with_cpu(&options, args.size() == 8 ? args[7] : nullptr, &handle, error);
     if (status != KEEL_LLVM_BRIDGE_OK)
         return status;
     const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
@@ -2174,7 +2176,7 @@ Status handle_worker_request(const char* path, Error* error) {
     llvm::SmallVector<const char*, 32> args;
     for (const auto field : llvm::ArrayRef(fields).drop_front())
         args.push_back(field.data());
-    if (operation == "emit-v1")
+    if (operation == "emit-v1" || operation == "emit-v2")
         return emit_worker_request(args, error);
     if (!args.empty() && (operation == "link-native-v1" || operation == "link-wasm-v1")) {
 #ifdef _WIN32
