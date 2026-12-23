@@ -2311,8 +2311,21 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
     return true
 }
 
-@allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
+// Shared only by test binaries selected by one project invocation.
+pub struct ReplayProgress {
+    pub matches: DomainVec[bool],
+    pub target_count: i64,
+}
+
 pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
+    let matches = DomainVec[bool].new()
+    defer matches.drop()
+    let progress = ReplayProgress { matches: matches, target_count: 1 }
+    return kova_query_build_target(plan, compiler_exe, progress)
+}
+
+@allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
+pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, progress: ReplayProgress) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
     let arena = ArenaMgr.unbounded()
@@ -2322,7 +2335,7 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
     let timings = host_begin_build_timings()
     let started_ns = unsafe { keel_monotonic_now_ns() }
     let result = with (mem: arena) {
-        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns)
+        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress)
     }
     let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
     if timings_enabled {
@@ -2525,7 +2538,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
 }
 
-fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
+fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
         scan_path_join(plan.session.cwd, target_raw)
@@ -2996,9 +3009,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
             let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
             let mut stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
-            if replay != "" && !contains(stderr, "[replay] " + replay + "\n") {
-                stderr = stderr + "kova: invalid --replay token or no matching test\n"
-                if status == 0 { status = 1 }
+            if replay != "" {
+                let matches = progress.matches
+                matches.push(contains(stderr, "[replay] " + replay + "\n"))
+                if matches.len() == progress.target_count {
+                    let mut matched = false
+                    for i in 0..matches.len() {
+                        if matches.index_get(i) { matched = true; break }
+                    }
+                    if !matched {
+                        stderr = stderr + "kova: invalid --replay token or no matching test\n"
+                        if status == 0 { status = 1 }
+                    }
+                }
             }
             if !test_json {
                 let _ = stage1_stdout(stdout)

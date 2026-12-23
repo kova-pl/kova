@@ -64,6 +64,48 @@ fn property_test() -> void {
         self.assertNotEqual(wrong_bound.returncode, 0)
         self.assertNotIn("[replay]", wrong_bound.stderr)
 
+    def test_workspace_replay_checks_all_targets(self):
+        root = self.source.parent
+        (root / "kova.work").write_text('Workspace { members: ["alpha", "beta"] }')
+        for name, seed in [("alpha", 11), ("beta", 99)]:
+            member = root / name
+            (member / "tests").mkdir(parents=True)
+            (member / "mod.kova").write_text(f'Mod {{ name: "{name}" }}')
+            (member / "tests/example_test.kova").write_text(f"""
+import std.testing.snapshot.prop.{{check_property, PropCtx}}
+
+fn passes(ctx: PropCtx) -> bool {{
+    let _ = ctx.gen_int_range(0, 100)
+    return true
+}}
+
+@test("{name}")
+fn {name}_test() -> void {{
+    let _ = check_property({seed}, 0, 0, passes) catch {{ assert(false) return }}
+}}
+""")
+
+        def replay(seed):
+            return self.cli("test", root, "--workspace", "--replay", f"prop-v1:{seed}:0:{seed}.100,0.")
+
+        for seed in (11, 99):
+            run = replay(seed)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn(f"[replay] prop-v1:{seed}:", run.stderr)
+            self.assertIn("[PASS] alpha_test", run.stdout)
+            self.assertIn("[PASS] beta_test", run.stdout)
+        missing = replay(42)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("[PASS] beta_test", missing.stdout)
+        self.assertEqual(missing.stderr.count("no matching test"), 1)
+
+        (root / "alpha/tests/example_test.kova").write_text(
+            '@test("broken") fn broken() -> void { assert(false) }\n')
+        failed = replay(99)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("[replay] prop-v1:99:", failed.stderr)
+        self.assertNotIn("no matching test", failed.stderr)
+
     def test_rejects_invalid_or_unused_tokens(self):
         self.source.write_text('@test("plain") fn plain() -> void {}\n')
         for args in [("test", "--replay"), ("test", "--replay=invalid"),
