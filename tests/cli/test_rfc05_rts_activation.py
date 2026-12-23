@@ -42,6 +42,25 @@ class Rfc05RtsActivationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_cached_package_without_rts_sidecar(self):
+        with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-warm-") as directory:
+            root = Path(directory)
+            self.write_source(root)
+            source = root / "main.kova"
+            cache = root / "cache"
+            self.run_kova(root, "test", source, "--json")
+            self.assertTrue(list(cache.rglob("*.bpir")))
+            self.assertFalse(list(cache.rglob("pkg-nodes/*.hex")))
+
+            verify = self.run_kova(root, "test", source, "--affected", "--verify-rts", "--json")
+            self.assertEqual(verify["total_tests"], 1)
+            self.assertEqual(verify["false_negatives"], 0)
+            self.assertTrue(verify["gate_passed"])
+            self.assertTrue(list(cache.rglob("pkg-nodes/*.hex")))
+
+            report = self.run_kova(root, "test", source, "--affected", "--dry-run", "--json")
+            self.assertEqual(report["predicted_skip_count"], 1)
+
     def test_untouched_pure_test_hits_cas_and_skips(self):
         with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-pure-") as directory:
             root = Path(directory)
