@@ -1,4 +1,5 @@
 //! Parallel DAG Zero-KIR Build Pipeline Orchestrator (`kova_query_build`).
+//! verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -m unittest tests/tooling/test_ci_telemetry_rss_ratchet.py && git diff --check
 //! Routes `kova build|run|check` through `kova_query_scan` (`mod.kova` + multi-file
 //! pkgs + short aliases + std/runtime) -> `kova_query_dag` (parallel Red-Green DAG +
 //! JIT disk hydration) -> `hir_emit_cbpir_with_files` (CBPIR v1) -> parallel per-pkg
@@ -1544,6 +1545,15 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
     return lil_link_objects(backend, cgu, kind, output, backend_opts, objects, storage)
 }
 
+fn qbuild_link_native_timed(objects: DomainVec[String], output: String, kind: u32,
+                            backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool,
+                            timings: HostBuildTimings) -> Result[void, String] {
+    let started_ns = unsafe { keel_monotonic_now_ns() }
+    let result = qbuild_link_native(objects, output, kind, backend_opts, roots, hot_reload)
+    host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
+    return result
+}
+
 fn qbuild_worker_count(pkg_count: i64) -> i64 {
     if pkg_count <= 1 { return 1 }
     let mut cfg = unsafe { keel_env_get("KOVA_QUERY_JOBS") }
@@ -2159,9 +2169,27 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
     defer kova_obs_compiler_finish(recording)
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
-    return with (mem: arena) {
-        qbuild_dispatch_inner(plan, compiler_exe)
+    let timings_enabled = driver_has_option(plan, "--timings") || driver_has_option(plan, "--time-report") ||
+        driver_option(plan, "--timings-chrome") != None
+    let timings = host_begin_build_timings()
+    let started_ns = unsafe { keel_monotonic_now_ns() }
+    let result = with (mem: arena) {
+        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns)
     }
+    let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
+    if timings_enabled {
+        let wall = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
+        let json = driver_has_option(plan, "--json") || driver_option(plan, "--format") == Some("json")
+        let format = if json { 2 } else { 1 }
+        let peak = unsafe { keel_mem_peak_resident_bytes() }
+        let whole_build_hit = host_get_build_timing_metric(timings, 9) != 0
+        let hits = host_get_build_timing_metric(timings, 7)
+        let misses = host_get_build_timing_metric(timings, 8)
+        let rechecked = host_get_build_timing_metric(timings, 6)
+        let _ = host_finish_build_timings(timings, chrome, format, wall, whole_build_hit,
+            0, 0, 0, host_get_build_timing_metric(timings, 5), hits, misses, rechecked, peak)
+    } else { host_close_build_timings(timings) }
+    return result
 }
 
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
@@ -2323,7 +2351,7 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
-fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
+fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
         scan_path_join(plan.session.cwd, target_raw)
@@ -2395,6 +2423,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
             kova_obs_cache_stat(mf_hits, 0)
+            host_set_build_timing_metric(timings, 7, mf_hits)
+            host_set_build_timing_metric(timings, 8, 0)
+            host_set_build_timing_metric(timings, 6, 0)
+            host_set_build_timing_metric(timings, 9, 1)
             if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
             if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
                 let _ = stage1_stderr(
@@ -2537,6 +2569,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         exec_opts.lower_ctx = cfg_addr
     }
 
+    let dag_start_ns = unsafe { keel_monotonic_now_ns() }
     let hir_start = kova_obs_phase_begin(3, db.pkgs.len())
     let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
         kova_obs_phase_end(3, hir_start)
@@ -2544,12 +2577,26 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
     kova_obs_phase_end(3, hir_start)
     defer rep.destroy()
+    let dag_elapsed_ns = unsafe { keel_monotonic_now_ns() } - dag_start_ns
+    let mut frontend_ns: i64 = 0
+    let mut backend_ns: i64 = 0
     // Worker timings are already collected by the DAG. Publish on the bound driver thread.
     for pkg in rep.pkgs {
         let frontend = pkg.frontend_done_ns - pkg.frontend_start_ns
         let backend = pkg.backend_done_ns - pkg.backend_start_ns
+        if frontend > 0 { frontend_ns += frontend }
+        if backend > 0 { backend_ns += backend }
         if frontend + backend > 0 { kova_obs_slow_unit(pkg.pkg_name, builtin.lossy_to[u64](frontend + backend)) }
     }
+    let bounded_frontend = if frontend_ns > dag_elapsed_ns { dag_elapsed_ns } else { frontend_ns }
+    let bounded_backend = if backend_ns > dag_elapsed_ns { dag_elapsed_ns } else { backend_ns }
+    host_build_timing_span(timings, 2, dag_start_ns - started_ns, bounded_frontend)
+    host_build_timing_span(timings, 6, dag_start_ns - started_ns, bounded_backend)
+    host_set_build_timing_metric(timings, 0, bounded_frontend / 1000)
+    host_set_build_timing_metric(timings, 3, bounded_backend / 1000)
+    host_set_build_timing_metric(timings, 6, rep.recomputed_pkgs)
+    host_set_build_timing_metric(timings, 7, rep.cas_hits)
+    host_set_build_timing_metric(timings, 8, rep.cas_misses)
     let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
         if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
@@ -2687,13 +2734,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
+    let lower_start_ns = unsafe { keel_monotonic_now_ns() }
     let (extra_hits, extra_misses) = if whole_program_prune {
         qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, objects) catch cerr { return qbuild_err(cerr) }
     } else {
         qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, objects) catch cerr { return qbuild_err(cerr) }
     }
+    host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000)
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
+    host_set_build_timing_metric(timings, 7, total_hits)
+    host_set_build_timing_metric(timings, 8, total_misses)
     kova_obs_cache_stat(total_hits, total_misses)
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
@@ -2715,7 +2766,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         if str_eq(run_dir, "") { return qbuild_err("cannot create scratch dir for run") }
         let exe_path = host_path_join(run_dir, "program" + unsafe { host_executable_suffix() })
         defer { let _sym = unsafe { keel_remove_file(exe_path + ".kova_sym") }; let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
-        qbuild_link_native(objects, exe_path, 1, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native_timed(objects, exe_path, 1, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KOVA_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
@@ -2752,6 +2803,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
        qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+        host_set_build_timing_metric(timings, 7, total_hits)
+        host_set_build_timing_metric(timings, 8, total_misses)
         if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
         if !str_eq(noop_mf_key, "") {
             qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, rep.total_pkgs, total_hits)
@@ -2771,7 +2824,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
             }
-            qbuild_link_native(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         }
     }
     if emit_obj && objects.len() == 1 {
@@ -2782,12 +2835,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     } else if emit_obj && export_only && host_os() == "windows" && !is_wasm_target {
         // COFF has no ld -r. MSVC LIB flattens these runtime package archives
         // when assembling the final static library.
-        qbuild_link_native(objects, output, 0, backend_opts, roots, false) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native_timed(objects, output, 0, backend_opts, roots, false, timings) catch lerr { return qbuild_err(lerr) }
     } else if emit_obj && objects.len() > 1 {
         qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     } else {
-        qbuild_link_native(objects, output, link_kind, backend_opts, roots, hot_reload) catch lerr { return qbuild_err(lerr) }
+        qbuild_link_native_timed(objects, output, link_kind, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         if lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows" {
             lil_write_release_sidecar(output) catch lerr { return qbuild_err(lerr) }
         }
