@@ -8,7 +8,7 @@ import clientModule from './src/lsp_client.js';
 const compiler = path.resolve(process.argv[2] ?? 'build/wave-eco-release/kova');
 const { LspClient } = clientModule;
 
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keel lsp – ')));
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kova lsp – ')));
 const mainPath = path.join(root, 'main – demo.kova');
 const helperPath = path.join(root, 'helper.kova');
 const lintedPath = path.join(root, 'linted.kova');
@@ -211,19 +211,19 @@ try {
 
     const openedHelper = diagnosticsFor(helperUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: helperUri, languageId: 'keel', version: 1, text: helperText }
+        textDocument: { uri: helperUri, languageId: 'kova', version: 1, text: helperText }
     });
     assert.deepEqual(await openedHelper, []);
 
     const openedMain = diagnosticsFor(mainUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: mainUri, languageId: 'keel', version: 1, text: mainText }
+        textDocument: { uri: mainUri, languageId: 'kova', version: 1, text: mainText }
     });
-    assert.deepEqual(await openedMain, [], 'clean Keel v0.2 code must have no diagnostics');
+    assert.deepEqual(await openedMain, [], 'clean Kova v0.2 code must have no diagnostics');
 
     const openedLinted = diagnosticsFor(lintedUri, 1);
     client.notify('textDocument/didOpen', {
-        textDocument: { uri: lintedUri, languageId: 'keel', version: 1, text: lintedText }
+        textDocument: { uri: lintedUri, languageId: 'kova', version: 1, text: lintedText }
     });
     const lintedDiagnostics = await openedLinted;
     assert.deepEqual(lintedDiagnostics, [],
@@ -234,7 +234,7 @@ try {
     client.notify('textDocument/didOpen', {
         textDocument: {
             uri: mainUri,
-            languageId: 'keel',
+            languageId: 'kova',
             version: 2,
             text: 'package demo\npub fn broken() -> i64 { return missing() }\n'
         }
@@ -433,4 +433,4 @@ try {
 
 assert.deepEqual(exit, { code: 0, signal: null });
 assert.equal(client.failure, undefined);
-console.log('Keel LSP stdio test passed: 13 capabilities verified');
+console.log('Kova LSP stdio test passed: 13 capabilities verified');
