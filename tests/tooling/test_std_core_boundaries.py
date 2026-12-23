@@ -89,7 +89,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 63)
+        self.assertEqual(report["inventory"]["top_level_packages"], 64)
         manifest = json.loads(MANIFEST.read_text())
         self.assertEqual(manifest["packages"]["std.derive"]["tier"], "STD_EXPERIMENTAL")
         self.assertEqual(manifest["query_files"]["std/derive/derive.kova"], "std.derive")
@@ -104,6 +104,10 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
         self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 19)
+
+    def test_par_is_classified_as_core_concurrency(self):
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["packages"]["std.par"]["tier"], "TIER1_FREEZE")
 
     def test_resource_failure_and_policy_contracts(self):
         self.write_manifest()
