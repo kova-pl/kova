@@ -35,7 +35,10 @@ class Rfc05RtsActivationTests(unittest.TestCase):
         (root / "main.kova").write_text(
             "package main\n\n"
             f"{io_prefix}fn helper() -> i64 {{ {helper} }}\n"
-            "fn test_activation() -> void { assert_eq(helper(), 1) }\n",
+            "@test\n"
+            "fn test_activation() -> void {\n"
+            '    if helper() != 1 { panic("helper mismatch") }\n'
+            "}\n",
             encoding="utf-8",
         )
 
@@ -77,7 +80,7 @@ class Rfc05RtsActivationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-gate-") as directory:
             root = Path(directory)
             self.write_source(root)
-            self.run_kova(root, "test", root / "main.kova", "--affected", "--json")
+            self.run_kova(root, "test", root / "main.kova", "--verify-rts", "--json")
             counter_files = list((root / "cache").rglob("shadow-counters.v1"))
             self.assertTrue(counter_files)
             counter_files[0].write_text("0\n1\n1\n", encoding="utf-8")
