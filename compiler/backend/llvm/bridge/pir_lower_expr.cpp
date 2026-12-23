@@ -1200,8 +1200,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             (i < cf.params_len && (view_.fields[cf.params_start + i].flags & CBPIR_FIELDF_SCOPED_MUT) != 0u);
         if (param_is_mut) {
             PirPlace pl{};
-            if (eval_place(fctx, arg_id, pl, err)) {
-                if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
+            if (eval_place(fctx, arg_id, pl, err)) { if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
                 const auto* pt = types_.raw_type(pl.type_id);
                 const auto* exp_t = (i < cf.params_len)
                     ? types_.raw_type(view_.fields[cf.params_start + i].type_id) : nullptr;
@@ -1645,8 +1644,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
 
     case CBPIR_OP_DEREF: {
         PirPlace pl{};
-        if (!eval_place(fctx, inst_local, pl, err)) return false;
-        if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
+        if (!eval_place(fctx, inst_local, pl, err)) return false; if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty || ty->isVoidTy()) { out = {}; return true; }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
