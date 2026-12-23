@@ -1521,6 +1521,35 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     return hir.alloc_expr(e.kind, nflags, nty, e.span, d0, d1, d2, d3)
 }
 
+// Generic array literals can infer Option[unknown] for None before the
+// payload layout is known. Give the cloned constructors the binding's type.
+fn mono_contextualize_none_array(hir: TypedHir, id: ExprId, target: TypeId) -> void {
+    if id == HIR_NONE || target == HIR_NONE { return }
+    let mut literal = hir.exprs.index_get(hir_i64(id))
+    if literal.kind != HIR_EXPR_ARRAY_LIT || literal.type_id == target ||
+       (literal.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 { return }
+    let array = hir.pool.type_row(target)
+    if array.kind != HIR_TY_ARRAY || array.second != literal.data1 ||
+       hir.pool.type_row(array.first).kind != HIR_TY_OPT { return }
+    let source = hir.pool.type_row(literal.type_id)
+    let elem = hir.pool.type_row(source.first)
+    if elem.kind != HIR_TY_OPT || elem.first != HIR_TID_UNKNOWN { return }
+    let mut exprs = hir.exprs
+    for i in 0..hir_i64(literal.data1) {
+        let index = hir_i64(hir.extra_u32.index_get(hir_i64(literal.data0) + i))
+        let item = exprs.index_get(index)
+        if item.kind != HIR_EXPR_ENUM_CTOR || hir.pool.sym_text(item.data0) != "None" { return }
+    }
+    for i in 0..hir_i64(literal.data1) {
+        let index = hir_i64(hir.extra_u32.index_get(hir_i64(literal.data0) + i))
+        let mut item = exprs.index_get(index)
+        item.type_id = array.first
+        exprs.index_set(index, item)
+    }
+    literal.type_id = target
+    exprs.index_set(hir_i64(id), literal)
+}
+
 fn mono_clone_stmt(hir: TypedHir, mctx: MonoCloneCtx, stmt_id: StmtId) -> StmtId {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= hir.stmts.len() { return stmt_id }
     let s = hir.stmts.index_get(hir_i64(stmt_id))
@@ -1536,6 +1565,7 @@ fn mono_clone_stmt(hir: TypedHir, mctx: MonoCloneCtx, stmt_id: StmtId) -> StmtId
         d2 = mono_remap_local(mctx, s.data2)
         if s.data3 != HIR_NONE { d3 = mono_clone_block(hir, mctx, s.data3) }
         nty = mono_subst_type(hir, mctx, s.type_id)
+        mono_contextualize_none_array(hir, d1, nty)
     } else if s.kind == HIR_STMT_ASSIGN {
         d1 = mono_clone_expr(hir, mctx, s.data1)
         d2 = mono_clone_expr(hir, mctx, s.data2)
@@ -1855,7 +1885,18 @@ pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], 
                 if uhi >= 0 && uhi < upstream_hirs.len() {
                     let src_hir = upstream_hirs.index_get(uhi)
                     let src_site_by_expr = xpkg_session.get_or_build_src_site_index(uhi, src_hir)
+                    let first_expr = hir.exprs.len()
                     if mono_import_src_func_body(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link, site_by_expr, src_site_by_expr) {
+                        // Const references carry a source-pool parameter ID in data2,
+                        // separate from their primitive expression type.
+                        let mut exprs = hir.exprs
+                        for i in first_expr..exprs.len() {
+                            let mut e = exprs.index_get(i)
+                            if e.kind == HIR_EXPR_GLOBAL && e.data0 == HIR_NONE && e.data1 == HIR_NONE && e.data2 != 0 {
+                                e.data2 = mono_remap_src_impl_head(hir, src_hir, e.data2, dst_type_by_name)
+                                exprs.index_set(i, e)
+                            }
+                        }
                         mono_import_src_type_param_bounds(hir, src_hir, ufi, gen_fid, dst_type_by_name, dst_fn_by_link)
                         xpkg_session.note_imported_body()
                     }
