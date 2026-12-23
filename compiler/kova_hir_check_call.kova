@@ -778,10 +778,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     cur_st = next_st
                     if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
                         implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
-                        let mut ex = hir.exprs.index_get(hir_i64(ae))
-                        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-                        let mut es = hir.exprs
-                        es.index_set(hir_i64(ae), ex)
+                        mark_mut_argument(hir, ae, is_mut_arg)
                     }
                     args_out.push(ae)
                     ai += 1
@@ -1182,15 +1179,31 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
 
 // A mutable aggregate place uses the same scoped loan as an explicit
 // `mut arg`. Keep value temporaries and scalar parameters on the copy path.
+pub fn hir_implicit_mut_kind(kind: u8) -> bool {
+    return kind == HIR_TY_STRUCT || kind == HIR_TY_STRING || kind == HIR_TY_BYTES ||
+        kind == HIR_TY_ENUM || kind == HIR_TY_ARRAY || kind == HIR_TY_TUPLE ||
+        kind == HIR_TY_OPT || kind == HIR_TY_RES
+}
+
+fn mark_mut_argument(hir: TypedHir, eid: ExprId, is_explicit: bool) {
+    let mut es = hir.exprs
+    let mut ex = es.index_get(hir_i64(eid))
+    // A generic place becomes an implicit loan only in aggregate specializations.
+    if !is_explicit && hir.pool.type_row(ex.type_id).kind == HIR_TY_PARAM {
+        ex.flags = ex.flags | HIR_EFLAG_DEFERRED_MUT_ARG
+    } else {
+        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+    }
+    es.index_set(hir_i64(eid), ex)
+}
+
 fn implicit_mut_aggregate(hir: TypedHir, eid: ExprId, param_index: i64) -> bool {
     let pm = hir.params.index_get(param_index)
     if !pm.is_mut || pm.is_move || pm.is_self || eid == HIR_NONE { return false }
     let ex = hir.exprs.index_get(hir_i64(eid))
     if (ex.flags & HIR_EFLAG_MOVE) != 0 || ex.type_id == HIR_NONE { return false }
     let kind = hir.pool.type_row(ex.type_id).kind
-    if kind != HIR_TY_STRUCT && kind != HIR_TY_STRING && kind != HIR_TY_BYTES &&
-        kind != HIR_TY_ENUM && kind != HIR_TY_ARRAY && kind != HIR_TY_TUPLE &&
-        kind != HIR_TY_OPT && kind != HIR_TY_RES && kind != HIR_TY_PARAM { return false }
+    if kind != HIR_TY_PARAM && !hir_implicit_mut_kind(kind) { return false }
     let place = ex.kind == HIR_EXPR_LOCAL || ex.kind == HIR_EXPR_FIELD ||
         ex.kind == HIR_EXPR_GLOBAL || ex.kind == HIR_EXPR_INDEX ||
         (ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR)
@@ -1745,10 +1758,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
             implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
-            let mut ex = hir.exprs.index_get(hir_i64(ae))
-            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-            let mut es = hir.exprs
-            es.index_set(hir_i64(ae), ex)
+            mark_mut_argument(hir, ae, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
@@ -1865,10 +1875,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if is_mut_arg || (!f.is_extern && has_fixed_sig && ai < expected_arity &&
             implicit_mut_aggregate(hir, ae, hir_i64(f.param_start) + ai)) {
-            let mut ex = hir.exprs.index_get(hir_i64(ae))
-            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-            let mut es = hir.exprs
-            es.index_set(hir_i64(ae), ex)
+            mark_mut_argument(hir, ae, is_mut_arg)
             any_callback_loan = true
         }
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
