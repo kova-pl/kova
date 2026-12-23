@@ -246,7 +246,7 @@ fn main() -> i64 {{
 """)
 
     def test_missing_counter_section_on_second_run(self):
-        first = {"logical_counters": {}, "pmu": {"status": "ok"}}
+        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions": 10}}
         for missing in first:
             with self.subTest(missing=missing):
                 self.write_counter_fixture(first, {k: v for k, v in first.items() if k != missing})
@@ -257,6 +257,18 @@ fn main() -> i64 {{
                 )
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("incomplete counter snapshot: missing required section", result.stderr)
+
+    def test_incomplete_pmu_on_second_run(self):
+        first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions": 10}}
+        for pmu in ({}, {"status": ""}, {"status": "ok"}, {"status": "ok", "instructions": "10"}):
+            with self.subTest(pmu=pmu):
+                self.write_counter_fixture(first, {"logical_counters": {}, "pmu": pmu})
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--runs=2", "--warmup=0", "--json", "--pmu"],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("incomplete counter snapshot", result.stderr)
 
     def test_final_gauges_use_last_snapshot(self):
         last = {"heap_live_bytes_final": 32, "heap_live_handles_final": 2, "cold_err_live_final": 1}
