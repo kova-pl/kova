@@ -1,0 +1,64 @@
+import std.par.deque.{Deque}
+import std.sync.atomic.{AtomicBool, AtomicUsize}
+
+@test("owner LIFO and thief FIFO")
+fn owner_push() {
+    let mut q = Deque.new()
+    assert(q.push(1))
+    assert(q.push(2))
+    assert(q.steal() == 1)
+    assert(q.pop() == 2)
+    assert(q.pop() == 0)
+}
+
+
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(usize), arg: usize) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+
+struct Race {
+    queue: Deque,
+    seen: [8192]AtomicUsize,
+    stop: AtomicBool,
+}
+
+fn thief(arg: usize) {
+    unsafe {
+        let r = ptr.from_addr[*mut Race](arg)
+        while !(*r).stop.load(.Acquire) {
+            let n = (*r).queue.steal()
+            if n != 0 { assert((*r).seen[n as i64 - 1].swap(1, .Relaxed) == 0) }
+        }
+    }
+}
+
+@test("bounded ring recycles slots under concurrent steals")
+fn race() {
+    let mut r = Race { queue: Deque.new(), seen: [AtomicUsize.new(0); 8192], stop: AtomicBool.new(false) }
+    for i in 1..257 { assert(r.queue.push(i as usize)) }
+    assert(!r.queue.push(257))
+    let mut a: usize = 0
+    let mut b: usize = 0
+    unsafe {
+        let arg = builtin.addr(builtin.stack_addr(r))
+        assert(keel_os_thread_start(builtin.stack_addr(a), thief, arg))
+        assert(keel_os_thread_start(builtin.stack_addr(b), thief, arg))
+    }
+    let mut next: usize = 257
+    while next <= 8192 {
+        if r.queue.push(next) { next += 1 }
+        if next % 3 != 0 && next <= 8192 && r.queue.push(next) { next += 1 }
+        let n = r.queue.pop()
+        if n != 0 { assert(r.seen[n as i64 - 1].swap(1, .Relaxed) == 0) }
+    }
+    r.stop.store(true, .Release)
+    unsafe {
+        keel_os_thread_join(a)
+        keel_os_thread_join(b)
+    }
+    while true {
+        let n = r.queue.pop()
+        if n == 0 { break }
+        assert(r.seen[n as i64 - 1].swap(1, .Relaxed) == 0)
+    }
+    for i in 0..8192 { assert(r.seen[i].load(.Relaxed) == 1) }
+}

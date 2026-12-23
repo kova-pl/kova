@@ -1,0 +1,70 @@
+//! Bounded Chase-Lev deque. One owner pushes and pops nonzero words.
+//! Any number of thieves can steal. Zero denotes an unsuccessful take.
+//! Keep the inline storage stationary until all thieves have exited.
+package std.par.deque
+
+import std.sync.atomic.{AtomicU64, AtomicUsize, Ordering}
+import std.sync.cache_padded.{CachePadded}
+
+pub struct Deque {
+    top: CachePadded[AtomicU64],
+    bottom: CachePadded[AtomicU64],
+    slots: [256]AtomicUsize,
+}
+
+impl Deque {
+    pub fn new() -> Deque {
+        return Deque {
+            top: CachePadded[AtomicU64].new(AtomicU64.new(1)),
+            bottom: CachePadded[AtomicU64].new(AtomicU64.new(1)),
+            slots: [AtomicUsize.new(0); 256],
+        }
+    }
+
+    pub fn push(mut self, item: usize) -> bool {
+        assert(item != 0)
+        let b = self.bottom.value.load(.Relaxed)
+        if b - self.top.value.load(.SeqCst) >= 256 { return false }
+        self.slots[(b % 256) as i64].store(item, .Relaxed)
+        self.bottom.value.store(b + 1, .SeqCst)
+        return true
+    }
+}
+
+impl Deque {
+    // Only the owner moves bottom. For the last item both sides must win
+    // the same CAS on top. Start at one so an empty pop can decrement.
+    pub fn pop(mut self) -> usize {
+        let b = self.bottom.value.load(.Relaxed) - 1
+        self.bottom.value.store(b, .SeqCst)
+        let t = self.top.value.load(.SeqCst)
+        if t > b {
+            self.bottom.value.store(b + 1, .SeqCst)
+            return 0
+        }
+        let item = self.slots[(b % 256) as i64].load(.Relaxed)
+        if t == b {
+            let won = self.claim(t)
+            self.bottom.value.store(b + 1, .SeqCst)
+            if !won { return 0 }
+        }
+        return item
+    }
+
+    fn claim(mut self, t: u64) -> bool {
+        return match self.top.value.compare_exchange(t, t + 1, .SeqCst, .SeqCst) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    // A delayed thief may read a recycled slot. Keep slots atomic and
+    // never dereference the payload until the CAS succeeds.
+    pub fn steal(mut self) -> usize {
+        let t = self.top.value.load(.SeqCst)
+        if t >= self.bottom.value.load(.SeqCst) { return 0 }
+        let item = self.slots[(t % 256) as i64].load(.Relaxed)
+        if self.claim(t) { return item }
+        return 0
+    }
+}
