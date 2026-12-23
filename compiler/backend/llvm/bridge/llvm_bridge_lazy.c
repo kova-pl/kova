@@ -43,6 +43,7 @@ typedef struct keel_llvm_bridge_vtable {
     keel_llvm_bridge_status (*wasm_symbols)(
         const char *, const char *, keel_llvm_bridge_error *);
     keel_llvm_bridge_status (*default_host_triple)(char *, size_t);
+    keel_llvm_bridge_status (*host_cpu_profile)(char *, size_t);
     int32_t (*is_host_target)(const char *);
     keel_llvm_bridge_status (*canonical_layout_target)(
         const char *, char *, size_t);
@@ -272,6 +273,7 @@ static void bridge_init_once(void)
         return;
     }
 
+    load_optional_symbol(handle, "keel_llvm_bridge_host_cpu_profile", &g_bridge_vt.host_cpu_profile);
     load_optional_symbol(handle, "keel_llvm_bridge_cgu_create_with_cpu",
                          &g_bridge_vt.cgu_create_with_cpu);
 
@@ -332,6 +334,13 @@ keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t c
         return KEEL_LLVM_BRIDGE_UNAVAILABLE;
     }
     return g_bridge_vt.default_host_triple(buf, cap);
+}
+
+keel_llvm_bridge_status keel_llvm_bridge_host_cpu_profile(char *buf, size_t cap)
+{
+    if (!ensure_bridge_loaded() || !g_bridge_vt.host_cpu_profile)
+        return KEEL_LLVM_BRIDGE_UNAVAILABLE;
+    return g_bridge_vt.host_cpu_profile(buf, cap);
 }
 
 int32_t keel_llvm_bridge_is_host_target(const char *triple)

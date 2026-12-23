@@ -57,6 +57,7 @@
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -344,6 +345,22 @@ void initialize_targets() {
         return true;
     }();
     (void)initialized;
+}
+
+const std::string& host_cpu_features() {
+    static const auto features = [] {
+        std::vector<std::string> flags;
+        for (const auto& feature : llvm::sys::getHostCPUFeatures())
+            flags.push_back((feature.getValue() ? "+" : "-") + feature.getKey().str());
+        std::sort(flags.begin(), flags.end());
+        std::string result;
+        for (const auto& flag : flags) {
+            if (!result.empty()) result += ',';
+            result += flag;
+        }
+        return result;
+    }();
+    return features;
 }
 
 llvm::Triple host_triple() {
@@ -923,11 +940,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
             cpu = "generic";
         if (cpu == "native") {
             cpu = llvm::sys::getHostCPUName().str();
-            for (const auto& feature : llvm::sys::getHostCPUFeatures()) {
-                if (!features.empty()) features += ',';
-                features += feature.getValue() ? "+" : "-";
-                features += feature.getKey().str();
-            }
+            features = host_cpu_features();
         }
         cgu->machine.reset(target->createTargetMachine(
             triple, cpu, features, machine_options,
@@ -943,6 +956,12 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
         *out_cgu = cgu.release();
         return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_host_cpu_profile(char* buf, size_t cap) {
+    return call_bridge(nullptr, [&] {
+        return copy_output(llvm::sys::getHostCPUName().str() + ":" + host_cpu_features(), buf, cap, nullptr);
     });
 }
 
