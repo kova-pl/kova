@@ -10,7 +10,7 @@ runtime generation. Handles encode the generation and the handle kind.
 A replacement root gets a fresh generation even when it uses the same
 issuer, so stale file and directory tokens remain invalid.
 
-```keel
+```kova
 import std.fs.mem.{MemFs}
 
 let mut fs = try MemFs.new(1)
@@ -73,7 +73,7 @@ after the last operation to consume the root and release that storage.
 
 ## Example
 
-```keel
+```kova
 import std.bytes.{ByteBuffer}
 import std.fs.capability.{Fs, FsErr, OpenOptions}
 import std.fs.mem.{MemFs}

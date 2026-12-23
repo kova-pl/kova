@@ -14,7 +14,7 @@
 #define KEEL_WASM_ABI
 #endif
 
-/* Keep the host bridge and trap diagnostics visible in standalone modules. */
+/* Reserve unconditional Wasm exports for required host ABI entries such as cabi_realloc. */
 #if defined(__wasm__) && (!defined(KEEL_WASM_BRIDGE_EXPORTS) || KEEL_WASM_BRIDGE_EXPORTS)
 #define KEEL_WASM_HOST_EXPORT(name) __attribute__((export_name(#name)))
 #else
@@ -37,25 +37,25 @@ extern "C" {
  * Those nodes must live in suspended storage until the frame resumes.
  * A successful registration returns a one-shot ID. Returns 0 for a null
  * callback or when all 256 waker slots are in use. */
-uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*));
+uint32_t kova_wasm_register_waker(void* async_frame, void (*resume_fn)(void*));
 /* Enqueue a live ID once. Duplicate, invalid, and consumed IDs are ignored. */
-void keel_wasm_wake(uint32_t waker_id);
+void kova_wasm_wake(uint32_t waker_id);
 /* Resume the frames ready at entry, in wake order. Wakes from a callback
  * are queued for the next step. A recursive step returns 0. A runtime trap
  * aborts the current step, leaving unconsumed wakers queued for the next. */
-uint32_t keel_wasm_step(void);
+uint32_t kova_wasm_step(void);
 
 /* Returns NULL on exhaustion. Release storage through the same module. */
-void* keel_wasm_alloc_bytes(size_t len);
-void keel_wasm_free_bytes(void* ptr);
+void* kova_wasm_alloc_bytes(size_t len);
+void kova_wasm_free_bytes(void* ptr);
 
 #if defined(__wasm__)
 uint32_t keel_wasm_ready_count(void);
 
 /* A trapped module exposes the last runtime trap's kind and NUL-terminated
  * message. Returns -1 and NULL before the first trap. */
-int32_t keel_wasm_last_trap_kind(void);
-const char* keel_wasm_last_trap_message(void);
+int32_t kova_wasm_last_trap_kind(void);
+const char* kova_wasm_last_trap_message(void);
 #endif
 
 #if defined(__wasm__) && defined(KEEL_RT_WASM_INTERNAL)

@@ -1,10 +1,10 @@
 # Fair upgradable RwLock
 
 `std.sync.rwlock` provides a FIFO reader/writer lock with one optional
-upgradable-read reservation. It is intended for Keel services that need
+upgradable-read reservation. It is intended for Kova services that need
 writer progress without giving up concurrent readers.
 
-```keel
+```kova
 import std.sync.rwlock.{RwLock}
 
 let lock = RwLock[i64].create(0)
@@ -49,7 +49,7 @@ access into shared access.
 be copied. Transfer them with `move` and call `drop` or `release` once.
 Use `defer` for cleanup at scope exit.
 
-```keel
+```kova
 {
     let guard = try lock.read()
     defer guard.drop()

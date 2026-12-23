@@ -453,8 +453,8 @@ def validate_archive(path, target, extension):
             ):
                 pass
             elif len(parts) == 4 and parts[1] == "lib" and parts[2] in {"wasm32", "wasm64"} and (
-                re.fullmatch(rf"lib(?:keel|kova)_rt_[a-z0-9_]+_{parts[2]}(?:_[a-z0-9_]+)?\.a", parts[3])
-                or (parts[2] == "wasm32" and parts[3] in {"libkeel_rt_wasip2.a", "libkova_rt_wasip2.a"})
+                re.fullmatch(rf"libkova_rt_[a-z0-9_]+_{parts[2]}(?:_[a-z0-9_]+)?\.a", parts[3])
+                or (parts[2] == "wasm32" and parts[3] == "libkova_rt_wasip2.a")
             ):
                 pass
             elif len(parts) >= 5 and parts[1:3] == ("lib", "sysroot") and parts[-1].endswith((".a", ".o", ".lib", ".tbd")):

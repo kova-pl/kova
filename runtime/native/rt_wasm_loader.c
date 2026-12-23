@@ -79,7 +79,7 @@ static void resume_call(void* raw) {
         return;
     }
     if (!call->waiting) keel_trap(KEEL_RT_TRAP_TEXT("Wasm coroutine suspended without a host event"));
-    const uint32_t waker = keel_wasm_register_waker(call, resume_call);
+    const uint32_t waker = kova_wasm_register_waker(call, resume_call);
     if (!waker) keel_trap(KEEL_RT_TRAP_TEXT("Wasm waker table exhausted"));
     host_chunk_wait(call->waiting, waker, slot);
 }

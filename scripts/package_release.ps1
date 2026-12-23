@@ -69,7 +69,7 @@ try {
         & python (Join-Path $root 'scripts/package_sdk_runtime.py') $build (Join-Path $lib 'libkeel_rt.a') $coreArchive
         if ($LASTEXITCODE -ne 0) { throw "Failed to combine native runtime archives ($LASTEXITCODE)." }
     }
-    foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a', 'libkeel_rt_wasip2.a', 'libkova_rt_wasip2.a')) {
+    foreach ($pattern in @('libkova_rt_*_wasm*.a', 'libkova_rt_wasip2.a')) {
         foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
             $arch = if ($wasmArchive.Name -like '*_wasm64*.a') { 'wasm64' } else { 'wasm32' }
             $wasmLib = Join-Path $lib $arch

@@ -8,7 +8,7 @@ import stage1.kova_hir_model.{
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, HIR_EXPR_UNARY, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
+    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_F64, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
     HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERROR,
     HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
@@ -49,7 +49,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
     CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I128, CBPIR_TY_ISIZE,
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_PTR,
-    CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
+    CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
     CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
@@ -1157,25 +1157,112 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         return Ok((pb.emit_val(CBPIR_OP_SPAWN_CLOSURE, 0, ret_cb_ty, estart, h2c_u32(arg_vals.len() * 2), 0, span), pb))
     }
     if (bname == "assert_eq" || bname == "builtin.assert_eq") && args_len >= 2 {
-        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let lhs_eid = ctx.hir.extra_u32.index_get(args_start)
+        let rhs_eid = ctx.hir.extra_u32.index_get(args_start + 1)
+        let r0 = pb.invoke_lower_expr(mut ctx, lhs_eid)?
         let lhs_v = r0.0
         pb = r0.1
         if h2c_is_unreachable_inst(ctx, pb, lhs_v) { return Ok((lhs_v, pb)) }
-        let r1 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        let r1 = pb.invoke_lower_expr(mut ctx, rhs_eid)?
         let rhs_v = r1.0
         pb = r1.1
         if h2c_is_unreachable_inst(ctx, pb, rhs_v) {
             return h2c_seq1_before_unreachable(mut ctx, pb, lhs_v, rhs_v, ctx.void_tid, span)
         }
+        // Span IDs come from the query database, but CBPIR paths are package-local.
+        let fidx = if ctx.pool.files.len() == 1 { 0 } else { builtin.to[i64](span.file_id) }
+        let file = if fidx >= 0 && fidx < ctx.pool.files.len() {
+            ctx.pool.sym_str(ctx.pool.files.index_get(fidx).path_sym)
+        } else {
+            ""
+        }
+        let loc_str = if span.line > 0 {
+            let line_s = hir_fmt_u32(span.line)
+            let col_s = hir_fmt_u32(builtin.to[u32](span.col))
+            if file != "" { file + ":" + line_s + ":" + col_s } else { "<unknown>:" + line_s + ":" + col_s }
+        } else {
+            file
+        }
+        let fn_idx = h2c_i64(pb.fn_id)
+        let fn_ctx = if fn_idx >= 0 && fn_idx < ctx.pool.funcs.len() {
+            ctx.pool.sym_str(ctx.pool.funcs.index_get(fn_idx).name_sym)
+        } else {
+            ""
+        }
+        let lcid = ctx.pool.intern_const_str(loc_str, ctx.str_tid)?
+        let loc_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, lcid, 0, 0, span)
+        let ccid = ctx.pool.intern_const_str(fn_ctx, ctx.str_tid)?
+        let ctx_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, ccid, 0, 0, span)
+        let lhs_cb = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(lhs_eid)).type_id)
+        let rhs_cb = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(rhs_eid)).type_id)
+        let lk = if h2c_i64(lhs_cb) < ctx.pool.types.len() { ctx.pool.types.index_get(h2c_i64(lhs_cb)).kind } else { CBPIR_TY_UNKNOWN }
+        let rk = if h2c_i64(rhs_cb) < ctx.pool.types.len() { ctx.pool.types.index_get(h2c_i64(rhs_cb)).kind } else { CBPIR_TY_UNKNOWN }
+        let l_sint = lk == CBPIR_TY_I8 || lk == CBPIR_TY_I16 || lk == CBPIR_TY_I32 || lk == CBPIR_TY_I64 || lk == CBPIR_TY_ISIZE
+        let r_sint = rk == CBPIR_TY_I8 || rk == CBPIR_TY_I16 || rk == CBPIR_TY_I32 || rk == CBPIR_TY_I64 || rk == CBPIR_TY_ISIZE
+        let l_uint = lk == CBPIR_TY_U8 || lk == CBPIR_TY_U16 || lk == CBPIR_TY_U32 || lk == CBPIR_TY_U64 || lk == CBPIR_TY_USIZE || lk == CBPIR_TY_CHAR
+        let r_uint = rk == CBPIR_TY_U8 || rk == CBPIR_TY_U16 || rk == CBPIR_TY_U32 || rk == CBPIR_TY_U64 || rk == CBPIR_TY_USIZE || rk == CBPIR_TY_CHAR
+        let l_fp = lk == CBPIR_TY_F32 || lk == CBPIR_TY_F64
+        let r_fp = rk == CBPIR_TY_F32 || rk == CBPIR_TY_F64
+        if l_sint && r_sint {
+            let lv = if lhs_cb == ctx.i64_tid { lhs_v } else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, lhs_v, 0, 0, span) }
+            let rv = if rhs_cb == ctx.i64_tid { rhs_v } else { pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, rhs_v, 0, 0, span) }
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(loc_v)?
+            let _ = ctx.pool.push_extra(ctx_v)?
+            let _ = ctx.pool.push_extra(lv)?
+            let _ = ctx.pool.push_extra(rv)?
+            let rsym = ctx.pool.intern_sym("keel_assert_eq_i64")?
+            return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 4, rsym, span), pb))
+        }
+        if l_uint && r_uint {
+            let lv = if lhs_cb == ctx.u64_tid { lhs_v } else { pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_UNSIGNED, ctx.u64_tid, lhs_v, 0, 0, span) }
+            let rv = if rhs_cb == ctx.u64_tid { rhs_v } else { pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_UNSIGNED, ctx.u64_tid, rhs_v, 0, 0, span) }
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(loc_v)?
+            let _ = ctx.pool.push_extra(ctx_v)?
+            let _ = ctx.pool.push_extra(lv)?
+            let _ = ctx.pool.push_extra(rv)?
+            let rsym = ctx.pool.intern_sym("keel_assert_eq_u64")?
+            return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 4, rsym, span), pb))
+        }
+        if l_fp && r_fp {
+            let f64_tid = h2c_map_ty(ctx, HIR_TID_F64)
+            let lv = if lhs_cb == f64_tid { lhs_v } else { pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, f64_tid, lhs_v, 0, 0, span) }
+            let rv = if rhs_cb == f64_tid { rhs_v } else { pb.emit_val(CBPIR_OP_CAST, CBPIR_IF_FP, f64_tid, rhs_v, 0, 0, span) }
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(loc_v)?
+            let _ = ctx.pool.push_extra(ctx_v)?
+            let _ = ctx.pool.push_extra(lv)?
+            let _ = ctx.pool.push_extra(rv)?
+            let rsym = ctx.pool.intern_sym("keel_assert_eq_f64")?
+            return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 4, rsym, span), pb))
+        }
+        if lk == CBPIR_TY_BOOL && rk == CBPIR_TY_BOOL {
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(loc_v)?
+            let _ = ctx.pool.push_extra(ctx_v)?
+            let _ = ctx.pool.push_extra(lhs_v)?
+            let _ = ctx.pool.push_extra(rhs_v)?
+            let rsym = ctx.pool.intern_sym("keel_assert_eq_bool")?
+            return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 4, rsym, span), pb))
+        }
         let eq_v = pb.emit_val(CBPIR_OP_EQ, 0, ctx.bool_tid, lhs_v, rhs_v, 0, span)
-        let mcid = ctx.pool.intern_const_str("assert_eq failed", ctx.str_tid)?
-        let msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
+        if lk == CBPIR_TY_STRING && rk == CBPIR_TY_STRING {
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(loc_v)?
+            let _ = ctx.pool.push_extra(ctx_v)?
+            let _ = ctx.pool.push_extra(eq_v)?
+            let _ = ctx.pool.push_extra(lhs_v)?
+            let _ = ctx.pool.push_extra(rhs_v)?
+            let rsym = ctx.pool.intern_sym("keel_assert_eq_str")?
+            return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 5, rsym, span), pb))
+        }
         let estart = h2c_u32(ctx.pool.extra_u32.len())
-        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(loc_v)?
+        let _ = ctx.pool.push_extra(ctx_v)?
         let _ = ctx.pool.push_extra(eq_v)?
-        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
-        let _ = ctx.pool.push_extra(msg_v)?
-        return Ok((pb.emit_stmt(CBPIR_OP_ASSERT, 0, ctx.void_tid, estart, 4, 0, span), pb))
+        let rsym = ctx.pool.intern_sym("keel_assert_eq_check")?
+        return Ok((pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, estart, 3, rsym, span), pb))
     }
     if (bname == "assert" || bname == "builtin.assert" || bname == "assert_msg" || bname == "builtin.assert_msg") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?

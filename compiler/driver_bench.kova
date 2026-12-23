@@ -1,0 +1,989 @@
+package kova_stage1
+
+import driver_cli
+import driver_stdio
+import host_platform
+import runtime_abi
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.process.{Cmd}
+import std.text.{byte_len, contains, ends_with, parse_i64, split, split_once, starts_with, trim}
+
+pub fn driver_bench_usage() -> String {
+    return "Usage: kova bench [file|package] [options]\n" +
+        "  --runs N, --iterations N   Measured runs (default 5, or 1 with --asm)\n" +
+        "  --warmup N                 Unmeasured runs (default 1)\n" +
+        "  --out PATH --json --filter PAT --cpu CPU (default native)\n" +
+        "  -O0|-O2|-O3|-Os|-Oz, --opt=LEVEL (default -O3)\n" +
+        "  --link-lib LIB --link-search DIR --system-libs -DNAME=VALUE\n" +
+        "  --track-alloc=none|native   Audit linked native allocations\n" +
+        "  --alloc-audit               Alias for --track-alloc=native\n" +
+        "  --compare BASE.json, --baseline=PATH [--fail-regression PCT]\n" +
+        "  --pmu                       Request hardware counters\n" +
+        "  --asm SYMBOL [--asm-json]\n" +
+        "\nExamples\n" +
+        "  kova bench bench.kova --iterations=3\n" +
+        "  kova bench . --link-lib=./libpal.a --system-libs --filter=read --track-alloc=native --json\n"
+}
+
+struct BenchOptions {
+    target: String, path: String, cpu: String, opt: String, filter: String,
+    symbol: String, asm_json: bool, native_alloc: bool, pmu: bool,
+    baseline: String, threshold: f64,
+    runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
+}
+
+fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
+    let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
+        filter: "", symbol: "", asm_json: false, native_alloc: false, pmu: false, baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
+    let mut i = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--asm-json" { opts.asm_json = true; continue }
+        if arg == "--alloc-audit" { opts.native_alloc = true; continue }
+        if arg == "--pmu" { opts.pmu = true; continue }
+        if arg == "--json" { opts.json = true; continue }
+        if arg == "--system-libs" || starts_with(arg, "-D") { forwarded.push(arg); continue }
+        if !starts_with(arg, "-") {
+            if opts.target != "" { return Err("unexpected target " + arg) }
+            opts.target = arg
+            continue
+        }
+        let mut key = arg
+        let mut value = ""
+        if starts_with(arg, "-O") {
+            key = "--opt"
+            value = arg
+        } else if let Some(pair) = split_once(arg, "=") {
+            key = pair.0
+            value = pair.1
+        } else if i < argv.len() {
+            value = argv.index_get(i)
+            if starts_with(value, "-") { return Err("missing value for " + key) }
+            i += 1
+        }
+        if value == "" { return Err("expected value for " + key) }
+        if key == "--runs" || key == "--iterations" {
+            opts.runs = parse_i64(value) ?? { 0 }
+            if opts.runs < 1 { return Err("expected positive run count") }
+        } else if key == "--warmup" {
+            opts.warmup = parse_i64(value) ?? { -1 }
+            if opts.warmup < 0 { return Err("expected nonnegative warmup") }
+        } else if key == "--out" { opts.path = value }
+        else if key == "--asm" { opts.symbol = value }
+        else if key == "--compare" || key == "--baseline" { opts.baseline = value }
+        else if key == "--fail-regression" {
+            let cursor = JsonCursor.new(value)
+            opts.threshold = cursor.read_f64() catch { return Err("invalid regression threshold") }
+            cursor.expect_eof() catch { return Err("invalid regression threshold") }
+            if opts.threshold < 0.0 { return Err("negative regression threshold") }
+        }
+        else if key == "--cpu" { opts.cpu = value }
+        else if key == "--filter" { opts.filter = value }
+        else if key == "--track-alloc" {
+            if value != "none" && value != "native" { return Err("expected --track-alloc=none|native") }
+            opts.native_alloc = value == "native"
+        }
+        else if key == "--link-search" { forwarded.push("--link-lib=-L" + value) }
+        else if key == "--link-lib" { forwarded.push(key + "=" + value) }
+        else if key == "--opt" {
+            if starts_with(value, "O") { value = "-" + value }
+            if !starts_with(value, "-O") { value = "-O" + value }
+            if value != "-O0" && value != "-O2" && value != "-O3" && value != "-Os" && value != "-Oz" {
+                return Err("invalid optimization " + value)
+            }
+            opts.opt = value
+        } else { return Err("unknown option " + key) }
+    }
+    if opts.threshold >= 0.0 && opts.baseline == "" { return Err("--fail-regression requires --compare") }
+    if opts.target == "" { opts.target = "." }
+    if opts.asm_json && opts.symbol == "" { return Err("--asm-json requires --asm") }
+    if opts.runs == 0 { opts.runs = if opts.symbol == "" { 5 } else { 1 } }
+    return Ok(opts)
+}
+
+// Override inherited measurement settings even for tools and warmups.
+fn bench_child(move cmd: Cmd, counters: String, pmu: bool) -> Cmd {
+    return cmd.env("KEEL_BENCH_COUNTERS_OUT", counters)
+        .env("KEEL_BENCH_PMU", if pmu { "1" } else { "" })
+        .env("KEEL_TRACK_ALLOC", "")
+        .env("KOVA_TRACK_ALLOC", "")
+}
+
+fn bench_capture(move cmd: Cmd, program: String) -> Result[String, String] {
+    return bench_capture_run(cmd, program, "", false)
+}
+
+fn bench_capture_run(move child: Cmd, program: String, counters: String, pmu: bool) -> Result[String, String] {
+    let cmd = bench_child(child, counters, pmu)
+    let result = cmd.max_output_bytes(134217728).output() catch { return Err("cannot run " + program) }
+    defer result.drop()
+    let text = result.stdout_str() catch { return Err("benchmark stdout is not valid UTF-8") }
+    if !result.success() {
+        let detail = result.stderr_str() catch { "" }
+        return Err(program + " failed\n" + detail + text)
+    }
+    return Ok(text)
+}
+
+fn bench_build(compiler: String, opts: BenchOptions, bin: String) -> Result[void, String] {
+    let mut cmd = Cmd.new(compiler) catch { return Err("cannot start compiler") }
+    cmd.set_env("KOVA_BENCH_BUILD", "1")
+    cmd.push_arg("build")
+    cmd.push_arg(opts.target)
+    cmd.push_arg(opts.opt)
+    cmd.push_arg("--obs=off")
+    cmd.push_arg("--cpu=" + opts.cpu)
+    cmd.push_arg("-o")
+    cmd.push_arg(bin)
+    for i in 0..opts.forwarded.len() { cmd.push_arg(opts.forwarded.index_get(i)) }
+    if opts.native_alloc {
+        let linux = host_os() == "linux"
+        if !linux && host_os() != "macos" && host_os() != "darwin" {
+            return Err("native allocation tracking requires macOS or Linux")
+        }
+        for name in ["malloc", "calloc", "realloc", "free"] {
+            if linux { cmd.push_arg("--link-lib=--wrap=" + name) }
+            else {
+                cmd.push_arg("--link-lib=-alias")
+                cmd.push_arg("--link-lib=_keel_bench_" + name)
+                cmd.push_arg("--link-lib=_" + name)
+            }
+        }
+    }
+    let _ = bench_capture(cmd, compiler)?
+    return Ok(void)
+}
+
+fn bench_git() -> String {
+    let cmd = Cmd.new("git") catch { return "unknown" }
+    return trim(bench_capture(cmd.arg("rev-parse").arg("--short").arg("HEAD"), "git") catch { "unknown" })
+}
+
+fn bench_cpu() -> String {
+    if host_os() == "linux" {
+        let info = unsafe { keel_read_file("/proc/cpuinfo") }
+        let mut lines = split(info, "\n")
+        while let Some(line) = lines.next() {
+            lines = line.rest
+            if let Some(pair) = split_once(line.value, ":") {
+                if trim(pair.0) == "model name" { return trim(pair.1) }
+            }
+        }
+        return host_arch()
+    }
+    let cmd = Cmd.new("sysctl") catch { return host_arch() }
+    return trim(bench_capture(cmd.arg("-n").arg("machdep.cpu.brand_string"), "sysctl") catch { host_arch() })
+}
+
+struct BenchSeries {
+    name: String, unit: String, last_run: i64, samples: DomainVec[f64],
+}
+
+fn bench_record(mut rows: DomainVec[BenchSeries], name: String, unit: String, ns: f64, run: i64) {
+    let mut i = 0
+    while i < rows.len() && rows.index_get(i).name != name { i += 1 }
+    if i == rows.len() {
+        rows.push(BenchSeries { name: name, unit: unit, last_run: run, samples: DomainVec[f64].new() })
+    } else {
+        let mut row = rows.index_get(i)
+        row.last_run = run
+        rows.index_set(i, row)
+    }
+    // Maintain sorted samples so reporting and comparison use the same order.
+    let mut samples = rows.index_get(i).samples
+    let mut j = samples.len()
+    samples.push(ns)
+    while j > 0 && samples.index_get(j - 1) > ns {
+        samples.index_set(j, samples.index_get(j - 1))
+        j -= 1
+    }
+    samples.index_set(j, ns)
+}
+
+fn bench_split_last(text: String, delimiter: String) -> Option[(String, String)] {
+    let size = str_len(delimiter)
+    let mut i = str_len(text) - size
+    while i >= 0 {
+        if str_at(text, i) == str_at(delimiter, 0) && str_slice(text, i, i + size) == delimiter {
+            return Some((str_slice(text, 0, i), str_slice(text, i + size, str_len(text))))
+        }
+        i -= 1
+    }
+    return None
+}
+
+struct BenchParseResult {
+    saw_any_bench_line: bool, matched_count: i64,
+}
+
+fn bench_parse(text: String, filter: String, run: i64, rows: DomainVec[BenchSeries]) -> Result[BenchParseResult, String] {
+    let mut saw_any_bench_line = false
+    let mut matched_count: i64 = 0
+    let mut lines = split(text, "\n")
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let line = trim(part.value)
+        if !starts_with(line, "bench ") || !ends_with(line, " ns/op") { continue }
+        let end = str_len(line) - str_len(" ns/op")
+        if end <= 6 { continue }
+        let body = str_slice(line, 6, end)
+        let Some(total) = bench_split_last(body, " ns total, ") else { continue }
+        let Some(count) = bench_split_last(total.0, " iterations, ") else { continue }
+        let Some(named) = bench_split_last(count.0, ": ") else { continue }
+        let name = named.0
+        if name == "" { return Err("benchmark name cannot be empty") }
+        let malformed = "malformed benchmark timing line"
+        let Some(iters) = parse_i64(named.1) else { return Err(malformed) }
+        let Some(ns) = parse_i64(count.1) else { return Err(malformed) }
+        let Some(ns_per_op) = parse_i64(total.1) else { return Err(malformed) }
+        if ns < 0 || ns_per_op < 0 { return Err(malformed) }
+        saw_any_bench_line = true
+        if iters <= 0 { continue }
+        if filter != "" && !contains(name, filter) { continue }
+        matched_count += 1
+        let per_op = builtin.lossy_to[f64](ns) / builtin.lossy_to[f64](iters)
+        bench_record(rows, name, "ns_per_op", per_op, run)
+    }
+    return Ok(BenchParseResult { saw_any_bench_line: saw_any_bench_line, matched_count: matched_count })
+}
+
+fn bench_instrumented(opts: BenchOptions) -> bool {
+    return opts.json || opts.native_alloc || opts.pmu
+}
+
+fn bench_instrumentation_mode(opts: BenchOptions) -> String {
+    if opts.native_alloc { return if opts.pmu { "alloc+pmu" } else { "alloc" } }
+    if opts.pmu { return "pmu" }
+    return if opts.json { "counters" } else { "none" }
+}
+
+fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[String, String] {
+    let mut data = ""
+    let mut named_timings = false
+    let mut i = -opts.warmup
+    while i < opts.runs {
+        let child = Cmd.new(bin) catch { return Err("cannot start benchmark") }
+        let cmd = child.env("KEEL_BENCH_FILTER", opts.filter)
+        let capture = i >= 0 && bench_instrumented(opts)
+        let start = unsafe { keel_monotonic_now_ns() }
+        let text = bench_capture_run(cmd, bin, if capture { counters } else { "" }, capture && opts.pmu)?
+        let elapsed = unsafe { keel_monotonic_now_ns() } - start
+        if capture {
+            let snapshot = trim(unsafe { keel_read_file(counters) })
+            unsafe { keel_remove_file(counters) }
+            if snapshot == "" { return Err("missing or empty benchmark counters: " + counters) }
+            let complete = bench_snapshot_complete(snapshot, opts.pmu, opts.native_alloc) catch err {
+                return Err(err + ": " + counters)
+            }
+            if !complete { return Err("incomplete counter snapshot: missing required section") }
+            data = bench_counters(data, snapshot, opts.native_alloc, "") catch err {
+                return Err(err + ": " + counters)
+            }
+        }
+        if i >= 0 {
+            let expected = rows.len()
+            let parsed = bench_parse(text, opts.filter, i, rows)?
+            if i == 0 && parsed.saw_any_bench_line && parsed.matched_count == 0 {
+                return Err("no benchmarks matched filter: " + opts.filter)
+            }
+            if i == 0 {
+                named_timings = parsed.saw_any_bench_line
+            } else if named_timings != parsed.saw_any_bench_line {
+                return Err("inconsistent benchmark output across runs: cannot mix named and process timings")
+            }
+            if named_timings && i > 0 {
+                // Each series represents one name, even with multiple samples per run.
+                for j in 0..rows.len() {
+                    if j >= expected || rows.index_get(j).last_run != i {
+                        return Err("inconsistent benchmark set across measured runs")
+                    }
+                }
+            }
+            if !named_timings {
+                let name = host_path_basename(unsafe { keel_rt_host_realpath(opts.target) })
+                bench_record(rows, name, "process_ns", builtin.lossy_to[f64](elapsed), i)
+            }
+        }
+        i += 1
+    }
+    return Ok(data)
+}
+
+fn bench_median(samples: DomainVec[f64]) -> f64 {
+    let mid = samples.len() / 2
+    let high = samples.index_get(mid)
+    if samples.len() % 2 == 1 { return high }
+    let low = samples.index_get(mid - 1)
+    return low + (high - low) / 2.0
+}
+
+struct BenchCounter {
+    key: String, value: String,
+}
+
+// Merge objects by key, summing totals, retaining peaks and replacing final gauges.
+// Validate this run independently so earlier runs cannot supply missing sections.
+fn bench_pmu_complete(value: String, required: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
+    let cursor = JsonCursor.new(value)
+    cursor.expect_object_start() catch { return Err(invalid) }
+    let mut status = ""
+    let mut has_instructions = false
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        if !seen.insert(key) { return Err("duplicate pmu field: " + key) }
+        if !required {
+            cursor.skip_value() catch { return Err(invalid) }
+        } else if key == "status" {
+            status = cursor.read_string() catch { return Err(invalid) }
+            if status != "ok" && status != "unavailable" { return Ok(false) }
+        } else if key == "instructions_retired" {
+            let raw = cursor.read_raw_value() catch { return Err(invalid) }
+            let count = parse_i64(raw) ?? { return Ok(false) }
+            if count < 0 { return Ok(false) }
+            has_instructions = true
+        } else {
+            cursor.skip_value() catch { return Err(invalid) }
+        }
+    }
+    return Ok(!required || status == "unavailable" || (status == "ok" && has_instructions))
+}
+
+fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
+    let cursor = JsonCursor.new(value)
+    cursor.expect_object_start() catch { return Err(invalid) }
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
+    let mut calls = false
+    let mut bytes = false
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        if !seen.insert(key) { return Err("duplicate logical counter field: " + key) }
+        let raw = cursor.read_raw_value() catch { return Err(invalid) }
+        let count = parse_i64(raw) ?? { return Ok(false) }
+        if count < 0 && !ends_with(key, "_final") { return Ok(false) }
+        if key == "native_alloc_calls" { calls = true }
+        if key == "native_alloc_bytes" { bytes = true }
+    }
+    return Ok(!native_alloc || (calls && bytes))
+}
+
+fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
+    let cursor = JsonCursor.new(snapshot)
+    cursor.expect_object_start() catch { return Err(invalid) }
+    let mut logical = false
+    let mut pmu = false
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        let value = cursor.read_raw_value() catch { return Err(invalid) }
+        if key == "logical_counters" {
+            if logical { return Err("duplicate counter section: " + key) }
+            if !starts_with(value, "{") || !bench_logical_complete(value, native_alloc)? { return Ok(false) }
+            logical = true
+        } else if key == "pmu" {
+            if pmu { return Err("duplicate counter section: " + key) }
+            if require_pmu || starts_with(value, "{") {
+                if !bench_pmu_complete(value, require_pmu)? { return Ok(false) }
+            }
+            pmu = true
+        }
+    }
+    cursor.expect_eof() catch { return Err(invalid) }
+    return Ok(logical && (!require_pmu || pmu))
+}
+
+fn bench_counters(previous: String, snapshot: String, native_alloc: bool, section: String) -> Result[String, String] {
+    let mut fields = DomainVec[BenchCounter].new()
+    defer fields.drop()
+    for text in [previous, snapshot] {
+        if text == "" { continue }
+        let cursor = JsonCursor.new(text)
+        cursor.expect_object_start() catch { return Err("invalid benchmark counters") }
+        while let Some(key) = cursor.next_object_field() catch { return Err("invalid benchmark counters") } {
+            let mut value = cursor.read_raw_value() catch { return Err("invalid benchmark counters") }
+            // Some linkers pull weak native hooks into unaudited binaries.
+            if section == "logical_counters" && !native_alloc && starts_with(key, "native_") { continue }
+            let mut i = 0
+            while i < fields.len() && fields.index_get(i).key != key { i += 1 }
+            let old = if i < fields.len() && !ends_with(key, "_final") { fields.index_get(i).value } else { "" }
+            if starts_with(value, "{") && (starts_with(old, "{") || (!native_alloc && key == "logical_counters")) {
+                let prior = if starts_with(old, "{") { old } else { "" }
+                value = bench_counters(prior, value, native_alloc, key)?
+            } else if section == "pmu" && key == "status" && old != "" {
+                // Once availability differs, later samples cannot restore full coverage.
+                if old == "\"incomplete\"" || (old == "\"ok\"") != (value == "\"ok\"") {
+                    value = "\"incomplete\""
+                }
+            } else if let Some(n) = parse_i64(value) {
+                if let Some(prior) = parse_i64(old) {
+                    if contains(key, "peak") || contains(key, "max") ||
+                       key == "native_alloc_bytes" || key == "native_alloc_leak_bytes" {
+                        if prior > n { value = old }
+                    } else {
+                        if n > 0 && prior > 9223372036854775807 - n { return Err("counter sum overflow") }
+                        if n < 0 && prior < -9223372036854775807 - 1 - n { return Err("counter sum overflow") }
+                        value = i64_text(prior + n)
+                    }
+                }
+            }
+            let field = BenchCounter { key: key, value: value }
+            if i == fields.len() { fields.push(field) }
+            else { fields.index_set(i, field) }
+        }
+        cursor.expect_eof() catch { return Err("invalid benchmark counters") }
+    }
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        json.field_raw(field.key, field.value)
+    }
+    json.end_object()
+    return Ok(json.finish())
+}
+
+fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.bench.v1")
+    json.field_str("target", opts.target)
+    json.field_str("filter", opts.filter)
+    json.field_bool("instrumented", bench_instrumented(opts))
+    json.field_str("instrumentation_mode", bench_instrumentation_mode(opts))
+    let sha = bench_git()
+    json.field_str("git_sha", sha)
+    json.field_str("build_id", "kova-bench-v1-" + sha)
+    if data != "" { json.field_raw("data", data) }
+    json.field_str("cpu_model", bench_cpu())
+    json.field_str("target_cpu", opts.cpu)
+    json.field_i64("runs", opts.runs)
+    json.field_i64("warmup", opts.warmup)
+    json.begin_field_array("benchmarks")
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let n = row.samples.len()
+        let median = bench_median(row.samples)
+        let mut p95_index = (n * 95 + 99) / 100 - 1
+        if p95_index < 0 { p95_index = 0 }
+        if p95_index >= n { p95_index = n - 1 }
+        let rate = if median == 0.0 { 0.0 } else { 1000000000.0 / median }
+        json.begin_object()
+        json.field_str("name", row.name)
+        json.field_str("unit", row.unit)
+        json.field_i64("runs", n)
+        json.field_i64("warmup", opts.warmup)
+        json.field_f64("median_ns", median)
+        json.field_f64("p95_ns", row.samples.index_get(p95_index))
+        json.field_f64("min_ns", row.samples.index_get(0))
+        json.field_f64("max_ns", row.samples.index_get(n - 1))
+        json.field_f64("ops_per_sec", rate)
+        json.begin_field_array("samples_ns")
+        for j in 0..n { json.elem_f64(row.samples.index_get(j)) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish() + "\n"
+}
+
+extern "C" fn rename(source: String, destination: String) -> i32
+
+fn bench_write_report(opts: BenchOptions, content: String) -> Result[void, String] {
+    let path = opts.path
+    let tmp = path + ".tmp"
+    let buffer = buf_new()
+    defer { unsafe { keel_buf_free(buffer) } }
+    buf_push_str(buffer, content)
+    // Exclusive creation prevents following a pre-existing link to the baseline.
+    let file = unsafe { fopen(tmp, "wbx") }
+    if file == 0 { return Err("cannot write " + path) }
+    let mut published = false
+    defer { if !published { unsafe { keel_remove_file(tmp) } } }
+    let size = byte_len(content)
+    let written = unsafe { fwrite(keel_buf_data_address(buffer), 1, size, file) }
+    let flushed = unsafe { fflush(file) }
+    let closed = unsafe { fclose(file) }
+    if written != size || flushed != 0 || closed != 0 { return Err("cannot write " + path) }
+    bench_check_output(opts)?
+    // Avoid replacing a device such as /dev/full when running with elevated privileges.
+    if unsafe { keel_file_exists(path) } != 0 && !hps_regular(path) { return Err("cannot write " + path) }
+    if unsafe { rename(tmp, path) } != 0 { return Err("cannot write " + path) }
+    published = true
+    return Ok(void)
+}
+
+fn bench_same_file(baseline: String, path: String) -> Result[bool, String] {
+    if baseline == path { return Ok(true) }
+    if unsafe { keel_file_exists(path) } == 0 { return Ok(false) }
+    // Canonical paths can differ for hard links. Pass both names as literal arguments.
+    let cmd = Cmd.new("/bin/sh") catch { return Err("cannot check benchmark file identity") }
+    let result = bench_child(cmd, "", false).arg("-c").arg("test \"$1\" -ef \"$2\"").arg("sh").arg(baseline).arg(path).output() catch {
+        return Err("cannot check benchmark file identity")
+    }
+    defer result.drop()
+    return Ok(result.success())
+}
+
+fn bench_check_output(opts: BenchOptions) -> Result[void, String] {
+    if opts.baseline != "" && opts.path != "" {
+        if bench_same_file(opts.baseline, opts.path)? {
+            return Err("--compare and --out cannot point to the same file")
+        }
+    }
+    return Ok(void)
+}
+
+fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[bool, String] {
+    let base = DomainVec[BenchBase].new()
+    defer base.drop()
+    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None, has_filter: false, filter: "" }
+    if opts.baseline != "" {
+        bench_check_output(opts)?
+        instrumentation = bench_read_base(opts.baseline, base)?
+    }
+    let dir = unsafe { keel_make_temp_dir("kova-bench-") }
+    if dir == "" { return Err("cannot create temporary directory") }
+    let bin = host_path_join(dir, "bench" + host_executable_suffix())
+    defer { unsafe { keel_remove_file(bin); keel_remove_dir(dir) } }
+    bench_build(compiler, opts, bin)?
+    let rows = DomainVec[BenchSeries].new()
+    defer {
+        for i in 0..rows.len() { rows.index_get(i).samples.drop() }
+        rows.drop()
+    }
+    let counters = host_path_join(dir, "counters.json")
+    defer { unsafe { keel_remove_file(counters) } }
+    let data = bench_measure(bin, counters, opts, rows)?
+    let print_json = opts.json && !opts.asm_json
+    if print_json || opts.path != "" {
+        let report = bench_report(data, opts, rows)
+        if opts.path != "" {
+            bench_write_report(opts, report)?
+        }
+        if print_json && !out(report) { return Ok(false) }
+    } else if opts.baseline == "" && opts.symbol == "" {
+        for i in 0..rows.len() {
+            let row = rows.index_get(i)
+            if !out(row.name + ": median " + bench_fixed(bench_median(row.samples), 100) + " ns\n") { return Ok(false) }
+        }
+    }
+    if !opts.json && !opts.asm_json && opts.path == "" && (opts.native_alloc || opts.pmu) {
+        if !out("Counters: " + data + "\n") { return Ok(false) }
+    }
+    // Reserve stdout for one document whenever a JSON mode is requested.
+    let human = if opts.json || opts.asm_json { err } else { out }
+    if opts.symbol != "" {
+        let sink = if opts.asm_json { out } else { human }
+        let written = bench_asm(bin, opts, data, sink)?
+        if !written { return Ok(false) }
+    }
+    if opts.baseline != "" {
+        return bench_compare(rows, base, instrumentation, opts, human)
+    }
+    return Ok(true)
+}
+
+pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
+                        out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    for i in 2..argv.len() {
+        if argv.index_get(i) == "--help" || argv.index_get(i) == "-h" {
+            return driver_write(driver_bench_usage(), out, DRIVER_SUCCESS)
+        }
+    }
+    let forwarded = DomainVec[String].new()
+    defer forwarded.drop()
+    let opts = bench_options(argv, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    let written = bench_run(opts, compiler, out, err) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    return if written { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+struct BenchBase {
+    name: String, unit: String, median: f64,
+}
+
+struct BenchInstrumentation {
+    enabled: Option[bool], mode: Option[String], has_filter: bool, filter: String,
+}
+
+fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[BenchInstrumentation, String] {
+    let text = unsafe { keel_read_file(path) }
+    let mut instrumentation = BenchInstrumentation { enabled: None, mode: None, has_filter: false, filter: "" }
+    let valid = bench_parse_base(text, base, mut instrumentation)?
+    if !valid { return Err("cannot read or invalid baseline " + path) }
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
+    for i in 0..base.len() {
+        let name = base.index_get(i).name
+        if !seen.insert(name) { return Err("duplicate benchmark name in baseline: " + name) }
+    }
+    return Ok(instrumentation)
+}
+
+fn bench_parse_base(text: String, base: DomainVec[BenchBase], mut instrumentation: BenchInstrumentation) -> Result[bool, String] {
+    let cursor = JsonCursor.new(text)
+    cursor.expect_object_start() catch { return Ok(false) }
+    let mut found = false
+    while let Some(field) = cursor.next_object_field() catch { return Ok(false) } {
+        if field == "filter" {
+            if instrumentation.has_filter { return Ok(false) }
+            instrumentation.filter = cursor.read_string() catch { return Ok(false) }
+            instrumentation.has_filter = true
+            continue
+        }
+        if field == "instrumentation_mode" {
+            if let Some(_) = instrumentation.mode { return Ok(false) }
+            instrumentation.mode = Some(cursor.read_string() catch { return Ok(false) })
+            continue
+        }
+        if field == "instrumented" {
+            if let Some(_) = instrumentation.enabled { return Ok(false) }
+            instrumentation.enabled = Some(cursor.read_bool() catch { return Ok(false) })
+            continue
+        }
+        if field != "benchmarks" { cursor.skip_value() catch { return Ok(false) }; continue }
+        if found { return Ok(false) }
+        found = true
+        cursor.expect_array_start() catch { return Ok(false) }
+        while cursor.next_array_elem() catch { return Ok(false) } {
+            cursor.expect_object_start() catch { return Ok(false) }
+            let mut name = ""
+            let mut unit = ""
+            let mut median = -1.0
+            let mut seen_name = false
+            let mut seen_median = false
+            let mut seen_unit = false
+            while let Some(key) = cursor.next_object_field() catch { return Ok(false) } {
+                if (key == "name" && seen_name) || (key == "median_ns" && seen_median) ||
+                   (key == "unit" && seen_unit) {
+                    return Err("duplicate field in baseline benchmark: " + key)
+                }
+                if key == "name" {
+                    seen_name = true
+                    name = cursor.read_string() catch { return Ok(false) }
+                } else if key == "unit" {
+                    seen_unit = true
+                    unit = cursor.read_string() catch { return Ok(false) }
+                } else if key == "median_ns" {
+                    seen_median = true
+                    median = cursor.read_f64() catch { return Ok(false) }
+                } else {
+                    cursor.skip_value() catch { return Ok(false) }
+                }
+            }
+            if name == "" || median < 0.0 { return Ok(false) }
+            base.push(BenchBase { name: name, unit: unit, median: median })
+        }
+    }
+    cursor.expect_eof() catch { return Ok(false) }
+    return Ok(found)
+}
+
+fn bench_fixed(value: f64, scale: i64) -> String {
+    let magnitude = if value < 0.0 { -value } else { value }
+    let scaled = builtin.lossy_to[i64](magnitude * builtin.lossy_to[f64](scale) + 0.5)
+    let pad = if scale == 100 && scaled % scale < 10 { "0" } else { "" }
+    return i64_text(scaled / scale) + "." + pad + i64_text(scaled % scale)
+}
+
+fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase],
+                 instrumentation: BenchInstrumentation, opts: BenchOptions,
+                 out: fn(String) -> bool) -> Result[bool, String] {
+    if !out("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict\n") { return Ok(false) }
+    let threshold = opts.threshold
+    let has_limit = threshold >= 0.0
+    let mut compared: i64 = 0
+    let mut failed = false
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let current = bench_median(row.samples)
+        let mut prior = -1.0
+        for j in 0..base.len() {
+            let entry = base.index_get(j)
+            if entry.name != row.name { continue }
+            if entry.unit != "" && row.unit != "" && entry.unit != row.unit {
+                return Err("incompatible measurement units for " + row.name)
+            }
+            let process = row.unit == "process_ns"
+            if process && instrumentation.has_filter && instrumentation.filter != opts.filter {
+                return Err("incompatible process timing comparison: filter mismatch")
+            }
+            let timing = if process { "process" } else { "named benchmark" }
+            if let Some(mode) = instrumentation.mode {
+                if mode != bench_instrumentation_mode(opts) {
+                    return Err("incompatible " + timing + " timing comparison: instrumentation_mode mismatch")
+                }
+            } else if let Some(previous) = instrumentation.enabled {
+                if previous != bench_instrumented(opts) {
+                    return Err("incompatible " + timing + " timing comparison: baseline and current differ in counter instrumentation")
+                }
+            }
+            prior = entry.median
+            break
+        }
+        if prior <= 0.0 {
+            let label = if prior == 0.0 { "0 ns" } else { "-" }
+            if !out(row.name + " | " + label + " | " + bench_fixed(current, 100) + " ns | - | - | N/A\n") { return Ok(false) }
+            continue
+        }
+        compared += 1
+        let ratio = current / prior
+        let delta = (current - prior) * 100.0 / prior
+        let mut verdict = "OK"
+        if has_limit && current > prior * (1.0 + threshold / 100.0) * (1.0 + 1e-12) {
+            verdict = "REGRESSION"
+            failed = true
+        } else if delta < -5.0 { verdict = "FASTER" }
+        else if delta > 5.0 { verdict = "SLOWER" }
+        let sign = if delta < 0.0 { "-" } else { "+" }
+        if !out(row.name + " | " + bench_fixed(prior, 100) + " ns | " + bench_fixed(current, 100) + " ns | " +
+            bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n") { return Ok(false) }
+    }
+    if has_limit && compared == 0 {
+        return Err("no comparable benchmarks matched baseline for --fail-regression")
+    }
+    if failed { return Err("regression threshold exceeded") }
+    return Ok(true)
+}
+
+struct BenchAudit {
+    pending_prev_addr: i64, instructions: i64, bytes: i64, calls: i64, simd: i64, traps: i64,
+}
+
+fn bench_hex(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn bench_header(line: String, otool: bool) -> String {
+    let n = str_len(line)
+    if n < 2 || str_at(line, n - 1) != 58 || str_at(line, 0) <= 32 { return "" }
+    if otool {
+        if contains(line, "/") || contains(line, "\\") || contains(line, "(") ||
+            contains(line, ")") || contains(line, " section") { return "" }
+        return str_slice(line, 0, n - 1)
+    }
+    if str_at(line, n - 2) != 62 { return "" }
+    let Some(pair) = split_once(line, " <") else { return "" }
+    return str_slice(pair.1, 0, str_len(pair.1) - 2)
+}
+
+fn bench_vector(op: String, operands: String) -> bool {
+    if op == "movq" || op == "movd" || op == "vmovq" || op == "vmovd" { return false }
+    let mut args = operands
+    for marker in ["<", ";", "#"] {
+        if let Some(parts) = split_once(args, marker) { args = parts.0 }
+    }
+    if contains(args, "ymm") || contains(args, "zmm") { return true }
+    if contains(args, "xmm") {
+        // Packed integers such as pabsd share scalar floating-point suffixes.
+        if starts_with(op, "p") || starts_with(op, "vp") || starts_with(op, "vbroadcast") { return true }
+        for conversion in ["2si", "si2", "sd2ss", "ss2sd"] {
+            if contains(op, conversion) { return false }
+        }
+        for suffix in ["ss", "sd", "si", "ssq", "ssl", "sdq", "sdl", "siq", "sil"] {
+            if ends_with(op, suffix) { return false }
+        }
+        return true
+    }
+    // Apple disassembly can place the NEON arrangement on the mnemonic.
+    for lanes in [".16b", ".8b", ".8h", ".4h", ".4s", ".2s", ".2d"] {
+        if ends_with(op, lanes) || contains(args, lanes) { return true }
+    }
+    return false
+}
+
+fn bench_trap_target(args: String) -> bool {
+    let operand = trim(args)
+    let n = str_len(operand)
+    let mut i = 0
+    while i < n && str_at(operand, i) > 32 { i += 1 }
+    let mut symbol = str_slice(operand, 0, i)
+    // Objdump prints an address followed by <symbol>. Otool can annotate stubs.
+    let rest = trim(str_slice(operand, i, n))
+    if starts_with(rest, "<") {
+        symbol = rest
+    } else if let Some(stub) = split_once(rest, "symbol stub for: ") {
+        symbol = trim(stub.1)
+    }
+    if starts_with(symbol, "<") {
+        let Some(parts) = split_once(symbol, ">") else { return false }
+        symbol = str_slice(parts.0, 1, str_len(parts.0))
+    }
+    if ends_with(symbol, "@plt") || ends_with(symbol, "@PLT") {
+        symbol = str_slice(symbol, 0, str_len(symbol) - 4)
+    }
+    // Preserve the two underscores that belong to __kova_trap itself.
+    if symbol == "__kova_trap" { return true }
+    if starts_with(symbol, "_") { symbol = str_slice(symbol, 1, str_len(symbol)) }
+    return symbol == "abort" || symbol == "keel_panic" || symbol == "keel_bounds_check" ||
+        symbol == "__kova_trap" || symbol == "keel_trap"
+}
+
+fn bench_hex_address(text: String) -> Option[i64] {
+    let start = if starts_with(text, "0x") { 2 } else { 0 }
+    if start == str_len(text) { return None }
+    let mut addr: i64 = 0
+    for j in start..str_len(text) {
+        let ch = str_at(text, j)
+        if !bench_hex(ch) || addr > 9223372036854775807 / 16 { return None }
+        let digit = if ch <= 57 { ch - 48 } else if ch <= 70 { ch - 55 } else { ch - 87 }
+        addr = addr * 16 + digit
+    }
+    return Some(addr)
+}
+
+fn bench_text_end(bin: String) -> Option[i64] {
+    let cmd = Cmd.new("otool") catch { return None }
+    let headers = bench_capture(cmd.arg("-l").arg(bin), "otool") catch { return None }
+    let mut lines = split(headers, "\n")
+    let mut in_text = false
+    let mut addr: i64 = -1
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let Some(field) = split_once(trim(part.value), " ") else { continue }
+        if field.0 == "sectname" {
+            in_text = trim(field.1) == "__text"
+            addr = -1
+        } else if in_text && field.0 == "addr" {
+            addr = bench_hex_address(trim(field.1)) ?? { return None }
+        } else if in_text && field.0 == "size" && addr >= 0 {
+            let size = bench_hex_address(trim(field.1)) ?? { return None }
+            if size > 9223372036854775807 - addr { return None }
+            return Some(addr + size)
+        }
+    }
+    return None
+}
+
+// x86 otool omits encodings. Replace the reserved byte once the next
+// instruction address (or the end of __text) establishes the length.
+fn bench_finish_instruction(next_addr: i64, mut audit: BenchAudit) {
+    if audit.pending_prev_addr < 0 { return }
+    let length = next_addr - audit.pending_prev_addr
+    if length > 0 && length <= 15 { audit.bytes += length - 1 }
+    audit.pending_prev_addr = -1
+}
+
+fn bench_instruction(line: String, arm: bool, otool: bool, in_matched_fn: bool, mut audit: BenchAudit) {
+    let n = str_len(line)
+    let mut i = 0
+    while i < n && str_at(line, i) <= 32 { i += 1 }
+    let address = i
+    while i < n && bench_hex(str_at(line, i)) { i += 1 }
+    if i == address || i == n { return }
+    let address_end = i
+    if otool {
+        if str_at(line, i) > 32 { return }
+    } else {
+        if str_at(line, i) != 58 { return }
+        i += 1
+    }
+    // GNU objdump can wrap a long x86 encoding onto a byte-only line.
+    let mut start = i
+    while i < n {
+        while i < n && str_at(line, i) <= 32 { i += 1 }
+        start = i
+        while i < n && bench_hex(str_at(line, i)) { i += 1 }
+        let digits = i - start
+        if otool || (digits != 2 && digits != 8) || (i < n && str_at(line, i) > 32) { break }
+        if !arm { audit.bytes += digits / 2 }
+        start = i
+    }
+    if start >= n { return }
+    while i < n && str_at(line, i) > 32 { i += 1 }
+    let op = str_slice(line, start, i)
+    let args = str_slice(line, i, n)
+    if arm {
+        audit.bytes += 4
+    } else if otool {
+        let addr = bench_hex_address(str_slice(line, address, address_end)) ?? { return }
+        bench_finish_instruction(addr, mut audit)
+        if !in_matched_fn { return }
+        audit.bytes += 1
+        audit.pending_prev_addr = addr
+    }
+    audit.instructions += 1
+    let call = op == "call" || op == "callq" || op == "bl" || op == "blr"
+    if call { audit.calls += 1 }
+    if !call && bench_vector(op, args) { audit.simd += 1 }
+    if op == "ud2" || op == "brk" || (call && bench_trap_target(args)) {
+        audit.traps += 1
+    }
+}
+
+fn bench_dump(bin: String) -> Result[(String, String), String] {
+    let tools = DomainVec[String].new()
+    defer tools.drop()
+    tools.push("llvm-objdump")
+    tools.push("/opt/homebrew/opt/llvm/bin/llvm-objdump")
+    tools.push("/usr/local/opt/llvm/bin/llvm-objdump")
+    if host_os() == "macos" || host_os() == "darwin" { tools.push("otool") }
+    else { tools.push("objdump") }
+    for i in 0..tools.len() {
+        let tool = tools.index_get(i)
+        let cmd = Cmd.new(tool) catch { continue }
+        let flag = if tool == "otool" { "-tV" } else { "-d" }
+        let dump = bench_capture(cmd.arg(flag).arg(bin), tool) catch { continue }
+        if dump != "" { return Ok((tool, dump)) }
+    }
+    return Err("no usable disassembler")
+}
+
+fn bench_asm(bin: String, opts: BenchOptions, data: String, out: fn(String) -> bool) -> Result[bool, String] {
+    let (tool, dump) = bench_dump(bin)?
+    let otool = tool == "otool"
+    let arm = host_arch() == "aarch64" || host_arch() == "arm64"
+    let mut audit = BenchAudit { pending_prev_addr: -1, instructions: 0, bytes: 0, calls: 0, simd: 0, traps: 0 }
+    let mut json = JsonBuilder.new()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.bench.asm.v1")
+    json.field_str("symbol_filter", opts.symbol)
+    json.field_str("disassembler", tool)
+    if opts.asm_json && data != "" { json.field_raw("data", data) }
+    json.begin_field_array("functions")
+    let mut matched = false
+    let mut in_matched_fn = false
+    let mut lines = split(dump, "\n")
+    while let Some(part) = lines.next() {
+        lines = part.rest
+        let line = part.value
+        let symbol = bench_header(line, otool)
+        if symbol != "" {
+            in_matched_fn = contains(symbol, opts.symbol)
+            if in_matched_fn {
+                matched = true
+                json.elem_str(symbol)
+            }
+        } else if in_matched_fn || audit.pending_prev_addr >= 0 {
+            bench_instruction(line, arm, otool, in_matched_fn, mut audit)
+        }
+        if in_matched_fn && !opts.asm_json && !out(line + "\n") { return Ok(false) }
+    }
+    if otool && !arm && audit.pending_prev_addr > 0 {
+        if let Some(text_end_addr) = bench_text_end(bin) {
+            bench_finish_instruction(text_end_addr, mut audit)
+        }
+    }
+    if !matched { return Err("no symbol matching " + opts.symbol) }
+    json.end_array()
+    json.field_i64("instructions", audit.instructions)
+    json.field_i64("bytes", audit.bytes)
+    json.field_i64("out_of_line_calls", audit.calls)
+    json.field_i64("simd_ops", audit.simd)
+    json.field_i64("bounds_traps", audit.traps)
+    json.end_object()
+    if opts.asm_json { return Ok(out(json.finish() + "\n")) }
+    else {
+        if !out("Codegen Audit (" + opts.symbol + "): instructions=" + i64_text(audit.instructions) +
+            " bytes=" + i64_text(audit.bytes) + " out_of_line_calls=" + i64_text(audit.calls) +
+            " simd_ops=" + i64_text(audit.simd) + " bounds_traps=" + i64_text(audit.traps) + "\n") { return Ok(false) }
+    }
+    return Ok(true)
+}
