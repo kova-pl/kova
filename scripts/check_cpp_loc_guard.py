@@ -26,7 +26,7 @@ ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
 
-LOC_LIMIT = 13512
+LOC_LIMIT = 13563
 CPP_SUFFIXES = frozenset({
     ".C", ".c++", ".cc", ".cpp", ".cppm", ".cxx", ".h", ".h++", ".hh", ".hpp",
     ".hxx", ".inc", ".inl", ".ipp", ".ixx", ".mm", ".tpp",

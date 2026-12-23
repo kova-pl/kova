@@ -49,6 +49,7 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
+import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
@@ -73,7 +74,7 @@ import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
-import std.text.{copy_string, ends_with, starts_with}
+import std.text.{contains, copy_string, ends_with, starts_with}
 import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
@@ -2767,6 +2768,19 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
 
 // ── Top-Level Zero-KIR Parallel Build / Run / Check Dispatcher ────────────────
 
+// Scan the entry artifact so cached and freshly synthesized tests get the
+// same allocator hooks without changing links for ordinary test packages.
+fn qbuild_has_test_budget(blob: DomainBytes) -> Result[bool, String] {
+    let funcs = cbpir_read_section_dir(blob, 6)?
+    for i in 0..builtin.bitcast[i64](funcs.count) {
+        let fd = cbpir_read_func(blob, qdb_u32(i))?
+        if (fd.flags & CBPIR_FN_EXTERN) != 0 && cbpir_read_sym_str(blob, fd.link_sym)? == "keel_bench_thread_native_calls" {
+            return Ok(true)
+        }
+    }
+    return Ok(false)
+}
+
 fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
     return driver_test_program_args(plan)
 }
@@ -2807,8 +2821,21 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
     return true
 }
 
-@allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
+// Shared only by test binaries selected by one project invocation.
+pub struct ReplayProgress {
+    pub matches: DomainVec[bool],
+    pub target_count: i64,
+}
+
 pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
+    let matches = DomainVec[bool].new()
+    defer matches.drop()
+    let progress = ReplayProgress { matches: matches, target_count: 1 }
+    return kova_query_build_target(plan, compiler_exe, progress)
+}
+
+@allow(W1210, reason: "Zero-KIR query build arena retires immediately after command completion")
+pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, progress: ReplayProgress) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
     let arena = ArenaMgr.unbounded()
@@ -2818,7 +2845,7 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
     let timings = host_begin_build_timings()
     let started_ns = unsafe { keel_monotonic_now_ns() }
     let result = with (mem: arena) {
-        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns)
+        qbuild_dispatch_inner(plan, compiler_exe, timings, started_ns, progress)
     }
     let chrome = driver_option(plan, "--timings-chrome") ?? { "" }
     if timings_enabled {
@@ -3096,7 +3123,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
 }
 
-fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
+fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
     let mut affected_test_filters = DomainVec[String].new()
     affected_test_filters.reserve(4)
     defer affected_test_filters.drop()
@@ -3111,6 +3138,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let lock_check = qbuild_validate_project_lock(roots.project_root)
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
+    let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_cbpir_raw = driver_option(plan, "--emit-cbpir") ?? { "" }
     let emit_cbpir_path = if emit_cbpir_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_cbpir_raw) {
         scan_path_join(plan.session.cwd, emit_cbpir_raw)
@@ -3231,7 +3259,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
     let cache_single_output = link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
-    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
+    if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -3343,7 +3371,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
-    let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
+    let need_artifacts = need_objects || prove_stats || !str_eq(emit_cbpir_path, "") || emit_llvm
     let mut cfg = cfg_early
     cfg.fallback_obj_dir = fallback_obj_dir
     if obs_mode == "train" { cfg.pgo_build_id = qbuild_training_id(db, graph, target_triple) }
@@ -3459,6 +3487,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
+    if prove_stats {
+        let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
+        if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
+        let stats = pir_proof_stats(entry.cbpir_bytes) catch err { return qbuild_err(err) }
+        let _ = stage1_stderr(f"prove-stats: traps_eliminated={stats.bounds + stats.overflow} bounds={stats.bounds} overflow={stats.overflow}\n")
+    }
     if plan.command == "test" &&
        (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
         let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, -1, "") catch error {
@@ -3566,7 +3600,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
     let roots = host_llvm_default_roots()
+    let test_budget = is_test_cmd && (qbuild_has_test_budget(
+        db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
+    ) catch err { return qbuild_err(err) })
     let backend_opts = LilBackendOptions {
+        test_heap_budget: test_budget,
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
@@ -3588,31 +3626,65 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KOVA_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
-        if is_test_cmd && (driver_has_option(plan, "--json") ||
-            driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
+        let replay = driver_option(plan, "--replay") ?? { "" }
+        let test_json = driver_has_option(plan, "--json")
+        let test_rts = driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")
+        let capture_output = test_json || test_rts
+        if is_test_cmd && (capture_output || replay != "") {
             let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
             let configured = if track == "" { child } else { child.env("KEEL_TRACK_ALLOC", track).env("KOVA_TRACK_ALLOC", track) }
+            // Each target has a private scratch directory. Diagnostics are user-controlled.
+            let ack = host_path_join(run_dir, "replay.ack")
+            defer { if replay != "" { let _ = unsafe { keel_remove_file(ack) } } }
+            let test_cmd = if replay == "" { configured } else {
+                configured.env("KOVA_TEST_REPLAY", replay).env("KOVA_TEST_REPLAY_ACK", ack)
+            }
             let test_args = qbuild_test_program_args_with_filters(plan, affected_test_filters)
             defer test_args.drop()
-            let result = domain_command(configured, test_args).max_output_bytes(9223372036854775807).output() catch {
-                return qbuild_err("cannot capture test output")
+            let mut command = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807)
+            if !capture_output {
+                command.stdout_inherit()
+                command.stderr_inherit()
+            }
+            let result = command.output() catch {
+                return qbuild_err("cannot run test program")
             }
             defer result.drop()
-            let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+            let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+            let mut diagnostic = ""
+            if replay != "" {
+                let matches = progress.matches
+                matches.push(unsafe { keel_read_file(ack) } == replay)
+                if matches.len() == progress.target_count {
+                    let mut matched = false
+                    for i in 0..matches.len() {
+                        if matches.index_get(i) { matched = true; break }
+                    }
+                    if !matched {
+                        diagnostic = "kova: invalid --replay token or no matching test\n"
+                        if status == 0 { status = 1 }
+                    }
+                }
+            }
+            if !capture_output {
+                if diagnostic != "" { let _ = stage1_stderr(diagnostic) }
+                return status
+            }
             let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
             let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
-            if driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts") {
+            if test_rts {
                 let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, status, stdout + "\n" + stderr) catch error {
                     return qbuild_err(error)
                 }
+                if diagnostic != "" { let _ = stage1_stderr(diagnostic) }
                 println(rts_result.output)
                 if status != 0 { return status }
                 return rts_result.exit_code
             }
             println("{\"success\":" + (if status == 0 { "true" } else { "false" }) +
-                ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr) + "}}")
+                ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr + diagnostic) + "}}")
             return status
         }
         return host_run_inherited(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" })

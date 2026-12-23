@@ -1,6 +1,8 @@
 """RFC-04 range proofs and String byte-indexing regression coverage."""
 
 import os
+import platform
+import re
 import subprocess
 import tempfile
 import unittest
@@ -58,18 +60,108 @@ fn main() -> i64 {
             work = Path(directory)
             entry = work / "main.kova"
             entry.write_text(source, encoding="utf-8")
-            ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
-            checksum_ir = ir.split("define i64 @keel_fn_checksum", 1)[1].split("\ndefine", 1)[0]
+            result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
+            self.assertIn("traps_eliminated=2 bounds=1 overflow=1", result.stderr)
+            checksum_ir = re.split(r"define [^\n]*i64 @keel_fn_checksum", result.stdout, maxsplit=1)[1].split("\ndefine", 1)[0]
             self.assertIn("add nsw", checksum_ir)
             self.assertNotIn("@keel_trap_with_kind(i32 2", checksum_ir)
         result = self.build_and_run(source)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_direct_aarch64_omits_only_proven_bounds_traps(self):
+        source = """
+fn checksum(text: String) -> i64 {
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < text.len() {
+        sum += text[i] as i64
+        i += 1
+    }
+    return sum
+}
+fn main() -> i64 { return checksum("abc") }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            obj = work / "main.o"
+            for index, proven in [("i", True), ("i + 1", False)]:
+                with self.subTest(index=index):
+                    entry.write_text(source.replace("text[i]", f"text[{index}]"))
+                    result = self.run_kova(
+                        work, "build", "--opt=0", "--prove-stats", "--emit-obj",
+                        "--backend=direct-strict", "--target=aarch64-unknown-linux-gnu",
+                        entry, "-o", obj,
+                    )
+                    self.assertIn(f"bounds={int(proven)}", result.stderr)
+                    self.assertEqual(b"slice index out of bounds" in obj.read_bytes(), not proven)
+
+    def test_direct_aarch64_keeps_bounds_after_increment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            entry = work / "main.kova"
+            obj = work / "main.o"
+            for body in ("i += 1; s[i + 1]", "i = i + 1; s[i + 1];"):
+                with self.subTest(body=body):
+                    entry.write_text(f"""
+fn main() -> i64 {{
+    let s = "ab"
+    let mut i: i64 = 0
+    while i + 1 < s.len() {{ {body} }}
+    return 0
+}}
+""")
+                    result = self.run_kova(
+                        work, "build", "--opt=0", "--prove-stats", "--emit-obj",
+                        "--backend=direct-strict", "--target=aarch64-unknown-linux-gnu",
+                        entry, "-o", obj,
+                    )
+                    self.assertIn("bounds=0", result.stderr)
+                    self.assertIn(b"slice index out of bounds", obj.read_bytes())
+
+                    if platform.machine().lower() in ("arm64", "aarch64"):
+                        exe = work / "main"
+                        self.run_kova(work, "build", "--opt=0", "--backend=direct-strict",
+                                      entry, "-o", exe)
+                        run = subprocess.run([exe], cwd=work, capture_output=True, timeout=300)
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertIn(b"slice index out of bounds", run.stderr)
 
     def test_negative_cases_keep_traps(self):
         cases = {
             "oob": 'fn main() -> i64 { let s = "a"; return s[1] as i64 }\n',
             "negative": 'fn main() -> i64 { let s = "a"; let i: i64 = -1; return s[i] as i64 }\n',
             "overflow": 'fn main() -> i64 { let mut i: i64 = 9223372036854775807; i += 1; return i }\n',
+            "negative_after_call": """
+fn change(mut i: i64) { i = -1 }
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    change(mut i)
+    while i < s.len() { sum += s[i] as i64; i += 1 }
+    return sum
+}
+""",
+            "negative_after_init": """
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    i = -1
+    while i < s.len() { sum += s[i] as i64; i += 1 }
+    return sum
+}
+""",
+            "access_after_increment": """
+fn main() -> i64 {
+    let s = "a"
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < s.len() { i += 1; sum += s[i] as i64 }
+    return sum
+}
+""",
             "non_monotonic": r'''
 fn main() -> i64 {
     let s = "a"
@@ -124,7 +216,7 @@ fn main() -> i64 {
                         ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
                         self.assertIn("@keel_trap_with_kind(i32 2", ir)
                         if name == "nested_loop_induction_mutation":
-                            main_ir = ir.split("define i64 @keel_fn_main", 1)[1].split("\ndefine", 1)[0]
+                            main_ir = re.split(r"define [^\n]*i64 @keel_fn_main", ir, maxsplit=1)[1].split("\ndefine", 1)[0]
                             self.assertNotIn("add nsw", main_ir)
                 result = self.build_and_run(source)
                 self.assertNotEqual(result.returncode, 0)
