@@ -632,6 +632,40 @@ fn hir_unwrap_borrow_source_local(hir: TypedHir, expr_id: ExprId, depth: i64) ->
     return HIR_NONE
 }
 
+fn hir_type_is_mut_slice_view_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE_MUT { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_is_mut_slice_view_c(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_is_mut_slice_view_c(hir, r.first, depth + 1) ||
+            hir_type_is_mut_slice_view_c(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_is_mut_slice_view_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let sname = hir.pool.sym_text(hir.types.index_get(hir_i64(def_id)).name_sym)
+            if str_eq(sname, "ChunksMut") || str_starts_with(sname, "ChunksMut$m$") {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
 fn hir_init_loan_owner_local(hir: TypedHir, init_e: ExprId) -> LocalId {
     if init_e == HIR_NONE || hir_i64(init_e) >= hir.exprs.len() { return HIR_NONE }
     let init_row = hir.exprs.index_get(hir_i64(init_e))
@@ -658,7 +692,7 @@ fn hir_init_loan_owner_local(hir: TypedHir, init_e: ExprId) -> LocalId {
     }
     if init_row.kind == HIR_EXPR_LOCAL && init_row.data0 != HIR_NONE && hir_i64(init_row.data0) < hir.locals.len() {
         let src_loc = hir.locals.index_get(hir_i64(init_row.data0))
-        if hir_type_contains_mut_slice_c(hir, init_row.type_id, 0) {
+        if hir_type_is_mut_slice_view_c(hir, init_row.type_id, 0) {
             return init_row.data0
         }
         return src_loc.loan_owner_local
