@@ -50,20 +50,35 @@ class FreestandingRunnerTest(unittest.TestCase):
     def test_size_ratchet_accepts_target_window(self):
         report = {
             "size_ratchet": [
-                {"family": "kova", "gzip_bytes": 80 * 1024},
-                {"family": "rust", "gzip_bytes": 60 * 1024},
+                {"family": "kova", "gzip_bytes": 8362},
+                {"family": "rust", "gzip_bytes": 7026},
             ]
         }
         self.assertEqual(RATCHET.check_sizes(report), [])
 
-    def test_size_ratchet_rejects_outside_window(self):
+    def test_size_ratchet_rejects_below_sanity_floor(self):
         report = {
             "size_ratchet": [
                 {"family": "kova", "gzip_bytes": 1},
-                {"family": "rust", "gzip_bytes": 60 * 1024},
+                {"family": "rust", "gzip_bytes": 7026},
             ]
         }
-        self.assertEqual(len(RATCHET.check_sizes(report)), 1)
+        self.assertEqual(
+            RATCHET.check_sizes(report),
+            ["kova: gzip size 1 outside [256, 16384]"],
+        )
+
+    def test_size_ratchet_rejects_above_upper_bound(self):
+        report = {
+            "size_ratchet": [
+                {"family": "kova", "gzip_bytes": 16385},
+                {"family": "rust", "gzip_bytes": 7026},
+            ]
+        }
+        self.assertEqual(
+            RATCHET.check_sizes(report),
+            ["kova: gzip size 16385 outside [256, 16384]"],
+        )
 
     def test_size_ratchet_rejects_missing_size_ratchet(self):
         diagnostics = RATCHET.check_sizes({})
