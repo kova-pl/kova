@@ -1,5 +1,6 @@
 // verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 //! Static package and workspace declarations.
+//! verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova >/tmp/kova-update-build.log 2>&1 && KOVA_BIN=build/local-dev/kova python3 -B -m unittest tests/cli/test_kova_update_toolchain.py && git diff --check
 
 package std.sys.workspace
 
@@ -63,6 +64,24 @@ pub fn manifest_version_valid(text: String) -> bool {
     return part == 3
 }
 
+pub fn manifest_toolchain_valid(text: String) -> bool {
+    if text == "" || build_text_len(text) > 64 { return false }
+    let mut parts = 0; let mut start = 0; let mut i = 0
+    while i <= build_text_len(text) {
+        if i == build_text_len(text) || build_text_at(text, i) == 46 {
+            if i == start { return false }
+            let component = manifest_text_slice(text, start, i)
+            if parts == 0 {
+                if component.len() < 2 || build_text_at(component, 0) != 118 ||
+                    !manifest_cli_uint(manifest_text_slice(component, 1, component.len())).is_some() { return false }
+            } else if component != "x" && !manifest_cli_uint(component).is_some() { return false }
+            parts += 1; start = i + 1
+        }
+        i += 1
+    }
+    return parts == 3
+}
+
 // from_chars-compatible decimal CLI integer (no sign, spaces or separators).
 pub fn manifest_cli_uint(text: String) -> Option[u64] {
     if text == "" { return None }
@@ -101,6 +120,7 @@ pub struct ManifestLint {
 pub struct ManifestGrant { pub via: Vec[String], }
 pub struct BuildManifest {
     pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
+    pub toolchain: String = "",
     pub paths: Vec[String], pub capabilities: Vec[String], pub dependencies: Vec[String], pub links_native: String,
     pub deps: Vec[ManifestDependency], pub build_deps: Vec[ManifestDependency], pub dev_deps: Vec[ManifestDependency],
     pub capability_record: String = "",
@@ -733,6 +753,10 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
         else if key == "edition" {
             m.edition = manifest_text(mut r, child)?
             if m.edition != "0.5" && m.edition != "0.5.0" { return Err(manifest_error(r.source, r.file, n.offset, "unsupported edition")) }
+        }
+        else if key == "toolchain" {
+            m.toolchain = manifest_text(mut r, child)?
+            if !manifest_toolchain_valid(m.toolchain) { return Err(manifest_error(r.source, r.file, n.offset, "invalid toolchain selector")) }
         }
         else if key == "allow_experimental" {
             let modules = manifest_strings(mut r, child, false, false, false)?
