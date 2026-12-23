@@ -192,7 +192,7 @@ SEED_WEAK int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns) {
     (void)manager;
     (void)deadline_ns;
-    return 1;
+    return 0;
 }
 
 SEED_WEAK int64_t keel_vthread_spawned(int64_t manager);
