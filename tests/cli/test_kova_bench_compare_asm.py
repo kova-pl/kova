@@ -1,0 +1,119 @@
+"""End-to-end coverage for the native benchmark driver."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/local-dev/kova")).resolve()
+SOURCE = """package workload
+import std.process.{current_pid}
+
+@inline(never)
+fn hot_sum(n: i64) -> i64 {
+    let mut total = 0
+    for i in 0..n { total += i }
+    return total
+}
+
+fn main() -> i64 {
+    if hot_sum(current_pid()) < 0 { return 1 }
+    return 0
+}
+"""
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.pkg = self.root / "workload"
+        (self.pkg / "src").mkdir(parents=True)
+        (self.pkg / "mod.kova").write_text('Mod { name: "workload" }\n')
+        self.main = self.pkg / "src/main.kova"
+        self.main.write_text(SOURCE)
+
+    def bench(self, *args, status=0):
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args], capture_output=True, text=True, timeout=240
+        )
+        self.assertEqual(result.returncode, status, result.stderr + result.stdout)
+        return result.stdout
+
+    def test_bench_out_json(self):
+        path = self.root / "report.json"
+        text = self.bench("--runs=3", "--warmup=1", "--out", path, "--json")
+        self.assertEqual(text, path.read_text())
+        report = json.loads(text)
+        self.assertEqual(report["schema"], "kova.bench.v1")
+        self.assertEqual(report["target"], str(self.pkg))
+        self.assertEqual(report["target_cpu"], "native")
+        self.assertTrue(report["git_sha"])
+        self.assertTrue(report["cpu_model"])
+        row, = report["benchmarks"]
+        for item in (report, row):
+            self.assertEqual((item["runs"], item["warmup"]), (3, 1))
+        self.assertEqual(row["name"], self.pkg.name)
+        samples = row["samples_ns"]
+        self.assertEqual(len(samples), 3)
+        self.assertEqual(samples, sorted(samples))
+        self.assertGreater(samples[0], 0)
+        self.assertEqual(row["min_ns"], samples[0])
+        self.assertEqual(row["max_ns"], samples[2])
+        self.assertEqual(row["median_ns"], samples[1])
+        self.assertEqual(row["p95_ns"], samples[1])
+        self.assertAlmostEqual(row["ops_per_sec"], 1e9 / samples[1], places=4)
+
+    def test_bench_compare_and_fail_regression(self):
+        path = self.root / "base.json"
+        args = ("--iterations", "1", "--warmup", "0", "--compare", path)
+        row = {"name": self.pkg.name, "median_ns": 10**12}
+        path.write_text(json.dumps({"benchmarks": [row]}))
+        table = self.bench(*args)
+        self.assertIn("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict", table)
+        self.assertIn("FASTER", table)
+        row["median_ns"] = 1
+        path.write_text(json.dumps({"benchmarks": [row]}))
+        self.assertIn("SLOWER", self.bench(*args))
+        self.assertIn("REGRESSION", self.bench(*args, "--fail-regression", "5", status=1))
+        path.write_text('{"benchmarks":[{}]}')
+        self.bench(*args, status=1)
+
+    def test_bench_asm_and_asm_json(self):
+        text = self.bench("--asm", "hot_sum", "--runs=1", "--warmup=0")
+        self.assertRegex(text, r"(?m)^.*hot_sum.*>?:$")
+        self.assertRegex(text, r"Codegen Audit \(hot_sum\): instructions=[1-9]\d* bytes=[1-9]\d* "
+                               r"out_of_line_calls=\d+ simd_ops=\d+ bounds_traps=\d+")
+        path = self.root / "report.json"
+        audit = json.loads(self.bench("--asm=hot_sum", "--asm-json", "--json", "--out", path))
+        self.assertEqual(json.loads(path.read_text())["runs"], 1)
+        self.assertEqual(audit["schema"], "kova.bench.asm.v1")
+        self.assertEqual(audit["symbol_filter"], "hot_sum")
+        self.assertTrue(audit["disassembler"])
+        self.assertTrue(any("hot_sum" in name for name in audit["functions"]))
+        for key in ("instructions", "bytes", "out_of_line_calls", "simd_ops", "bounds_traps"):
+            self.assertIs(type(audit[key]), int)
+            self.assertGreaterEqual(audit[key], 0)
+        self.assertGreater(audit["instructions"], 0)
+        self.assertGreater(audit["bytes"], 0)
+
+    def test_filtered_bench_lines(self):
+        self.main.write_text('''package workload
+import std.process.{env_get}
+fn main() -> i64 {
+    if (env_get("KEEL_BENCH_FILTER") ?? { "" }) != "sum" { return 1 }
+    println("bench sum32: 4 iterations, 200 ns total, 50 ns/op")
+    println("bench other: 5 iterations, 500 ns total, 100 ns/op")
+    return 0
+}
+''')
+        report = json.loads(self.bench("--filter=sum", "--runs", "2", "--json"))
+        row, = report["benchmarks"]
+        self.assertEqual(row["name"], "sum32")
+        self.assertEqual(row["samples_ns"], [200, 200])
+        self.assertEqual(row["ops_per_sec"], 20_000_000)
