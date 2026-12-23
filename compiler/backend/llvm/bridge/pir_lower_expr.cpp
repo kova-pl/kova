@@ -1329,166 +1329,86 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     }
     PirVal callable{};
     if (!eval_val(fctx, ins.op2, callable, err)) return false;
-    if (is_block_terminated()) {
-        out = {nullptr, CBPIR_NONE, 0};
-        return true;
-    }
-
+    if (is_block_terminated()) { out = {}; return true; }
     const auto* ct = types_.raw_type(callable.type_id);
-    const bool has_sig = ct && (ct->kind == CBPIR_TY_FNPTR || ct->kind == CBPIR_TY_CLOSURE);
-    const bool has_param_sig =
-        has_sig && static_cast<size_t>(ct->extra_start) + static_cast<size_t>(ct->extra_len) <= view_.extra_u32_count;
-    const uint32_t decl_ret_tid = (has_sig && ct->first != CBPIR_NONE) ? ct->first : ins.type_id;
-
-    llvm::Type* ret_ty = types_.get_type(decl_ret_tid, err);
+    const bool is_c_fnptr = ct && ct->kind == CBPIR_TY_FNPTR;
+    const bool has_sig = is_c_fnptr || (ct && ct->kind == CBPIR_TY_CLOSURE);
+    const uint32_t nparams = has_sig && size_t(ct->extra_start) + ct->extra_len <= view_.extra_u32_count
+                                 ? ct->extra_len : 0;
+    const uint32_t ret_tid = has_sig && ct->first != CBPIR_NONE ? ct->first : ins.type_id;
+    auto* ret_ty = types_.get_type(ret_tid, err);
     if (!ret_ty) return false;
 
     llvm::SmallVector<llvm::Value*, 8> args;
     llvm::SmallVector<llvm::Type*, 8> arg_tys;
-    for (uint32_t i = 0; i < ins.op1; ++i) {
-        const uint32_t arg_id = view_.extra_u32[ins.op0 + i];
-        const uint32_t exp_tid = (has_param_sig && i < ct->extra_len)
-                                     ? view_.extra_u32[ct->extra_start + i]
-                                     : CBPIR_NONE;
-        const auto* exp_t = (exp_tid != CBPIR_NONE) ? types_.raw_type(exp_tid) : nullptr;
-        const bool param_is_mut = exp_t && exp_t->kind == CBPIR_TY_REF;
-
-        if (param_is_mut) {
-            llvm::Value* ptr = nullptr;
-            if (!eval_mut_arg(fctx, arg_id, false, ptr, err)) return false;
-            if (is_block_terminated()) { out = {}; return true; }
-            args.push_back(ptr);
-            arg_tys.push_back(types_.ptr_type());
-            continue;
-        }
-
+    for (uint32_t i = 0; i < std::max(ins.op1, nparams); ++i) {
+        const auto tid = i < nparams ? view_.extra_u32[ct->extra_start + i] : CBPIR_NONE;
+        const auto* param = types_.raw_type(tid);
+        const bool by_ref = param && param->kind == CBPIR_TY_REF;
         PirVal av{};
-        if (!eval_val(fctx, arg_id, av, err)) return false;
-        if (is_block_terminated()) {
-            out = {nullptr, CBPIR_NONE, 0};
-            return true;
+        if (i < ins.op1) {
+            const auto id = view_.extra_u32[ins.op0 + i];
+            if (by_ref) {
+                if (!eval_mut_arg(fctx, id, false, av.v, err)) return false;
+            } else if (!eval_val(fctx, id, av, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
         }
-
-        if (exp_tid != CBPIR_NONE) {
-            llvm::Type* exp_ty = types_.get_type(exp_tid, err);
-            if (!exp_ty) return false;
-            if (exp_ty->isVoidTy()) {
-                auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
-                args.push_back(llvm::ConstantInt::get(i8_ty, 0u));
-                arg_tys.push_back(i8_ty);
-                continue;
-            }
-            if (!av.v) {
-                args.push_back(llvm::Constant::getNullValue(exp_ty));
-                arg_tys.push_back(exp_ty);
-                continue;
-            }
-            if (!coerce_val(fctx, av, exp_tid, av, err)) return false;
-            args.push_back(abi_arg(fctx, av.v, exp_ty, !types_.is_unsigned(av.type_id)));
-            arg_tys.push_back(exp_ty);
-        } else {
-            if (!av.v) {
-                auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
-                args.push_back(llvm::ConstantInt::get(i8_ty, 0u));
-                arg_tys.push_back(i8_ty);
-            } else {
-                args.push_back(av.v);
-                arg_tys.push_back(av.v->getType());
-            }
+        auto* ty = by_ref ? types_.ptr_type() : types_.get_type(tid, err);
+        if (!ty) return false;
+        if (tid == CBPIR_NONE && av.v) ty = av.v->getType();
+        if (ty->isVoidTy()) {
+            ty = builder_.getInt8Ty();
+            av.v = nullptr;
+        } else if (av.v && !by_ref && tid != CBPIR_NONE) {
+            if (!coerce_val(fctx, av, tid, av, err)) return false;
+            av.v = abi_arg(fctx, av.v, ty, !types_.is_unsigned(av.type_id));
         }
+        arg_tys.push_back(ty);
+        args.push_back(av.v ? av.v : llvm::Constant::getNullValue(ty));
     }
 
-    if (has_param_sig) {
-        while (args.size() < ct->extra_len) {
-            const uint32_t exp_tid = view_.extra_u32[ct->extra_start + args.size()];
-            llvm::Type* exp_ty = types_.get_type(exp_tid, err);
-            if (!exp_ty) return false;
-            if (exp_ty->isVoidTy()) exp_ty = llvm::Type::getInt8Ty(ctx_);
-            args.push_back(llvm::Constant::getNullValue(exp_ty));
-            arg_tys.push_back(exp_ty);
-        }
-    }
-
-    const bool dyn_sync = (ins.flags & CBPIR_IF_DYN_SYNC) != 0u;
-    const bool is_c_fnptr = ct && ct->kind == CBPIR_TY_FNPTR;
-
-    if (callable.v->getType()->isPointerTy() || is_c_fnptr) {
-        llvm::Value* callee_ptr = callable.v;
-        if (!callee_ptr->getType()->isPointerTy() && callee_ptr->getType()->isStructTy()) {
-            auto* sty = llvm::cast<llvm::StructType>(callee_ptr->getType());
-            if (sty->getNumElements() >= 1u && sty->getElementType(0)->isPointerTy()) {
-                callee_ptr = builder_.CreateExtractValue(callee_ptr, {0u});
-            }
-        }
+    auto* entry = callable.v;
+    if (auto* st = llvm::dyn_cast<llvm::StructType>(entry->getType());
+        st && st->getNumElements() && st->getElementType(0)->isPointerTy())
+        entry = builder_.CreateExtractValue(entry, {0u});
+    auto invoke = [&] {
         auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
-        auto* call = builder_.CreateCall(ft, callee_ptr, args);
-        if (dyn_sync) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
+        auto* call = builder_.CreateCall(ft, entry, args);
+        if (ins.flags & CBPIR_IF_DYN_SYNC) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         if (is_c_fnptr) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.c_abi_indirect"));
-        if (ret_ty->isVoidTy()) {
-            out = {nullptr, ins.type_id, 0};
-            return true;
+        return call;
+    };
+    llvm::Value* result = nullptr;
+    if (callable.v->getType()->isPointerTy() || is_c_fnptr) {
+        result = invoke();
+    } else {
+        // A closure takes an extra leading argument only when its environment is present.
+        auto* env = builder_.CreateExtractValue(callable.v, {1u});
+        auto* plain = llvm::BasicBlock::Create(ctx_, "inv.plain", fctx.fn);
+        auto* captured = llvm::BasicBlock::Create(ctx_, "inv.cap", fctx.fn);
+        auto* join = llvm::BasicBlock::Create(ctx_, "inv.join", fctx.fn);
+        builder_.CreateCondBr(builder_.CreateIsNull(env), plain, captured);
+        builder_.SetInsertPoint(plain);
+        auto* plain_call = invoke();
+        builder_.CreateBr(join);
+        builder_.SetInsertPoint(captured);
+        args.insert(args.begin(), env);
+        arg_tys.insert(arg_tys.begin(), types_.ptr_type());
+        auto* cap_call = invoke();
+        builder_.CreateBr(join);
+        builder_.SetInsertPoint(join);
+        if (!ret_ty->isVoidTy()) {
+            auto* phi = builder_.CreatePHI(ret_ty, 2);
+            phi->addIncoming(plain_call, plain);
+            phi->addIncoming(cap_call, captured);
+            result = phi;
         }
-        PirVal raw_ret{call, decl_ret_tid, 0};
-        if (ins.type_id != CBPIR_NONE && ins.type_id != decl_ret_tid) {
-            return coerce_val(fctx, raw_ret, ins.type_id, out, err);
-        }
-        out = raw_ret;
-        return true;
     }
-
-    // Closure { fn_ptr, env_ptr } (matches llvm_lower_expr.kova:799-820)
-    auto* entry_ptr = builder_.CreateExtractValue(callable.v, {0u});
-    auto* env_ptr = builder_.CreateExtractValue(callable.v, {1u});
-    auto* has_env = builder_.CreateICmpNE(env_ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
-
-    PirPlace res_slot{};
-    if (!ret_ty->isVoidTy()) {
-        res_slot = alloc_local(fctx, decl_ret_tid, err, "invoke.res");
-        if (!res_slot.ptr) return false;
-    }
-
-    auto* cap_bb = llvm::BasicBlock::Create(ctx_, "inv.cap." + std::to_string(fctx.tmp_counter++), fctx.fn);
-    auto* plain_bb = llvm::BasicBlock::Create(ctx_, "inv.plain." + std::to_string(fctx.tmp_counter++), fctx.fn);
-    auto* join_bb = llvm::BasicBlock::Create(ctx_, "inv.join." + std::to_string(fctx.tmp_counter++), fctx.fn);
-    builder_.CreateCondBr(has_env, cap_bb, plain_bb);
-
-    // Captured path: prepend env_ptr
-    builder_.SetInsertPoint(cap_bb);
-    llvm::SmallVector<llvm::Type*, 8> cap_tys;
-    llvm::SmallVector<llvm::Value*, 8> cap_args;
-    cap_tys.push_back(types_.ptr_type());
-    cap_args.push_back(env_ptr);
-    cap_tys.append(arg_tys.begin(), arg_tys.end());
-    cap_args.append(args.begin(), args.end());
-    auto* cap_ft = llvm::FunctionType::get(ret_ty, cap_tys, false);
-    auto* cap_call = builder_.CreateCall(cap_ft, entry_ptr, cap_args);
-    if (dyn_sync) cap_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
-    if (!ret_ty->isVoidTy()) {
-        builder_.CreateAlignedStore(cap_call, res_slot.ptr, llvm::Align(res_slot.align));
-    }
-    builder_.CreateBr(join_bb);
-
-    // Plain path: no env_ptr
-    builder_.SetInsertPoint(plain_bb);
-    auto* plain_ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
-    auto* plain_call = builder_.CreateCall(plain_ft, entry_ptr, args);
-    if (dyn_sync) plain_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
-    if (!ret_ty->isVoidTy()) {
-        builder_.CreateAlignedStore(plain_call, res_slot.ptr, llvm::Align(res_slot.align));
-    }
-    builder_.CreateBr(join_bb);
-
-    builder_.SetInsertPoint(join_bb);
-    if (ret_ty->isVoidTy()) {
-        out = {nullptr, ins.type_id, 0};
-        return true;
-    }
-    auto* loaded = builder_.CreateAlignedLoad(ret_ty, res_slot.ptr, llvm::Align(res_slot.align));
-    PirVal raw_ret{loaded, decl_ret_tid, 0};
-    if (ins.type_id != CBPIR_NONE && ins.type_id != decl_ret_tid) {
-        return coerce_val(fctx, raw_ret, ins.type_id, out, err);
-    }
-    out = raw_ret;
+    if (ret_ty->isVoidTy()) { out = {nullptr, ins.type_id, 0}; return true; }
+    PirVal raw{result, ret_tid, 0};
+    if (ins.type_id != CBPIR_NONE && ins.type_id != ret_tid)
+        return coerce_val(fctx, raw, ins.type_id, out, err);
+    out = raw;
     return true;
 }
 
