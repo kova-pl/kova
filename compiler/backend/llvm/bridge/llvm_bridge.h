@@ -54,7 +54,7 @@ typedef struct keel_llvm_bridge_target {
 
 typedef struct keel_llvm_bridge_cgu_options {
     keel_llvm_bridge_target target;
-    uint32_t codegen_opt_level; /* LLVM machine code generation level: 0, 2 or 3. */
+    uint32_t codegen_opt_level; /* 0, 2, 3, 4 (Os), 5 (Oz). Size modes use default machine optimization. */
     uint32_t position_independent; /* 0 or 1. Use 1 for layered Wasm objects. */
     /* Published .dwo name to embed in the object. NULL disables split DWARF.
      * The CGU copies this string during create. When enabled, the caller
@@ -104,7 +104,7 @@ typedef struct keel_llvm_bridge_link_options {
  * load_ir parses and verifies once using LLVM assembly bytes with no trailing
  * NUL required. The module must agree with the CGU triple and data layout
  * when they are present in the assembly. optimize runs the LLVM NewPM pipeline
- * once at the selected IR optimization level (0 through 3).
+ * once at the selected IR optimization level (0 through 3, 4 for Os, 5 for Oz).
  * run_coroutine_passes runs only the LLVM coroutine pipeline on a loaded CGU.
  * emit_ir and
  * emit_bitcode can be called repeatedly on a loaded or optimized CGU. Bitcode

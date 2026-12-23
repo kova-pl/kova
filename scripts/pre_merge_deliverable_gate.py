@@ -156,8 +156,8 @@ def wasm_inputs(revisions: RevisionRange) -> tuple[Path, Path]:
                 continue
             for runtime in (compiler.parent, compiler.parent.parent / "lib", directory / "lib", directory):
                 has_core = any((runtime / name).is_file() for name in
-                               ("libkeel_rt_micro_wasm32_pic.a", "libkeel_rt_core_wasm32.a"))
-                if has_core and (runtime / "libkeel_rt_math_wasm32_pic.a").is_file():
+                               ("libkova_rt_micro_wasm32_pic.a", "libkova_rt_core_wasm32.a"))
+                if has_core and (runtime / "libkova_rt_math_wasm32_pic.a").is_file():
                     return compiler, runtime
     raise GateError(
         "missing Stage-1 kova or wasm32 core/PIC math archives. Configure a build with the "

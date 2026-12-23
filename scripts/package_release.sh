@@ -96,8 +96,8 @@ done
 if [[ -f "$build/libkova_rt_core.a" ]]; then
     python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkeel_rt.a" "$build/libkova_rt_core.a"
 fi
-for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
-        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
+for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a \
+        "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
     [[ -f "$runtime" ]] || continue
     destination="$package/lib"
     case "${runtime##*/}" in

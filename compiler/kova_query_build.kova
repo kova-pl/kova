@@ -65,7 +65,8 @@ import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
 import std.collections.{Vec}
-import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.crypto.{sha256_hex_bytes, blake3_hex, blake3_hex_bytes}
+import std.json.{JsonCursor, JsonDecodeErr}
 import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
@@ -129,6 +130,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    wasm_layered: bool, wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
     env: BackendEnvOptions,
 }
 
@@ -396,7 +398,7 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
         target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
-        direct_backend: cfg.direct_backend,
+        direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
     }
 }
 
@@ -484,7 +486,8 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
         backend_opts.split_dwarf_output = out_obj_path + ".dwo"
     }
-    let cgu = lil_cgu_open(backend_opts, true, storage)?
+    let pic = !str_starts_with(cfg.target_triple, "wasm") || cfg.wasm_layered || cfg.freestanding_archive == "layered"
+    let cgu = lil_cgu_open(backend_opts, pic, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
@@ -1173,6 +1176,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         i += 1
     }
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
+        (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
@@ -1320,6 +1324,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
+    if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
@@ -1638,6 +1643,445 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
     let backend = lil_backend_create(roots, LilHooks {})
     defer lil_backend_destroy(backend)
     return lil_link_objects(backend, cgu, kind, output, backend_opts, objects, storage)
+}
+
+// A layered output is a directory. Keep object caching, but never validate
+// the entire bundle using the single-file link or no-op manifest.
+struct QbuildStaticPack {
+    id: String, url: String, integrity: String, preload: DomainVec[String],
+}
+
+struct QbuildStaticBase {
+    packs: DomainMap[String, QbuildStaticPack],
+    names: DomainMap[String, String],
+    providers: DomainMap[String, String],
+}
+
+fn qbuild_read_static(cursor: JsonCursor, target: String, mirror: String,
+                      base: QbuildStaticBase) -> Result[void, JsonDecodeErr] {
+    let mut schema = ""
+    let mut triple = ""
+    let mut root = ""
+    cursor.expect_object_start()?
+    while true {
+        let Some(field) = (cursor.next_object_field()?) else { break }
+        if field == "schema" { schema = cursor.read_string()? }
+        else if field == "target" { triple = cursor.read_string()? }
+        else if field == "base_url" { root = cursor.read_string()? }
+        else if field == "packages" {
+            cursor.expect_object_start()?
+            while true {
+                let Some(name) = (cursor.next_object_field()?) else { break }
+                let mut id = ""
+                let mut url = ""
+                let mut integrity = ""
+                let deps = DomainVec[String].new()
+                let mut stored = false
+                defer { if !stored { deps.drop() } }
+                cursor.expect_object_start()?
+                while true {
+                    let Some(key) = (cursor.next_object_field()?) else { break }
+                    if key == "logical_id" { id = cursor.read_string()? }
+                    else if key == "url" { url = cursor.read_string()? }
+                    else if key == "integrity" { integrity = cursor.read_string()? }
+                    else if key == "preload" {
+                        cursor.expect_array_start()?
+                        while cursor.next_array_elem()? { deps.push(cursor.read_string()?) }
+                    } else { cursor.skip_value()? }
+                }
+                if name == "" || id == "" || url == "" || !starts_with(integrity, "sha256-") ||
+                    base.packs.contains(name) { return Err(JsonDecodeErr.InvalidSyntax) }
+                base.packs.insert(name, QbuildStaticPack { id: id, url: url, integrity: integrity, preload: deps })
+                stored = true
+            }
+        } else { cursor.skip_value()? }
+    }
+    cursor.expect_eof()?
+    if schema != "keel.wasm-static-manifest.v1" || triple != target || base.packs.len() == 0 {
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
+    if mirror != "" { root = mirror }
+    if root != "" && !ends_with(root, "/") { root = root + "/" }
+    let names = base.packs.keys()
+    defer names.drop()
+    for name in names {
+        let mut pack = base.packs.index_get(name)
+        if !contains(pack.url, "://") && !starts_with(pack.url, "/") { pack.url = root + pack.url }
+        base.packs.insert(name, pack)
+    }
+    return Ok(void)
+}
+
+// Preload arrays are flattened by the producer. Walk them in dependency
+// order, including providers that are absent from the application's DAG.
+fn qbuild_static_order(base: QbuildStaticBase, name: String, order: DomainVec[String],
+                       seen: DomainMap[String, bool]) -> Result[void, String] {
+    if let Some(done) = seen.get(name) {
+        if !done { return Err("cyclic Wasm manifest dependency " + name) }
+        return Ok(void)
+    }
+    let Some(pack) = base.packs.get(name) else { return Ok(void) }
+    seen.insert(name, false)
+    for id in pack.preload {
+        let Some(dep) = base.names.get(id) else { return Err("unknown Wasm manifest dependency " + id) }
+        qbuild_static_order(base, dep, order, seen)?
+    }
+    seen.insert(name, true)
+    order.push(name)
+    return Ok(void)
+}
+
+fn qbuild_static_symbols(blob: DomainBytes, id: String, providers: DomainMap[String, String]) -> Result[void, String] {
+    let dir = cbpir_read_section_dir(blob, 6)?
+    let mut i: i64 = 0
+    while i < builtin.bitcast[i64](dir.count) {
+        let fd = cbpir_read_func(blob, qdb_u32(i))?
+        if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 && fd.link_sym != CBPIR_NONE {
+            providers.insert(cbpir_read_sym_str(blob, fd.link_sym)?, id)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+struct QbuildWasmReader { data: DomainBytes, pos: DomainVec[i64] }
+
+fn qbuild_wasm_uint(mut r: QbuildWasmReader) -> Result[i64, String] {
+    let mut value: i64 = 0
+    let mut scale: i64 = 1
+    while scale <= 268435456 {
+        let byte = builtin.to[i64](r.data.at(r.pos.index_get(0)) ?? { return Err("truncated Wasm section") })
+        r.pos.index_set(0, r.pos.index_get(0) + 1)
+        value += (byte % 128) * scale
+        if byte < 128 { return Ok(value) }
+        scale *= 128
+    }
+    return Err("invalid Wasm section integer")
+}
+
+fn qbuild_wasm_string(mut r: QbuildWasmReader) -> Result[String, String] {
+    let size = qbuild_wasm_uint(mut r)?
+    let text = r.data.slice(r.pos.index_get(0), r.pos.index_get(0) + size) catch { return Err("truncated Wasm name") }
+    defer text.drop()
+    r.pos.index_set(0, r.pos.index_get(0) + size)
+    let name = text.to_str() catch { return Err("invalid Wasm name") }
+    return Ok(copy_string(name))
+}
+
+fn qbuild_wasm_push(out: DomainBytes, value: i64) -> Result[void, String] {
+    let mut n = value
+    while n >= 128 {
+        out.push_byte(builtin.lossy_to[u8](128 + n % 128)) catch { return Err("cannot encode Wasm length") }
+        n /= 128
+    }
+    out.push_byte(builtin.lossy_to[u8](n)) catch { return Err("cannot encode Wasm length") }
+    return Ok(void)
+}
+
+// LLD emits unresolved function references in env. Bind them to the actual
+// exports of earlier chunks. Only the import section changes, never indices.
+fn qbuild_wasm_bind(data: DomainBytes, id: String, providers: DomainMap[String, String],
+                    deps: DomainMap[String, bool], needed: DomainVec[String]) -> Result[DomainBytes, String] {
+    let pos = DomainVec[i64].new(); defer pos.drop()
+    pos.push(8)
+    let mut r = QbuildWasmReader { data: data, pos: pos }
+    let out = DomainBytes.new()
+    let mut copied: i64 = 0
+    while r.pos.index_get(0) < data.len() {
+        let section = qbuild_wasm_uint(mut r)?
+        let length_at = r.pos.index_get(0)
+        let size = qbuild_wasm_uint(mut r)?
+        let end = r.pos.index_get(0) + size
+        if end > data.len() { return Err("truncated Wasm module") }
+        if section == 2 {
+            let body = DomainBytes.new()
+            defer body.drop()
+            let mut start = r.pos.index_get(0)
+            let mut count = qbuild_wasm_uint(mut r)?
+            while count > 0 {
+                let module_at = r.pos.index_get(0)
+                let module = qbuild_wasm_string(mut r)?
+                let name_at = r.pos.index_get(0)
+                let name = qbuild_wasm_string(mut r)?
+                let kind = qbuild_wasm_uint(mut r)?
+                if kind == 0 {
+                    let _ = qbuild_wasm_uint(mut r)?
+                    if module == "env" {
+                        if id == "" {
+                            if !deps.contains(name) {
+                                deps.insert(name, true)
+                                needed.push("--export-if-defined=" + name)
+                            }
+                        } else if let Some(provider) = providers.get(name) {
+                            deps.insert(provider, true)
+                            body.append_range(data, start, module_at) catch { return Err("cannot copy Wasm imports") }
+                            qbuild_wasm_push(body, str_len(provider))?
+                            body.append_str(provider) catch { return Err("cannot write Wasm import") }
+                            start = name_at
+                        }
+                    }
+                } else if kind == 1 || kind == 2 {
+                    if kind == 1 { r.pos.index_set(0, r.pos.index_get(0) + 1) }
+                    let flags = qbuild_wasm_uint(mut r)?
+                    let _ = qbuild_wasm_uint(mut r)?
+                    if flags % 2 != 0 { let _ = qbuild_wasm_uint(mut r)? }
+                } else if kind == 3 { r.pos.index_set(0, r.pos.index_get(0) + 2) }
+                else { return Err("unsupported layered Wasm import") }
+                count -= 1
+            }
+            if id == "" { return Ok(out) }
+            body.append_range(data, start, end) catch { return Err("cannot copy Wasm imports") }
+            out.append_range(data, 0, length_at) catch { return Err("cannot copy Wasm header") }
+            qbuild_wasm_push(out, body.len())?
+            out.append_bytes(body) catch { return Err("cannot write Wasm imports") }
+            copied = end
+        } else if section == 7 {
+            if id == "" { return Ok(out) }
+            let mut count = qbuild_wasm_uint(mut r)?
+            while count > 0 {
+                let name = qbuild_wasm_string(mut r)?
+                let kind = qbuild_wasm_uint(mut r)?
+                let _ = qbuild_wasm_uint(mut r)?
+                if kind == 0 && !starts_with(name, "__") { providers.insert(name, id) }
+                count -= 1
+            }
+            break
+        }
+        r.pos.index_set(0, end)
+    }
+    out.append_range(data, copied, data.len()) catch { return Err("cannot copy Wasm code") }
+    return Ok(out)
+}
+
+struct QbuildWasmChunk { id: String, preload: DomainVec[String] }
+
+fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
+                    options: LilBackendOptions, roots: LilRoots, cache: String) -> Result[DomainBytes, String] {
+    let mut key = "layered-v1/" + name + "/" + options.target + (if options.wasm_debug { "/debug" } else { "/strip" })
+    for path in inputs {
+        if starts_with(path, "--") { key = key + path; continue }
+        let bytes = qbuild_read_file_bytes(path)?
+        defer bytes.drop()
+        key = key + qbuild_link_content_digest(bytes)
+    }
+    let path = host_path_join(cache, "wasm/" + blake3_hex(key) + ".wasm")
+    let hit = cache != "" && options.libraries == "" && scan_file_exists(path)
+    if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } == "1" {
+        let _ = stage1_stderr("[wasm-cache] " + (if hit { "hit " } else { "miss " }) + name + "\n")
+    }
+    if hit { return qbuild_read_file_bytes(path) }
+    let scratch = unsafe { keel_make_temp_dir("kova-wasm-") }
+    if scratch == "" { return Err("cannot create Wasm link directory") }
+    defer { let _ = unsafe { keel_remove_dir(scratch) } }
+    let tmp = host_path_join(scratch, "chunk.wasm")
+    defer { let _ = unsafe { keel_remove_file(tmp) } }
+    qbuild_link_native(inputs, tmp, 4, options, roots, false)?
+    let data = qbuild_read_file_bytes(tmp)?
+    if cache != "" && options.libraries == "" {
+        if let Ok(fs) = BuildCacheFs.open(cache) {
+            defer fs.destroy()
+            let _ = fs.publish_cache_file("wasm/" + blake3_hex(key) + ".wasm", data)
+        }
+    }
+    return Ok(data)
+}
+
+fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBackendOptions,
+                      roots: LilRoots, db: QueryDb, packages: DomainVec[QbuildWasmPackage],
+                      entry: u32, base: QbuildStaticBase, cache: String) -> Result[void, String] {
+    let providers = base.providers
+    let chunks = DomainVec[QbuildWasmChunk].new()
+    defer {
+        for chunk in chunks { chunk.preload.drop() }
+        chunks.drop()
+    }
+    let mut imports = ""
+    let mut preload = ""
+    let mut entry_id = ""
+    let mut integrity = ""
+    let mut runtime_ids = ""
+    let order = DomainVec[String].new()
+    defer order.drop()
+    let selected = DomainMap[String, bool].new()
+    defer selected.drop()
+    let layers = DomainVec[String].new()
+    defer layers.drop()
+    layers.push("keel_rt_core")
+    layers.push("std_core")
+    if options.wasm_debug { layers.push("keel_rt_debug") }
+    let names = DomainVec[String].new()
+    defer names.drop()
+    for name in layers { names.push(name) }
+    for pkg in packages { names.push(db.pkgs.index_get(qdb_i64(pkg.pid)).pkg_name) }
+    for name in names { qbuild_static_order(base, name, order, selected)? }
+    if base.packs.len() > 0 && order.len() == 0 { return Err("no matching packages in Wasm static manifest") }
+
+    // Reserve the entire selected namespace before linking or touching output.
+    let ids = DomainMap[String, bool].new()
+    defer ids.drop()
+    for name in order { ids.insert(base.packs.index_get(name).id, true) }
+    for name in names {
+        if selected.contains(name) { continue }
+        let id = "keel:" + name + "@1"
+        if ids.contains(id) { return Err("duplicate Wasm logical ID " + id) }
+        ids.insert(id, true)
+    }
+    if output != "" && !qbuild_ensure_dir(output) && !hps_create_directory(output) { return Err("cannot create Wasm bundle directory " + output) }
+    for name in order {
+        let pack = base.packs.index_get(name)
+        // External modules have no local export section to scan. Tell the
+        // loader which providers to install in env, even for custom IDs.
+        if name == "keel_rt_core" || name == "std_core" || name == "keel_rt_debug" {
+            if runtime_ids != "" { runtime_ids = runtime_ids + "," }
+            runtime_ids = runtime_ids + bmeta_quote(pack.id)
+        }
+        let prefix = (if imports == "" { "" } else { "," }) + bmeta_quote(pack.id) + ":"
+        imports = imports + prefix + bmeta_quote(pack.url)
+        integrity = integrity + prefix + bmeta_quote(pack.integrity)
+        let mut list = ""
+        for id in pack.preload {
+            if list != "" { list = list + "," }
+            list = list + bmeta_quote(id)
+        }
+        preload = preload + prefix + "[" + list + "]"
+    }
+    // Link consumers first so the base archives retain only required exports.
+    // Bind the resulting modules in dependency order below.
+    let modules = DomainVec[DomainBytes].new()
+    defer { for data in modules { data.drop() }; modules.drop() }
+    let needed = DomainVec[String].new()
+    defer needed.drop()
+    let seen = DomainMap[String, bool].new()
+    defer seen.destroy()
+    let mut i = packages.len() - 1
+    while i >= -layers.len() {
+        let inputs = DomainVec[String].new()
+        defer inputs.drop()
+        let mut opts = options
+        let name = names.index_get(i + layers.len())
+        if selected.contains(name) {
+            modules.push(DomainBytes.new())
+            i -= 1
+            continue
+        }
+        if i < 0 {
+            opts.libraries = ""
+            // The layered JS host calls these even without static imports.
+            if name == "keel_rt_core" {
+                for symbol in ["kova_wasm_wake", "kova_wasm_step", "kova_wasm_alloc_bytes",
+                               "kova_wasm_free_bytes", "kova_wasm_register_waker",
+                               "kova_wasm_last_trap_kind", "kova_wasm_last_trap_message"] {
+                    inputs.push("--export=" + symbol)
+                }
+            }
+            if name != "keel_rt_debug" && !(options.wasm_debug && name == "keel_rt_core") {
+                inputs.push("--no-export-dynamic")
+                for flag in needed {
+                    if !starts_with(flag, "--export-if-defined=keel_fn_") { inputs.push(flag) }
+                }
+            }
+            inputs.push("--whole-archive")
+            for pack in ["micro", "bytes", "collections", "debug"] {
+                if (name == "keel_rt_core") != (pack == "micro") ||
+                   (name == "keel_rt_debug") != (pack == "debug") { continue }
+                let path = lil_find_wasm_archive(roots, "libkova_rt_" + pack + "_wasm32_pic.a")
+                if path == "" { return Err("missing layered Wasm runtime pack " + pack) }
+                inputs.push(path)
+            }
+            inputs.push("--no-whole-archive")
+        } else {
+            let pkg = packages.index_get(i)
+            if pkg.pid == entry {
+                inputs.push("--export-all")
+            } else {
+                // Hidden shard definitions need explicit roots. Exporting the
+                // entire shard also keeps unrelated native-only wrappers alive.
+                inputs.push("--no-export-dynamic")
+                for flag in needed {
+                    if starts_with(flag, "--export-if-defined=keel_fn_") { inputs.push(flag) }
+                }
+            }
+            let mut j = pkg.start
+            while j < pkg.end { inputs.push(objects.index_get(j)); j += 1 }
+            for pack in ["err", "json", "debug", "task", "math"] {
+                let path = lil_find_wasm_archive(roots, "libkova_rt_" + pack + "_wasm32_pic.a")
+                if path != "" { inputs.push(path) }
+            }
+        }
+        let raw = qbuild_wasm_link(inputs, name, opts, roots, cache)?
+        modules.push(raw)
+        if i > -layers.len() {
+            let scan = qbuild_wasm_bind(raw, "", providers, seen, needed)?
+            scan.drop()
+        }
+        i -= 1
+    }
+    i = -layers.len()
+    while i < packages.len() {
+        let name = names.index_get(i + layers.len())
+        if selected.contains(name) { i += 1; continue }
+        let raw = modules.index_get(packages.len() - 1 - i)
+        let id = "keel:" + name + "@1"
+        if i >= 0 && packages.index_get(i).pid == entry { entry_id = id }
+        let deps = DomainMap[String, bool].with_capacity(8)
+        defer deps.destroy()
+        let data = qbuild_wasm_bind(raw, id, providers, deps, needed)?
+        defer data.drop()
+        let file = name + "." + str_slice(sha256_hex_bytes(domain_byte_string(data)), 0, 16) + ".wasm"
+        if output != "" { qbuild_write_file_bytes(host_path_join(output, file), data)? }
+        for chunk in chunks {
+            if deps.contains(chunk.id) {
+                for dep in chunk.preload { deps.insert(dep, true) }
+            }
+        }
+        let eager = DomainVec[String].new()
+        let mut list = ""
+        // Expand external dependencies before writing the loader's flat batch.
+        let mut k = order.len()
+        while k > 0 {
+            k -= 1
+            let external = order.index_get(k)
+            let pack = base.packs.index_get(external)
+            if external == "keel_rt_core" || external == "std_core" || external == "keel_rt_debug" || deps.contains(pack.id) {
+                deps.insert(pack.id, true)
+                for dep in pack.preload { deps.insert(dep, true) }
+            }
+        }
+        for external in order {
+            let dep = base.packs.index_get(external).id
+            if !deps.contains(dep) { continue }
+            eager.push(dep)
+            if list != "" { list = list + "," }
+            list = list + bmeta_quote(dep)
+        }
+        for chunk in chunks {
+            if chunk.id == "keel:keel_rt_core@1" || chunk.id == "keel:std_core@1" || chunk.id == "keel:keel_rt_debug@1" || deps.contains(chunk.id) {
+                eager.push(chunk.id)
+                if list != "" { list = list + "," }
+                list = list + bmeta_quote(chunk.id)
+            }
+        }
+        chunks.push(QbuildWasmChunk { id: id, preload: eager })
+        let prefix = (if imports == "" { "" } else { "," }) + bmeta_quote(id) + ":"
+        imports = imports + prefix + bmeta_quote(file)
+        preload = preload + prefix + "[" + list + "]"
+        i += 1
+    }
+    for file in ["keel-loader.mjs", "keel-wasm-host.mjs"] {
+        if output == "" || order.len() > 0 { break }
+        let relative = "runtime/wasm/loader/" + file
+        let staged = host_path_join(host_path_dirname(roots.executable), relative)
+        let source = if unsafe { keel_file_exists(staged) } != 0 { staged } else { host_path_join(roots.source, relative) }
+        let data = qbuild_read_file_bytes(source)?
+        defer data.drop()
+        qbuild_write_file_bytes(host_path_join(output, file), data)?
+    }
+    let external = if runtime_ids == "" { "" } else { "\"runtime\":[" + runtime_ids + "]," }
+    let manifest = "{" + external + "\"entry\":" + bmeta_quote(entry_id) + ",\"imports\":{" + imports + "},\"preload\":{" + preload + "},\"integrity\":{" + integrity + "}}\n"
+    if output == "" { println(manifest); return Ok(void) }
+    let bytes = DomainBytes.from_str(manifest) catch { return Err("cannot allocate Wasm import map") }
+    defer bytes.drop()
+    return qbuild_write_file_bytes(host_path_join(output, "importmap.json"), bytes)
 }
 
 fn qbuild_link_native_timed(objects: DomainVec[String], output: String, kind: u32,
@@ -2009,7 +2453,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
 }
 
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
-                                 qdb_cache_dir: String, is_test_cmd: bool,
+                                 qdb_cache_dir: String, is_test_cmd: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
                                  out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
     let pkgs = DomainVec[QbuildPrunedPkg].with_capacity(graph.topo_order.len())
     defer {
@@ -2088,11 +2532,26 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     defer owners.destroy()
     let mut pi: i64 = 0
     while pi < pkgs.len() {
-        if !reach.pkg_live.index_get(pi) {
+        let pkg = pkgs.index_get(pi)
+        if let Some(pack) = base.packs.get(pkg.pkg_name) {
+            if pkg.is_entry { return Err("Wasm entry cannot be supplied by a static manifest") }
+            if reach.pkg_live.index_get(pi) {
+                qbuild_static_symbols(pkg.blob, pack.id, base.providers)?
+                packages.push(QbuildWasmPackage { pid: pkg.pid, start: all_paths.len(), end: all_paths.len() })
+            }
             pi += 1
             continue
         }
-        let pkg = pkgs.index_get(pi)
+        if !reach.pkg_live.index_get(pi) {
+            // Generic-only packages own a logical module even when all
+            // specializations are emitted in their consumers.
+            if cfg.wasm_layered && reach.pkg_total_defined.index_get(pi) == 0 {
+                packages.push(QbuildWasmPackage { pid: pkgs.index_get(pi).pid, start: all_paths.len(), end: all_paths.len() })
+            }
+            pi += 1
+            continue
+        }
+        let start = all_paths.len()
         // Only live packages need an object cache key.
         let digest = blake3_hex_bytes(domain_byte_string(pkg.blob))
         let allowed = reach.pkg_fn_reachable.index_get(pi)
@@ -2150,6 +2609,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
             }
             si += 1
         }
+        if cfg.wasm_layered { packages.push(QbuildWasmPackage { pid: pkg.pid, start: start, end: all_paths.len() }) }
         shards.drop()
         pi += 1
     }
@@ -2167,8 +2627,10 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     return Ok((cas_hits, cas_misses))
 }
 
+struct QbuildWasmPackage { pid: u32, start: i64, end: i64 }
+
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
-                              cfg: QbuildBackendConfig, qdb_cache_dir: String,
+                              cfg: QbuildBackendConfig, qdb_cache_dir: String, packages: DomainVec[QbuildWasmPackage],
                               out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
     let dispatch = DomainVec[DispatchSymbol].new()
     defer dispatch.drop()
@@ -2207,6 +2669,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             let _ = qbuild_batch_monos(blob, expected_shards, owners)?
         }
         let mut all_valid = ae.cgu_handles.len() > 0
+        let start = out_objects.len()
         if all_valid {
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
@@ -2242,6 +2705,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                 ci += 1
             }
         }
+        let start = out_objects.len()
         if all_valid {
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
@@ -2254,6 +2718,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
             fresh_handles.destroy()
         }
+        if cfg.wasm_layered { packages.push(QbuildWasmPackage { pid: pid, start: start, end: out_objects.len() }) }
     }
     if cfg.hot_reload {
         let unit = ObjUnit.create() catch e { return Err(e.message()) }
@@ -2502,8 +2967,9 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
-        entry: is_entry && !cfg.shared && !cfg.export_only,
-        line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
+        wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
+        line_tables: cfg.wasm_debug, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
     })
     if result.diagnostic != "" { return Err(result.diagnostic) }
@@ -2593,22 +3059,57 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
     let output_early = qbuild_resolved_output(plan, if plan.output_specified { driver_output_path(plan) } else { "" })
     let is_wasm_target = str_starts_with(target_triple, "wasm")
-    let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
+    let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
+    let wasm_layered = is_wasm_target && chunks == "layered"
+    let base = QbuildStaticBase { packs: DomainMap[String, QbuildStaticPack].new(),
+        names: DomainMap[String, String].new(), providers: DomainMap[String, String].new() }
+    defer {
+        let names = base.packs.keys()
+        for name in names { base.packs.index_get(name).preload.drop() }
+        names.drop()
+        base.packs.drop()
+        base.names.drop()
+        base.providers.drop()
+    }
+    if let Some(path) = driver_option(plan, "--wasm-static-manifest") {
+        let resolved = if plan.session.cwd != "" && !path_is_abs(path) { scan_path_join(plan.session.cwd, path) } else { path }
+        let source = unsafe { keel_read_file(resolved) }
+        let mirror = driver_option(plan, "--wasm-base-url") ?? { "" }
+        qbuild_read_static(JsonCursor.create(source), target_triple, mirror, base) catch {
+            return qbuild_err("invalid or incompatible Wasm static manifest " + resolved)
+        }
+        let names = base.packs.keys()
+        defer names.drop()
+        for name in names {
+            let id = base.packs.index_get(name).id
+            if base.names.contains(id) { return qbuild_err("duplicate Wasm logical ID " + id) }
+            base.names.insert(id, name)
+        }
+    }
+    let wasm_debug = is_wasm_target && driver_has_option(plan, "--wasm-debug")
+    let archive = driver_option(plan, "--freestanding-archive") ?? { "" }
+    let bridge = driver_option(plan, "--wasm-bridge") ?? { unsafe { keel_env_get("KOVA_WASM_BRIDGE") } }
+    let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
+    let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if wasm_layered { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         pgo_key +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
-        "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
+        "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
+        (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
-        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_use: pgo_use,
+        wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         env: plan.session.opts,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && !no_cache && !str_eq(cas_root, "") &&
+    let cache_single_output = link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -2715,18 +3216,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
 
     let emit_llvm = driver_has_option(plan, "--emit-llvm")
-    let need_objects = (plan.command == "build" && !emit_llvm) || plan.command == "run" || is_test_cmd
+    let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
+    let need_objects = check_bundle || (plan.command == "build" && !emit_llvm) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
-    let cfg = QbuildBackendConfig {
-        pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
-        pgo_use: pgo_use, obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
-        shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
-        env: plan.session.opts,
-    }
+    let mut cfg = cfg_early
+    cfg.fallback_obj_dir = fallback_obj_dir
+    if obs_mode == "train" { cfg.pgo_build_id = qbuild_training_id(db, graph, target_triple) }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: builtin.size_of[QbuildBackendConfig](), align: builtin.align_of[QbuildBackendConfig]() }
     let cfg_addr = cfg_alloc.alloc(cfg_lay) catch { return qbuild_err("oom backend config") }
@@ -2748,7 +3246,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let whole_program_prune = !hot_reload && need_objects && !emit_obj && !shared && !export_only &&
         // Retain the same reachable objects that feed the executable link.
-        unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") } != "0"
+        (base.packs.len() > 0 || unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") } != "0")
 
     let mut exec_opts = DagExecOptions.parallel(worker_cnt)
     exec_opts.worker_arenas_addr = worker_arenas_addr
@@ -2865,10 +3363,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    if plan.command == "check" || (plan.command == "build" && emit_llvm) {
+    if (plan.command == "check" && !check_bundle) || (plan.command == "build" && emit_llvm) {
         if emit_llvm {
             let ll_target = LilTarget {
-                kind: if is_wasm_target { 2 } else { 1 },
+                kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
                 triple: target_triple,
                 data_layout: "",
             }
@@ -2918,11 +3416,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
 
     let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
+    let packages = DomainVec[QbuildWasmPackage].new(); defer packages.drop()
     let lower_start_ns = unsafe { keel_monotonic_now_ns() }
     let (extra_hits, extra_misses) = if whole_program_prune {
-        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, objects) catch cerr { return qbuild_err(cerr) }
     } else {
-        qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
     }
     host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000)
     let total_hits = rep.cas_hits + extra_hits
@@ -2935,6 +3434,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let roots = host_llvm_default_roots()
     let backend_opts = LilBackendOptions {
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
+        wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
     }
@@ -2978,10 +3478,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let output = output_early
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
-    let noop_mf_key = if !no_cache && !str_eq(cas_root, "") {
+    let noop_mf_key = if cache_single_output {
         qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
     } else { "" }
-    let link_fp = if !no_cache && !str_eq(cas_root, "") {
+    let link_fp = if cache_single_output {
         qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects)
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
@@ -3023,6 +3523,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else if emit_obj && objects.len() > 1 {
         qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
+    } else if wasm_layered {
+        let started_ns = unsafe { keel_monotonic_now_ns() }
+        qbuild_wasm_bundle(objects, if check_bundle { "" } else { output }, backend_opts, roots, db, packages, graph.entry_pkg_id, base,
+            if cfg.no_cache { "" } else { cas_root }) catch lerr { return qbuild_err(lerr) }
+        host_set_build_timing_metric(timings, 5, (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000)
     } else {
         qbuild_link_native_timed(objects, output, link_kind, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         if lil_native_sidecar_requested(backend_opts, link_kind) && host_os() != "windows" {
