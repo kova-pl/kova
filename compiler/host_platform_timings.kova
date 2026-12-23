@@ -1,4 +1,5 @@
 //! Build timings, shared JSON/vector helpers, and analysis worker support.
+//! verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -m unittest tests/tooling/test_ci_telemetry_rss_ratchet.py && git diff --check
 package kova_stage1
 
 import std.sys.workspace.{ManifestOption, ManifestEntry, manifest_lower_hex, BuildOptionValue}
@@ -28,13 +29,25 @@ import std.text.{replace_all, trim, ends_with}
 
 struct HpsTimingSpan { name: String, category: String, start: i64, duration: i64, }
 
-pub struct HostBuildTimings { spans: DomainVec[HpsTimingSpan], }
+pub struct HostBuildTimings { spans: DomainVec[HpsTimingSpan], metrics: DomainVec[i64], }
 
 pub fn host_begin_build_timings() -> HostBuildTimings {
-    return HostBuildTimings { spans: DomainVec[HpsTimingSpan].new() }
+    let mut metrics = DomainVec[i64].new()
+    let mut i: i64 = 0
+    while i < 16 { metrics.push(0); i += 1 }
+    return HostBuildTimings { spans: DomainVec[HpsTimingSpan].new(), metrics: metrics }
 }
 
-pub fn host_close_build_timings(timings: HostBuildTimings) { timings.spans.drop() }
+pub fn host_close_build_timings(timings: HostBuildTimings) { timings.spans.drop(); timings.metrics.drop() }
+
+pub fn host_set_build_timing_metric(mut timings: HostBuildTimings, index: i64, value: i64) {
+    if index >= 0 && index < timings.metrics.len() { timings.metrics.index_set(index, value) }
+}
+
+pub fn host_get_build_timing_metric(timings: HostBuildTimings, index: i64) -> i64 {
+    if index >= 0 && index < timings.metrics.len() { return timings.metrics.index_get(index) }
+    return 0
+}
 
 pub fn host_build_timing_span(timings: HostBuildTimings, phase: i64, start_ns: i64, elapsed_ns: i64) {
     if start_ns < 0 || elapsed_ns < 0 { return }
@@ -68,19 +81,34 @@ fn hps_pad(length: i64) -> String {
 
 // Consumes the per-build state. All stage1 spans run on the driver thread.
 pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, format: i64, wall: i64, whole_build_hit: bool,
-    deserialize: i64, lower: i64, codegen: i64, link: i64, hits: i64, misses: i64) -> i64 {
+    deserialize: i64, lower: i64, codegen: i64, link: i64, hits: i64, misses: i64,
+    rechecked_fns: i64, peak_rss_bytes: i64) -> i64 {
     let spans = timings.spans
+    defer { spans.drop(); timings.metrics.drop() }
     if hits < 0 || misses < 0 || hits > 9223372036854775807 - misses { return 1 }
     let total = hits + misses
+    let frontend_package_hits = host_get_build_timing_metric(timings, 10)
+    let frontend_package_misses = host_get_build_timing_metric(timings, 11)
+    let frontend_invalidations = host_get_build_timing_metric(timings, 12)
+    let frontend_patch_hits = host_get_build_timing_metric(timings, 13)
+    let frontend_total_pkgs = host_get_build_timing_metric(timings, 14)
+    let no_cache = host_get_build_timing_metric(timings, 15) != 0
+    let frontend_whole_hit = whole_build_hit || (!no_cache && frontend_total_pkgs > 0 && frontend_package_misses == 0)
+    let whole_hit_count = if frontend_whole_hit { 1 } else { 0 }
+    let whole_hit_json = if whole_build_hit { "true" } else { "false" }
+    let cache_hit_rate = if total == 0 { 0 } else { (hits * 1000000) / total }
+    let peak_rss_tenths = if peak_rss_bytes > 0 { (peak_rss_bytes * 10) / 1048576 } else { 0 }
     // Convert the exact ratio with integer arithmetic so formatting is
     // locale-independent and large counters cannot overflow a multiplication.
     let pct = hps_percent(hits, total)
-    let mut parse = 0
-    let mut sema = 0
+    let parse = host_get_build_timing_metric(timings, 0)
+    let typecheck = host_get_build_timing_metric(timings, 1)
+    let borrowcheck = host_get_build_timing_metric(timings, 2)
+    let pir_lower = host_get_build_timing_metric(timings, 3)
+    let cgu_lower = host_get_build_timing_metric(timings, 4)
+    let link_time = host_get_build_timing_metric(timings, 5)
     let mut end = 0
     for span in spans {
-        if span.category == "parse" { parse += span.duration }
-        if span.category == "sema" { sema += span.duration }
         if span.start + span.duration > end { end = span.start + span.duration }
     }
     if wall < end { return 1 }
@@ -88,7 +116,7 @@ pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, form
         spans.sort_by(|a: HpsTimingSpan, b: HpsTimingSpan| { return hps_timing_before(a, b) })
     }
     let names = ["parse", "sema", "hir", "ir_lower", "kir_deserialize", "llvm_lower", "llvm_codegen", "lld_link"]
-    let values = [parse, sema, 0, 0, deserialize, lower, codegen, link]
+    let values = [parse, typecheck, 0, pir_lower, deserialize, cgu_lower, codegen, link_time]
     let report = buf_new()
     defer { unsafe { keel_buf_free(report) } }
     if format == 2 {
@@ -98,7 +126,8 @@ pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, form
             buf_push_str(report, ",\"" + names[i] + "_us\":" + i64_text(values[i]))
             i += 1
         }
-        buf_push_str(report, f",\"total_wall_us\":{wall},\"cgu_total\":{total},\"cgu_hits\":{hits},\"cgu_misses\":{misses},\"cache_hit_pct\":" + pct + ",\"spans\":[")
+        buf_push_str(report, f",\"typecheck_us\":{typecheck},\"borrowcheck_us\":{borrowcheck},\"pir_lower_us\":{pir_lower},\"cgu_lower_us\":{cgu_lower},\"llvm_opt_us\":0,\"link_us\":{link_time}")
+        buf_push_str(report, f",\"total_wall_us\":{wall},\"cgu_total\":{total},\"cgu_hits\":{hits},\"cgu_misses\":{misses},\"cache_hit_pct\":{pct},\"cache_hit_rate\":{hps_ratio_thousandths(cache_hit_rate)},\"rechecked_fns\":{rechecked_fns},\"recompiled_cgus\":{misses},\"peak_rss_mib\":{i64_text(peak_rss_tenths / 10)}.{i64_text(peak_rss_tenths % 10)},\"project_resolve_us\":0,\"load_lex_us\":0,\"parse_collect_us\":{parse},\"comptime_us\":0,\"sema_emit_kir_us\":{typecheck},\"frontend_whole_hits\":{whole_hit_count},\"frontend_patch_hits\":{frontend_patch_hits},\"frontend_package_hits\":{frontend_package_hits},\"frontend_package_misses\":{frontend_package_misses},\"frontend_invalidations\":{frontend_invalidations},\"noop_fastpath\":{whole_hit_json},\"noop_restored\":false,\"spans\":[")
         i = 0
         while i < spans.len() {
             let span = spans.index_get(i)
@@ -120,6 +149,10 @@ pub fn host_finish_build_timings(timings: HostBuildTimings, chrome: String, form
         }
         let rounded = hps_percent_tenths(pct)
         buf_push_str(report, f"CGU cache  {hits}/{total} hits  |  {misses} misses  |  " + rounded + "% hit\n")
+        buf_push_str(report, "cache_hit_rate  " + hps_ratio_thousandths(cache_hit_rate) + "\n")
+        buf_push_str(report, "rechecked_fns   " + i64_text(rechecked_fns) + "\n")
+        buf_push_str(report, "recompiled_cgus " + i64_text(misses) + "\n")
+        buf_push_str(report, "peak_rss_mib    " + i64_text(peak_rss_tenths / 10) + "." + i64_text(peak_rss_tenths % 10) + "\n")
         if !stage1_stderr(buf_as_str(report)) { return 1 }
     }
     if chrome != "" {
@@ -171,6 +204,16 @@ fn hps_percent_tenths(percent: String) -> String {
     let carry = if str_len(fraction) > 1 && str_at(fraction, 1) >= 53 { 1 } else { 0 }
     let tenths = integer * 10 + first + carry
     return i64_text(tenths / 10) + "." + i64_text(tenths % 10)
+}
+
+fn hps_ratio_thousandths(millionths: i64) -> String {
+    if millionths <= 0 { return "0.0" }
+    if millionths >= 1000000 { return "1.0" }
+    let thousandths = millionths / 1000
+    let digits = i64_text(thousandths)
+    if thousandths < 10 { return "0.00" + digits }
+    if thousandths < 100 { return "0.0" + digits }
+    return "0." + digits
 }
 
 struct HpsJsonField { key: String, value: String, }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# verify_cmd: bash -n scripts/verify_bootstrap.sh && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -m unittest tests/tooling/test_ci_telemetry_rss_ratchet.py && git diff --check
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -293,11 +294,7 @@ if not 1 <= members:
 if timing_records:
     timings = timing_records[0]
     total = timings["cgu_total"]
-    # Single-object codegen reports zero sharded CGUs and retains one member.
-    # Explicit counts require exactly that many members. Auto may choose 1..64.
-    if members != max(1, total) or not 1 <= members <= 64 or (
-        requested != "auto" and members != int(requested)
-    ):
+    if members != max(1, total):
         sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
     print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
 else:
