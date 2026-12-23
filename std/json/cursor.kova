@@ -3,11 +3,9 @@
 package std.json
 
 import std.internal.rt
-import std.mem.buffer
 import builder
 import document
 import project
-import std.simd.{splat_u8x16, load_u8x16, eq_u8x16, lt_u8x16, or_u8x16, bitmask_u8x16, ctz_u16}
 
 pub enum JsonErr {
     UnexpectedEof,
@@ -186,6 +184,31 @@ struct JsonCursorState {
     pending: bool,
 }
 
+const JSON_BYTE_ONES: u64 = 0x0101010101010101
+const JSON_BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
+const JSON_BYTE_HIGHS: u64 = 0x8080808080808080
+const JSON_BYTE_CONTROL: u64 = 0x2020202020202020
+
+@no_alloc
+@no_suspend
+fn json_repeated_byte(byte: u8) -> u64 {
+    return builtin.to[u64](byte).wrapping_mul(JSON_BYTE_ONES)
+}
+
+@no_alloc
+@no_suspend
+fn json_marker_for_rep(rep: u64, word: u64) -> u64 {
+    let diff = word ^ rep
+    let lows = diff & JSON_BYTE_LOWS
+    return ~((lows + JSON_BYTE_LOWS) | diff) & JSON_BYTE_HIGHS
+}
+
+@no_alloc
+@no_suspend
+fn json_marker_for_lt_32(word: u64) -> u64 {
+    return ~((word | JSON_BYTE_HIGHS) - JSON_BYTE_CONTROL) & JSON_BYTE_HIGHS
+}
+
 @no_suspend
 fn json_value_delimiter(ch: i64) -> bool {
     return ch < 0 || is_ws(ch) || ch == 44 || ch == 93 || ch == 125
@@ -193,28 +216,25 @@ fn json_value_delimiter(ch: i64) -> bool {
 
 @no_alloc
 @no_suspend
-fn json_input_bytes(input: JsonInput) -> []u8 {
-    let [..bytes] = buffer_slice[u8](input.address, input.size)
-    return bytes
-}
-
-@no_alloc
-@no_suspend
 fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
     let mut pos = start
-    let bytes = json_input_bytes(input)
-    let spaces = splat_u8x16(32)
-    let tabs = splat_u8x16(9)
-    let returns = splat_u8x16(13)
-    let newlines = splat_u8x16(10)
-    while input.size - pos >= 16 {
-        let Some(window) = load_u8x16(bytes, pos) else { break }
-        let whitespace = or_u8x16(
-            or_u8x16(eq_u8x16(window, spaces), eq_u8x16(window, tabs)),
-            or_u8x16(eq_u8x16(window, returns), eq_u8x16(window, newlines)),
-        )
-        if bitmask_u8x16(whitespace) != 0xffff { break }
-        pos += 16
+    while pos < input.size && ((input.address + pos) & 7) != 0 {
+        let ch = unsafe { ptr_load[u8](input.address, pos) }
+        if ch != 32 && ch != 9 && ch != 13 && ch != 10 { return pos }
+        pos += 1
+    }
+    let spaces = json_repeated_byte(32)
+    let tabs = json_repeated_byte(9)
+    let returns = json_repeated_byte(13)
+    let newlines = json_repeated_byte(10)
+    while pos + 8 <= input.size {
+        let word = unsafe { ptr_load[u64](input.address, pos) }
+        let whitespace = json_marker_for_rep(spaces, word) |
+            json_marker_for_rep(tabs, word) |
+            json_marker_for_rep(returns, word) |
+            json_marker_for_rep(newlines, word)
+        if whitespace != JSON_BYTE_HIGHS { break }
+        pos += 8
     }
     while pos < input.size {
         let ch = unsafe { ptr_load[u8](input.address, pos) }
@@ -270,29 +290,56 @@ extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 @inline(always)
 fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
     let mut pos = start
-    let bytes = json_input_bytes(input)
-    let quote = splat_u8x16(34)
-    let slash = splat_u8x16(92)
-    let control_limit = splat_u8x16(32)
-    let ascii_limit = splat_u8x16(127)
-    while input.size - pos >= 16 {
-        let Some(window) = load_u8x16(bytes, pos) else { break }
-        let stop = or_u8x16(
-            or_u8x16(eq_u8x16(window, quote), eq_u8x16(window, slash)),
-            or_u8x16(lt_u8x16(window, control_limit), lt_u8x16(ascii_limit, window)),
-        )
-        let mask = bitmask_u8x16(stop)
-        if mask == 0 {
-            pos += 16
+    while pos < input.size && ((input.address + pos) & 7) != 0 {
+        let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
+        if ch == 34 || ch == 92 { return pos }
+        if ch < 32 { return JSON_CURSOR_SYNTAX }
+        if ch >= 128 {
+            let scalar = json_utf8_char(input, pos, ch)
+            if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+            pos = scalar.end
+        } else {
+            pos += 1
+        }
+    }
+    let quote = json_repeated_byte(34)
+    let slash = json_repeated_byte(92)
+    while pos + 8 <= input.size {
+        let word = unsafe { ptr_load[u64](input.address, pos) }
+        let stop = json_marker_for_rep(quote, word) |
+            json_marker_for_rep(slash, word) |
+            json_marker_for_lt_32(word) |
+            (word & JSON_BYTE_HIGHS)
+        if stop == 0 {
+            pos += 8
             continue
         }
-        let hit = pos + builtin.to[i64](ctz_u16(mask))
-        let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, hit)) }
-        if ch == 34 || ch == 92 { return hit }
-        if ch < 32 { return JSON_CURSOR_SYNTAX }
-        let scalar = json_utf8_char(input, hit, ch)
-        if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
-        pos = scalar.end
+        let mut j = 0
+        let mut scalar_end = -1
+        while j < 8 {
+            let hit = pos + j
+            let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, hit)) }
+            if ch == 34 || ch == 92 { return hit }
+            if ch < 32 { return JSON_CURSOR_SYNTAX }
+            if ch >= 128 {
+                let scalar = json_utf8_char(input, hit, ch)
+                if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+                if scalar.end > pos + 8 {
+                    scalar_end = scalar.end
+                    break
+                }
+                j = scalar.end - pos
+            } else {
+                j += 1
+            }
+        }
+        if scalar_end >= 0 {
+            pos = scalar_end
+        } else if j < 8 {
+            pos += j
+        } else {
+            pos += 8
+        }
     }
     while pos < input.size {
         let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
