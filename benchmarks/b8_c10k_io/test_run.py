@@ -150,8 +150,8 @@ class ReportTest(unittest.TestCase):
                 "nofile": {"max_supported_connections": 256},
             },
             "metrics": {
-                "connections": {"keel-o3": {"128": run.summarize([http_row], run.HTTP_MEASURES)}},
-                "spawn": {"keel-o3": run.summarize([spawn_row], run.SPAWN_MEASURES)},
+                "connections": {"kova-o3": {"128": run.summarize([http_row], run.HTTP_MEASURES)}},
+                "spawn": {"kova-o3": run.summarize([spawn_row], run.SPAWN_MEASURES)},
             },
         }
 
@@ -235,7 +235,7 @@ class MissingToolchainTest(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()):
             binaries, loadgen = run.build(Path(temp), {"PATH": ""}, Path("/kova"))
         self.assertEqual(loadgen, [sys.executable, run.SUITE / "loadgen.py"])
-        self.assertEqual(set(profile for profile, _ in binaries), {"keel-o3", "clang-o3"})
+        self.assertEqual(set(profile for profile, _ in binaries), {"kova-o3", "clang-o3"})
         self.assertEqual(command.call_count, 4)
 
     def test_python_loadgen_checks_http_and_checksum(self):

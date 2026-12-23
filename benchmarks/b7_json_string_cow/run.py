@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B -m unittest benchmarks.b7_json_string_cow.test_run && git diff --check
 """Run the B7 JSON and copy-on-write benchmark on macOS arm64."""
 
 import argparse
@@ -22,16 +23,17 @@ SUITE = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT = REPO_ROOT
 SOURCES = {
-    "keel-o3": "keel/main.kova",
+    "kova-o3": "kova/main.kova",
     "go": "go/main.go",
     "rust-release": "rust/main.rs",
     "c": "c/main.c",
 }
 LABELS = {
-    "keel-o3": "Keel -O3",
+    "kova-o3": "Kova -O3",
     "go": "Go",
     "rust-release": "Rust release",
     "c": "Apple Clang -O3",
+    "rust-serde-json": "Rust serde_json",
 }
 PHASES = ("unique_inplace", "shared_read", "fork_write")
 WORKLOADS = ("json", *PHASES)
@@ -53,7 +55,7 @@ def compiler_candidates():
     if kova_bin:
         candidates.append(Path(kova_bin).expanduser())
     roots = [REPO_ROOT]
-    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    external_root = os.environ.get("KOVA_ROOT")
     if external_root:
         roots.append(Path(external_root).expanduser())
     for root in roots:
@@ -77,6 +79,7 @@ def parse_args(argv=None):
     parser.add_argument("--rounds", type=positive_int, default=3, help="measured rounds (default 3)")
     parser.add_argument("--smoke", action="store_true", help="smaller inputs and one measured round")
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing report pair")
+    parser.add_argument("--serde-json", action="store_true", help="include the Rust serde_json rival specimen")
     parser.add_argument("--out-dir", type=Path, default=SUITE, help="report directory")
     args = parser.parse_args(argv)
     if args.smoke:
@@ -137,7 +140,7 @@ def environment(work):
         **os.environ,
         "LC_ALL": "C",
         "TMPDIR": str(work),
-        "KEEL_CACHE_DIR": str(work / "keel-cache"),
+        "KOVA_CACHE_DIR": str(work / "kova-cache"),
         "GOCACHE": str(work / "go-cache"),
         "GOPATH": str(work / "go"),
         "GOTOOLCHAIN": "local",
@@ -160,8 +163,8 @@ def environment(work):
 def provenance(args, compiler, archive, compact_archive, env):
     clang = value("clang", "--version", env=env)
     require(clang.startswith("Apple clang version"), "B7 requires Apple Clang")
-    compact_selected = (compact_archive is not None and not env.get("KEEL_CRASH_OUT")
-                        and env.get("KEEL_BENCH_BUILD") != "1")
+    compact_selected = (compact_archive is not None and not env.get("KOVA_CRASH_OUT")
+                        and env.get("KOVA_BENCH_BUILD") != "1")
     return {
         "git_head_sha": value("git", "rev-parse", "HEAD"),
         "git_dirty": bool(value("git", "status", "--porcelain", "--untracked-files=normal")),
@@ -177,15 +180,15 @@ def provenance(args, compiler, archive, compact_archive, env):
         "smoke": args.smoke,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "toolchains": {
-            "keel": {
+            "kova": {
                 "version": value(compiler, "--version", env=env),
                 "path": str(compiler),
                 "runtime_path": str(archive),
                 "runtime_compact_path": str(compact_archive) if compact_archive else None,
                 "runtime_selection": "compact+full" if compact_selected else "full",
                 "runtime_selection_env": {
-                    "KEEL_CRASH_OUT": env.get("KEEL_CRASH_OUT"),
-                    "KEEL_BENCH_BUILD": env.get("KEEL_BENCH_BUILD"),
+                    "KOVA_CRASH_OUT": env.get("KOVA_CRASH_OUT"),
+                    "KOVA_BENCH_BUILD": env.get("KOVA_BENCH_BUILD"),
                 },
                 "stdlib_tree_at_head": value("git", "rev-parse", "HEAD:std"),
             },
@@ -193,7 +196,22 @@ def provenance(args, compiler, archive, compact_archive, env):
             "rustc": value("rustc", "-vV", env=env),
             "clang": clang,
         },
-        "source_sha256": {path: sha256(SUITE / path) for path in ("run.py", *SOURCES.values())},
+        "source_sha256": {
+            path: sha256(SUITE / path)
+            for path in (
+                "run.py",
+                *SOURCES.values(),
+                *(
+                    (
+                        "rust/serde_json_specimen/main.rs",
+                        "rust/serde_json_specimen/Cargo.toml",
+                        "rust/serde_json_specimen/Cargo.lock",
+                    )
+                    if args.serde_json
+                    else ()
+                ),
+            )
+        },
         "load_average_start": list(os.getloadavg()),
     }
 
@@ -272,19 +290,30 @@ def cow_reference(count):
     return {phase: {"checksum": checksum} for phase, checksum in zip(PHASES, (unique, shared, fork))}
 
 
-def build(compiler, archive, work, env):
-    binaries = {profile: work / profile for profile in SOURCES}
-    for profile, source in SOURCES.items():
+def build(compiler, archive, work, env, include_serde_json=False):
+    sources = dict(SOURCES)
+    if include_serde_json:
+        sources["rust-serde-json"] = "rust/serde_json_specimen/main.rs"
+    binaries = {profile: work / profile for profile in sources}
+    for profile, source in sources.items():
         source = SUITE / source
         binary = binaries[profile]
-        if profile == "keel-o3":
+        if profile == "kova-o3":
             args = [compiler, "build", source, "-O3", f"--link-lib={archive}",
-                    f"--global-cache-dir={env['KEEL_CACHE_DIR']}", "-o", binary]
+                    f"--global-cache-dir={env['KOVA_CACHE_DIR']}", "-o", binary]
         elif profile == "go":
             args = ["go", "build", "-trimpath", "-o", binary, source]
         elif profile == "rust-release":
             args = ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "debug-assertions=no",
                     "-o", binary, source]
+        elif profile == "rust-serde-json":
+            command(["cargo", "build", "--release", "--locked", "--manifest-path",
+                     SUITE / "rust/serde_json_specimen/Cargo.toml"], cwd=SUITE, env=env, timeout=300)
+            built = SUITE / "rust/serde_json_specimen/target/release/b7-serde-json"
+            require(built.is_file(), f"cargo did not produce {built}")
+            binary.write_bytes(built.read_bytes())
+            binary.chmod(0o755)
+            continue
         else:
             args = ["clang", "-std=c17", "-O3", "-Wall", "-Wextra", "-Werror", "-o", binary, source]
         command(args, env=env, timeout=300)
@@ -337,6 +366,12 @@ def measure(binary, workload, count, fixture, env, expected):
     return metrics
 
 
+def profiles_for_workload(binaries, workload):
+    if workload == "json":
+        return tuple(binaries)
+    return tuple(profile for profile in binaries if profile != "rust-serde-json")
+
+
 def summarize(rounds, checksums):
     summary = {}
     for name, combine in (("median", statistics.median), ("min", min), ("max", max)):
@@ -356,16 +391,16 @@ def report_markdown(report, digest):
         "",
         "## Method notes and caveats",
         "",
-        "- Keel's fork path uses `Vec.try_owned_with_capacity(1024)` followed by `extend(values)`.",
+        "- Kova's fork path uses `Vec.try_owned_with_capacity(1024)` followed by `extend(values)`.",
         "  `std.collections.Vec` has no public owned bulk-copy API: `clone()` is arena-backed,",
         "  copies element by element, and cannot be released once per fork iteration. The owned",
         "  path therefore performs one header allocation, one backing-store allocation, and one",
         "  `push` per element. C uses one `memcpy`, Go clones one slice, and Rust uses",
-        "  `Rc::make_mut`. The Keel fork row includes container bookkeeping and an extra allocation;",
+        "  `Rc::make_mut`. The Kova fork row includes container bookkeeping and an extra allocation;",
         "  it is not a matched raw-copy measurement.",
         "- JSON is an end-to-end workload, not a short-string optimization (SSO) microbenchmark.",
         "  The profiles use different parsers, serializers, and allocation strategies, so their",
-        "  timings measure complete JSON implementations and cannot isolate SSO. Keel serialization",
+        "  timings measure complete JSON implementations and cannot isolate SSO. Kova serialization",
         "  takes the address of decoded short fields, which materializes backing storage for inline",
         "  strings, and it builds intermediate JSON fragments. Allocation-counter scope and overhead",
         "  also vary by profile.",
@@ -476,17 +511,18 @@ def run(args):
         write_fixture(fixture, records)
         meta["fixture_sha256"] = sha256(fixture)
         checksums = {"json": json_reference(records), **cow_reference(operations)}
-        print("Building Keel, Go, Rust, and C benchmarks", flush=True)
-        binaries = build(compiler, archive, work, env)
+        print("Building Kova, Go, Rust, and C benchmarks", flush=True)
+        binaries = build(compiler, archive, work, env, args.serde_json)
         profiles = tuple(binaries)
         metrics = {}
         for workload in WORKLOADS:
             print(f"Measuring {workload}", flush=True)
-            rounds = {profile: [] for profile in profiles}
+            workload_profiles = profiles_for_workload(profiles, workload)
+            rounds = {profile: [] for profile in workload_profiles}
             for round_index in range(WARMUP + args.rounds):
                 # Rotate the order across rounds and run only one timed process at a time.
-                offset = round_index % len(profiles)
-                for profile in profiles[offset:] + profiles[:offset]:
+                offset = round_index % len(workload_profiles)
+                for profile in workload_profiles[offset:] + workload_profiles[:offset]:
                     row = measure(binaries[profile], workload, sizes[workload],
                                   fixture, env, checksums[workload])
                     if round_index >= WARMUP:

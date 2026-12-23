@@ -361,10 +361,8 @@ Status resolve_target(const keel_llvm_bridge_target& target, llvm::Triple& tripl
 }
 
 llvm::CodeGenOptLevel machine_opt_level(uint32_t level) {
-    if (level == 0)
-        return llvm::CodeGenOptLevel::None;
-    if (level == 3)
-        return llvm::CodeGenOptLevel::Aggressive;
+    if (level == 0) return llvm::CodeGenOptLevel::None;
+    if (level == 3) return llvm::CodeGenOptLevel::Aggressive;
     return llvm::CodeGenOptLevel::Default;
 }
 
@@ -810,14 +808,19 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
-void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
-    if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
-        const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
-            ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread;
-        for (auto& function : *cgu.module) {
-            if (!function.isDeclaration() &&
-                !function.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
-                function.addFnAttr(attribute);
+void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
+    // LLVM 23 represents Os/Oz as O2 with size attributes, including on ABI wrappers.
+    const auto level = opt >= 4 ? llvm::OptimizationLevel::O2 : static_cast<llvm::OptimizationLevel>(opt);
+    if (opt >= 4 || sanitizer) {
+        for (auto& fn : *cgu.module) {
+            if (fn.isDeclaration()) continue;
+            if (opt >= 4 && !fn.hasOptNone()) {
+                fn.addFnAttr(llvm::Attribute::OptimizeForSize);
+                if (opt == 5) fn.addFnAttr(llvm::Attribute::MinSize);
+            }
+            if (sanitizer && !fn.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
+                fn.addFnAttr(sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
+                    ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread);
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
@@ -857,7 +860,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         if (!options || !out_cgu)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "create requires options and an output handle");
         const auto level = options->codegen_opt_level;
-        if ((level != 0 && level != 2 && level != 3) || options->position_independent > 1 ||
+        if (level == 1 || level > 5 || options->position_independent > 1 ||
             (options->split_dwarf_name && !*options->split_dwarf_name))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid codegen level, PIC setting or split DWARF name");
 
@@ -1047,6 +1050,7 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
+        if (bytes.starts_with("; kova.pgo.v1\n")) keel::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KEEL_LLVM_BRIDGE_OK)
             return status;
@@ -1155,19 +1159,15 @@ Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_lev
 Status keel_llvm_bridge_cgu_optimize_sanitized(
     keel_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, Error* error) {
     return call_bridge(error, [&]() -> Status {
-        constexpr llvm::OptimizationLevel levels[] = {
-            llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
-            llvm::OptimizationLevel::O2, llvm::OptimizationLevel::O3
-        };
-        if (!cgu || opt_level > 3)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 3");
+        if (!cgu || opt_level > 5)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 5");
         if (sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
         if (cgu->state != State::Loaded)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
         cgu->state = State::Finished;
         run_with_worker_stack([&] {
-            optimize_module(*cgu, levels[opt_level], sanitizer);
+            optimize_module(*cgu, opt_level, sanitizer);
             return KEEL_LLVM_BRIDGE_OK;
         });
         if (!cgu->llvm_error.empty())

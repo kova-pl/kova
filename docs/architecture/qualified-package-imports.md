@@ -5,7 +5,7 @@ above a `package` declaration. The annotation enables the mode for the package,
 including its sibling source files in the same directory. Declarations in those
 files share package scope. Each source file declares its own imports.
 
-```keel
+```kova
 @qualified_imports
 package app
 

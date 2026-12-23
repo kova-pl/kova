@@ -43,7 +43,7 @@ TaskScope 的显式预约尚未结算时 join 返回 UnresolvedPermit。提交�
 
 ```sh
 ulimit -s 32768
-bash scripts/verify_ui_compiler.sh build /path/to/keel-ui
+bash scripts/verify_ui_compiler.sh build /path/to/kova-ui
 bash scripts/verify_closure_ownership.sh build
 KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_llvm_zero_ll_bootstrap.py -k debug_parallel_deep_left_operands
 ```

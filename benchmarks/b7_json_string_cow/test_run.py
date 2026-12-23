@@ -36,11 +36,11 @@ def report_fixture():
             "warmup": 1,
             "smoke": True,
             "timestamp_utc": "2026-11-28T00:00:00+00:00",
-            "toolchains": {"keel": {"version": "test"}},
+            "toolchains": {"kova": {"version": "test"}},
         },
         "workload_sizes": {"json": 1},
         "verification": {"json": checksums},
-        "metrics": {"json": {"keel-o3": run.summarize([row], checksums)}},
+        "metrics": {"json": {"kova-o3": run.summarize([row], checksums)}},
     }
 
 
@@ -52,6 +52,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.out_dir, run.SUITE)
         self.assertFalse(args.smoke)
         self.assertFalse(args.verify_sync)
+        self.assertFalse(args.serde_json)
 
     def test_explicit_options_and_smoke_override(self):
         args = run.parse_args(["--kova", "/tmp/kova", "--out-dir", "out", "--rounds", "5"])
@@ -60,6 +61,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.rounds, 5)
         self.assertEqual(run.parse_args(["--rounds", "8", "--smoke"]).rounds, 1)
         self.assertTrue(run.parse_args(["--verify-sync"]).verify_sync)
+        self.assertTrue(run.parse_args(["--serde-json"]).serde_json)
 
     def test_nonpositive_rounds_fail(self):
         with self.assertRaises(SystemExit) as result, patch("sys.stderr"):
@@ -124,6 +126,11 @@ class VerificationTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "at least one allocation"):
                 run.measure(Path("go"), "fork_write", 1024, Path("fixture"), None, expected)
+
+    def test_serde_json_profile_only_runs_json_workload(self):
+        binaries = ("keel-o3", "rust-serde-json", "c")
+        self.assertEqual(run.profiles_for_workload(binaries, "json"), binaries)
+        self.assertEqual(run.profiles_for_workload(binaries, "fork_write"), ("keel-o3", "c"))
 
 
 class ReportTests(unittest.TestCase):

@@ -5,12 +5,26 @@ package std.compress
 import types
 import std.bytes.bytesize.{ByteSize}
 
-import std.bytes.{Bytes}
+import std.bytes.{Bytes, read_u64_le}
+import std.simd.{ctz_u32}
 import types
 
 const LZ4_FRAME_MAGIC: u64 = 0x184d2204
 const LZ4_MAX_BLOCK_CHUNK: i64 = 65536
 const LZ4_HISTORY_WINDOW_BYTES: u64 = 65536
+
+@pure
+@no_alloc
+@no_suspend
+fn lz4_equal_word_prefix(left: u64, right: u64) -> i64 {
+    let diff = left ^ right
+    if diff == 0 { return 8 }
+    let low = builtin.truncate[u32](diff)
+    if low != 0 {
+        return builtin.to[i64](ctz_u32(low)) / 8
+    }
+    return 4 + builtin.to[i64](ctz_u32(builtin.truncate[u32](diff >> 32))) / 8
+}
 
 // ============================================================================
 // `@no_alloc` Slice Hot-Path LZ4 Block Codec (Caller-Owned Buffers)
@@ -66,6 +80,13 @@ pub fn lz4_block_compress_slice(
             src[cand] == src[pos] && src[cand + 1] == src[pos + 1] &&
             src[cand + 2] == src[pos + 2] && src[cand + 3] == src[pos + 3] {
             mlen = 4
+            while pos + mlen + 8 <= match_limit {
+                let left = read_u64_le(src, cand + mlen) catch { return Err(CompressErr.Malformed) }
+                let right = read_u64_le(src, pos + mlen) catch { return Err(CompressErr.Malformed) }
+                let equal = lz4_equal_word_prefix(left, right)
+                mlen += equal
+                if equal < 8 { break }
+            }
             while pos + mlen < match_limit && src[cand + mlen] == src[pos + mlen] {
                 mlen += 1
             }
@@ -255,6 +276,13 @@ pub fn lz4_block_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64
         if cand >= start && dist > 0 && dist <= 65535 &&
             buf_u32_le_unchecked(input, cand) == buf_u32_le_unchecked(input, pos) {
             mlen = 4
+            while pos + mlen + 8 <= match_limit {
+                let left = read_u64_le(input, cand + mlen) catch { return Err(CompressErr.Malformed) }
+                let right = read_u64_le(input, pos + mlen) catch { return Err(CompressErr.Malformed) }
+                let equal = lz4_equal_word_prefix(left, right)
+                mlen += equal
+                if equal < 8 { break }
+            }
             while pos + mlen < match_limit && input[cand + mlen] == input[pos + mlen] {
                 mlen += 1
             }

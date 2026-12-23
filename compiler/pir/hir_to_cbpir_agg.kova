@@ -61,7 +61,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.pir.kova_layout.{NicheInfo, niche_none, niche_scalar_kind, NICHE_BOOL, NICHE_NONE, NICHE_ENUM, NICHE_STRUCT}
-import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, parse_f64, starts_with}
 
 // Token operator constants matching `compiler/kinds.kova` (zero dependency on kova_stage1 internals).
 pub const H2C_TOK_EQEQ: i64 = 11
@@ -300,14 +300,31 @@ fn h2c_niche_kind(ctx: H2cCtx, tid: u32, depth: i64) -> u16 {
     return NICHE_NONE
 }
 
-pub fn h2c_parse_int_u64(raw: String) -> u64 {
+pub struct H2cInt128 {
+    pub lo: u64,
+    pub hi: u64,
+    pub neg: bool,
+    pub overflow: bool,
+}
+
+pub fn h2c_neg_u128(hi: u64, lo: u64) -> (u64, u64) {
+    let zero: u64 = 0
+    let neg_lo = zero.wrapping_sub(lo)
+    let borrow: u64 = if lo == 0 { 0 } else { 1 }
+    let neg_hi = zero.wrapping_sub(hi).wrapping_sub(borrow)
+    return (neg_hi, neg_lo)
+}
+
+pub fn h2c_parse_int_128(raw: String, force_neg: bool) -> H2cInt128 {
     let bs = raw.as_bytes()
     let n = bs.len()
-    if n == 0 { return 0 }
+    if n == 0 {
+        return H2cInt128 { lo: 0, hi: 0, neg: force_neg, overflow: false }
+    }
     let mut i: i64 = 0
-    let mut neg = false
+    let mut neg = force_neg
     if bs[0] == 45 {
-        neg = true
+        neg = !neg
         i = 1
     }
     let mut base: u64 = 10
@@ -317,66 +334,86 @@ pub fn h2c_parse_int_u64(raw: String) -> u64 {
         else if c1 == 111 || c1 == 79 { base = 8; i += 2 }
         else if c1 == 98 || c1 == 66 { base = 2; i += 2 }
     }
-    let mut acc: u64 = 0
+    let u64_max: u64 = builtin.bitcast[u64](-1)
+    let mask32: u64 = 4294967295
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
+    let mut overflow = false
     while i < n {
         let ch = bs[i]
         if ch == 95 { i += 1; continue }
-        if base == 10 && (ch == 105 || ch == 117) { break }
+        if ch == 105 || ch == 117 { break }
         let mut d: u64 = 99
         if ch >= 48 && ch <= 57 { d = builtin.to[u64](ch - 48) }
         else if ch >= 97 && ch <= 102 && base == 16 { d = builtin.to[u64](10 + (ch - 97)) }
         else if ch >= 65 && ch <= 70 && base == 16 { d = builtin.to[u64](10 + (ch - 65)) }
         if d >= base { break }
-        acc = acc.wrapping_mul(base).wrapping_add(d)
+        if !overflow {
+            let lo_lo = lo & mask32
+            let lo_hi = lo >> 32
+            let p_lo = lo_lo * base + d
+            let p_mid = lo_hi * base + (p_lo >> 32)
+            let carry = p_mid >> 32
+            if hi > (u64_max - carry) / base {
+                overflow = true
+            } else {
+                hi = hi * base + carry
+                lo = ((p_mid & mask32) << 32) | (p_lo & mask32)
+            }
+        }
         i += 1
     }
-    if neg {
+    return H2cInt128 { lo: lo, hi: hi, neg: neg, overflow: overflow }
+}
+
+pub fn h2c_parse_int_u64(raw: String) -> u64 {
+    let parsed = h2c_parse_int_128(raw, false)
+    if parsed.neg {
         let zero: u64 = 0
-        return zero.wrapping_sub(acc)
+        return zero.wrapping_sub(parsed.lo)
     }
-    return acc
+    return parsed.lo
 }
 
 pub fn h2c_parse_f64_bits(raw: String) -> u64 {
-    let bs = raw.as_bytes()
-    let n = bs.len()
+    let n = byte_len(raw)
     if n == 0 { return 0 }
+    // Strip optional f32 / f64 type suffix.
+    let mut end = n
+    if ends_with(raw, "f64") || ends_with(raw, "f32") {
+        end = n - 3
+    }
+    // Strip optional '_' digit separators into a clean decimal string for correctly rounded strtod.
+    let mut has_us = false
     let mut i: i64 = 0
-    let mut neg = false
-    if bs[0] == 45 { neg = true; i = 1 }
-    else if bs[0] == 43 { i = 1 }
-    let mut val: f64 = 0.0
-    while i < n && bs[i] >= 48 && bs[i] <= 57 {
-        val = val * 10.0 + builtin.to[f64](bs[i] - 48)
+    while i < end {
+        if byte_at(raw, i) == 95 { has_us = true; break }
         i += 1
     }
-    if i < n && bs[i] == 46 {
-        i += 1
-        let mut scale: f64 = 0.1
-        while i < n && bs[i] >= 48 && bs[i] <= 57 {
-            val = val + builtin.to[f64](bs[i] - 48) * scale
-            scale = scale * 0.1
-            i += 1
+    let clean = if !has_us {
+        if end == n { raw } else { byte_slice(raw, 0, end) }
+    } else {
+        let mut out = ""
+        let mut seg_start: i64 = 0
+        let mut j: i64 = 0
+        while j < end {
+            if byte_at(raw, j) == 95 {
+                if j > seg_start { out = out + byte_slice(raw, seg_start, j) }
+                seg_start = j + 1
+            }
+            j += 1
         }
+        if end > seg_start { out = out + byte_slice(raw, seg_start, end) }
+        out
     }
-    if i < n && (bs[i] == 101 || bs[i] == 69) {
-        i += 1
-        let mut eneg = false
-        if i < n && bs[i] == 45 { eneg = true; i += 1 }
-        else if i < n && bs[i] == 43 { i += 1 }
-        let mut exp: i64 = 0
-        while i < n && bs[i] >= 48 && bs[i] <= 57 {
-            exp = exp * 10 + builtin.to[i64](bs[i] - 48)
-            i += 1
-        }
-        let mut k: i64 = 0
-        while k < exp && k < 308 {
-            val = if eneg { val * 0.1 } else { val * 10.0 }
-            k += 1
-        }
+    if let Some(val) = parse_f64(clean) {
+        return builtin.bitcast[u64](val)
     }
-    if neg { val = -val }
-    return builtin.bitcast[u64](val)
+    // Overflow to +/-inf when a decimal literal exceeds f64::MAX (parse_f64 rejects non-finite).
+    if byte_len(clean) > 0 && byte_at(clean, 0) == 45 {
+        return 0xfff0000000000000
+    }
+    return 0x7ff0000000000000
 }
 
 pub fn h2c_parse_char_code(raw: String) -> u64 {

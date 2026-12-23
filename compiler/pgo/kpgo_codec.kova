@@ -1,0 +1,408 @@
+//! KPGO v1. The canonical JSON grammar has fixed, sorted object keys.
+//! Parse it directly so a map cannot silently discard duplicate fields.
+package stage1.pgo.kpgo_codec
+
+import stage1.storage.map.{DomainMap}
+import std.crypto.{blake3_hex}
+import std.bytes.{Bytes}
+import std.text.{byte_at, byte_slice, is_valid_utf8}
+
+const LIMIT: i64 = 67108864
+const MAX_COUNT: u64 = 18446744073709551615
+const ZERO: String = "0000000000000000000000000000000000000000000000000000000000000000"
+
+fn nibble(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+fn before(a: String, b: String) -> bool {
+    for i in 0..a.len() {
+        if i == b.len() { return false }
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    return a.len() < b.len()
+}
+
+pub struct KpgoCounts {
+    pub calls: u64, pub taken: u64,
+}
+
+pub struct KpgoIndex {
+    pub sites: DomainMap[String, KpgoCounts],
+    pub peak: u64,
+}
+
+struct Reader {
+    rows: Option[DomainMap[i64, KpgoCounts]] = None,
+    index_by_key: Option[DomainMap[String, KpgoCounts]] = None,
+    peak: u64 = 0,
+    s: String, pos: i64 = 0, highest: i64 = -1, sites: i64 = 0,
+}
+
+impl Reader {
+    fn peek(self) -> i64 {
+        if self.pos >= self.s.len() { return -1 }
+        return byte_at(self.s, self.pos)
+    }
+
+    fn eat(mut self, token: String) -> bool {
+        if self.pos + token.len() > self.s.len() { return false }
+        for i in 0..token.len() {
+            if token[i] != self.s[self.pos + i] { return false }
+        }
+        self.pos += token.len()
+        return true
+    }
+
+    fn need(mut self, token: String) -> Result[void, String] {
+        if !self.eat(token) { return Err(f"expected {token} at {self.pos}") }
+        return Ok(void)
+    }
+
+    fn string_value(mut self) -> Result[String, String] {
+        self.need("\"")?
+        let start = self.pos
+        while self.peek() != 34 {
+            if self.peek() < 32 { return Err("invalid string") }
+            if self.peek() == 92 {
+                self.pos += 1
+                if self.eat("u00") {
+                    let hi = nibble(self.peek())
+                    self.pos += 1
+                    let lo = nibble(self.peek())
+                    let c = hi * 16 + lo
+                    if hi < 0 || lo < 0 || c >= 32 || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 {
+                        return Err("noncanonical escape")
+                    }
+                } else {
+                    let c = self.peek()
+                    if c != 34 && c != 92 && c != 98 && c != 102 && c != 110 && c != 114 && c != 116 {
+                        return Err("invalid escape")
+                    }
+                }
+            }
+            self.pos += 1
+        }
+        let value = byte_slice(self.s, start, self.pos)
+        self.pos += 1
+        return Ok(value)
+    }
+
+    fn digest(mut self, width: i64) -> Result[String, String] {
+        let value = self.string_value()?
+        if value.len() != width { return Err("wrong digest length") }
+        for i in 0..width {
+            if nibble(byte_at(value, i)) < 0 { return Err("expected lowercase hex") }
+        }
+        return Ok(value)
+    }
+
+    fn number(mut self, limit: u64) -> Result[u64, String] {
+        if self.eat("0") { return Ok(0) }
+        if self.peek() < 49 || self.peek() > 57 { return Err("expected unsigned decimal") }
+        let mut n: u64 = 0
+        while self.peek() >= 48 && self.peek() <= 57 {
+            let digit = builtin.lossy_to[u64](self.peek() - 48)
+            if n > (limit - digit) / 10 { return Err("integer overflow") }
+            n = n * 10 + digit
+            self.pos += 1
+        }
+        return Ok(n)
+    }
+
+    fn count(mut self) -> Result[u64, String] {
+        self.need("\"")?
+        let value = self.number(MAX_COUNT)?
+        self.need("\"")?
+        return Ok(value)
+    }
+
+    fn index(mut self) -> Result[i64, String] {
+        let value = builtin.lossy_to[i64](self.number(4294967295)?)
+        if value > self.highest { self.highest = value }
+        return Ok(value)
+    }
+
+    fn reason(mut self) -> Result[void, String] {
+        if !self.eat("null") { let _ = self.string_value()? }
+        return Ok(void)
+    }
+
+    fn coverage(mut self) -> Result[void, String] {
+        self.need("{\"accepted\":")?
+        let _ = self.count()?
+        self.need(",\"armed_workers\":")?
+        let _ = self.number(4294967295)?
+        self.need(",\"attempts\":")?
+        let _ = self.count()?
+        self.need(",\"complete\":")?
+        if !self.eat("true") { self.need("false")? }
+        self.need(",\"dropped\":")?
+        let _ = self.count()?
+        self.need(",\"expected_workers\":")?
+        let _ = self.number(4294967295)?
+        self.need(",\"overflow_rows\":")?
+        let _ = self.count()?
+        self.need(",\"reason\":")?
+        self.reason()?
+        self.need(",\"sample_period\":")?
+        let _ = self.number(4294967295)?
+        self.need(",\"unresolved_sites\":")?
+        let _ = self.count()?
+        return self.need("}")
+    }
+
+    fn metrics(mut self) -> Result[void, String] {
+        if self.eat("]") { return Ok(void) }
+        while true {
+            self.need("{\"available\":")?
+            if !self.eat("true") { self.need("false")? }
+            self.need(",\"metric\":")?
+            let name = self.string_value()?
+            if name != "cpu" && name != "instructions" && name != "cache-misses" && name != "allocs" && name != "wall_ns" {
+                return Err("invalid metric")
+            }
+            self.need(",\"reason\":")?
+            self.reason()?
+            self.need(",\"scope\":")?
+            let scope = self.string_value()?
+            if scope != "process" && scope != "thread" && scope != "main_thread_user_space" && scope != "site" {
+                return Err("invalid scope")
+            }
+            self.need(",\"site_index\":")?
+            if !self.eat("null") { let _ = self.index()? }
+            self.need(",\"unit\":")?
+            let _ = self.string_value()?
+            self.need(",\"value\":")?
+            if !self.eat("null") { let _ = self.count()? }
+            self.need("}")?
+            if self.eat("]") { break }
+            self.need(",")?
+        }
+        return Ok(void)
+    }
+
+    fn arenas(mut self) -> Result[void, String] {
+        let mut last: i64 = -1
+        if self.eat("]") { return Ok(void) }
+        while true {
+            self.need("{\"growth_events\":")?
+            let _ = self.count()?
+            self.need(",\"histogram\":[")?
+            let mut total: u64 = 0
+            for i in 0..65 {
+                if i > 0 { self.need(",")? }
+                let n = self.count()?
+                if n > MAX_COUNT - total { return Err("histogram overflow") }
+                total += n
+            }
+            self.need("],\"oversized_events\":")?
+            let _ = self.count()?
+            self.need(",\"peak_bytes\":")?
+            let _ = self.count()?
+            self.need(",\"retirements\":")?
+            if self.count()? != total { return Err("histogram sum") }
+            self.need(",\"site_index\":")?
+            let index = self.index()?
+            if index <= last { return Err("arena order") }
+            last = index
+            self.need(",\"used_sum_bytes\":")?
+            let _ = self.count()?
+            self.need("}")?
+            if self.eat("]") { break }
+            self.need(",")?
+        }
+        return Ok(void)
+    }
+
+    fn coros(mut self) -> Result[void, String] {
+        let mut last: i64 = -1
+        if self.eat("]") { return Ok(void) }
+        while true {
+            self.need("{\"attempts\":")?
+            let attempts = self.count()?
+            self.need(",\"pending\":")?
+            let pending = self.count()?
+            self.need(",\"site_index\":")?
+            let index = self.index()?
+            if index <= last { return Err("coro order") }
+            last = index
+            self.need(",\"sync_completed\":")?
+            let sync = self.count()?
+            self.need(",\"unknown\":")?
+            let unknown = self.count()?
+            if pending > attempts || sync > attempts - pending || unknown != attempts - pending - sync {
+                return Err("coro attempts")
+            }
+            self.need("}")?
+            if self.eat("]") { break }
+            self.need(",")?
+        }
+        return Ok(void)
+    }
+
+    fn generics(mut self) -> Result[void, String] {
+        let mut last: i64 = -1
+        let mut previous = ""
+        if self.eat("]") { return Ok(void) }
+        while true {
+            self.need("{\"attributed_cost\":")?
+            let taken = self.count()?
+            self.need(",\"cost_metric\":")?
+            let metric = self.string_value()?
+            if metric != "cpu" && metric != "instructions" && metric != "calls" { return Err("invalid cost") }
+            self.need(",\"sampled_calls\":")?
+            let calls = self.count()?
+            self.need(",\"site_index\":")?
+            let index = self.index()?
+            self.need(",\"type_args_hash\":")?
+            let hash = self.digest(64)?
+            if index < last || (index == last && !before(previous, hash)) { return Err("generic order") }
+            last = index
+            if let Some(rows) = self.rows {
+                if metric == "calls" && hash == blake3_hex("[]") {
+                    let _ = rows.insert(index, KpgoCounts { calls: calls, taken: taken })
+                }
+            }
+            previous = hash
+            self.need("}")?
+            if self.eat("]") { break }
+            self.need(",")?
+        }
+        return Ok(void)
+    }
+
+    fn references(mut self) -> Result[void, String] {
+        let mut previous = ""
+        if self.eat("]") { return Ok(void) }
+        while true {
+            self.need("{\"anchor\":{\"fn_sig_hash\":")?
+            let sig = self.digest(64)?
+            self.need(",\"hir_structural_hash\":")?
+            let hir = self.digest(64)?
+            self.need(",\"pkg_path\":")?
+            let pkg = self.string_value()?
+            self.need("},\"site_hash\":")?
+            let hash = self.digest(64)?
+            self.need(",\"site_kind\":")?
+            let kind = self.string_value()?
+            if kind != "generic" && kind != "arena" && kind != "coro" && kind != "function" { return Err("site kind") }
+            if kind == "function" && hash != ZERO { return Err("function site hash") }
+            let key = pkg + "\n" + sig + hir + kind + hash
+            if !before(previous, key) { return Err("site order") }
+            if let Some(rows) = self.rows {
+                if let Some(counts) = rows.get(self.sites) {
+                    if kind == "generic" && counts.taken > counts.calls { return Err("taken exceeds branch evaluations") }
+                    if kind == "function" && counts.calls > self.peak { self.peak = counts.calls }
+                    if let Some(sites) = self.index_by_key { let _ = sites.insert(key, counts) }
+                }
+            }
+            previous = key
+            self.sites += 1
+            self.need("}")?
+            if self.eat("]") { break }
+            self.need(",")?
+        }
+        return Ok(void)
+    }
+
+    fn profile(mut self) -> Result[void, String] {
+        self.need("{\"anchor_version\":1,\"arena_rows\":[")?
+        self.arenas()?
+        self.need(",\"build_id\":")?
+        let _ = self.digest(64)?
+        self.need(",\"compiler_revision\":")?
+        let _ = self.string_value()?
+        self.need(",\"coro_rows\":[")?
+        self.coros()?
+        self.need(",\"coverage\":")?
+        self.coverage()?
+        self.need(",\"cpu_features_hash\":")?
+        let _ = self.digest(64)?
+        self.need(",\"duration_ns\":")?
+        let _ = self.count()?
+        self.need(",\"generic_rows\":[")?
+        self.generics()?
+        self.need(",\"metrics\":[")?
+        self.metrics()?
+        self.need(",\"run_id\":")?
+        let _ = self.digest(32)?
+        self.need(",\"runtime_abi\":")?
+        let _ = self.string_value()?
+        self.need(",\"schema\":\"kova.kpgo\",\"sites\":[")?
+        self.references()?
+        if self.highest >= self.sites { return Err("site_index out of bounds") }
+        self.need(",\"split\":")?
+        let split = self.string_value()?
+        if split != "train" && split != "holdout" { return Err("split") }
+        self.need(",\"target_triple\":")?
+        let _ = self.string_value()?
+        self.need(",\"version\":1,\"workload_digest\":")?
+        let _ = self.digest(64)?
+        self.need("}")?
+        if self.pos != self.s.len() { return Err("trailing data") }
+        return Ok(void)
+    }
+}
+
+pub fn kpgo_validate(payload: String) -> Result[void, String] {
+    if payload.len() > LIMIT || !is_valid_utf8(payload) { return Err("payload size or UTF-8") }
+    let mut reader = Reader { s: payload }
+    return reader.profile()
+}
+
+// Generate the expected header for both directions. Comparing all 64 bytes
+// also checks the declared length without narrowing an untrusted u64.
+fn header_byte(i: i64, size: i64, digest: String) -> u8 {
+    if i < 4 { return "KPGO"[i] }
+    if i == 4 || i == 12 { return 1 }
+    if i == 6 { return 64 }
+    if i >= 16 && i < 24 { return builtin.lossy_to[u8](size >> ((i - 16) * 8)) }
+    if i >= 24 && i < 56 {
+        let j = (i - 24) * 2
+        return builtin.lossy_to[u8](16 * nibble(byte_at(digest, j)) + nibble(byte_at(digest, j + 1)))
+    }
+    return 0
+}
+
+pub fn kpgo_encode(payload: String) -> Result[Bytes, String] {
+    kpgo_validate(payload)?
+    let digest = blake3_hex(payload)
+    let mut out = Bytes.with_capacity(64 + payload.len())
+    for i in 0..64 {
+        out.push_byte(header_byte(i, payload.len(), digest)) catch { return Err("header allocation") }
+    }
+    out.append_str(payload) catch { return Err("payload allocation") }
+    return Ok(move out)
+}
+
+fn kpgo_payload(data: []u8) -> Result[String, String] {
+    let size = data.len() - 64
+    if size < 0 || size > LIMIT { return Err("container length") }
+    let bytes = Bytes.from_slice(data[64..data.len()])
+    let payload = bytes.to_str() catch { return Err("invalid UTF-8") }
+    let digest = blake3_hex(payload)
+    for i in 0..64 {
+        if data[i] != header_byte(i, size, digest) { return Err("invalid KPGO header or digest") }
+    }
+    return Ok(payload)
+}
+
+pub fn kpgo_decode(data: []u8) -> Result[String, String] {
+    let payload = kpgo_payload(data)?
+    kpgo_validate(payload)?
+    return Ok(payload)
+}
+
+// Join sparse call rows to their canonical site keys during validation.
+pub fn kpgo_index(data: []u8, sites: DomainMap[String, KpgoCounts]) -> Result[KpgoIndex, String] {
+    let payload = kpgo_payload(data)?
+    if !is_valid_utf8(payload) { return Err("invalid UTF-8") }
+    let rows = DomainMap[i64, KpgoCounts].new()
+    defer rows.drop()
+    let mut reader = Reader { s: payload, rows: Some(rows), index_by_key: Some(sites) }
+    reader.profile()?
+    return Ok(KpgoIndex { sites: sites, peak: reader.peak })
+}

@@ -4,7 +4,7 @@
 
 ## 要证明什么
 
-以 keel-ui 的 `cmd/inbox/main.kova` 为例。输入 `7x4` 时提交旧值 7，卸载、重挂并请求新值 4。用户只能看到新页面初值 0 和最终值 4，旧页面的 7 不能出现在新页面。输入 `28` 时，同一挂载只发布最后成功接纳的 8。独立的竞争用例另行控制后台任务的挂起、完成与清理顺序，防止测试仅靠时序碰巧通过。
+以 kova-ui 的 `cmd/inbox/main.kova` 为例。输入 `7x4` 时提交旧值 7，卸载、重挂并请求新值 4。用户只能看到新页面初值 0 和最终值 4，旧页面的 7 不能出现在新页面。输入 `28` 时，同一挂载只发布最后成功接纳的 8。独立的竞争用例另行控制后台任务的挂起、完成与清理顺序，防止测试仅靠时序碰巧通过。
 
 |问题|交给谁处理|调用方仍需知道什么|
 |---|---|---|
@@ -29,7 +29,7 @@ AsyncBadge 的刷新函数现在只提交 CountLoad，业务类由 141 行降到
 
 ```sh
 ulimit -s 32768
-bash scripts/verify_ui_compiler.sh build /path/to/keel-ui
+bash scripts/verify_ui_compiler.sh build /path/to/kova-ui
 ```
 
 UI 仓库的 `docs/inbox.md` 提供交互入口，`docs/m116-consumer.md` 记录独立 Agent 在运行前预测的结果。它发现 pump 返回值、discarded 统计、空回复和重复挂载四处歧义。已补充 public 注释，并用私有消费者复验。单个 Agent 的结果不能推断其他模型的成功率。

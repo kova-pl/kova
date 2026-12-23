@@ -16,7 +16,7 @@ import std.fmt.{fmt_i64}
 - **`E0712` (`borrowed slice requires named owner`)**: NEVER slice a temporary (`foo().as_slice()`); bind first: `let tmp = foo(); use_slice(tmp.as_slice())`.
 - **RAII cleanup**: call `defer buf.drop()` or `defer vec.destroy()` (verify with `kova-query` or one quick compiler pass).
 - **No prefix `try`**: use postfix `?` (`let x = fallible()?`) or `catch err { ... }` / `?? { default }`.
-- **OBS naming**: ALWAYS use `kova_*` / `KOVA_*` (NEVER introduce new `keel_*` names).
+- **OBS naming**: ALWAYS use `kova_*` / `KOVA_*`.
 
 ## Common Types, Casts, & `@repr(.c)` POD
 - Primitives: `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `usize`, `f32`, `f64`, `bool`, `String`, `void`.

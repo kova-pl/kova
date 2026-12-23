@@ -69,11 +69,17 @@ void keel_rt_domain_boot(void) {
 #endif
         keel_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
         if (!keel_domain_on_shutdown(&g_default_domain, KEEL_SHUTDOWN_DESTROY_ROOT_MEM,
-                                     destroy_runtime_roots, NULL)) abort();
+                                     destroy_runtime_roots, NULL)) { fflush(NULL); abort(); }
         atomic_store_explicit(&g_default_domain_booted, true, memory_order_release);
     }
     atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
 }
+
+#if !defined(KEEL_WASM_MINIMAL)
+bool keel_rt_on_flush(keel_shutdown_fn fn, void* ctx) {
+    return keel_domain_on_shutdown(&g_default_domain, KEEL_SHUTDOWN_FLUSH_TRACE, fn, ctx);
+}
+#endif
 
 void keel_rt_domain_shutdown(void) {
     keel_lock_default_domain();
@@ -394,6 +400,7 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
     if (recorded) {
         static const char prefix[] = "keel runtime trap: ";
         const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet();
+        fflush(NULL);
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
@@ -417,6 +424,7 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_debug_wait_crash_packet();
 #endif
     }
+    fflush(NULL);
     _Exit(101);
 }
 
@@ -549,11 +557,81 @@ void keel_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void keel_print_f64(double v) { printf("%g\n", v); }
 void keel_print_bool(bool b) { puts(b ? "true" : "false"); }
 
-void keel_assert_eq(int64_t a, int64_t b) {
-    if (a != b) {
-        fprintf(stderr, "assertion failed: %lld != %lld\n", (long long)a, (long long)b);
-        exit(1);
+static _Thread_local char g_keel_current_test_name[128];
+
+void keel_test_set_current(const char* name) {
+    if (name && name[0]) {
+        snprintf(g_keel_current_test_name, sizeof(g_keel_current_test_name), "%s", name);
+    } else {
+        g_keel_current_test_name[0] = '\0';
     }
+}
+
+static void keel_assert_eq_fail_fmt(const char* loc, const char* ctx, const char* detail) {
+    fflush(NULL);
+    const char* test_ctx = g_keel_current_test_name[0] ? g_keel_current_test_name
+                                                       : ((ctx && ctx[0]) ? ctx : NULL);
+    char buf[256];
+    if (loc && loc[0] && test_ctx) {
+        snprintf(buf, sizeof(buf), "%s (%s): assertion failed: %s", loc, test_ctx, detail);
+    } else if (loc && loc[0]) {
+        snprintf(buf, sizeof(buf), "%s: assertion failed: %s", loc, detail);
+    } else if (test_ctx) {
+        snprintf(buf, sizeof(buf), "(%s): assertion failed: %s", test_ctx, detail);
+    } else {
+        snprintf(buf, sizeof(buf), "assertion failed: %s", detail);
+    }
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, buf);
+}
+
+void keel_assert_eq_i64(const char* loc, const char* ctx, int64_t a, int64_t b) {
+    if (a != b) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%lld != %lld", (long long)a, (long long)b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_u64(const char* loc, const char* ctx, uint64_t a, uint64_t b) {
+    if (a != b) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%llu != %llu", (unsigned long long)a, (unsigned long long)b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_f64(const char* loc, const char* ctx, double a, double b) {
+    if (!(a == b)) {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "%g != %g", a, b);
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_bool(const char* loc, const char* ctx, bool a, bool b) {
+    if (a != b) {
+        char detail[32];
+        snprintf(detail, sizeof(detail), "%s != %s", a ? "true" : "false", b ? "true" : "false");
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_str(const char* loc, const char* ctx, bool eq, const char* a, const char* b) {
+    if (!eq) {
+        char detail[192];
+        snprintf(detail, sizeof(detail), "\"%.64s\" != \"%.64s\"", a ? a : "", b ? b : "");
+        keel_assert_eq_fail_fmt(loc, ctx, detail);
+    }
+}
+
+void keel_assert_eq_check(const char* loc, const char* ctx, bool eq) {
+    if (!eq) {
+        keel_assert_eq_fail_fmt(loc, ctx, "left != right");
+    }
+}
+
+void keel_assert_eq(int64_t a, int64_t b) {
+    keel_assert_eq_i64(NULL, NULL, a, b);
 }
 
 /* ============================================================
@@ -993,9 +1071,9 @@ static void pool_exit_cache(scope_cache_t* cache) {
 }
 
 static void pool_init_locks(void) {
-    if (!keel_os_mutex_init(&pool_registry_lock)) abort();
+    if (!keel_os_mutex_init(&pool_registry_lock)) { fflush(NULL); abort(); }
     for (unsigned i = 0; i < POOL_SHARDS; ++i)
-        if (!keel_os_mutex_init(&pool_shards[i].lock)) abort();
+        if (!keel_os_mutex_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
 }
 
 #if defined(_WIN32)
@@ -1101,7 +1179,7 @@ static void pool_trim_to(int64_t target) {
 }
 
 void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_dispose_fn dispose) {
-    if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) abort();
+    if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) { fflush(NULL); abort(); }
     pool_ready();
     int64_t bytes = pool_sizes[cls];
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;

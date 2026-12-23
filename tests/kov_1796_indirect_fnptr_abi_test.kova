@@ -1,0 +1,237 @@
+//! Regression tests for KOV-1796: indirect fn pointer & closure ABI preservation
+//! (large aggregates >64B, sret returns, mut pointer args, arg coercions, void params,
+//! and SharedHandle.with_lock_arg with function pointers).
+
+package kov_1796_indirect_fnptr_abi_test
+
+import std.collections.{Vec}
+import std.io.{println}
+import std.mem.shared_handle.{SharedHandle}
+
+struct Large {
+    f0: i64,
+    f1: i64,
+    f2: i64,
+    f3: i64,
+    f4: i64,
+    f5: i64,
+    f6: i64,
+    f7: i64,
+    f8: i64,
+    f9: i64,
+}
+
+struct Med {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+@unique
+struct MultiHandle {
+    h1: SharedHandle[i64],
+    h2: SharedHandle[i64],
+    items: Vec[i64],
+    x0: i64,
+    x1: i64,
+    x2: i64,
+    x3: i64,
+    x4: i64,
+}
+
+struct PredHolder {
+    cb: fn(Large) -> bool,
+}
+
+fn make_large(base: i64) -> Large {
+    return Large {
+        f0: base + 0,
+        f1: base + 1,
+        f2: base + 2,
+        f3: base + 3,
+        f4: base + 4,
+        f5: base + 5,
+        f6: base + 6,
+        f7: base + 7,
+        f8: base + 8,
+        f9: base + 9,
+    }
+}
+
+fn check_large_sum55(x: Large) -> bool {
+    let sum = x.f0 + x.f1 + x.f2 + x.f3 + x.f4 + x.f5 + x.f6 + x.f7 + x.f8 + x.f9
+    return sum == 55
+}
+
+fn apply_large(f: fn(Large) -> bool, x: Large) -> bool {
+    return f(x)
+}
+
+fn call_pred[T](f: fn(T) -> bool, v: T) -> bool {
+    return f(v)
+}
+
+fn check_opt_large(x: Option[Large]) -> bool {
+    match x {
+        Some(v) => { return v.f0 + v.f9 == 11 }
+        None => { return false }
+    }
+}
+
+fn sum_slice(xs: []i64) -> i64 {
+    let mut s: i64 = 0
+    let mut i: i64 = 0
+    while i < xs.len() {
+        s = s + xs[i]
+        i = i + 1
+    }
+    return s
+}
+
+fn noop() -> void {}
+
+fn take_void_and_large(v: void, x: Large) -> bool {
+    return x.f0 + x.f9 == 11
+}
+
+fn discard_large_ret(f: fn(i64) -> Large, base: i64) -> void {
+    f(base)
+}
+
+fn update_large_mut(mut x: Large, delta: i64) -> i64 {
+    x.f0 = x.f0 + delta
+    x.f9 = x.f9 + delta
+    return x.f0 + x.f9
+}
+
+fn add_large_in_lock(mut x: Large, rhs: Large) -> Large {
+    x.f0 = x.f0 + rhs.f0
+    x.f9 = x.f9 + rhs.f9
+    return Large {
+        f0: x.f0, f1: rhs.f1, f2: rhs.f2, f3: rhs.f3, f4: rhs.f4,
+        f5: rhs.f5, f6: rhs.f6, f7: rhs.f7, f8: rhs.f8, f9: x.f9,
+    }
+}
+
+fn read_large_f0(mut x: Large, _unused: i64) -> i64 {
+    return x.f0
+}
+
+fn read_med_in_lock(mut x: Large, offset: i64) -> Med {
+    return Med { a: x.f0 + offset, b: x.f1, c: x.f2, d: x.f9 }
+}
+
+fn visit_pair(a: usize, b: usize) -> void {
+    assert_eq(a + b, 42)
+}
+
+fn lock_cb_multi(mut m: MultiHandle, visit: fn(usize, usize) -> void) -> void {
+    visit(m.x0 as usize, m.x1 as usize)
+}
+
+fn main() -> i32 {
+    // 1. Positive & negative cases for 80B Large struct via fn(Large) -> bool
+    let f_check: fn(Large) -> bool = check_large_sum55
+    assert(apply_large(f_check, make_large(1)))
+    assert(!apply_large(f_check, make_large(2)))
+
+    // Generic higher-order and struct-stored fn pointer
+    assert(call_pred[Large](check_large_sum55, make_large(1)))
+    assert(!call_pred[Large](check_large_sum55, make_large(0)))
+    let holder = PredHolder { cb: check_large_sum55 }
+    assert((holder.cb)(make_large(1)))
+    assert(!(holder.cb)(make_large(3)))
+
+    // 2. Large struct sret return via fn pointer & capturing closure (used and discarded)
+    let f_make: fn(i64) -> Large = make_large
+    let built = f_make(1)
+    assert_eq(built.f0, 1)
+    assert_eq(built.f9, 10)
+    discard_large_ret(f_make, 5)
+
+    let bias: i64 = 100
+    let c_check = |x: Large| -> bool { x.f0 + x.f9 + bias == 111 }
+    assert(apply_large(c_check, make_large(1)))
+    assert(!apply_large(c_check, make_large(2)))
+
+    let c_build = |x: Large| -> Large {
+        return Large {
+            f0: x.f0 + bias, f1: x.f1, f2: x.f2, f3: x.f3, f4: x.f4,
+            f5: x.f5, f6: x.f6, f7: x.f7, f8: x.f8, f9: x.f9 + bias,
+        }
+    }
+    let shifted = c_build(make_large(1))
+    assert_eq(shifted.f0, 101)
+    assert_eq(shifted.f9, 110)
+
+    // 3. Array -> slice coercion ([10]i64 -> []i64) through indirect fn pointer
+    let arr: [10]i64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let f_sum: fn([]i64) -> i64 = sum_slice
+    assert_eq(f_sum(arr), 55)
+
+    // 4. Void parameter + Large struct via indirect fn pointer
+    let f_void: fn(void, Large) -> bool = take_void_and_large
+    assert(f_void(noop(), make_large(1)))
+    assert(!f_void(noop(), make_large(2)))
+
+    // 5. Option[Large] positive & negative via indirect fn pointer
+    let f_opt: fn(Option[Large]) -> bool = check_opt_large
+    assert(f_opt(Some(make_large(1))))
+    assert(!f_opt(Some(make_large(5))))
+    assert(!f_opt(None))
+
+    // 6. SharedHandle[Large].with_lock_arg with fn pointer & capturing closure
+    let mut hl = SharedHandle[Large].new(make_large(1))
+    match hl.with_lock_arg[i64, i64](100, update_large_mut) {
+        Ok(v) => { assert_eq(v, 211) }
+        Err(_) => { return 1 }
+    }
+    // Verify mutation persisted in the locked Large payload
+    match hl.with_lock_arg[i64, i64](0, read_large_f0) {
+        Ok(v) => { assert_eq(v, 101) }
+        Err(_) => { return 2 }
+    }
+    // Large arg + Large sret return inside with_lock_arg
+    match hl.with_lock_arg[Large, Large](make_large(1), add_large_in_lock) {
+        Ok(v) => {
+            assert_eq(v.f0, 102)
+            assert_eq(v.f9, 120)
+        }
+        Err(_) => { return 3 }
+    }
+    // Med (32B) return inside with_lock_arg
+    match hl.with_lock_arg[i64, Med](10, read_med_in_lock) {
+        Ok(m) => {
+            assert_eq(m.a, 112)
+            assert_eq(m.d, 120)
+        }
+        Err(_) => { return 4 }
+    }
+    // Capturing closure inside with_lock_arg
+    match hl.with_lock_arg[i64, i64](5, |mut x: Large, d: i64| -> i64 {
+        x.f0 = x.f0 + d + bias
+        return x.f0
+    }) {
+        Ok(v) => { assert_eq(v, 207) }
+        Err(_) => { return 5 }
+    }
+
+    // 7. SharedHandle[MultiHandle].with_lock_arg passing fn(usize, usize) -> void as arg
+    let mut items = Vec[i64].new()
+    items.push(1)
+    items.push(2)
+    let mut hm = SharedHandle[MultiHandle].new(MultiHandle {
+        h1: SharedHandle[i64].new(7),
+        h2: SharedHandle[i64].new(9),
+        items: move items,
+        x0: 20, x1: 22, x2: 3, x3: 4, x4: 5,
+    })
+    match hm.with_lock_arg[fn(usize, usize) -> void, void](visit_pair, lock_cb_multi) {
+        Ok(_) => {}
+        Err(_) => { return 6 }
+    }
+
+    println("kov_1796_indirect_fnptr_abi_test PASS")
+    return 0
+}

@@ -605,6 +605,19 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     CHECK(strncmp(info.triple, name, strlen(name)) == 0);
     keel_llvm_bridge_cgu_destroy(cgu);
     triple[0] = 'w';
+    for (uint32_t level = 4; level <= 5; ++level) {
+        options.codegen_opt_level = level;
+        cgu = create(&options);
+        load_plain(cgu);
+        STATUS(keel_llvm_bridge_cgu_optimize(cgu, 6, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(keel_llvm_bridge_cgu_optimize(cgu, level, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, output, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(file_contains(output, "optsize", 7));
+        CHECK(file_contains(output, "minsize", 7) == (level == 5));
+        CHECK(remove(output) == 0);
+        keel_llvm_bridge_cgu_destroy(cgu);
+    }
+    options.codegen_opt_level = 3;
 
     make_path(response_arg + 1, sizeof(response_arg) - 1, directory, "wasm inputs.rsp");
     response = fopen(response_arg + 1, "w");
@@ -1235,6 +1248,79 @@ static void pir_compile_and_verify(const char *directory, const char *tag,
     STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(remove(obj_path) == 0);
     keel_llvm_bridge_cgu_destroy(cgu);
+}
+
+static void test_pir_unit_aggregate(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "unit");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+    CHECK(t_void == 0);
+    uint32_t fn = cb_func(&b, "unit", "keel_fn_unit", t_void, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 0, t_void, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
+    cb_extra(&b, 0);
+    cb_extra(&b, 1);
+    cb_block(&b, 0, 2, 1);
+    b.funcs[fn].pod_index = 0;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 2, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit.pir"};
+    pir_compile_and_verify(directory, "unit", blob, sz, &opts, 0,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "ret void");
+    free(blob);
+}
+
+static void test_pir_unit_aggregate_void_call(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "unit_call");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+    CHECK(t_void == 0);
+    uint32_t effect = cb_func(&b, "effect", "unit_effect", t_void, 0, 0, 1 /*EXTERN*/, TB_NONE);
+    uint32_t fn = cb_func(&b, "unit_call", "keel_fn_unit_call", t_void, 0, 0, 0, TB_NONE);
+
+    /* JUMP selects raw SSA. The aggregate consumes the preceding call's result. */
+    cb_inst(&b, 18 /*JUMP*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    cb_inst(&b, 13 /*CALL*/, 0, 1, t_void, 0, 0, effect, TB_NONE);
+    uint32_t args = cb_extra(&b, 1);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 2, t_void, args, 1, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
+    uint32_t entry = cb_extra(&b, 0);
+    cb_block(&b, entry, 1, 1);
+    uint32_t body = cb_extra(&b, 1);
+    cb_extra(&b, 2);
+    cb_extra(&b, 3);
+    cb_block(&b, body, 3, 0);
+    b.funcs[fn].pod_index = 0;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 2, 0, 4, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit_call.pir"};
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char path[4096];
+    make_path(path, sizeof(path), directory, "pir_unit_call.ll");
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, path, &error), KEEL_LLVM_BRIDGE_OK);
+    FILE *ir = fopen(path, "r");
+    CHECK(ir != NULL);
+    char line[4096];
+    unsigned calls = 0;
+    while (fgets(line, sizeof(line), ir)) {
+        if (strstr(line, "call void @unit_effect(")) ++calls;
+    }
+    CHECK(!ferror(ir));
+    fclose(ir);
+    CHECK(calls == 1);
+    CHECK(remove(path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
 }
 
 /* Test 1: Arithmetic, loops, switches, and @main wrapper */
@@ -2270,6 +2356,10 @@ int main(int argc, char **argv)
     test_link_validation();
     phase("test_pir_wire_sizes");
     test_pir_wire_sizes();
+    phase("test_pir_unit_aggregate");
+    test_pir_unit_aggregate(directory);
+    phase("test_pir_unit_aggregate_void_call");
+    test_pir_unit_aggregate_void_call(directory);
     phase("test_pir_arith_ctrl_main");
     test_pir_arith_ctrl_main(directory);
     phase("test_pir_structs_sret_closures");

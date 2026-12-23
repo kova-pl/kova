@@ -1,0 +1,65 @@
+// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
+//! PubGrub third-party capability isolation unit tests.
+package supply_chain_caps_tests
+
+import stage1.storage.supply_chain_caps
+import stage1.storage.vec.{DomainVec}
+
+fn strings(values: []String) -> DomainVec[String] {
+    let out = DomainVec[String].with_capacity(values.len())
+    for value in values { out.push(value) }
+    return out
+}
+
+fn grants(via: []String) -> DomainVec[SupplyChainGrant] {
+    let out = DomainVec[SupplyChainGrant].new()
+    out.push(SupplyChainGrant { via: strings(via) })
+    return out
+}
+
+fn authorize(root_caps: []String, root_unsafe: []String, via: []String, package: String,
+             package_caps: []String, package_unsafe: []String, chain: []String) -> Result[void, String] {
+    let root_capabilities = strings(root_caps); defer root_capabilities.drop()
+    let root_allow_unsafe = strings(root_unsafe); defer root_allow_unsafe.drop()
+    let package_capabilities = strings(package_caps); defer package_capabilities.drop()
+    let package_allow_unsafe = strings(package_unsafe); defer package_allow_unsafe.drop()
+    let grant_rows = grants(via); defer { for grant in grant_rows { grant.via.drop() }; grant_rows.drop() }
+    let grant_chain = strings(chain); defer grant_chain.drop()
+    return supply_chain_authorize(root_capabilities, root_allow_unsafe, grant_rows, package,
+        package_capabilities, package_allow_unsafe, grant_chain)
+}
+
+@test("direct dependency capability must be declared by root")
+fn direct_undeclared_capability_is_rejected() {
+    match authorize([], [], ["depA"], "depA", ["net"], [], ["depA"]) {
+        Ok(_) => assert_msg(false, "expected undeclared capability rejection"),
+        Err(error) => assert_msg(error == "E0983 supply_chain.capability_unauthorized: package `depA` requests capability `net`, but root manifest does not declare it", error),
+    }
+}
+
+@test("root Grant authorizes an exact transitive via chain")
+fn transitive_grant_chain_is_accepted() {
+    let result = authorize(["net"], [], ["depA", "depB"], "depB", ["net"], [], ["depA", "depB"])
+    match result {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, error),
+    }
+}
+
+@test("a transitive dependency cannot bypass the Grant chain")
+fn bypassed_grant_chain_is_rejected() {
+    let result = authorize(["net"], [], ["depA", "depB"], "depB", ["net"], [], ["depA", "depC", "depB"])
+    match result {
+        Ok(_) => assert_msg(false, "expected bypassed Grant chain rejection"),
+        Err(error) => assert_msg(error == "E0985 supply_chain.delegation_unauthorized: package `depB` requests capability `net` through `depA -> depC -> depB`, but no root Grant authorizes that exact via chain", error),
+    }
+}
+
+@test("transitive FFI and unsafe requests need root authorization")
+fn transitive_unsafe_request_is_rejected() {
+    let result = authorize(["ffi"], [], ["depA", "depB"], "depB", [], ["ffi"], ["depA", "depB"])
+    match result {
+        Ok(_) => assert_msg(false, "expected unauthorized FFI rejection"),
+        Err(error) => assert_msg(error == "E0984 supply_chain.unsafe_unauthorized: package `depB` requests unsafe `ffi`, but root manifest does not authorize it", error),
+    }
+}

@@ -1,0 +1,371 @@
+//! verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova >/tmp/kova-update-build.log 2>&1 && KOVA_BIN=build/local-dev/kova python3 -B -m unittest tests/cli/test_kova_update_toolchain.py && git diff --check
+//! Release and nightly toolchain acquisition for `kova update`.
+package kova_stage1
+
+import build_cas.{BuildCacheFs, build_cache_directory}
+import runtime_abi.{keel_env_get, keel_file_exists, keel_make_temp_dir,
+    keel_rt_host_arch, keel_rt_host_os, host_path_basename, host_path_dirname,
+    host_path_join}
+import stage1.storage.bytes.{domain_byte_string}
+import stage1.storage.command.{domain_command}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex_bytes}
+import std.process.{Cmd, CmdOutput}
+import std.text.{byte_at, byte_len, find_byte_offset, starts_with, ends_with}
+import std.time.{Duration}
+
+const UPDATE_MAX_ARCHIVE_BYTES: i64 = 1073741824
+const UPDATE_MAX_METADATA_BYTES: i64 = 16777216
+const UPDATE_DEFAULT_VERSION: String = "v0.5.0"
+const UPDATE_DEFAULT_GITHUB_API: String = "https://api.github.com"
+const UPDATE_GITHUB_IMAGE: String = "kova-pl/kova"
+
+extern "C" fn keel_os_cwd() -> String
+
+struct UpdateOptions {
+    project: String, version: String, channel: String, source: String, base_url: String,
+    metadata_url: String, archive_url: String, archive: String, sha256: String,
+    cache_dir: String, target: String, offline: bool, json: bool,
+}
+
+fn update_hex(text: String) -> bool {
+    if text.len() != 64 { return false }
+    for c in text.as_bytes() {
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
+    }
+    return true
+}
+
+fn update_option_value(arg: String, args: DomainVec[String], mut index: i64) -> Result[String, String] {
+    let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+    if eq >= 0 { return Ok(str_slice(arg, eq + 1, arg.len())) }
+    let next = args.get(index) ?? { return Err("missing value for " + arg) }
+    index += 1
+    return Ok(next)
+}
+
+fn update_parse_args(args: DomainVec[String]) -> Result[UpdateOptions, String] {
+    let mut options = UpdateOptions {
+        project: "", version: "", channel: "release", source: "github", base_url: "",
+        metadata_url: "", archive_url: "", archive: "", sha256: "", cache_dir: "",
+        target: "", offline: false, json: false,
+    }
+    let mut i = 0
+    while i < args.len() {
+        let arg = args.index_get(i); i += 1
+        if arg == "--help" || arg == "-h" { return Err("__help__") }
+        if arg == "--offline" { options.offline = true; continue }
+        if arg == "--json" { options.json = true; continue }
+        let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if name != "--project" && name != "--version" && name != "--channel" &&
+            name != "--source" && name != "--base-url" && name != "--metadata-url" &&
+            name != "--url" && name != "--archive" && name != "--sha256" &&
+            name != "--cache-dir" && name != "--target" {
+            return Err("unknown update option " + arg)
+        }
+        let value = update_option_value(arg, args, mut i)?
+        if name == "--project" { options.project = value }
+        else if name == "--version" { options.version = value }
+        else if name == "--channel" { options.channel = value }
+        else if name == "--source" { options.source = value }
+        else if name == "--base-url" { options.base_url = value }
+        else if name == "--metadata-url" { options.metadata_url = value }
+        else if name == "--url" { options.archive_url = value }
+        else if name == "--archive" { options.archive = value }
+        else if name == "--sha256" { options.sha256 = value }
+        else if name == "--cache-dir" { options.cache_dir = value }
+        else { options.target = value }
+    }
+    return Ok(options)
+}
+
+fn update_field(text: String, key: String) -> String {
+    let mut cursor = 0
+    while cursor < text.len() {
+        let found = find_byte_offset(text, key, cursor) ?? { return "" }
+        if found > 0 {
+            let before = byte_at(text, found - 1)
+            if (before >= 65 && before <= 90) || (before >= 97 && before <= 122) || before == 95 { cursor = found + key.len(); continue }
+        }
+        let mut i = found + key.len()
+        if i < text.len() && byte_at(text, i) == 34 { i += 1 }
+        while i < text.len() && (byte_at(text, i) == 32 || byte_at(text, i) == 9 || byte_at(text, i) == 10 || byte_at(text, i) == 13) { i += 1 }
+        if i >= text.len() || byte_at(text, i) != 58 { cursor = found + key.len(); continue }
+        i += 1
+        while i < text.len() && (byte_at(text, i) == 32 || byte_at(text, i) == 9 || byte_at(text, i) == 10 || byte_at(text, i) == 13) { i += 1 }
+        if i >= text.len() || (byte_at(text, i) != 34 && byte_at(text, i) != 39) { return "" }
+        let quote = byte_at(text, i); i += 1; let start = i
+        while i < text.len() && byte_at(text, i) != quote { i += 1 }
+        if i >= text.len() { return "" }
+        return str_slice(text, start, i)
+    }
+    return ""
+}
+
+fn update_read_text(path: String) -> Result[String, String] {
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return Err("cannot open " + path) }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(host_path_basename(path), UPDATE_MAX_METADATA_BYTES) catch { return Err("cannot read " + path) }
+    defer bytes.drop()
+    return Ok(bytes.to_str() catch { return Err("invalid UTF-8 in " + path) })
+}
+
+fn update_project_root(options: UpdateOptions) -> Result[String, String] {
+    let requested = if options.project == "" { unsafe { keel_os_cwd() } } else { options.project }
+    if ends_with(requested, "/mod.kova") || ends_with(requested, "\\mod.kova") { return Ok(host_path_dirname(requested)) }
+    if unsafe { keel_file_exists(host_path_join(requested, "mod.kova")) } == 0 { return Err("cannot find mod.kova under " + requested) }
+    return Ok(requested)
+}
+
+fn update_target(options: UpdateOptions) -> String {
+    if options.target != "" { return options.target }
+    return (unsafe { keel_rt_host_os() }) + "-" + (unsafe { keel_rt_host_arch() })
+}
+
+fn update_cache_root(options: UpdateOptions) -> String {
+    if options.cache_dir != "" { return options.cache_dir }
+    let configured = unsafe { keel_env_get("KOVA_TOOLCHAIN_CACHE") }
+    if configured != "" { return configured }
+    let global = unsafe { keel_env_get("KOVA_CACHE_DIR") }
+    if global != "" { return host_path_join(global, "toolchains") }
+    let mut home = unsafe { keel_env_get("HOME") }
+    if home == "" { home = unsafe { keel_env_get("USERPROFILE") } }
+    if home == "" { return ".kova/toolchains" }
+    return host_path_join(host_path_join(home, ".cache"), "kova/toolchains")
+}
+
+fn update_run(program: String, args: DomainVec[String]) -> Result[CmdOutput, String] {
+    let command = Cmd.new(program) catch { return Err("cannot start " + program) }
+    let output = domain_command(move command, args).timeout(Duration.from_ms(300000)).max_output_bytes(UPDATE_MAX_METADATA_BYTES).output() catch {
+        return Err("cannot run " + program)
+    }
+    return Ok(output)
+}
+
+fn update_curl(url: String, output_path: String) -> Result[void, String] {
+    let args = DomainVec[String].new(); defer args.drop()
+    args.push("-fsSL"); args.push("--retry"); args.push("2"); args.push("-o"); args.push(output_path); args.push(url)
+    let result = update_run("curl", args)?; defer result.drop()
+    if !result.success() { return Err("download failed: " + (result.stderr_str() catch { "curl failed" })) }
+    return Ok(void)
+}
+
+fn update_curl_text(url: String, accept: String) -> Result[String, String] {
+    let args = DomainVec[String].new(); defer args.drop()
+    args.push("-fsSL"); args.push("--retry"); args.push("2")
+    if accept != "" { args.push("-H"); args.push("Accept: " + accept) }
+    args.push(url)
+    let result = update_run("curl", args)?; defer result.drop()
+    if !result.success() { return Err("metadata request failed: " + (result.stderr_str() catch { "curl failed" })) }
+    return Ok(result.stdout_str() catch { return Err("metadata is not UTF-8") })
+}
+
+fn update_release_url(options: UpdateOptions, selector: String) -> String {
+    if options.metadata_url != "" { return options.metadata_url }
+    let base = if options.base_url == "" { UPDATE_DEFAULT_GITHUB_API } else { options.base_url }
+    let suffix = if options.channel == "nightly" || ends_with(selector, ".x") { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/latest" }
+        else { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/tags/" + selector }
+    return if ends_with(base, "/") { base + str_slice(suffix, 1, suffix.len()) } else { base + suffix }
+}
+
+fn update_metadata_url(text: String) -> String {
+    let mut value = update_field(text, "browser_download_url")
+    if value == "" { value = update_field(text, "archive_url") }
+    if value == "" { value = update_field(text, "download_url") }
+    return value
+}
+
+fn update_digest(text: String) -> String {
+    let mut value = update_field(text, "sha256")
+    if value == "" { value = update_field(text, "digest") }
+    if starts_with(value, "sha256:") { value = str_slice(value, 7, value.len()) }
+    return value
+}
+
+fn update_array_value(text: String, key: String, target: String, field: String) -> String {
+    let key_pos = find_byte_offset(text, key, 0) ?? { return "" }
+    let array_start = find_byte_offset(text, "[", key_pos + key.len()) ?? { return "" }
+    let mut cursor = array_start + 1
+    while cursor < text.len() {
+        let object_start = find_byte_offset(text, "{", cursor) ?? { break }
+        let object_end = find_byte_offset(text, "}", object_start + 1) ?? { break }
+        let object = str_slice(text, object_start, object_end + 1)
+        let value = update_field(object, field)
+        if value != "" {
+            if target == "" || (find_byte_offset(object, target, 0) ?? { -1 }) >= 0 { return value }
+        }
+        cursor = object_end + 1
+        if byte_at(text, cursor) == 93 { break }
+    }
+    return ""
+}
+
+fn update_asset_metadata(text: String, target: String) -> Result[(String, String), String] {
+    let key_pos = find_byte_offset(text, "assets", 0) ?? { return Err("release metadata has no assets") }
+    let array_start = find_byte_offset(text, "[", key_pos + 6) ?? { return Err("release metadata has no assets") }
+    let mut cursor = array_start + 1
+    while cursor < text.len() {
+        let object_start = find_byte_offset(text, "{", cursor) ?? { break }
+        let object_end = find_byte_offset(text, "}", object_start + 1) ?? { break }
+        let object = str_slice(text, object_start, object_end + 1)
+        if (find_byte_offset(object, target, 0) ?? { -1 }) >= 0 {
+            let url = update_metadata_url(object)
+            if url != "" { return Ok((url, update_digest(object))) }
+        }
+        cursor = object_end + 1
+        if byte_at(text, cursor) == 93 { break }
+    }
+    return Err("release metadata has no toolchain archive for target " + target)
+}
+
+fn update_json_escape(text: String) -> String {
+    let mut out = ""
+    let mut index = 0
+    for c in text.as_bytes() {
+        let value = builtin.to[i64](c)
+        if value == 34 { out = out + "\\\"" }
+        else if value == 92 { out = out + "\\\\" }
+        else if value == 8 { out = out + "\\b" }
+        else if value == 9 { out = out + "\\t" }
+        else if value == 10 { out = out + "\\n" }
+        else if value == 12 { out = out + "\\f" }
+        else if value == 13 { out = out + "\\r" }
+        else if value < 32 { out = out + "\\u00" + update_hex_byte(value) }
+        else { out = out + str_slice(text, index, index + 1) }
+        index += 1
+    }
+    return out
+}
+
+fn update_hex_byte(value: i64) -> String {
+    let digits = "0123456789abcdef"
+    return str_slice(digits, (value / 16), (value / 16) + 1) +
+        str_slice(digits, (value % 16), (value % 16) + 1)
+}
+
+fn update_download_metadata(options: UpdateOptions, selector: String) -> Result[(String, String, String), String] {
+    if options.archive_url != "" { return Ok((options.archive_url, options.sha256, selector)) }
+    if options.source == "ghcr" {
+        let base = if options.base_url == "" { "https://ghcr.io" } else { options.base_url }
+        let manifest_url = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/manifests/" + selector }
+            else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/manifests/" + selector }
+        let manifest = update_curl_text(manifest_url, "application/vnd.oci.image.manifest.v1+json")?
+        let digest = update_array_value(manifest, "layers", update_target(options), "digest")
+        if digest == "" { return Err("GHCR manifest target layer not found") }
+        let normalized_digest = if starts_with(digest, "sha256:") { str_slice(digest, 7, digest.len()) } else { digest }
+        let blob = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
+            else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
+        return Ok((blob, if options.sha256 == "" { normalized_digest } else { options.sha256 }, selector))
+    }
+    let metadata = update_curl_text(update_release_url(options, selector), "application/vnd.github+json")?
+    let asset = update_asset_metadata(metadata, update_target(options))?
+    let url = asset.0
+    let digest = if options.sha256 == "" { asset.1 } else { options.sha256 }
+    let resolved = update_field(metadata, "tag_name")
+    return Ok((url, digest, if resolved == "" { selector } else { resolved }))
+}
+
+fn update_archive_hash(path: String) -> Result[String, String] {
+    let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return Err("cannot open archive directory") }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(host_path_basename(path), UPDATE_MAX_ARCHIVE_BYTES) catch { return Err("cannot read toolchain archive") }
+    defer bytes.drop()
+    return Ok(sha256_hex_bytes(domain_byte_string(bytes)))
+}
+
+fn update_extract(archive: String, target: String) -> Result[void, String] {
+    let args = DomainVec[String].new(); defer args.drop()
+    let program = if ends_with(archive, ".zip") {
+        args.push("-q"); args.push("-o"); args.push(archive); args.push("-d"); args.push(target); "unzip"
+    } else {
+        args.push("-xzf"); args.push(archive); args.push("-C"); args.push(target); "tar"
+    }
+    let result = update_run(program, args)?; defer result.drop()
+    if !result.success() { return Err("cannot extract toolchain archive: " + (result.stderr_str() catch { "extractor failed" })) }
+    return Ok(void)
+}
+
+fn update_render(options: UpdateOptions, version: String, target: String, location: String, digest: String) -> String {
+    if options.json {
+        return "{\"schema\":\"kova.toolchain-update.v1\",\"version\":\"" + update_json_escape(version) +
+            "\",\"target\":\"" + update_json_escape(target) + "\",\"path\":\"" + update_json_escape(location) +
+            "\",\"sha256\":\"" + update_json_escape(digest) + "\"}\n"
+    }
+    return "kova update: selected " + version + " for " + target + " at " + location + "\n"
+}
+
+fn update_selector_is_floating(selector: String) -> bool {
+    return selector == "latest" || selector == "nightly" || ends_with(selector, ".x")
+}
+
+pub fn toolchain_update_cli(args: DomainVec[String], out: fn(String) -> bool,
+    err: fn(String) -> bool) -> i64 {
+    let parsed = update_parse_args(args) catch error {
+        if error == "__help__" {
+            let _written = out("Usage: kova update [--project DIR] [--channel release|nightly] [--source github|ghcr]\n       [--version VERSION] [--url URL] [--archive FILE] [--sha256 HEX] [--offline] [--cache-dir DIR] [--json]\n")
+            return 0
+        }
+        let _written = err("kova update: " + error + "\n"); return 2
+    }
+    let root = update_project_root(parsed) catch error { let _written = err("kova update: " + error + "\n"); return 2 }
+    let manifest = update_read_text(host_path_join(root, "mod.kova")) catch error { let _written = err("kova update: " + error + "\n"); return 2 }
+    let mut selector = parsed.version
+    if selector == "" { selector = update_field(manifest, "toolchain") }
+    if selector == "" { selector = update_field(manifest, "kova") }
+    if selector == "" { selector = unsafe { keel_env_get("KOVA_UPDATE_VERSION") } }
+    if selector == "" { selector = UPDATE_DEFAULT_VERSION }
+    let target = update_target(parsed)
+    let cache_root = update_cache_root(parsed)
+    let mut version_dir = host_path_join(host_path_join(cache_root, selector), target)
+    let cache = build_cache_directory(cache_root) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    defer cache.destroy()
+    if parsed.offline && parsed.archive == "" {
+        let mut marker = cache.read_to_string(host_path_join(selector, target + ".json"), UPDATE_MAX_METADATA_BYTES) catch { "" }
+        if marker == "" { marker = cache.read_to_string("current.json", UPDATE_MAX_METADATA_BYTES) catch { "" } }
+        if marker != "" {
+            let marker_target = update_field(marker, "target")
+            let mut marker_channel = update_field(marker, "channel")
+            if marker_channel == "" { marker_channel = "release" }
+            let cached_version = update_field(marker, "version")
+            if marker_target == target && marker_channel == parsed.channel &&
+                (parsed.channel == "nightly" || update_selector_is_floating(selector) || cached_version == selector) {
+                let cached_path = update_field(marker, "path")
+                let digest = update_field(marker, "sha256")
+                let _written = out(update_render(parsed,
+                    if cached_version == "" { selector } else { cached_version }, target,
+                    if cached_path == "" { version_dir } else { cached_path }, digest))
+                return 0
+            }
+        }
+    }
+    let mut expected = parsed.sha256
+    let mut resolved_version = selector
+    let mut archive = parsed.archive
+    if !parsed.offline && archive == "" {
+        let metadata = update_download_metadata(parsed, selector) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+        expected = if expected == "" { metadata.1 } else { expected }; resolved_version = metadata.2
+        let temp = unsafe { keel_make_temp_dir("kova-update-") }
+        if temp == "" { let _written = err("kova update: cannot create download staging directory\n"); return 1 }
+        archive = host_path_join(temp, host_path_basename(metadata.0))
+        update_curl(metadata.0, archive) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    }
+    version_dir = host_path_join(host_path_join(cache_root, resolved_version), target)
+    cache.mkdir_all(host_path_join(resolved_version, target)) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    if archive == "" { let _written = err("kova update: --offline requires --archive FILE\n"); return 2 }
+    if expected == "" { let _written = err("kova update: an expected SHA-256 is required\n"); return 2 }
+    if starts_with(expected, "sha256:") { expected = str_slice(expected, 7, expected.len()) }
+    if !update_hex(expected) { let _written = err("kova update: invalid SHA-256 digest\n"); return 2 }
+    let actual = update_archive_hash(archive) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    if actual != expected { let _written = err("kova update: SHA-256 mismatch, expected " + expected + " got " + actual + "\n"); return 1 }
+    update_extract(archive, version_dir) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
+    cache.write_atomic(host_path_join(resolved_version, target + ".json"),
+        "{\"version\":\"" + update_json_escape(resolved_version) + "\",\"target\":\"" + update_json_escape(target) + "\",\"channel\":\"" + update_json_escape(parsed.channel) + "\",\"sha256\":\"" + update_json_escape(actual) + "\",\"path\":\"" + update_json_escape(version_dir) + "\"}\n") catch error {
+        let _written = err("kova update: cannot write toolchain marker: " + error + "\n"); return 1
+    }
+    cache.write_atomic("current.json", "{\"version\":\"" + update_json_escape(resolved_version) + "\",\"target\":\"" + update_json_escape(target) + "\",\"channel\":\"" + update_json_escape(parsed.channel) + "\",\"path\":\"" + update_json_escape(version_dir) + "\"}\n") catch error {
+        let _written = err("kova update: cannot write current marker: " + error + "\n"); return 1
+    }
+    let _written = out(update_render(parsed, resolved_version, target, version_dir, actual))
+    return 0
+}
