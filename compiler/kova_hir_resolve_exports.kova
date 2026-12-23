@@ -14,6 +14,8 @@ import stage1.abi_flags.{
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_NO_SANITIZE, CBPIR_FN_HOT, CBPIR_FN_COLD,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_NOINLINE, CBPIR_FN_INLINEHINT,
     CBPIR_FN_IS_PUB, CBPIR_FN_TLS_CELL,
+    CBPIR_FN_MULTIVERSION, CBPIR_FN_MV_X86_V2, CBPIR_FN_MV_X86_V3, CBPIR_FN_MV_X86_V4,
+    CBPIR_FN_MV_ARM64_NEON, CBPIR_FN_MV_ARM64_DOTPROD, CBPIR_FN_MV_ARM64_CRC32, CBPIR_FN_MV_ARM64_SVE,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -416,6 +418,85 @@ fn hir_is_compiler_owned_std_annotation(name: String) -> bool {
         str_eq(name, "model_invariant")
 }
 
+// Only a direct child of the file may own this annotation list.
+fn hir_mv_allowed(arena: AstArena, list: u32) -> bool {
+    let anns = arena.node(list)
+    let mut i: u32 = 0
+    while i < anns.data1 {
+        let ann = arena.node(arena.extra_at(anns.data0 + i))
+        let name = arena.str_at(ann.data0)
+        if str_eq(name, "export") || str_eq(name, "no_mangle") { return false }
+        i += 1
+    }
+    let root = arena.node(arena.root)
+    i = 0
+    while i < root.data2 {
+        let decl = arena.node(arena.extra_at(root.data1 + i))
+        if decl.kind == AST_FN_DECL && arena.extra_at(decl.data1) == list {
+            let name = arena.str_at(decl.data0)
+            return (decl.flags & AST_FLAG_EXTERN) == 0 && arena.extra_at(decl.data1 + 1) == AST_NONE &&
+                !str_eq(name, "main") && !str_eq(name, "keel_vthread_entry")
+        }
+        i += 1
+    }
+    return false
+}
+
+fn hir_mv_level(x86: bool, level: String) -> u32 {
+    if x86 {
+        if str_eq(level, "v2") || str_eq(level, "x86-64-v2") { return CBPIR_FN_MV_X86_V2 }
+        if str_eq(level, "v3") || str_eq(level, "x86-64-v3") { return CBPIR_FN_MV_X86_V3 }
+        if str_eq(level, "v4") || str_eq(level, "x86-64-v4") { return CBPIR_FN_MV_X86_V4 }
+    } else {
+        if str_eq(level, "neon") { return CBPIR_FN_MV_ARM64_NEON }
+        if str_eq(level, "dotprod") { return CBPIR_FN_MV_ARM64_DOTPROD }
+        if str_eq(level, "crc32") { return CBPIR_FN_MV_ARM64_CRC32 }
+        if str_eq(level, "sve") { return CBPIR_FN_MV_ARM64_SVE }
+    }
+    return 0
+}
+
+// The syntax parser separates tokens with spaces and re-quotes string literals.
+fn hir_mv_targets(raw: String) -> u32 {
+    let tokens = DomainVec[String].with_capacity(16)
+    defer tokens.destroy()
+    let mut pos: i64 = 0
+    while pos < str_len(raw) {
+        let start = pos
+        while pos < str_len(raw) && str_at(raw, pos) != 32 { pos += 1 }
+        tokens.push(str_slice(raw, start, pos))
+        pos += 1
+    }
+    let mut flags: u32 = 0
+    let mut i: i64 = 0
+    while i < tokens.len() {
+        let x86 = str_eq(tokens.index_get(i), "x86_64")
+        if !x86 && !str_eq(tokens.index_get(i), "aarch64") { return 0 }
+        if i + 4 >= tokens.len() || !str_eq(tokens.index_get(i + 1), "=") ||
+            !str_eq(tokens.index_get(i + 2), "[") { return 0 }
+        i += 3
+        while i < tokens.len() {
+            let t = tokens.index_get(i)
+            let n = str_len(t)
+            if n < 3 || str_at(t, 0) != 34 || str_at(t, n - 1) != 34 { return 0 }
+            let bit = hir_mv_level(x86, str_slice(t, 1, n - 1))
+            if bit == 0 { return 0 }
+            flags = flags | bit
+            i += 1
+            if i >= tokens.len() { return 0 }
+            if str_eq(tokens.index_get(i), "]") { break }
+            if !str_eq(tokens.index_get(i), ",") { return 0 }
+            i += 1
+            if i < tokens.len() && str_eq(tokens.index_get(i), "]") { break }
+        }
+        if i >= tokens.len() { return 0 }
+        i += 1
+        if i < tokens.len() && !str_eq(tokens.index_get(i), ",") { return 0 }
+        i += 1
+    }
+    return flags
+}
+
 pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann_list: u32, hir: TypedHir) -> ParsedAnnInfo {
     let mut info = ParsedAnnInfo.new()
     if ann_list == AST_NONE { return info }
@@ -645,6 +726,16 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                 }
                 if !set_mode {
                     info.cbpir_fn_flags = info.cbpir_fn_flags | CBPIR_FN_INLINEHINT
+                }
+            } else if str_eq(name, "multiversion") {
+                let mut targets = CBPIR_FN_MV_X86_V2 | CBPIR_FN_MV_X86_V3 | CBPIR_FN_MV_ARM64_NEON | CBPIR_FN_MV_ARM64_DOTPROD
+                if has_args { targets = hir_mv_targets(arena.str_at(ann.data3)) }
+                if !hir_mv_allowed(arena, ann_list) {
+                    hir.diags.error("E0815", ann.span, "@multiversion requires a non-generic top-level function without extern, export, no_mangle or entry-point linkage")
+                } else if targets == 0 {
+                    hir.diags.error("E0815", ann.span, "expected nonempty lists of supported string levels for x86_64 or aarch64")
+                } else {
+                    info.cbpir_fn_flags = info.cbpir_fn_flags | CBPIR_FN_MULTIVERSION | targets
                 }
             } else if str_eq(name, "hot") {
                 info.cbpir_fn_flags = info.cbpir_fn_flags | CBPIR_FN_HOT

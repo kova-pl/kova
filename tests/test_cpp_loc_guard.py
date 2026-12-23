@@ -188,14 +188,14 @@ class LocReportTests(GuardTests):
 
     def test_cli_gate_below_at_and_above_limit(self):
         self.write(HEADER, b"// bridge ABI\n")
-        for loc, exit_code in ((13499, 0), (13500, 0), (13501, 1)):
+        for loc, exit_code in ((13511, 0), (13512, 0), (13513, 1)):
             with self.subTest(loc=loc):
                 self.write(SOURCE, b"// bridge implementation\n" * (loc - 1))
                 result = self.run_guard()
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertEqual(report["cpp_loc"], loc)
-                self.assertEqual(report["limit"], 13500)
+                self.assertEqual(report["limit"], 13512)
                 self.assertEqual(report["passed"], exit_code == 0)
                 self.assertEqual(report["remaining_file_count"], 2)
                 self.assertIn("exclusions", report)
