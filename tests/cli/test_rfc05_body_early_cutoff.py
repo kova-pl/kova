@@ -83,7 +83,10 @@ class Rfc05BodyEarlyCutoffTest(unittest.TestCase):
             clean_rc, clean_out, clean_report = self.build_variant(BASE.format(decls=after), clean)
             self.assertEqual((incremental_rc, incremental_out), (clean_rc, clean_out))
             self.assertEqual(incremental_report.get("rechecked_fns"), 1)
-            self.assertGreaterEqual(incremental_report.get("cgu_hits", 0), clean_report.get("cgu_hits", 0))
+            self.assertGreaterEqual(
+                incremental_report.get("cgu_hits", 0),
+                incremental_report.get("cgu_total", 0) - 1,
+            )
 
     def test_signature_layout_and_abi_edits_match_clean_builds(self):
         for name, (before, after) in CASES.items():
