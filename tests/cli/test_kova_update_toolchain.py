@@ -210,6 +210,50 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((root / "cache" / "v0.5.0" / "test-target" / "toolchain" / "bin" / "kova").is_file())
 
+    def test_ghcr_rejects_missing_target_layer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "mod.kova").write_text('Mod {name: "app", version: "0.1.0"}\n', encoding="utf-8")
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):  # noqa: N802
+                    if self.path.endswith("/manifests/v0.5.0"):
+                        body = json.dumps({
+                            "layers": [{"digest": "sha256:" + "2" * 64, "title": "linux-arm64"}],
+                        }).encode()
+                    else:
+                        self.send_error(404)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    return
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                result = run_update(
+                    project,
+                    root / "cache",
+                    "--source",
+                    "ghcr",
+                    "--base-url",
+                    f"http://127.0.0.1:{server.server_port}",
+                    "--version",
+                    "v0.5.0",
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("target layer not found", result.stderr)
+
     def test_json_output_escapes_target(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

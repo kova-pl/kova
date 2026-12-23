@@ -187,20 +187,18 @@ fn update_array_value(text: String, key: String, target: String, field: String) 
     let key_pos = find_byte_offset(text, key, 0) ?? { return "" }
     let array_start = find_byte_offset(text, "[", key_pos + key.len()) ?? { return "" }
     let mut cursor = array_start + 1
-    let mut fallback = ""
     while cursor < text.len() {
         let object_start = find_byte_offset(text, "{", cursor) ?? { break }
         let object_end = find_byte_offset(text, "}", object_start + 1) ?? { break }
         let object = str_slice(text, object_start, object_end + 1)
         let value = update_field(object, field)
         if value != "" {
-            if fallback == "" { fallback = value }
             if target == "" || (find_byte_offset(object, target, 0) ?? { -1 }) >= 0 { return value }
         }
         cursor = object_end + 1
         if byte_at(text, cursor) == 93 { break }
     }
-    return fallback
+    return ""
 }
 
 fn update_asset_metadata(text: String, target: String) -> Result[(String, String), String] {
@@ -254,10 +252,11 @@ fn update_download_metadata(options: UpdateOptions, selector: String) -> Result[
             else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/manifests/" + selector }
         let manifest = update_curl_text(manifest_url, "application/vnd.oci.image.manifest.v1+json")?
         let digest = update_array_value(manifest, "layers", update_target(options), "digest")
-        if digest == "" { return Err("GHCR manifest has no sha256 layer digest") }
-        let blob = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + digest }
-            else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + digest }
-        return Ok((blob, if options.sha256 == "" { digest } else { options.sha256 }, selector))
+        if digest == "" { return Err("GHCR manifest target layer not found") }
+        let normalized_digest = if starts_with(digest, "sha256:") { str_slice(digest, 7, digest.len()) } else { digest }
+        let blob = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
+            else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
+        return Ok((blob, if options.sha256 == "" { normalized_digest } else { options.sha256 }, selector))
     }
     let metadata = update_curl_text(update_release_url(options, selector), "application/vnd.github+json")?
     let asset = update_asset_metadata(metadata, update_target(options))?
