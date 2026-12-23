@@ -129,7 +129,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
-    wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
+    wasm_layered: bool, wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
     env: BackendEnvOptions,
 }
 
@@ -485,7 +485,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
         backend_opts.split_dwarf_output = out_obj_path + ".dwo"
     }
-    let pic = !str_starts_with(cfg.target_triple, "wasm") || cfg.shared || cfg.freestanding_archive == "layered"
+    let pic = !str_starts_with(cfg.target_triple, "wasm") || cfg.wasm_layered || cfg.freestanding_archive == "layered"
     let cgu = lil_cgu_open(backend_opts, pic, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
@@ -2598,21 +2598,23 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
     let output_early = qbuild_resolved_output(plan, if plan.output_specified { driver_output_path(plan) } else { "" })
     let is_wasm_target = str_starts_with(target_triple, "wasm")
+    let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
+    let wasm_layered = is_wasm_target && chunks == "layered"
     let wasm_debug = is_wasm_target && driver_has_option(plan, "--wasm-debug")
     let archive = driver_option(plan, "--freestanding-archive") ?? { "" }
     let bridge = driver_option(plan, "--wasm-bridge") ?? { unsafe { keel_env_get("KOVA_WASM_BRIDGE") } }
     let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
-    let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
+    let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if wasm_layered { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
         "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         pgo_key +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
-        (if is_wasm_target { "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
+        (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
         pgo_use: pgo_use,
-        wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
+        wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
