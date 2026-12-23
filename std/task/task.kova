@@ -442,6 +442,7 @@ impl TaskScope {
 
 impl Drop for TaskScope {
     fn drop(move self) -> void {
+        if self.handle == 0 { return }
         assert_msg(!self.guarded, "structured task scope owns destruction")
         unsafe { keel_vthread_scope_destroy(self.handle) }
     }
@@ -879,7 +880,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
         __free_state(guard)
         return Err(SpawnErr.Other)
     }
-    let children = TaskScope { handle: handle, guarded: true }
+    let mut children = TaskScope { handle: handle, guarded: true }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
             previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
@@ -891,6 +892,10 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     let result = body(children)
     // The registered node handles runtime unwind while the body is active.
     unsafe { keel_cleanup_pop(guard) }
+    // Native destruction takes ownership of the handle. Disarm the local
+    // unique value before its automatic Drop runs at function exit.
+    children.handle = 0
+    children.guarded = false
     drain_and_destroy_scope(guard)
     return Ok(move result)
 }
