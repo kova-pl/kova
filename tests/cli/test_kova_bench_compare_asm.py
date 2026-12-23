@@ -242,6 +242,30 @@ fn main() -> i64 {{
                 self.assertIn("--compare and --out cannot point to the same file", result.stderr)
                 self.assertEqual(base.read_text(), original)
 
+    @unittest.skipUnless(os.name == "posix", "requires symbolic links and ln")
+    def test_compare_rechecks_output_after_benchmark(self):
+        base = self.root / "base.json"
+        original = json.dumps({"benchmarks": [{"name": self.pkg.name, "median_ns": 1}]})
+        base.write_text(original)
+        output = self.root / "output.json"
+        self.main.write_text(f"""package workload
+import std.process.{{Cmd}}
+fn main() -> i64 {{
+    let cmd = Cmd.new("ln") catch {{ return 1 }}
+    let result = cmd.arg("-s").arg({json.dumps(str(base))}).arg({json.dumps(str(output))}).output() catch {{ return 1 }}
+    defer result.drop()
+    return if result.success() {{ 0 }} else {{ 1 }}
+}}
+""")
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0", "--compare", base, "--out", output],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("--compare and --out cannot point to the same file", result.stderr)
+        self.assertTrue(output.samefile(base))
+        self.assertEqual(base.read_text(), original)
+
     def test_compare_rejects_duplicate_baseline_names_in_both_orders(self):
         base = self.root / "base.json"
         for medians in ((1, 10**12), (10**12, 1)):
