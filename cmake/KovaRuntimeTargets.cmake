@@ -140,7 +140,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
-                SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+                SOURCES runtime/native/rt_wasip2.c runtime/core/cpu_features.c
+                        ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
                         runtime/native/rt_compress_native.c ${_keel_http_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
                               runtime/native/rt_compress_native.h ${_keel_http_headers})
@@ -151,6 +152,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(compat_objects "")
         foreach(pack IN ITEMS micro collections bytes err json debug task)
             set(sources ${_keel_wasm_${pack}_sources})
+            if(pack STREQUAL "micro")
+                list(APPEND sources runtime/core/cpu_features.c)
+            endif()
             set(pack_pic_flags ${pic_flags})
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 get_filename_component(pure_stem "${_kova_pure_${pack}}" NAME_WE)
