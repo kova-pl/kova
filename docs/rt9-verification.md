@@ -22,7 +22,7 @@ zero C++ LOC added.
 ## Verification
 
 The isolated macOS arm64 Debug build used LLVM and LLD 23.1.6.
-`KEEL_SOURCE_ROOT` was set for the out-of-tree CTest run.
+`KOVA_SOURCE_ROOT` was set for the out-of-tree CTest run.
 
 | CTest | Result |
 | --- | --- |

@@ -72,7 +72,7 @@ def preview_events(port):
             + b"Accept: text/event-stream\r\nConnection: close\r\n\r\n")
         response = sock.makefile("rb")
         require(response.readline().startswith(b"HTTP/1.1 200 "),
-                "could not subscribe to Keel preview SSE")
+                "could not subscribe to Kova preview SSE")
         headers = {}
         while True:
             line = response.readline()
@@ -96,7 +96,7 @@ def view_data(package, edit=0):
     return {"text": f"bench-p{package:03}{suffix}", "padding": package + 1 + edit}
 
 
-def keel_source(package, edit=0, imports=""):
+def kova_source(package, edit=0, imports=""):
     data = view_data(package, edit)
     return (
         f"package p{package:03}\nimport x.ui\n{imports}"
@@ -114,12 +114,12 @@ def node_source(package, edit=0):
 def make_workspace(workspace, packages, engine):
     source = workspace / "src"
     source.mkdir(parents=True)
-    if engine == "keel":
+    if engine == "kova":
         (workspace / "mod.kova").write_text('Mod {name: "p000", version: "0.1.0"}\n')
         imports = "".join(f"import p{i:03}.{{card_{i:03}}}\n" for i in range(1, packages))
-        (source / "main.kova").write_text(keel_source(0, imports=imports) + "fn main() -> i64 { return 0 }\n")
+        (source / "main.kova").write_text(kova_source(0, imports=imports) + "fn main() -> i64 { return 0 }\n")
         for i in range(1, packages):
-            (source / f"p{i:03}.kova").write_text(keel_source(i))
+            (source / f"p{i:03}.kova").write_text(kova_source(i))
     else:
         imports = "".join(f'import {{card{i:03}}} from "./p{i:03}.mjs"\n' for i in range(packages))
         exports = "export const views = [" + ", ".join(f"card{i:03}" for i in range(packages)) + "]\n"
@@ -160,7 +160,7 @@ def agent(args, work, env):
             diagnostic = stderr.read().decode(errors="replace").strip()
             raise ValueError(f"{args[0]} refresh: {exc}" + (f"\n{diagnostic}" if diagnostic else "")) from exc
         finally:
-            # The dispatcher starts keel-ui as a child. Close the whole group
+            # The dispatcher starts kova-ui as a child. Close the whole group
             # so descendants release the event pipe before the reader is joined.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -228,10 +228,10 @@ def kview_payload(wire):
     return {"text": text, "padding": padding[0][1]}
 
 
-def verify_keel_event(response, sock, port, event, edit):
+def verify_kova_event(response, sock, port, event, edit):
     require(event.get("event") == "fast_refresh_path0" and event.get("path") == "path0"
             and event.get("generation") == edit and event.get("last_good_generation") == edit,
-            f"expected Keel Path 0 generation {edit}, received {event}")
+            f"expected Kova Path 0 generation {edit}, received {event}")
     deadline = time.monotonic() + TIMEOUT
     frame = read_sse_frame(response, sock, deadline, require_event=True)
     require(frame.get(b"id") == str(edit).encode()
@@ -241,11 +241,11 @@ def verify_keel_event(response, sock, port, event, edit):
     record = json.loads(frame[b"data"])
     ids = record.get("dirty_views", [])
     require(record.get("generation") == edit and record.get("kview_url") == "/patch.kview"
-            and len(ids) == 1 and ids[0].isdigit(), "expected one dirty view in the latest Keel patch")
+            and len(ids) == 1 and ids[0].isdigit(), "expected one dirty view in the latest Kova patch")
     remaining = deadline - time.monotonic()
-    require(remaining > 0, "timed out waiting for Keel patch")
+    require(remaining > 0, "timed out waiting for Kova patch")
     generation, wire = request(port, f"/patch.kview?view_id={ids[0]}", timeout=remaining)
-    require(generation == str(edit), "Keel patch has the wrong HTTP generation")
+    require(generation == str(edit), "Kova patch has the wrong HTTP generation")
     received = time.perf_counter_ns()
     return kview_payload(wire), received
 
@@ -302,25 +302,27 @@ def run_refresh(kova, node, work, env, rounds, warmup, smoke):
     for packages in package_counts:
         root = work / f"refresh-{packages}"
         root.mkdir()
-        keel_workspace = root / "keel"
+        kova_workspace = root / "kova"
         node_workspace = root / "node"
-        keel_src = make_workspace(keel_workspace, packages, "keel")
+        kova_src = make_workspace(kova_workspace, packages, "kova")
         node_src = make_workspace(node_workspace, packages, "node")
-        with agent([kova, "ui", "dev", keel_workspace, "--port", "0", "--agent-stream"], root, env) as next_message:
+        with agent([kova, "ui", "dev", kova_workspace, "--port", "0", "--agent-stream"], root, env) as next_message:
             _, ready = next_message()
             require(ready.get("event") == "dev_ready" and ready.get("generation") == 0,
-                    f"Keel dev failed to start: {ready}")
+                    f"Kova dev failed to start: {ready}")
             port = ready["port"]
             generation, css = request(port, "/app.css")
             require(generation == "0" and sorted(map(int, re.findall(rb"\{padding:(\d+)px\}", css)))
-                    == list(range(1, packages + 1)), "Keel did not load all workspace packages")
+                    == list(range(1, packages + 1)), "Kova did not load all workspace packages")
             with preview_events(port) as (sse_socket, response):
                 initial = read_sse_frame(response, sse_socket, time.monotonic() + TIMEOUT)
                 require(b"event" not in initial and b"data" not in initial,
                         "unexpected initial preview SSE event")
-                verify = lambda event, edit: verify_keel_event(response, sse_socket, port, event, edit)
-                keel, keel_hashes = saves(next_message, keel_src / f"p{packages - 1:03}.kova",
-                                         keel_source, verify, packages, rounds, warmup, iterations)
+                verify = lambda event, edit: verify_kova_event(response, sse_socket, port, event, edit)
+                kova_runs, kova_hashes = saves(
+                    next_message, kova_src / f"p{packages - 1:03}.kova",
+                    kova_source, verify, packages, rounds, warmup, iterations,
+                )
 
         bundle = root / "patch.mjs"
         with agent([node, os.path.join(HERE, "node_hmr_baseline.mjs"), node_src / "main.mjs", bundle],
@@ -339,8 +341,8 @@ def run_refresh(kova, node, work, env, rounds, warmup, smoke):
 
             baseline, baseline_hashes = saves(next_message, node_src / f"p{packages - 1:03}.mjs",
                                               node_source, verify_node, packages, rounds, warmup, iterations)
-        require(keel_hashes == baseline_hashes, "Keel and Node patch payloads differ")
+        require(kova_hashes == baseline_hashes, "Kova and Node patch payloads differ")
         results[str(packages)] = {
-            "keel_path0": keel, "node_rebundle": baseline, "patch_payload_sha256": keel_hashes,
+            "kova_path0": kova_runs, "node_rebundle": baseline, "patch_payload_sha256": kova_hashes,
         }
     return results

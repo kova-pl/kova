@@ -5,8 +5,11 @@ package rt.core.test_domain
 import rt.core.allocation.{
     KOVA_TRACK_CAP, KOVA_TRACK_DROPPED, KOVA_TRACK_HEAP, KOVA_TRACK_MISSING, KOVA_TRACK_START_TIME,
     kova_core_lock, kova_core_unlock, kova_track_category, kova_track_disable, kova_track_domain_release,
+    kova_track_domain_storage,
+    kova_track_shared_domain_storage,
     kova_track_enable, kova_track_flags, kova_track_has_live, kova_track_heap_resize, kova_track_lock,
-    kova_track_read, kova_track_record_in_domain, kova_track_slot, kova_track_start, kova_track_storage,
+    kova_track_read, kova_track_record_in_domain, kova_track_reset_domain, kova_track_slot,
+    kova_track_start, kova_track_start_domain, kova_track_storage,
     kova_track_unlock, kova_track_write,
 }
 import rt.core.replay.{kova_replay_rng_state, kova_replay_rng_value}
@@ -27,6 +30,7 @@ extern "C" fn kova_core_empty_cstr() -> i64
 extern "C" fn kova_core_open_test_evidence() -> i64
 extern "C" fn kova_core_finish_test_evidence(stream: i64, report: i64)
 extern "C" fn kova_core_test_alloc_gate() -> i64
+extern "C" fn kova_core_release_track_storage_for_domain(domain: i64)
 extern "C" fn kova_core_scheduler_active(scheduler: i64) -> usize
 extern "C" fn kova_core_scheduler_stacks(scheduler: i64) -> usize
 extern "C" fn kova_core_system_alloc(layout: KovaLayout, error: i64) -> i64
@@ -121,7 +125,7 @@ fn kova_test_alloc(td: i64, layout: KovaLayout, error: i64) -> i64 {
     let ptr = unsafe { kova_core_system_alloc(layout, error) }
     if ptr != 0 {
         kova_test_adjust(td, 1, 0, layout.size)
-        let storage = kova_track_storage()
+        let storage = kova_track_domain_storage(td + KOVA_TEST_DOMAIN)
         if (kova_track_flags(storage) & KOVA_TRACK_HEAP) != 0 {
             kova_track_record_in_domain(storage, td + KOVA_TEST_DOMAIN, builtin.bitcast[u64](ptr), KOVA_TRACK_HEAP, layout.size)
         }
@@ -133,7 +137,7 @@ fn kova_test_alloc(td: i64, layout: KovaLayout, error: i64) -> i64 {
 fn kova_test_resize(td: i64, ptr: i64, old_size: usize, align: usize, new_size: usize) -> bool {
     if !unsafe { kova_core_system_resize(ptr, old_size, align, new_size) } { return false }
     kova_test_adjust(td, 0, old_size, new_size)
-    let storage = kova_track_storage()
+    let storage = kova_track_domain_storage(td + KOVA_TEST_DOMAIN)
     if kova_track_has_live(storage) {
         let id = builtin.bitcast[u64](ptr)
         kova_track_lock(storage)
@@ -159,7 +163,7 @@ fn kova_test_realloc(td: i64, ptr: i64, old_size: usize, align: usize, new_size:
         return 0
     }
     if ptr == 0 { return kova_test_alloc(td, KovaLayout { size: new_size, align: align }, error) }
-    let storage = kova_track_storage()
+    let storage = kova_track_domain_storage(td + KOVA_TEST_DOMAIN)
     let tracking = kova_track_has_live(storage)
     if tracking { kova_track_lock(storage) }
     let replacement = unsafe { kova_core_system_realloc(ptr, old_size, align, new_size, error) }
@@ -280,8 +284,10 @@ fn kova_test_audit_json(td: i64, output: i64, capacity: usize) -> usize {
     let build_id = kova_report_build_id()
     let has_build = kova_report_has_build_id(build_id)
     let metrics = kova_test_metrics(td)
-    let storage = kova_track_storage()
     let domain = td + KOVA_TEST_DOMAIN
+    let shared_storage = kova_track_shared_domain_storage(domain)
+    let storage = if kova_track_has_live(shared_storage) { shared_storage }
+        else { kova_track_domain_storage(domain) }
     kova_track_lock(storage)
     let mut attributed = 0
     let mut attributed_heap: usize = 0
@@ -379,6 +385,8 @@ fn kova_std_test_create(seed: u64) -> i64 {
     if frame != 0 {
         kova_track_write[i64](td + KOVA_TEST_PREV_DOMAIN, kova_track_read[i64](frame + KOVA_FRAME_DOMAIN))
         kova_track_write[i64](frame + KOVA_FRAME_DOMAIN, td + KOVA_TEST_DOMAIN)
+        kova_track_start_domain(td + KOVA_TEST_DOMAIN)
+        kova_track_reset_domain(td + KOVA_TEST_DOMAIN)
     }
     return td
 }
@@ -410,6 +418,7 @@ fn kova_std_test_destroy(td: i64) {
     if frame != 0 && kova_track_read[i64](frame + KOVA_FRAME_DOMAIN) == domain {
         kova_track_write[i64](frame + KOVA_FRAME_DOMAIN, kova_track_read[i64](td + KOVA_TEST_PREV_DOMAIN))
     }
+    unsafe { kova_core_release_track_storage_for_domain(domain) }
     unsafe { free(td) }
 }
 

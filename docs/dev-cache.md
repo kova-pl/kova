@@ -20,10 +20,11 @@ layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK l
 | `runtime` | `runtime/native/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
 
 The compiler shares its frontend, artifact and CGU CAS across worktrees.
-It uses the first non-empty variable in this order: `KOVA_CACHE_DIR`,
-`KEEL_CACHE_DIR`, `KEEL_GLOBAL_CACHE_DIR`. Direct compiler invocations
-default to `~/.cache/kova`. The development build script supplies its CAS
-directory through `KEEL_GLOBAL_CACHE_DIR` and enables `KEEL_CGU_CACHE=1`.
+Set `KOVA_CACHE_DIR` to select the cache root. When it is unset or empty,
+the compiler checks the legacy variables `KEEL_CACHE_DIR` and
+`KEEL_GLOBAL_CACHE_DIR` in that order, then defaults to `~/.cache/kova`.
+The development wrapper still supplies `KEEL_GLOBAL_CACHE_DIR` and
+enables `KEEL_CGU_CACHE=1`.
 
 Layer slots live under `~/.cache/kova/dev-cache` by default:
 
@@ -88,7 +89,7 @@ recompile the remaining C sources.
   configured environment variables resolve to different directories.
 - `KOVA_CACHE_TRACE=1` writes `[cache-trace]` JSON records to stderr for
   frontend, bmeta and CGU lookups. Records include the cache root, key,
-  counts and an available miss hint. `KEEL_CACHE_TRACE=1` is also supported.
+  counts and an available miss hint.
 - `--cache-dir` selects a one-off cache location.
 - `--offline` refuses to download Stage-0 and fails cleanly when it is absent.
 - `--cold-seed` ignores the compiler cache and rebuilds Stage-1 from the

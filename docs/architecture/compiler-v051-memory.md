@@ -40,8 +40,8 @@ python3 tests/lsp/test_snapshot_lifecycle.py build/kova --versions 250
 ```sh
 d=$(mktemp -d "$PWD/build/lsp-closed.XXXXXXXX")
 python3 tests/stage_stage1_test_harness.py --checkout-imports "$d/stage" tests/lsp/closed_aliases.kova
-KEEL_INSTALLED_ROOT="$PWD" KEEL_SOURCE_ROOT="$PWD" KEEL_STD_DIR="$PWD/std" KOVA_STD_DIR="$PWD/std" \
-  KEEL_CGU_JOBS=1 KEEL_CGU_COUNT=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+KOVA_INSTALLED_ROOT="$PWD" KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" \
+  KOVA_CGU_JOBS=1 KOVA_CGU_COUNT=1 KOVA_CGU_CACHE=0 KOVA_FRONTEND_CACHE=0 \
   build/kova build "$d/stage/compiler/closed_aliases.kova" --self-link --opt=0 -o "$d/case"
 "$d/case"
 ```
@@ -74,10 +74,10 @@ fn main() {
 
 ## M11.5 原生 Arena 与迁移计量
 
-普通程序和编译器使用同一套运行时计数器。以下命令将报告写到本地文件。每次运行使用独立路径，避免父子进程互相覆盖。优化构建需要在链接时用 `KEEL_BENCH_BUILD=1` 选择完整原生运行库。紧凑运行库与最小 Wasm 运行库都不自动导出此报告。
+普通程序和编译器使用同一套运行时计数器。以下命令将报告写到本地文件。每次运行使用独立路径，避免父子进程互相覆盖。优化构建需要在链接时用 `KOVA_BENCH_BUILD=1` 选择完整原生运行库。紧凑运行库与最小 Wasm 运行库都不自动导出此报告。
 
 ```sh
-KEEL_BENCH_BUILD=1 build/kova build program.kova --opt=2 -o ./program
+KOVA_BENCH_BUILD=1 build/kova build program.kova --opt=2 -o ./program
 KEEL_BENCH_COUNTERS_OUT="$PWD/program.json" ./program
 KEEL_BENCH_COUNTERS_OUT="$PWD/lint.json" build/kova lint program.kova --format=json
 KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_arena_retirements.py

@@ -1,5 +1,6 @@
 //! Pass 3 orchestrator for `kova_hir`: statement/block checking, C2 SCC
 //! `BODY_EFFECT_SUSPEND` propagation + call-chain diagnostics, and `hir_run_check_pass`.
+// verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
 import runtime_abi
@@ -333,15 +334,38 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
             loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
             if (init_row.flags & HIR_EFLAG_TLS_ADDR) != 0 { loc.is_tls_ref = true }
-            if (init_row.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
-                let root_id = if init_row.kind == HIR_EXPR_FIELD_OP {
+            let mut is_loan_init = (init_row.flags & HIR_EFLAG_BORROW_LOAN) != 0
+            if !is_loan_init && init_row.kind == HIR_EXPR_METHOD_CALL && init_row.data1 != HIR_NONE && init_row.data2 > 0 && init_ty != HIR_NONE {
+                let init_tk = hir.pool.type_row(init_ty).kind
+                if (init_tk == HIR_TY_SLICE || init_tk == HIR_TY_SLICE_MUT) &&
+                   (init_row.flags & HIR_EFLAG_BUILTIN) == 0 && (init_row.flags & HIR_EFLAG_TRAIT_METHOD) == 0 &&
+                   init_row.data0 != HIR_NONE && hir_i64(init_row.data0) < hir.funcs.len() {
+                    let mname = hir.pool.sym_text(hir.funcs.index_get(hir_i64(init_row.data0)).name_sym)
+                    if str_eq(mname, "as_slice") || str_eq(mname, "as_mut_slice") || str_eq(mname, "as_bytes") || str_starts_with(mname, "as_slice$m$") || str_starts_with(mname, "as_mut_slice$m$") || str_starts_with(mname, "as_bytes$m$") {
+                        is_loan_init = true
+                    }
+                }
+            }
+            if is_loan_init {
+                let mut cur_root = if init_row.kind == HIR_EXPR_FIELD_OP {
                     init_row.data1
                 } else if (init_row.kind == HIR_EXPR_CALL || init_row.kind == HIR_EXPR_METHOD_CALL) && init_row.data1 != HIR_NONE {
                     hir.extra_u32.index_get(hir_i64(init_row.data1))
                 } else { HIR_NONE }
-                if root_id != HIR_NONE {
-                    let root_e = hir.exprs.index_get(hir_i64(root_id))
-                    if root_e.kind == HIR_EXPR_LOCAL { loc.loan_owner_local = root_e.data0 }
+                let mut depth: i64 = 0
+                while cur_root != HIR_NONE && hir_i64(cur_root) < hir.exprs.len() && depth < 16 {
+                    let re = hir.exprs.index_get(hir_i64(cur_root))
+                    if re.kind == HIR_EXPR_LOCAL {
+                        loc.loan_owner_local = re.data0
+                        break
+                    } else if re.kind == HIR_EXPR_FIELD || re.kind == HIR_EXPR_INDEX {
+                        cur_root = re.data0
+                    } else if re.kind == HIR_EXPR_UNARY && hir_i64(re.data0) == TOK_STAR {
+                        cur_root = re.data1
+                    } else {
+                        break
+                    }
+                    depth += 1
                 }
             } else if init_row.kind == HIR_EXPR_LOCAL {
                 let src_loc = hir.locals.index_get(hir_i64(init_row.data0))
@@ -1742,6 +1766,7 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
     fs.index_set(hir_i64(fid), f)
     let mut bs = hir.bodies
     bs.index_set(hir_i64(f.body_id), body)
+    hir_check_pending_ctors(hir, done)
     done.destroy()
     return root
 }
@@ -1873,6 +1898,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         }
         let mut fs = hir.funcs
         fs.index_set(hir_i64(pb.fn_def_id), f_upd)
+        hir_check_pending_ctors(hir, st_done)
         st_done.destroy()
         pi += 1
     }

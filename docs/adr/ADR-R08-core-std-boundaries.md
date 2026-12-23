@@ -1,5 +1,7 @@
 # ADR-R08: Core Std Admission, Public Dependency Contract, and Ecosystem Extraction
 
+> The R08 inventory uses Kova names. Search for `keel_*` when checking the original native bindings.
+
 - **Status**: Accepted for R08; extraction execution deferred to R09 and R10
 - **Task**: `KOV-1055` (`P-KOV-117 R08`)
 - **Baseline**: `origin/main` at `ad43a1fa` (2026-12-08)
@@ -52,17 +54,17 @@ signature slice directly from the installed or build index.
 The baseline was re-derived from the checkout, not copied from the exploratory
 audit note. The inventory is exact for this commit:
 
-| Surface | Top-level packages | Keel files | Keel LOC |
+| Surface | Top-level packages | Kova files | Kova LOC |
 | :--- | ---: | ---: | ---: |
 | `std/` | 54 | 224 | 82,993 |
 | `x/` | 2 | 2 | 5,352 |
 | **`std/` + `x/`** | **56** | **226** | **88,345** |
 
 The 54 `std/` packages comprise 53 directories plus the legacy root module
-`std/std_test.kova`. Non-Keel assets under `std/` are not part of the Keel
+`std/std_test.kova`. Non-Kova assets under `std/` are not part of the Kova
 package graph: 20 README/contract/attribute files, two Unicode generator
-(36 non-Keel files total). `x/` contains exactly `x.toml` and `x.yaml`, one
-Keel file each.
+(36 non-Kova files total). `x/` contains exactly `x.toml` and `x.yaml`, one
+Kova file each.
 
 ### Compiler closure
 
@@ -84,7 +86,7 @@ snapshot codec, one `std.net` file for the persistent test host, and one
 
 ### Runtime boundary
 
-The runtime root is `rt/` (or `runtime/` in a future layout). It has 55 Keel
+The runtime root is `rt/` (or `runtime/` in a future layout). It has 55 Kova
 files and **zero** direct or transitive `std.*` / `x.*` imports. The auditor
 checks this independently of std classification, so a future runtime import
 cannot be masked by adding a manifest entry.
@@ -166,11 +168,11 @@ is in the 21-package transitive closure.
 
 ### Cost summary
 
-Core is 32 top-level packages and 113 Keel files. R09 is 8 packages and 24
+Core is 32 top-level packages and 113 Kova files. R09 is 8 packages and 24
 files (22 under `std/`, 2 under `x/`). R10 is 11 packages and 70 files.
 Optional SDK is 5 packages and 19 files (including the root `std_test.kova`;
-packages and 226 Keel files, exactly matching the live tree. The migration
-target is to remove 24 packages and 113 Keel files from the bootstrap-bound
+packages and 226 Kova files, exactly matching the live tree. The migration
+target is to remove 24 packages and 113 Kova files from the bootstrap-bound
 core surface while retaining compiler-required leaves.
 
 ## Structural Blockers and Resolution Plan
@@ -220,11 +222,11 @@ Extern-binding audit for extraction candidates:
 | Package | Files with extern `"C"` | Declarations | Required action before extraction |
 | :--- | ---: | ---: | :--- |
 | `std.cache` | 3 | 12 | Replace `OpaqueHandle` with a public typed handle in `std.mem`/`std.io`; keep only public runtime ABI calls. |
-| `std.http` | 1 | 32 | Replace `server.kova` opaque handle and the implicit `wire.kova` use with a public socket/shutdown capability. Audit the 32 `keel_http_*` calls against `include/keel/runtime/`. |
+| `std.http` | 1 | 32 | Replace `server.kova` opaque handle and the implicit `wire.kova` use with a public socket/shutdown capability. Audit the 32 `kova_http_*` calls against `runtime/abi/include/keel/runtime/`. |
 | `std.sql` | 2 | 37 | Audit OS mutex/condition and file I/O declarations; do not let platform syscalls leak through a private namespace. |
-| `std.schema` | 1 | 1 | Replace `keel_buf_take_text_value` with a public core buffer API or a pure-Kova implementation. |
+| `std.schema` | 1 | 1 | Replace `kova_buf_take_text_value` with a public core buffer API or a pure-Kova implementation. |
 | `std.cli` | 2 | 3 | Audit `getenv`/`strlen`/`read` platform bindings; move them behind `std.os`/`std.io`. |
-| `std.mcp` | 1 | 4 | Audit `keel_rt_host_*` stdio/host declarations and route through public runtime ABI. |
+| `std.mcp` | 1 | 4 | Audit `kova_rt_host_*` stdio/host declarations and route through public runtime ABI. |
 | `std.url` | 1 | 3 | Replace private string/buffer calls with public core helpers. |
 | `std.semver` | 2 | 7 | Replace private string/buffer calls with public core helpers. |
 
@@ -352,7 +354,7 @@ the same PR without weakening the gate.
 ## Acceptance and Verification
 
 - `python3 scripts/audit_std_core_boundaries.py --json` exits 0 on the live
-  tree and reports 56 packages, 224 `std` Keel files, 2 `x` Keel files, the
+  tree and reports 56 packages, 224 `std` Kova files, 2 `x` Kova files, the
   populated runtime/compiler roots (currently `rt`/`stage1`), and exactly the
   two recorded SCCs.
 - `python3 -m unittest tests/tooling/test_std_core_boundaries.py -v` covers the

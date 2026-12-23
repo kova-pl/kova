@@ -1,6 +1,6 @@
 //! C1 closures, C2 effect helpers, C3 `Field[Root, Leaf]` projection & method
 //! checking, pattern checking, and `FnCheckState` for `kova_hir` Pass 3.
-// verify_cmd: cmake -S . -B /tmp/kova-verify -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/kova-verify --target kova && /tmp/kova-verify/kova build benchmarks/b8_c10k_io/keel/server.kova --libc=gnu -o /tmp/kova-verify-b8
+// verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -B -m unittest tests/cli/test_kov1794_const_match.py tests/cli/test_kov1797_or_pattern_and_string_cmp.py && git diff --cached --check
 package kova_stage1
 
 import runtime_abi
@@ -62,7 +62,16 @@ pub struct MetaBinding {
     pub has_default: bool,
 }
 
+pub struct PendingConstructor {
+    pub expr: ExprId,
+    pub stmt_start: i64,
+    pub pat_start: i64,
+    pub local_start: i64,
+    pub site_start: i64,
+}
+
 pub struct FnCheckState {
+    pub pending_ctors: DomainVec[PendingConstructor],
     pub shape_calls: DomainMap[u32, u32],
     pub builders: DomainMap[String, bool],
     pub template_pkg: Option[String],
@@ -95,6 +104,7 @@ pub struct FnCheckState {
 impl FnCheckState {
     pub fn new(fn_def_id: DefId, body_id: BodyId, f: HirFunc, decl_meta: HirFrontendDeclMeta, local_start: u32) -> FnCheckState {
         return FnCheckState {
+            pending_ctors: DomainVec[PendingConstructor].new(),
             shape_calls: DomainMap[u32, u32].new(),
             builders: DomainMap[String, bool].new(),
             template_pkg: None,
@@ -126,6 +136,7 @@ impl FnCheckState {
     }
 
     pub fn destroy(self) -> void {
+        self.pending_ctors.destroy()
         self.shape_calls.destroy()
         self.builders.destroy()
         self.payloads.destroy()
@@ -1691,6 +1702,64 @@ fn hir_try_resolve_const_int_pat(hir: TypedHir, ctx: HirResolveContext, name: St
     return None
 }
 
+fn hir_rewrite_pat_local(hir: TypedHir, pat_id: PatId, from_lid: LocalId, to_lid: LocalId) -> void {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    let mut p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_BIND {
+        if p.local_id == from_lid {
+            p.local_id = to_lid
+            let mut ps = hir.pats
+            ps.index_set(hir_i64(pat_id), p)
+        }
+        return
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let sub_len = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < sub_len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+            hir_rewrite_pat_local(hir, sub_pid, from_lid, to_lid)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR {
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            hir_rewrite_pat_local(hir, sub_pid, from_lid, to_lid)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_SLICE {
+        if p.local_id == from_lid {
+            p.local_id = to_lid
+            let mut ps = hir.pats
+            ps.index_set(hir_i64(pat_id), p)
+        }
+        let len = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < len {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i)
+            hir_rewrite_pat_local(hir, sub_pid, from_lid, to_lid)
+            i += 1
+        }
+        return
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pair_cnt {
+            let sub_pid = hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1)
+            hir_rewrite_pat_local(hir, sub_pid, from_lid, to_lid)
+            i += 1
+        }
+        return
+    }
+}
+
 pub fn check_pattern(arena: AstArena, hir: TypedHir, mut st: FnCheckState, pat_id: u32, expected: TypeId) -> (PatId, FnCheckState) {
     return check_pattern_with_ctx(arena, hir, None, st, pat_id, expected)
 }
@@ -2011,13 +2080,120 @@ fn check_pattern_with_ctx(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirRes
         let l = hir_i64(pn.data1)
         let alts = DomainVec[u32].with_capacity(l)
         defer alts.destroy()
+        let canon_lids = DomainVec[u32].with_capacity(4)
+        defer canon_lids.destroy()
         let mut cur_st = st
         let mut i: i64 = 0
         while i < l {
-            let (sub, next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, arena.extra_at(hir_u32(s + i)), eff_exp)
+            let alt_ast_id = arena.extra_at(hir_u32(s + i))
+            cur_st.scope_depth += 1
+            let scope_base = cur_st.scopes.len()
+            let (sub, mut next_st) = check_pattern_with_ctx(arena, hir, ctx_opt, cur_st, alt_ast_id, eff_exp)
             alts.push(sub)
+            if i == 0 {
+                let mut si = scope_base
+                while si < next_st.scopes.len() {
+                    let entry = next_st.scopes.index_get(si)
+                    let mut dup = false
+                    let mut ci: i64 = 0
+                    while ci < canon_lids.len() {
+                        if canon_lids.index_get(ci) == entry.local_id { dup = true; break }
+                        ci += 1
+                    }
+                    if !dup {
+                        canon_lids.push(entry.local_id)
+                    }
+                    si += 1
+                }
+                next_st.pop_scope()
+            } else {
+                let alt_lids = DomainVec[u32].with_capacity(4)
+                defer alt_lids.destroy()
+                let mut si = scope_base
+                while si < next_st.scopes.len() {
+                    let entry = next_st.scopes.index_get(si)
+                    let mut dup = false
+                    let mut ai: i64 = 0
+                    while ai < alt_lids.len() {
+                        if alt_lids.index_get(ai) == entry.local_id { dup = true; break }
+                        ai += 1
+                    }
+                    if !dup {
+                        alt_lids.push(entry.local_id)
+                    }
+                    si += 1
+                }
+                next_st.pop_scope()
+                let mut ai: i64 = 0
+                while ai < alt_lids.len() {
+                    let alid = alt_lids.index_get(ai)
+                    let aloc = hir.locals.index_get(hir_i64(alid))
+                    let aname = hir.pool.sym_text(aloc.name_sym)
+                    let mut matched_canon: LocalId = HIR_NONE
+                    let mut ci: i64 = 0
+                    while ci < canon_lids.len() {
+                        let clid = canon_lids.index_get(ci)
+                        let cloc = hir.locals.index_get(hir_i64(clid))
+                        if str_eq(hir.pool.sym_text(cloc.name_sym), aname) {
+                            matched_canon = clid
+                            break
+                        }
+                        ci += 1
+                    }
+                    if matched_canon == HIR_NONE {
+                        hir.diags.error("E0202", aloc.span,
+                            "variable `" + aname + "` is not bound in all or-pattern alternatives")
+                    } else {
+                        let mut cloc = hir.locals.index_get(hir_i64(matched_canon))
+                        if !hir.pool.types_compatible(cloc.type_id, aloc.type_id) {
+                            hir.diags.error("E0202", aloc.span,
+                                "or-pattern binding `" + aname + "` has incompatible types: `" +
+                                hir.pool.canonical_type_key(cloc.type_id) + "` vs `" +
+                                hir.pool.canonical_type_key(aloc.type_id) + "`")
+                        } else {
+                            if hir.pool.is_error_or_unknown(cloc.type_id) && !hir.pool.is_error_or_unknown(aloc.type_id) {
+                                cloc.type_id = aloc.type_id
+                                cloc.is_unique = hir.pool.is_unique(aloc.type_id)
+                                let mut ls = hir.locals
+                                ls.index_set(hir_i64(matched_canon), cloc)
+                            }
+                            if alid != matched_canon {
+                                hir_rewrite_pat_local(hir, sub, alid, matched_canon)
+                            }
+                        }
+                    }
+                    ai += 1
+                }
+                let mut ci: i64 = 0
+                while ci < canon_lids.len() {
+                    let clid = canon_lids.index_get(ci)
+                    let cname = hir.pool.sym_text(hir.locals.index_get(hir_i64(clid)).name_sym)
+                    let mut found_in_alt = false
+                    let mut aj: i64 = 0
+                    while aj < alt_lids.len() {
+                        let alid = alt_lids.index_get(aj)
+                        if str_eq(hir.pool.sym_text(hir.locals.index_get(hir_i64(alid)).name_sym), cname) {
+                            found_in_alt = true
+                            break
+                        }
+                        aj += 1
+                    }
+                    if !found_in_alt {
+                        hir.diags.error("E0202", arena.node(alt_ast_id).span,
+                            "variable `" + cname + "` is not bound in all or-pattern alternatives")
+                    }
+                    ci += 1
+                }
+            }
             cur_st = next_st
             i += 1
+        }
+        let mut bi: i64 = 0
+        while bi < canon_lids.len() {
+            let clid = canon_lids.index_get(bi)
+            let cname = hir.pool.sym_text(hir.locals.index_get(hir_i64(clid)).name_sym)
+            cur_st.bind_local(cname, clid)
+            bi += 1
         }
         let as_ = hir.push_extra_vec(alts)
         return (hir.alloc_pat(HIR_PAT_OR, 0, eff_exp, HIR_NONE, pn.span, as_, hir_u32(alts.len())), cur_st)

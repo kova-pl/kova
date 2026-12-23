@@ -29,7 +29,7 @@ LOADER = ROOT / "runtime/wasm/loader/keel-ui-resume.mjs"
 SSR_ROWS = 1000
 OPERATIONS = ("create", "update", "swap", "select", "clear")
 SSR_OUTPUT_STORAGE = {
-    "keel": "reused",
+    "kova": "reused",
     "go_template": "fresh",
     "go_builder": "fresh",
     "rust": "reused",
@@ -44,7 +44,7 @@ def require(condition, message):
 
 def build_directories():
     directories = [REPO_ROOT / "build", REPO_ROOT / "build/macos-arm64-release"]
-    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    external_root = os.environ.get("KOVA_ROOT")
     if external_root:
         root = Path(external_root).expanduser()
         directories.extend((root / "build", root / "build/macos-arm64-release"))
@@ -57,7 +57,7 @@ def compiler_candidates():
     if kova_bin:
         candidates.append(Path(kova_bin).expanduser())
     roots = [REPO_ROOT]
-    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    external_root = os.environ.get("KOVA_ROOT")
     if external_root:
         roots.append(Path(external_root).expanduser())
     for root in roots:
@@ -173,8 +173,8 @@ def benchmark_env(work):
         "TMPDIR": str(work),
         "TMP": str(work),
         "TEMP": str(work),
-        "KEEL_GLOBAL_CACHE_DIR": str(work / "keel-cas"),
-        "KEEL_LOCAL_CACHE_DIR": str(work / "keel-local"),
+        "KOVA_CACHE_DIR": str(work / "kova-cas"),
+        "KOVA_LOCAL_CACHE_DIR": str(work / "kova-local"),
         "GOPATH": str(work / "go"),
         "GOCACHE": str(work / "go-cache"),
         "GOMODCACHE": str(work / "go-mod-cache"),
@@ -258,14 +258,14 @@ def build_ssr(tools, inputs, work, env):
     else:
         backend = sorted((ROOT / "src/view_backend").glob("*.cpp"))
     command([tools["clang++"], "-std=c++20", "-O3", "-DNDEBUG", "-I", ROOT / "runtime/abi/include",
-             sources / "keel_ssr_bench.cpp", *backend, "-o", work / "keel-ssr"],
+             sources / "kova_ssr_bench.cpp", *backend, "-o", work / "kova-ssr"],
             cwd=work, env=env, timeout=120)
     command([tools["go"], "build", "-trimpath", "-o", work / "go-ssr", sources / "go_ssr.go"],
             cwd=work, env=env, timeout=180)
     command([tools["rustc"], "--edition=2021", "-C", "opt-level=3", sources / "rust_ssr.rs", "-o", work / "rust-ssr"],
             cwd=work, env=env, timeout=120)
     return {
-        "keel": [work / "keel-ssr"],
+        "kova": [work / "kova-ssr"],
         "go_template": [work / "go-ssr", "template"],
         "go_builder": [work / "go-ssr", "builder"],
         "rust": [work / "rust-ssr"],
@@ -284,7 +284,7 @@ def run_ssr(tools, inputs, work, env, rounds, warmup, smoke):
     timer, rss_pattern, scale = rss_command()
     iterations = 7 if smoke else 301
     metrics = {"rows": SSR_ROWS, "renders_per_round": iterations, "profiles": {}}
-    keyed_table = work / "keel-keyed.html"
+    keyed_table = work / "kova-keyed.html"
     for profile in ("keyed", "unkeyed"):
         expected = expected_table(profile == "keyed")
         digest = sha256(expected)
@@ -297,7 +297,7 @@ def run_ssr(tools, inputs, work, env, rounds, warmup, smoke):
             for renderer in names[offset:] + names[:offset]:
                 output = work / f"{renderer}-{profile}.html"
                 args = [*commands[renderer], profile, str(iterations), str(warmup * iterations), output]
-                if renderer == "keel":
+                if renderer == "kova":
                     wire = work / f"{profile}.kview"
                     args.append(wire)
                 stdout, stderr = command(timer + args, cwd=work, env=env, timeout=120)
@@ -313,9 +313,9 @@ def run_ssr(tools, inputs, work, env, rounds, warmup, smoke):
                 median_ns = statistics.median(samples)
                 row = {"render_us": median_ns / 1000, "renders_per_second": 1e9 / median_ns,
                        "peak_rss_bytes": int(rss[1]) * scale}
-                if renderer == "keel":
+                if renderer == "kova":
                     heap = timings.get("heap_allocations")
-                    require(isinstance(heap, int) and heap >= 0, "missing Keel allocation counter")
+                    require(isinstance(heap, int) and heap >= 0, "missing Kova allocation counter")
                     row["heap_allocations_per_render"] = heap / iterations
                     actual_wire_sha = file_sha(wire)
                     require(wire_sha is None or wire_sha == actual_wire_sha, "unstable .kview artifact")
@@ -361,7 +361,7 @@ def summarize_refresh(raw):
     metrics = {}
     for count, result in raw.items():
         profiles = {}
-        for profile in ("keel_path0", "node_rebundle"):
+        for profile in ("kova_path0", "node_rebundle"):
             rounds = result[profile]
             profiles[profile] = {
                 **summarize_rounds([refresh_latencies(round_values) for round_values in rounds]),

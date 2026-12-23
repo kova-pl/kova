@@ -80,4 +80,4 @@ python3 scripts/bench_m13_compare.py build/m13/repeat-a --cases A --profiles deb
 - `bash scripts/verify_bootstrap.sh build` 通过。Stage‑2 和 Stage‑3 的 KIR、对象归档与可执行文件逐字节一致，二进制 SHA‑256 为 `7817d79e93598a76d49a48c2b1773d44c61fc78af2204788b218569fed4c780b`。Stage‑0 依赖审计、可移植 seed 源码检查、热缓存命中和恢复通过。首次过渡使用旧 SDK 构建识别新增注解的编译器，直接拿旧 prebuilt 解析新标准库会报 E0800。
 - 变更涉及的 CLI 测试加线程能力、借用、效果和缓存回归共 311 项、90 个子用例通过。另跑 46 项原生测试，覆盖结果槽、取消和部分启动、PIR 往返及作用域许可。1、2、4、8 worker 独立冷编的 C Release 可执行文件相同。
 - `scripts/verify_closure_ownership.sh` 两组分别通过 248 项和 15 项，包含运行时与原生编译路径。各套件有重叠，也在不同构建阶段执行，不合计为独立用例数。
-- 外部 keel-ui 工程的 `scripts/verify_ui_inbox.py` 通过。两个优化级别均核对终端输出和拥有资源的任务清理顺序，lint 有 27 条警告。该验证范围不涵盖所有平台和所有 UI 场景。
+- 外部 kova-ui 工程的 `scripts/verify_ui_inbox.py` 通过。两个优化级别均核对终端输出和拥有资源的任务清理顺序，lint 有 27 条警告。该验证范围不涵盖所有平台和所有 UI 场景。

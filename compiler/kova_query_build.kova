@@ -7,6 +7,7 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import stage1.pgo.kpgo_ir.{kpgo_instrument}
 import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
@@ -124,7 +125,8 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
-    codegen_mode: String, obs_mode: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
+    pgo_build_id: String,
+    codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     env: BackendEnvOptions,
 }
@@ -204,6 +206,7 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
 fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
+    if cfg.obs_mode == "train" { return DirectMode.Off }
     return direct_resolve_mode(cfg.direct_backend, cfg.env.debug_backend)
 }
 
@@ -226,6 +229,26 @@ fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
 }
 
+// Hash the discovered inputs before DAG workers can lower any package.
+// Packages are registered in name order and file IDs in discovery order.
+// Include every file before CGU partitioning, without synthetic path names.
+fn qbuild_training_id(db: QueryDb, graph: QbuildGraphInfo, target: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "kova.pgo.build.v1\n" + qbuild_resolve_direct_triple(target) + "\n")
+    for i in 0..graph.user_pkg_ids.len() {
+        let pid = graph.user_pkg_ids.index_get(i)
+        let pkg = db.pkgs.index_get(qdb_i64(pid))
+        let name = if contains(pkg.pkg_name, "/") || contains(pkg.pkg_name, "\\") { "main" } else { pkg.pkg_name }
+        buf_push_str(b, (if pid == graph.entry_pkg_id { "entry=" } else { "pkg=" }) + name + "\n")
+        for j in 0..pkg.file_ids.len() {
+            let file = db.files.index_get(qdb_i64(pkg.file_ids.index_get(j)))
+            buf_push_str(b, blake3_hex(file.content) + "\n")
+        }
+    }
+    return blake3_hex(buf_as_str(b))
+}
+
 fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                               shard_id: u32, shard_count: i64, is_entry: bool,
                               shard_fn_digest: u64, is_pruned: bool) -> String {
@@ -234,6 +257,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "kova-m31-obj-v6\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
+        (if is_entry && cfg.obs_mode == "train" { "\nkpgo=" + cfg.pgo_build_id } else { "" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
         "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
         "\ncpu=" + cfg.env.cpu +
@@ -430,6 +454,14 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
     )?
+    if cfg.obs_mode == "train" {
+        let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
+        let trained = lil_cgu_open(backend_opts, true, storage)?
+        defer { unsafe { keel_llvm_bridge_cgu_destroy(trained.handle) } }
+        lil_cgu_parse(trained, ir)?
+        if need_opt { lil_cgu_optimize(trained, backend_opts.opt_level, backend_opts.sanitizer)? }
+        return lil_emit_loaded_object(trained, backend_opts, out_obj_path, storage)
+    }
     let t_opt0 = unsafe { keel_monotonic_now_ns() }
     if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
     let t_obj0 = unsafe { keel_monotonic_now_ns() }
@@ -2401,6 +2433,22 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
+fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
+                            cfg: QbuildBackendConfig) -> Result[String, String] {
+    let art = db.pkg_artifacts.index_get(qdb_i64(pid))
+    if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
+    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
+        target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
+        entry: is_entry && !cfg.shared && !cfg.export_only,
+        line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
+        split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+    })
+    if result.diagnostic != "" { return Err(result.diagnostic) }
+    if cfg.obs_mode != "train" { return Ok(result.ll) }
+    let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
+}
+
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64) -> i64 {
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
@@ -2420,6 +2468,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
     let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
+    let pgo_profile = driver_option(plan, "--pgo-profile") ?? { "" }
     let sanitizer_str = driver_option(plan, "--sanitize") ?? { "" }
     let sanitizer: u32 = if sanitizer_str == "address" { 1 } else if sanitizer_str == "thread" { 2 } else { 0 }
     let sanitize_mem = sanitizer_str == "mem" || sanitizer_str == "mem,quarantine"
@@ -2446,6 +2495,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if opt.name == "--link-lib" { buf_push_str(libraries_buf, opt.value + "\n") }
         oi += 1
     }
+    if obs_mode == "train" {
+        if starts_with(target_triple, "wasm") || shared || hot_reload || direct_backend == "direct-strict" {
+            return qbuild_err("--obs=train requires a native LLVM executable")
+        }
+        if plan.command != "check" && !emit_obj && !driver_has_option(plan, "--emit-llvm") {
+            let runtime = lil_find_native_runtime_libs(host_llvm_default_roots(), false) catch err { return qbuild_err(err) }
+            let archive = host_path_join(host_path_dirname(runtime.full), "libkova_train.a")
+            if !scan_file_exists(archive) { return qbuild_err("training runtime not found: " + archive) }
+            buf_push_str(libraries_buf, archive + "\n")
+        }
+    }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -2454,18 +2514,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let is_wasm_target = str_starts_with(target_triple, "wasm")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
-        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
-        obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_build_id: "",
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         env: plan.session.opts,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    if plan.command == "build" && !no_cache && !str_eq(cas_root, "") &&
+    if plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && !no_cache && !str_eq(cas_root, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -2571,14 +2632,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name) } }
     defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
 
-    let need_objects = plan.command == "build" || plan.command == "run" || is_test_cmd
+    let emit_llvm = driver_has_option(plan, "--emit-llvm")
+    let need_objects = (plan.command == "build" && !emit_llvm) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
-    let emit_llvm = driver_has_option(plan, "--emit-llvm")
     let need_artifacts = need_objects || !str_eq(emit_cbpir_path, "") || emit_llvm
     let cfg = QbuildBackendConfig {
-        obs_mode: obs_mode, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        pgo_build_id: if obs_mode == "train" { qbuild_training_id(db, graph, target_triple) } else { "" },
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
         env: plan.session.opts,
@@ -2721,7 +2783,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    if plan.command == "check" {
+    if plan.command == "check" || (plan.command == "build" && emit_llvm) {
         if emit_llvm {
             let ll_target = LilTarget {
                 kind: if is_wasm_target { 2 } else { 1 },
@@ -2730,21 +2792,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             }
             let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
             if emit_llvm_dir == "" {
-                let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
-                if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-llvm") }
-                let ll_res = lil_lower_pir_blob_to_ll(entry_art.cbpir_bytes, LilLowerOptions {
-                    target: ll_target,
-                    cpu: plan.session.opts.cpu,
-                    entry: !shared && !export_only,
-                    line_tables: false,
-                    optimized: opt_level > 0,
-                    size_level: opt_level,
-                    split_dwarf_name: "",
-                    export_only: export_only,
-                    package_object: false,
-                })
-                if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
-                println(ll_res.ll)
+                let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
+                if plan.command == "build" && plan.output_specified {
+                    let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
+                    defer ir.drop()
+                    qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
+                } else { println(rendered) }
             } else {
                 if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
                 let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
@@ -2754,24 +2807,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     let pid = graph.topo_order.index_get(ti)
                     ti += 1
                     if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
-                    let package_art = db.pkg_artifacts.index_get(qdb_i64(pid))
-                    if !package_art.has_artifact { return qbuild_err("missing CBPIR artifact for package LLVM emission") }
-                    let ll_res = lil_lower_pir_blob_to_ll(package_art.cbpir_bytes, LilLowerOptions {
-                        target: ll_target,
-                        cpu: plan.session.opts.cpu,
-                        entry: pid == graph.entry_pkg_id,
-                        line_tables: false,
-                        optimized: opt_level > 0,
-                        size_level: opt_level,
-                        split_dwarf_name: "",
-                        export_only: export_only,
-                        package_object: pid != graph.entry_pkg_id,
-                    })
-                    if ll_res.diagnostic != "" { return qbuild_err(ll_res.diagnostic) }
+                    let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg) catch err { return qbuild_err(err) }
                     let index_text = i64_text(package_index)
                     let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
                     let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
-                    let output_bytes = DomainBytes.from_str(ll_res.ll) catch { return qbuild_err("cannot allocate LLVM package output") }
+                    let output_bytes = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM package output") }
                     qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
                     output_bytes.drop()
                     package_index += 1

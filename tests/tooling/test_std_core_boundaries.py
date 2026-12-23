@@ -89,7 +89,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertEqual(report["inventory"]["top_level_packages"], 62)
+        self.assertEqual(report["inventory"]["top_level_packages"], 63)
         manifest = json.loads(MANIFEST.read_text())
         self.assertEqual(manifest["packages"]["std.derive"]["tier"], "STD_EXPERIMENTAL")
         self.assertEqual(manifest["query_files"]["std/derive/derive.kova"], "std.derive")

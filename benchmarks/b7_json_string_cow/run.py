@@ -22,13 +22,13 @@ SUITE = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ROOT = REPO_ROOT
 SOURCES = {
-    "keel-o3": "keel/main.kova",
+    "kova-o3": "kova/main.kova",
     "go": "go/main.go",
     "rust-release": "rust/main.rs",
     "c": "c/main.c",
 }
 LABELS = {
-    "keel-o3": "Keel -O3",
+    "kova-o3": "Kova -O3",
     "go": "Go",
     "rust-release": "Rust release",
     "c": "Apple Clang -O3",
@@ -53,7 +53,7 @@ def compiler_candidates():
     if kova_bin:
         candidates.append(Path(kova_bin).expanduser())
     roots = [REPO_ROOT]
-    external_root = os.environ.get("KOVA_ROOT") or os.environ.get("KEEL_ROOT")
+    external_root = os.environ.get("KOVA_ROOT")
     if external_root:
         roots.append(Path(external_root).expanduser())
     for root in roots:
@@ -137,7 +137,7 @@ def environment(work):
         **os.environ,
         "LC_ALL": "C",
         "TMPDIR": str(work),
-        "KEEL_CACHE_DIR": str(work / "keel-cache"),
+        "KOVA_CACHE_DIR": str(work / "kova-cache"),
         "GOCACHE": str(work / "go-cache"),
         "GOPATH": str(work / "go"),
         "GOTOOLCHAIN": "local",
@@ -160,8 +160,8 @@ def environment(work):
 def provenance(args, compiler, archive, compact_archive, env):
     clang = value("clang", "--version", env=env)
     require(clang.startswith("Apple clang version"), "B7 requires Apple Clang")
-    compact_selected = (compact_archive is not None and not env.get("KEEL_CRASH_OUT")
-                        and env.get("KEEL_BENCH_BUILD") != "1")
+    compact_selected = (compact_archive is not None and not env.get("KOVA_CRASH_OUT")
+                        and env.get("KOVA_BENCH_BUILD") != "1")
     return {
         "git_head_sha": value("git", "rev-parse", "HEAD"),
         "git_dirty": bool(value("git", "status", "--porcelain", "--untracked-files=normal")),
@@ -177,15 +177,15 @@ def provenance(args, compiler, archive, compact_archive, env):
         "smoke": args.smoke,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "toolchains": {
-            "keel": {
+            "kova": {
                 "version": value(compiler, "--version", env=env),
                 "path": str(compiler),
                 "runtime_path": str(archive),
                 "runtime_compact_path": str(compact_archive) if compact_archive else None,
                 "runtime_selection": "compact+full" if compact_selected else "full",
                 "runtime_selection_env": {
-                    "KEEL_CRASH_OUT": env.get("KEEL_CRASH_OUT"),
-                    "KEEL_BENCH_BUILD": env.get("KEEL_BENCH_BUILD"),
+                    "KOVA_CRASH_OUT": env.get("KOVA_CRASH_OUT"),
+                    "KOVA_BENCH_BUILD": env.get("KOVA_BENCH_BUILD"),
                 },
                 "stdlib_tree_at_head": value("git", "rev-parse", "HEAD:std"),
             },
@@ -277,9 +277,9 @@ def build(compiler, archive, work, env):
     for profile, source in SOURCES.items():
         source = SUITE / source
         binary = binaries[profile]
-        if profile == "keel-o3":
+        if profile == "kova-o3":
             args = [compiler, "build", source, "-O3", f"--link-lib={archive}",
-                    f"--global-cache-dir={env['KEEL_CACHE_DIR']}", "-o", binary]
+                    f"--global-cache-dir={env['KOVA_CACHE_DIR']}", "-o", binary]
         elif profile == "go":
             args = ["go", "build", "-trimpath", "-o", binary, source]
         elif profile == "rust-release":
@@ -356,16 +356,16 @@ def report_markdown(report, digest):
         "",
         "## Method notes and caveats",
         "",
-        "- Keel's fork path uses `Vec.try_owned_with_capacity(1024)` followed by `extend(values)`.",
+        "- Kova's fork path uses `Vec.try_owned_with_capacity(1024)` followed by `extend(values)`.",
         "  `std.collections.Vec` has no public owned bulk-copy API: `clone()` is arena-backed,",
         "  copies element by element, and cannot be released once per fork iteration. The owned",
         "  path therefore performs one header allocation, one backing-store allocation, and one",
         "  `push` per element. C uses one `memcpy`, Go clones one slice, and Rust uses",
-        "  `Rc::make_mut`. The Keel fork row includes container bookkeeping and an extra allocation;",
+        "  `Rc::make_mut`. The Kova fork row includes container bookkeeping and an extra allocation;",
         "  it is not a matched raw-copy measurement.",
         "- JSON is an end-to-end workload, not a short-string optimization (SSO) microbenchmark.",
         "  The profiles use different parsers, serializers, and allocation strategies, so their",
-        "  timings measure complete JSON implementations and cannot isolate SSO. Keel serialization",
+        "  timings measure complete JSON implementations and cannot isolate SSO. Kova serialization",
         "  takes the address of decoded short fields, which materializes backing storage for inline",
         "  strings, and it builds intermediate JSON fragments. Allocation-counter scope and overhead",
         "  also vary by profile.",
@@ -476,7 +476,7 @@ def run(args):
         write_fixture(fixture, records)
         meta["fixture_sha256"] = sha256(fixture)
         checksums = {"json": json_reference(records), **cow_reference(operations)}
-        print("Building Keel, Go, Rust, and C benchmarks", flush=True)
+        print("Building Kova, Go, Rust, and C benchmarks", flush=True)
         binaries = build(compiler, archive, work, env)
         profiles = tuple(binaries)
         metrics = {}

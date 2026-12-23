@@ -1,0 +1,108 @@
+//! Instrument native LLVM assembly between CBPIR lowering and optimization.
+//! Only train builds render and reload the module. Keep numeric SSA ids intact
+//! by using named temporaries and private, per-site thread-local slots.
+package stage1.pgo.kpgo_ir
+
+import stage1.storage.text.{domain_split}
+import std.bytes.{Bytes}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice, find_byte_offset, starts_with, replace_all, repeat, contains}
+
+fn literal(name: String, value: String) -> String {
+    let escaped = replace_all(replace_all(replace_all(value, "\\", "\\5C"), "\"", "\\22"), "\n", "\\0A")
+    return name + " = private unnamed_addr constant [" + fmt_i64(value.len() + 1) + " x i8] c\"" + escaped + "\\00\"\n"
+}
+
+fn probe(mut out: Bytes, mut globals: Bytes, pkg: String, sig: String, body: String,
+         id: i64, edge: i64, condition: String) -> Result[void, String] {
+    let kind = if edge == 0 { "function" } else { "generic" }
+    let hash = if edge == 0 { repeat("0", 64) } else { blake3_hex(body + ":branch:" + fmt_i64(edge)) }
+    let key = pkg + "\n" + sig + body + kind + hash
+    let site = "{\"anchor\":{\"fn_sig_hash\":\"" + sig + "\",\"hir_structural_hash\":\"" + body +
+        "\",\"pkg_path\":\"" + pkg + "\"},\"site_hash\":\"" + hash + "\",\"site_kind\":\"" + kind + "\"}"
+    let prefix = "@.kpgo." + fmt_i64(id)
+    globals.append_str(prefix + ".slot = private thread_local global ptr null\n" +
+        literal(prefix + ".key", key) + literal(prefix + ".site", site)) catch { return Err("training metadata") }
+    let mut taken = "1"
+    if edge != 0 {
+        taken = "%kpgo.taken." + fmt_i64(id)
+        out.append_str("  " + taken + " = zext i1 " + condition + " to i32\n") catch { return Err("training edge") }
+    }
+    out.append_str("  call void @kova_train_hit(ptr " + prefix + ".slot, ptr " + prefix +
+        ".key, ptr " + prefix + ".site, i32 " + taken + ")\n") catch { return Err("training probe") }
+    return Ok(void)
+}
+
+pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: String,
+                       build: String) -> Result[String, String] {
+    // The query driver uses a source filename as the synthetic package
+    // name for a standalone program. Do not persist checkout paths.
+    let pkg = if package_name == "" || contains(package_name, "/") || contains(package_name, "\\") {
+        "main"
+    } else { package_name }
+    if starts_with(pkg, "rt.") || starts_with(pkg, "std.") { return Ok(ir) }
+    let mut out = Bytes.new()
+    let mut globals = Bytes.new()
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    let mut sig = ""
+    let mut body = ""
+    let mut id: i64 = 0
+    let mut edge: i64 = 0
+    let mut entry = false
+    let mut registered = false
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        if starts_with(line, "define ") {
+            let start = find_byte_offset(line, "@", 0) ?? { return Err("missing LLVM function name") }
+            let end = find_byte_offset(line, "(", start) ?? { return Err("missing LLVM signature") }
+            let name = byte_slice(line, start + 1, end)
+            entry = name == "main"
+            if !entry {
+                let signature_end = find_byte_offset(line, ")", end) ?? { return Err("invalid LLVM signature") }
+                sig = blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + byte_slice(line, 7, signature_end + 1))
+                // Use pre-optimization structure, excluding debug metadata
+                // numbers, paths, instruction addresses and CGU numbering.
+                let mut structure = Bytes.new()
+                let mut j = i + 1
+                while j < lines.len() && lines.index_get(j) != "}" {
+                    let op = lines.index_get(j)
+                    let stop = find_byte_offset(op, ", !", 0) ?? { op.len() }
+                    structure.append_str(byte_slice(op, 0, stop) + "\n") catch { return Err("training structure") }
+                    j += 1
+                }
+                let shape = structure.to_str() catch { return Err("training structure") }
+                body = blake3_hex("kova.pgo.hir.v1:" + shape)
+                edge = 0
+            }
+        }
+        if sig != "" && starts_with(line, "  br i1 ") {
+            let end = find_byte_offset(line, ",", 8) ?? { return Err("invalid LLVM branch") }
+            edge += 1
+            probe(mut out, mut globals, pkg, sig, body, id, edge, byte_slice(line, 8, end))?
+            id += 1
+        }
+        out.append_str(line + "\n") catch { return Err("training IR") }
+        if sig != "" && starts_with(line, "entry:") {
+            probe(mut out, mut globals, pkg, sig, body, id, 0, "")?
+            id += 1
+        }
+        if entry && starts_with(line, "  call void @keel_rt_domain_boot(") {
+            out.append_str("  call void @keel_perf_counters_reset()\n") catch { return Err("training reset") }
+            out.append_str("  call void @kova_train_register(ptr @.kpgo.out, ptr @.kpgo.target, ptr @.kpgo.build)\n") catch { return Err("training registration") }
+            registered = true
+        }
+        if line == "}" { sig = ""; entry = false }
+    }
+    if registered {
+        globals.append_str(literal("@.kpgo.build", build) + literal("@.kpgo.out", path) + literal("@.kpgo.target", triple) +
+            "declare void @kova_train_register(ptr, ptr, ptr)\n") catch { return Err("training output") }
+        if find_byte_offset(ir, "declare void @keel_perf_counters_reset(", 0).is_none() {
+            globals.append_str("declare void @keel_perf_counters_reset()\n") catch { return Err("training reset") }
+        }
+    }
+    globals.append_str("declare void @kova_train_hit(ptr, ptr, ptr, i32)\n") catch { return Err("training declaration") }
+    out.append_slice(globals.as_slice()) catch { return Err("training module") }
+    return Ok(out.to_str() catch { return Err("invalid training IR") })
+}
