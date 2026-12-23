@@ -116,7 +116,7 @@ int64_t keel_cold_err_test_alloc_failures(void);
 uint64_t keel_task_causal_test_admission_count(void);
 #endif
 
-/* A process-wide capture window. Enable selects one category or "all".
+/* A thread-local capture window. Enable selects one category or "all".
  * Disable stops new captures. Existing entries still follow release/transfer.
  * Reset discards all entries and dropped records, retaining the category mask. */
 bool keel_alloc_track_enable(const char* category);

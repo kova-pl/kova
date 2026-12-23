@@ -159,7 +159,9 @@ _Static_assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t
                offsetof(keel_test_domain_t, live_allocations) == 3136 &&
                offsetof(keel_context_frame_t, domain) == 8,
                "test domain ABI used by runtime/core/test_domain.kova");
-static kova_track_storage_t kova_track_state;
+/* Allocation capture belongs to the executing test domain/thread. A TLS
+ * tracker keeps parallel test workers from sharing the capture window. */
+static _Thread_local kova_track_storage_t kova_track_state;
 static _Atomic uint32_t kova_test_alloc_gate;
 
 void* kova_core_track_storage(void) { return &kova_track_state; }
