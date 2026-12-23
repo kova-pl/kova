@@ -332,6 +332,286 @@ fn main() {
 """,
                 "E0712",
             ),
+            # R2-1: Direct calls returning []T (or Option/Result/tuple/struct containing []T)
+            (
+                "r2_1_std_core_as_slice_invalidated",
+                """import std.core.{as_slice}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let r = as_slice(s)
+    s[0] = 9
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_1_direct_call_option_ro_slice_invalidated",
+                """fn view_opt(s: []mut i64) -> Option[[]i64] {
+    return Some(s.as_slice())
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let Some(r) = view_opt(s) else { return }
+    s[0] = 9
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_1_direct_call_struct_ro_slice_invalidated",
+                """struct RoView { data: []i64 }
+fn make_view(s: []mut i64) -> RoView {
+    return RoView { data: s.as_slice() }
+}
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let v = make_view(s)
+    s[0] = 9
+    let _x = v.data[0]
+}
+""",
+                "E0712",
+            ),
+            # R2-2: match and if let pattern bindings propagate loans
+            (
+                "r2_2_match_pattern_binding_invalidated",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = chunks_mut(v.as_mut_slice(), 1)
+    match it.next() {
+        Some(c) => {
+            v.push(2)
+            c[0] = 9
+        }
+        None => {}
+    }
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_2_if_let_pattern_binding_invalidated",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = chunks_mut(v.as_mut_slice(), 1)
+    if let Some(c) = it.next() {
+        v.push(2)
+        c[0] = 9
+    }
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_2_match_pattern_local_escape",
+                """fn bad(fallback: []mut i64) -> []mut i64 {
+    let mut arr: [i64; 2] = [1, 2]
+    let opt = Some(arr.as_mut_slice())
+    return match opt {
+        Some(x) => x,
+        None => fallback,
+    }
+}
+""",
+                "E0712",
+            ),
+            # R2-3: Struct borrow detection walks fields recursively (not hardcoded to ChunksMut)
+            (
+                "r2_3_user_struct_holding_mut_slice_invalidated",
+                """import std.collections.{Vec}
+struct MyBuf { data: []mut i64 }
+fn wrap(s: []mut i64) -> MyBuf {
+    return MyBuf { data: s }
+}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let b = wrap(v.as_mut_slice())
+    v.push(2)
+    b.data[0] = 9
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_3_generic_struct_holding_mut_slice_escape",
+                """struct Boxed[T] { val: T }
+fn bad() -> Boxed[[]mut i64] {
+    let mut arr: [i64; 2] = [1, 2]
+    return Boxed[[]mut i64] { val: arr.as_mut_slice() }
+}
+""",
+                "E0712",
+            ),
+            # R2-4: Direct struct field reads `let a = c.data`
+            (
+                "r2_4_struct_field_direct_read_alias",
+                """struct Container { data: []mut i64 }
+fn bad(mut c: Container) {
+    let a = c.data
+    c.data[0] = 9
+    a[0] = 1
+}
+""",
+                "E0712",
+            ),
+            # R2-5: check_return_borrow_escape ordering on block return and tail expr
+            (
+                "r2_5_return_block_expr_local_escape",
+                """fn bad() -> []mut i64 {
+    return {
+        let mut arr: [i64; 2] = [1, 2]
+        let s = arr.as_mut_slice()
+        s
+    }
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_5_tail_block_expr_local_escape",
+                """fn bad() -> []mut i64 {
+    {
+        let mut arr: [i64; 2] = [1, 2]
+        let s = arr.as_mut_slice()
+        s
+    }
+}
+""",
+                "E0712",
+            ),
+            # R2-6: Nested subslices with non-equal start offsets
+            (
+                "r2_6_nested_subslice_unequal_starts_overlap",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64) {
+    pair(s[1..5][0..2], s[0..4][2..4])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_6_nested_subslice_dynamic_outer_overlap",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64, i: i64, j: i64) {
+    pair(s[i..][0..2], s[j..][2..4])
+}
+""",
+                "E0712",
+            ),
+            # R2-7: Generic method ret_ty, indirect calls, control-flow call args
+            (
+                "r2_7_generic_method_substituted_ret_ty_loan",
+                """import std.collections.{Vec}
+struct Holder[T] { val: T }
+impl[T] Holder[T] {
+    fn get(self) -> T {
+        return self.val
+    }
+}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let h = Holder[[]mut i64] { val: v.as_mut_slice() }
+    let s = h.get()
+    v.push(2)
+    s[0] = 9
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_7_indirect_call_borrow_loan_invalidated",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    let f: fn([]mut i64, []mut i64) -> []mut i64 = pick
+    let r = f(x, y)
+    y[0] = 99
+    r[0] = 1
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_7_indirect_call_direct_alias_in_call",
+                """fn pick(a: []mut i64, b: []mut i64) -> []mut i64 { return b }
+fn take2(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn main() {
+    let x: []mut i64 = [1, 2]
+    let y: []mut i64 = [3, 4]
+    let f: fn([]mut i64, []mut i64) -> []mut i64 = pick
+    take2(f(x, y), y)
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_7_control_flow_if_arg_alias",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64, c: bool) {
+    pair(if c { s[0..2] } else { s[1..3] }, s[2..4])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_7_control_flow_match_arg_alias",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64, flag: bool) {
+    pair(match flag { true => s[0..2], false => s[1..3] }, s[2..4])
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_7_control_flow_block_arg_alias",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn bad(s: []mut i64) {
+    pair({ s[1..3] }, s[2..4])
+}
+""",
+                "E0712",
+            ),
+            # R2-8: Structs containing []mut T passed by value invalidate active borrows
+            (
+                "r2_8_struct_with_mut_slice_by_value_invalidates",
+                """struct Wrap { data: []mut i64 }
+fn mutate_wrap(w: Wrap) { w.data[0] = 99 }
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let w = Wrap { data: s }
+    let r = w.data.as_slice()
+    mutate_wrap(w)
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
+            (
+                "r2_8_struct_with_mut_slice_by_value_indirect_call",
+                """struct Wrap { data: []mut i64 }
+fn mutate_wrap(w: Wrap) { w.data[0] = 99 }
+fn main() {
+    let s: []mut i64 = [1, 2, 3]
+    let w = Wrap { data: s }
+    let r = w.data.as_slice()
+    let f: fn(Wrap) -> void = mutate_wrap
+    f(w)
+    let _x = r[0]
+}
+""",
+                "E0712",
+            ),
         ]
         for name, src, expected_err in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as work:
@@ -424,6 +704,38 @@ fn main() {
     let a = s.len()
     let b = read_len(s)
     let _c = r[0] + a + b
+}
+""",
+            ),
+            (
+                "r2_positive_nested_subslice_equal_start_disjoint",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn ok(s: []mut i64, off: i64) {
+    pair(s[1..5][0..2], s[1..5][2..4])
+    pair(s[off..][0..2], s[off..][2..4])
+}
+""",
+            ),
+            (
+                "r2_positive_if_let_and_match_nll_then_push",
+                """import std.collections.{Vec}
+import std.core.{chunks_mut}
+fn main() {
+    let mut v = Vec[i64].new()
+    v.push(1)
+    let mut it = chunks_mut(v.as_mut_slice(), 1)
+    if let Some(c) = it.next() {
+        c[0] = 7
+    }
+    v.push(2)
+}
+""",
+            ),
+            (
+                "r2_positive_control_flow_disjoint_args",
+                """fn pair(a: []mut i64, b: []mut i64) { a[0] = b[0] }
+fn ok(s: []mut i64, c: bool) {
+    pair(if c { s[0..2] } else { s[0..1] }, s[2..4])
 }
 """,
             ),

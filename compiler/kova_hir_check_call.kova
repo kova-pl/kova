@@ -1231,8 +1231,13 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     }
 
     let ret_ty = if is_callable { crow.first } else { HIR_TID_UNKNOWN }
+    let mut cflags: u16 = HIR_EFLAG_NONE
+    if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
+       hir_call_has_borrowable_arg(hir, HIR_NONE, args_out) {
+        cflags = cflags | HIR_EFLAG_BORROW_LOAN
+    }
     let as_ = hir.push_extra_vec(args_out)
-    let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, span, callee_e, as_, hir_u32(args_out.len()), callee_local_id)
+    let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, cflags, ret_ty, span, callee_e, as_, hir_u32(args_out.len()), callee_local_id)
     return (eid, st)
 }
 
@@ -1727,7 +1732,24 @@ fn hir_type_contains_mut_slice_call(hir: TypedHir, tid: TypeId, depth: i64) -> b
         let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
         if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(def_id))
-            return str_eq(hir.pool.sym_text(td.name_sym), "ChunksMut")
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_mut_slice_call(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
         }
         return false
     }
@@ -1737,13 +1759,13 @@ fn hir_type_contains_mut_slice_call(hir: TypedHir, tid: TypeId, depth: i64) -> b
 fn hir_ret_type_is_borrowed_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     if depth > 4 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_SLICE_MUT { return true }
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_contains_mut_slice_call(hir, r.first, depth + 1)
+        return hir_ret_type_is_borrowed_slice_depth(hir, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
-        return hir_type_contains_mut_slice_call(hir, r.first, depth + 1) ||
-            hir_type_contains_mut_slice_call(hir, r.second, depth + 1)
+        return hir_ret_type_is_borrowed_slice_depth(hir, r.first, depth + 1) ||
+            hir_ret_type_is_borrowed_slice_depth(hir, r.second, depth + 1)
     }
     if r.kind == HIR_TY_TUPLE {
         let mut i: i64 = 0
@@ -1756,7 +1778,29 @@ fn hir_ret_type_is_borrowed_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) 
         return false
     }
     if r.kind == HIR_TY_STRUCT {
-        return hir_type_contains_mut_slice_call(hir, tid, depth)
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_ret_type_is_borrowed_slice_depth(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
     }
     return false
 }
@@ -1775,7 +1819,7 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
             if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 { return true }
             let tk = hir.pool.type_row(ae.type_id).kind
             if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF { return true }
-            if hir_type_contains_mut_slice_call(hir, ae.type_id, 0) { return true }
+            if hir_ret_type_is_borrowed_slice(hir, ae.type_id) { return true }
             if has_fn {
                 let f = hir.funcs.index_get(hir_i64(fid))
                 if ai < hir_i64(f.param_len) && hir_i64(f.param_start) + ai < hir.params.len() {
@@ -1887,7 +1931,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     let ret_kind = hir.pool.type_row(ret_ty).kind
-    if (has_self && (hir_type_contains_mut_slice_call(hir, mf.ret_type, 0) ||
+    if (has_self && (hir_type_contains_mut_slice_call(hir, ret_ty, 0) ||
         (ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))))) ||
        (!has_self && args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
         hir_call_has_borrowable_arg(hir, method_fid, args_out)) {
