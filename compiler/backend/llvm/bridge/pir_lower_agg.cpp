@@ -186,37 +186,17 @@ bool prepare_index_bounds(llvm::LLVMContext& ctx,
                           llvm::Value* len,
                           CheckedIndex& out,
                           std::string& err) {
-    llvm::Value* idx_value = idx.v;
-    if (idx_value && idx_value->getType()->isStructTy()) {
-        const auto* idx_type = types.raw_type(idx.type_id);
-        if (idx_type && idx_type->kind == CBPIR_TY_ENUM) {
-            idx_value = builder.CreateExtractValue(idx_value, {0u});
-        }
-    }
-    if (!idx_value || !idx_value->getType()->isIntegerTy()) {
-        std::string idx_type;
-        if (idx_value) {
-            llvm::raw_string_ostream os(idx_type);
-            idx_value->getType()->print(os);
-        } else {
-            idx_type = "<null>";
-        }
-        err = "cbpir: index operand must be an integer (type_id=" + std::to_string(idx.type_id) +
-              ", llvm_type=" + idx_type + ")";
-        return false;
-    }
-    if (!len || !len->getType()->isIntegerTy()) {
-        err = "cbpir: length operand must be an integer";
-        return false;
-    }
+    const auto* idx_type = types.raw_type(idx.type_id);
+    llvm::Value* idx_value = idx.v && idx.v->getType()->isStructTy() && idx_type && idx_type->kind == CBPIR_TY_ENUM ?
+        builder.CreateExtractValue(idx.v, {0u}) : idx.v;
+    if (!idx_value || !idx_value->getType()->isIntegerTy()) { err = "cbpir: index operand must be an integer"; return false; }
+    if (!len || !len->getType()->isIntegerTy()) { err = "cbpir: length operand must be an integer"; return false; }
     const unsigned idx_bits = idx_value->getType()->getIntegerBitWidth();
     const unsigned len_bits = len->getType()->getIntegerBitWidth();
     const unsigned word_bits = types.word_type()->getIntegerBitWidth();
     const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, idx_bits});
     llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
-    const auto* idx_type_info = types.raw_type(idx.type_id);
-    const bool is_unsigned = types.is_unsigned(idx.type_id) ||
-                             (idx_type_info && idx_type_info->kind == CBPIR_TY_ENUM);
+    const bool is_unsigned = types.is_unsigned(idx.type_id) || (idx_type && idx_type->kind == CBPIR_TY_ENUM);
     llvm::Value* idx_cmp = extend_index_to_width(builder, idx_value, is_unsigned, cmp_ty);
     llvm::Value* len_cmp = (len->getType() == cmp_ty) ? len : builder.CreateZExt(len, cmp_ty);
     llvm::Value* oob = builder.CreateICmpUGE(idx_cmp, len_cmp);
