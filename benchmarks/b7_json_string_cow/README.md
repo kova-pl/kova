@@ -11,6 +11,11 @@ python3 -m unittest benchmarks/b7_json_string_cow/test_run.py
 
 Use `--kova PATH` to select a compiler. The driver otherwise checks `KOVA_BIN`, then `build/kova` and `build/macos-arm64-release/kova` relative to the repository. Set `KOVA_ROOT` to add an alternate checkout's build directories. The default report directory is this suite. Smoke mode uses one measured round and smaller inputs. Each workload and profile gets one warmup process, and the driver runs measurements serially.
 
+Use `--serde-json` to include the optional Rust `serde_json` rival specimen. It
+uses `serde_json` with insertion-order maps, follows the same fixture
+transformation and checksum protocol as the other JSON profiles, and builds
+with Cargo in offline mode.
+
 ## A. JSON parse, transform, and serialize
 
 The driver creates one deterministic UTF-8 NDJSON fixture with 50,000 orders (2,000 in smoke mode). It mixes keys, currencies, status codes, and tags of up to 23 bytes with descriptions and item payloads longer than 64 bytes. Each order has booleans, signed integers, a tag array, and an item array with a nested zone array per item. Text includes literal UTF-8 and JSON escapes for quotes, backslashes, and newlines.
