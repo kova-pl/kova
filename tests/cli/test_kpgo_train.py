@@ -88,3 +88,8 @@ class KpgoTrain(unittest.TestCase):
         self.build("--obs=lite", f"--pgo-profile={self.profile}", ok=False)
         self.invoke(KOVA, "run", self.source, "--obs=train", f"--pgo-profile={self.profile}")
         self.assertTrue(self.profile.is_file())
+
+    def test_run_rejects_llvm_output(self):
+        result = self.invoke(KOVA, "run", self.source, "--obs=train", "--emit-llvm", ok=False)
+        self.assertIn("run does not support --emit-llvm", result.stderr)
+        self.assertFalse(self.fallback.exists())
