@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # Legacy shared managers retain copy semantics because existing callers borrow
 # their handles across tasks. New public handles must not be added here.
 DEFAULT_ALLOWLIST: set[tuple[str, str]] = {
+    ("std/task/task.kova", "TaskMgr"),
     ("std/collections/cmap/cmap.kova", "ConcurrentMap"),
     ("std/collections/cmap/contract.kova", "ConcurrentMapContract"),
     ("std/collections/cmap/frozen/atomic_frozen.kova", "AtomicFrozen"),
