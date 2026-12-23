@@ -277,6 +277,8 @@ pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, in
     let ar = hir.pool.type_row(arg_ty)
     if pr.kind == HIR_TY_PARAM {
         if ar.kind == HIR_TY_UNKNOWN || ar.kind == HIR_TY_ERROR || ar.kind == HIR_TY_INFER { return }
+        let name = hir.pool.sym_text(pr.name_sym)
+        if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") { return }
         let tp_idx = hir_i64(pr.first)
         if tp_idx >= 0 && tp_idx < inferred_targs.len() {
             let cur = inferred_targs.index_get(tp_idx)
@@ -501,6 +503,7 @@ fn mono_remap_src_impl_head(hir: TypedHir, src_hir: TypedHir, src_tid: TypeId,
     }
     let sr = src_hir.pool.type_row(src_tid)
     if sr.kind == HIR_TY_PARAM {
+        if sr.tag_bits == 1 { return hir.pool.intern_const_param(src_hir.pool.sym_text(sr.name_sym), sr.first, sr.second) }
         return hir.pool.intern_type_param(src_hir.pool.sym_text(sr.name_sym), sr.first)
     }
     if sr.kind == HIR_TY_STRUCT || sr.kind == HIR_TY_ENUM {
@@ -846,14 +849,7 @@ fn mono_remap_local(mctx: MonoCloneCtx, lid: LocalId) -> LocalId {
 fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
     if tid == HIR_NONE || (mctx.targs.len() == 0 && mctx.closure_map.len() == 0) { return tid }
     let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM {
-        let pidx = hir_i64(r.first)
-        if pidx >= 0 && pidx < mctx.targs.len() {
-            let sub = mctx.targs.index_get(pidx)
-            if sub != HIR_NONE { return sub }
-        }
-        return tid
-    }
+    if r.kind == HIR_TY_PARAM { return hir_subst_type_list(hir, tid, mctx.targs) }
     if r.kind == HIR_TY_CLOSURE {
         if let Some(mapped_cl) = mctx.closure_map.get(hir_i64(r.second)) {
             if hir_i64(mapped_cl) < hir.closures.len() {
@@ -884,16 +880,8 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
         return hir.pool.intern_maybe_uninit(mono_subst_type(hir, mctx, r.first))
     }
     if r.kind == HIR_TY_ARRAY {
-        let mut arr_len = r.second
-        if (arr_len & 2147483648) != 0 {
-            let pidx = hir_i64(arr_len & 2147483647)
-            if pidx >= 0 && pidx < mctx.targs.len() {
-                let tr = hir.pool.type_row(mctx.targs.index_get(pidx))
-                if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
-                    arr_len = tr.first
-                }
-            }
-        }
+        let arr_len = hir_subst_array_len(hir, r.second, mctx.targs)
+        if arr_len == HIR_NONE { return HIR_TID_ERROR }
         return hir.pool.intern_array(mono_subst_type(hir, mctx, r.first), arr_len)
     }
     if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
@@ -915,7 +903,7 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
             new_args.push(mono_subst_type(hir, mctx, hir.pool.extra_at(r.extra_start + hir_u32(i))))
             i += 1
         }
-        return hir.pool.intern_generic_inst(base_tid, new_args)
+        return hir_checked_generic_inst(hir, base_tid, new_args, hir.types.index_get(hir_i64(r.def_id)).span)
     }
     if r.kind == HIR_TY_FIELD_PROJ {
         return hir.pool.intern_field_proj(
@@ -1096,6 +1084,12 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         d1 = mono_clone_expr_list(hir, mctx, hir_i64(e.data1), hir_i64(e.data2))
     } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
         d2 = mono_clone_expr(hir, mctx, e.data2)
+        d1 = hir.pool.type_row(nty).second
+        let elems = DomainVec[u32].with_capacity(2)
+        defer elems.destroy()
+        elems.push(d2)
+        elems.push(d1)
+        d0 = hir.push_extra_vec(elems)
     } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
         d0 = mono_clone_expr_list(hir, mctx, hir_i64(e.data0), hir_i64(e.data1))
     } else if e.kind == HIR_EXPR_ENUM_CTOR {
@@ -1315,6 +1309,9 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 ti += 1
             }
             let sub_f = hir.funcs.index_get(hir_i64(site.generic_fn_id))
+            if !sub_f.is_imported {
+                hir_validate_const_args(hir, sub_f.type_param_start, sub_f.type_param_len, sub_targs, e.span)
+            }
             let mut sub_eff = site.eff_susp_mask
             if sub_f.effects_of_param_mask != 0 {
                 let mut sai: i64 = 0

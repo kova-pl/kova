@@ -705,9 +705,6 @@ pub const HIR_CONST_EVAL_MAX_DEPTH: i64 = 256
 pub const HIR_CONST_EVAL_MAX_STEPS: i64 = 4096
 pub const HIR_CONST_ARRAY_LEN_LIMIT: i64 = 2147483648
 
-const HIR_CONST_I64_MAX: i64 = 9223372036854775807
-const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
-
 const HIR_CONST_FRAME_EVAL: u8 = 0
 const HIR_CONST_FRAME_UNARY: u8 = 1
 const HIR_CONST_FRAME_BINARY: u8 = 2
@@ -837,45 +834,6 @@ fn hir_const_val_cmp(lhs: HirConstStackVal, rhs: HirConstStackVal) -> i64 {
     if lhs.bits < rhs.bits { return -1 }
     if lhs.bits > rhs.bits { return 1 }
     return 0
-}
-
-fn hir_checked_neg_i64(v: i64) -> Option[i64] {
-    if v == HIR_CONST_I64_MIN { return None }
-    return Some(-v)
-}
-
-fn hir_checked_add_i64(lhs: i64, rhs: i64) -> Option[i64] {
-    if rhs > 0 && lhs > HIR_CONST_I64_MAX - rhs { return None }
-    if rhs < 0 && lhs < HIR_CONST_I64_MIN - rhs { return None }
-    return Some(lhs + rhs)
-}
-
-fn hir_checked_sub_i64(lhs: i64, rhs: i64) -> Option[i64] {
-    if rhs < 0 && lhs > HIR_CONST_I64_MAX + rhs { return None }
-    if rhs > 0 && lhs < HIR_CONST_I64_MIN + rhs { return None }
-    return Some(lhs - rhs)
-}
-
-fn hir_checked_mul_i64(lhs: i64, rhs: i64) -> Option[i64] {
-    if lhs == 0 || rhs == 0 { return Some(0) }
-    if lhs == HIR_CONST_I64_MIN {
-        if rhs == 1 { return Some(HIR_CONST_I64_MIN) }
-        return None
-    }
-    if rhs == HIR_CONST_I64_MIN {
-        if lhs == 1 { return Some(HIR_CONST_I64_MIN) }
-        return None
-    }
-    if lhs > 0 && rhs > 0 {
-        if lhs > HIR_CONST_I64_MAX / rhs { return None }
-    } else if lhs > 0 && rhs < 0 {
-        if rhs < HIR_CONST_I64_MIN / lhs { return None }
-    } else if lhs < 0 && rhs > 0 {
-        if lhs < HIR_CONST_I64_MIN / rhs { return None }
-    } else {
-        if lhs < HIR_CONST_I64_MAX / rhs { return None }
-    }
-    return Some(lhs * rhs)
 }
 
 fn hir_const_is_supported_unary_op(op: i64) -> bool {
@@ -1296,6 +1254,10 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         if semi > 0 {
             let elem = hir_resolve_type_key_str(hir, ctx, str_slice(inner_s, 0, semi))
             let len_s = str_slice(inner_s, semi + 1, str_len(inner_s))
+            if str_starts_with(len_s, "T$") {
+                let expr = hir_resolve_type_key_str(hir, ctx, len_s)
+                return hir.pool.intern_array(elem, 3221225472 | expr)
+            }
             let arr_len: u32 = if let Some(n) = hir_parse_int_literal(len_s) { if n >= 0 { hir_u32(n) } else { 0 } } else { 0 }
             return hir.pool.intern_array(elem, arr_len)
         }
@@ -1419,42 +1381,68 @@ pub fn hir_validate_and_intern_const_arg(hir: TypedHir, span: AstSpan, value: i6
     return hir.pool.intern_type_param("$const$" + dec, hir_u32(value))
 }
 
-pub fn hir_validate_const_args(hir: TypedHir, start: u32, count: u32, args: DomainVec[u32], span: AstSpan) -> void {
-    let mut i: i64 = 0
-    while i < hir_i64(count) && i < args.len() {
-        let param = hir.pool.type_row(hir.extra_u32.index_get(hir_i64(start) + i))
-        let arg = args.index_get(i)
-        i += 1
-        if param.kind != HIR_TY_PARAM || param.tag_bits != 1 || arg == HIR_NONE || arg == HIR_TID_ERROR { continue }
-        let row = hir.pool.type_row(arg)
-        let name = if row.kind == HIR_TY_PARAM { hir.pool.sym_text(row.name_sym) } else { "" }
-        let symbolic = row.kind == HIR_TY_PARAM && row.tag_bits == 1
-        if !symbolic && !str_starts_with(name, "$const$") && !str_starts_with(name, "$cexpr$") {
-            hir.diags.error("E0202", span, "expected constant argument for const generic parameter")
-            continue
-        }
-        let is_bool = name == "$const$true" || name == "$const$false" ||
-                      (symbolic && row.second == HIR_TID_BOOL) ||
-                      (str_starts_with(name, "$cexpr$") && row.first == HIR_TID_BOOL)
-        if is_bool != (param.second == HIR_TID_BOOL) {
-            hir.diags.error("E0202", span, "const generic argument type mismatch")
-        } else if param.second == HIR_TID_USIZE && str_starts_with(name, "$const$-") {
-            hir.diags.error("E0202", span, "const generic argument for `usize` cannot be negative")
-        }
+fn const_op(node: AstNode) -> String {
+    let op = hir_i64(node.data0)
+    if node.kind == AST_EXPR_UNARY {
+        if op == TOK_MINUS { return "neg" }
+        if op == TOK_BANG { return "!" }
+        if op == TOK_TILDE { return "~" }
+        return ""
     }
+    if op == TOK_PLUS { return "+" }
+    if op == TOK_MINUS { return "-" }
+    if op == TOK_STAR { return "*" }
+    if op == 47 { return "/" }
+    if op == 37 { return "%" }
+    if op == TOK_SHL { return "<<" }
+    if op == TOK_SHR { return ">>" }
+    if op == TOK_AMP { return "&" }
+    if op == TOK_PIPE { return "|" }
+    if op == 94 { return "^" }
+    if op == TOK_EQEQ { return "==" }
+    if op == TOK_NE { return "!=" }
+    return ""
 }
 
-pub fn hir_checked_generic_inst(hir: TypedHir, base: TypeId, args: DomainVec[u32], span: AstSpan) -> TypeId {
-    let row = hir.pool.type_row(base)
-    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.def_id != HIR_NONE {
-        let td = hir.types.index_get(hir_i64(row.def_id))
-        if !td.is_imported { hir_validate_const_args(hir, td.type_param_start, td.type_param_len, args, span) }
+fn const_has_param(arena: AstArena, tparams: DomainMap[String, u32], id: u32, depth: i64) -> bool {
+    if id == AST_NONE || depth >= HIR_CONST_EVAL_MAX_DEPTH { return false }
+    let node = arena.node(id)
+    if node.kind == AST_EXPR_IDENT { return tparams.contains(arena.str_at(node.data0)) }
+    if node.kind == AST_EXPR_GROUP { return const_has_param(arena, tparams, node.data0, depth + 1) }
+    if node.kind == AST_EXPR_UNARY || node.kind == AST_EXPR_BINARY {
+        if const_has_param(arena, tparams, node.data1, depth + 1) { return true }
+        return node.kind == AST_EXPR_BINARY && const_has_param(arena, tparams, node.data2, depth + 1)
     }
-    return hir.pool.intern_generic_inst(base, args)
+    return false
+}
+
+fn encode_const_term(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                     tparams: DomainMap[String, u32], id: u32, depth: i64) -> String {
+    if id == AST_NONE || depth >= HIR_CONST_EVAL_MAX_DEPTH { return "" }
+    let node = arena.node(id)
+    if node.kind == AST_EXPR_IDENT {
+        if let Some(tp) = tparams.get(arena.str_at(node.data0)) { return hir_const_term(hir, tp) }
+    }
+    if node.kind == AST_EXPR_GROUP { return encode_const_term(arena, hir, ctx, tparams, node.data0, depth + 1) }
+    if node.kind == AST_EXPR_BOOL { return if node.flags != 0 { "true" } else { "false" } }
+    if node.kind == AST_EXPR_UNARY || node.kind == AST_EXPR_BINARY {
+        let op = const_op(node)
+        if op == "" { return "" }
+        let lhs = encode_const_term(arena, hir, ctx, tparams, node.data1, depth + 1)
+        if lhs == "" { return "" }
+        if node.kind == AST_EXPR_UNARY { return "(" + op + " " + lhs + ")" }
+        let rhs = encode_const_term(arena, hir, ctx, tparams, node.data2, depth + 1)
+        if rhs == "" { return "" }
+        return "(" + op + " " + lhs + " " + rhs + ")"
+    }
+    let ce = hir_eval_const_int_checked(arena, ctx, id)
+    if ce.status == HIR_CONST_EVAL_OK && !ce.is_unsigned_hi { return hir_fmt_i64(ce.value) }
+    return ""
 }
 
 pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
                               tparams: DomainMap[String, u32], id: u32) -> TypeId {
+    if id == AST_NONE { return HIR_TID_ERROR }
     let an = arena.node(id)
     if an.kind == AST_EXPR_GROUP {
         return hir_resolve_const_expr(arena, hir, ctx, tparams, an.data0)
@@ -1467,8 +1455,23 @@ pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveCon
         let name = arena.str_at(an.data0)
         if let Some(tp) = tparams.get(name) { return tp }
     }
+    let op = if an.kind == AST_EXPR_UNARY || an.kind == AST_EXPR_BINARY { const_op(an) } else { "" }
+    let is_bool = op == "!" || op == "==" || op == "!="
+    if const_has_param(arena, tparams, id, 0) {
+        let term = encode_const_term(arena, hir, ctx, tparams, id, 0)
+        if term == "" {
+            hir.diags.error("E0202", an.span, "unsupported constant expression")
+            return HIR_TID_ERROR
+        }
+        let ty = if is_bool { HIR_TID_BOOL } else { HIR_TID_I64 }
+        return hir.pool.intern_type_param("$cexpr$" + term, ty)
+    }
     let ce = hir_eval_const_int_checked(arena, ctx, id)
     if ce.status == HIR_CONST_EVAL_OK {
+        if is_bool {
+            if ce.value != 0 { return hir.pool.intern_type_param("$const$true", 1) }
+            return hir.pool.intern_type_param("$const$false", 0)
+        }
         return hir_validate_and_intern_const_arg(hir, an.span, ce.value, ce.is_unsigned_hi)
     }
     if ce.status == HIR_CONST_EVAL_INVALID {
@@ -1626,33 +1629,11 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
 
     if node.kind == AST_TYPE_ARRAY {
         let elem = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tparams, self_ty, node.data0)
-        if node.data1 != AST_NONE && arena.node(node.data1).kind == AST_EXPR_IDENT {
-            let cname = arena.str_at(arena.node(node.data1).data0)
-            if let Some(tp_tid) = tparams.get(cname) {
-                let tp_row = hir.pool.type_row(tp_tid)
-                if tp_row.kind == HIR_TY_PARAM {
-                    return hir.pool.intern_array(elem, 2147483648 | tp_row.first)
-                }
-            }
-        }
-        let len_res = hir_eval_const_int_checked(arena, ctx, node.data1)
-        let len_span = if node.data1 != AST_NONE { arena.node(node.data1).span } else { node.span }
-        if len_res.status == HIR_CONST_EVAL_OK {
-            if len_res.is_unsigned_hi || len_res.value >= HIR_CONST_ARRAY_LEN_LIMIT {
-                hir.diags.error("E0202", len_span, "array length exceeds maximum supported length (2147483647)")
-                return HIR_TID_ERROR
-            }
-            if len_res.value < 0 {
-                hir.diags.error("E0202", len_span, "array length cannot be negative")
-                return HIR_TID_ERROR
-            }
-            return hir.pool.intern_array(elem, hir_u32(len_res.value))
-        } else if len_res.status == HIR_CONST_EVAL_INVALID {
-            hir.diags.error("E0202", len_res.span, len_res.message)
-            return HIR_TID_ERROR
-        }
-        hir.diags.error("E0202", len_span, "array length must be a constant or const parameter")
-        return HIR_TID_ERROR
+        if node.data1 == AST_NONE { return HIR_TID_ERROR }
+        let arg = hir_resolve_const_expr(arena, hir, ctx, tparams, node.data1)
+        let length = hir_array_const_len(hir, arg, arena.node(node.data1).span)
+        if length == HIR_NONE { return HIR_TID_ERROR }
+        return hir.pool.intern_array(elem, length)
     }
 
     if node.kind == AST_TYPE_REF {
