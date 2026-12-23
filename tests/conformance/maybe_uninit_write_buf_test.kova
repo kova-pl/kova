@@ -21,6 +21,10 @@ struct Pair {
     second: u32,
 }
 
+struct LargeBlock {
+    words: [64]u64,
+}
+
 struct ChunkReader {
     data: []u8,
     pos: i64,
@@ -81,8 +85,8 @@ fn test_maybe_uninit_single_slot() {
     unsafe { *p_mut = 99 }
     assert(assume_init[i64](slot) == 99)
 
-    let initialized = init[Pair](Pair { first: -1234567, second: 77 })
-    let p_const = as_ptr[Pair](initialized)
+    let mut initialized = init[Pair](Pair { first: -1234567, second: 77 })
+    let p_const = as_ptr[Pair](mut initialized)
     assert(unsafe { *p_const }.first == -1234567)
     let out = assume_init[Pair](initialized)
     assert(out.first == -1234567)
@@ -294,4 +298,137 @@ fn test_write_buf_read_from() {
         _ => false,
     })
     assert(wb.filled_len() == 2)
+}
+
+@test("as_ptr and as_mut_ptr return identical address of caller slot without copying")
+fn test_maybe_uninit_as_ptr_address_identity() {
+    let mut scalar = uninit[i64]()
+    let _ = write[i64](mut scalar, 10)
+    let sp_const = as_ptr[i64](mut scalar)
+    let sp_mut = as_mut_ptr[i64](mut scalar)
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(sp_mut) })
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(scalar.as_ptr()) })
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(scalar.as_mut_ptr()) })
+    unsafe { *sp_mut = 777 }
+    assert(unsafe { *sp_const } == 777)
+    assert(assume_init[i64](scalar) == 777)
+
+    let mut pair_slot = init[Pair](Pair { first: 11, second: 22 })
+    let pp_const = as_ptr[Pair](mut pair_slot)
+    let pp_mut = as_mut_ptr[Pair](mut pair_slot)
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pp_mut) })
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pair_slot.as_ptr()) })
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pair_slot.as_mut_ptr()) })
+    unsafe { *pp_mut = Pair { first: -999, second: 333 } }
+    assert(unsafe { *pp_const }.first == -999)
+    assert(unsafe { *pp_const }.second == 333)
+    let final_pair = assume_init[Pair](pair_slot)
+    assert(final_pair.first == -999)
+    assert(final_pair.second == 333)
+}
+
+@test("MaybeUninit supports large 512-byte structs ([64]u64)")
+fn test_maybe_uninit_large_struct() {
+    let mut slot = uninit[LargeBlock]()
+    let p_const = as_ptr[LargeBlock](mut slot)
+    let p_mut = as_mut_ptr[LargeBlock](mut slot)
+    assert(unsafe { builtin.addr(p_const) } == unsafe { builtin.addr(p_mut) })
+    assert(unsafe { builtin.addr(p_const) } == unsafe { builtin.addr(slot.as_ptr()) })
+
+    let mut payload = LargeBlock { words: [0; 64] }
+    for i in 0..64 {
+        payload.words[i] = builtin.lossy_to[u64](i * 17 + 3)
+    }
+    let written = write[LargeBlock](mut slot, payload)
+    assert(unsafe { builtin.addr(written) } == unsafe { builtin.addr(p_const) })
+
+    let snap = unsafe { *p_const }
+    assert(snap.words[0] == 3)
+    assert(snap.words[31] == 530)
+    assert(snap.words[63] == 1074)
+
+    let out = assume_init[LargeBlock](slot)
+    for i in 0..64 {
+        assert(out.words[i] == builtin.lossy_to[u64](i * 17 + 3))
+    }
+
+    let mut direct_arr = uninit[[64]u64]()
+    let mut raw_words: [64]u64 = [0; 64]
+    for i in 0..64 {
+        raw_words[i] = builtin.lossy_to[u64](1000 + i)
+    }
+    let wp = direct_arr.write(raw_words)
+    assert(unsafe { builtin.addr(wp) } == unsafe { builtin.addr(direct_arr.as_ptr()) })
+    let out_words = unsafe { direct_arr.assume_init() }
+    assert(out_words[0] == 1000)
+    assert(out_words[31] == 1031)
+    assert(out_words[63] == 1063)
+}
+
+@test("WriteBuf zero-capacity edge case and boundary advance/set_init safety")
+fn test_write_buf_zero_cap_and_boundaries() {
+    // Zero-capacity WriteBuf.uninit
+    let mut one_uninit = uninit_array[u8, 1]()
+    let empty_uninit = array_as_mut_slice[u8, 1](mut one_uninit)[0..0]
+    let mut zb = WriteBuf.uninit(empty_uninit)
+    assert(zb.capacity() == 0)
+    assert(zb.len() == 0)
+    assert(zb.filled_len() == 0)
+    assert(zb.initialized_len() == 0)
+    assert(zb.remaining() == 0)
+    assert_eq(zb.filled().len(), 0)
+    assert_eq(zb.filled_mut().len(), 0)
+    assert_eq(zb.initialized().len(), 0)
+    assert_eq(zb.unfilled_mut().len(), 0)
+    assert(!zb.put_byte(42))
+    assert(zb.append("abc".as_bytes()) == 0)
+    zb.set_init(0)
+    zb.advance(0)
+    zb.clear()
+    assert(zb.filled_len() == 0)
+    assert(zb.initialized_len() == 0)
+
+    let mut reader = ChunkReader { data: "hello".as_bytes(), pos: 0, max_chunk: 4, calls: 0 }
+    let zread = zb.read_from(mut reader) catch { assert(false); return }
+    assert(zread == 0)
+    assert_eq(reader.calls, 0)
+
+    // Zero-capacity WriteBuf.new
+    let mut one_init: []mut u8 = [7]
+    let mut zn = WriteBuf.new(one_init[0..0])
+    assert(zn.capacity() == 0)
+    assert(zn.filled_len() == 0)
+    assert(zn.initialized_len() == 0)
+    assert(zn.remaining() == 0)
+    assert_eq(zn.unfilled_mut().len(), 0)
+    assert(!zn.put_byte(9))
+    assert(zn.append("xyz".as_bytes()) == 0)
+    zn.set_init(0)
+    zn.advance(0)
+    assert(zn.filled_len() == 0)
+    assert(zn.initialized_len() == 0)
+
+    // Exact-capacity boundary safety for set_init and advance, plus append clamping
+    let mut raw = uninit_array[u8, 4]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
+    let p0 = wb.unfilled_ptr()
+    unsafe {
+        *p0 = 10
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 1) = 20
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 2) = 30
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 3) = 40
+    }
+    wb.set_init(4)
+    assert(wb.initialized_len() == 4)
+    wb.set_init(0)
+    assert(wb.initialized_len() == 4)
+    wb.advance(4)
+    assert(wb.filled_len() == 4)
+    assert(wb.remaining() == 0)
+    wb.advance(0)
+    assert(wb.filled_len() == 4)
+    assert(!wb.put_byte(50))
+    assert(wb.append("overflow".as_bytes()) == 0)
+    assert(wb.filled()[0] == 10)
+    assert(wb.filled()[3] == 40)
 }

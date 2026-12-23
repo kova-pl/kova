@@ -1779,7 +1779,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
     auto emit_copy_val_to_ptr = [&](llvm::IRBuilder<>& b, llvm::Value* val, llvm::Value* dst,
                                     uint64_t dst_align,
                                     llvm::SmallVectorImpl<llvm::Instruction*>& dead_loads) {
-        if (!val || !dst) return;
+        if (!val || !dst || llvm::isa<llvm::UndefValue>(val)) return;
         const uint64_t eff_align = std::max<uint64_t>(1u, dst_align);
         llvm::Type* vty = val->getType();
         if (is_large_agg_type(vty)) {
