@@ -61,6 +61,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args.rounds, 5)
         self.assertEqual(run.parse_args(["--rounds", "8", "--smoke"]).rounds, 1)
         self.assertTrue(run.parse_args(["--verify-sync"]).verify_sync)
+        self.assertTrue(run.parse_args(["--serde-json"]).serde_json)
 
     def test_nonpositive_rounds_fail(self):
         with self.assertRaises(SystemExit) as result, patch("sys.stderr"):
