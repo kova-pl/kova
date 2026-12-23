@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -104,6 +105,24 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(row["median_ns"], samples[1])
         self.assertEqual(row["p95_ns"], samples[1])
         self.assertAlmostEqual(row["ops_per_sec"], 1e9 / samples[1], places=4)
+
+    def standalone_counters(self, flag):
+        output = self.bench(flag, "--runs=1", "--warmup=0")
+        self.assertIn(": median ", output)
+        line, = [line for line in output.splitlines() if line.startswith("Counters: ")]
+        return json.loads(line.removeprefix("Counters: "))
+
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires native allocation hooks")
+    def test_standalone_alloc_audit(self):
+        for flag in ("--alloc-audit", "--track-alloc=native"):
+            with self.subTest(flag=flag):
+                data = self.standalone_counters(flag)
+                self.assertIn("native_alloc_calls", data["logical_counters"])
+
+    def test_standalone_pmu(self):
+        data = self.standalone_counters("--pmu")
+        self.assertIn(data["pmu"]["status"], ("ok", "unavailable"))
+        self.assertNotIn("native_alloc_calls", data["logical_counters"])
 
     def test_measured_runs_sum_counters(self):
         self.main.write_text("""package workload
