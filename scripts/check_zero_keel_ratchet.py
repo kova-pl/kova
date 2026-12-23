@@ -12,6 +12,38 @@ ROOT = Path(__file__).resolve().parents[1]
 CEILING = 1500
 
 
+def update_blockers():
+    """Return index entries that make an --update count incomplete."""
+    statuses = subprocess.check_output(
+        ["git", "ls-files", "-v", "-z", "--cached"],
+        cwd=ROOT,
+    )
+    skip_worktree = set()
+    for entry in statuses.split(b"\0"):
+        tag, separator, raw = entry.partition(b" ")
+        if separator and tag == b"S":
+            skip_worktree.add(raw)
+
+    entries = subprocess.check_output(
+        ["git", "ls-files", "-s", "-z", "--cached"],
+        cwd=ROOT,
+    )
+    blockers = []
+    for entry in entries.split(b"\0"):
+        metadata, separator, raw = entry.partition(b"\t")
+        if not separator:
+            continue
+        mode = metadata.split(b" ", 1)[0]
+        if mode == b"160000":  # Submodule gitlink, not a tracked file.
+            continue
+        relative = Path(os.fsdecode(raw))
+        if raw in skip_worktree:
+            blockers.append(f"skip-worktree: {relative.as_posix()}")
+        elif not os.path.lexists(ROOT / relative):
+            blockers.append(f"missing from disk: {relative.as_posix()}")
+    return blockers
+
+
 def matching_files():
     # Include new files before staging. Git applies ignore rules to untracked paths.
     paths = subprocess.check_output(
@@ -44,6 +76,18 @@ def main():
     parser.add_argument("--update", action="store_true",
                         help="lower the ceiling in this script to the current count")
     args = parser.parse_args()
+    if args.update:
+        blockers = update_blockers()
+        if blockers:
+            print("FAIL: refusing --update because the checkout is sparse or incomplete:",
+                  file=sys.stderr)
+            for blocker in blockers[:10]:
+                print(f"  {blocker}", file=sys.stderr)
+            if len(blockers) > 10:
+                print(f"  ... and {len(blockers) - 10} more", file=sys.stderr)
+            print("Restore the missing files or disable sparse checkout, then retry.",
+                  file=sys.stderr)
+            return 1
     matches = list(matching_files())
     if args.verbose:
         for path in matches:
