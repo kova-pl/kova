@@ -277,6 +277,31 @@ fn main() -> i64 {{
             "duplicate logical counter field: heap_alloc_total",
         )
 
+    def test_duplicate_counter_sections(self):
+        for key, snapshot, args in (
+            ("logical_counters", '{"logical_counters":{},"logical_counters":{}}', []),
+            ("pmu", '{"logical_counters":{},"pmu":{"status":"unavailable"},'
+                    '"pmu":{"status":"unavailable"}}', ["--pmu"]),
+            ("pmu", '{"logical_counters":{},"pmu":{},"pmu":{}}', []),
+        ):
+            with self.subTest(key=key, args=args):
+                self.assert_duplicate_counter_rejected(
+                    snapshot, "duplicate counter section: " + key, *args,
+                )
+
+    def test_duplicate_pmu_fields(self):
+        for key, fields, args in (
+            ("status", '"status":"unavailable","status":"unavailable"', ["--pmu"]),
+            ("instructions_retired", '"status":"ok","instructions_retired":1,'
+                                     '"instructions_retired":2', ["--pmu"]),
+            ("cycles", '"cycles":1,"cycles":2', []),
+        ):
+            with self.subTest(key=key):
+                self.assert_duplicate_counter_rejected(
+                    '{"logical_counters":{},"pmu":{' + fields + '}}',
+                    "duplicate pmu field: " + key, *args,
+                )
+
     def test_missing_counter_section_on_second_run(self):
         first = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 10}}
         for missing in first:

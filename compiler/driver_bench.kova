@@ -6,7 +6,7 @@ import host_platform
 import runtime_abi
 import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
-import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.json.{JsonBuilder, JsonCursor}
 import std.process.{Cmd}
 import std.text.{byte_len, contains, ends_with, parse_i64, split, split_once, starts_with, trim}
 
@@ -326,24 +326,31 @@ struct BenchCounter {
 
 // Merge objects by key, summing totals, retaining peaks and replacing final gauges.
 // Validate this run independently so earlier runs cannot supply missing sections.
-fn bench_pmu_complete(value: String) -> Result[bool, JsonDecodeErr] {
+fn bench_pmu_complete(value: String, required: bool) -> Result[bool, String] {
+    let invalid = "invalid benchmark counters"
+    let mut seen = DomainSet[String].create()
+    defer seen.drop()
     let cursor = JsonCursor.new(value)
-    cursor.expect_object_start()?
+    cursor.expect_object_start() catch { return Err(invalid) }
     let mut status = ""
     let mut has_instructions = false
-    while let Some(key) = cursor.next_object_field()? {
-        if key == "status" {
-            status = cursor.read_string()?
+    while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
+        if !seen.insert(key) { return Err("duplicate pmu field: " + key) }
+        if !required {
+            cursor.skip_value() catch { return Err(invalid) }
+        } else if key == "status" {
+            status = cursor.read_string() catch { return Err(invalid) }
             if status != "ok" && status != "unavailable" { return Ok(false) }
         } else if key == "instructions_retired" {
-            let count = parse_i64(cursor.read_raw_value()?) ?? { return Ok(false) }
+            let raw = cursor.read_raw_value() catch { return Err(invalid) }
+            let count = parse_i64(raw) ?? { return Ok(false) }
             if count < 0 { return Ok(false) }
             has_instructions = true
         } else {
-            cursor.skip_value()?
+            cursor.skip_value() catch { return Err(invalid) }
         }
     }
-    return Ok(status == "unavailable" || (status == "ok" && has_instructions))
+    return Ok(!required || status == "unavailable" || (status == "ok" && has_instructions))
 }
 
 fn bench_logical_complete(value: String, native_alloc: bool) -> Result[bool, String] {
@@ -374,10 +381,16 @@ fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bo
     while let Some(key) = cursor.next_object_field() catch { return Err(invalid) } {
         let value = cursor.read_raw_value() catch { return Err(invalid) }
         if key == "logical_counters" {
+            if logical { return Err("duplicate counter section: " + key) }
             if !starts_with(value, "{") || !bench_logical_complete(value, native_alloc)? { return Ok(false) }
             logical = true
+        } else if key == "pmu" {
+            if pmu { return Err("duplicate counter section: " + key) }
+            if require_pmu || starts_with(value, "{") {
+                if !bench_pmu_complete(value, require_pmu)? { return Ok(false) }
+            }
+            pmu = true
         }
-        if require_pmu && key == "pmu" { pmu = bench_pmu_complete(value) catch { return Err(invalid) } }
     }
     cursor.expect_eof() catch { return Err(invalid) }
     return Ok(logical && (!require_pmu || pmu))
