@@ -16,7 +16,13 @@ package provider
 @inline(never)
 pub fn report(value: i64) { print_i64(value) }
 @inline(always)
-pub fn emit(value: u8) { report(builtin.to[i64](value)) }
+pub fn emit(value: u8) {
+    let mut number = builtin.to[i64](value)
+    increment(mut number)
+    report(number)
+}
+@inline(never)
+fn increment(mut number: i64) { number += 1 }
 """
 
 MAIN = """\
@@ -63,7 +69,7 @@ class CrossModuleInline(unittest.TestCase):
                 text=True, capture_output=True, timeout=240)
             self.assertEqual(build.returncode, 0, build.stderr)
             output = subprocess.check_output([app], text=True, timeout=240)
-            self.assertEqual(output.split(), ["255", "255", "255", "65535"])
+            self.assertEqual(output.split(), ["256", "255", "255", "65535"])
             asm = subprocess.check_output([*disassemble, app], text=True, timeout=240)
 
         # Include tail calls. The noinline control verifies symbol resolution.
