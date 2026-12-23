@@ -57,8 +57,38 @@ class FreestandingRunnerTest(unittest.TestCase):
         self.assertEqual(RATCHET.check_sizes(report), [])
 
     def test_size_ratchet_rejects_outside_window(self):
-        report = {"size_ratchet": [{"family": "kova", "gzip_bytes": 1}]}
+        report = {
+            "size_ratchet": [
+                {"family": "kova", "gzip_bytes": 1},
+                {"family": "rust", "gzip_bytes": 60 * 1024},
+            ]
+        }
         self.assertEqual(len(RATCHET.check_sizes(report)), 1)
+
+    def test_size_ratchet_rejects_missing_size_ratchet(self):
+        diagnostics = RATCHET.check_sizes({})
+        self.assertEqual(len(diagnostics), 1)
+        self.assertIn("size_ratchet", diagnostics[0])
+
+    def test_size_ratchet_rejects_empty_size_ratchet(self):
+        diagnostics = RATCHET.check_sizes({"size_ratchet": []})
+        self.assertEqual(
+            diagnostics,
+            ["kova: missing size ratchet row", "rust: missing size ratchet row"],
+        )
+
+    def test_size_ratchet_rejects_duplicate_family(self):
+        report = {
+            "size_ratchet": [
+                {"family": "kova", "gzip_bytes": 80 * 1024},
+                {"family": "kova", "gzip_bytes": 81 * 1024},
+                {"family": "rust", "gzip_bytes": 60 * 1024},
+            ]
+        }
+        self.assertEqual(
+            RATCHET.check_sizes(report),
+            ["kova: duplicate size ratchet row"],
+        )
 
 
 if __name__ == "__main__":
