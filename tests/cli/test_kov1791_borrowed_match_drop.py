@@ -171,6 +171,28 @@ fn main() -> i64 {
 
     def test_owning_binding_or_move_from_borrowed_scrutinee_rejected_with_e0713(self):
         cases = (
+            ("return_from_local_match", """
+import std.collections.{Vec}
+fn bad() -> Vec[bool] {
+    let v: Option[Vec[bool]] = Some(Vec[bool].new())
+    return match v {
+        Some(xs) => xs,
+        None => Vec[bool].new(),
+    }
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("return_from_local_if_let", """
+import std.collections.{Vec}
+fn bad() -> Vec[bool] {
+    let v: Option[Vec[bool]] = Some(Vec[bool].new())
+    if let Some(xs) = v {
+        return xs
+    }
+    return Vec[bool].new()
+}
+fn main() -> i64 { return 0 }
+"""),
             ("move_pat_on_borrowed_wrap", """
 import std.mem.shared_handle.{SharedHandle}
 enum Wrap { A(SharedHandle[i64]), Empty }
