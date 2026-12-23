@@ -1408,6 +1408,35 @@ static void test_pir_structs_sret_closures(const char *directory)
     free(blob);
 }
 
+static void test_pir_seed_tuple_order(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "seed_tuple");
+    uint32_t i32 = cb_type(&b, 5 /*I32*/, 0, 0, 4, cb_sym(&b, "i32"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t str = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t start = cb_field(&b, cb_sym(&b, "0"), i32, 0, 0);
+    cb_field(&b, cb_sym(&b, "1"), str, 0, 0);
+    /* Stage-0 emits tuples without STRUCT_C. */
+    uint32_t tuple = cb_type(&b, 23 /*STRUCT*/, 0, 0, 0, cb_sym(&b, "$tuple_2560"),
+                             TB_NONE, TB_NONE, start, 2);
+    uint32_t param = cb_field(&b, cb_sym(&b, "pair"), tuple, 0, 0);
+    uint32_t fn = cb_func(&b, "first", "first", i32, param, 1, 0, TB_NONE);
+    b.funcs[fn].pod_index = b.pod_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, tuple, b.fields[param].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 16 /*EXTRACT*/, 0, 1, i32, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    cb_block(&b, cb_extra(&b, 2), 1, 1);
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "seed_tuple.pir"};
+    pir_compile_and_verify(directory, "seed_tuple", blob, sz, &opts, 0,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "type { i32, %keel.text }");
+    free(blob);
+}
+
 static void test_pir_transparent_markers(const char *directory)
 {
     cbpir_builder b;
@@ -2312,6 +2341,8 @@ int main(int argc, char **argv)
     test_pir_arith_ctrl_main(directory);
     phase("test_pir_structs_sret_closures");
     test_pir_structs_sret_closures(directory);
+    phase("test_pir_seed_tuple_order");
+    test_pir_seed_tuple_order(directory);
     phase("test_pir_transparent_markers");
     test_pir_transparent_markers(directory);
     phase("test_pir_poly_tls_atomics");

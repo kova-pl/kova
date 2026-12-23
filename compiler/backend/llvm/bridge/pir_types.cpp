@@ -302,7 +302,8 @@ static bool compute_struct_field_order(PirTypeCache& types, const cbpir::CbpirTy
         return false;
     }
 
-    const bool trap = view.sym_str(t.name_sym) == "$isolate.native_trap";
+    const auto name = view.sym_str(t.name_sym);
+    const bool trap = name == "$isolate.native_trap";
     for (uint32_t fi = 0; fi < t.extra_len; ++fi) {
         const auto& fld = view.fields[t.extra_start + fi];
         if (!transparent && fld.align && !is_valid_alignment(fld.align)) {
@@ -320,7 +321,8 @@ static bool compute_struct_field_order(PirTypeCache& types, const cbpir::CbpirTy
     }
     constexpr auto fixed = cbpir::CBPIR_TYF_PACKED | cbpir::CBPIR_TYF_STRUCT_C |
                            cbpir::CBPIR_TYF_TRANSPARENT | cbpir::CBPIR_TYF_EXPLICIT_TAG;
-    if (!(t.flags & fixed) && t.extra_len > 1u) {
+    // Stage-0 tuples use positional extracts even when STRUCT_C is absent.
+    if (!(t.flags & fixed) && t.extra_len > 1u && !name.starts_with("$tuple_")) {
         std::stable_sort(order.begin(), order.end(), [](const OrderedField& a, const OrderedField& b) {
             return a.align > b.align;
         });

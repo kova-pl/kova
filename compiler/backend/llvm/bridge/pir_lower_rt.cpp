@@ -299,7 +299,7 @@ bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
         }
         return true;
     }
-    // Follow the physical layout, including explicit padding in custom bodies.
+    // Physical indices preserve Stage-0 tuple order and account for custom padding.
     const auto* info = types_.get_struct_fields(type_id, err);
     if (!info) return false;
     auto* body = llvm::cast<llvm::StructType>(types_.get_type(type_id, err));
