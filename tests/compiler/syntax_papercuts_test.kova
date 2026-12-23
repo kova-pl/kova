@@ -1,5 +1,13 @@
 package syntax_papercuts_test
 
+import tests.compiler.wide_constants.{IMPORTED_BIG, IMPORTED_NEG}
+import stage1.kinds.{TOK_PLUS}
+import stage1.kova_syntax_arena.{AstArena, AstSpan, AST_EXPR_BOOL, AST_EXPR_BINARY, syn_to_u32}
+import stage1.kova_hir_pool.{HirTargetLayout}
+import stage1.kova_hir_resolve_exports.{
+    HirResolveContext, hir_eval_const_int_checked, HIR_CONST_EVAL_INVALID,
+}
+
 @test("complement preserves all integer types")
 fn complement() {
     let a = 5i8
@@ -297,14 +305,14 @@ fn wide_named_constants() {
     assert_eq(items[0] + signed[0], 15)
 }
 
-const BYTE_MASK: u8 = ~0
+const BYTE_MASK_U8: u8 = ~0
 
 @test("complement uses the declaration or left operand width")
 fn contextual_complement() {
     let items: [(255u8 / ~0)]i64 = [7]
     let nested: [(255u8 / (~(1 - 1)))]i64 = [8]
     assert_eq(items[0] + nested[0], 15)
-    assert_eq(BYTE_MASK, 255u8)
+    assert_eq(BYTE_MASK_U8, 255u8)
 }
 
 fn match_byte(x: i8) -> bool {
@@ -330,4 +338,73 @@ fn boolean_constant_types() {
     let second: bool = COMPARED_FLAG
     assert(first)
     assert(!second)
+}
+
+fn wide_literal_arm(x: u128) -> bool {
+    return match x {
+        18446744073709551616u128 => true
+        _ => false
+    }
+}
+
+fn wide_named_arm(x: u128) -> bool {
+    return match x {
+        WIDE_UNSIGNED => true
+        _ => false
+    }
+}
+
+fn wide_signed_arm(x: i128) -> bool {
+    return match x {
+        WIDE_SIGNED => true
+        _ => false
+    }
+}
+
+@test("wide literal and named patterns compare both limbs")
+fn wide_patterns() {
+    assert(!wide_literal_arm(0u128))
+    assert(wide_literal_arm(WIDE_UNSIGNED))
+    assert(!wide_named_arm(0u128))
+    assert(!wide_named_arm(WIDE_UNSIGNED + 1u128))
+    assert(wide_named_arm(WIDE_UNSIGNED))
+    assert(!wide_signed_arm(0i128))
+    assert(wide_signed_arm(signed_minimum()))
+}
+
+@test("imported wide constants retain magnitude and sign in array lengths")
+fn imported_wide_lengths() {
+    let a: [(IMPORTED_BIG >> 64)]i64 = [3]
+    let b: [((-IMPORTED_NEG) >> 64)]i64 = [4]
+    assert_eq(a[0] + b[0], 7)
+    let matched = match 0u128 {
+        IMPORTED_BIG => true
+        _ => false
+    }
+    assert(!matched)
+}
+
+const LEFT_LITERAL: usize = 1 + 2u8
+const RIGHT_LITERAL: usize = 2u8 + 1
+const GROUPED_LITERAL: usize = 1 + (2u8)
+const NESTED_LITERAL: usize = 1 + (1u8 + 1)
+
+@test("a typed operand sets the addition width in either order")
+fn contextual_addition() {
+    assert_eq(LEFT_LITERAL, 3usize)
+    assert_eq(RIGHT_LITERAL, 3usize)
+    assert_eq(GROUPED_LITERAL, 3usize)
+    assert_eq(NESTED_LITERAL, 3usize)
+}
+
+@test("array length evaluation rejects true + true")
+fn boolean_array_length() {
+    let arena = AstArena.new(0)
+    defer arena.destroy()
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    let span = AstSpan { tok_start: 1, tok_end: 2, file_id: 0, col: 1, line: 1 }
+    let flag = arena.alloc_node(AST_EXPR_BOOL, 1, span, 0, 0, 0, 0)
+    let sum = arena.alloc_node(AST_EXPR_BINARY, 0, span, syn_to_u32(TOK_PLUS), flag, flag, 0)
+    assert_eq(hir_eval_const_int_checked(arena, ctx, sum).status, HIR_CONST_EVAL_INVALID)
 }

@@ -65,8 +65,8 @@ import stage1.pir.hir_to_cbpir_agg.{
     h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
     h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty,
-    h2c_maybe_coerce_dyn, h2c_neg_u128, h2c_numeric_flags, h2c_parse_char_code, h2c_parse_f64_bits,
-    h2c_parse_int_128, h2c_parse_int_u64, h2c_ptr_mut_void_ty, h2c_resolve_struct_field_idx, h2c_suspend_opcode,
+    h2c_maybe_coerce_dyn, h2c_numeric_flags, h2c_parse_char_code, h2c_parse_f64_bits,
+    h2c_parse_int_u64, h2c_ptr_mut_void_ty, h2c_resolve_struct_field_idx, h2c_suspend_opcode,
     h2c_u32, h2c_update_op,
 }
 import stage1.storage.vec.{DomainVec}
@@ -83,7 +83,7 @@ import stage1.pir.hir_to_cbpir_stmt.{
     h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_register_local_drop,
 }
 
-import stage1.pir.hir_to_cbpir_match.{h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_lower_pat_arm_block, h2c_pat_is_complex}
+import stage1.pir.hir_to_cbpir_match.{h2c_emit_int128_const, h2c_lower_int_literal, h2c_lower_complex_if_let, h2c_lower_complex_match, h2c_lower_pat_arm_block, h2c_pat_is_complex}
 
 fn h2c_try_eval_const_i64(ctx: H2cCtx, expr_id: u32, depth: i64) -> Option[i64] {
     if depth > 12 || expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return None }
@@ -334,88 +334,6 @@ pub fn h2c_lower_expr_hook_cb(ctx: H2cCtx, pb: PodBuilder, expr_id: u32) -> Resu
     let mut mctx = ctx
     let mut mpb = pb
     return h2c_lower_expr(mut mctx, mpb, expr_id)
-}
-
-fn h2c_emit_int128_const(mut ctx: H2cCtx, mut pb: PodBuilder, cb_ty: u32,
-                         hi: u64, lo: u64, span: AstSpan) -> Result[(u32, PodBuilder), String] {
-    let kind = ctx.pool.types.index_get(h2c_i64(cb_ty)).kind
-    let is_u128 = kind == CBPIR_TY_U128
-    let is_i128 = kind == CBPIR_TY_I128
-    if !is_u128 && !is_i128 {
-        let cid = ctx.pool.intern_const_scalar(lo, CBPIR_CONST_INT, cb_ty)?
-        return Ok((pb.emit_val(CBPIR_OP_CONST, 0, cb_ty, cid, 0, 0, span), pb))
-    }
-    let sign_bit: u64 = 0x8000000000000000
-    let all_ones: u64 = builtin.bitcast[u64](-1)
-    if is_u128 && hi == 0 {
-        let cid = ctx.pool.intern_const_scalar(lo, CBPIR_CONST_INT, cb_ty)?
-        return Ok((pb.emit_val(CBPIR_OP_CONST, 0, cb_ty, cid, 0, 0, span), pb))
-    }
-    if is_i128 && ((hi == 0 && (lo & sign_bit) == 0) || (hi == all_ones && (lo & sign_bit) != 0)) {
-        let cid = ctx.pool.intern_const_scalar(lo, CBPIR_CONST_INT, cb_ty)?
-        return Ok((pb.emit_val(CBPIR_OP_CONST, 0, cb_ty, cid, 0, 0, span), pb))
-    }
-    let nfl = h2c_numeric_flags(ctx, cb_ty)
-    if hi == 0 {
-        let lo_cid = ctx.pool.intern_const_scalar(lo, CBPIR_CONST_INT, ctx.u64_tid)?
-        let lo_u64 = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, lo_cid, 0, 0, span)
-        let lo_128 = pb.emit_val(CBPIR_OP_CAST, nfl, cb_ty, lo_u64, 0, 0, span)
-        return Ok((lo_128, pb))
-    }
-    let hi_cid = ctx.pool.intern_const_scalar(hi, CBPIR_CONST_INT, ctx.u64_tid)?
-    let hi_u64 = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, hi_cid, 0, 0, span)
-    let hi_128 = pb.emit_val(CBPIR_OP_CAST, nfl, cb_ty, hi_u64, 0, 0, span)
-    let sh_cid = ctx.pool.intern_const_scalar(64, CBPIR_CONST_INT, cb_ty)?
-    let sh_64 = pb.emit_val(CBPIR_OP_CONST, 0, cb_ty, sh_cid, 0, 0, span)
-    let hi_shl = pb.emit_val(CBPIR_OP_SHL, nfl, cb_ty, hi_128, sh_64, 0, span)
-    if lo == 0 {
-        return Ok((hi_shl, pb))
-    }
-    let lo_cid = ctx.pool.intern_const_scalar(lo, CBPIR_CONST_INT, ctx.u64_tid)?
-    let lo_u64 = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, lo_cid, 0, 0, span)
-    let lo_128 = pb.emit_val(CBPIR_OP_CAST, nfl, cb_ty, lo_u64, 0, 0, span)
-    let combined = pb.emit_val(CBPIR_OP_BIT_OR, nfl, cb_ty, hi_shl, lo_128, 0, span)
-    return Ok((combined, pb))
-}
-
-fn h2c_lower_int_literal(mut ctx: H2cCtx, mut pb: PodBuilder, cb_ty: u32,
-                         raw: String, force_neg: bool, span: AstSpan) -> Result[(u32, PodBuilder), String] {
-    let parsed = h2c_parse_int_128(raw, force_neg)
-    if parsed.overflow {
-        return Err("integer literal overflows 128-bit integer range: " + raw)
-    }
-    let kind = ctx.pool.types.index_get(h2c_i64(cb_ty)).kind
-    let sign_bit: u64 = 0x8000000000000000
-    if kind == CBPIR_TY_U128 {
-        if parsed.neg && (parsed.hi != 0 || parsed.lo != 0) {
-            return Err("negative integer literal out of range for u128: -" + raw)
-        }
-        return h2c_emit_int128_const(mut ctx, pb, cb_ty, parsed.hi, parsed.lo, span)
-    }
-    if kind == CBPIR_TY_I128 {
-        if !parsed.neg {
-            if (parsed.hi & sign_bit) != 0 {
-                return Err("integer literal overflows i128 range: " + raw)
-            }
-            return h2c_emit_int128_const(mut ctx, pb, cb_ty, parsed.hi, parsed.lo, span)
-        }
-        if parsed.hi > sign_bit || (parsed.hi == sign_bit && parsed.lo != 0) {
-            return Err("integer literal underflows i128 range: -" + raw)
-        }
-        let (nhi, nlo) = h2c_neg_u128(parsed.hi, parsed.lo)
-        return h2c_emit_int128_const(mut ctx, pb, cb_ty, nhi, nlo, span)
-    }
-    if parsed.hi != 0 {
-        return Err("integer literal overflows 64-bit integer range: " + raw)
-    }
-    let bits = if parsed.neg {
-        let zero: u64 = 0
-        zero.wrapping_sub(parsed.lo)
-    } else {
-        parsed.lo
-    }
-    let cid = ctx.pool.intern_const_scalar(bits, CBPIR_CONST_INT, cb_ty)?
-    return Ok((pb.emit_val(CBPIR_OP_CONST, 0, cb_ty, cid, 0, 0, span), pb))
 }
 
 // The bridge checks the count after coercing it to the value type. Bind

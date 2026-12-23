@@ -738,7 +738,7 @@ const HIR_CONST_I64_MAX: i64 = 9223372036854775807
 const HIR_CONST_FRAME_EVAL: u8 = 0
 const HIR_CONST_FRAME_UNARY: u8 = 1
 const HIR_CONST_FRAME_BINARY: u8 = 2
-const HIR_CONST_FRAME_RHS: u8 = 3
+const HIR_CONST_FRAME_OPERANDS: u8 = 3
 
 pub struct HirConstEvalResult {
     pub full: HirConstInt,
@@ -882,11 +882,47 @@ fn hir_const_is_supported_binary_op(op: i64) -> bool {
 }
 
 pub fn hir_eval_const_int_checked(arena: AstArena, ctx: HirResolveContext, node_id: u32) -> HirConstEvalResult {
-    return hir_eval_const_int_expected(arena, ctx, node_id, HIR_NONE)
+    let res = hir_eval_const_int_expected(arena, ctx, node_id, HIR_NONE)
+    if res.status == HIR_CONST_EVAL_OK && res.full.tid == HIR_TID_BOOL {
+        return hir_const_eval_invalid(arena.node(node_id).span, "expected an integer constant")
+    }
+    return res
 }
 
 fn hir_const_bool(value: bool) -> HirConstInt {
     return HirConstInt { tid: HIR_TID_BOOL, mag: if value { 1 } else { 0 }, neg: false }
+}
+
+// Find an explicit integer width before contextualizing unsuffixed operands.
+// The evaluator checks conflicting widths and reports depth/step violations.
+fn hir_const_operand_hint(arena: AstArena, ctx: HirResolveContext, root: u32, fallback: TypeId) -> TypeId {
+    if root == AST_NONE || arena.node(root).kind != AST_EXPR_BINARY { return fallback }
+    let pending = DomainVec[u32].with_capacity(8)
+    defer pending.destroy()
+    pending.push(root)
+    let mut steps: i64 = 0
+    while steps < HIR_CONST_EVAL_MAX_STEPS {
+        let Some(id) = pending.pop() else { break }
+        steps += 1
+        if id == AST_NONE { continue }
+        let node = arena.node(id)
+        if node.kind == AST_EXPR_INT && node.data1 != 0 {
+            return hir_int_suffix_type(arena.str_at(node.data1 - 1))
+        } else if node.kind == AST_EXPR_IDENT {
+            if let Some(c) = ctx.const_ints.get(arena.str_at(node.data0)) {
+                if c.tid >= HIR_TID_I8 && c.tid <= HIR_TID_USIZE { return c.tid }
+            }
+        } else if node.kind == AST_EXPR_GROUP || node.kind == AST_EXPR_COMPTIME {
+            pending.push(node.data0)
+        } else if node.kind == AST_EXPR_UNARY {
+            pending.push(node.data1)
+        } else if node.kind == AST_EXPR_BINARY {
+            let op = hir_i64(node.data0)
+            if op != TOK_SHL && op != TOK_SHR { pending.push(node.data2) }
+            pending.push(node.data1)
+        }
+    }
+    return fallback
 }
 
 pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node_id: u32, expected: TypeId) -> HirConstEvalResult {
@@ -896,7 +932,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
     let values = DomainVec[HirConstInt].with_capacity(16)
     defer values.destroy()
     frames.push(HirConstEvalFrame {
-        kind: HIR_CONST_FRAME_EVAL,
+        kind: HIR_CONST_FRAME_OPERANDS,
         node_id: node_id,
         op: 0,
         depth: 0,
@@ -905,19 +941,16 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
     let mut steps: i64 = 0
     while !frames.is_empty() {
         let Some(frame) = frames.pop() else { break }
-        if frame.kind == HIR_CONST_FRAME_EVAL || frame.kind == HIR_CONST_FRAME_RHS {
-            // The left operand has been folded by the time its sibling runs.
-            let mut hint = frame.expected
-            if frame.kind == HIR_CONST_FRAME_RHS {
-                let lhs = values.index_get(values.len() - 1)
-                if lhs.tid != HIR_NONE && lhs.tid != HIR_TID_BOOL { hint = lhs.tid }
-            }
+        if frame.kind == HIR_CONST_FRAME_EVAL || frame.kind == HIR_CONST_FRAME_OPERANDS {
             if frame.node_id == AST_NONE { return hir_const_eval_unfoldable() }
             let node = arena.node(frame.node_id)
             steps += 1
             if steps > HIR_CONST_EVAL_MAX_STEPS {
                 return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation steps")
             }
+            let hint = if frame.kind == HIR_CONST_FRAME_OPERANDS {
+                hir_const_operand_hint(arena, ctx, frame.node_id, frame.expected)
+            } else { frame.expected }
             if node.kind == AST_EXPR_INT {
                 let parsed = hir_parse_int_literal_128(arena.str_at(node.data0))
                 if parsed.ok {
@@ -957,7 +990,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     return hir_const_eval_invalid(node.span, "constant expression exceeds maximum evaluation depth")
                 }
                 frames.push(HirConstEvalFrame {
-                    kind: HIR_CONST_FRAME_EVAL,
+                    kind: frame.kind,
                     node_id: node.data0,
                     op: 0,
                     expected: hint,
@@ -979,7 +1012,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                     depth: frame.depth,
                 })
                 frames.push(HirConstEvalFrame {
-                    kind: HIR_CONST_FRAME_EVAL,
+                    kind: frame.kind,
                     node_id: node.data1,
                     op: op,
                     expected: hint,
@@ -1002,10 +1035,10 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
                 })
                 frames.push(HirConstEvalFrame {
                     // A shift count has its own independent integer type.
-                    kind: if op == TOK_SHL || op == TOK_SHR { HIR_CONST_FRAME_EVAL } else { HIR_CONST_FRAME_RHS },
+                    kind: if op == TOK_SHL || op == TOK_SHR { HIR_CONST_FRAME_OPERANDS } else { HIR_CONST_FRAME_EVAL },
                     node_id: node.data2,
                     op: 0,
-                    expected: HIR_NONE,
+                    expected: if op == TOK_SHL || op == TOK_SHR { HIR_NONE } else { hint },
                     depth: frame.depth + 1,
                 })
                 frames.push(HirConstEvalFrame {
@@ -1022,6 +1055,9 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
         if frame.kind == HIR_CONST_FRAME_UNARY {
             let Some(v) = values.pop() else { return hir_const_eval_unfoldable() }
             let span = arena.node(frame.node_id).span
+            if frame.op == TOK_MINUS && v.tid == HIR_TID_BOOL {
+                return hir_const_eval_invalid(span, "negation requires an integer operand")
+            }
             if frame.op == TOK_MINUS {
                 let limit = hir_const_sign_bit(hir_const_width(v.tid, ctx.target))
                 if (hir_const_unsigned(v.tid) && v.mag != 0) || v.mag > limit || (v.neg && v.mag == limit) {
@@ -1050,8 +1086,8 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
             let span = arena.node(frame.node_id).span
             let op = frame.op
             if (lhs.tid == HIR_TID_BOOL || rhs.tid == HIR_TID_BOOL) &&
-               (op == TOK_AMP || op == TOK_PIPE || op == 94 || op == TOK_SHL || op == TOK_SHR) {
-                return hir_const_eval_invalid(span, "bitwise operation requires integer operands")
+               !(lhs.tid == rhs.tid && (op == TOK_EQEQ || op == TOK_NE)) {
+                return hir_const_eval_invalid(span, "operation requires integer operands")
             }
             // Shift counts have their own type and never determine the result type.
             let shift = op == TOK_SHL || op == TOK_SHR
@@ -1138,6 +1174,9 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
     }
     if values.len() == 1 {
         if let Some(v) = values.pop() {
+            if expected != HIR_NONE && v.tid == HIR_TID_BOOL {
+                return hir_const_eval_invalid(arena.node(node_id).span, "expected an integer constant")
+            }
             if expected != HIR_NONE && v.tid != expected && !hir_integer_fits(v.mag, v.neg, expected, ctx.target) {
                 return hir_const_eval_invalid(arena.node(node_id).span, "integer constant out of range for declared type")
             }
@@ -2024,12 +2063,18 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             has_const_int: ec.has_int_val,
             const_int: ec.int_val,
             is_unsigned_hi: ec.is_unsigned_hi,
+            wide_mag: ec.wide_mag,
+            wide_neg: ec.wide_neg,
             const_str_sym: hir.pool.intern_sym_opt(ec.str_val),
             init_expr: HIR_NONE,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
         let _old = ctx.global_by_name.insert(ec.name, def_id)
-        if ec.has_int_val {
+        if ec.wide_mag != 0 {
+            let _oldc = ctx.const_ints.insert(ec.name, HirConstInt {
+                tid: cty, mag: ec.wide_mag, neg: ec.wide_neg,
+            })
+        } else if ec.has_int_val {
             let _oldc = ctx.const_ints.insert(ec.name, HirConstInt {
                 tid: cty,
                 mag: if ec.is_unsigned_hi { builtin.to[u128](builtin.bitcast[u64](ec.int_val)) } else { hir_const_val_signed(ec.int_val).mag },
