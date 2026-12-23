@@ -22,6 +22,7 @@ import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes, emit_patch_impl_on
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
 import build_fetch
+import stage1.storage.manifest.{domain_manifest_cpu}
 import driver_cli
 import driver_stdio
 import driver_sysroot
@@ -1128,6 +1129,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     }
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
         ";opt=" + i64_text(backend_opts.opt_level) +
+        ";cpu=" + backend_opts.cpu +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
         ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
@@ -2458,7 +2460,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let inspect = plan.action == "wire-shape"
     let input = if inspect { qbuild_wire_input(target) catch err { return qbuild_err(err) } } else { target }
     let roots = scan_discover_search_roots(input, compiler_exe)
-    let lock_check = qbuild_validate_project_lock(roots.project_root)
+    let project_root = roots.project_root
+    let lock_check = qbuild_validate_project_lock(project_root)
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
     let emit_cbpir_raw = driver_option(plan, "--emit-cbpir") ?? { "" }
@@ -2466,6 +2469,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         scan_path_join(plan.session.cwd, emit_cbpir_raw)
     } else { emit_cbpir_raw }
     let target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
+    let mut manifest_cpu = ""
+    if project_root != "" && !driver_has_option(plan, "--cpu") {
+        let source = unsafe { keel_read_file(scan_path_join(project_root, "mod.kova")) }
+        let settings = domain_manifest_cpu(source) catch err { return qbuild_err(err) }
+        manifest_cpu = settings.cpu
+    }
+    let resolved_cpu = session_resolve_cpu(plan, manifest_cpu, target_triple, qbuild_resolve_direct_triple(""))
+    let mut backend_env = plan.session.opts
+    backend_env.cpu = resolved_cpu
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
     let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
     let pgo_profile = driver_option(plan, "--pgo-profile") ?? { "" }
@@ -2514,7 +2526,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let is_wasm_target = str_starts_with(target_triple, "wasm")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if shared { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
-        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\ncpu=" + resolved_cpu + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r4=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") }
     let cfg_early = QbuildBackendConfig {
@@ -2522,7 +2534,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
-        env: plan.session.opts,
+        env: backend_env,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
@@ -2643,7 +2655,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
-        env: plan.session.opts,
+        env: backend_env,
     }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: builtin.size_of[QbuildBackendConfig](), align: builtin.align_of[QbuildBackendConfig]() }
@@ -2852,7 +2864,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let roots = host_llvm_default_roots()
     let backend_opts = LilBackendOptions {
-        target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
+        target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
     }
@@ -2921,7 +2933,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
             let keep_backend_opts = LilBackendOptions {
-                target: backend_opts.target, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
+                target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
