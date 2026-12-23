@@ -52,9 +52,7 @@ typedef struct keel_llvm_bridge_vtable {
     keel_llvm_bridge_status (*cgu_create)(
         const keel_llvm_bridge_cgu_options *, keel_llvm_bridge_cgu **,
         keel_llvm_bridge_error *);
-    keel_llvm_bridge_status (*cgu_create_with_cpu)(
-        const keel_llvm_bridge_cgu_options *, const char *, keel_llvm_bridge_cgu **,
-        keel_llvm_bridge_error *);
+    keel_llvm_bridge_status (*cgu_create_with_cpu)(const keel_llvm_bridge_cgu_options *, const char *, keel_llvm_bridge_cgu **, keel_llvm_bridge_error *);
     keel_llvm_bridge_status (*cgu_get_target_info)(
         const keel_llvm_bridge_cgu *, keel_llvm_bridge_target_info *,
         keel_llvm_bridge_error *);
@@ -380,20 +378,10 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
     }
     return g_bridge_vt.cgu_create(options, out_cgu, error);
 }
-
-keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(
-    const keel_llvm_bridge_cgu_options *options, const char *target_cpu,
-    keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error)
-{
-    if (!ensure_bridge_loaded()) {
-        if (out_cgu != NULL) {
-            *out_cgu = NULL;
-        }
-        return report_unavailable(error);
-    }
+keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options *options, const char *target_cpu, keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error) {
+    if (!ensure_bridge_loaded()) { if (out_cgu != NULL) *out_cgu = NULL; return report_unavailable(error); }
     return g_bridge_vt.cgu_create_with_cpu(options, target_cpu, out_cgu, error);
 }
-
 keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
     const keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_target_info *out_target,
     keel_llvm_bridge_error *error)

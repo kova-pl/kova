@@ -849,15 +849,8 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
 } // namespace
 
 extern "C" {
-
-Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
-                                   keel_llvm_bridge_cgu** out_cgu, Error* error) {
-    return keel_llvm_bridge_cgu_create_with_cpu(options, nullptr, out_cgu, error);
-}
-
-Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* options,
-                                            const char* target_cpu,
-                                            keel_llvm_bridge_cgu** out_cgu, Error* error) {
+Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options, keel_llvm_bridge_cgu** out_cgu, Error* error) { return keel_llvm_bridge_cgu_create_with_cpu(options, nullptr, out_cgu, error); }
+Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* options, const char* target_cpu, keel_llvm_bridge_cgu** out_cgu, Error* error) {
     if (out_cgu)
         *out_cgu = nullptr;
     return call_bridge(error, [&]() -> Status {
