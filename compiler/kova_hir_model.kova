@@ -1115,7 +1115,23 @@ pub fn hir_checked_generic_inst(hir: TypedHir, base: TypeId, args: DomainVec[u32
     let row = hir.pool.type_row(base)
     if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.def_id != HIR_NONE {
         let td = hir.types.index_get(hir_i64(row.def_id))
-        if !td.is_imported { hir_validate_const_args(hir, td.type_param_start, td.type_param_len, args, span) }
+        if !td.is_imported {
+            hir_validate_const_args(hir, td.type_param_start, td.type_param_len, args, span)
+        } else if td.kind == HIR_TY_STRUCT {
+            // Imported types have no parameter table. A symbolic array field
+            // still identifies a const slot, even for an unresolved argument
+            // that would otherwise prevent specialization and skip validation.
+            for i in 0..hir_i64(td.field_len) {
+                let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+                let ty = hir.pool.type_row(field.type_id)
+                if ty.kind != HIR_TY_ARRAY || (ty.second & 3221225472) != 2147483648 { continue }
+                let idx = hir_i64(ty.second & 1073741823)
+                if idx < args.len() && hir.pool.is_error_or_unknown(args.index_get(idx)) {
+                    hir.diags.error("E0202", span, "const generic argument must be a compile-time constant")
+                    break
+                }
+            }
+        }
     }
     return hir.pool.intern_generic_inst(base, args)
 }
