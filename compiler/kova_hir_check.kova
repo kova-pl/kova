@@ -457,17 +457,121 @@ fn hir_type_contains_any_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool
     return false
 }
 
+fn hir_type_contains_ro_slice_c(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_ro_slice_c(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_ro_slice_c(hir, r.first, depth + 1) ||
+            hir_type_contains_ro_slice_c(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_ro_slice_c(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_ro_slice_c(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() { break }
+                let vd = hir.variants.index_get(vidx)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() { break }
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                    if hir_type_contains_ro_slice_c(hir, pty, depth + 1) {
+                        return true
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
 fn hir_call_arg_is_borrowable_c(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_eid: ExprId) -> bool {
     if arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return false }
-    if arg_idx == 0 && (call_e.kind == HIR_EXPR_METHOD_CALL || (call_e.flags & HIR_EFLAG_BUILTIN) != 0) {
+    if arg_idx == 0 && (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
         return true
     }
     let ae = hir.exprs.index_get(hir_i64(arg_eid))
-    if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 { return true }
     let tk = hir.pool.type_row(ae.type_id).kind
-    if tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+    if arg_idx == 0 && call_e.kind == HIR_EXPR_METHOD_CALL {
+        if call_e.data2 <= 1 || hir_type_contains_mut_slice_c(hir, ae.type_id, 0) ||
+           hir_type_contains_mut_slice_c(hir, call_e.type_id, 0) ||
+           tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+           tk == HIR_TY_PARAM || tk == HIR_TY_DYN {
+            return true
+        }
+        if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.funcs.len() {
+            let mname = hir.pool.sym_text(hir.funcs.index_get(hir_i64(call_e.data0)).name_sym)
+            if str_eq(mname, "as_slice") || str_eq(mname, "as_mut_slice") || str_eq(mname, "as_bytes") ||
+               str_starts_with(mname, "as_slice$m$") || str_starts_with(mname, "as_mut_slice$m$") ||
+               str_starts_with(mname, "as_bytes$m$") {
+                return true
+            }
+        }
+        return false
+    }
+    if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 && (arg_idx > 0 || call_e.kind != HIR_EXPR_METHOD_CALL) { return true }
+    if tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
        tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
-    if hir_type_contains_any_slice_c(hir, ae.type_id, 0) { return true }
+    if tk == HIR_TY_SLICE {
+        return hir_type_contains_ro_slice_c(hir, call_e.type_id, 0)
+    }
+    if hir_type_contains_mut_slice_c(hir, ae.type_id, 0) { return true }
+    if hir_type_contains_any_slice_c(hir, ae.type_id, 0) {
+        return hir_type_contains_ro_slice_c(hir, call_e.type_id, 0)
+    }
     if call_e.kind != HIR_EXPR_INDIRECT_CALL && (call_e.flags & HIR_EFLAG_BUILTIN) == 0 {
         if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
             if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
