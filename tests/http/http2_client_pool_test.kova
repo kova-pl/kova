@@ -5,7 +5,7 @@ import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, 
 import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
 import std.net.{TcpListener, TcpStream}
 import std.http.{CircuitBreaker, CircuitState, RetryPolicy, HttpMethod, HttpErr}
-import std.http.{HttpClientPool, PoolConfig, PoolErr}
+import std.http.{HttpClient, HttpClientPool, PoolConfig, PoolErr}
 import std.fmt.{fmt_i64}
 import std.io.{write_all, Reactor}
 import std.time.{Duration}
@@ -160,7 +160,7 @@ fn pool_exchange() -> Result[void, PoolErr] {
     let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port)) + "/path"
     let mut config = PoolConfig.defaults()
     config.max_conns_per_host = 1
-    let pool = HttpClientPool.new(config)
+    let pool = HttpClient.pool(config)
     let warm = pool.acquire(url)?
     warm.release()
     let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
@@ -171,7 +171,7 @@ fn pool_exchange() -> Result[void, PoolErr] {
     defer trace_id().__pop(trace)
     let span = span_id().__push("1234567890abcdef")
     defer span_id().__pop(span)
-    let resp = pool.get(url)?
+    let resp = HttpClient.get_pooled(pool, url)?
     let raw = peer.recv_bounded(ByteSize.b(4096)) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
     let parsed = parse_http_request(raw) catch error { return Err(PoolErr.Http(error)) }
     assert(header_value(parsed.headers, "traceparent") == Some("00-0123456789abcdef0123456789abcdef-1234567890abcdef-00"))
@@ -183,7 +183,7 @@ fn pool_exchange() -> Result[void, PoolErr] {
     assert(stats.idle == 1)
     let close = Bytes.from_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
     write_all(mut peer, close.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
-    let final_response = pool.get(url)?
+    let final_response = HttpClient.post_pooled(pool, url, "text/plain", "msg")?
     assert(final_response.status == 200)
     let after_close = pool.stats()
     assert(after_close.idle == 0)
