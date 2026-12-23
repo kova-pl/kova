@@ -234,6 +234,10 @@ fn bench_parse(text: String, filter: String, run: i64, rows: DomainVec[BenchSeri
     return BenchParseResult { saw_any_bench_line: saw_any_bench_line, matched_count: matched_count }
 }
 
+fn bench_instrumented(opts: BenchOptions) -> bool {
+    return opts.json || opts.native_alloc || opts.pmu
+}
+
 fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[String, String] {
     let mut data = ""
     let mut named_timings = false
@@ -241,7 +245,7 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
     while i < opts.runs {
         let mut cmd = Cmd.new(bin) catch { return Err("cannot start benchmark") }
         if opts.filter != "" { cmd.set_env("KEEL_BENCH_FILTER", opts.filter) }
-        let capture = i >= 0 && (opts.json || opts.native_alloc || opts.pmu)
+        let capture = i >= 0 && bench_instrumented(opts)
         if capture {
             cmd.set_env("KEEL_BENCH_COUNTERS_OUT", counters)
             if opts.pmu { cmd.set_env("KEEL_BENCH_PMU", "1") }
@@ -354,6 +358,7 @@ fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) 
     json.begin_object()
     json.field_str("schema", "kova.bench.v1")
     json.field_str("target", opts.target)
+    json.field_bool("instrumented", bench_instrumented(opts))
     let sha = bench_git()
     json.field_str("git_sha", sha)
     json.field_str("build_id", "kova-bench-v1-" + sha)
@@ -426,9 +431,10 @@ fn bench_check_output(opts: BenchOptions) -> Result[void, String] {
 fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[bool, String] {
     let base = DomainVec[BenchBase].new()
     defer base.drop()
+    let mut base_instrumented: Option[bool] = None
     if opts.baseline != "" {
         bench_check_output(opts)?
-        bench_read_base(opts.baseline, base)?
+        base_instrumented = bench_read_base(opts.baseline, base)?
     }
     let dir = unsafe { keel_make_temp_dir("kova-bench-") }
     if dir == "" { return Err("cannot create temporary directory") }
@@ -469,7 +475,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
         if !written { return Ok(false) }
     }
     if opts.baseline != "" {
-        return bench_compare(rows, base, opts.threshold, human)
+        return bench_compare(rows, base, base_instrumented, opts, human)
     }
     return Ok(true)
 }
@@ -492,9 +498,10 @@ struct BenchBase {
     name: String, unit: String, median: f64,
 }
 
-fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[void, String] {
+fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[Option[bool], String] {
     let text = unsafe { keel_read_file(path) }
-    let valid = bench_parse_base(text, base) catch { false }
+    let mut instrumented: Option[bool] = None
+    let valid = bench_parse_base(text, base, mut instrumented) catch { false }
     if !valid { return Err("cannot read or invalid baseline " + path) }
     let mut seen = DomainSet[String].create()
     defer seen.drop()
@@ -502,14 +509,19 @@ fn bench_read_base(path: String, base: DomainVec[BenchBase]) -> Result[void, Str
         let name = base.index_get(i).name
         if !seen.insert(name) { return Err("duplicate benchmark name in baseline: " + name) }
     }
-    return Ok(void)
+    return Ok(instrumented)
 }
 
-fn bench_parse_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
+fn bench_parse_base(text: String, base: DomainVec[BenchBase], mut instrumented: Option[bool]) -> Result[bool, JsonDecodeErr] {
     let cursor = JsonCursor.new(text)
     cursor.expect_object_start()?
     let mut found = false
     while let Some(field) = cursor.next_object_field()? {
+        if field == "instrumented" {
+            if let Some(_) = instrumented { return Ok(false) }
+            instrumented = Some(cursor.read_bool()?)
+            continue
+        }
         if field != "benchmarks" { cursor.skip_value()?; continue }
         if found { return Ok(false) }
         found = true
@@ -540,9 +552,11 @@ fn bench_fixed(value: f64, scale: i64) -> String {
     return i64_text(scaled / scale) + "." + pad + i64_text(scaled % scale)
 }
 
-fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], threshold: f64,
+fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase],
+                 base_instrumented: Option[bool], opts: BenchOptions,
                  out: fn(String) -> bool) -> Result[bool, String] {
     if !out("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict\n") { return Ok(false) }
+    let threshold = opts.threshold
     let has_limit = threshold >= 0.0
     let mut compared: i64 = 0
     let mut failed = false
@@ -555,6 +569,13 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
             if entry.name != row.name { continue }
             if entry.unit != "" && row.unit != "" && entry.unit != row.unit {
                 return Err("incompatible measurement units for " + row.name)
+            }
+            if row.unit == "process_ns" {
+                if let Some(previous) = base_instrumented {
+                    if previous != bench_instrumented(opts) {
+                        return Err("incompatible process timing comparison: baseline and current differ in counter instrumentation")
+                    }
+                }
             }
             prior = entry.median
             break

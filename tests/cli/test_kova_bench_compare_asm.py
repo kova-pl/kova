@@ -314,6 +314,20 @@ fn main() -> i64 {{
                 self.assertIn("fixed |", table)
                 self.assertEqual("REGRESSION" in table, status == 1)
 
+    def test_process_comparison_rejects_different_instrumentation(self):
+        base = self.root / "process.json"
+        args = ("--runs=1", "--warmup=0")
+        self.bench(*args, "--out", base)
+        self.assertIs(json.loads(base.read_text())["instrumented"], False)
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, *args, "--compare", base, "--json", "--fail-regression=5"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIs(json.loads(result.stdout)["instrumented"], True)
+        self.assertIn("incompatible process timing comparison: baseline and current differ in counter instrumentation",
+                      result.stderr)
+
     def test_compare_rejects_incompatible_units(self):
         base = self.root / "process.json"
         args = ("--runs=1", "--warmup=0")
