@@ -749,6 +749,22 @@ fn main() -> i64 {
         self.assertEqual(row["samples_ns"], [50, 50])
         self.assertEqual(row["ops_per_sec"], 20_000_000)
 
+    def test_empty_benchmark_name(self):
+        self.main.write_text("""package workload
+fn main() -> i64 {
+    println("bench : 4 iterations, 200 ns total, 50 ns/op")
+    return 0
+}
+""")
+        report = self.root / "report.json"
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0", "--out", report],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("benchmark name cannot be empty", result.stderr)
+        self.assertFalse(report.exists())
+
     def test_benchmark_name_with_delimiters(self):
         self.main.write_text("""package workload
 fn main() -> i64 {
