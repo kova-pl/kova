@@ -289,6 +289,16 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
     return has_debug_unit;
 }
 
+void apply_target_attributes(const llvm::TargetMachine& machine, llvm::Module& module) {
+    for (auto& fn : module) {
+        if (fn.isDeclaration()) continue;
+        if (!fn.hasFnAttribute("target-cpu"))
+            fn.addFnAttr("target-cpu", machine.getTargetCPU());
+        if (!fn.hasFnAttribute("target-features"))
+            fn.addFnAttr("target-features", machine.getTargetFeatureString());
+    }
+}
+
 Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
     const auto& triple = cgu.machine->getTargetTriple();
     const auto& ir_triple = module.getTargetTriple();
@@ -297,6 +307,7 @@ Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Err
     if (module.getDataLayout() != cgu.machine->createDataLayout())
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
     module.setTargetTriple(triple);
+    apply_target_attributes(*cgu.machine, module);
     std::string message;
     llvm::raw_string_ostream diagnostics(message);
     if (llvm::verifyModule(module, &diagnostics))
@@ -314,6 +325,12 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
+#if defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB) && defined(__aarch64__)
+        LLVMInitializeX86TargetInfo();
+        LLVMInitializeX86Target();
+        LLVMInitializeX86TargetMC();
+        LLVMInitializeX86AsmPrinter();
+#endif
 #ifdef KEEL_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
@@ -864,6 +881,9 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         llvm::Triple triple;
         if (const auto status = resolve_target(options->target, triple, error); status != KEEL_LLVM_BRIDGE_OK)
             return status;
+        // Keep the legacy native-only entry point's target contract.
+        if (!target_cpu && !triple.isWasm() && triple.getArch() != host_triple().getArch())
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "foreign architecture requires a CPU profile");
         if (options->split_dwarf_name && !triple.isOSBinFormatELF() &&
             !triple.isOSBinFormatCOFF() && !triple.isOSBinFormatWasm())
             return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "split DWARF requires an ELF, COFF or Wasm target");
@@ -886,20 +906,25 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         }
         const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
         std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", cpu;
-        if (!nonempty(target_cpu)) cpu = apple_arm ? "apple-m1" : "generic";
-        else if (std::string(target_cpu) == "generic") cpu = "generic";
-        else if (!wasm && std::string(target_cpu) == "native") {
+        cpu = nonempty(target_cpu) ? target_cpu : (apple_arm ? "apple-m1" : "generic");
+        if (cpu == "default-release")
+            cpu = triple.getArch() == llvm::Triple::x86_64 ? "x86-64-v2" :
+                  triple.isAArch64() ? (triple.isOSDarwin() ? "apple-m1" : "armv8.2-a") : "generic";
+        // Armv8.2-A is an LLVM architecture feature, not a processor name.
+        if (triple.isAArch64() && cpu == "armv8.2-a") {
+            cpu = "generic";
+            features = "+v8.2a";
+        }
+        if (cpu == "native" && (wasm || triple.getArch() != host_triple().getArch()))
+            cpu = "generic";
+        if (cpu == "native") {
             cpu = llvm::sys::getHostCPUName().str();
-            const auto host_features = llvm::sys::getHostCPUFeatures();
-            if (!features.empty()) features += ',';
-            bool first_feature = true;
-            for (const auto& feature : host_features) {
-                if (!first_feature) features += ',';
-                first_feature = false;
+            for (const auto& feature : llvm::sys::getHostCPUFeatures()) {
+                if (!features.empty()) features += ',';
                 features += feature.getValue() ? "+" : "-";
                 features += feature.getKey().str();
             }
-        } else cpu = target_cpu;
+        }
         cgu->machine.reset(target->createTargetMachine(
             triple, cpu, features, machine_options,
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
@@ -1138,6 +1163,7 @@ Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, con
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
         module->setTargetTriple(cgu->machine->getTargetTriple());
         module->setDataLayout(cgu->machine->createDataLayout());
+        apply_target_attributes(*cgu->machine, *module);
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*module, &diagnostics))
