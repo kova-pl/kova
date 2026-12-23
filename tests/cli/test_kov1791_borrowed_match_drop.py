@@ -215,6 +215,19 @@ fn bad(w: Wrap) -> SharedHandle[i64] {
 }
 fn main() -> i64 { return 0 }
 """),
+            ("move_from_nested_borrowed_result", """
+import std.bytes.{Bytes}
+fn bad(res: Result[Option[Bytes], i64]) -> i64 {
+    match res {
+        Ok(opt) => match opt {
+            Some(move bytes) => bytes.len(),
+            None => 0,
+        },
+        Err(_) => 0,
+    }
+}
+fn main() -> i64 { return 0 }
+"""),
             ("drop_borrowed_opt_vec", """
 import std.collections.{Vec}
 fn bad(v: Option[Vec[bool]]) -> void {
