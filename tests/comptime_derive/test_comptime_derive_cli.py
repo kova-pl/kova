@@ -99,7 +99,7 @@ struct Link {{ back: Cycle }}
 """, "E0826")
 
     def test_inline_container_cycles(self):
-        for name in ("Box", "Vec"):
+        for name in ("Box", "Vec", "DomainVec"):
             with self.subTest(name=name):
                 self.check(f"""
 import std.derive.{{derive_eq}}
