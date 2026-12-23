@@ -9,8 +9,8 @@ import std.meta
 
 // Both owners place one atomic word before an aligned, possibly empty slot.
 // The owner controls initialization and must free the allocation exactly once.
-@internal
-pub struct SyncSlot[T] {
+@unique
+struct SyncSlot[T] {
     base: i64,
     address: i64,
 }
@@ -40,12 +40,13 @@ impl[T] SyncSlot[T] {
         return items
     }
 
-    pub fn read_owned(self) -> T {
+    pub fn read_owned(move self) -> T {
+        defer __free_state(self.base)
         let storage = self.pointer()
         return unsafe { *storage }
     }
 
-    pub fn destroy(self, initialized: bool) {
+    pub fn destroy(move self, initialized: bool) {
         defer __free_state(self.base)
         if initialized {
             let storage = self.pointer()
@@ -64,7 +65,7 @@ impl[T] Arc[T] {
     pub fn new(move value: T) -> Arc[T] {
         let slot = SyncSlot[T].allocate(1)
         slot.write(move value)
-        return Arc[T] { slot: slot }
+        return Arc[T] { slot: move slot }
     }
 
     pub fn clone(self) -> Arc[T] {
@@ -73,7 +74,7 @@ impl[T] Arc[T] {
             let n = atomic_load_i64(refs, .Relaxed)
             assert_msg(n < 9223372036854775807, "Arc reference overflow")
             if atomic_cmpxchg_i64_relaxed_failure(refs, n, n + 1, 0, .Relaxed) {
-                return Arc[T] { slot: self.slot }
+                return Arc[T] { slot: SyncSlot[T] { base: self.slot.base, address: self.slot.address } }
             }
         }
     }
@@ -83,16 +84,16 @@ impl[T] Arc[T] {
         return atomic_load_i64(self.slot.word(), .Acquire)
     }
 
-    /// The one-element slice borrows this owner.
-    pub fn get(self) -> []T { return self.slot.view() }
+    /// Keeps an Arc reference alive for the duration of the callback.
+    pub fn with_ref[R](self, f: fn([]T) -> R) -> R {
+        let keep = self.clone()
+        defer keep.drop()
+        return f(self.slot.view())
+    }
 
-    // A count of one excludes all other owners. Zero tells Drop the
-    // payload has already been moved out.
+    // A count of one excludes all other owners.
     fn take_unique(move self) -> T {
-        let value = self.slot.read_owned()
-        atomic_store_i64(self.slot.word(), 0, .Relaxed)
-        self.drop()
-        return move value
+        return self.slot.read_owned()
     }
 
     pub fn try_unwrap(move self) -> Result[T, Arc[T]] {
@@ -102,10 +103,16 @@ impl[T] Arc[T] {
 }
 
 impl[T: Clone] Arc[T] {
+    /// Returns a copy of the payload.
+    pub fn read(self) -> T {
+        let items = self.slot.view()
+        return clone_payload[T](items[0])
+    }
+
     pub fn unwrap_or_clone(move self) -> T {
         if self.strong_count() == 1 { return self.take_unique() }
         defer self.drop()
-        let items = self.get()
+        let items = self.slot.view()
         return clone_payload[T](items[0])
     }
 }
@@ -113,8 +120,8 @@ impl[T: Clone] Arc[T] {
 impl[T] Drop for Arc[T] {
     fn drop(move self) {
         let previous = atomic_fetch_add_i64_ordered(self.slot.word(), -1, .AcqRel)
-        if previous <= 1 {
-            self.slot.destroy(previous == 1)
+        if previous == 1 {
+            self.slot.destroy(true)
         }
     }
 }
