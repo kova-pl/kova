@@ -1560,19 +1560,15 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
                 pt->first != CBPIR_NONE && !types_.is_void(pt->first)) {
                 if (!coerce_val(fctx, val, pt->first, val, err)) return false;
             }
-            if (val.v) {
+            if (val.v && !llvm::isa<llvm::UndefValue>(val.v)) {
                 uint64_t align = 1u;
                 if (val.type_id != CBPIR_NONE) {
                     PirTypeLayout l{};
                     if (types_.get_layout(val.type_id, l, err)) align = std::max<uint64_t>(1u, l.align);
                 }
-                if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) {
-                    auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
-                    st->setVolatile(true);
-                    if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
-                } else {
-                    emit_store_val(fctx, val.v, addr.v, align);
-                }
+                auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
+                if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) st->setVolatile(true);
+                if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
             }
         }
         out = {};

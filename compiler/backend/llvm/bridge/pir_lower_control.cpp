@@ -298,7 +298,7 @@ bool PirLowerer::emit_return(FnCtx& fctx, const PirVal& val, bool run_cleanups, 
         if (coerced.v && !llvm::isa<llvm::UndefValue>(coerced.v)) {
             PirTypeLayout layout{};
             if (!types_.get_layout(fd.ret_type, layout, err)) return false;
-            emit_store_val(fctx, coerced.v, fctx.dps_out_ptr, std::max<uint64_t>(1u, layout.align));
+            builder_.CreateAlignedStore(coerced.v, fctx.dps_out_ptr, llvm::Align(std::max<uint64_t>(1u, layout.align)));
         }
         builder_.CreateRetVoid();
         return true;
