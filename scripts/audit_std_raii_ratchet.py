@@ -31,6 +31,33 @@ DEFAULT_ALLOWLIST: set[tuple[str, str]] = {
     ("std/mem/mem.kova", "GenPool64Mgr"),
     ("std/obs/logging/task_fields.kova", "TaskLogFields"),
     ("std/obs/span.kova", "MemorySpanCollector"),
+    ("std/compress/gzip/header.kova", "GzipHeader"),
+    ("std/compress/gzip/header.kova", "GzipHeaderRead"),
+    ("std/obs/logging/output.kova", "BufferSink"),
+    ("std/obs/logging/output.kova", "QueuedStreamSink"),
+    ("std/obs/obs.kova", "MetricsRegistry"),
+    ("std/sync/broadcast/broadcast.kova", "Broadcast"),
+    ("std/sync/broadcast/broadcast.kova", "Receiver"),
+    ("std/sync/byte_channel.kova", "ByteBoundedChannel"),
+    ("std/sync/channel.kova", "Channel"),
+    ("std/sync/channel.kova", "Oneshot"),
+    ("std/sync/locks.kova", "Semaphore"),
+    ("std/sync/locks.kova", "Completion"),
+    ("std/sync/locks.kova", "LockSlot"),
+    ("std/sync/locks.kova", "Mutex"),
+    ("std/sync/locks.kova", "Once"),
+    ("std/sync/locks.kova", "WaitGroup"),
+    ("std/sync/locks.kova", "OnceState"),
+    ("std/sync/locks.kova", "BarrierState"),
+    ("std/sync/permit_pool.kova", "PermitPool"),
+    ("std/sync/rwlock/rwlock.kova", "RwLock"),
+    ("std/sync/watch_flight.kova", "Watch"),
+    ("std/sync/watch_flight.kova", "SingleFlight"),
+    ("std/sys/foreign_lease.kova", "ForeignMemoryLedger"),
+    ("std/sys/mmap.kova", "PageLease"),
+    ("std/sys/mmap.kova", "SuspendFrameCancelLedger"),
+    ("std/sys/verified_frame.kova", "ExternalBufferCapsule"),
+    ("std/testing/snapshot/prop/prop.kova", "PropReplay"),
     ("std/tls/tls.kova", "SharedTlsClientConfig"),
     ("std/tls/tls.kova", "SharedTlsServerConfig"),
 }
@@ -42,7 +69,10 @@ IMPL_RE = re.compile(
     r"(?m)^impl(?:\[[^\n{}]+\])?\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n{}]+\])?)\s*\{"
 )
-DESTROY_RE = re.compile(r"\bpub\s+fn\s+destroy\s*\(\s*self\s*\)")
+DESTROY_RE = re.compile(
+    r"\bpub\s+fn\s+destroy\s*\(\s*"
+    r"(?:(?:move|mut|ref)(?:\s+(?:mut|ref))?\s+)?self\s*\)"
+)
 
 
 @dataclass(frozen=True)

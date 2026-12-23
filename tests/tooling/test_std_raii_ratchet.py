@@ -39,6 +39,17 @@ class StdRaiiRatchetTests(unittest.TestCase):
             self.assertEqual([(item.path, item.name) for item in findings],
                              [("std/testing/sample.kova", "Sample")])
 
+    def test_public_non_unique_manual_destroy_with_move_self_is_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "std" / "testing" / "sample.kova"
+            path.parent.mkdir(parents=True)
+            path.write_text("pub struct Sample { handle: i64 }\n"
+                            "impl Sample { pub fn destroy(move self) -> void {} }\n")
+            findings = audit(root)
+            self.assertEqual([(item.path, item.name) for item in findings],
+                             [("std/testing/sample.kova", "Sample")])
+
 
 if __name__ == "__main__":
     unittest.main()
