@@ -196,6 +196,34 @@ fn main() -> i64 {
         self.assertEqual(multi["logical_counters"]["heap_alloc_total"], 3 * allocations)
         self.assertIn(multi["pmu"]["status"], ("ok", "unavailable", "incomplete"))
 
+    def test_final_gauges_use_last_snapshot(self):
+        marker = self.root / "ran"
+        last = {"heap_live_bytes_final": 32, "heap_live_handles_final": 2, "cold_err_live_final": 1}
+        first = {key: 3 * value for key, value in last.items()}
+        self.main.write_text(f"""package workload
+import std.fs.{{read_to_string, write_string}}
+import std.process.{{env_get}}
+extern "C" fn _exit(code: i32) -> void
+
+fn main() -> i64 {{
+    let path = env_get("KEEL_BENCH_COUNTERS_OUT") ?? {{ return 1 }}
+    let marker = {json.dumps(str(marker))}
+    let previous = read_to_string(marker) catch {{ "" }}
+    write_string(marker, "ran") catch {{ return 1 }}
+    let snapshot = if previous == "" {{
+        {json.dumps(json.dumps({"logical_counters": first}))}
+    }} else {{
+        {json.dumps(json.dumps({"logical_counters": last}))}
+    }}
+    write_string(path, snapshot) catch {{ return 1 }}
+    // Skip the runtime exit hook that would overwrite the fixture.
+    unsafe {{ _exit(0) }}
+    return 1
+}}
+""")
+        data = json.loads(self.bench("--runs=2", "--warmup=0", "--json"))["data"]
+        self.assertEqual(data["logical_counters"], last)
+
     def test_compare_preserves_baseline_when_output_aliases_it(self):
         base = self.root / "base.json"
         original = json.dumps({"benchmarks": [{"name": self.pkg.name, "median_ns": 1}]})
