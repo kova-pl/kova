@@ -351,6 +351,19 @@ pub fn derive_encode_json[T](val: T) -> String {
             return out.finish()
         } else comptime if k.type_name == "Bytes" {
             return format_value(val, false)
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut text = quote_string(v.wire_name)
+                comptime if v.arity != 0 {
+                    text = "{" + text + ":["
+                    comptime for p in payloads {
+                        comptime if p.index != 0 { text = text + "," }
+                        text = text + derive_encode_json[p.Type](p.value)
+                    }
+                    text = text + "]}"
+                }
+                text
+            })
         } else comptime if k.is_struct {
             let mut out = JsonBuilder.new()
             out.begin_object()
@@ -473,6 +486,9 @@ fn read_json[T](cur: JsonCursor) -> Result[T, String] {
                 if builtin.to[i64](n) != number { return Err("integer out of range") }
                 return Ok(n)
             }
+        } else comptime if k.is_enum {
+            let raw = cur.read_raw_value() catch { return Err("expected variant") }
+            return read_variant[T](raw)
         } else comptime if k.is_optional {
             if cur.is_null() {
                 cur.read_null() catch { return Err("invalid null") }
@@ -543,6 +559,14 @@ pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
                 out.push(1)
                 put_frame(mut out, x)
             } else { out.push(0) }
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut bytes = Vec[u8].new()
+                let rule = v.attr[codec]() ?? NO_CODEC
+                put_word(mut bytes, builtin.to[u64](rule.tag ?? v.index))
+                comptime for p in payloads { put_frame[p.Type](mut bytes, p.value) }
+                bytes
+            })
         } else comptime if k.is_struct {
             let policy = meta.attr[T, codec]() ?? NO_CODEC
             if let Some(prefix) = policy.tag { put_word(mut out, builtin.to[u64](prefix)) }
@@ -641,6 +665,23 @@ pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
             let end = frame_end(raw, 1)?
             if end != raw.len() { return Err("trailing option data") }
             return Ok(Some(derive_decode_bytes[k.Element](raw[9..end])?))
+        } else comptime if k.is_enum {
+            let tag = get_word(raw, 0)?
+            comptime for v in meta.variants[T]() {
+                let rule = v.attr[codec]() ?? NO_CODEC
+                if tag == builtin.to[u64](rule.tag ?? v.index) {
+                    let mut pos: i64 = 8
+                    let value = meta.construct_variant[T](v, |p| {
+                        let end = frame_end(raw, pos)?
+                        let item = derive_decode_bytes[p.Type](raw[pos + 8..end])?
+                        pos = end
+                        item
+                    })
+                    if pos != raw.len() { return Err("trailing variant data") }
+                    return Ok(value)
+                }
+            }
+            return Err("unknown variant tag")
         } else comptime if k.is_struct { return decode_record[T](raw) }
         else comptime if k.is_bool {
             if raw.len() != 1 || raw[0] > 1 { return Err("invalid bool") }
@@ -657,5 +698,42 @@ pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
             else { return Ok(builtin.to[T](n)) }
         }
     }
+}
+
+
+// Unit variants are JSON strings. Other variants use a single key and
+// an array so even a single array-valued payload has unambiguous arity.
+fn read_variant[T](raw: String) -> Result[T, String] {
+    let cur = JsonCursor.new(raw)
+    let unit = cur.peek_byte() == 34
+    let mut name = ""
+    let mut data = "[]"
+    if unit {
+        name = cur.read_string() catch { return Err("invalid variant") }
+    } else {
+        let members = read_members(raw)?
+        if members.len() != 1 { return Err("expected one variant") }
+        name = members.index_get(0).key
+        data = members.index_get(0).raw
+    }
+    comptime for v in meta.variants[T]() {
+        if name == v.wire_name || alias_matches(v.aliases_json, name) {
+            if unit != (v.arity == 0) { return Err("wrong variant shape") }
+            let items = JsonCursor.new(data)
+            items.expect_array_start() catch { return Err("expected payload array") }
+            let value = meta.construct_variant[T](v, |p| read_payload[p.Type](items)?)
+            if items.next_array_elem() catch { return Err("invalid payload") } {
+                return Err("extra payload")
+            }
+            return Ok(value)
+        }
+    }
+    return Err("unknown variant " + name)
+}
+
+fn read_payload[T](items: JsonCursor) -> Result[T, String] {
+    let more = items.next_array_elem() catch { return Err("invalid payload") }
+    if !more { return Err("missing payload") }
+    return read_json[T](items)
 }
 
