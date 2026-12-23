@@ -11,6 +11,9 @@
 #define SEED_WEAK
 #endif
 
+struct keel_vscope;
+void keel_vscope_cancel(struct keel_vscope* scope);
+
 /* The bootstrap recorder references these hooks before libkova_rt_core
  * exists. The public compiler links without this seed archive. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -254,7 +257,7 @@ int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
 
 SEED_WEAK void keel_vthread_scope_cancel(int64_t scope);
 void keel_vthread_scope_cancel(int64_t scope) {
-    (void)scope;
+    keel_vscope_cancel((struct keel_vscope*)(intptr_t)scope);
 }
 
 SEED_WEAK bool keel_vthread_scope_poll(int64_t scope);
