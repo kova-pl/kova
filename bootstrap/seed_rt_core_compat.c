@@ -114,3 +114,173 @@ SEED_WEAK void keel_sync_resource_unlock(uintptr_t source);
 void keel_sync_resource_unlock(uintptr_t source) {
     (void)source;
 }
+
+/* Windows seed-link fallback for scheduler retirement checks. */
+SEED_WEAK bool keel_vthread_is_retired(int64_t manager);
+bool keel_vthread_is_retired(int64_t manager) {
+    (void)manager;
+    return false;
+}
+
+/* The Windows Stage-1 link includes the scheduler seed object but omits the
+ * runtime-core scheduler implementation. Keep the rest of the virtual-thread
+ * handle ABI linkable until the real runtime core is available. */
+SEED_WEAK int64_t keel_vthread_local_create(int64_t limit);
+int64_t keel_vthread_local_create(int64_t limit) {
+    (void)limit;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size,
+    int64_t alignment);
+int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size,
+    int64_t alignment) {
+    (void)manager;
+    (void)size;
+    (void)alignment;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size,
+    int64_t alignment);
+int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size,
+    int64_t alignment) {
+    (void)scope;
+    (void)size;
+    (void)alignment;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size,
+    int64_t alignment);
+int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size,
+    int64_t alignment) {
+    (void)scope;
+    (void)size;
+    (void)alignment;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_spawn_permit_storage(int64_t permit);
+int64_t keel_vthread_spawn_permit_storage(int64_t permit) {
+    (void)permit;
+    return 0;
+}
+
+SEED_WEAK void keel_vthread_spawn_permit_commit(int64_t permit,
+    void (*run)(int64_t), void (*drop)(int64_t));
+void keel_vthread_spawn_permit_commit(int64_t permit, void (*run)(int64_t),
+    void (*drop)(int64_t)) {
+    (void)permit;
+    (void)run;
+    (void)drop;
+}
+
+SEED_WEAK void keel_vthread_spawn_permit_abort(int64_t permit);
+void keel_vthread_spawn_permit_abort(int64_t permit) {
+    (void)permit;
+}
+
+SEED_WEAK int64_t keel_vthread_pump(int64_t manager, int64_t limit);
+int64_t keel_vthread_pump(int64_t manager, int64_t limit) {
+    (void)manager;
+    (void)limit;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
+int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns) {
+    (void)manager;
+    (void)deadline_ns;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_vthread_spawned(int64_t manager);
+int64_t keel_vthread_spawned(int64_t manager) {
+    (void)manager;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_completed(int64_t manager);
+int64_t keel_vthread_completed(int64_t manager) {
+    (void)manager;
+    return 0;
+}
+
+SEED_WEAK void keel_vthread_close(int64_t manager);
+void keel_vthread_close(int64_t manager) {
+    (void)manager;
+}
+
+SEED_WEAK bool keel_vthread_report_cleanup_failure(int64_t manager, int64_t code);
+bool keel_vthread_report_cleanup_failure(int64_t manager, int64_t code) {
+    (void)manager;
+    (void)code;
+    return false;
+}
+
+SEED_WEAK int64_t keel_vthread_join_cleanup(int64_t manager, int64_t deadline_ns);
+int64_t keel_vthread_join_cleanup(int64_t manager, int64_t deadline_ns) {
+    (void)manager;
+    (void)deadline_ns;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_vthread_destroy_checked(int64_t manager);
+int64_t keel_vthread_destroy_checked(int64_t manager) {
+    (void)manager;
+    return 0;
+}
+
+SEED_WEAK int64_t keel_vthread_offload_cpu(int64_t manager,
+    int64_t (*entry)(int64_t), int64_t arg);
+int64_t keel_vthread_offload_cpu(int64_t manager, int64_t (*entry)(int64_t),
+    int64_t arg) {
+    (void)manager;
+    (void)entry;
+    (void)arg;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
+    int64_t arg);
+int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
+    int64_t arg) {
+    (void)scope;
+    (void)entry;
+    (void)arg;
+    return -1;
+}
+
+SEED_WEAK void keel_vthread_scope_cancel(int64_t scope);
+void keel_vthread_scope_cancel(int64_t scope) {
+    (void)scope;
+}
+
+SEED_WEAK bool keel_vthread_scope_poll(int64_t scope);
+bool keel_vthread_scope_poll(int64_t scope) {
+    (void)scope;
+    return false;
+}
+
+SEED_WEAK int64_t keel_vthread_spawn_native(int64_t manager,
+    void (*run)(int64_t), int64_t arg);
+int64_t keel_vthread_spawn_native(int64_t manager, void (*run)(int64_t),
+    int64_t arg) {
+    (void)manager;
+    (void)run;
+    (void)arg;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_vthread_spawn_prepare_notified(int64_t manager,
+    int64_t size, int64_t alignment, void (*done)(int64_t), int64_t ctx);
+int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size,
+    int64_t alignment, void (*done)(int64_t), int64_t ctx) {
+    (void)manager;
+    (void)size;
+    (void)alignment;
+    (void)done;
+    (void)ctx;
+    return 0;
+}
