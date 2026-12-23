@@ -8,7 +8,7 @@
 package kova_stage1
 
 import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
-import stage1.pgo.kpgo_ir.{kpgo_instrument}
+import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
     direct_emit_cgu_bytes, direct_host_default_triple, direct_resolve_mode,
     direct_resolve_target, direct_supported_target,
@@ -400,14 +400,28 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
     }
 }
 
+// K1 hashes the rendered module before optimization. Reload into a fresh
+// context so profile hints are applied before either optimization or dumping.
+fn qbuild_profile_cgu(raw: String, options: LilBackendOptions, storage: DomainVec[DomainBytes],
+                   pkg: String, profile: KpgoIndex, pic: bool) -> Result[LilCgu, String] {
+    let ir = kpgo_annotate(raw, pkg, profile, None)?
+    let loaded = lil_cgu_open(options, pic, storage)?
+    lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir) catch err {
+        unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) }
+        return Err(err)
+    }
+    return Ok(loaded)
+}
+
 fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: DomainBytes,
                   shards: DomainVec[CbpirCguShard]) -> Result[void, String] {
     let Some(profile) = cfg.pgo_use else { return Ok(void) }
     if shards.len() < 2 || starts_with(pkg, "std.") || starts_with(pkg, "rt.") { return Ok(void) }
     let hot = DomainMap[String, bool].new()
     defer hot.drop()
-    lil_collect_hot(blob, qbuild_llvm_options(cfg, is_entry), pkg, profile,
-                    cfg.shared, cfg.coro_mode == "stackless", hot)?
+    // K1 stores LLVM signature and body hashes, so resolve names before partitioning.
+    let raw = lil_render_unoptimized(blob, qbuild_llvm_options(cfg, is_entry), cfg.shared, cfg.coro_mode == "stackless")?
+    let _ = kpgo_annotate(raw, pkg, profile, Some(hot))?
     return cbpir_cluster_hot(blob, shards, hot)
 }
 
@@ -480,7 +494,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
     )?
     if let Some(profile) = cfg.pgo_use {
-        let loaded = lil_profile_cgu(cgu, backend_opts, storage, pkg_name, profile, true)?
+        let loaded = qbuild_profile_cgu(lil_cgu_render_ir(cgu)?, backend_opts, storage, pkg_name, profile, true)?
         defer { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } }
         if need_opt { lil_cgu_optimize(loaded, backend_opts.opt_level, backend_opts.sanitizer)? }
         return lil_emit_loaded_object(loaded, backend_opts, out_obj_path, storage)
@@ -2471,8 +2485,18 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
                             cfg: QbuildBackendConfig) -> Result[String, String] {
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
     if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
+    let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    if let Some(profile) = cfg.pgo_use {
+        let options = qbuild_llvm_options(cfg, is_entry)
+        let raw = lil_render_unoptimized(art.cbpir_bytes, options, cfg.shared, cfg.coro_mode == "stackless")?
+        let storage = DomainVec[DomainBytes].new()
+        defer lil_free_storage(storage)
+        let loaded = qbuild_profile_cgu(raw, options, storage, pkg, profile, false)?
+        defer { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } }
+        if cfg.opt_level > 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
+        return lil_cgu_render_ir(loaded)
+    }
     let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
-        profile: cfg.pgo_use, profile_pkg: db.pkgs.index_get(qdb_i64(pid)).pkg_name,
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only,
         line_tables: false, optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
@@ -2480,7 +2504,6 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     })
     if result.diagnostic != "" { return Err(result.diagnostic) }
     if cfg.obs_mode != "train" { return Ok(result.ll) }
-    let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
     return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
 }
 
