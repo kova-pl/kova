@@ -56,6 +56,17 @@ pub fn main() { assert(left_at[0]() == 11 && right_at[0]() == 22) }""")
         result = self.kova("run", root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_imported_symbolic_length(self):
+        root = self.project({"provider": """
+pub fn size[const N: usize]() -> i64 {
+    let data: [N + 1]i64 = [7; N + 1]
+    return data.len()
+}"""}, """import provider.{size}
+struct Padding { field: [19]u8 }
+pub fn main() { assert(size[3]() == 4 && size[7]() == 8) }""")
+        result = self.kova("run", root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_programs(self):
         for path in (
             "tests/conformance/const_generics_test.kova",
