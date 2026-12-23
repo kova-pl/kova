@@ -277,8 +277,8 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
                 return Err("invalid benchmark counters: " + counters)
             }
             if !complete { return Err("incomplete counter snapshot: missing required section") }
-            data = bench_counters(data, snapshot, opts.native_alloc, "") catch {
-                return Err("invalid benchmark counters: " + counters)
+            data = bench_counters(data, snapshot, opts.native_alloc, "") catch err {
+                return Err(err + ": " + counters)
             }
         }
         if i >= 0 {
@@ -379,15 +379,15 @@ fn bench_snapshot_complete(snapshot: String, require_pmu: bool, native_alloc: bo
     return Ok(logical && (!require_pmu || pmu))
 }
 
-fn bench_counters(previous: String, snapshot: String, native_alloc: bool, section: String) -> Result[String, JsonDecodeErr] {
+fn bench_counters(previous: String, snapshot: String, native_alloc: bool, section: String) -> Result[String, String] {
     let mut fields = DomainVec[BenchCounter].new()
     defer fields.drop()
     for text in [previous, snapshot] {
         if text == "" { continue }
         let cursor = JsonCursor.new(text)
-        cursor.expect_object_start()?
-        while let Some(key) = cursor.next_object_field()? {
-            let mut value = cursor.read_raw_value()?
+        cursor.expect_object_start() catch { return Err("invalid benchmark counters") }
+        while let Some(key) = cursor.next_object_field() catch { return Err("invalid benchmark counters") } {
+            let mut value = cursor.read_raw_value() catch { return Err("invalid benchmark counters") }
             // Some linkers pull weak native hooks into unaudited binaries.
             if section == "logical_counters" && !native_alloc && starts_with(key, "native_") { continue }
             let mut i = 0
@@ -407,6 +407,8 @@ fn bench_counters(previous: String, snapshot: String, native_alloc: bool, sectio
                        key == "native_alloc_bytes" || key == "native_alloc_leak_bytes" {
                         if prior > n { value = old }
                     } else {
+                        if n > 0 && prior > 9223372036854775807 - n { return Err("counter sum overflow") }
+                        if n < 0 && prior < -9223372036854775807 - 1 - n { return Err("counter sum overflow") }
                         value = i64_text(prior + n)
                     }
                 }
@@ -415,7 +417,7 @@ fn bench_counters(previous: String, snapshot: String, native_alloc: bool, sectio
             if i == fields.len() { fields.push(field) }
             else { fields.index_set(i, field) }
         }
-        cursor.expect_eof()?
+        cursor.expect_eof() catch { return Err("invalid benchmark counters") }
     }
     let mut json = JsonBuilder.new()
     defer json.close()

@@ -279,6 +279,16 @@ fn main() -> i64 {{
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("incomplete counter snapshot", result.stderr)
 
+    def test_counter_sum_overflow(self):
+        snapshot = {"logical_counters": {}, "pmu": {"status": "ok", "instructions_retired": 1 << 62}}
+        self.write_counter_fixture(snapshot, snapshot)
+        result = subprocess.run(
+            [KOVA, "bench", self.pkg, "--runs=2", "--warmup=0", "--json", "--pmu"],
+            capture_output=True, text=True, timeout=240,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("counter sum overflow", result.stderr)
+
     def test_negative_counter_values(self):
         native = {"native_alloc_calls": 0, "native_alloc_bytes": 0}
         for flag, snapshot in (
