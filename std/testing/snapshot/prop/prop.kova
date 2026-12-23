@@ -8,12 +8,11 @@ import std.bytes.{Bytes, BytesErr}
 import std.collections.{Vec}
 import std.fmt.{FormatWriter, Buf, fmt_u64}
 import std.rand.{Rng}
-import std.testing.sim.{DecisionLog, DecisionLogView, PAYLOAD_BYTES}
 import std.text.{byte_at, lines, split_once, strip_prefix}
 
-// The native DecisionLog stores 256 decisions. A sequence uses one decision
-// for its length and one for each element.
-const CHOICE_LIMIT: i64 = 256
+// Keep property choices independent of the smaller native schedule log.
+// A sequence uses one choice for its length and one for each element.
+const CHOICE_LIMIT: i64 = 16384
 const REPLAY_HEADER: String = "keel-prop-v1 "
 
 pub enum PropError {
@@ -23,8 +22,14 @@ pub enum PropError {
     ReplayMismatch,
 }
 
+struct Choice {
+    subject: u64,
+    value: u64,
+}
+
 struct PropState {
     rng: Rng,
+    output: Vec[Choice],
     invalid_replay: bool,
     overflow: bool,
 }
@@ -32,56 +37,46 @@ struct PropState {
 // A context borrows the current case. Use it only inside the property callback.
 pub struct PropCtx {
     state: []mut PropState,
-    input: Option[DecisionLogView],
-    output: DecisionLogView,
+    input: Option[[]Choice],
 }
 
 pub type Property = fn(PropCtx) -> bool
 
 impl PropCtx {
     fn choose(self, upper: u64) -> u64 {
-        let index = self.output.len()
-        // Reborrow the case storage locally so callbacks can take an immutable context.
         let mut slot = self.state
-        let mut state = slot[0]
+        let index = slot[0].output.len()
         if index == CHOICE_LIMIT {
-            state.overflow = true
-            slot[0] = state
+            slot[0].overflow = true
             return 0
         }
 
         let mut value: u64 = 0
         match self.input {
-            Some(tape) => match tape.get(index) {
-                Some(decision) => {
+            Some(tape) => {
+                if index < tape.len() {
+                    let decision = tape[index]
                     if decision.value <= upper { value = decision.value }
                     if decision.subject != upper || decision.value > upper {
-                        state.invalid_replay = true
+                        slot[0].invalid_replay = true
                     }
-                },
-                None => { state.invalid_replay = true },
+                } else { slot[0].invalid_replay = true }
             },
             None => {
                 let span = upper.wrapping_add(1)
-                value = state.rng.next_u64()
+                value = slot[0].rng.next_u64()
                 if span != 0 {
                     let zero: u64 = 0
                     let threshold = zero.wrapping_sub(span) % span
                     while value < threshold {
-                        value = state.rng.next_u64()
+                        value = slot[0].rng.next_u64()
                     }
                     value = value % span
                 }
             },
         }
 
-        // Reuse a payload slot with no bytes. The subject stores the inclusive
-        // upper choice bound, and the value stores the chosen offset.
-        assert_msg(
-            self.output.push(PAYLOAD_BYTES, upper, value),
-            "could not record property choice",
-        )
-        slot[0] = state
+        slot[0].output.push(Choice { subject: upper, value: value })
         return value
     }
 
@@ -103,7 +98,7 @@ impl PropCtx {
     }
 
     fn gen_sequence(self, max_len: i64, first: u8, last: u8) -> Result[Bytes, BytesErr] {
-        assert_msg(max_len >= 0 && max_len < CHOICE_LIMIT, "property sequence limit must be 0..255")
+        assert_msg(max_len >= 0 && max_len < CHOICE_LIMIT, "property sequence limit must be 0..16383")
         let length = builtin.bitcast[i64](self.choose(builtin.bitcast[u64](max_len)))
         let mut bytes = Bytes.try_with_capacity(length)?
         let mut index = 0
@@ -140,7 +135,7 @@ impl PropCtx {
 // Owns a seed and a choice log. Destroy it once after its last use.
 pub struct PropReplay {
     pub seed: u64,
-    log: DecisionLog,
+    log: Vec[Choice],
 }
 
 impl PropReplay {
@@ -148,20 +143,17 @@ impl PropReplay {
         return PropReplay.parse(text)
     }
 
-    pub fn destroy(move self) -> void { self.log.destroy() }
+    pub fn destroy(move self) -> void { self.log.drop() }
     pub fn len(self) -> i64 { return self.log.len() }
 
     pub fn serialize(self) -> String {
         let mut writer = Buf.new()
         defer writer.drop()
         writer.write_str(REPLAY_HEADER + fmt_u64(self.seed) + "\n") catch { assert(false) }
-        let tape = self.log.view()
+        let tape = self.log.as_slice()
         let mut index = 0
         while index < tape.len() {
-            let Some(choice) = tape.get(index) else {
-                assert(false)
-                break
-            }
+            let choice = tape[index]
             writer.write_str(fmt_u64(choice.subject) + " " + fmt_u64(choice.value) + "\n") catch { assert(false) }
             index += 1
         }
@@ -180,11 +172,7 @@ impl PropReplay {
             return Err(PropError.InvalidReplay)
         }
         let seed = parse_choice_number(seed_text)?
-        let log = DecisionLog.new()
-        if !parse_choices(records.as_slice(), log.view()) {
-            log.destroy()
-            return Err(PropError.InvalidReplay)
-        }
+        let log = parse_choices(records.as_slice())?
         return Ok(PropReplay { seed: seed, log: log })
     }
 }
@@ -205,16 +193,18 @@ fn parse_choice_number(text: String) -> Result[u64, PropError] {
     return Ok(value)
 }
 
-fn parse_choices(records: []String, log: DecisionLogView) -> bool {
+fn parse_choices(records: []String) -> Result[Vec[Choice], PropError] {
+    let mut log = Vec[Choice].with_capacity(records.len() - 1)
     let mut index = 1
     while index < records.len() {
-        let Some(pair) = split_once(records[index], " ") else { return false }
-        let upper = parse_choice_number(pair.0) catch { return false }
-        let choice = parse_choice_number(pair.1) catch { return false }
-        if choice > upper || !log.push(PAYLOAD_BYTES, upper, choice) { return false }
+        let Some(pair) = split_once(records[index], " ") else { log.drop() return Err(PropError.InvalidReplay) }
+        let upper = parse_choice_number(pair.0) catch { log.drop() return Err(PropError.InvalidReplay) }
+        let choice = parse_choice_number(pair.1) catch { log.drop() return Err(PropError.InvalidReplay) }
+        if choice > upper { log.drop() return Err(PropError.InvalidReplay) }
+        log.push(Choice { subject: upper, value: choice })
         index += 1
     }
-    return true
+    return Ok(log)
 }
 
 pub struct PropRun {
@@ -224,18 +214,20 @@ pub struct PropRun {
 
 fn run_case(
     seed: u64,
-    input: Option[DecisionLogView],
+    input: Option[[]Choice],
     exact: bool,
     property: Property,
 ) -> Result[PropRun, PropError] {
     let mut state = Vec[PropState].with_capacity(1)
     defer state.drop()
-    state.push(PropState { rng: Rng.seeded(seed), invalid_replay: false, overflow: false })
-    let output = DecisionLog.new()
-    let passed = property(PropCtx { state: state.as_mut_slice(), input: input, output: output.view() })
-    let final_state = state.index_get(0)
+    state.push(PropState {
+        rng: Rng.seeded(seed), output: Vec[Choice].new(), invalid_replay: false, overflow: false,
+    })
+    let passed = property(PropCtx { state: state.as_mut_slice(), input: input })
+    let Some(final_state) = state.pop() else { return Err(PropError.InvalidConfig) }
+    let output = final_state.output
     if final_state.overflow {
-        output.destroy()
+        output.drop()
         return Err(PropError.ChoiceLimit)
     }
     let input_len = match input {
@@ -243,7 +235,7 @@ fn run_case(
         None => 0,
     }
     if exact && (final_state.invalid_replay || input_len != output.len()) {
-        output.destroy()
+        output.drop()
         return Err(PropError.ReplayMismatch)
     }
     return Ok(PropRun { passed: passed, replay: PropReplay { seed: seed, log: output } })
@@ -257,7 +249,7 @@ pub fn record_property(seed: u64, property: Property) -> Result[PropRun, PropErr
 // Replay the complete tape. The callback must request the same choice bounds
 // and consume every choice.
 pub fn replay_property(replay: PropReplay, property: Property) -> Result[bool, PropError] {
-    let evaluated = run_case(replay.seed, Some(replay.log.view()), true, property)?
+    let evaluated = run_case(replay.seed, Some(replay.log.as_slice()), true, property)?
     let passed = evaluated.passed
     evaluated.replay.destroy()
     return Ok(passed)
@@ -278,12 +270,12 @@ struct ShrinkState {
     budget: i64,
 }
 
-fn smaller_tape(candidate: DecisionLogView, best: DecisionLogView) -> bool {
+fn smaller_tape(candidate: []Choice, best: []Choice) -> bool {
     if candidate.len() != best.len() { return candidate.len() < best.len() }
     let mut index = 0
     while index < candidate.len() {
-        let Some(left) = candidate.get(index) else { return false }
-        let Some(right) = best.get(index) else { return false }
+        let left = candidate[index]
+        let right = best[index]
         if left.value != right.value { return left.value < right.value }
         index += 1
     }
@@ -302,20 +294,17 @@ impl ShrinkState {
         replacement: Option[u64],
     ) -> bool {
         if self.tested >= self.budget { return false }
-        let best = self.best.log.view()
-        let edited = DecisionLog.new()
-        defer edited.destroy()
+        let best = self.best.log.as_slice()
+        let mut edited = Vec[Choice].with_capacity(best.len())
+        defer edited.drop()
         let mut changed = false
         let mut index = 0
         while index < best.len() {
-            let Some(decision) = best.get(index) else { return false }
+            let decision = best[index]
             let in_block = index >= start && index < start + count
             if !in_block || replacement != None {
                 let value = if in_block { replacement ?? 0 } else { decision.value }
-                assert_msg(
-                    edited.push(PAYLOAD_BYTES, decision.subject, value),
-                    "could not edit property choice",
-                )
+                edited.push(Choice { subject: decision.subject, value: value })
                 if value != decision.value { changed = true }
             } else {
                 changed = true
@@ -325,18 +314,16 @@ impl ShrinkState {
         if !changed { return false }
 
         self.tested += 1
-        let trial = run_case(self.best.seed, Some(edited.view()), false, property) catch {
+        let trial = run_case(self.best.seed, Some(edited.as_slice()), false, property) catch {
             return false
         }
         let passed = trial.passed
         let replay = trial.replay
-        if passed || !smaller_tape(replay.log.view(), best) {
+        if passed || !smaller_tape(replay.log.as_slice(), best) {
             replay.destroy()
             return false
         }
-        let previous_log = self.best.log
         self.best = replay
-        previous_log.destroy()
         self.accepted += 1
         return true
     }
@@ -363,7 +350,7 @@ impl ShrinkState {
         let length = self.best.len()
         let mut index = 0
         while index < length && self.tested < self.budget {
-            let Some(choice) = self.best.log.view().get(index) else { return }
+            let choice = self.best.log.as_slice()[index]
             if choice.value > 0 && !self.attempt(property, index, 1, Some(0)) {
                 let mut low: u64 = 0
                 let mut high = choice.value
@@ -397,10 +384,10 @@ impl ShrinkState {
     // to skip values already tested on that tape. Try each gap in ascending
     // order, since a passing value can have smaller failing neighbors.
     fn probe_skipped_values(mut self, property: Property) -> bool {
-        let tape = self.best.log.view()
+        let tape = self.best.log.as_slice()
         let mut index = 0
         while index < tape.len() && self.tested < self.budget {
-            let Some(choice) = tape.get(index) else { return false }
+            let choice = tape[index]
             let high = choice.value
             if high > 2 {
                 let mut probed = 1 + (high - 1) / 2
