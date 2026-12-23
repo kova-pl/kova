@@ -61,6 +61,15 @@ class BenchTests(unittest.TestCase):
                      "--fail-regression", "--asm", "--asm-json", "--cpu"):
             self.assertIn(flag, result.stdout)
 
+    @unittest.skipUnless(os.name == "posix", "requires a read-only stdout descriptor")
+    def test_report_write_failure(self):
+        with self.main.open("rb") as read_only:
+            result = subprocess.run(
+                [KOVA, "bench", self.pkg, "--json", "--runs=1", "--warmup=0"],
+                stdout=read_only, stderr=subprocess.PIPE, timeout=240,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+
     def test_bench_out_json(self):
         path = self.root / "report.json"
         text = self.bench("--runs=3", "--warmup=1", "--out", path, "--json")

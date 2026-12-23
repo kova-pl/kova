@@ -292,7 +292,7 @@ fn bench_report(counters: String, opts: BenchOptions, rows: DomainVec[BenchSerie
     return json.finish() + "\n"
 }
 
-fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[void, String] {
+fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err: fn(String) -> bool) -> Result[bool, String] {
     let base = DomainVec[BenchBase].new()
     defer base.drop()
     if opts.baseline != "" {
@@ -317,23 +317,24 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     if print_json || opts.path != "" {
         let report = bench_report(counters, opts, rows)
         if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
-        if print_json { out(report) }
+        if print_json && !out(report) { return Ok(false) }
     } else if opts.baseline == "" && opts.symbol == "" {
         for i in 0..rows.len() {
             let row = rows.index_get(i)
-            out(row.name + ": median " + bench_fixed(bench_median(row.samples), 100) + " ns\n")
+            if !out(row.name + ": median " + bench_fixed(bench_median(row.samples), 100) + " ns\n") { return Ok(false) }
         }
     }
     // Reserve stdout for one document whenever a JSON mode is requested.
     let human = if opts.json || opts.asm_json { err } else { out }
     if opts.symbol != "" {
-        if opts.asm_json { bench_asm(bin, opts, out)? }
-        else { bench_asm(bin, opts, human)? }
+        let sink = if opts.asm_json { out } else { human }
+        let written = bench_asm(bin, opts, sink)?
+        if !written { return Ok(false) }
     }
-    if opts.baseline != "" && bench_compare(rows, base, opts.threshold, human) {
-        return Err("regression threshold exceeded")
+    if opts.baseline != "" {
+        return bench_compare(rows, base, opts.threshold, human)
     }
-    return Ok(void)
+    return Ok(true)
 }
 
 pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
@@ -346,8 +347,8 @@ pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
     let forwarded = DomainVec[String].new()
     defer forwarded.drop()
     let opts = bench_options(argv, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
-    bench_run(opts, compiler, out, err) catch message { return driver_write("bench: " + message + "\n", err, 1) }
-    return 0
+    let written = bench_run(opts, compiler, out, err) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    return if written { DRIVER_SUCCESS } else { DRIVER_USAGE }
 }
 
 struct BenchBase {
@@ -388,8 +389,8 @@ fn bench_fixed(value: f64, scale: i64) -> String {
 }
 
 fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], threshold: f64,
-                 out: fn(String) -> bool) -> bool {
-    out("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict\n")
+                 out: fn(String) -> bool) -> Result[bool, String] {
+    if !out("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict\n") { return Ok(false) }
     let mut failed = false
     for i in 0..rows.len() {
         let row = rows.index_get(i)
@@ -401,7 +402,7 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
         }
         if prior <= 0.0 {
             let label = if prior == 0.0 { "0 ns" } else { "-" }
-            out(row.name + " | " + label + " | " + bench_fixed(current, 100) + " ns | - | - | N/A\n")
+            if !out(row.name + " | " + label + " | " + bench_fixed(current, 100) + " ns | - | - | N/A\n") { return Ok(false) }
             continue
         }
         let ratio = current / prior
@@ -413,10 +414,11 @@ fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], thres
         } else if delta < -5.0 { verdict = "FASTER" }
         else if delta > 5.0 { verdict = "SLOWER" }
         let sign = if delta < 0.0 { "-" } else { "+" }
-        out(row.name + " | " + bench_fixed(prior, 100) + " ns | " + bench_fixed(current, 100) + " ns | " +
-            bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n")
+        if !out(row.name + " | " + bench_fixed(prior, 100) + " ns | " + bench_fixed(current, 100) + " ns | " +
+            bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n") { return Ok(false) }
     }
-    return failed
+    if failed { return Err("regression threshold exceeded") }
+    return Ok(true)
 }
 
 struct BenchAudit {
@@ -503,7 +505,7 @@ fn bench_dump(bin: String) -> Result[(String, String), String] {
     return Err("no usable disassembler")
 }
 
-fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result[void, String] {
+fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result[bool, String] {
     let (tool, dump) = bench_dump(bin)?
     let otool = tool == "otool"
     let arm = host_arch() == "aarch64" || host_arch() == "arm64"
@@ -531,7 +533,7 @@ fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result
         } else if active {
             bench_instruction(line, arm, otool, mut audit)
         }
-        if active && !opts.asm_json { out(line + "\n") }
+        if active && !opts.asm_json && !out(line + "\n") { return Ok(false) }
     }
     if !matched { return Err("no symbol matching " + opts.symbol) }
     json.end_array()
@@ -541,11 +543,11 @@ fn bench_asm(bin: String, opts: BenchOptions, out: fn(String) -> bool) -> Result
     json.field_i64("simd_ops", audit.simd)
     json.field_i64("bounds_traps", audit.traps)
     json.end_object()
-    if opts.asm_json { out(json.finish() + "\n") }
+    if opts.asm_json { return Ok(out(json.finish() + "\n")) }
     else {
-        out("Codegen Audit (" + opts.symbol + "): instructions=" + i64_text(audit.instructions) +
+        if !out("Codegen Audit (" + opts.symbol + "): instructions=" + i64_text(audit.instructions) +
             " bytes=" + i64_text(audit.bytes) + " out_of_line_calls=" + i64_text(audit.calls) +
-            " simd_ops=" + i64_text(audit.simd) + " bounds_traps=" + i64_text(audit.traps) + "\n")
+            " simd_ops=" + i64_text(audit.simd) + " bounds_traps=" + i64_text(audit.traps) + "\n") { return Ok(false) }
     }
-    return Ok(void)
+    return Ok(true)
 }
