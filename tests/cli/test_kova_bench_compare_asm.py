@@ -841,6 +841,25 @@ fn main() -> i64 {
         self.assertEqual(row["samples_ns"], [50, 50])
         self.assertEqual(row["ops_per_sec"], 20_000_000)
 
+    def test_malformed_benchmark_timing(self):
+        for iters, total, per_op in (
+            ("4", "-200", "50"), ("4", "200", "-50"),
+            ("x", "200", "50"), ("4", "x", "50"), ("4", "200", "x"),
+        ):
+            with self.subTest(iters=iters, total=total, per_op=per_op):
+                self.main.write_text(f"""package workload
+fn main() -> i64 {{
+    println("bench sum: {iters} iterations, {total} ns total, {per_op} ns/op")
+    return 0
+}}
+""")
+                result = subprocess.run(
+                    [KOVA, "bench", self.pkg, "--runs=1", "--warmup=0"],
+                    capture_output=True, text=True, timeout=240,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("malformed benchmark timing line", result.stderr)
+
     def test_empty_benchmark_name(self):
         self.main.write_text("""package workload
 fn main() -> i64 {
