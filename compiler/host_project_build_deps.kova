@@ -24,7 +24,7 @@ import std.internal.rt.{keel_buf_free}
 
 import host_project_build_manifest
 import host_project_native_ownership
-import stage1.pkg.supply_chain_caps.{SupplyChainGrant}
+import stage1.pkg.supply_chain_caps.{SupplyChainGrant, supply_chain_authorize}
 
 fn hpb_needs_sources(manifest: DomainBuildManifest) -> bool {
     let mut group = 0
@@ -53,7 +53,10 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
         let mut i = 0
         while i < deps.len() {
             let dep = deps.index_get(i)
-            hpb_visit_dependency(state, root, domain, parsed.manifest, dep, label, parsed.git_sources, git_root, fetch)?
+            state.grant_chain.push(dep.alias)
+            let visited = hpb_visit_dependency(state, root, domain, parsed.manifest, dep, label, parsed.git_sources, git_root, fetch)
+            let _grant = state.grant_chain.pop()
+            visited?
             i += 1
         }
         group += 1
@@ -171,6 +174,11 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias)
     }
+    if !m.grants.is_empty() {
+        return Err("E0985 supply_chain.delegation_unauthorized: package `" + m.name + "` declares Grant, but only the root manifest may authorize capability delegation")
+    }
+    supply_chain_authorize(domain.capabilities, domain.allow_unsafe, domain.grants, m.name,
+        m.capabilities, m.allow_unsafe, state.grant_chain)?
     if let Some(locked) = pin {
         if locked.version != m.version || locked.fingerprint != m.fingerprint {
             return Err("Git package identity differs from lockfile pin: " + dep.alias)
@@ -223,7 +231,9 @@ fn hpb_load_dependencies(root: String, parsed: FetchManifest,
     defer visiting.drop()
     let options = DomainVec[String].new()
     defer options.drop()
-    let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
+    let grant_chain = DomainVec[String].new()
+    defer grant_chain.drop()
+    let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, grant_chain: grant_chain, workspace: workspace }
     return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
 
