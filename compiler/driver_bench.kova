@@ -4,7 +4,7 @@ import driver_cli
 import host_platform
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.process.{Cmd}
 import std.text.{contains, ends_with, parse_i64, split, split_once, starts_with, trim}
 
@@ -21,12 +21,13 @@ pub fn driver_bench_usage() -> String {
 
 struct BenchOptions {
     target: String, path: String, cpu: String, opt: String, filter: String,
+    baseline: String, threshold: f64,
     runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
 }
 
 fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
     let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
-        filter: "", runs: 0, warmup: 1, json: false, forwarded: forwarded }
+        filter: "", baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
     let mut i = 2
     while i < argv.len() {
         let arg = argv.index_get(i)
@@ -58,6 +59,13 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
             opts.warmup = parse_i64(value) ?? { -1 }
             if opts.warmup < 0 { return Err("expected nonnegative warmup") }
         } else if key == "--out" { opts.path = value }
+        else if key == "--compare" { opts.baseline = value }
+        else if key == "--fail-regression" {
+            let cursor = JsonCursor.new(value)
+            opts.threshold = cursor.read_f64() catch { return Err("invalid regression threshold") }
+            cursor.expect_eof() catch { return Err("invalid regression threshold") }
+            if opts.threshold < 0.0 { return Err("negative regression threshold") }
+        }
         else if key == "--cpu" { opts.cpu = value }
         else if key == "--filter" { opts.filter = value }
         else if key == "--link-lib" || key == "--link-search" { forwarded.push(key + "=" + value) }
@@ -70,6 +78,7 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
             opts.opt = value
         } else { return Err("unknown option " + key) }
     }
+    if opts.threshold >= 0.0 && opts.baseline == "" { return Err("--fail-regression requires --compare") }
     if opts.target == "" { opts.target = "." }
     if opts.runs == 0 { opts.runs = 5 }
     return Ok(opts)
@@ -223,6 +232,13 @@ fn bench_report(opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
 }
 
 fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool) -> Result[void, String] {
+    let base = DomainVec[BenchBase].new()
+    defer base.drop()
+    if opts.baseline != "" {
+        let text = unsafe { keel_read_file(opts.baseline) }
+        let valid = bench_read_base(text, base) catch { false }
+        if !valid { return Err("cannot read or invalid baseline " + opts.baseline) }
+    }
     let dir = unsafe { keel_make_temp_dir("kova-bench-") }
     if dir == "" { return Err("cannot create temporary directory") }
     let bin = host_path_join(dir, "bench" + host_executable_suffix())
@@ -238,11 +254,14 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool) -> R
         let report = bench_report(opts, rows)
         if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
         if opts.json { out(report) }
-    } else {
+    } else if opts.baseline == "" {
         for i in 0..rows.len() {
             let row = rows.index_get(i)
             out(row.name + ": median " + i64_text(bench_median(row.samples)) + " ns\n")
         }
+    }
+    if opts.baseline != "" && bench_compare(rows, base, opts.threshold, out) {
+        return Err("regression threshold exceeded")
     }
     return Ok(void)
 }
@@ -259,4 +278,73 @@ pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
     let opts = bench_options(argv, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
     bench_run(opts, compiler, out) catch message { return driver_write("bench: " + message + "\n", err, 1) }
     return 0
+}
+
+struct BenchBase {
+    name: String, median: i64,
+}
+
+fn bench_read_base(text: String, base: DomainVec[BenchBase]) -> Result[bool, JsonDecodeErr] {
+    let cursor = JsonCursor.new(text)
+    cursor.expect_object_start()?
+    let mut found = false
+    while let Some(field) = cursor.next_object_field()? {
+        if field != "benchmarks" { cursor.skip_value()?; continue }
+        if found { return Ok(false) }
+        found = true
+        cursor.expect_array_start()?
+        while cursor.next_array_elem()? {
+            cursor.expect_object_start()?
+            let mut name = ""
+            let mut median = -1
+            while let Some(key) = cursor.next_object_field()? {
+                if key == "name" { name = cursor.read_string()? }
+                else if key == "median_ns" { median = cursor.read_i64()? }
+                else { cursor.skip_value()? }
+            }
+            if name == "" || median < 0 { return Ok(false) }
+            base.push(BenchBase { name: name, median: median })
+        }
+    }
+    cursor.expect_eof()?
+    return Ok(found)
+}
+
+fn bench_fixed(value: f64, scale: i64) -> String {
+    let magnitude = if value < 0.0 { -value } else { value }
+    let scaled = builtin.lossy_to[i64](magnitude * builtin.lossy_to[f64](scale) + 0.5)
+    let pad = if scale == 100 && scaled % scale < 10 { "0" } else { "" }
+    return i64_text(scaled / scale) + "." + pad + i64_text(scaled % scale)
+}
+
+fn bench_compare(rows: DomainVec[BenchSeries], base: DomainVec[BenchBase], threshold: f64,
+                 out: fn(String) -> bool) -> bool {
+    out("Benchmark | Base (median) | Current (median) | Ratio | Delta % | Verdict\n")
+    let mut failed = false
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let current = bench_median(row.samples)
+        let mut prior = -1
+        for j in 0..base.len() {
+            let entry = base.index_get(j)
+            if entry.name == row.name { prior = entry.median; break }
+        }
+        if prior <= 0 {
+            let label = if prior == 0 { "0 ns" } else { "-" }
+            out(row.name + " | " + label + " | " + i64_text(current) + " ns | - | - | N/A\n")
+            continue
+        }
+        let ratio = builtin.lossy_to[f64](current) / builtin.lossy_to[f64](prior)
+        let delta = builtin.lossy_to[f64](current - prior) * 100.0 / builtin.lossy_to[f64](prior)
+        let mut verdict = "OK"
+        if threshold >= 0.0 && delta > threshold {
+            verdict = "REGRESSION"
+            failed = true
+        } else if delta < -5.0 { verdict = "FASTER" }
+        else if delta > 5.0 { verdict = "SLOWER" }
+        let sign = if delta < 0.0 { "-" } else { "+" }
+        out(row.name + " | " + i64_text(prior) + " ns | " + i64_text(current) + " ns | " +
+            bench_fixed(ratio, 100) + "x | " + sign + bench_fixed(delta, 10) + "% | " + verdict + "\n")
+    }
+    return failed
 }
