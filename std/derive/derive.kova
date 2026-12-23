@@ -4,6 +4,8 @@ package std.derive
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.meta
+import std.json.{JsonBuilder}
+import std.text.{byte_slice}
 
 pub enum Ordering {
     Less,
@@ -186,6 +188,83 @@ pub fn derive_clone[T](val: T) -> T {
             return out.finish()
         } else {
             return val
+        }
+    }
+}
+
+fn quote_string(val: String) -> String {
+    let mut json = JsonBuilder.new()
+    json.begin_array()
+    json.elem_str(val)
+    json.end_array()
+    let array = json.finish()
+    return byte_slice(array, 1, array.len() - 1)
+}
+
+fn format_value[T](val: T, debug: bool) -> String {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string {
+            if debug { return quote_string(val) }
+            return val
+        } else comptime if k.is_vec {
+            let mut text = "["
+            for i in 0..val.len() {
+                if i != 0 { text = text + ", " }
+                text = text + format_value(val.index_get(i), debug)
+            }
+            return text + "]"
+        } else comptime if k.type_name == "Bytes" {
+            let data = val.as_slice()
+            let mut text = "["
+            for i in 0..data.len() {
+                if i != 0 { text = text + ", " }
+                text = text + f"{data[i]}"
+            }
+            return text + "]"
+        } else comptime if k.is_optional {
+            if let Some(x) = val { return "Some(" + format_value(x, debug) + ")" }
+            return "None"
+        } else comptime if k.is_struct {
+            let mut text = meta.type_name[T]() + " {"
+            comptime for (i, f) in meta.fields[T]() {
+                comptime if i != 0 { text = text + "," }
+                text = text + " " + f.name + ": " + format_value[f.Type](f.get(val), debug)
+            }
+            return text + " }"
+        } else {
+            return f"{val}"
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_debug[T](val: T) -> String { return format_value[T](val, true) }
+
+@comptime_derive
+pub fn derive_display[T](val: T) -> String { return format_value[T](val, false) }
+
+@comptime_derive
+pub fn derive_default[T]() -> T {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string { return "" }
+        else comptime if k.is_bool { return false }
+        else comptime if k.is_int { return 0 }
+        else comptime if k.is_float { return 0.0 }
+        else comptime if k.is_optional { return None }
+        else comptime if k.is_vec { return Vec[k.Element].new() }
+        else comptime if k.type_name == "Bytes" { return Bytes.new() }
+        else comptime if k.is_struct {
+            let mut out = meta.builder[T]()
+            comptime for f in meta.fields[T]() {
+                comptime if f.has_default {
+                    out.set(f, f.default_value)
+                } else {
+                    out.set(f, derive_default[f.Type]())
+                }
+            }
+            return out.finish()
+        } else {
+            return T.default()
         }
     }
 }
