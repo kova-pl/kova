@@ -80,6 +80,7 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertTrue((root / "cache" / "v0.5.x" / "test-target" / "toolchain" / "bin" / "kova").is_file())
             current = json.loads((root / "cache" / "current.json").read_text(encoding="utf-8"))
             self.assertEqual(current["version"], "v0.5.x")
+            self.assertEqual(current["channel"], "release")
             selected = run_update(project, root / "cache", "--offline")
             self.assertEqual(selected.returncode, 0, selected.stderr)
             self.assertIn('"path":', selected.stdout)
@@ -331,6 +332,7 @@ class ToolchainUpdateTest(unittest.TestCase):
                 json.dumps({
                     "version": "nightly-2026-12-22",
                     "target": "test-target",
+                    "channel": "nightly",
                     "path": str(root / "toolchain"),
                 }),
                 encoding="utf-8",
@@ -340,6 +342,33 @@ class ToolchainUpdateTest(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('"version":"nightly-2026-12-22"', result.stdout)
+
+    def test_offline_nightly_channel_does_not_reuse_release_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "mod.kova").write_text(
+                'Mod {name: "app", version: "0.1.0"}\n',
+                encoding="utf-8",
+            )
+            cache = root / "cache"
+            cache.mkdir()
+            (cache / "v0.5.0").mkdir()
+            (cache / "v0.5.0" / "test-target.json").write_text(
+                json.dumps({
+                    "version": "v0.5.0",
+                    "target": "test-target",
+                    "channel": "release",
+                    "path": str(root / "release-toolchain"),
+                }),
+                encoding="utf-8",
+            )
+
+            result = run_update(project, cache, "--channel", "nightly", "--offline")
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--offline requires --archive FILE", result.stderr)
 
 
 if __name__ == "__main__":
