@@ -97,7 +97,7 @@ pub fn hir_meta_call(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Ty
     }
     if operand == AST_NONE {
         let op = arena.str_at(callee.data1)
-        if op == "field_get" { return (op, HIR_NONE) }
+        if op == "field_get" || op == "payload_get" || op == "match_variant" { return (op, HIR_NONE) }
         return ("", HIR_NONE)
     }
     return (arena.str_at(callee.data1), hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, operand))
@@ -267,7 +267,10 @@ fn check_config_keys(hir: TypedHir, tid: TypeId, parent: String, path: String,
 
 fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
     let row = hir.pool.type_row(d.type_id)
-    if prop == "value" && row.kind == HIR_TY_ENUM && d.arity == 0 {
+    if prop == "value" && d.payload_local != HIR_NONE {
+        return hir.alloc_expr(HIR_EXPR_LOCAL, 0, d.type_id, span, d.payload_local, 0, 0, 0)
+    }
+    if prop == "value" && row.kind == HIR_TY_ENUM && d.arity == 0 && d.operation != "payload" && d.owner == d.type_id {
         return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, d.type_id, span, hir.pool.intern_sym(d.member), row.def_id, 0, 0)
     }
     if prop == "default_summary" {
@@ -601,6 +604,7 @@ fn check_meta_construct(arena: AstArena, stream: Option[SyntaxTokenStream], hir:
         }
         ty = hir_subst_type_list(hir, ty, args)
         let (old_ty, old_elem) = st.push_meta(hir, MetaBinding {
+            payload_local: HIR_NONE, payload_variant: HIR_NONE,
             owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: if variant { "payload" } else { "fields" },
             name: name, index_name: "", index: hir_u32(j), member: member, type_id: ty, arity: 0,
             is_pub: public, has_default: has_default })
@@ -618,6 +622,77 @@ fn check_meta_construct(arena: AstArena, stream: Option[SyntaxTokenStream], hir:
         return (hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, owner, node.span, sym, payload, count, 0), st)
     }
     return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, owner, node.span, row.def_id, hir.push_extra_vec(values), count, 0), st)
+}
+
+fn meta_variant_binding(hir: TypedHir, td: HirTypeDef, owner: TypeId, tag: u32, name: String) -> MetaBinding {
+    let v = hir.variants.index_get(hir_i64(td.variant_start + tag))
+    let member = hir.pool.sym_text(v.name_sym)
+    return MetaBinding { owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: "variants",
+        name: name, index_name: "", index: tag, member: member, type_id: owner, arity: v.payload_len,
+        is_pub: td.is_pub, has_default: false, payload_local: HIR_NONE, payload_variant: HIR_NONE }
+}
+
+fn meta_pattern(hir: TypedHir, owner: TypeId, v: HirVariantDef, args: DomainVec[u32], span: AstSpan) -> PatId {
+    let subs = DomainVec[u32].new()
+    defer subs.destroy()
+    for i in 0..hir_i64(v.payload_len) {
+        let ty = hir_subst_type_list(hir, hir.extra_u32.index_get(hir_i64(v.payload_start) + i), args)
+        let lid = hir_u32(hir.locals.len())
+        hir.locals.push(HirLocal { local_id: lid, name_sym: hir.pool.intern_sym("$payload" + hir_fmt_u32(lid)),
+            type_id: ty, is_mut: false, is_param: false, is_unique: hir.pool.is_unique(ty), is_tls_ref: false,
+            is_effects_of_cb: false, closure_id: HIR_NONE, field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: span })
+        subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, ty, lid, span, 0, 0))
+    }
+    let start: u32 = if subs.len() == 0 { 0 } else { hir.push_extra_vec(subs) }
+    let count = builtin.truncate[u16](builtin.bitcast[u64](subs.len()))
+    return hir.alloc_pat(HIR_PAT_VARIANT, count, owner, HIR_NONE, span, v.name_sym, start)
+}
+
+fn check_meta_match(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
+                    ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId) -> (ExprId, FnCheckState) {
+    if node.data2 != 2 { return meta_error(hir, st, node.span, "expected enum value and variant callback") }
+    let callback = arena.node(meta_arg(arena, node, 1))
+    if callback.kind != AST_EXPR_CLOSURE || arena.extra_at(callback.data0 + 1) != 2 {
+        return meta_error(hir, st, callback.span, "expected |variant, payloads| callback")
+    }
+    let (subject, next) = check_expr(arena, stream, hir, ctx, st, meta_arg(arena, node, 0), HIR_NONE)
+    st = next
+    let owner = hir.exprs.index_get(hir_i64(subject)).type_id
+    let row = hir.pool.type_row(owner)
+    if row.kind != HIR_TY_ENUM || row.def_id == HIR_NONE {
+        return meta_error(hir, st, node.span, "expected an enum for variant matching")
+    }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    let args = DomainVec[u32].new()
+    let arms = DomainVec[u32].new()
+    defer args.destroy()
+    defer arms.destroy()
+    for j in 0..hir_i64(row.extra_len) { args.push(hir.pool.extra_at(row.extra_start + hir_u32(j))) }
+    let mut result = if expected == HIR_NONE { HIR_TID_UNKNOWN } else { expected }
+    for j in 0..hir_i64(td.variant_len) {
+        let tag = hir_u32(j)
+        let v = hir.variants.index_get(hir_i64(td.variant_start) + j)
+        st.scope_depth += 1
+        let start = hir_u32(hir.locals.len())
+        arms.push(meta_pattern(hir, owner, v, args, node.span))
+        arms.push(HIR_NONE)
+        let name = meta_param(arena, callback, 0)
+        let (old_ty, old_elem) = st.push_meta(hir, meta_variant_binding(hir, td, owner, tag, name))
+        st.payloads.push(MetaPayloads { name: meta_param(arena, callback, 1), owner: owner,
+            variant: tag, start: start, count: v.payload_len })
+        let (body, done) = check_expr(arena, stream, hir, ctx, st, arena.extra_at(callback.data0 + 3), result)
+        st = done
+        let _ = st.payloads.pop()
+        st.pop_meta(name, old_ty, old_elem)
+        st.pop_scope()
+        arms.push(body)
+        let actual = hir.exprs.index_get(hir_i64(body)).type_id
+        if hir.pool.is_error_or_unknown(result) { result = actual }
+        else if !hir.pool.types_compatible(result, actual) {
+            hir.diags.error("E0202", callback.span, "incompatible variant match arm type")
+        }
+    }
+    return (hir.alloc_expr(HIR_EXPR_MATCH, 0, result, node.span, subject, hir.push_extra_vec(arms), td.variant_len, 0), st)
 }
 
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -1583,6 +1658,27 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
         if op == "construct_struct" || op == "construct_variant" {
             return check_meta_construct(arena, stream_opt, hir, ctx, st, node, tid, op == "construct_variant")
+        }
+        if op == "match_variant" {
+            return check_meta_match(arena, stream_opt, hir, ctx, st, node, expected)
+        }
+        if op == "payload_get" {
+            if node.data2 == 2 {
+                let list = arena.node(meta_arg(arena, node, 0))
+                if list.kind == AST_EXPR_IDENT {
+                    if let Some(slots) = st.lookup_payloads(arena.str_at(list.data0)) {
+                        if let Some(p) = meta_descriptor(arena, st, meta_arg(arena, node, 1)) {
+                            if p.operation == "payload" && p.index < slots.count && p.owner == slots.owner &&
+                               (p.payload_variant == HIR_NONE || p.payload_variant == slots.variant) {
+                                let lid = slots.start + p.index
+                                let ty = hir.locals.index_get(hir_i64(lid)).type_id
+                                return (hir.alloc_expr(HIR_EXPR_LOCAL, 0, ty, node.span, lid, 0, 0, 0), st)
+                            }
+                        }
+                    }
+                }
+            }
+            return meta_error(hir, st, node.span, "expected a payload list and matching payload descriptor")
         }
         if op == "field_get" {
             if node.data2 == 2 {

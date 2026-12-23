@@ -654,13 +654,28 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
                    mut st: FnCheckState, loop_node: AstNode, stmts: DomainVec[u32]) -> (bool, FnCheckState) {
     let hdr = loop_node.data0
     let mut iter = arena.node(arena.extra_at(hdr + 1))
+    let mut first = HIR_NONE
+    let mut tag = HIR_NONE
+    let mut slots: u32 = 0
+    let (mut op, mut owner) = hir_meta_call(arena, stream, hir, ctx, st, iter)
     if iter.kind == AST_EXPR_IDENT {
-        if let Some(entry) = st.lookup_local(arena.str_at(iter.data0)) {
-            if let Some(call) = st.shape_calls.get(entry.local_id) { iter = arena.node(call) }
+        let name = arena.str_at(iter.data0)
+        if let Some(list) = st.lookup_payloads(name) {
+            op = "payload"
+            owner = list.owner
+            first = list.start
+            tag = list.variant
+            slots = list.count
+        } else if let Some(entry) = st.lookup_local(name) {
+            if let Some(call) = st.shape_calls.get(entry.local_id) {
+                iter = arena.node(call)
+                let (shape_op, shape_owner) = hir_meta_call(arena, stream, hir, ctx, st, iter)
+                op = shape_op
+                owner = shape_owner
+            }
         }
     }
-    let (op, owner) = hir_meta_call(arena, stream, hir, ctx, st, iter)
-    if op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
+    if op != "payload" && op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
     let def = hir_base_type_def_id(hir, owner)
     if def == HIR_NONE {
         hir.diags.error("E0201", iter.span, "reflection requires a concrete struct or enum")
@@ -683,7 +698,7 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
         return (true, st)
     }
     let name = arena.str_at(pat.data0)
-    let count = if variants { td.variant_len } else { td.field_len }
+    let count = if op == "payload" { slots } else if variants { td.variant_len } else { td.field_len }
     let args = DomainVec[u32].new()
     defer args.destroy()
     let row = hir.pool.type_row(owner)
@@ -695,7 +710,11 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
         let mut arity: u32 = 0
         let mut public = td.is_pub
         let mut has_default = false
-        if variants {
+        let mut local = HIR_NONE
+        if op == "payload" {
+            local = first + idx
+            ty = hir.locals.index_get(hir_i64(local)).type_id
+        } else if variants {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + j)
             member = hir.pool.sym_text(v.name_sym)
             arity = v.payload_len
@@ -710,7 +729,8 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
                 else if !public { continue }
             }
         }
-        let (old_ty, old_elem) = st.push_meta(hir, MetaBinding { owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: op, name: name, index_name: index_name, index: idx, member: member,
+        let (old_ty, old_elem) = st.push_meta(hir, MetaBinding { payload_local: local, payload_variant: tag,
+            owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: op, name: name, index_name: index_name, index: idx, member: member,
             type_id: ty, arity: arity, is_pub: public, has_default: has_default })
         let (blk, _, next) = check_block(arena, stream, hir, ctx, st, arena.extra_at(hdr + 3), HIR_TID_VOID)
         st = next
