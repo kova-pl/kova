@@ -157,6 +157,23 @@ fn main() -> i64 {
         path.write_text('{"benchmarks":[{}]}')
         self.bench(*args, status=1)
 
+    def test_fail_regression_threshold_equality(self):
+        base = self.root / "base.json"
+        base.write_text(json.dumps({"benchmarks": [{"name": "fixed", "median_ns": 2}]}))
+        args = ("--runs=1", "--warmup=0", "--compare", base, "--fail-regression=5")
+        # At 2.1 ns/op the computed delta rounds to 5.000000000000004%.
+        for total, status in ((2100000, 0), (2100001, 1)):
+            with self.subTest(total=total):
+                self.main.write_text(f"""package workload
+fn main() -> i64 {{
+    println("bench fixed: 1000000 iterations, {total} ns total, 2 ns/op")
+    return 0
+}}
+""")
+                table = self.bench(*args, status=status)
+                self.assertIn("fixed |", table)
+                self.assertEqual("REGRESSION" in table, status == 1)
+
     def test_fail_regression_requires_matching_benchmark(self):
         base = self.root / "base.json"
         base.write_text(json.dumps({"benchmarks": [{"name": "other", "median_ns": 10}]}))
