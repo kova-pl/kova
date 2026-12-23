@@ -357,6 +357,36 @@ fn main() -> i64 {
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("no comparable benchmarks matched baseline for --fail-regression", result.stderr)
 
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_asm_does_not_match_executable_name(self):
+        # Real runtime symbols contain "bench". Keep it only in the executable path.
+        llvm = self.root / "llvm-objdump"
+        otool = self.root / "otool"
+        otool.write_text("""#!/bin/sh
+echo "$2:"
+echo '(__TEXT,__text) section'
+echo '_hot_sum:'
+""")
+        otool.chmod(0o755)
+        # Prefer the otool fixture when the driver can reach it on macOS.
+        if sys.platform == "darwin" and not any(
+            Path(prefix, "opt/llvm/bin/llvm-objdump").exists() for prefix in ("/opt/homebrew", "/usr/local")
+        ):
+            llvm.write_text("#!/bin/sh\nexit 1\n")
+        else:
+            llvm.write_text("""#!/bin/sh
+echo "$2:"
+echo '0000000000000000 <hot_sum>:'
+""")
+        llvm.chmod(0o755)
+        with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
+            result = subprocess.run(
+                [KOVA, "bench", self.pkg, "--asm", "bench", "--warmup=0"],
+                capture_output=True, text=True, timeout=240,
+            )
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout[:500])
+        self.assertIn("no symbol matching bench", result.stderr)
+
     def test_bench_asm_and_asm_json(self):
         text = self.bench("--asm", "hot_sum", "--runs=1", "--warmup=0")
         self.assertRegex(text, r"(?m)^.*hot_sum.*>?:$")
