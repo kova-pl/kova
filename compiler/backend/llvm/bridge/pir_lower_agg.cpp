@@ -263,6 +263,7 @@ llvm::Value* narrow_checked_index_to_word(llvm::IRBuilder<>& builder,
     return builder.CreateIntCast(idx_cmp, word_ty, false);
 }
 } // namespace
+bool PirLowerer::fail_null_idx(FnCtx& fctx, const CbpirInst& ins, uint32_t arg1, std::string& err) { err = "cbpir: null index in fn " + std::string(fctx.fn ? fctx.fn->getName() : "<null>") + " op=" + std::to_string(ins.opcode) + " arg1=" + std::to_string(arg1) + " term=" + std::to_string(is_block_terminated()); return false; }
 llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id,
                                               std::string& err) {
     if (fn_id >= view_.func_count || !funcs_[fn_id]) {
@@ -309,7 +310,6 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
     if ((f.flags & CBPIR_FN_NO_SUSPEND) != 0u) {
         thunk->addFnAttr("keel.no_suspend");
     }
-
     auto* bb = llvm::BasicBlock::Create(ctx_, "entry", thunk);
     llvm::IRBuilder<> tb(bb);
     llvm::SmallVector<llvm::Value*, 8> call_args;
@@ -666,7 +666,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (targs.size() < 2u) { err = "cbpir: SLICE_INDEX place requires slice and index"; return false; }
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
-        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; } if (!idx.v) return fail_null_idx(fctx, ins, targs[1].payload, err);
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
@@ -708,7 +708,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         PirPlace base{};
         if (!eval_place(fctx, targs[0].payload, base, err)) return false; if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
         PirVal idx{};
-        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; }
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false; if (is_block_terminated()) { out = {llvm::UndefValue::get(types_.ptr_type()), ins.type_id, 1u}; return true; } if (!idx.v) return fail_null_idx(fctx, ins, targs[1].payload, err);
         llvm::Type* arr_ty = types_.get_type(base.type_id, err);
         if (!arr_ty) return false;
         uint32_t elem_tid = ins.type_id;
@@ -1358,7 +1358,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         }
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (is_block_terminated()) { out = {}; return true; } if (!idx.v) return fail_null_idx(fctx, ins, targs[1].payload, err);
         llvm::Type* aty = types_.get_type(slot.type_id, err);
         if (!aty) return false;
         auto* arr_ty = llvm::cast<llvm::ArrayType>(aty);
@@ -1436,7 +1436,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         PirVal sv{}, idx{};
         if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
-        if (is_block_terminated()) { out = {}; return true; }
+        if (is_block_terminated()) { out = {}; return true; } if (!idx.v) return fail_null_idx(fctx, ins, targs[1].payload, err);
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
         CheckedIndex checked{};
