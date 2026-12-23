@@ -105,6 +105,22 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(row["p95_ns"], samples[1])
         self.assertAlmostEqual(row["ops_per_sec"], 1e9 / samples[1], places=4)
 
+    def test_measured_runs_sum_counters(self):
+        self.main.write_text("""package workload
+import std.process.{current_pid}
+import std.fmt.{fmt_i64}
+fn main() -> i64 {
+    println("pid " + fmt_i64(current_pid()))
+    return 0
+}
+""")
+        single = json.loads(self.bench("--runs=1", "--warmup=0", "--json"))["data"]
+        multi = json.loads(self.bench("--runs=3", "--warmup=2", "--json", "--pmu"))["data"]
+        allocations = single["logical_counters"]["heap_alloc_total"]
+        self.assertGreater(allocations, 0)
+        self.assertEqual(multi["logical_counters"]["heap_alloc_total"], 3 * allocations)
+        self.assertIn(multi["pmu"]["status"], ("ok", "unavailable"))
+
     def test_bench_compare_and_fail_regression(self):
         path = self.root / "base.json"
         args = ("--iterations", "1", "--warmup", "0", "--compare", path)

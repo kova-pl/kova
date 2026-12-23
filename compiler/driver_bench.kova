@@ -220,24 +220,33 @@ fn bench_parse(text: String, filter: String, rows: DomainVec[BenchSeries]) -> bo
     return seen
 }
 
-fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[void, String] {
+fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> Result[String, String] {
+    let mut data = ""
     let mut i = -opts.warmup
     while i < opts.runs {
         let mut cmd = Cmd.new(bin) catch { return Err("cannot start benchmark") }
         if opts.filter != "" { cmd.set_env("KEEL_BENCH_FILTER", opts.filter) }
-        if i >= 0 && (opts.json || opts.path != "" || opts.native_alloc || opts.pmu) {
+        let capture = i >= 0 && (opts.json || opts.path != "" || opts.native_alloc || opts.pmu)
+        if capture {
             cmd.set_env("KEEL_BENCH_COUNTERS_OUT", counters)
             if opts.pmu { cmd.set_env("KEEL_BENCH_PMU", "1") }
         }
         let start = unsafe { keel_monotonic_now_ns() }
         let text = bench_capture(cmd, bin)?
         let elapsed = unsafe { keel_monotonic_now_ns() } - start
+        if capture {
+            let snapshot = trim(unsafe { keel_read_file(counters) })
+            unsafe { keel_remove_file(counters) }
+            if snapshot != "" {
+                data = bench_counters(data, snapshot, opts.native_alloc, false) catch { data }
+            }
+        }
         if i >= 0 && !bench_parse(text, opts.filter, rows) {
             bench_record(rows, host_path_basename(unsafe { keel_rt_host_realpath(opts.target) }), builtin.lossy_to[f64](elapsed))
         }
         i += 1
     }
-    return Ok(void)
+    return Ok(data)
 }
 
 fn bench_median(samples: DomainVec[f64]) -> f64 {
@@ -248,30 +257,49 @@ fn bench_median(samples: DomainVec[f64]) -> f64 {
     return low + (high - low) / 2.0
 }
 
-// Some linkers pull the weak native counter hooks into unaudited binaries too.
-fn bench_counters(text: String, native_alloc: bool) -> Result[String, JsonDecodeErr] {
-    let cursor = JsonCursor.new(text)
+struct BenchCounter {
+    key: String, value: String,
+}
+
+// Merge objects by key, adding integer samples and keeping the latest metadata.
+fn bench_counters(previous: String, snapshot: String, native_alloc: bool, logical: bool) -> Result[String, JsonDecodeErr] {
+    let mut fields = DomainVec[BenchCounter].new()
+    defer fields.drop()
+    for text in [previous, snapshot] {
+        if text == "" { continue }
+        let cursor = JsonCursor.new(text)
+        cursor.expect_object_start()?
+        while let Some(key) = cursor.next_object_field()? {
+            let mut value = cursor.read_raw_value()?
+            // Some linkers pull weak native hooks into unaudited binaries.
+            if logical && !native_alloc && starts_with(key, "native_") { continue }
+            let mut i = 0
+            while i < fields.len() && fields.index_get(i).key != key { i += 1 }
+            let old = if i < fields.len() { fields.index_get(i).value } else { "" }
+            if starts_with(value, "{") && (starts_with(old, "{") || (!native_alloc && key == "logical_counters")) {
+                let prior = if starts_with(old, "{") { old } else { "" }
+                value = bench_counters(prior, value, native_alloc, key == "logical_counters")?
+            } else if let Some(n) = parse_i64(value) {
+                if let Some(sum) = parse_i64(old) { value = i64_text(sum + n) }
+            }
+            let field = BenchCounter { key: key, value: value }
+            if i == fields.len() { fields.push(field) }
+            else { fields.index_set(i, field) }
+        }
+        cursor.expect_eof()?
+    }
     let mut json = JsonBuilder.new()
     defer json.close()
-    cursor.expect_object_start()?
     json.begin_object()
-    while let Some(field) = cursor.next_object_field()? {
-        if field == "logical_counters" && !native_alloc {
-            cursor.expect_object_start()?
-            json.begin_field_object(field)
-            while let Some(key) = cursor.next_object_field()? {
-                let value = cursor.read_raw_value()?
-                if !starts_with(key, "native_") { json.field_raw(key, value) }
-            }
-            json.end_object()
-        } else { json.field_raw(field, cursor.read_raw_value()?) }
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        json.field_raw(field.key, field.value)
     }
-    cursor.expect_eof()?
     json.end_object()
     return Ok(json.finish())
 }
 
-fn bench_report(counters: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
+fn bench_report(data: String, opts: BenchOptions, rows: DomainVec[BenchSeries]) -> String {
     let mut json = JsonBuilder.new()
     defer json.close()
     json.begin_object()
@@ -280,8 +308,7 @@ fn bench_report(counters: String, opts: BenchOptions, rows: DomainVec[BenchSerie
     let sha = bench_git()
     json.field_str("git_sha", sha)
     json.field_str("build_id", "kova-bench-v1-" + sha)
-    let data = trim(unsafe { keel_read_file(counters) })
-    if data != "" { json.field_raw("data", bench_counters(data, opts.native_alloc) catch { "{}" }) }
+    if data != "" { json.field_raw("data", data) }
     json.field_str("cpu_model", bench_cpu())
     json.field_str("target_cpu", opts.cpu)
     json.field_i64("runs", opts.runs)
@@ -331,10 +358,10 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     }
     let counters = host_path_join(dir, "counters.json")
     defer { unsafe { keel_remove_file(counters) } }
-    bench_measure(bin, counters, opts, rows)?
+    let data = bench_measure(bin, counters, opts, rows)?
     let print_json = opts.json && !opts.asm_json
     if print_json || opts.path != "" {
-        let report = bench_report(counters, opts, rows)
+        let report = bench_report(data, opts, rows)
         if opts.path != "" && unsafe { keel_write_file(opts.path, report) } != 0 { return Err("cannot write " + opts.path) }
         if print_json && !out(report) { return Ok(false) }
     } else if opts.baseline == "" && opts.symbol == "" {
