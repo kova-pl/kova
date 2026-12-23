@@ -1217,6 +1217,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             err.clear();
             PirVal v{};
             if (!eval_val(fctx, arg_id, v, err)) return false;
+            if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
             if (v.v->getType()->isPointerTy()) {
                 call_args.push_back(v.v);
             } else {
