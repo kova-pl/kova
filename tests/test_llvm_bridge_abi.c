@@ -2352,8 +2352,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    CHECK(argc == 2 || argc == 3);
-    const char *directory = argv[1];
+    CHECK(argc >= 1 && argc <= 3);
+    const char *directory = argc >= 2 ? argv[1] : KEEL_ABI_TEST_DIR;
     const keel_llvm_bridge_cgu_options wasm64 = {split_targets[3], 0, 1, NULL};
     keel_llvm_bridge_cgu *fixture = NULL;
     const keel_llvm_bridge_status wasm_status = keel_llvm_bridge_cgu_create(&wasm64, &fixture, &error);
@@ -2381,7 +2381,7 @@ int main(int argc, char **argv)
         test_fatal_link(directory, wasm64_bitcode);
     }
     phase("test_native");
-    test_native(directory, argc == 3 ? argv[2] : NULL);
+    test_native(directory, argc == 3 ? argv[2] : KEEL_ABI_TEST_SDK);
     phase("test_coff_o0_dead_code");
     test_coff_o0_dead_code(directory, split_targets[1]);
     const size_t split_count = has_wasm ? sizeof(split_targets) / sizeof(split_targets[0]) : 2;
