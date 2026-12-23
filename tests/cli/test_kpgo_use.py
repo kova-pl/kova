@@ -130,6 +130,9 @@ class KpgoUse(unittest.TestCase):
                                "    for i in 0..100 { assert(" + hot + ") }\n}\n")
         self.train()
         self.invoke(self.build(self.use))
+        ir = self.build("--emit-llvm", self.use).read_text()
+        for i in range(1, 5):
+            self.assertIn("hot", function(ir, f"step{i}")[1])
         objects = list((self.root / "cache/m22-obj").rglob("*.o"))
         self.assertGreater(len(objects), 1)
         groups = []

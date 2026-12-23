@@ -25,12 +25,35 @@ fn branch_hash(body: String, edge: i64) -> String {
     return blake3_hex(body + ":branch:" + fmt_i64(edge))
 }
 
-struct Anchor { sig: String, body: String }
+struct Anchor { signature: String, body: String }
 
-fn kpgo_anchor(lines: DomainVec[String], i: i64, pkg: String, end: i64) -> Result[Anchor, String] {
+fn signature_hash(pkg: String, signature: String) -> String {
+    return blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + signature)
+}
+
+fn profile_prefix(profile: KpgoIndex, pkg: String, anchor: Anchor) -> String {
+    let canonical = pkg + "\n" + signature_hash(pkg, anchor.signature) + anchor.body
+    let key = "function" + repeat("0", 64)
+    if profile.sites.contains(canonical + key) { return canonical }
+    // Older K1 producers hashed the bridge's literal linkage and visibility.
+    // Resolve once per function so its branches use the same signature.
+    for modifier in ["hidden ", "internal ", "weak_odr hidden ", "dso_local "] {
+        let legacy = pkg + "\n" + signature_hash(pkg, modifier + anchor.signature) + anchor.body
+        if profile.sites.contains(legacy + key) { return legacy }
+    }
+    return canonical
+}
+
+fn kpgo_anchor(lines: DomainVec[String], i: i64, end: i64) -> Result[Anchor, String] {
     let line = lines.index_get(i)
     let signature_end = find_byte_offset(line, ")", end) ?? { return Err("invalid LLVM signature") }
-    let sig = blake3_hex("kova.pgo.fn.sig.v1:" + pkg + ":" + byte_slice(line, 7, signature_end + 1))
+    // Sharding changes these leading LLVM modifiers, even for the same definition.
+    let mut signature = byte_slice(line, 7, signature_end + 1)
+    for modifier in ["internal ", "weak_odr ", "dso_local ", "hidden "] {
+        if starts_with(signature, modifier) {
+            signature = byte_slice(signature, modifier.len(), signature.len())
+        }
+    }
     // Use pre-optimization structure, excluding debug metadata
     // numbers, paths, instruction addresses and CGU numbering.
     let mut structure = Bytes.new()
@@ -43,7 +66,7 @@ fn kpgo_anchor(lines: DomainVec[String], i: i64, pkg: String, end: i64) -> Resul
     }
     let shape = structure.to_str() catch { return Err("profile structure") }
     let body = blake3_hex("kova.pgo.hir.v1:" + shape)
-    return Ok(Anchor { sig: sig, body: body })
+    return Ok(Anchor { signature: signature, body: body })
 }
 
 fn literal(name: String, value: String) -> String {
@@ -93,8 +116,8 @@ pub fn kpgo_instrument(ir: String, package_name: String, path: String, triple: S
             let name = byte_slice(line, start + 1, end)
             entry = name == "main"
             if !entry {
-                let anchor = kpgo_anchor(lines, i, pkg, end)?
-                sig = anchor.sig
+                let anchor = kpgo_anchor(lines, i, end)?
+                sig = signature_hash(pkg, anchor.signature)
                 body = anchor.body
                 edge = 0
             }
@@ -168,9 +191,9 @@ pub fn kpgo_annotate(ir: String, package_name: String, profile: KpgoIndex,
             let end = find_byte_offset(line, "(", start) ?? { return Err("missing LLVM signature") }
             let name = byte_slice(line, start + 1, end)
             if name != "main" {
-                let anchor = kpgo_anchor(lines, i, pkg, end)?
+                let anchor = kpgo_anchor(lines, i, end)?
                 body = anchor.body
-                prefix = pkg + "\n" + anchor.sig + body
+                prefix = profile_prefix(profile, pkg, anchor)
                 edge = 0
                 let flag = temperature(profile, prefix)
                 if let Some(symbols) = hot {
