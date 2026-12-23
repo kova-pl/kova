@@ -885,10 +885,10 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
         }
         const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
-        const bool explicit_cpu = nonempty(target_cpu) && std::strcmp(target_cpu, "generic") != 0;
-        std::string cpu = explicit_cpu ? target_cpu : (apple_arm ? "apple-m1" : "generic");
-        std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "";
-        if (!wasm && cpu == "native") {
+        std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", cpu;
+        if (!nonempty(target_cpu)) cpu = apple_arm ? "apple-m1" : "generic";
+        else if (std::string(target_cpu) == "generic") cpu = "generic";
+        else if (!wasm && std::string(target_cpu) == "native") {
             cpu = llvm::sys::getHostCPUName().str();
             const auto host_features = llvm::sys::getHostCPUFeatures();
             if (!features.empty()) features += ',';
@@ -899,7 +899,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
                 features += feature.getValue() ? "+" : "-";
                 features += feature.getKey().str();
             }
-        }
+        } else cpu = target_cpu;
         cgu->machine.reset(target->createTargetMachine(
             triple, cpu, features, machine_options,
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
