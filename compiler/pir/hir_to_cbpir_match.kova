@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_match
 import stage1.kova_hir_model.{
     HirBlock, HirExpr, HirStmt, TypedHir,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
-    HIR_EFLAG_LIKELY, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
+    HIR_EFLAG_LIKELY, HIR_EFLAG_ARM_MOVE, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
@@ -72,7 +72,7 @@ import std.text.{contains, starts_with}
 
 import stage1.pir.hir_to_cbpir_builtin.{h2c_lower_builtin_call, h2c_try_lower_atomic_call}
 import stage1.pir.hir_to_cbpir_stmt.{
-    h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_move_var, h2c_emit_set_bool_sym,
+    h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_set_bool_sym,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_expr_as_block,
     h2c_lower_expr_with_expected, h2c_register_local_drop,
 }
@@ -143,7 +143,7 @@ fn h2c_collect_unique_pat_binds(ctx: H2cCtx, pat_id: u32, bind_lids: DomainVec[u
     }
 }
 
-pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32, body_id: u32,
+pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32, pat_id: u32, body_id: u32,
                            body_is_block: bool, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let bind_lids = DomainVec[u32].with_capacity(4)
     let bind_hir_tys = DomainVec[u32].with_capacity(4)
@@ -161,6 +161,14 @@ pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32,
     let block_cleanups = DomainVec[u32].with_capacity(4)
     defer stmt_insts.drop()
     defer block_cleanups.drop()
+    // Only owning bindings reach this block. Dispatch (including guards) has succeeded.
+    let mut source = ctx.hir.exprs.index_get(hir_i64(scrut_id))
+    while source.kind == HIR_EXPR_FIELD {
+        source = ctx.hir.exprs.index_get(hir_i64(source.data0))
+    }
+    if source.kind == HIR_EXPR_LOCAL && (source.flags & HIR_EFLAG_ARM_MOVE) != 0 {
+        pb = h2c_clear_move_flags(mut ctx, pb, source.data0, source.span, stmt_insts)?
+    }
     let mut bi: i64 = 0
     while bi < bind_lids.len() {
         let lid = bind_lids.index_get(bi)
@@ -608,7 +616,7 @@ fn h2c_emit_pat_dispatch(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_sym: u32, sc
     return Ok((bid, pb))
 }
 
-pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32, scrut_hir_ty: TypeId,
+pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32, scrut_id: u32, scrut_hir_ty: TypeId,
                            scrut_cb_ty: u32, astart: i64, alen: i64, cb_ty: u32,
                            span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let outer_blk = pb.reserve_block(0)
@@ -649,7 +657,7 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
         let sm_r = h2c_emit_set_bool_sym(mut ctx, pb, matched_sym, true, span)?
         exec_insts.push(sm_r.0)
         pb = sm_r.1
-        let rb = h2c_lower_pat_arm_block(mut ctx, pb, pat_id, arm_body_e, false, span)?
+        let rb = h2c_lower_pat_arm_block(mut ctx, pb, scrut_id, pat_id, arm_body_e, false, span)?
         let body_blk = rb.0
         pb = rb.1
         let body_ty = if has_res { cb_ty } else { ctx.void_tid }

@@ -1305,6 +1305,11 @@ fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
 }
 
 fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consume_value: bool) -> BorrowState {
+    return borrow_check_expr_mode(hir, bs, expr_id, consume_value, HIR_EFLAG_MOVE)
+}
+
+fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
+                          consume_value: bool, move_flag: u16) -> BorrowState {
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
@@ -1315,7 +1320,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         let is_consuming = consume_value || force_move
         if is_consuming && !force_move && hir_i64(lid) < hir.locals.len() && hir.locals.index_get(hir_i64(lid)).is_unique {
             let mut em = e
-            em.flags = em.flags | HIR_EFLAG_MOVE
+            em.flags = em.flags | move_flag
             let mut es = hir.exprs
             es.index_set(hir_i64(expr_id), em)
         }
@@ -1398,7 +1403,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                         states.index_set(index, OWN_MOVED)
                         // Record the moved field index (1-based) so PIR clears only this field's drop flag.
                         let mut moved = base
-                        moved.flags = moved.flags | HIR_EFLAG_MOVE
+                        moved.flags = moved.flags | move_flag
                         moved.data1 = hir_u32(i - bs.field_starts.index_get(slot) + 1)
                         let mut exprs = hir.exprs
                         exprs.index_set(hir_i64(e.data0), moved)
@@ -1411,7 +1416,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                 }
             }
         }
-        return borrow_check_expr(hir, bs, e.data0, is_unique_field_move)
+        return borrow_check_expr_mode(hir, bs, e.data0, is_unique_field_move, move_flag)
     }
 
     if e.kind == HIR_EXPR_INDEX {
@@ -1610,6 +1615,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_IF {
         let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
         let mut let_owns_scrutinee = true
+        let mut move_on_success = false
         if is_let_form {
             let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, e.data0)
             let scrut_unique = e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() &&
@@ -1622,7 +1628,8 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                 hir.diags.error("E0713", e.span, "cannot move payload out of borrowed `if let` scrutinee")
             }
             let_owns_scrutinee = !is_place || (!is_borrowed_root && (has_exp_move || pat_has_move))
-            bs = borrow_check_expr(hir, bs, e.data0, let_owns_scrutinee && is_place)
+            move_on_success = is_place && let_owns_scrutinee && !has_exp_move
+            bs = borrow_check_expr(hir, bs, e.data0, is_place && has_exp_move && !is_borrowed_root)
         } else {
             bs = borrow_check_expr(hir, bs, e.data0, false)
         }
@@ -1632,6 +1639,9 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         let prev_div = bs.diverged
         bs.diverged = false
         if is_let_form {
+            if move_on_success {
+                bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
+            }
             mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee)
         }
         bs = borrow_check_block(hir, bs, e.data1)
@@ -1675,25 +1685,10 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, e.data0)
         let scrut_unique = e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() &&
             hir.pool.is_unique(hir.exprs.index_get(hir_i64(e.data0)).type_id)
-        let mut any_arm_move_unique = false
-        let mut mi: i64 = 0
-        while mi < a_len {
-            let pid = hir.extra_u32.index_get(a_start + mi * 3)
-            if pat_has_explicit_move_unique_bind(hir, pid) {
-                any_arm_move_unique = true
-                if is_borrowed_root {
-                    let pspan = if pid != HIR_NONE && hir_i64(pid) < hir.pats.len() {
-                        hir.pats.index_get(hir_i64(pid)).span
-                    } else { e.span }
-                    hir.diags.error("E0713", pspan, "cannot move payload out of borrowed match scrutinee")
-                }
-            }
-            mi += 1
-        }
         if is_borrowed_root && has_exp_move && scrut_unique {
             hir.diags.error("E0713", e.span, "cannot move out of borrowed match scrutinee")
         }
-        let match_owns_scrutinee = !is_place || (!is_borrowed_root && (has_exp_move || any_arm_move_unique))
+        let match_owns_scrutinee = !is_place || (!is_borrowed_root && has_exp_move)
         bs = borrow_check_expr(hir, bs, e.data0, match_owns_scrutinee && is_place)
         if a_len > 0 {
             let scrut_blk = bs.cur_cfg_block
@@ -1712,10 +1707,21 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
                 let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
                 let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
-                mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee)
+                let pat_moves = !match_owns_scrutinee && pat_has_explicit_move_unique_bind(hir, pat_id)
+                if pat_moves && is_borrowed_root {
+                    hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
+                        "cannot move payload out of borrowed match scrutinee")
+                }
                 if guard_e != HIR_NONE {
+                    // A failed guard must leave the payload available for later arms.
+                    mark_match_pat_bindings(hir, bs, pat_id, true)
                     bs = borrow_check_expr(hir, bs, guard_e, false)
                 }
+                let arm_moves = pat_moves && !is_borrowed_root
+                if arm_moves {
+                    bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
+                }
+                mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee && !arm_moves)
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
                 if !bs.diverged {
                     if bs.cur_cfg_block >= 0 {

@@ -49,6 +49,32 @@ enum TrackedWrap {
     Empty,
 }
 
+enum Pair {
+    First(DropCounter),
+    Second(DropCounter),
+}
+
+fn mixed(move pair: Pair) -> i64 {
+    match pair {
+        Pair.First(move c) => c.id,
+        Pair.Second(_) => 0,
+    }
+}
+
+fn guarded(move pair: Pair) -> i64 {
+    match pair {
+        Pair.First(move c) if c.id > 0 => c.id,
+        _ => 0,
+    }
+}
+
+fn conditional(move pair: Pair) -> i64 {
+    if let Pair.First(move c) = pair {
+        return c.id
+    }
+    return 0
+}
+
 enum Node {
     Lit(i64),
     Add(Vec[Node]),
@@ -162,6 +188,23 @@ fn main() -> i64 {
         assert(xs.len() == 1)
     }
 
+    // 7. Only the matching move pattern takes over the scrutinee's drop.
+    let mut drops3 = out_i64()
+    let dptr3 = drops3.as_mut_ptr()
+    assert(mixed(Pair.Second(DropCounter { id: 11, drops: dptr3 })) == 0)
+    assert(unsafe { *dptr3 } == 1)
+    assert(mixed(Pair.First(DropCounter { id: 12, drops: dptr3 })) == 12)
+    assert(unsafe { *dptr3 } == 2)
+
+    assert(guarded(Pair.First(DropCounter { id: -1, drops: dptr3 })) == 0)
+    assert(unsafe { *dptr3 } == 3)
+    assert(guarded(Pair.First(DropCounter { id: 13, drops: dptr3 })) == 13)
+    assert(unsafe { *dptr3 } == 4)
+    assert(conditional(Pair.Second(DropCounter { id: 14, drops: dptr3 })) == 0)
+    assert(unsafe { *dptr3 } == 5)
+    assert(conditional(Pair.First(DropCounter { id: 15, drops: dptr3 })) == 15)
+    assert(unsafe { *dptr3 } == 6)
+
     println("KOV_1791_OK")
     return 0
 }
@@ -171,6 +214,17 @@ fn main() -> i64 {
 
     def test_owning_binding_or_move_from_borrowed_scrutinee_rejected_with_e0713(self):
         cases = (
+            ("return_from_nonmoving_sibling", """
+import std.collections.{Vec}
+enum Pair { First(Vec[bool]), Second(Vec[bool]) }
+fn bad(move pair: Pair) -> Vec[bool] {
+    return match pair {
+        Pair.First(move xs) => xs,
+        Pair.Second(ys) => ys,
+    }
+}
+fn main() -> i64 { return 0 }
+"""),
             ("return_from_local_match", """
 import std.collections.{Vec}
 fn bad() -> Vec[bool] {

@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_stmt
 import stage1.kova_hir_model.{
     HirBlock, HirExpr, HirStmt, TypedHir,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
-    HIR_EFLAG_LIKELY, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
+    HIR_EFLAG_LIKELY, HIR_EFLAG_ARM_MOVE, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
@@ -467,7 +467,7 @@ fn h2c_find_partial_move_field_idx(ctx: H2cCtx, lid: u32, span: AstSpan) -> i64 
            ctx.hir.pool.is_unique(fe.type_id) {
             let base = ctx.hir.exprs.index_get(hir_i64(fe.data0))
             if base.kind == HIR_EXPR_LOCAL && base.data0 == lid &&
-               (base.flags & HIR_EFLAG_MOVE) != 0 && h2c_spans_equal(base.span, span) {
+               (base.flags & (HIR_EFLAG_MOVE | HIR_EFLAG_ARM_MOVE)) != 0 && h2c_spans_equal(base.span, span) {
                 let btrow = ctx.hir.pool.type_row(base.type_id)
                 if btrow.kind == HIR_TY_STRUCT {
                     let fi = h2c_field_idx_in_def(ctx, btrow.def_id, fe.data1)
@@ -480,8 +480,8 @@ fn h2c_find_partial_move_field_idx(ctx: H2cCtx, lid: u32, span: AstSpan) -> i64 
     return -1
 }
 
-pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
-                     cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+pub fn h2c_clear_move_flags(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span: AstSpan,
+                            set_ids: DomainVec[u32]) -> Result[PodBuilder, String] {
     if lid != HIR_NONE {
         let syms_to_clear = DomainVec[u32].with_capacity(4)
         defer syms_to_clear.drop()
@@ -506,37 +506,43 @@ pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u3
         } else if let Some(df_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
             syms_to_clear.push(df_sym)
         }
-        if syms_to_clear.len() > 0 {
-            let mbid = pb.reserve_block(0)
-            let set_ids = DomainVec[u32].with_capacity(syms_to_clear.len())
-            defer set_ids.drop()
-            let mut si: i64 = 0
-            while si < syms_to_clear.len() {
-                let sr = h2c_emit_set_bool_sym(mut ctx, pb, syms_to_clear.index_get(si), false, span)?
-                set_ids.push(sr.0)
-                pb = sr.1
-                si += 1
-            }
-            let v_inst = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
-            let mstart = h2c_u32(ctx.pool.extra_u32.len())
-            si = 0
-            while si < set_ids.len() {
-                let _ = ctx.pool.push_extra(set_ids.index_get(si))?
-                si += 1
-            }
-            pb.patch_block(mbid, CbpirBlock {
-                insts_start: mstart,
-                insts_len: h2c_u32(set_ids.len()),
-                tail_inst: v_inst,
-                cleanups_start: 0,
-                cleanups_len: 0,
-                flags: 0,
-            })
-            let estart = h2c_u32(ctx.pool.extra_u32.len())
-            let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
-            let _ = ctx.pool.push_extra(mbid)?
-            return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, 2, 0, span), pb))
+        let mut si: i64 = 0
+        while si < syms_to_clear.len() {
+            let sr = h2c_emit_set_bool_sym(mut ctx, pb, syms_to_clear.index_get(si), false, span)?
+            set_ids.push(sr.0)
+            pb = sr.1
+            si += 1
         }
+    }
+    return Ok(pb)
+}
+
+pub fn h2c_emit_move_var(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
+                     cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let set_ids = DomainVec[u32].with_capacity(4)
+    defer set_ids.drop()
+    pb = h2c_clear_move_flags(mut ctx, pb, lid, span, set_ids)?
+    if set_ids.len() > 0 {
+        let mbid = pb.reserve_block(0)
+        let v_inst = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span)
+        let mstart = h2c_u32(ctx.pool.extra_u32.len())
+        let mut si: i64 = 0
+        while si < set_ids.len() {
+            let _ = ctx.pool.push_extra(set_ids.index_get(si))?
+            si += 1
+        }
+        pb.patch_block(mbid, CbpirBlock {
+            insts_start: mstart,
+            insts_len: h2c_u32(set_ids.len()),
+            tail_inst: v_inst,
+            cleanups_start: 0,
+            cleanups_len: 0,
+            flags: 0,
+        })
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+        let _ = ctx.pool.push_extra(mbid)?
+        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, 2, 0, span), pb))
     }
     return Ok((pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, span), pb))
 }
@@ -676,6 +682,10 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
         return Ok(pb)
     }
     let trow = ctx.hir.pool.type_row(hir_ty)
+    // The enclosing local's drop flag guards the active variant as a whole.
+    if trow.kind == HIR_TY_ENUM || trow.kind == HIR_TY_OPT || trow.kind == HIR_TY_RES {
+        return h2c_emit_drop_insts(mut ctx, pb, val_id, hir_ty, out_insts, span, 0)
+    }
     if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
         let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
         let mut fi: i64 = hir_i64(td.field_len)
