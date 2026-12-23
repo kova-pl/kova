@@ -67,8 +67,10 @@ class FreestandingRunnerTest(unittest.TestCase):
 
     def test_size_ratchet_rejects_missing_size_ratchet(self):
         diagnostics = RATCHET.check_sizes({})
-        self.assertEqual(len(diagnostics), 1)
-        self.assertIn("size_ratchet", diagnostics[0])
+        self.assertEqual(
+            diagnostics,
+            ["kova: missing size ratchet row", "rust: missing size ratchet row"],
+        )
 
     def test_size_ratchet_rejects_empty_size_ratchet(self):
         diagnostics = RATCHET.check_sizes({"size_ratchet": []})
@@ -76,6 +78,12 @@ class FreestandingRunnerTest(unittest.TestCase):
             diagnostics,
             ["kova: missing size ratchet row", "rust: missing size ratchet row"],
         )
+
+    def test_size_ratchet_rejects_missing_family(self):
+        diagnostics = RATCHET.check_sizes(
+            {"size_ratchet": [{"family": "kova", "gzip_bytes": 80 * 1024}]}
+        )
+        self.assertEqual(diagnostics, ["rust: missing size ratchet row"])
 
     def test_size_ratchet_rejects_duplicate_family(self):
         report = {

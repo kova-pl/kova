@@ -27,7 +27,7 @@ def check_sizes(report: dict, budgets: dict = DEFAULT_BUDGETS) -> list[str]:
     diagnostics: list[str] = []
     rows = report.get("size_ratchet")
     if not isinstance(rows, list):
-        return ["size_ratchet must contain exactly one row for every budget family"]
+        rows = []
 
     seen_families: set[str] = set()
     valid_rows: list[dict] = []
