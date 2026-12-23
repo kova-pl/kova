@@ -193,7 +193,10 @@ pub fn mono_x_type(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_tid: 
     let r = src.pool.type_row(src_tid)
     let mut out: TypeId = HIR_TID_UNKNOWN
     if r.kind == HIR_TY_PARAM {
-        out = dst.pool.intern_type_param(src.pool.sym_text(r.name_sym), r.first)
+        let name = src.pool.sym_text(r.name_sym)
+        out = if r.tag_bits == 1 {
+            dst.pool.intern_const_param(name, r.first, mono_x_type(dst, src, xctx, r.second))
+        } else { dst.pool.intern_type_param(name, r.first) }
     } else if r.kind == HIR_TY_OPT {
         out = dst.pool.intern_opt(mono_x_type(dst, src, xctx, r.first))
     } else if r.kind == HIR_TY_RES {
@@ -292,6 +295,12 @@ pub fn mono_x_func(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_fid: 
     }
     let owner_tid = if sf.owner_type_id != HIR_NONE { mono_x_type(dst, src, xctx, sf.owner_type_id) } else { HIR_NONE }
     let ret_tid = mono_x_type(dst, src, xctx, sf.ret_type)
+    let tparams = DomainVec[u32].with_capacity(hir_i64(sf.type_param_len))
+    defer tparams.destroy()
+    for k in 0..hir_i64(sf.type_param_len) {
+        let tp = src.extra_u32.index_get(hir_i64(sf.type_param_start) + k)
+        tparams.push(mono_x_type(dst, src, xctx, tp))
+    }
     dst.funcs.push(HirFunc {
         def_id: dst_fid,
         name_sym: mono_x_sym(dst, src, sf.name_sym),
@@ -307,7 +316,7 @@ pub fn mono_x_func(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, src_fid: 
         is_comptime: sf.is_comptime,
         is_generic: sf.is_generic,
         is_poly_witness: sf.is_poly_witness,
-        type_param_start: 0,
+        type_param_start: dst.push_extra_vec(tparams),
         type_param_len: sf.type_param_len,
         param_start: p_start,
         param_len: sf.param_len,
@@ -437,6 +446,7 @@ pub fn mono_x_expr(dst: TypedHir, src: TypedHir, xctx: CrossImportCtx, expr_id: 
     } else if e.kind == HIR_EXPR_GLOBAL {
         if e.data0 != HIR_NONE { d0 = mono_x_global(dst, src, xctx, e.data0) }
         else if e.data1 != HIR_NONE { d1 = mono_x_type_def(dst, src, xctx, e.data1) }
+        else if e.data2 != 0 { d2 = mono_x_type(dst, src, xctx, e.data2) }
     } else if e.kind == HIR_EXPR_FN_REF {
         d0 = mono_x_func(dst, src, xctx, e.data0)
     } else if e.kind == HIR_EXPR_UNARY {

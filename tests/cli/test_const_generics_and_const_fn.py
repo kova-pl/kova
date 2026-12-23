@@ -67,6 +67,24 @@ pub fn main() { assert(size[3]() == 4 && size[7]() == 8) }""")
         result = self.kova("run", root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_imported_const_arguments(self):
+        provider = {"provider": "pub fn take[T, const B: bool]() {}"}
+        root = self.project(provider, """import provider.{take}
+pub fn main() { take[i64, 1]() }""")
+        result = self.kova("check", root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("[E0202] const generic argument type mismatch", result.stdout + result.stderr)
+
+    def test_transitive_imported_const_argument(self):
+        root = self.project({"provider": "pub fn take[const N: usize]() {}"},
+                            """import provider.{take}
+fn forward[const K: usize]() { take[K - 1]() }
+pub fn main() { forward[0]() }""")
+        result = self.kova("check", root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("[E0202] const generic argument for `usize` cannot be negative",
+                      result.stdout + result.stderr)
+
     def test_programs(self):
         for path in (
             "tests/conformance/const_generics_test.kova",
