@@ -1,6 +1,7 @@
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
+#include <string_view>
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
@@ -290,16 +291,6 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
     return has_debug_unit;
 }
 
-void apply_target_attributes(const llvm::TargetMachine& machine, llvm::Module& module) {
-    for (auto& fn : module) {
-        if (fn.isDeclaration()) continue;
-        if (!fn.hasFnAttribute("target-cpu"))
-            fn.addFnAttr("target-cpu", machine.getTargetCPU());
-        if (!fn.hasFnAttribute("target-features"))
-            fn.addFnAttr("target-features", machine.getTargetFeatureString());
-    }
-}
-
 Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
     const auto& triple = cgu.machine->getTargetTriple();
     const auto& ir_triple = module.getTargetTriple();
@@ -308,7 +299,13 @@ Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Err
     if (module.getDataLayout() != cgu.machine->createDataLayout())
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
     module.setTargetTriple(triple);
-    apply_target_attributes(*cgu.machine, module);
+    for (auto& fn : module) {
+        if (fn.isDeclaration()) continue;
+        if (!fn.hasFnAttribute("target-cpu"))
+            fn.addFnAttr("target-cpu", cgu.machine->getTargetCPU());
+        if (!fn.hasFnAttribute("target-features"))
+            fn.addFnAttr("target-features", cgu.machine->getTargetFeatureString());
+    }
     std::string message;
     llvm::raw_string_ostream diagnostics(message);
     if (llvm::verifyModule(module, &diagnostics))
@@ -326,11 +323,16 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
-#if defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB) && defined(__aarch64__)
-        LLVMInitializeX86TargetInfo();
-        LLVMInitializeX86Target();
-        LLVMInitializeX86TargetMC();
-        LLVMInitializeX86AsmPrinter();
+#if defined(LLVM_BUILD_LLVM_DYLIB) && !defined(_WIN32)
+#if defined(__aarch64__)
+        constexpr std::string_view other_arch = "X86";
+#else
+        constexpr std::string_view other_arch = "AArch64";
+#endif
+#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) == other_arch) { \
+            LLVMInitialize##Name##TargetInfo(); LLVMInitialize##Name##Target(); \
+            LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
+#include <llvm/Config/Targets.def>
 #endif
 #ifdef KEEL_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
@@ -1163,13 +1165,9 @@ Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, con
         auto module = std::move(*parsed);
         if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
-        module->setTargetTriple(cgu->machine->getTargetTriple());
         module->setDataLayout(cgu->machine->createDataLayout());
-        apply_target_attributes(*cgu->machine, *module);
-        std::string message;
-        llvm::raw_string_ostream diagnostics(message);
-        if (llvm::verifyModule(*module, &diagnostics))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        if (auto status = verify_loaded_module(*cgu, *module, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
