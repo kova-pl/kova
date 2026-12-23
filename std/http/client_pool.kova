@@ -152,6 +152,8 @@ impl Drop for IdleConn {
     }
 }
 
+enum LeaseOutcome { Unused, Succeeded, Failed }
+
 /// Exclusive checkout. Returning or dropping it releases the active slot.
 @unique
 pub struct PooledConn {
@@ -159,17 +161,17 @@ pub struct PooledConn {
     target: HttpUrl,
     entry: IdleConn,
     fresh: bool,
-    failed: bool,
+    outcome: LeaseOutcome,
 }
 
 impl Drop for PooledConn {
     fn drop(move self) -> void {
-        let PooledConn { pool: move owner, target: target, entry: move entry, fresh: fresh, failed: failed } = move self
-        if !failed && entry.conn.socket.is_open() {
+        let PooledConn { pool: move owner, target: target, entry: move entry, fresh: fresh, outcome: outcome } = move self
+        if outcome != LeaseOutcome.Failed && entry.conn.socket.is_open() {
             let mut idle = move entry
             idle.idle_since = pool_now_ms()
-            owner.release(target, true, fresh, Some(move idle))
-        } else { owner.release(target, !failed, fresh, None) }
+            owner.release(target, outcome, fresh, Some(move idle))
+        } else { owner.release(target, outcome, fresh, None) }
     }
 }
 
@@ -179,10 +181,11 @@ impl PooledConn {
     pub fn request(mut self, method: HttpMethod, path: String, headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
         let response = self.entry.conn.request_with_headers(method, path, headers, content_type, body) catch error {
-            self.failed = true
+            self.outcome = LeaseOutcome.Failed
             self.entry.conn.socket.disconnect()
             return Err(error)
         }
+        self.outcome = LeaseOutcome.Succeeded
         return Ok(move response)
     }
 
@@ -261,7 +264,7 @@ impl PoolState {
         return Ok(row[0].idle.pop())
     }
 
-    fn finish(mut self, target: HttpUrl, success: bool, fresh: bool, move returned: Option[IdleConn],
+    fn finish(mut self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn],
         config: PoolConfig) -> void {
         let mut i = 0
         while i < self.origins.len() {
@@ -271,8 +274,16 @@ impl PoolState {
                 self.stats.active -= 1
                 if fresh { self.stats.opened += 1 }
                 if row[0].breaker.state != CircuitState.Open {
-                    if success { row[0].breaker.record_success() }
-                    else { row[0].breaker.record_failure() }
+                    match outcome {
+                        LeaseOutcome.Succeeded => row[0].breaker.record_success(),
+                        LeaseOutcome.Failed => row[0].breaker.record_failure(),
+                        LeaseOutcome.Unused => {
+                            // Keep the original cooldown so the next caller can probe immediately.
+                            if row[0].breaker.state == CircuitState.HalfOpen {
+                                row[0].breaker.state = CircuitState.Open
+                            }
+                        },
+                    }
                 }
                 if let Some(conn) = move returned {
                     if config.idle_timeout_ms > 0 && row[0].idle.len() < config.max_idle_per_host {
@@ -314,12 +325,12 @@ impl HttpClientPool {
         self.state.with_lock[void](|mut state| { state.sweep(config) })
     }
 
-    fn release(self, target: HttpUrl, success: bool, fresh: bool, move returned: Option[IdleConn]) -> void {
+    fn release(self, target: HttpUrl, outcome: LeaseOutcome, fresh: bool, move returned: Option[IdleConn]) -> void {
         let config = self.config
         // with_lock accepts a reusable closure. Transfer the unique connection once.
         let slot = LockSlot[Option[IdleConn]].new(move returned)
         defer slot.destroy()
-        self.state.with_lock[void](|mut state| { state.finish(target, success, fresh, slot.replace(None), config) })
+        self.state.with_lock[void](|mut state| { state.finish(target, outcome, fresh, slot.replace(None), config) })
     }
 
     pub fn retain(self) -> HttpClientPool {
@@ -347,7 +358,7 @@ impl HttpClientPool {
                     HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.new(target.host))
                 } else { HttpClientConn.connect(target.host, target.port) }
                 let conn = dial catch error {
-                    self.release(target, false, false, None)
+                    self.release(target, LeaseOutcome.Failed, false, None)
                     return Err(PoolErr.Http(error))
                 }
                 conn.set_timeouts(config.timeouts)
@@ -355,7 +366,7 @@ impl HttpClientPool {
                 IdleConn { conn: move conn, idle_since: 0 }
             },
         }
-        return Ok(PooledConn { pool: self.retain(), target: target, entry: move lease, fresh: fresh, failed: false })
+        return Ok(PooledConn { pool: self.retain(), target: target, entry: move lease, fresh: fresh, outcome: LeaseOutcome.Unused })
     }
 
     fn attempt(self, method: HttpMethod, target: HttpUrl, headers: String, content_type: String,

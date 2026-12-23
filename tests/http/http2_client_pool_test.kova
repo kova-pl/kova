@@ -386,3 +386,40 @@ fn retry_read() -> void {
     assert(retry_timeout().is_ok())
     assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
 }
+
+fn check_unused_probe() -> Result[void, PoolErr] {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer listener.close()
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](listener.port))
+    let mut config = PoolConfig.defaults()
+    config.failure_threshold = 1
+    config.cooldown_ms = 0
+    let pool = HttpClientPool.new(config)
+    trip_origin(pool, url, mut listener)?
+    let first = pool.acquire(url)?
+    first.release()
+    let second = pool.acquire(url)?
+    assert_circuit_open(pool, url)
+    second.drop()
+    let mut probe = pool.acquire(url)?
+    assert_circuit_open(pool, url)
+    let mut peer = listener.accept() catch error { return Err(PoolErr.Http(HttpErr.Network(error))) }
+    defer peer.close()
+    let data = Bytes.from_str("HTTP/1.1 204 No Content\r\n\r\n") catch { return Err(PoolErr.Http(HttpErr.OutOfMemory)) }
+    write_all(mut peer, data.as_slice()) catch { return Err(PoolErr.Http(HttpErr.Incomplete)) }
+    let response = probe.get("/") catch error { return Err(PoolErr.Http(error)) }
+    assert(response.status == 204)
+    probe.release()
+    let a = pool.acquire(url)?
+    let b = pool.acquire(url)?
+    a.release()
+    b.release()
+    return Ok(void)
+}
+
+@test("unused probe release and drop allow another single probe until a request succeeds")
+fn unused_probe() -> void {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    assert(check_unused_probe().is_ok())
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+}
