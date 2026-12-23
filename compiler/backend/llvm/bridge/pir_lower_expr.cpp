@@ -1695,7 +1695,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         PirVal v{};
         if (!eval_val(fctx, ins.op0, v, err)) return false;
         llvm::Type* dst_ty = types_.get_type(ins.type_id, err);
-        if (!dst_ty) return false;
+        if (!dst_ty || !v.v || (v.v->getType() != dst_ty && !llvm::CastInst::castIsValid(llvm::Instruction::BitCast, v.v, dst_ty))) { if (dst_ty) err = "cbpir: invalid bitcast"; return false; }
         llvm::Value* res = (v.v->getType() == dst_ty) ? v.v : builder_.CreateBitCast(v.v, dst_ty);
         record_ssa({res, ins.type_id, 0});
         return true;

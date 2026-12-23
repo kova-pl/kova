@@ -46,8 +46,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_ORD_RELEASE, CBPIR_ORD_SEQ_CST,
     CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR,
     CBPIR_RMW_SUB, CBPIR_RMW_XCHG, CBPIR_RMW_XOR,
-    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_I128,
-    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_PTR,
+    CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I128, CBPIR_TY_ISIZE,
+    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
     CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
@@ -527,6 +528,57 @@ fn h2c_lower_wrapping_arg(mut ctx: H2cCtx, mut pb: PodBuilder, ae_id: u32,
     return Ok((v, pb))
 }
 
+fn h2c_bitcast_span_prefix(span: AstSpan) -> String {
+    if span.line > 0 {
+        return "line " + hir_fmt_u32(span.line) + ":" + hir_fmt_u32(builtin.to[u32](span.col)) + ": "
+    }
+    return ""
+}
+
+fn h2c_bitcast_is_ptr(kind: u8) -> bool {
+    return kind == CBPIR_TY_PTR || kind == CBPIR_TY_PTR_MUT || kind == CBPIR_TY_REF || kind == CBPIR_TY_FNPTR
+}
+
+fn h2c_bitcast_scalar_bits(kind: u8) -> i64 {
+    if kind == CBPIR_TY_BOOL { return 1 }
+    if kind == CBPIR_TY_I8 || kind == CBPIR_TY_U8 { return 8 }
+    if kind == CBPIR_TY_I16 || kind == CBPIR_TY_U16 { return 16 }
+    if kind == CBPIR_TY_I32 || kind == CBPIR_TY_U32 || kind == CBPIR_TY_CHAR || kind == CBPIR_TY_F32 { return 32 }
+    if kind == CBPIR_TY_I64 || kind == CBPIR_TY_U64 || kind == CBPIR_TY_F64 { return 64 }
+    if kind == CBPIR_TY_I128 || kind == CBPIR_TY_U128 { return 128 }
+    if kind == CBPIR_TY_ISIZE || kind == CBPIR_TY_USIZE { return -1 }
+    return 0
+}
+
+fn h2c_validate_bitcast(ctx: H2cCtx, src_cb_ty: u32, dst_cb_ty: u32, span: AstSpan) -> Result[void, String] {
+    if src_cb_ty == CBPIR_NONE || dst_cb_ty == CBPIR_NONE ||
+       h2c_i64(src_cb_ty) >= ctx.pool.types.len() || h2c_i64(dst_cb_ty) >= ctx.pool.types.len() {
+        return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast requires valid source and destination types")
+    }
+    let sk = ctx.pool.types.index_get(h2c_i64(src_cb_ty)).kind
+    let dk = ctx.pool.types.index_get(h2c_i64(dst_cb_ty)).kind
+    let s_ptr = h2c_bitcast_is_ptr(sk)
+    let d_ptr = h2c_bitcast_is_ptr(dk)
+    if s_ptr && d_ptr { return Ok(void) }
+    if s_ptr || d_ptr {
+        return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast cannot cast between pointer and non-pointer types; use builtin.addr or ptr.from_addr")
+    }
+    let s_bits = h2c_bitcast_scalar_bits(sk)
+    let d_bits = h2c_bitcast_scalar_bits(dk)
+    if s_bits == 0 || d_bits == 0 {
+        return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast only supports scalar types of equal bit width (unsupported aggregate or non-scalar type)")
+    }
+    if s_bits < 0 || d_bits < 0 {
+        let other = if s_bits < 0 { d_bits } else { s_bits }
+        if other < 0 || other == 32 || other == 64 { return Ok(void) }
+        return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast requires source and destination types with equal bit width (pointer-width vs " + hir_fmt_i64(other) + "-bit)")
+    }
+    if s_bits != d_bits {
+        return Err(h2c_bitcast_span_prefix(span) + "builtin.bitcast requires source and destination types with equal bit width (" + hir_fmt_i64(s_bits) + "-bit source vs " + hir_fmt_i64(d_bits) + "-bit destination)")
+    }
+    return Ok(void)
+}
+
 pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String,
                               args_start: i64, args_len: i64, has_targ: bool,
                               ret_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
@@ -849,9 +901,14 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         return Ok((pb.emit_val(CBPIR_OP_INTOP, h2c_numeric_flags(ctx, a0_cb_ty), ret_cb_ty, v0, v1, kind, span), pb))
     }
     if (bname == "builtin.bitcast" || bname == "builtin.ptr_cast") && args_len >= 1 {
-        let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        let a0_e = ctx.hir.extra_u32.index_get(args_start)
+        let r0 = pb.invoke_lower_expr(mut ctx, a0_e)?
         pb = r0.1
         if h2c_is_unreachable_inst(ctx, pb, r0.0) { return Ok((r0.0, pb)) }
+        if bname == "builtin.bitcast" {
+            let src_cb_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(a0_e)).type_id)
+            h2c_validate_bitcast(ctx, src_cb_ty, ret_cb_ty, span)?
+        }
         let op: u16 = if bname == "builtin.ptr_cast" { CBPIR_OP_CAST } else { CBPIR_OP_BITCAST }
         return Ok((pb.emit_val(op, 0, ret_cb_ty, r0.0, 0, 0, span), pb))
     }
