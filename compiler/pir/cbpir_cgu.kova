@@ -439,14 +439,26 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
     let mut i: i64 = 0
     while i < fn_ids.len() {
         let fid = fn_ids.index_get(i)
-        h = (h ^ builtin.to[u64](fid)).wrapping_mul(prime)
         let fd = cbpir_read_func(blob, fid) catch { i += 1; continue }
-        h = (h ^ builtin.to[u64](fd.name_sym)).wrapping_mul(prime)
-        h = (h ^ builtin.to[u64](fd.link_sym)).wrapping_mul(prime)
-        h = (h ^ builtin.to[u64](fd.export_sym)).wrapping_mul(prime)
-        h = (h ^ builtin.to[u64](fd.ret_type)).wrapping_mul(prime)
-        h = (h ^ builtin.to[u64](fd.params_start)).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.name_sym) catch { "" })).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.link_sym) catch { "" })).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.export_sym) catch { "" })).wrapping_mul(prime)
+        let ret = cbpir_read_type(blob, fd.ret_type) catch { i += 1; continue }
+        h = (h ^ builtin.to[u64](ret.kind)).wrapping_mul(prime)
+        h = (h ^ builtin.to[u64](ret.flags)).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ret.name_sym) catch { "" })).wrapping_mul(prime)
         h = (h ^ builtin.to[u64](fd.params_len)).wrapping_mul(prime)
+        let mut pi: u32 = 0
+        while pi < fd.params_len {
+            let param = cbpir_read_field(blob, fd.params_start + pi) catch { break }
+            h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, param.name_sym) catch { "" })).wrapping_mul(prime)
+            let pty = cbpir_read_type(blob, param.type_id) catch { break }
+            h = (h ^ builtin.to[u64](pty.kind)).wrapping_mul(prime)
+            h = (h ^ builtin.to[u64](pty.flags)).wrapping_mul(prime)
+            h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, pty.name_sym) catch { "" })).wrapping_mul(prime)
+            h = (h ^ builtin.to[u64](param.flags)).wrapping_mul(prime)
+            pi += 1
+        }
         h = (h ^ builtin.to[u64](fd.flags)).wrapping_mul(prime)
         h = (h ^ fd.effect_mask).wrapping_mul(prime)
         if fd.pod_index != CBPIR_NONE {
@@ -456,9 +468,9 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             let mut bi: i64 = 0
             while bi < builtin.bitcast[i64](pod.blocks_len) {
                 let block = cbpir_read_block(blob, pod.blocks_start + builtin.to[u32](bi)) catch { break }
-                h = (h ^ builtin.to[u64](block.insts_start)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](block.insts_len)).wrapping_mul(prime)
-                h = (h ^ builtin.to[u64](block.tail_inst)).wrapping_mul(prime)
+                let tail = if block.tail_inst == CBPIR_NONE { 0 } else { block.tail_inst - pod.insts_start + 1 }
+                h = (h ^ builtin.to[u64](tail)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](block.flags)).wrapping_mul(prime)
                 bi += 1
             }
@@ -468,10 +480,34 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
                 h = (h ^ builtin.to[u64](inst.opcode)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.flags)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.result_id)).wrapping_mul(prime)
-                h = (h ^ builtin.to[u64](inst.type_id)).wrapping_mul(prime)
-                h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
-                h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
-                h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
+                let ity = cbpir_read_type(blob, inst.type_id) catch { break }
+                h = (h ^ builtin.to[u64](ity.kind)).wrapping_mul(prime)
+                h = (h ^ builtin.to[u64](ity.flags)).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ity.name_sym) catch { "" })).wrapping_mul(prime)
+                if inst.opcode == 3 {
+                    let c = cbpir_read_const(blob, inst.op0) catch { break }
+                    h = (h ^ cbpir_const_semantic_hash(blob, c)).wrapping_mul(prime)
+                    h = (h ^ builtin.to[u64](c.len_or_hi)).wrapping_mul(prime)
+                    let ct = cbpir_read_type(blob, c.type_id) catch { break }
+                    h = (h ^ builtin.to[u64](ct.kind)).wrapping_mul(prime)
+                    h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ct.name_sym) catch { "" })).wrapping_mul(prime)
+                } else if inst.opcode == CBPIR_OP_CALL || inst.opcode == CBPIR_OP_CALL_RESOLVED ||
+                          inst.opcode == CBPIR_OP_MUST_TAIL_CALL {
+                    h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
+                    if (inst.flags & CBPIR_IF_AUX_A) != 0 {
+                        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, inst.op2) catch { "" })).wrapping_mul(prime)
+                    } else {
+                        let target = cbpir_read_func(blob, inst.op2) catch { break }
+                        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, target.name_sym) catch { "" })).wrapping_mul(prime)
+                    }
+                } else if inst.opcode == CBPIR_OP_FN_ADDR || inst.opcode == CBPIR_OP_ADDRESS_OF {
+                    let sid = if inst.opcode == CBPIR_OP_FN_ADDR { inst.op1 } else { inst.op0 }
+                    h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, sid) catch { "" })).wrapping_mul(prime)
+                } else {
+                    h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
+                    h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
+                    h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
+                }
                 ii += 1
             }
         }
