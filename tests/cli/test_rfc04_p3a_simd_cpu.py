@@ -147,6 +147,14 @@ let _ = {expr}
                 self.run_kova(self.work, "tidy", "--json")
                 self.assertEqual(manifest.read_text(), rewritten)
 
+    def test_object_cache_schema_excludes_pre_fix_simd_objects(self):
+        source = (ROOT / "compiler/kova_query_build.kova").read_text(encoding="utf-8")
+        key = source.split("fn qbuild_shard_cache_key_ext(", 1)[1].split("\n}", 1)[0]
+        schema = re.search(r'"kova-m31-obj-v(\d+)\\n"', key)
+        self.assertIsNotNone(schema)
+        # v6 objects can omit SIMD window and shift-count traps.
+        self.assertGreaterEqual(int(schema.group(1)), 7)
+
     def test_cpu_switch_invalidates_object_and_link_caches(self):
         cache = self.work / "cache"
         cache.mkdir()
