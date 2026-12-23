@@ -46,7 +46,7 @@ import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_ar
 import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
-import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_shadow_counters}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_shadow_counters, parse_shadow_test_outcomes}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
@@ -2296,6 +2296,7 @@ fn qbuild_rts_cli_plan(
     graph: QbuildGraphInfo,
     qdb_cache_dir: String,
     execution_status: i64,
+    runner_output: String,
 ) -> Result[RtsCliResult, String] {
     let opts = rts_parse_test_cli_domain_args(plan.program_args)?
     let mut nodes = Vec[RtsNodeDigest].new()
@@ -2339,7 +2340,7 @@ fn qbuild_rts_cli_plan(
                 taint_flags: node.taint_flags,
             }
             if adjusted.is_test { test_symbols.push(adjusted.symbol + "") }
-            if adjusted.is_test && (opts.dry_run || execution_status >= 0) {
+            if runner_output == "" && adjusted.is_test && (opts.dry_run || execution_status >= 0) {
                 outcomes.push(ShadowTestOutcome {
                     test_symbol: adjusted.symbol,
                     actual_passed: if opts.dry_run { true } else { execution_status == 0 },
@@ -2350,6 +2351,11 @@ fn qbuild_rts_cli_plan(
         hashes.destroy()
     }
     if nodes.len() == 0 { return Err("TypedHir produced no RTS nodes") }
+    if runner_output != "" {
+        let parsed = parse_shadow_test_outcomes(runner_output, nodes.as_slice(), execution_status)
+        outcomes.drop()
+        outcomes = move parsed
+    }
     let io_digests = Vec[IoManifestDigestEntry].new()
     defer io_digests.drop()
     let rts_cache_dir = if qdb_cache_dir == "" { "" } else { host_path_join(qdb_cache_dir, "rts-v1") }
@@ -2748,7 +2754,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     if plan.command == "test" &&
        (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
-        let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, -1) catch error {
+        let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, -1, "") catch error {
             return qbuild_err(error)
         }
         if driver_has_option(plan, "--dry-run") {
@@ -2910,7 +2916,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
             let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
             if driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts") {
-                let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, status) catch error {
+                let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, status, stdout + "\n" + stderr) catch error {
                     return qbuild_err(error)
                 }
                 println(rts_result.output)

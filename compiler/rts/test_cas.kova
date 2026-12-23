@@ -33,7 +33,7 @@ import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.encoding.{hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice, contains, find_byte_offset, parse_i64}
+import std.text.{byte_slice, contains, ends_with, find_byte_offset, parse_i64, starts_with}
 import runtime_abi.{host_path_dirname, host_path_join}
 
 pub extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -74,6 +74,84 @@ pub struct IoManifestDigestEntry {
 pub struct ShadowTestOutcome {
     pub test_symbol: String,
     pub actual_passed: bool,
+}
+
+fn tc_match_test_symbol(raw_symbol: String, nodes: []RtsNodeDigest) -> String {
+    let mut suffix_match = ""
+    let mut suffix_count = 0
+    let suffix = "::" + raw_symbol
+    for node in nodes {
+        if !node.is_test { continue }
+        if node.symbol == raw_symbol { return node.symbol + "" }
+        if ends_with(node.symbol, suffix) {
+            suffix_match = node.symbol + ""
+            suffix_count += 1
+        }
+    }
+    if suffix_count == 1 { return suffix_match }
+    return ""
+}
+
+/// Parses per-test PASS/FAIL lines or simple JSON test records.
+/// Exit status is used only when the runner emitted no recognizable records.
+pub fn parse_shadow_test_outcomes(
+    output: String,
+    nodes: []RtsNodeDigest,
+    execution_status: i64,
+) -> Vec[ShadowTestOutcome] {
+    let mut outcomes = Vec[ShadowTestOutcome].new()
+    let mut offset: i64 = 0
+    while offset < output.len() {
+        let line_end = find_byte_offset(output, "\n", offset) ?? { output.len() }
+        let mut start = offset
+        while start < line_end && (output.as_bytes()[start] == 32 || output.as_bytes()[start] == 9) { start += 1 }
+        let mut end = line_end
+        while end > start && (output.as_bytes()[end - 1] == 13 || output.as_bytes()[end - 1] == 32 || output.as_bytes()[end - 1] == 9) { end -= 1 }
+        let line = byte_slice(output, start, end)
+        let mut raw_symbol = ""
+        let mut passed = false
+        let mut found = false
+        if starts_with(line, "PASS ") {
+            raw_symbol = byte_slice(line, 5, line.len())
+            passed = true
+            found = true
+        } else if starts_with(line, "FAIL ") {
+            raw_symbol = byte_slice(line, 5, line.len())
+            found = true
+        } else {
+            let marker = find_byte_offset(line, "\"test\":\"", 0) ?? { -1 }
+            if marker >= 0 {
+                let value_start = marker + 8
+                let rest = byte_slice(line, value_start, line.len())
+                let quote = find_byte_offset(rest, "\"", 0) ?? { -1 }
+                if quote >= 0 {
+                    raw_symbol = byte_slice(rest, 0, quote)
+                    passed = contains(line, "\"passed\":true") ||
+                        contains(line, "\"status\":\"PASS\"") ||
+                        contains(line, "\"outcome\":\"PASS\"")
+                    found = contains(line, "\"passed\":") ||
+                        contains(line, "\"status\":\"") ||
+                        contains(line, "\"outcome\":\"")
+                }
+            }
+        }
+        if found {
+            let symbol = tc_match_test_symbol(raw_symbol, nodes)
+            if symbol != "" {
+                outcomes.push(ShadowTestOutcome { test_symbol: symbol, actual_passed: passed })
+            }
+        }
+        offset = if line_end < output.len() { line_end + 1 } else { output.len() }
+    }
+    if outcomes.len() == 0 {
+        let fallback = execution_status == 0
+        for node in nodes {
+            if node.is_test {
+                outcomes.push(ShadowTestOutcome { test_symbol: node.symbol + "", actual_passed: fallback })
+            }
+        }
+    }
+    return outcomes
 }
 
 pub struct ShadowGateReport {
