@@ -60,6 +60,12 @@ void apply_kpgo(llvm::Module& module) {
             if (yes || no) br->setMetadata(llvm::LLVMContext::MD_prof, md.createBranchWeights(yes, no));
         }
     }
+    // Stable within each tier, including the single-CGU and IR dump paths.
+    auto tier = [](const llvm::Function& fn) {
+        if (fn.hasFnAttribute(llvm::Attribute::Hot)) return 0;
+        return fn.hasFnAttribute(llvm::Attribute::Cold) ? 2 : 1;
+    };
+    module.getFunctionList().sort([&](const auto& a, const auto& b) { return tier(a) < tier(b); });
 }
 
 namespace {

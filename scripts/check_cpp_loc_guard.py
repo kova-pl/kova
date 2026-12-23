@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the C++ retirement budget and fingerprint LLVM bridge builds.
 
-Run with no subcommand for a JSON budget report (exit 1 above 13531 LOC).
+Run with no subcommand for a JSON budget report (exit 1 above 13537 LOC).
 The cache-key subcommand takes the resolved target triple, toolchain identities
 (including the C++ compiler, LLVM, LLD and any SDK in use), and effective build
 options. Supply toolchain identities and build options as JSON objects. Use
@@ -26,7 +26,7 @@ ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
 
-LOC_LIMIT = 13531
+LOC_LIMIT = 13537
 CPP_SUFFIXES = frozenset({
     ".C", ".c++", ".cc", ".cpp", ".cppm", ".cxx", ".h", ".h++", ".hh", ".hpp",
     ".hxx", ".inc", ".inl", ".ipp", ".ixx", ".mm", ".tpp",

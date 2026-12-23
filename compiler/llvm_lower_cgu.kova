@@ -12,6 +12,7 @@ import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
 import std.bytes.{BytesErr}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains, copy_string, parse_i64}
 import std.internal.rt.{keel_buf_free}
@@ -226,11 +227,27 @@ fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     return lil_bridge_check(status, cgu.error, "load LLVM IR")
 }
 
+// K1 stores LLVM signature and body hashes, not CBPIR names. Resolve them
+// once on the unoptimized package when it actually spans multiple CGUs.
+fn lil_collect_hot(blob: DomainBytes, options: LilBackendOptions, pkg: String, profile: KpgoIndex,
+                   shared: bool, legacy_spawn: bool, symbols: DomainMap[String, bool]) -> Result[void, String] {
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, true, storage)?
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let mut lowering = lil_lower_options(options, cgu.target, !options.package_object)
+    lowering.package_object = options.package_object
+    let _ = lil_cgu_lower_pir_raw(cgu, lil_bytes_addr(blob), blob.len(), lowering, options,
+                                  shared, legacy_spawn, true, None)?
+    let _ = kpgo_annotate(lil_cgu_render_ir(cgu)?, pkg, profile, Some(symbols))?
+    return Ok(void)
+}
+
 // K1 hashes the rendered module before optimization. Reload into a fresh
 // context so profile hints are applied before either optimization or dumping.
 fn lil_profile_cgu(cgu: LilCgu, options: LilBackendOptions, storage: DomainVec[DomainBytes],
                    pkg: String, profile: KpgoIndex, pic: bool) -> Result[LilCgu, String] {
-    let ir = kpgo_annotate(lil_cgu_render_ir(cgu)?, pkg, profile)?
+    let ir = kpgo_annotate(lil_cgu_render_ir(cgu)?, pkg, profile, None)?
     let loaded = lil_cgu_open(options, pic, storage)?
     lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir) catch err {
         unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) }

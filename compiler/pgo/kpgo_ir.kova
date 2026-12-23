@@ -5,6 +5,7 @@ package stage1.pgo.kpgo_ir
 
 import stage1.pgo.kpgo_codec.{KpgoIndex, KpgoCounts}
 import stage1.pir.cbpir_format.{CBPIR_FN_HOT, CBPIR_FN_COLD}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
 import std.bytes.{Bytes}
@@ -151,7 +152,10 @@ fn temperature(profile: KpgoIndex, prefix: String, name: String) -> u32 {
     return 0
 }
 
-pub fn kpgo_annotate(ir: String, package_name: String, profile: KpgoIndex) -> Result[String, String] {
+// The partitioning pass only needs names. Object generation and IR dumps
+// use the same matching rules and additionally consume edge counts.
+pub fn kpgo_annotate(ir: String, package_name: String, profile: KpgoIndex,
+                     hot: Option[DomainMap[String, bool]]) -> Result[String, String] {
     let pkg = kpgo_package(package_name)
     if starts_with(pkg, "rt.") || starts_with(pkg, "std.") { return Ok(ir) }
     let lines = domain_split(ir, "\n")
@@ -172,17 +176,19 @@ pub fn kpgo_annotate(ir: String, package_name: String, profile: KpgoIndex) -> Re
                 prefix = pkg + "\n" + anchor.sig + body
                 edge = 0
                 let flag = temperature(profile, prefix, name)
-                if flag != 0 {
+                if let Some(symbols) = hot {
+                    if flag == CBPIR_FN_HOT { let _ = symbols.insert(name, true) }
+                } else if flag != 0 {
                     line = byte_slice(line, 0, line.len() - 1) + "!kova.pgo !{i32 " + fmt_i64(builtin.to[i64](flag)) + "} {"
                 }
             }
-        } else if prefix != "" && starts_with(line, "  br i1 ") {
+        } else if hot.is_none() && prefix != "" && starts_with(line, "  br i1 ") {
             edge += 1
             if let Some(row) = profile.sites.get(prefix + "generic" + branch_hash(body, edge)) {
                 if row.calls != 0 { line = line + edge_metadata(row) }
             }
         } else if line == "}" { prefix = "" }
-        out.append_str(line + "\n") catch { return Err("profile IR allocation") }
+        if hot.is_none() { out.append_str(line + "\n") catch { return Err("profile IR allocation") } }
     }
     return Ok(out.to_str() catch { return Err("invalid profile IR") })
 }

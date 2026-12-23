@@ -50,7 +50,7 @@ import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
-    cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
+    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
     cbpir_shard_fn_digest, cbpir_body_neutral_owner_digest,
 }
 import stage1.pir.cbpir_format.{
@@ -391,6 +391,26 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
     return host_publish_hotpatch(socket, cookie, transaction, unit, updates)
 }
 
+fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOptions {
+    return LilBackendOptions {
+        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
+        package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
+        export_only: cfg.export_only, release_symbols: cfg.release_symbols,
+        direct_backend: cfg.direct_backend,
+    }
+}
+
+fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: DomainBytes,
+                  shards: DomainVec[CbpirCguShard]) -> Result[void, String] {
+    let Some(profile) = cfg.pgo_use else { return Ok(void) }
+    if shards.len() < 2 || starts_with(pkg, "std.") || starts_with(pkg, "rt.") { return Ok(void) }
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    lil_collect_hot(blob, qbuild_llvm_options(cfg, is_entry), pkg, profile,
+                    cfg.shared, cfg.coro_mode == "stackless", hot)?
+    return cbpir_cluster_hot(blob, shards, hot)
+}
+
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
@@ -445,12 +465,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let mut backend_opts = LilBackendOptions {
-        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
-        package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
-        export_only: cfg.export_only, release_symbols: cfg.release_symbols,
-        direct_backend: cfg.direct_backend,
-    }
+    let mut backend_opts = qbuild_llvm_options(cfg, is_entry)
     if want_split_dwarf {
         backend_opts.split_dwarf_name = host_path_basename(out_obj_path) + ".dwo"
         backend_opts.split_dwarf_output = out_obj_path + ".dwo"
@@ -567,6 +582,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
     let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
+    qbuild_cluster(cfg, pkg_name, is_entry, cbpir_bytes, shards)?
     // Export-only LLVM objects internalize helpers. Keep their bodies with callers.
     if !cfg.export_only && !cfg.hot_reload && (hdr.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
         let owners = DomainMap[String, bool].with_capacity(8)
@@ -2071,6 +2087,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let is_pruned = reach_def < total_def
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
         let shards = cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)?
+        qbuild_cluster(cfg, pkg.pkg_name, pkg.is_entry, pkg.blob, shards)?
         let split = (pkg.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
             qbuild_batch_monos(pkg.blob, shards, owners)?
         let shard_count = shards.len()
@@ -2167,6 +2184,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(blob))
         let expected_shards = cbpir_partition_cgus(blob, eff_max_cgus, cgu_opts)?
         defer cbpir_destroy_cgu_shards(expected_shards)
+        qbuild_cluster(cfg, rec.pkg_name, is_entry, blob, expected_shards)?
         let validated = cbpir_validate_blob(blob)?
         if !cfg.export_only && !cfg.hot_reload &&
             (validated.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
