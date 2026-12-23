@@ -17,7 +17,7 @@ PACKAGE = re.compile(r"^\s*package\s+(?P<package>std(?:\.[A-Za-z_][\w]*)*)\s*$")
 STRUCT = re.compile(r"^\s*pub\s+struct\s+(?P<name>[A-Za-z_][\w]*)")
 IMPL = re.compile(r"^\s*impl(?:\s*\[[^]]+\])?\s+(?P<name>[A-Za-z_][\w]*)")
 FUNCTION = re.compile(
-    r"^\s*(?:pub\s+)?fn\s+(?P<name>[A-Za-z_][\w]*(?:\[[^]]+\])?)\s*"
+    r"^\s*pub\s+fn\s+(?P<name>[A-Za-z_][\w]*(?:\[[^]]+\])?)\s*"
     r"\((?P<params>[^)]*)\)\s*->\s*(?P<result>[^{}]+)\s*(?:\{.*)?$"
 )
 

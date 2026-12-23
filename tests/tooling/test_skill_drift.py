@@ -64,6 +64,18 @@ impl Thing {
         self.assertIn("documented API is absent from std: std.demo.missing() -> void", errors)
         self.assertIn("banned form is also recommended as a positive API: std.demo.bad() -> void", errors)
 
+    def test_private_function_cannot_satisfy_documented_api(self) -> None:
+        skill = """## Core APIs
+- `std.demo.hidden() -> void`
+"""
+        source = "package std.demo\nfn hidden() -> void { }\n"
+        skill_path, std_path, temporary_directory = self.write_fixture(skill, source)
+        self.addCleanup(temporary_directory.cleanup)
+        self.assertEqual(
+            CHECKER.validate(skill_path, std_path),
+            ["documented API is absent from std: std.demo.hidden() -> void"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
