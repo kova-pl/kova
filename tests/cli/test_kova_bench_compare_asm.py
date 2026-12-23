@@ -221,18 +221,36 @@ fn main() -> i64 {{
         self.assertGreater(audit["instructions"], 0)
         self.assertGreater(audit["bytes"], 0)
 
-    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
-    def test_xmm_broadcast_is_simd(self):
+    def audit_instructions(self, instructions):
         tool = self.root / "llvm-objdump"
-        tool.write_text("""#!/bin/sh
-echo '0000000000000000 <hot_sum>:'
-echo '   0: c4 e2 79 18 00   vbroadcastss (%rax), %xmm0'
-""")
+        tool.write_text("#!/bin/sh\necho '0000000000000000 <hot_sum>:'\n" +
+                        "".join(f"echo '{line}'\n" for line in instructions))
         tool.chmod(0o755)
         with patch.dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"]):
             audit = json.loads(self.bench("--asm=hot_sum", "--asm-json", "--warmup=0"))
-        self.assertEqual(audit["instructions"], 1)
+        self.assertEqual(audit["instructions"], len(instructions))
+        return audit
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_xmm_broadcast_is_simd(self):
+        audit = self.audit_instructions(["   0: c4 e2 79 18 00   vbroadcastss (%rax), %xmm0"])
         self.assertEqual(audit["simd_ops"], 1)
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell disassembler fixture")
+    def test_scalar_transfers_and_symbols_are_not_simd(self):
+        audit = self.audit_instructions([
+            "   0: 66 48 0f 7e c0   movq %xmm0, %rax",
+            "   5: 66 0f 7e c0      movd %xmm0, %eax",
+            "   9: c4 e1 f9 7e c0   vmovq %xmm0, %rax",
+            "   e: c5 f9 7e c0      vmovd %xmm0, %eax",
+            "  12: e8 00 00 00 00   call symmetric",
+            "  17: e8 00 00 00 00   call 1c <symmetric>",
+            "  1c: eb 00            jmp 1e <symmetric>",
+            "  1e: 90               nop ; xmm0",
+            "  1f: 90               nop # zmm1",
+        ])
+        self.assertEqual(audit["out_of_line_calls"], 2)
+        self.assertEqual(audit["simd_ops"], 0)
 
     def test_scalar_fp_is_not_simd(self):
         audit = json.loads(self.bench("--asm=scalar_fp", "--asm-json", "--warmup=0"))
