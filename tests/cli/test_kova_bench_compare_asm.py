@@ -170,15 +170,20 @@ fn main() -> i64 {
         self.main.write_text("""package workload
 import std.process.{env_get}
 fn main() -> i64 {
-    if (env_get("KEEL_BENCH_COUNTERS_OUT") ?? { "" }) != "" { return 1 }
+    for key in ["KEEL_BENCH_COUNTERS_OUT", "KEEL_BENCH_PMU", "KEEL_TRACK_ALLOC", "KOVA_TRACK_ALLOC"] {
+        if (env_get(key) ?? { "" }) != "" { return 1 }
+    }
     return 0
 }
 """)
         base = self.root / "base.json"
-        args = ("--runs=1", "--warmup=0")
-        self.bench(*args, "--out", base)
-        self.assertNotIn("data", json.loads(base.read_text()))
-        self.assertIn("Current (median)", self.bench(*args, "--compare", base))
+        inherited = {"KEEL_BENCH_COUNTERS_OUT": str(self.root / "inherited.json"),
+                     "KEEL_BENCH_PMU": "1", "KEEL_TRACK_ALLOC": "1", "KOVA_TRACK_ALLOC": "1"}
+        args = ("--runs=1", "--warmup=1")
+        with patch.dict(os.environ, inherited):
+            self.bench(*args, "--out", base)
+            self.assertNotIn("data", json.loads(base.read_text()))
+            self.assertIn("Current (median)", self.bench(*args, "--compare", base))
 
     def test_measured_runs_sum_counters(self):
         self.main.write_text("""package workload

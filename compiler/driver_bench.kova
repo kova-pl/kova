@@ -104,7 +104,20 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
     return Ok(opts)
 }
 
+// Override inherited measurement settings even for tools and warmups.
+fn bench_child(move cmd: Cmd, counters: String, pmu: bool) -> Cmd {
+    return cmd.env("KEEL_BENCH_COUNTERS_OUT", counters)
+        .env("KEEL_BENCH_PMU", if pmu { "1" } else { "" })
+        .env("KEEL_TRACK_ALLOC", "")
+        .env("KOVA_TRACK_ALLOC", "")
+}
+
 fn bench_capture(move cmd: Cmd, program: String) -> Result[String, String] {
+    return bench_capture_run(cmd, program, "", false)
+}
+
+fn bench_capture_run(move child: Cmd, program: String, counters: String, pmu: bool) -> Result[String, String] {
+    let cmd = bench_child(child, counters, pmu)
     let result = cmd.max_output_bytes(134217728).output() catch { return Err("cannot run " + program) }
     defer result.drop()
     let text = result.stdout_str() catch { return Err("benchmark stdout is not valid UTF-8") }
@@ -252,12 +265,8 @@ fn bench_measure(bin: String, counters: String, opts: BenchOptions, rows: Domain
         let mut cmd = Cmd.new(bin) catch { return Err("cannot start benchmark") }
         if opts.filter != "" { cmd.set_env("KEEL_BENCH_FILTER", opts.filter) }
         let capture = i >= 0 && bench_instrumented(opts)
-        if capture {
-            cmd.set_env("KEEL_BENCH_COUNTERS_OUT", counters)
-            if opts.pmu { cmd.set_env("KEEL_BENCH_PMU", "1") }
-        }
         let start = unsafe { keel_monotonic_now_ns() }
-        let text = bench_capture(cmd, bin)?
+        let text = bench_capture_run(cmd, bin, if capture { counters } else { "" }, capture && opts.pmu)?
         let elapsed = unsafe { keel_monotonic_now_ns() } - start
         if capture {
             let snapshot = trim(unsafe { keel_read_file(counters) })
@@ -438,7 +447,7 @@ fn bench_same_file(baseline: String, path: String) -> Result[bool, String] {
     if unsafe { keel_file_exists(path) } == 0 { return Ok(false) }
     // Canonical paths can differ for hard links. Pass both names as literal arguments.
     let cmd = Cmd.new("/bin/sh") catch { return Err("cannot check benchmark file identity") }
-    let result = cmd.arg("-c").arg("test \"$1\" -ef \"$2\"").arg("sh").arg(baseline).arg(path).output() catch {
+    let result = bench_child(cmd, "", false).arg("-c").arg("test \"$1\" -ef \"$2\"").arg("sh").arg(baseline).arg(path).output() catch {
         return Err("cannot check benchmark file identity")
     }
     defer result.drop()
