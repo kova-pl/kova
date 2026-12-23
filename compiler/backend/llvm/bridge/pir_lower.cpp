@@ -689,8 +689,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             } else if ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0u &&
                        (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
                                    CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN)) == 0u) {
-                // Only the defining package emits code for an imported inline body.
-                linkage = llvm::GlobalValue::AvailableExternallyLinkage;
+                // Keep a local fallback when -O0 leaves calls intact and the defining package prunes the body.
+                linkage = llvm::GlobalValue::InternalLinkage;
             } else if ((f.flags & CBPIR_FN_WEAK_ODR) != 0u) {
                 if (!config_.has_shard && is_prunable_local(i)) {
                     linkage = llvm::GlobalValue::InternalLinkage;
