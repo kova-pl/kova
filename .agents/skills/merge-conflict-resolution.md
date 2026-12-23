@@ -1,6 +1,6 @@
 ## APPLIES_WHEN
 
-Reconciling a merge or rebase that touches Keel headers, source membership or tests.
+Reconciling a merge or rebase that touches Kova headers, source membership or tests.
 
 ## INVARIANTS & FORBIDDEN_ANTIPATTERNS
 

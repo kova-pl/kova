@@ -34,7 +34,7 @@ type table struct {
 }
 
 // html/template escapes double quotes as &#34;. Convert its value chunks to
-// Keel's spelling before they reach the output buffer.
+// Kova's spelling before they reach the output buffer.
 type canonicalWriter struct{ *strings.Builder }
 
 func (writer canonicalWriter) Write(chunk []byte) (int, error) {

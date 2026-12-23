@@ -1,5 +1,7 @@
 # `direct_x86_64` Porting Guide (Linux ELF64 & Windows PE/COFF)
 
+> When linking the C wrapper, use the symbol prefix exported by the runtime archive. Pre-rename archives export `keel_rt_*` for the `kova_rt_*` calls below.
+
 This guide covers completing the single-pass CBPIR v1 -> x86_64 body lowering on native **Linux x86_64** (`x86_64-unknown-linux-gnu`) and **Windows x86_64** (`x86_64-pc-windows-msvc`) hosts, building on the shared `direct_common` layer and the pre-built `direct_x86_64` system/platform layer.
 
 ## 1. Architecture Overview (No Heavy Cross-ISA MIR)
@@ -60,7 +62,7 @@ Direct backends stay single-pass (`CBPIR v1 -> target machine code -> object byt
 
 1. **Milestone X1 (`x64_regalloc.kova` + scalar/control-flow MVP)**:
    - Port `arm64_regalloc.kova` (`Operand` enum, 1-slot store->load cache, spill/reload around calls) using `[RBP - off]` frame slots.
-   - Implement `x64_lower_body.kova` + `x64_lower_ops.kova` for scalars, branches, loops, local calls, and C `main` wrapper (`keel_rt_set_args`, `keel_rt_domain_boot`, entry call, `keel_rt_domain_shutdown`).
+   - Implement `x64_lower_body.kova` + `x64_lower_ops.kova` for scalars, branches, loops, local calls, and C `main` wrapper (`kova_rt_set_args`, `kova_rt_domain_boot`, entry call, `kova_rt_domain_shutdown`).
    - Keep unsupported opcodes returning `DirectError.Fallback(...)` so `--backend=direct` stays 100% green at every step.
 2. **Milestone X2 (Aggregates, `String`/slices, `Option`/`Result`/`enum`, vtables & coroutines)**:
    - Use `x64_assign_call_plan` for incoming param capture and outgoing call staging (remembering Win64 32B shadow space and `RSP % 16 == 0`).

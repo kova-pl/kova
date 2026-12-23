@@ -63,5 +63,5 @@ const server = createServer(async (request, response) => {
 })
 
 server.listen(Number(process.env.PORT ?? 4173), "127.0.0.1", () => {
-  console.log(`Keel WASM split demo at http://127.0.0.1:${server.address().port}/`)
+  console.log(`Kova WASM split demo at http://127.0.0.1:${server.address().port}/`)
 })

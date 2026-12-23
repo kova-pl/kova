@@ -102,7 +102,7 @@ ViewHirUnit table_hir() {
 }
 
 // ViewHIR has no table primitives. Map the fixture's static chunks at the
-// sink, leaving runtime values, escaping and anchors to the Keel emitter.
+// sink, leaving runtime values, escaping and anchors to the Kova emitter.
 bool table_sink(void* output, std::string_view chunk) noexcept {
     if (chunk == "<canvas><!--k:10-->"sv) chunk = "<table><tbody><!--k:10-->"sv;
     else if (chunk == "<!--/k:10--></canvas>"sv) chunk = "<!--/k:10--></tbody></table>"sv;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
         output.reset();
         stream.reset();
         if (render_ssr_stream(view, source, stream) != SsrRenderResult::Ok)
-            throw std::runtime_error("Keel table render failed");
+            throw std::runtime_error("Kova table render failed");
     };
 
     render();
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     const auto wire = encode_kview_module(hir, {.html = KviewHtml{{std::string(output.written())}, {}}});
     const auto verified = verify_kview_module(wire, registry, false);
     if (!verified || !verified.module->section(SectionTag::HTML))
-        throw std::runtime_error("Keel table .kview verification failed: " + verified.diagnostic);
+        throw std::runtime_error("Kova table .kview verification failed: " + verified.diagnostic);
     save(argv[5], {reinterpret_cast<const char*>(wire.data()), wire.size()});
 
     for (size_t i = 0; i < warmup; ++i) render();

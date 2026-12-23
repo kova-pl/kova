@@ -8,14 +8,14 @@ M14 合入的主要优化轨道：
 - **Track B（`c8ddc712c`）**：CGU worker 上限扩至 16、无冲突分片命名、并行发布/查找与快速分区。
 - **Track C（`3d522ad26`）**：缓存运行时 ABI 查询，并行化 PIR 校验/哈希/独占检查，优化 capture 与 projection。
 - **Track D（`86c618bad`）**：Debug 构建改用动态链接 `libkeel_rt.dylib` 并关闭 `-dead_strip`。
-- **Track E（`a29e203de`、`971dfacd2`）**：为 `kova run` / `test` 新增基于 LLVM 23 ORC JITLink 的 `KEEL_JIT_RUN=1` 执行路径。
+- **Track E（`a29e203de`、`971dfacd2`）**：为 `kova run` / `test` 新增基于 LLVM 23 ORC JITLink 的 `KOVA_JIT_RUN=1` 执行路径。
 
 ## 测试口径
 
 macOS 27.0.1（Build 26A434）arm64，Apple M2 Max，12 个逻辑 CPU，栈上限 `ulimit -Ss 32768`。Kova 使用两版 Release 自举 Stage‑3；Rust 使用 Cargo 与 `rustc 1.96.1`（LLVM 22.1.2）。Debug 指 Kova `--opt=0` 与 Cargo dev，Release 指各自的 `--release`（含链接）。
 
 - A 工程包含 4 个库、每库 50 个普通函数；C 工程包含 12 个库、每库 32 种具体类型实现同一库内的 trait（共 384 种实例），均带入口程序，无第三方依赖。
-- 每轮预热 1 次后正式测量 10 轮（轮换工具链顺序），每组使用全新项目与缓存目录，依次测**首编**、**无修改**、**私有修改**（改最后一个库中私有函数的常数），并在计时外运行可执行文件校验输出。另跑 5 轮带 `--trace`（`KOVA_PIR_TIMINGS=1`）的分阶段对照，以及 5 轮 `kova run` 的 `KEEL_JIT_RUN=1` vs `0` 对照。
+- 每轮预热 1 次后正式测量 10 轮（轮换工具链顺序），每组使用全新项目与缓存目录，依次测**首编**、**无修改**、**私有修改**（改最后一个库中私有函数的常数），并在计时外运行可执行文件校验输出。另跑 5 轮带 `--trace`（`KOVA_PIR_TIMINGS=1`）的分阶段对照，以及 5 轮 `kova run` 的 `KOVA_JIT_RUN=1` vs `0` 对照。
 - 所有耗时为各轮中位数，单位 ms；`peak_MiB` 为 macOS 2 ms 采样进程树 RSS（可能重复计算共享页）。
 
 ## 主对比（10 轮中位数）
@@ -96,9 +96,9 @@ macOS 27.0.1（Build 26A434）arm64，Apple M2 Max，12 个逻辑 CPU，栈上�
 
 ## ORC JITLink `run` 实测（5 轮中位数）
 
-在全新临时缓存目录、启用 `KEEL_BACKEND_RSP=build/keel_backend_libs.rsp` 的条件下，预热 1 轮后对 `build/kova-stage3 run` 交替测量 5 轮 `KEEL_JIT_RUN=1`（ORC JITLink）与 `KEEL_JIT_RUN=0`（AOT 链接后执行），全部输出校验通过。
+在全新临时缓存目录、启用 `KOVA_BACKEND_RSP=build/keel_backend_libs.rsp` 的条件下，预热 1 轮后对 `build/kova-stage3 run` 交替测量 5 轮 `KOVA_JIT_RUN=1`（ORC JITLink）与 `KOVA_JIT_RUN=0`（AOT 链接后执行），全部输出校验通过。
 
-| 用例 | `KEEL_JIT_RUN=1` 各轮 (ms) | `KEEL_JIT_RUN=1` 中位数 | `KEEL_JIT_RUN=0` 各轮 (ms) | `KEEL_JIT_RUN=0` 中位数 | 差异 |
+| 用例 | `KOVA_JIT_RUN=1` 各轮 (ms) | `KOVA_JIT_RUN=1` 中位数 | `KOVA_JIT_RUN=0` 各轮 (ms) | `KOVA_JIT_RUN=0` 中位数 | 差异 |
 |---|---|---:|---|---:|---:|
 | `examples/hello.kova` | 554.00, 534.78, 558.79, 527.19, 571.53 | 554.00 | 496.49, 477.58, 492.27, 463.66, 506.18 | 492.27 | +61.73 ms（+12.5%） |
 | `A.debug`（`--opt=0`） | 533.92, 548.90, 535.96, 563.39, 561.51 | 548.90 | 513.90, 595.54, 528.88, 508.04, 517.76 | 517.76 | +31.14 ms（+6.0%） |
@@ -117,7 +117,7 @@ macOS 27.0.1（Build 26A434）arm64，Apple M2 Max，12 个逻辑 CPU，栈上�
 
 ```sh
 ulimit -Ss 32768
-export KEEL_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
+export KOVA_BACKEND_RSP=$PWD/build/keel_backend_libs.rsp
 
 python3 scripts/bench_m13_compare.py build/m14-bench/run --m12 build-baseline/kova-m13 --m13 build/kova-stage3 --rounds 10 --versions m12,m13,rust
 python3 scripts/bench_m13_compare.py build/m14-bench/trace --m12 build-baseline/kova-m13 --m13 build/kova-stage3 --cases C --profiles release --trace --versions m12,m13,m13j1,rust,mod --rounds 5

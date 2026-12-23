@@ -6,7 +6,7 @@ const { LspClient } = require('./lsp_client');
 
 let client;
 
-const selector = { language: 'keel', scheme: 'file' };
+const selector = { language: 'kova', scheme: 'file' };
 const position = (point) => new vscode.Position(point.line, point.character);
 const range = (span) => new vscode.Range(position(span.start), position(span.end));
 const documentId = (document) => ({ uri: document.uri.toString() });
@@ -302,8 +302,8 @@ async function start(context) {
     const configured = vscode.workspace.getConfiguration('kova', folder).get('kovaPath', 'kova');
     const executable = configured.includes('/') || configured.includes('\\')
         ? path.resolve(cwd ?? process.cwd(), configured) : configured;
-    const output = vscode.window.createOutputChannel('Keel');
-    const diagnostics = vscode.languages.createDiagnosticCollection('keel');
+    const output = vscode.window.createOutputChannel('Kova');
+    const diagnostics = vscode.languages.createDiagnosticCollection('kova');
     context.subscriptions.push(output, diagnostics);
 
     const connection = new LspClient(executable, { cwd });
@@ -363,7 +363,7 @@ async function start(context) {
     } catch (error) {
         output.appendLine(`Could not initialize ${executable}: ${error.message}`);
         void connection.stop();
-        void vscode.window.showWarningMessage('Keel could not start its language server.', 'Show Output')
+        void vscode.window.showWarningMessage('Kova could not start its language server.', 'Show Output')
             .then((choice) => { if (choice) output.show(); });
         return;
     }
