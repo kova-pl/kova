@@ -63,6 +63,12 @@ class ZeroNameRatchetTests(unittest.TestCase):
         (self.root / "legacy" / "legacy.txt").unlink()
         self.assert_rejected("missing from disk: legacy/legacy.txt")
 
+    def test_tracked_file_replaced_by_directory_is_rejected(self) -> None:
+        legacy = self.root / "legacy" / "legacy.txt"
+        legacy.unlink()
+        legacy.mkdir()
+        self.assert_rejected("missing from disk: legacy/legacy.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

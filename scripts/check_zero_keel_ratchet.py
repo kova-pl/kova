@@ -39,7 +39,10 @@ def update_blockers():
         relative = Path(os.fsdecode(raw))
         if raw in skip_worktree:
             blockers.append(f"skip-worktree: {relative.as_posix()}")
-        elif not os.path.lexists(ROOT / relative):
+        else:
+            path = ROOT / relative
+            if path.is_symlink() or path.is_file():
+                continue
             blockers.append(f"missing from disk: {relative.as_posix()}")
     return blockers
 
