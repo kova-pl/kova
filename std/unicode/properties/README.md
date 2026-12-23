@@ -10,13 +10,13 @@ language extension remains `.kova`.
 
 ## Import
 
-```keel
+```kova
 import std.unicode.properties
 ```
 
 ## Dataset identity
 
-```keel
+```kova
 let info = dataset()
 assert_eq(info.unicode_version, "16.0.0")
 assert_eq(info.sha256, dataset_sha256())
@@ -39,7 +39,7 @@ digest published by the SDK before accepting a linked table set.
 Property names and ordinary values use Unicode loose matching. ASCII case,
 space, tab, CR, LF, hyphen, and underscore differences are ignored.
 
-```keel
+```kova
 assert_eq(canonical_property("gc"), Some("General_Category"))
 assert_eq(canonical_property("scx"), Some("Script_Extensions"))
 assert_eq(canonical_value("gc", "Letter"), Some("L"))
@@ -52,7 +52,7 @@ property's accepted aliases. Unknown properties and values return `None`.
 
 ## Code-point queries
 
-```keel
+```kova
 assert_eq(general_category(0x41), Some("Lu"))
 assert_eq(script(0x30FC), Some("Common"))
 assert_eq(combining_class(0x0301), Some(230))
@@ -64,7 +64,7 @@ assert_eq(matches_property(0x41, "Alphabetic"), true)
 `General_Category` groups (`L`, `LC`, `Letter`, and the other standard groups)
 are accepted. `Script` and `Script_Extensions` remain distinct:
 
-```keel
+```kova
 let extensions = script_extensions(0x30FC) orelse { return 1 }
 assert_eq(extensions.len(), 2)
 assert_eq(extensions.at(0), Some("Hiragana"))
@@ -79,7 +79,7 @@ assert_eq(extensions.contains("Kana"), true)
 Binary property queries accept an empty value (meaning `Yes`) or any Unicode
 spelling of the `Yes`/`No` value:
 
-```keel
+```kova
 assert_eq(matches_code_point(0x1F600, "Emoji", ""), true)
 assert_eq(matches_code_point(0x41, "Emoji", "No"), true)
 ```
@@ -93,7 +93,7 @@ The six ECMAScript `v`-mode string properties plus the combined `RGI_Emoji`
 property are available. Matching is for the complete code-point sequence, not
 a substring.
 
-```keel
+```kova
 assert_eq(matches_string("🇨🇳", "RGI_Emoji"), true)
 assert_eq(matches_string("#️⃣", "Emoji_Keycap_Sequence"), true)
 assert_eq(matches_string("A", "RGI_Emoji"), false)
@@ -101,7 +101,7 @@ assert_eq(matches_string("A", "RGI_Emoji"), false)
 
 Sequence metadata is exposed without requiring callers to decode emoji syntax:
 
-```keel
+```kova
 assert_eq(string_sequence_count("RGI_Emoji"), Some(3790))
 assert_eq(string_sequence_length("Emoji_Keycap_Sequence", 0), Some(3))
 assert_eq(string_sequence_code_point("Emoji_Keycap_Sequence", 0, 0), Some(0x23))
@@ -113,7 +113,7 @@ assert_eq(string_sequence_code_point("Emoji_Keycap_Sequence", 0, 0), Some(0x23))
 code-point ranges. It includes default-valued spans, merges adjacent matching
 records, and handles general-category groups and script extensions.
 
-```keel
+```kova
 let mut ascii = ranges("ASCII", "Yes") orelse { return 1 }
 let range = ascii.next() orelse { return 1 }
 assert_eq(range.first, 0)

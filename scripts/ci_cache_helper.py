@@ -91,7 +91,7 @@ RUNTIME_BASES = (
     "keel_rt_obs_stub",
 )
 BACKEND_FILE = "keel_backend_libs.rsp"
-WASM_ARCHIVE = re.compile(r"^libkeel_rt_.*(?:wasm|wasip2).*\.a$")
+WASM_ARCHIVE = re.compile(r"^libkova_rt_.*(?:wasm|wasip2).*\.a$")
 
 
 class CacheError(ValueError):

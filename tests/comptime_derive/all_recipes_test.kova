@@ -1,0 +1,136 @@
+import std.derive.{Ordering, Ord, Codec, Default, codec, derive_decode_json,
+    derive_clone, derive_hash, derive_eq, derive_debug, derive_display}
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+struct Record {
+    @json(rename: "id", alias: "legacy")
+    @codec(tag: 17)
+    pub key: i64,
+    @json(skip: true)
+    @codec(skip: true)
+    pub local: String = "fresh",
+}
+
+@test("record metadata and defaults")
+fn record_wire() {
+    let r = Record { key: 9, local: "fresh" }
+    let copy = r.clone()
+    assert(r.eq(copy))
+    assert(r.hash() == copy.hash())
+    let decoded = Record.decode_json(r.encode_json()) catch { assert(false); return }
+    assert(r.eq(decoded))
+    let raw = r.encode_bytes()
+    let restored = Record.decode_bytes(raw.as_slice()) catch { assert(false); return }
+    assert(r.eq(restored))
+    assert(Record.default().local == "fresh")
+    let old = Record.decode_json("{\"legacy\":9}") catch { assert(false); return }
+    assert(old.eq(r))
+    assert(raw.index_get(0) == 17)
+    assert(Record.decode_bytes(raw.as_slice()[0..8]).is_err())
+    assert(r.cmp(Record.default()) == Ordering.Greater)
+    assert(r.to_string() == "Record { key: 9, local: fresh }")
+    assert(r.debug_str() == "Record { key: 9, local: \"fresh\" }")
+    assert(r.encode_json() == "{\"id\":9}")
+}
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+struct Label { pub text: String }
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+struct Pair[A, B] { pub first: A, pub second: B }
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+struct Envelope[T] {
+    pub items: Vec[T],
+    pub data: Bytes,
+    pub low: i128,
+    pub high: u128,
+    pub extra: Option[T],
+    pub outcome: Result[T, String],
+}
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+enum Packet { Ping, Data(i64, String) }
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+enum Maybe[T] { Missing, Present(T, String) }
+
+@test("generic member bounds and lexicographic order")
+fn pairs() {
+    let p = Pair[Record, Label] { first: Record.default(), second: Label { text: "x" } }
+    let copy = p.clone()
+    assert(p.eq(copy))
+    assert(p.hash() == copy.hash())
+    let decoded = Pair[Record, Label].decode_json(p.encode_json()) catch { assert(false); return }
+    assert(p.eq(decoded))
+    let raw = p.encode_bytes()
+    let restored = Pair[Record, Label].decode_bytes(raw.as_slice()) catch { assert(false); return }
+    assert(p.eq(restored))
+    let later = Pair[Record, Label] { first: Record.default(), second: Label { text: "y" } }
+    assert(p.cmp(later) == Ordering.Less)
+    assert(!p.eq(later))
+    assert(p.hash() != later.hash())
+    assert(Pair[Record, Label].default().first.key == 0)
+}
+
+@test("unit and multi-payload variants")
+fn packets() {
+    assert(Packet.Ping.encode_json() == "\"Ping\"")
+    let p = Packet.Data(3, "wire")
+    let copy = p.clone()
+    assert(p.eq(copy))
+    assert(p.hash() == copy.hash())
+    let decoded = Packet.decode_json(p.encode_json()) catch { assert(false); return }
+    assert(p.eq(decoded))
+    let raw = p.encode_bytes()
+    let restored = Packet.decode_bytes(raw.as_slice()) catch { assert(false); return }
+    assert(p.eq(restored))
+    assert(p.to_string() == "Packet.Data(3, wire)")
+    assert(Packet.default().eq(Packet.Ping))
+    assert(p.encode_json() == "{\"Data\":[3,\"wire\"]}")
+    assert(Packet.decode_json("{\"Data\":[3]}").is_err())
+    assert(p.debug_str() == "Packet.Data(3, \"wire\")")
+    assert(p.cmp(Packet.Ping) == Ordering.Greater)
+}
+
+@test("generic enum payloads")
+fn maybe_values() {
+    let m = Maybe[Label].Present(Label { text: "a" }, "ok")
+    assert(Maybe[Label].default().eq(Maybe[Label].Missing))
+    assert(m.cmp(Maybe[Label].Missing) == Ordering.Greater)
+    let copy = m.clone()
+    assert(m.eq(copy))
+    assert(m.hash() == copy.hash())
+    let decoded = Maybe[Label].decode_json(m.encode_json()) catch { assert(false); return }
+    assert(m.eq(decoded))
+    let raw = m.encode_bytes()
+    let restored = Maybe[Label].decode_bytes(raw.as_slice()) catch { assert(false); return }
+    assert(m.eq(restored))
+}
+
+@test("wide integers and containers")
+fn envelopes() {
+    let mut items = Vec[Label].new()
+    items.push(Label { text: "five" })
+    items.push(Label { text: "eight" })
+    let low = derive_decode_json[i128]("-18446744073709551617") catch { assert(false); return }
+    let high = derive_decode_json[u128]("18446744073709551617") catch { assert(false); return }
+    let e = Envelope[Label] { items: items, data: Bytes.from_slice("abc".as_bytes()),
+        low: low, high: high, extra: Some(Label { text: "extra" }), outcome: Err("bad") }
+    let copy = e.clone()
+    assert(e.eq(copy))
+    assert(e.hash() == copy.hash())
+    let decoded = Envelope[Label].decode_json(e.encode_json()) catch { assert(false); return }
+    assert(e.eq(decoded))
+    let raw = e.encode_bytes()
+    let restored = Envelope[Label].decode_bytes(raw.as_slice()) catch { assert(false); return }
+    assert(e.eq(restored))
+    assert(restored.low == low && decoded.high == high)
+    assert(decoded.items.index_get(1).text == "eight")
+    let empty = Envelope[Label].default()
+    assert(empty.items.len() == 0)
+    let other = Envelope[Label].decode_json(empty.encode_json()) catch { assert(false); return }
+    assert(other.eq(empty))
+}

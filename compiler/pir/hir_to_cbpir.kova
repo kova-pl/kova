@@ -20,7 +20,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI,
     CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR, CBPIR_FIELDF_BORROW_MUT_SELF, CBPIR_FIELDF_SCOPED_MUT,
-    CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
+    CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
     CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_LET,
     CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
 }
@@ -167,11 +167,31 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
 }
 
 fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
-    // 1. Emit TLS and non-const globals from HirGlobal.
+    // 1. Emit addressable globals from HirGlobal.
     let mut i: i64 = 0
     while i < ctx.hir.globals.len() {
         let g = ctx.hir.globals.index_get(i)
-        if g.is_tls {
+        if g.rodata_id != HIR_NONE {
+            let blob = ctx.hir.rodata_blobs.index_get(hir_i64(g.rodata_id))
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let mut word: u32 = 0
+            for j in 0..hir_i64(blob.byte_len) {
+                let b = ctx.hir.rodata_bytes.index_get(hir_i64(blob.byte_start) + j)
+                word = word | (builtin.to[u32](b) << h2c_u32((j % 4) * 8))
+                if j % 4 == 3 || j + 1 == hir_i64(blob.byte_len) {
+                    let _ = ctx.pool.push_extra(word)?
+                    word = 0
+                }
+            }
+            let name = ctx.pool.intern_sym(ctx.hir.pool.sym_text(g.name_sym))?
+            ctx.global_map.push(h2c_u32(ctx.pool.globals.len()))
+            ctx.pool.globals.try_push(CbpirGlobal {
+                kind: CBPIR_GLOBAL_RODATA, flags: 0, pad: 0, name_sym: name,
+                target_sym: CBPIR_NONE, type_id: h2c_map_ty(ctx, blob.type_id),
+                extra_start: start, extra_len: h2c_u32(ctx.pool.extra_u32.len()) - start,
+                context_id: builtin.to[u64](blob.byte_len),
+            }) catch { return Err("hir_to_cbpir: oom rodata global") }
+        } else if g.is_tls {
             ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_TLS
             let gid = h2c_u32(ctx.pool.globals.len())
             let gname = ctx.hir.pool.sym_text(g.name_sym)

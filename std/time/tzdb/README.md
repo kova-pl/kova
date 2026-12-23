@@ -1,6 +1,6 @@
 # std.time.tzdb
 
-Keel's versioned IANA transition model. The package is deliberately
+Kova's versioned IANA transition model. The package is deliberately
 host-agnostic: callers provide immutable TZif bytes and an explicit tzdb
 release identifier. No system timezone discovery or host `TZ` mutation
 occurs.

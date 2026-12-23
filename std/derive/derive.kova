@@ -1,0 +1,923 @@
+//! Structural derivation recipes and their public contracts.
+package std.derive
+
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.meta
+import std.meta.{TypeKind}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_slice}
+
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+pub fn ordering_from_i64(a: i64, b: i64) -> Ordering {
+    if a < b { return Ordering.Less }
+    if a > b { return Ordering.Greater }
+    return Ordering.Equal
+}
+
+pub trait Ord {
+    fn cmp(self, other: Self) -> Ordering
+}
+
+pub trait Default {
+    fn default() -> Self
+}
+
+pub trait Codec {
+    fn encode_json(self) -> String
+    fn decode_json(raw: String) -> Result[Self, String]
+    fn encode_bytes(self) -> Vec[u8]
+    fn decode_bytes(raw: []u8) -> Result[Self, String]
+}
+
+@annotation(targets: [.fn])
+pub struct comptime_derive {}
+
+// Reflect a single field so the same predicates work for top-level values.
+struct TypeOf[T] { value: T }
+
+fn compare_bytes(a: []u8, b: []u8) -> Ordering {
+    for i in 0..a.len() {
+        if i == b.len() { return Ordering.Greater }
+        if a[i] < b[i] { return Ordering.Less }
+        if a[i] > b[i] { return Ordering.Greater }
+    }
+    return ordering_from_i64(a.len(), b.len())
+}
+
+@comptime_derive
+pub fn derive_eq[T](a: T, b: T) -> bool {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if meta.kind[T]() == TypeKind.Vec {
+            if a.len() != b.len() { return false }
+            for i in 0..a.len() {
+                if !derive_eq(a[i], b[i]) { return false }
+            }
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return compare_bytes(a.as_slice(), b.as_slice()) == Ordering.Equal
+        } else comptime if k.is_optional {
+            if let Some(x) = a {
+                if let Some(y) = b { return derive_eq(x, y) }
+                return false
+            }
+            return b.is_none()
+        } else comptime if k.is_result {
+            match a {
+                Ok(x) => { match b {
+                    Ok(y) => { return derive_eq(x, y) },
+                    Err(e) => { return false },
+                } },
+                Err(x) => { match b {
+                    Ok(y) => { return false },
+                    Err(e) => { return derive_eq(x, e) },
+                } },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant_pair(a, b, |v, left, right| {
+                let mut same = true
+                comptime for p in left {
+                    same = same && derive_eq[p.Type](p.value, meta.payload_get(right, p))
+                }
+                same
+            }, |x, y| false)
+        } else comptime if k.is_struct {
+            comptime for f in meta.fields[T]() {
+                if !derive_eq[f.Type](meta.field_get(a, f), meta.field_get(b, f)) { return false }
+            }
+        } else {
+            return a == b
+        }
+    }
+    return true
+}
+
+@comptime_derive
+pub fn derive_ord[T](a: T, b: T) -> Ordering {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return derive_ord[u32](builtin.bitcast[u32](a), builtin.bitcast[u32](b))
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            for i in 0..a.len() {
+                if i == b.len() { return Ordering.Greater }
+                let order = derive_ord(a[i], b[i])
+                if order != Ordering.Equal { return order }
+            }
+            return ordering_from_i64(a.len(), b.len())
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return compare_bytes(a.as_slice(), b.as_slice())
+        } else comptime if k.is_string {
+            return compare_bytes(a.as_bytes(), b.as_bytes())
+        } else comptime if k.is_optional {
+            if let Some(x) = a {
+                if let Some(y) = b { return derive_ord(x, y) }
+                return Ordering.Greater
+            }
+            if b.is_some() { return Ordering.Less }
+        } else comptime if k.is_result {
+            match a {
+                Ok(x) => { match b {
+                    Ok(y) => { return derive_ord(x, y) },
+                    Err(e) => { return Ordering.Less },
+                } },
+                Err(x) => { match b {
+                    Ok(y) => { return Ordering.Greater },
+                    Err(e) => { return derive_ord(x, e) },
+                } },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant_pair(a, b, |v, left, right| {
+                let mut order = Ordering.Equal
+                comptime for p in left {
+                    if order == Ordering.Equal {
+                        order = derive_ord[p.Type](p.value, meta.payload_get(right, p))
+                    }
+                }
+                order
+            }, |x, y| ordering_from_i64(x.index, y.index))
+        } else comptime if k.is_struct {
+            comptime for f in meta.fields[T]() {
+                let order = derive_ord[f.Type](meta.field_get(a, f), meta.field_get(b, f))
+                if order != Ordering.Equal { return order }
+            }
+        } else comptime if k.is_bool {
+            if a != b { return if a { Ordering.Greater } else { Ordering.Less } }
+        } else {
+            if a < b { return Ordering.Less }
+            if a > b { return Ordering.Greater }
+        }
+    }
+    return Ordering.Equal
+}
+
+fn mix_byte(state: u64, byte: u8) -> u64 {
+    return (state ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
+}
+
+fn mix_word(mut state: u64, mut word: u64) -> u64 {
+    for i in 0..8 {
+        state = mix_byte(state, builtin.to[u8](word & 255))
+        word = word >> 8
+    }
+    return state
+}
+
+fn mix_bytes(mut state: u64, data: []u8) -> u64 {
+    for i in 0..data.len() { state = mix_byte(state, data[i]) }
+    return state
+}
+
+// Feed nested members into one FNV-1a stream. Lengths delimit variable-size values.
+fn hash_into[T](mut state: u64, val: T) -> u64 {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return hash_into[u32](state, builtin.bitcast[u32](val))
+        } else comptime if k.is_string {
+            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_bytes())
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return mix_bytes(mix_word(state, builtin.to[u64](val.len())), val.as_slice())
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            state = mix_word(state, builtin.to[u64](val.len()))
+            for i in 0..val.len() { state = hash_into(state, val.index_get(i)) }
+        } else comptime if k.is_optional {
+            if let Some(x) = val { return hash_into(mix_byte(state, 1), x) }
+            return mix_byte(state, 0)
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return hash_into(mix_byte(state, 0), x) },
+                Err(e) => { return hash_into(mix_byte(state, 1), e) },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut acc = mix_word(state, builtin.to[u64](v.index))
+                comptime for p in payloads { acc = hash_into[p.Type](acc, p.value) }
+                acc
+            })
+        } else comptime if k.is_struct {
+            comptime for f in meta.fields[T]() {
+                state = hash_into[f.Type](state, meta.field_get(val, f))
+            }
+        } else comptime if k.is_bool {
+            if val { return mix_byte(state, 1) }
+            return mix_byte(state, 0)
+        } else comptime if k.type_name == "i128" || k.type_name == "u128" {
+            let low = builtin.to[u64](val)
+            return mix_word(mix_word(state, low), builtin.to[u64](val >> 64))
+        } else comptime if k.is_float {
+            if val == 0.0 { return mix_word(state, 0) }
+            return mix_word(state, builtin.bitcast[u64](builtin.to[f64](val)))
+        } else {
+            return mix_word(state, builtin.to[u64](val))
+        }
+    }
+    return state
+}
+
+@comptime_derive
+pub fn derive_hash[T](val: T) -> u64 {
+    return hash_into[T](14695981039346656037, val)
+}
+
+@comptime_derive
+pub fn derive_clone[T](val: T) -> T {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if meta.kind[T]() == TypeKind.Vec {
+            let mut out = Vec[k.Element].new()
+            for i in 0..val.len() { out.push(derive_clone[k.Element](val.index_get(i))) }
+            return out
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return Bytes.from_slice(val.as_slice())
+        } else comptime if k.is_string {
+            return val + ""
+        } else comptime if k.is_optional {
+            if let Some(x) = val { return Some(derive_clone(x)) }
+            return None
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return Ok(derive_clone(x)) },
+                Err(e) => { return Err(derive_clone(e)) },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads|
+                meta.construct_variant[T](v, |p| derive_clone[p.Type](meta.payload_get(payloads, p))))
+        } else comptime if k.is_struct {
+            return meta.construct_struct[T](|f| derive_clone[f.Type](meta.field_get(val, f)))
+        } else {
+            return val
+        }
+    }
+}
+
+fn quote_string(val: String) -> String {
+    let mut json = JsonBuilder.new()
+    json.begin_array()
+    json.elem_str(val)
+    json.end_array()
+    let array = json.finish()
+    return byte_slice(array, 1, array.len() - 1)
+}
+
+// Interpolation narrows integers to 64 bits. Divide the magnitude directly
+// and avoid negating the minimum signed value.
+fn wide_text[T](val: T) -> String {
+    let mut n = val
+    let mut text = ""
+    while true {
+        let digit = builtin.to[i64](n % 10)
+        let abs_digit = if digit < 0 { -digit } else { digit }
+        text = f"{abs_digit}" + text
+        n = n / 10
+        if n == 0 { break }
+    }
+    if val < 0 { return "-" + text }
+    return text
+}
+
+fn format_value[T](val: T, debug: bool) -> String {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.is_string {
+            if debug { return quote_string(val) }
+            return val
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            let mut text = "["
+            for i in 0..val.len() {
+                if i != 0 { text = text + ", " }
+                text = text + format_value(val.index_get(i), debug)
+            }
+            return text + "]"
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            let data = val.as_slice()
+            let mut text = "["
+            for i in 0..data.len() {
+                if i != 0 { text = text + ", " }
+                text = text + f"{data[i]}"
+            }
+            return text + "]"
+        } else comptime if k.is_optional {
+            if let Some(x) = val { return "Some(" + format_value(x, debug) + ")" }
+            return "None"
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return "Ok(" + format_value(x, debug) + ")" },
+                Err(e) => { return "Err(" + format_value(e, debug) + ")" },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut text = meta.type_name[T]() + "." + v.name
+                comptime for p in payloads {
+                    comptime if p.index == 0 { text = text + "(" } else { text = text + ", " }
+                    text = text + format_value[p.Type](p.value, debug)
+                }
+                comptime if v.arity != 0 { text = text + ")" }
+                text
+            })
+        } else comptime if k.is_struct {
+            let mut text = meta.type_name[T]() + " {"
+            comptime for (i, f) in meta.fields[T]() {
+                comptime if i != 0 { text = text + "," }
+                text = text + " " + f.name + ": " + format_value[f.Type](meta.field_get(val, f), debug)
+            }
+            return text + " }"
+        } else {
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                return wide_text[T](val)
+            } else { return f"{val}" }
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_debug[T](val: T) -> String { return format_value[T](val, true) }
+
+@comptime_derive
+pub fn derive_display[T](val: T) -> String { return format_value[T](val, false) }
+
+@comptime_derive
+pub fn derive_default[T]() -> T {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return builtin.bitcast[char](builtin.to[u32](0))
+        } else comptime if k.is_string { return "" }
+        else comptime if k.is_bool { return false }
+        else comptime if k.is_int { return 0 }
+        else comptime if k.is_float { return 0.0 }
+        else comptime if k.is_optional { return None }
+        else comptime if meta.kind[T]() == TypeKind.Vec { return Vec[k.Element].new() }
+        else comptime if meta.kind[T]() == TypeKind.Bytes { return Bytes.new() }
+        else comptime if k.is_result {
+            let hint: Option[T] = None
+            return default_result(hint)
+        } else comptime if k.is_enum {
+            return meta.construct_variant[T](0, |p| derive_default[p.Type]())
+        } else comptime if k.is_struct {
+            let mut out = meta.builder[T]()
+            comptime for f in meta.fields[T]() {
+                comptime if f.has_default {
+                    out.set(f, f.default_value)
+                } else {
+                    out.set(f, derive_default[f.Type]())
+                }
+            }
+            return out.finish()
+        } else {
+            return T.default()
+        }
+    }
+}
+
+// JSON records use the directional shape so rename and skip rules can differ
+// between writing and reading. Flattened members share the parent's object.
+fn write_fields[T](val: T, mut out: JsonBuilder) {
+    comptime for f in meta.serialize_shape[T]() {
+        comptime if !f.skipped {
+            let mut emit = true
+            comptime if f.omit_none && f.is_optional {
+                emit = meta.field_get(val, f).is_some()
+            }
+            if emit {
+                comptime if f.sensitive {
+                    out.field_raw(f.wire_name, "\"[REDACTED]\"")
+                } else comptime if f.flatten {
+                    write_fields[f.Type](meta.field_get(val, f), mut out)
+                } else {
+                    out.field_raw(f.wire_name, derive_encode_json[f.Type](meta.field_get(val, f)))
+                }
+            }
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_encode_json[T](val: T) -> String {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return derive_encode_json[u32](builtin.bitcast[u32](val))
+        } else comptime if k.is_string { return quote_string(val) }
+        else comptime if k.is_optional {
+            if let Some(x) = val { return derive_encode_json(x) }
+            return "null"
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            let mut out = JsonBuilder.new()
+            out.begin_array()
+            for i in 0..val.len() { out.elem_raw(derive_encode_json(val.index_get(i))) }
+            out.end_array()
+            return out.finish()
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return format_value(val, false)
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { return "{\"Ok\":" + derive_encode_json(x) + "}" },
+                Err(e) => { return "{\"Err\":" + derive_encode_json(e) + "}" },
+            }
+        } else comptime if k.is_enum {
+            return meta.match_variant(val, |v, payloads| {
+                let mut text = quote_string(v.wire_name)
+                comptime if v.arity != 0 {
+                    text = "{" + text + ":["
+                    comptime for p in payloads {
+                        comptime if p.index != 0 { text = text + "," }
+                        text = text + derive_encode_json[p.Type](p.value)
+                    }
+                    text = text + "]}"
+                }
+                text
+            })
+        } else comptime if k.is_struct {
+            let mut out = JsonBuilder.new()
+            out.begin_object()
+            write_fields[T](val, mut out)
+            out.end_object()
+            return out.finish()
+        } else {
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                return wide_text[T](val)
+            } else { return f"{val}" }
+        }
+    }
+}
+
+// Additional JSON options not exposed by the directional descriptors.
+@annotation(targets: [.field])
+struct json { alias: String = "", default: bool = false }
+
+struct Member { key: String, raw: String }
+
+fn read_members(raw: String) -> Result[Vec[Member], String] {
+    let cur = JsonCursor.new(raw)
+    cur.expect_object_start() catch { return Err("expected object") }
+    let mut fields = Vec[Member].new()
+    while true {
+        let key = cur.next_object_field() catch { return Err("invalid object key") }
+        let Some(name) = key else { break }
+        let value = cur.read_raw_value() catch { return Err("invalid field " + name) }
+        fields.push(Member { key: name, raw: value })
+    }
+    cur.expect_eof() catch { return Err("trailing object data") }
+    return Ok(move fields)
+}
+
+fn alias_matches(aliases: String, key: String) -> bool {
+    if aliases == "[]" { return false }
+    let cur = JsonCursor.new(aliases)
+    cur.expect_array_start() catch { return false }
+    while cur.next_array_elem() catch { return false } {
+        let name = cur.read_string() catch { return false }
+        if name == key { return true }
+    }
+    return false
+}
+
+fn read_record[T](fields: Vec[Member]) -> Result[T, String] {
+    let mut out = meta.builder[T]()
+    comptime for f in meta.deserialize_shape[T]() {
+        comptime if f.flatten && !f.skipped {
+            out.set(f, read_record[f.Type](fields)?)
+        } else {
+            let policy = f.attr[json]() ?? json { alias: "", default: false }
+            let mut value: Option[String] = None
+            comptime if !f.skipped {
+                for i in 0..fields.len() {
+                    let item = fields.index_get(i)
+                    if item.key == f.wire_name || (policy.alias != "" && item.key == policy.alias) || alias_matches(f.aliases_json, item.key) {
+                        if value.is_some() { return Err("duplicate field " + f.wire_name) }
+                        value = Some(item.raw)
+                    }
+                }
+            }
+            if let Some(text) = value {
+                comptime if f.custom_decoder {
+                    out.set(f, f.decode(text)?)
+                } else {
+                    out.set(f, derive_decode_json[f.Type](text)?)
+                }
+            } else {
+                comptime if f.has_default { out.set(f, f.default_value) }
+                else comptime if f.skipped || !f.required { out.set(f, derive_default[f.Type]()) }
+                else {
+                    if !policy.default { return Err("missing field " + f.wire_name) }
+                    out.set(f, derive_default[f.Type]())
+                }
+            }
+        }
+    }
+    return Ok(out.finish())
+}
+
+fn read_wide[T](raw: String, signed: bool) -> Result[T, String] {
+    let data = raw.as_bytes()
+    if data.len() == 0 { return Err("empty integer") }
+    let negative = data[0] == 45
+    if negative && !signed { return Err("negative unsigned integer") }
+    let start: i64 = if negative { 1 } else { 0 }
+    if start == data.len() { return Err("missing digits") }
+    let mut limit: u128 = 340282366920938463463374607431768211455
+    if signed {
+        limit = limit >> 1
+        if negative { limit += 1 }
+    }
+    let mut n: u128 = 0
+    for i in start..data.len() {
+        if data[i] < 48 || data[i] > 57 { return Err("expected integer") }
+        let digit = builtin.to[u128](data[i] - 48)
+        if n > (limit - digit) / 10 { return Err("integer out of range") }
+        n = n * 10 + digit
+    }
+    if negative && n != 0 { return Ok(builtin.to[T](-builtin.to[i128](n - 1) - 1)) }
+    return Ok(builtin.to[T](n))
+}
+
+fn read_json[T](cur: JsonCursor) -> Result[T, String] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return scalar_char(read_json[u32](cur)?)
+        } else comptime if k.is_string {
+            return Ok(cur.read_string() catch { return Err("expected string") })
+        } else comptime if k.is_bool {
+            return Ok(cur.read_bool() catch { return Err("expected bool") })
+        } else comptime if k.is_float {
+            let number = cur.read_f64() catch { return Err("expected float") }
+            return Ok(builtin.to[T](number))
+        } else comptime if k.is_int {
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                let raw = cur.read_raw_value() catch { return Err("expected integer") }
+                return read_wide[T](raw, k.type_name == "i128")
+            } else comptime if k.type_name == "u64" || k.type_name == "usize" {
+                let number = cur.read_u64() catch { return Err("expected unsigned integer") }
+                return Ok(builtin.to[T](number))
+            } else {
+                let number = cur.read_i64() catch { return Err("expected integer") }
+                let n = builtin.to[T](number)
+                if builtin.to[i64](n) != number { return Err("integer out of range") }
+                return Ok(n)
+            }
+        } else comptime if k.is_result {
+            let hint: Option[T] = None
+            let raw = cur.read_raw_value() catch { return Err("expected result") }
+            return read_result(hint, raw)
+        } else comptime if k.is_enum {
+            let raw = cur.read_raw_value() catch { return Err("expected variant") }
+            return read_variant[T](raw)
+        } else comptime if k.is_optional {
+            if cur.is_null() {
+                cur.read_null() catch { return Err("invalid null") }
+                return Ok(None)
+            }
+            return Ok(Some(read_json[k.Element](cur)?))
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            cur.expect_array_start() catch { return Err("expected array") }
+            let mut values = Vec[k.Element].new()
+            while cur.next_array_elem() catch { return Err("invalid array") } {
+                let item = read_json[k.Element](cur)?
+                values.push(move item)
+            }
+            return Ok(move values)
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            let data = read_json[Vec[u8]](cur)?
+            return Ok(Bytes.from_slice(data.as_slice()))
+        } else {
+            let raw = cur.read_raw_value() catch { return Err("expected record") }
+            let fields = read_members(raw)?
+            return read_record[T](fields)
+        }
+    }
+}
+
+@comptime_derive
+pub fn derive_decode_json[T](raw: String) -> Result[T, String] {
+    let cur = JsonCursor.new(raw)
+    let value = read_json[T](cur)?
+    cur.expect_eof() catch { return Err("trailing JSON data") }
+    return Ok(move value)
+}
+
+// Records are a sequence of (tag, length, payload) frames. Tags and lengths
+// are little-endian 64-bit words. Unknown tags can be skipped without decoding.
+@annotation(targets: [.field, .variant, .struct, .enum])
+pub struct codec { tag: Option[i64] = None, skip: bool = false }
+
+const NO_CODEC: codec = codec { tag: None, skip: false }
+
+// Reflection folds comparisons but not index + 1. For an explicit tag n
+// and an implicit field i < n, the tags differ iff some index lies strictly
+// between i and n (when n <= field_count). Builder completion checks that
+// such an index exists during specialization.
+struct FieldTagCheck { pub distinct_codec_field_tag: bool }
+struct VariantTagCheck { pub distinct_codec_variant_tag: bool }
+
+fn check_field_tags[T]() {
+    comptime for a in meta.fields[T]() {
+        comptime if !(a.attr[codec]() ?? NO_CODEC).skip && (a.attr[codec]() ?? NO_CODEC).tag != None {
+            comptime for b in meta.fields[T]() {
+                comptime if a.index != b.index && !(b.attr[codec]() ?? NO_CODEC).skip {
+                    let mut check = meta.builder[FieldTagCheck]()
+                    comptime for proof in meta.fields[FieldTagCheck]() {
+                        comptime if (b.attr[codec]() ?? NO_CODEC).tag != None {
+                            comptime if ((a.attr[codec]() ?? NO_CODEC).tag ?? 0) > ((b.attr[codec]() ?? NO_CODEC).tag ?? 0) ||
+                                ((b.attr[codec]() ?? NO_CODEC).tag ?? 0) > ((a.attr[codec]() ?? NO_CODEC).tag ?? 0) {
+                                check.set(proof, true)
+                            }
+                        } else comptime if !(((a.attr[codec]() ?? NO_CODEC).tag ?? 0) > b.index) ||
+                            ((a.attr[codec]() ?? NO_CODEC).tag ?? 0) > meta.field_count[T]() {
+                            check.set(proof, true)
+                        } else {
+                            comptime for c in meta.fields[T]() {
+                                comptime if c.index > b.index && ((a.attr[codec]() ?? NO_CODEC).tag ?? 0) > c.index {
+                                    check.set(proof, true)
+                                }
+                            }
+                        }
+                    }
+                    let _ = check.finish()
+                }
+            }
+        }
+    }
+}
+
+fn check_variant_tags[T]() {
+    // Binary codecs include skipped variants. Distinct indices only collide when overridden.
+    comptime for a in meta.variants[T]() {
+        comptime if (a.attr[codec]() ?? NO_CODEC).tag != None {
+            comptime for b in meta.variants[T]() {
+                comptime if a.index != b.index {
+                    let mut check = meta.builder[VariantTagCheck]()
+                    comptime for proof in meta.fields[VariantTagCheck]() {
+                        comptime if ((a.attr[codec]() ?? NO_CODEC).tag ?? a.index) > ((b.attr[codec]() ?? NO_CODEC).tag ?? b.index) ||
+                            ((b.attr[codec]() ?? NO_CODEC).tag ?? b.index) > ((a.attr[codec]() ?? NO_CODEC).tag ?? a.index) {
+                            check.set(proof, true)
+                        }
+                    }
+                    let _ = check.finish()
+                }
+            }
+        }
+    }
+}
+
+fn put_word(mut out: Vec[u8], mut n: u64) {
+    for i in 0..8 {
+        out.push(builtin.to[u8](n & 255))
+        n = n >> 8
+    }
+}
+
+fn put_data(mut out: Vec[u8], data: []u8) {
+    for i in 0..data.len() { out.push(data[i]) }
+}
+
+fn put_frame[T](mut out: Vec[u8], val: T) {
+    let payload = derive_encode_bytes[T](val)
+    put_word(mut out, builtin.to[u64](payload.len()))
+    put_data(mut out, payload.as_slice())
+}
+
+@comptime_derive
+pub fn derive_encode_bytes[T](val: T) -> Vec[u8] {
+    let mut out = Vec[u8].new()
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return derive_encode_bytes[u32](builtin.bitcast[u32](val))
+        } else comptime if k.is_string { put_data(mut out, val.as_bytes()) }
+        else comptime if meta.kind[T]() == TypeKind.Bytes { put_data(mut out, val.as_slice()) }
+        else comptime if meta.kind[T]() == TypeKind.Vec {
+            for i in 0..val.len() { put_frame(mut out, val.index_get(i)) }
+        } else comptime if k.is_optional {
+            if let Some(x) = val {
+                out.push(1)
+                put_frame(mut out, x)
+            } else { out.push(0) }
+        } else comptime if k.is_result {
+            match val {
+                Ok(x) => { out.push(0); put_frame(mut out, x) },
+                Err(e) => { out.push(1); put_frame(mut out, e) },
+            }
+        } else comptime if k.is_enum {
+            check_variant_tags[T]()
+            return meta.match_variant(val, |v, payloads| {
+                let mut bytes = Vec[u8].new()
+                let rule = v.attr[codec]() ?? NO_CODEC
+                put_word(mut bytes, builtin.to[u64](rule.tag ?? v.index))
+                comptime for p in payloads { put_frame[p.Type](mut bytes, p.value) }
+                bytes
+            })
+        } else comptime if k.is_struct {
+            check_field_tags[T]()
+            let policy = meta.attr[T, codec]() ?? NO_CODEC
+            if let Some(prefix) = policy.tag { put_word(mut out, builtin.to[u64](prefix)) }
+            comptime for f in meta.fields[T]() {
+                let rule = f.attr[codec]() ?? NO_CODEC
+                if !rule.skip {
+                    let tag = rule.tag ?? (f.index + 1)
+                    put_word(mut out, builtin.to[u64](tag))
+                    put_frame[f.Type](mut out, meta.field_get(val, f))
+                }
+            }
+        } else comptime if k.is_bool {
+            if val { out.push(1) } else { out.push(0) }
+        } else comptime if k.is_float {
+            put_word(mut out, builtin.bitcast[u64](builtin.to[f64](val)))
+        } else {
+            put_word(mut out, builtin.to[u64](val))
+            comptime if k.type_name == "u128" || k.type_name == "i128" {
+                put_word(mut out, builtin.to[u64](val >> 64))
+            }
+        }
+    }
+    return out
+}
+
+fn get_word(raw: []u8, pos: i64) -> Result[u64, String] {
+    if pos < 0 || raw.len() - pos < 8 { return Err("truncated word") }
+    let mut n: u64 = 0
+    for i in 0..8 { n = (n << 8) | builtin.to[u64](raw[pos + 7 - i]) }
+    return Ok(n)
+}
+
+fn frame_end(raw: []u8, pos: i64) -> Result[i64, String] {
+    let size = get_word(raw, pos)?
+    if size > builtin.to[u64](raw.len() - pos - 8) { return Err("truncated payload") }
+    return Ok(pos + 8 + builtin.to[i64](size))
+}
+
+fn decode_record[T](raw: []u8) -> Result[T, String] {
+    check_field_tags[T]()
+    let policy = meta.attr[T, codec]() ?? NO_CODEC
+    let mut start: i64 = 0
+    if let Some(prefix) = policy.tag {
+        if get_word(raw, 0)? != builtin.to[u64](prefix) { return Err("wrong record tag") }
+        start = 8
+    }
+    // Nonempty records validate every frame during the field scans below.
+    comptime if meta.field_count[T]() == 0 {
+        let mut pos = start
+        while pos < raw.len() {
+            let _ = get_word(raw, pos)?
+            pos = frame_end(raw, pos + 8)?
+        }
+    }
+    let mut out = meta.builder[T]()
+    comptime for f in meta.fields[T]() {
+        let rule = f.attr[codec]() ?? NO_CODEC
+        let tag = rule.tag ?? (f.index + 1)
+        let mut pos = start
+        let mut found: i64 = -1
+        while pos < raw.len() {
+            let key = get_word(raw, pos)?
+            pos += 8
+            if !rule.skip && key == builtin.to[u64](tag) {
+                if found >= 0 { return Err("duplicate field " + f.name) }
+                found = pos
+            }
+            pos = frame_end(raw, pos)?
+        }
+        if found >= 0 {
+            let end = frame_end(raw, found)?
+            out.set(f, derive_decode_bytes[f.Type](raw[found + 8..end])?)
+        } else {
+            comptime if f.has_default { out.set(f, f.default_value) }
+            else {
+                if !rule.skip && f.required { return Err("missing field " + f.name) }
+                out.set(f, derive_default[f.Type]())
+            }
+        }
+    }
+    return Ok(out.finish())
+}
+
+@comptime_derive
+pub fn derive_decode_bytes[T](raw: []u8) -> Result[T, String] {
+    comptime for k in meta.fields[TypeOf[T]]() {
+        comptime if k.type_name == "char" {
+            return scalar_char(derive_decode_bytes[u32](raw)?)
+        } else comptime if k.is_string {
+            let data = Bytes.from_slice(raw)
+            return Ok(data.to_string() catch { return Err("invalid UTF-8") })
+        } else comptime if meta.kind[T]() == TypeKind.Bytes {
+            return Ok(Bytes.from_slice(raw))
+        } else comptime if meta.kind[T]() == TypeKind.Vec {
+            let mut items = Vec[k.Element].new()
+            let mut pos: i64 = 0
+            while pos < raw.len() {
+                let end = frame_end(raw, pos)?
+                let item = derive_decode_bytes[k.Element](raw[pos + 8..end])?
+                items.push(move item)
+                pos = end
+            }
+            return Ok(move items)
+        } else comptime if k.is_optional {
+            if raw.len() == 1 && raw[0] == 0 { return Ok(None) }
+            if raw.len() < 9 || raw[0] != 1 { return Err("invalid option") }
+            let end = frame_end(raw, 1)?
+            if end != raw.len() { return Err("trailing option data") }
+            return Ok(Some(derive_decode_bytes[k.Element](raw[9..end])?))
+        } else comptime if k.is_result {
+            let hint: Option[T] = None
+            return decode_result(hint, raw)
+        } else comptime if k.is_enum {
+            check_variant_tags[T]()
+            let tag = get_word(raw, 0)?
+            comptime for v in meta.variants[T]() {
+                let rule = v.attr[codec]() ?? NO_CODEC
+                if tag == builtin.to[u64](rule.tag ?? v.index) {
+                    let mut pos: i64 = 8
+                    let value = meta.construct_variant[T](v, |p| {
+                        let end = frame_end(raw, pos)?
+                        let item = derive_decode_bytes[p.Type](raw[pos + 8..end])?
+                        pos = end
+                        item
+                    })
+                    if pos != raw.len() { return Err("trailing variant data") }
+                    return Ok(value)
+                }
+            }
+            return Err("unknown variant tag")
+        } else comptime if k.is_struct { return decode_record[T](raw) }
+        else comptime if k.is_bool {
+            if raw.len() != 1 || raw[0] > 1 { return Err("invalid bool") }
+            return Ok(raw[0] == 1)
+        } else comptime if k.type_name == "u128" || k.type_name == "i128" {
+            if raw.len() != 16 { return Err("invalid wide integer") }
+            let lo = builtin.to[u128](get_word(raw, 0)?)
+            let hi = builtin.to[u128](get_word(raw, 8)?)
+            return Ok(builtin.to[T]((hi << 64) | lo))
+        } else {
+            if raw.len() != 8 { return Err("invalid scalar") }
+            let n = get_word(raw, 0)?
+            comptime if k.is_float { return Ok(builtin.to[T](builtin.bitcast[f64](n))) }
+            else {
+                let value = builtin.to[T](n)
+                if builtin.to[u64](value) != n { return Err("integer out of range") }
+                return Ok(value)
+            }
+        }
+    }
+}
+
+// Unit variants are JSON strings. Other variants use a single key and
+// an array so even a single array-valued payload has unambiguous arity.
+fn read_variant[T](raw: String) -> Result[T, String] {
+    let cur = JsonCursor.new(raw)
+    let unit = cur.peek_byte() == 34
+    let mut name = ""
+    let mut data = "[]"
+    if unit {
+        name = cur.read_string() catch { return Err("invalid variant") }
+    } else {
+        let members = read_members(raw)?
+        if members.len() != 1 { return Err("expected one variant") }
+        name = members.index_get(0).key
+        data = members.index_get(0).raw
+    }
+    comptime for v in meta.variants[T]() {
+        if name == v.wire_name || alias_matches(v.aliases_json, name) {
+            if unit != (v.arity == 0) { return Err("wrong variant shape") }
+            let items = JsonCursor.new(data)
+            items.expect_array_start() catch { return Err("expected payload array") }
+            let value = meta.construct_variant[T](v, |p| read_payload[p.Type](items)?)
+            if items.next_array_elem() catch { return Err("invalid payload") } {
+                return Err("extra payload")
+            }
+            return Ok(value)
+        }
+    }
+    return Err("unknown variant " + name)
+}
+
+fn read_payload[T](items: JsonCursor) -> Result[T, String] {
+    let more = items.next_array_elem() catch { return Err("invalid payload") }
+    if !more { return Err("missing payload") }
+    return read_json[T](items)
+}
+
+// The absent witness lets inference recover both parameters of Result
+// without constructing a value of either payload type.
+fn default_result[A, E](hint: Option[Result[A, E]]) -> Result[A, E] {
+    return Ok(derive_default[A]())
+}
+
+fn read_result[A, E](hint: Option[Result[A, E]], raw: String) -> Result[Result[A, E], String] {
+    let fields = read_members(raw)?
+    if fields.len() != 1 { return Err("expected one result branch") }
+    let item = fields.index_get(0)
+    if item.key == "Ok" { return Ok(Ok(derive_decode_json[A](item.raw)?)) }
+    if item.key == "Err" { return Ok(Err(derive_decode_json[E](item.raw)?)) }
+    return Err("unknown result branch")
+}
+
+fn decode_result[A, E](hint: Option[Result[A, E]], raw: []u8) -> Result[Result[A, E], String] {
+    let end = frame_end(raw, 1)?
+    if end != raw.len() { return Err("trailing result data") }
+    if raw[0] == 0 { return Ok(Ok(derive_decode_bytes[A](raw[9..end])?)) }
+    if raw[0] == 1 { return Ok(Err(derive_decode_bytes[E](raw[9..end])?)) }
+    return Err("unknown result tag")
+}
+
+// Encode characters as Unicode scalar numbers, excluding surrogate code points.
+fn scalar_char(n: u32) -> Result[char, String] {
+    if n > 1114111 || (n >= 55296 && n <= 57343) { return Err("invalid Unicode scalar") }
+    return Ok(builtin.bitcast[char](n))
+}

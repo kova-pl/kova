@@ -7,7 +7,7 @@ class, decomposition, and composition data is generated from the pinned
 
 ## Import
 
-```keel
+```kova
 import std.unicode.text
 ```
 
@@ -16,7 +16,7 @@ generated tables, segmenter, and normalizer.
 
 ## Grapheme clusters
 
-```keel
+```kova
 let acute = encode_scalar_utf8(769) orelse { return 0 }
 let mut cursor = graphemes("a" ++ acute ++ "b") catch |_| { return 1 }
 let first = cursor.next() orelse { return 2 }
@@ -48,7 +48,7 @@ returns `UnicodeTextError.InvalidUtf8` from the constructor or terminal.
 
 ## Bounded NFC
 
-```keel
+```kova
 let limits = stream_safe_nfc_limits(64 * 1024, 64 * 1024)
 let acute = encode_scalar_utf8(769) orelse ""
 let normalized = nfc("e" ++ acute, limits) catch |error| {

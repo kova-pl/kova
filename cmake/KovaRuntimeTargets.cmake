@@ -94,7 +94,7 @@ function(keel_compile_wasm_objects result triple directory)
 endfunction()
 
 function(keel_add_wasm_archive name)
-    set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkeel_rt_${name}.a")
+    set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_${name}.a")
     # Recreate the archive so members removed from a pack cannot linger.
     add_custom_command(OUTPUT "${archive}"
         COMMAND "${CMAKE_COMMAND}" -E rm -f "${archive}"
@@ -246,6 +246,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         keel_add_wasm_archive("trace_${arch}" ${trace})
     endforeach()
 endif()
+# Out-of-tree compilers also need the loader when invoked outside the source tree.
+foreach(loader IN ITEMS keel-loader.mjs keel-wasm-host.mjs)
+    configure_file("runtime/wasm/loader/${loader}" "runtime/wasm/loader/${loader}" COPYONLY)
+endforeach()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
 
 if(KEEL_PREBUILT_RUNTIME_DIR)

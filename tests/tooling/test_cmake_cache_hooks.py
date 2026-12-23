@@ -749,12 +749,24 @@ int main(int argc, char **argv) {
         self.command("cmake", "--build", build)
         return build / ("compiler.exe" if os.name == "nt" else "compiler")
 
+    def test_cached_wasm_archives(self):
+        cache = self.work / "cache"
+        cache.mkdir()
+        packs = ("kova_rt_wasip2", "kova_rt_micro_wasm32", "kova_rt_math_wasm64_pic")
+        for archive in (*RUNTIME_ARCHIVES, *packs):
+            (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
+        build = self.work / "build"
+        self.configure(build, f"-DKEEL_PREBUILT_RUNTIME_DIR={cache}")
+        self.command("cmake", "--build", build, "--target", "keel_rt_wasm")
+        for archive in packs:
+            self.assertEqual((build / f"lib{archive}.a").read_bytes(), b"!<arch>\n")
+
     def test_publish_with_cached_runtime_compiler_and_bridge(self):
         cache = self.work / "cache"
         cache.mkdir()
         suffix = ".exe" if os.name == "nt" else ""
         compiler = self.fake_compiler(cache)
-        for archive in (*RUNTIME_ARCHIVES, "keel_llvm_bridge", "keel_rt_wasip2"):
+        for archive in (*RUNTIME_ARCHIVES, "keel_llvm_bridge", "kova_rt_wasip2"):
             (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         launchers = self.work / "launchers"
         launchers.mkdir()
@@ -805,7 +817,7 @@ int main(int argc, char **argv) {
         for archive in RUNTIME_ARCHIVES:
             candidates = (build / f"lib{archive}.a", build / f"{archive}.lib")
             self.assertTrue(any(path.is_file() for path in candidates), f"{archive} was not copied")
-        self.assertEqual((build / "libkeel_rt_wasip2.a").read_bytes(), b"!<arch>\n")
+        self.assertEqual((build / "libkova_rt_wasip2.a").read_bytes(), b"!<arch>\n")
         self.assertTrue((build / "libkova_rt_core.a").read_bytes().startswith(b"!<arch>\n"))
         self.assertNotIn("$<", (build / "keel_backend_libs.rsp").read_text(encoding="utf-8"))
 
