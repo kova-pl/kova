@@ -1,0 +1,242 @@
+package stage1.pir.multiversion
+
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CbpirFuncDecl, CbpirGlobal, CbpirBlock, CbpirInst, CbpirType,
+    CBPIR_NONE, CBPIR_GLOBAL_MV_CACHE, CBPIR_CONST_INT,
+    CBPIR_FN_MULTIVERSION, CBPIR_FN_MV_TARGET_MASK, CBPIR_FN_MV_X86_V2,
+    CBPIR_FN_MV_X86_V3, CBPIR_FN_MV_X86_V4, CBPIR_FN_MV_ARM64_NEON,
+    CBPIR_FN_MV_ARM64_DOTPROD, CBPIR_FN_MV_ARM64_CRC32, CBPIR_FN_MV_ARM64_SVE,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_NO_SUSPEND, CBPIR_FN_NOINLINE,
+    CBPIR_FN_WEAK_ODR, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_ALWAYSINLINE,
+    CBPIR_FN_INLINEHINT, CBPIR_TY_PTR_MUT, CBPIR_TY_VOID, CBPIR_TY_BOOL, CBPIR_TY_U64,
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BRANCH,
+    CBPIR_OP_CONST, CBPIR_OP_EQ, CBPIR_OP_NE, CBPIR_OP_BIT_AND, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_CAST, CBPIR_OP_JUMP, CBPIR_OP_PHI, CBPIR_OP_INVOKE,
+    CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_ORD_ACQUIRE, CBPIR_ORD_RELEASE, cbpir_pack_atomic_ord,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn mv_id(n: i64) -> u32 { return builtin.truncate[u32](builtin.bitcast[u64](n)) }
+fn mv_idx(n: u32) -> i64 { return builtin.to[i64](n) }
+
+fn mv_type(pool: CbpirInternPool, kind: u8, first: u32) -> Result[u32, String] {
+    for i in 0..pool.types.len() {
+        let t = pool.types.index_get(i)
+        if t.kind == kind && (first == CBPIR_NONE || t.first == first) { return Ok(mv_id(i)) }
+    }
+    return pool.reserve_type("", CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: first, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })
+}
+
+fn mv_probe(pool: CbpirInternPool, word: u32) -> Result[u32, String] {
+    let sym = pool.intern_sym("kova_cpu_features_mask")?
+    for i in 0..pool.funcs.len() {
+        let f = pool.funcs.index_get(i)
+        if f.link_sym == sym || (f.link_sym == CBPIR_NONE && f.name_sym == sym) { return Ok(mv_id(i)) }
+    }
+    let id = mv_id(pool.funcs.len())
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: word,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+    return Ok(id)
+}
+
+fn mv_clone(pool: CbpirInternPool, orig: CbpirFuncDecl, name: String, target: u32) -> Result[u32, String] {
+    let mut f = orig
+    f.name_sym = pool.intern_sym(name)?
+    f.link_sym = f.name_sym
+    f.export_sym = CBPIR_NONE
+    f.flags = (orig.flags & ~(CBPIR_FN_MULTIVERSION | CBPIR_FN_MV_TARGET_MASK | CBPIR_FN_IS_PUB |
+        CBPIR_FN_PACKAGE_ABI | CBPIR_FN_ALWAYSINLINE | CBPIR_FN_INLINEHINT)) |
+        CBPIR_FN_NOINLINE | CBPIR_FN_WEAK_ODR | target
+    let mut pod = pool.pods.index_get(mv_idx(orig.pod_index))
+    pod.fn_id = mv_id(pool.funcs.len())
+    f.pod_index = mv_id(pool.pods.len())
+    // Pod-local ids survive relocation. Copy statement and cleanup slices,
+    // sharing immutable operand lists referenced by the instructions.
+    let src = pod
+    pod.blocks_start = mv_id(pool.blocks.len())
+    for i in 0..mv_idx(src.blocks_len) {
+        let mut b = pool.blocks.index_get(mv_idx(src.blocks_start) + i)
+        let old = b
+        b.insts_start = mv_id(pool.extra_u32.len())
+        for j in 0..mv_idx(old.insts_len) {
+            let _ = pool.push_extra(pool.extra_u32.index_get(mv_idx(old.insts_start) + j))?
+        }
+        b.cleanups_start = mv_id(pool.extra_u32.len())
+        for j in 0..mv_idx(old.cleanups_len) {
+            let _ = pool.push_extra(pool.extra_u32.index_get(mv_idx(old.cleanups_start) + j))?
+        }
+        pool.blocks.push(b)
+    }
+    pod.insts_start = mv_id(pool.insts.len())
+    for i in 0..mv_idx(src.insts_len) { pool.insts.push(pool.insts.index_get(mv_idx(src.insts_start) + i)) }
+    pod.spans_start = mv_id(pool.spans.len())
+    for i in 0..mv_idx(src.spans_len) { pool.spans.push(pool.spans.index_get(mv_idx(src.spans_start) + i)) }
+    pod.scopes_start = mv_id(pool.scopes.len())
+    for i in 0..mv_idx(src.scopes_len) { pool.scopes.push(pool.scopes.index_get(mv_idx(src.scopes_start) + i)) }
+    pool.pods.push(pod)
+    pool.funcs.push(f)
+    return Ok(pod.fn_id)
+}
+
+struct MvBuilder {
+    pool: CbpirInternPool,
+    start: u32,
+    unit: u32,
+    word: u32,
+    ptr: u32,
+}
+
+impl MvBuilder {
+    fn next(self) -> u32 { return mv_id(self.pool.insts.len()) - self.start }
+
+    fn emit(self, op: u16, flags: u16, ty: u32, a: u32, b: u32, c: u32) -> u32 {
+        let id = self.next()
+        self.pool.insts.push(CbpirInst {
+            opcode: op, flags: flags, result_id: if ty == self.unit { CBPIR_NONE } else { id },
+            type_id: ty, op0: a, op1: b, op2: c, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        return id
+    }
+
+    fn finish(self, first: u32) -> Result[void, String] {
+        let offset = mv_id(self.pool.extra_u32.len())
+        let end = self.next()
+        let mut i = first
+        while i < end {
+            let _ = self.pool.push_extra(i)?
+            i += 1
+        }
+        self.pool.blocks.push(CbpirBlock {
+            insts_start: offset, insts_len: end - first, tail_inst: CBPIR_NONE,
+            cleanups_start: 0, cleanups_len: 0, flags: 0,
+        })
+        return Ok(void)
+    }
+
+    fn address(self, fid: u32) -> u32 {
+        let sym = self.pool.funcs.index_get(mv_idx(fid)).link_sym
+        let addr = self.emit(CBPIR_OP_FN_ADDR, 0, self.ptr, fid, sym, 0)
+        return self.emit(CBPIR_OP_CAST, 0, self.word, addr, 0, 0)
+    }
+}
+
+struct MvTarget {
+    bit: u32,
+    mask: u64,
+    suffix: String,
+}
+
+fn mv_dispatch(pool: CbpirInternPool, fi: i64, targets: DomainVec[MvTarget]) -> Result[void, String] {
+    let mut f = pool.funcs.index_get(fi)
+    let link = pool.sym_str(if f.link_sym == CBPIR_NONE { f.name_sym } else { f.link_sym })
+    let base = mv_clone(pool, f, link + "$mv_base", f.flags & (CBPIR_FN_MV_X86_V2 | CBPIR_FN_MV_ARM64_NEON))?
+    let ids = DomainVec[u32].with_capacity(5)
+    defer ids.destroy()
+    for i in 0..targets.len() {
+        let t = targets.index_get(i)
+        if (f.flags & t.bit) != 0 { ids.push(mv_clone(pool, f, link + t.suffix, t.bit)?) }
+    }
+    let unit = mv_type(pool, CBPIR_TY_VOID, CBPIR_NONE)?
+    let word = mv_type(pool, CBPIR_TY_U64, CBPIR_NONE)?
+    let boolean = mv_type(pool, CBPIR_TY_BOOL, CBPIR_NONE)?
+    let ptr = mv_type(pool, CBPIR_TY_PTR_MUT, unit)?
+    let probe = mv_probe(pool, word)?
+    let cache = pool.intern_sym(link + "$mv_cache")?
+    pool.globals.push(CbpirGlobal {
+        kind: CBPIR_GLOBAL_MV_CACHE, flags: 0, pad: 0, name_sym: cache, target_sym: CBPIR_NONE,
+        type_id: ptr, extra_start: 0, extra_len: 0, context_id: 0,
+    })
+    let mut pod = pool.pods.index_get(mv_idx(f.pod_index))
+    pod.entry_block = 0
+    pod.blocks_start = mv_id(pool.blocks.len())
+    pod.insts_start = mv_id(pool.insts.len())
+    let b = MvBuilder { pool: pool, start: pod.insts_start, unit: unit, word: word, ptr: ptr }
+    // Entry, ordered feature tests, fallback, publish, invoke.
+    let publish = mv_id(ids.len()) + 2
+    let invoke = publish + 1
+    let width = pool.intern_sym("u64")?
+    let addr = b.emit(CBPIR_OP_ADDRESS_OF, 0, ptr, cache, 0, 0)
+    let cached = b.emit(CBPIR_OP_ATOMIC_LOAD, cbpir_pack_atomic_ord(CBPIR_ORD_ACQUIRE), word, addr, width, 0)
+    let zero = b.emit(CBPIR_OP_CONST, 0, word, pool.intern_const_scalar(0, CBPIR_CONST_INT, word)?, 0, 0)
+    let miss = b.emit(CBPIR_OP_EQ, 0, boolean, cached, zero, 0)
+    let _ = b.emit(CBPIR_OP_BRANCH, 0, unit, miss, 1, invoke)
+    b.finish(0)?
+
+    let mut start = b.next()
+    let features = b.emit(CBPIR_OP_CALL_RESOLVED, 0, word, 0, 0, probe)
+    let choices = DomainVec[u32].with_capacity(6)
+    defer choices.destroy()
+    for i in 0..targets.len() {
+        let t = targets.index_get(i)
+        if (f.flags & t.bit) == 0 { continue }
+        let mask = pool.intern_const_scalar(t.mask, CBPIR_CONST_INT, word)?
+        let bit = b.emit(CBPIR_OP_CONST, 0, word, mask, 0, 0)
+        let test = b.emit(CBPIR_OP_BIT_AND, 0, word, features, bit, 0)
+        let has = b.emit(CBPIR_OP_NE, 0, boolean, test, zero, 0)
+        choices.push(b.address(ids.index_get(choices.len())))
+        let _ = b.emit(CBPIR_OP_BRANCH, 0, unit, has, publish, mv_id(choices.len()) + 1)
+        b.finish(start)?
+        start = b.next()
+    }
+    choices.push(b.address(base))
+    let _ = b.emit(CBPIR_OP_JUMP, 0, unit, publish, 0, 0)
+    b.finish(start)?
+
+    start = b.next()
+    let incoming = mv_id(pool.extra_u32.len())
+    for i in 0..choices.len() {
+        let _ = pool.push_extra(mv_id(i) + 1)?
+        let _ = pool.push_extra(choices.index_get(i))?
+    }
+    let chosen = b.emit(CBPIR_OP_PHI, 0, word, incoming, mv_id(choices.len()) * 2, 0)
+    let _ = b.emit(CBPIR_OP_ATOMIC_STORE, cbpir_pack_atomic_ord(CBPIR_ORD_RELEASE), unit, addr, chosen, width)
+    let _ = b.emit(CBPIR_OP_JUMP, 0, unit, invoke, 0, 0)
+    b.finish(start)?
+
+    start = b.next()
+    let join = pool.push_extra(0)?
+    let _ = pool.push_extra(cached)?
+    let _ = pool.push_extra(publish)?
+    let _ = pool.push_extra(chosen)?
+    let resolved = b.emit(CBPIR_OP_PHI, 0, word, join, 4, 0)
+    let callee = b.emit(CBPIR_OP_CAST, 0, ptr, resolved, 0, 0)
+    let args = mv_id(pool.extra_u32.len())
+    for i in 0..mv_idx(f.params_len) {
+        let field = pool.fields.index_get(mv_idx(f.params_start) + i)
+        let _ = pool.push_extra(b.emit(CBPIR_OP_PARAM, 0, field.type_id, mv_id(i), 0, 0))?
+    }
+    let result = b.emit(CBPIR_OP_INVOKE, 0, f.ret_type, args, f.params_len, callee)
+    let _ = b.emit(CBPIR_OP_RETURN, 0, unit, if f.ret_type == unit { CBPIR_NONE } else { result }, 0, 0)
+    b.finish(start)?
+    pod.blocks_len = invoke + 1
+    pod.insts_len = b.next()
+    f.flags = f.flags & ~(CBPIR_FN_MULTIVERSION | CBPIR_FN_MV_TARGET_MASK)
+    let _ = pool.pods.set(mv_idx(f.pod_index), pod)
+    let _ = pool.funcs.set(fi, f)
+    return Ok(void)
+}
+
+pub fn pir_multiversion_pool(pool: CbpirInternPool) -> Result[void, String] {
+    // Priority order. Runtime masks follow rt_cpu_features.h, independent of wire flags.
+    let targets = DomainVec[MvTarget].with_capacity(5)
+    defer targets.destroy()
+    targets.push(MvTarget { bit: CBPIR_FN_MV_X86_V4, mask: 4, suffix: "$mv_x86_v4" })
+    targets.push(MvTarget { bit: CBPIR_FN_MV_X86_V3, mask: 2, suffix: "$mv_x86_v3" })
+    targets.push(MvTarget { bit: CBPIR_FN_MV_ARM64_SVE, mask: 2048, suffix: "$mv_arm64_sve" })
+    targets.push(MvTarget { bit: CBPIR_FN_MV_ARM64_DOTPROD, mask: 512, suffix: "$mv_arm64_dotprod" })
+    targets.push(MvTarget { bit: CBPIR_FN_MV_ARM64_CRC32, mask: 1024, suffix: "$mv_arm64_crc32" })
+    for i in 0..pool.funcs.len() {
+        let f = pool.funcs.index_get(i)
+        if (f.flags & CBPIR_FN_MULTIVERSION) != 0 && f.pod_index != CBPIR_NONE &&
+            (f.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN)) == 0 {
+            mv_dispatch(pool, i, targets)?
+        }
+    }
+    return Ok(void)
+}
