@@ -1,0 +1,100 @@
+//! Per-origin HTTP/1.1 keep-alive pool and failure policies.
+package std.http
+
+import std.time.{Instant, Duration}
+import std.io.{Reactor}
+import types
+
+fn pool_now_ms() -> i64 {
+    return Instant.now().as_ns() / 1000000
+}
+
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Serialize access to a breaker. Only one caller may probe after cooldown.
+pub struct CircuitBreaker {
+    pub state: CircuitState,
+    threshold: i64,
+    cooldown_ms: i64,
+    failures: i64,
+    opened_ms: i64,
+}
+
+impl CircuitBreaker {
+    pub fn new(threshold: i64, cooldown_ms: i64) -> CircuitBreaker {
+        return CircuitBreaker { state: CircuitState.Closed, threshold: threshold,
+            cooldown_ms: cooldown_ms, failures: 0, opened_ms: 0 }
+    }
+
+    pub fn allow_request(mut self) -> bool {
+        if self.state == CircuitState.Closed { return true }
+        if self.state == CircuitState.HalfOpen || pool_now_ms() - self.opened_ms < self.cooldown_ms {
+            return false
+        }
+        self.state = CircuitState.HalfOpen
+        return true
+    }
+
+    pub fn record_success(mut self) -> void {
+        self.failures = 0
+        self.state = CircuitState.Closed
+    }
+
+    pub fn record_failure(mut self) -> void {
+        self.failures += 1
+        if self.state == CircuitState.HalfOpen || self.failures >= self.threshold {
+            self.state = CircuitState.Open
+            self.opened_ms = pool_now_ms()
+        }
+    }
+}
+
+pub struct RetryPolicy {
+    pub max_retries: i64,
+    pub initial_delay_ms: i64,
+    pub max_delay_ms: i64,
+}
+
+impl RetryPolicy {
+    pub fn defaults() -> RetryPolicy {
+        return RetryPolicy { max_retries: 1, initial_delay_ms: 25, max_delay_ms: 1000 }
+    }
+
+    /// Only retry safe reads. A failed write may have reached the peer.
+    pub fn should_retry(self, method: HttpMethod, retries: i64, error: HttpErr) -> bool {
+        if retries < 0 || retries >= self.max_retries { return false }
+        if method != HttpMethod.Get && method != HttpMethod.Head { return false }
+        return match error {
+            HttpErr.Network(_) => true,
+            HttpErr.Timeout => true,
+            HttpErr.Incomplete => true,
+            _ => false,
+        }
+    }
+
+    pub fn delay_ms(self, retries: i64) -> i64 {
+        let mut delay = self.initial_delay_ms
+        if delay <= 0 || self.max_delay_ms <= 0 { return 0 }
+        let mut i = 0
+        while i < retries && delay < self.max_delay_ms {
+            if delay > self.max_delay_ms / 2 { return self.max_delay_ms }
+            delay *= 2
+            i += 1
+        }
+        return if delay > self.max_delay_ms { self.max_delay_ms } else { delay }
+    }
+
+    fn pause(self, retries: i64) -> Result[void, HttpErr] {
+        let delay = self.delay_ms(retries)
+        if delay > 0 {
+            let reactor = Reactor.new()
+            defer reactor.destroy()
+            reactor.sleep(Duration.from_millis(delay)) catch { return Err(HttpErr.Canceled) }
+        }
+        return Ok(void)
+    }
+}

@@ -4,6 +4,7 @@ import std.bytes.{Bytes}
 import std.http.h2.{H2Header, H2ClientConn, H2ServerConn, H2Transport, h2_alpn, backend_name, encode_h2_header_block, decode_h2_header_block}
 import std.http.h2_sansio.{H2Config, H2Err, H2EventKind}
 import std.net.{TcpListener, TcpStream}
+import std.http.{CircuitBreaker, CircuitState, RetryPolicy, HttpMethod, HttpErr}
 
 fn exercise_h2() -> Result[void, H2Err] {
     let request = [
@@ -120,4 +121,26 @@ fn drive_loopback() -> Result[void, H2Err] {
 @test("h2c prior knowledge over loopback")
 fn h2c() -> void {
     if backend_name() != "none" { assert(drive_loopback().is_ok()) }
+}
+
+@test("single half-open probe and bounded safe retries")
+fn policies() -> void {
+    let mut breaker = CircuitBreaker.new(2, 0)
+    assert(breaker.state == CircuitState.Closed)
+    breaker.record_failure()
+    assert(breaker.allow_request())
+    breaker.record_failure()
+    assert(breaker.state == CircuitState.Open)
+    assert(breaker.allow_request())
+    assert(breaker.state == CircuitState.HalfOpen)
+    assert(!breaker.allow_request())
+    breaker.record_success()
+    assert(breaker.state == CircuitState.Closed)
+    let retry = RetryPolicy { max_retries: 3, initial_delay_ms: 10, max_delay_ms: 25 }
+    assert(retry.delay_ms(1) == 20)
+    assert(retry.delay_ms(2) == 25)
+    assert(retry.should_retry(HttpMethod.Get, 1, HttpErr.Timeout))
+    assert(!retry.should_retry(HttpMethod.Get, 3, HttpErr.Incomplete))
+    assert(!retry.should_retry(HttpMethod.Post, 0, HttpErr.Timeout))
+    assert(!retry.should_retry(HttpMethod.Get, 0, HttpErr.Malformed))
 }
