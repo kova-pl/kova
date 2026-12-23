@@ -7,7 +7,7 @@ package stage1.storage.manifest
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.supply_chain_caps.{SupplyChainGrant}
 import std.collections.{Vec}
-import std.text.{contains, byte_slice}
+import std.text.{contains, byte_slice, repeat}
 import std.sys.workspace.{manifest_reader, manifest_skip, manifest_at, manifest_pos, manifest_take,
     manifest_word, manifest_string, manifest_advance, manifest_expect}
 import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestDependency, ManifestGrant, BuildManifest,
@@ -30,6 +30,7 @@ pub struct DomainBuildManifest {
     pub paths: DomainVec[String], pub capabilities: DomainVec[String], pub dependencies: DomainVec[String], pub links_native: String,
     pub deps: DomainVec[DomainDependency], pub build_deps: DomainVec[DomainDependency], pub dev_deps: DomainVec[DomainDependency],
     pub cpu: String = "",
+    pub cpu_in_section: bool = false,
     pub capability_record: String = "",
     pub edition: String = "",
     pub allow_experimental: DomainVec[String],
@@ -124,7 +125,7 @@ pub fn domain_manifest_new() -> DomainBuildManifest {
 
 // CPU is a compiler option. Remove only the root field before the shared
 // workspace parser validates the remaining package and workspace declarations.
-pub struct ManifestCpu { pub source: String, pub cpu: String }
+pub struct ManifestCpu { pub source: String, pub cpu: String, pub in_section: bool = false }
 
 pub fn domain_manifest_cpu(source: String) -> Result[ManifestCpu, String] {
     let unchanged = ManifestCpu { source: source, cpu: "" }
@@ -156,8 +157,11 @@ pub fn domain_manifest_cpu(source: String) -> Result[ManifestCpu, String] {
             let cpu = manifest_string(mut r)?
             let _comma = manifest_take(mut r, 44)?
             let prefix = if depth == 0 { section } else { start }
-            return Ok(ManifestCpu { cpu: cpu, source: byte_slice(source, 0, prefix) +
-                byte_slice(source, manifest_pos(mut r), source.len()) })
+            // Tidy applies the parser's byte offsets to the original source.
+            let end = manifest_pos(mut r)
+            return Ok(ManifestCpu { cpu: cpu, in_section: depth == 0,
+                source: byte_slice(source, 0, prefix) + repeat(" ", end - prefix) +
+                    byte_slice(source, end, source.len()) })
         }
         manifest_advance(mut r, 1)
     }
@@ -168,6 +172,7 @@ pub fn domain_parse_manifest(source: String) -> Result[DomainBuildManifest, Stri
     let raw = parse_manifest(settings.source)?
     let mut manifest = freeze_manifest(move raw)
     manifest.cpu = settings.cpu
+    manifest.cpu_in_section = settings.in_section
     return Ok(manifest)
 }
 
@@ -196,6 +201,7 @@ pub fn domain_parse_document(source: String) -> Result[DomainDocument, String] {
     if let Some(move m) = move raw.package {
         let mut manifest = freeze_manifest(move m)
         manifest.cpu = settings.cpu
+        manifest.cpu_in_section = settings.in_section
         package = Some(manifest)
     }
     return Ok(DomainDocument { package: package, workspace: workspace, build_fn_source: body })

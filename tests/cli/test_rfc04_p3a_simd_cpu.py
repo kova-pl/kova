@@ -132,6 +132,21 @@ let _ = {expr}
                 self.assertEqual(self.profile("check", target, "--release"), "x86-64-v3")
                 self.assertEqual(self.profile("check", target, "--cpu=generic"), "generic")
 
+    def test_tidy_preserves_cpu_and_suffix(self):
+        manifest = self.work / "mod.kova"
+        for field, suffix in (('cpu: "native",', '\n// preserved\n'),
+                              ('', '\n[build]\ncpu = "native"\n')):
+            with self.subTest(field=field):
+                manifest.write_text('Mod { name: "probe", ' + field +
+                                    ' deps: .{ unused: .{ path: "../unused" } }, }' + suffix)
+                self.run_kova(self.work, "tidy", "--json")
+                rewritten = manifest.read_text()
+                self.assertNotIn("unused", rewritten)
+                self.assertTrue(rewritten.endswith(suffix), rewritten)
+                self.assertEqual(rewritten.count('"native"'), 1)
+                self.run_kova(self.work, "tidy", "--json")
+                self.assertEqual(manifest.read_text(), rewritten)
+
     def test_cpu_switch_invalidates_object_and_link_caches(self):
         cache = self.work / "cache"
         cache.mkdir()
