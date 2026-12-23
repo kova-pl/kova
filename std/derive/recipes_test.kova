@@ -1,0 +1,110 @@
+import std.derive.{
+    Ordering, Ord, Codec, Default, codec, derive_eq, derive_ord, derive_clone,
+    derive_hash, derive_default, derive_display, derive_debug, derive_encode_json,
+    derive_decode_json, derive_encode_bytes, derive_decode_bytes,
+}
+import std.collections.{Vec}
+import std.bytes.{Bytes}
+
+@derive(Eq, Ord, Hash, Clone, Debug, Display, Default, Codec)
+struct TestPair { pub a: i64, pub b: String }
+
+@test("all eight derived traits forward to the public recipes")
+fn trait_forwarding() {
+    let p = TestPair { a: 12, b: "abc" }
+    assert(derive_eq(p, derive_clone(p)))
+    assert(p.eq(p))
+    assert(p.hash() == derive_hash(p))
+    assert(p.debug_str() == derive_debug(p))
+    assert(p.to_string() == derive_display(p))
+    assert(derive_eq(p, p.clone()))
+    assert(p.cmp(p) == Ordering.Equal)
+    let q = TestPair.default()
+    assert(q.a == 0)
+    let text = p.encode_json()
+    let r = TestPair.decode_json(text) catch { assert(false); return }
+    assert(derive_eq(p, r))
+    assert(p.debug_str() == "TestPair { a: 12, b: \"abc\" }")
+}
+
+enum Event { Idle, Message(i64, String) }
+
+@test("enum declaration order, payload order and wire round trips")
+fn variants() {
+    let a = Event.Message(1, "test")
+    assert(derive_eq(a, derive_clone(a)))
+    assert(!derive_eq(a, Event.Idle))
+    assert(derive_ord(a, Event.Idle) == Ordering.Greater)
+    assert(derive_ord(a, Event.Message(1, "z")) == Ordering.Less)
+    assert(derive_hash(a) != derive_hash(Event.Message(2, "test")))
+    assert(derive_display(a) == "Event.Message(1, test)")
+    assert(derive_debug(derive_default[Event]()) == "Event.Idle")
+    let text = derive_encode_json(a)
+    let b = derive_decode_json[Event](text) catch { assert(false); return }
+    assert(derive_eq(a, b))
+    assert(derive_decode_json[Event]("{\"Message\":[1]}").is_err())
+    let raw = derive_encode_bytes(a)
+    let c = derive_decode_bytes[Event](raw.as_slice()) catch { assert(false); return }
+    assert(derive_eq(a, c))
+}
+
+struct Inner { pub value: i64 }
+struct Record {
+    @json(rename: "id", aliases: ["old"])
+    @codec(tag: 42)
+    pub number: i64,
+    @json(flatten: true)
+    pub inner: Inner,
+    @json(skip: true)
+    @codec(skip: true)
+    pub hidden: String = "secret",
+}
+
+@test("wire metadata, defaults and truncated frames")
+fn records() {
+    let a = Record { number: 1, inner: Inner { value: 7 }, hidden: "other" }
+    assert(derive_encode_json(a) == "{\"id\":1,\"value\":7}")
+    let b = derive_decode_json[Record]("{\"old\":1,\"value\":7}") catch { assert(false); return }
+    assert(b.number == 1 && b.inner.value == 7 && b.hidden == "secret")
+    assert(derive_decode_json[Record]("{\"id\":1,\"old\":2,\"value\":7}").is_err())
+    let raw = derive_encode_bytes(a)
+    assert(raw.index_get(0) == 42)
+    let c = derive_decode_bytes[Record](raw.as_slice()) catch { assert(false); return }
+    assert(derive_eq(b, c))
+    assert(derive_decode_bytes[Record](raw.as_slice()[0..20]).is_err())
+}
+
+@test("collections, options, results and wide integers")
+fn containers() {
+    let mut v = Vec[i64].new()
+    v.push(3)
+    let w = derive_clone(v)
+    v.push(4)
+    assert(w.len() == 1 && derive_ord(w, v) == Ordering.Less)
+    let data = Bytes.from_slice("test".as_bytes())
+    assert(derive_eq(data, derive_clone(data)))
+    assert(derive_ord[Option[i64]](Some(1), None) == Ordering.Greater)
+    let a: Result[i64, String] = Err("bad")
+    let b = derive_decode_json[Result[i64, String]](derive_encode_json(a)) catch { assert(false); return }
+    assert(derive_eq(a, b))
+    let raw = derive_encode_bytes(a)
+    let c = derive_decode_bytes[Result[i64, String]](raw.as_slice()) catch { assert(false); return }
+    assert(derive_debug(c) == "Err(\"bad\")")
+    let wide = derive_decode_json[u128]("18446744073709551617") catch { assert(false); return }
+    assert(derive_hash(wide) != derive_hash[u128](1))
+    assert(derive_display(wide) == "18446744073709551617")
+}
+
+
+struct Options {
+    @json(alias: "previous")
+    pub current: String,
+    @json(default: true)
+    pub count: i64,
+}
+
+@test("single alias and JSON default")
+fn json_options() {
+    let value = derive_decode_json[Options]("{\"previous\":\"yes\"}") catch { assert(false); return }
+    assert(value.current == "yes" && value.count == 0)
+}
