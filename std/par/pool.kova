@@ -1,0 +1,230 @@
+//! Scoped pool. Worker zero is the calling thread. Only a worker touches
+//! its own bottom, including while helping a nested fork.
+package std.par.pool
+
+import std.par.deque.{Deque}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.atomic.{AtomicBool}
+import std.os.{cpu_count}
+
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(usize), arg: usize) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+extern "C" fn keel_carrier_spin_yield()
+
+struct Worker {
+    queue: Deque,
+    base: usize,
+    index: usize,
+    count: usize,
+    thread: usize,
+    stop: AtomicBool,
+}
+
+struct Job {
+    run: @no_suspend fn() -> void,
+    done: AtomicBool,
+}
+
+@thread_local
+let mut par_current: usize = 0
+@thread_local
+let mut par_serial: bool = false
+@thread_local
+let mut par_state: u64 = 0
+
+fn worker(base: usize, i: usize) -> *mut Worker {
+    return unsafe { ptr.from_addr[*mut Worker](base + i * builtin.size_of[Worker]() as usize) }
+}
+
+fn execute(address: usize) {
+    unsafe {
+        let job = ptr.from_addr[*mut Job](address)
+        let run = (*job).run
+        run()
+        (*job).done.store(true, .Release)
+    }
+}
+
+fn help() {
+    unsafe {
+        let w = worker(par_current, 0)
+        let mut offset: usize = 1
+        while offset < (*w).count {
+            let victim = worker((*w).base, ((*w).index + offset) % (*w).count)
+            let task = (*victim).queue.steal()
+            if task != 0 {
+                execute(task)
+                return
+            }
+            offset += 1
+        }
+        keel_carrier_spin_yield()
+    }
+}
+
+@no_suspend
+fn driver(address: usize) {
+    par_current = address
+    let w = worker(address, 0)
+    while !unsafe { (*w).stop.load(.Acquire) } { help() }
+}
+
+@unique
+pub struct ParPool {
+    allocation: i64,
+    base: usize,
+    count: usize,
+}
+
+impl ParPool {
+    pub fn new(num_threads: i64) -> ParPool {
+        assert_msg(num_threads > 0, "positive thread count required")
+        let count = num_threads as usize
+        let allocation = __alloc_state(num_threads * builtin.size_of[Worker]() + 127)
+        assert_msg(allocation != 0, "worker allocation failed")
+        let base = ((allocation + 127) / 128 * 128) as usize
+        // Initialize every queue before publishing the first thread.
+        for i in 0..num_threads {
+            unsafe {
+                *worker(base, i as usize) = Worker {
+                    queue: Deque.new(), base: base, index: i as usize,
+                    count: count, thread: 0, stop: AtomicBool.new(false),
+                }
+            }
+        }
+        for i in 1..num_threads {
+            let w = worker(base, i as usize)
+            let mut thread: usize = 0
+            unsafe {
+                if !keel_os_thread_start(builtin.stack_addr(thread), driver, builtin.addr(w)) { break }
+                (*w).thread = thread
+            }
+        }
+        return ParPool { allocation: allocation, base: base, count: count }
+    }
+
+    pub fn shutdown(mut self) {
+        release(self.allocation, self.base, self.count)
+        self.allocation = 0
+    }
+}
+
+fn release(allocation: i64, base: usize, count: usize) {
+    if allocation == 0 { return }
+    unsafe {
+        for i in 1..count as i64 {
+            (*worker(base, i as usize)).stop.store(true, .Release)
+        }
+        for i in 1..count as i64 {
+            let thread = (*worker(base, i as usize)).thread
+            if thread != 0 { keel_os_thread_join(thread) }
+        }
+    }
+    __free_state(allocation)
+}
+
+impl Drop for ParPool {
+    fn drop(move self) {
+        let ParPool { allocation: raw, base: base, count: count } = move self
+        release(raw, base, count)
+    }
+}
+
+pub struct ParExecutor {
+    threads: i64,
+    seed: u64,
+}
+
+impl ParExecutor {
+    pub fn default() -> ParExecutor { return ParExecutor.thread_pool(cpu_count()) }
+
+    pub fn thread_pool(num_threads: i64) -> ParExecutor {
+        assert_msg(num_threads > 0, "positive thread count required")
+        return ParExecutor { threads: num_threads, seed: 0 }
+    }
+
+    pub fn deterministic(seed: u64) -> ParExecutor {
+        return ParExecutor { threads: 0, seed: seed }
+    }
+
+    pub fn with[R](self, body: @no_suspend fn() -> R) -> R {
+        if self.threads == 0 {
+            let old = install(0, true, self.seed)
+            defer restore(old)
+            return body()
+        }
+        let mut pool = ParPool.new(self.threads)
+        defer pool.shutdown()
+        let old = install(pool.base, false, 0)
+        defer restore(old)
+        return body()
+    }
+}
+
+struct Binding {
+    address: usize,
+    deterministic: bool,
+    seed: u64,
+}
+
+fn install(address: usize, deterministic: bool, seed: u64) -> Binding {
+    let old = Binding { address: par_current, deterministic: par_serial, seed: par_state }
+    par_current = address
+    par_serial = deterministic
+    par_state = seed
+    return old
+}
+
+fn restore(old: Binding) {
+    par_current = old.address
+    par_serial = old.deterministic
+    par_state = old.seed
+}
+
+// SplitMix64, one draw per fork in depth-first execution order.
+fn right_first() -> bool {
+    par_state = par_state.wrapping_add(0x9e3779b97f4a7c15)
+    let mut z = par_state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return ((z ^ (z >> 31)) & 1) != 0
+}
+
+pub fn fork(left: @no_suspend fn() -> void, right: @no_suspend fn() -> void) {
+    if par_serial {
+        if right_first() {
+            right()
+            left()
+        } else {
+            left()
+            right()
+        }
+        return
+    }
+    if par_current == 0 {
+        let mut pool = ParPool.new(cpu_count())
+        let old = install(pool.base, false, 0)
+        fork(left, right)
+        restore(old)
+        pool.shutdown()
+        return
+    }
+    let mut job = Job { run: right, done: AtomicBool.new(false) }
+    let w = worker(par_current, 0)
+    let address = unsafe { builtin.addr(builtin.stack_addr(job)) }
+    if !unsafe { (*w).queue.push(address) } {
+        left()
+        right()
+        return
+    }
+    left()
+    // All younger forks have joined. If this job was stolen, all older
+    // entries have also been stolen, so the owner's pop must be empty.
+    let local = unsafe { (*w).queue.pop() }
+    if local != 0 {
+        assert_msg(local == address, "wrong task")
+        right()
+        return
+    }
+    while !job.done.load(.Acquire) { help() }
+}
