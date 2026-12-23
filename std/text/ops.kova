@@ -5,7 +5,6 @@ package std.text
 import scan
 
 import std.collections.{Vec}
-import std.math.bigint.{BigUint}
 
 // Locate and decode the valid UTF-8 scalar ending at `end` within [floor, end).
 // Returns `Scalar { code: -1, width: 1 }` when the trailing byte is invalid.
@@ -528,56 +527,118 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
     })
 }
 
-fn decimal_big_uint(bytes: []u8, start: i64, end: i64) -> BigUint {
-    let mut value = BigUint.zero()
-    let ten = BigUint.from_u64(10)
-    defer ten.release()
-    let mut pos = start
-    while pos < end {
-        if bytes[pos] == 46 {
-            pos += 1
-            continue
+// Little-endian base 2^32 limbs. Zero has no limbs.
+@unique
+struct DecimalBigUint {
+    limbs: Vec[u64],
+}
+
+impl Drop for DecimalBigUint {
+    fn drop(move self) -> void {
+        self.limbs.drop()
+    }
+}
+
+impl DecimalBigUint {
+    fn zero() -> DecimalBigUint {
+        return DecimalBigUint { limbs: Vec[u64].new() }
+    }
+
+    fn one() -> DecimalBigUint { return DecimalBigUint.from_u64(1) }
+
+    fn from_u64(value: u64) -> DecimalBigUint {
+        let mut result = DecimalBigUint.zero()
+        if value != 0 { result.limbs.push(value & 0xffffffff) }
+        if value >> 32 != 0 { result.limbs.push(value >> 32) }
+        return result
+    }
+
+    fn is_zero(self) -> bool { return self.limbs.len() == 0 }
+
+    fn bit_len(self) -> i64 {
+        if self.is_zero() { return 0 }
+        let last = self.limbs.len() - 1
+        let mut bits = last * 32
+        let mut top = self.limbs[last]
+        while top != 0 {
+            bits += 1
+            top = top >> 1
         }
-        let product = value.mul(ten)
-        value.release()
-        let digit = BigUint.from_u64(builtin.to[u64](bytes[pos] - 48))
-        let sum = product.add(digit)
-        digit.release()
-        product.release()
-        value = sum
-        pos += 1
+        return bits
+    }
+
+    fn cmp(self, other: DecimalBigUint) -> i64 {
+        let mut i = self.limbs.len()
+        if i != other.limbs.len() { return i - other.limbs.len() }
+        while i > 0 {
+            i -= 1
+            if self.limbs[i] < other.limbs[i] { return -1 }
+            if self.limbs[i] > other.limbs[i] { return 1 }
+        }
+        return 0
+    }
+
+    fn add(mut self, digit: u32) -> void {
+        let mut carry = builtin.to[u64](digit)
+        let mut i: i64 = 0
+        while carry != 0 && i < self.limbs.len() {
+            let sum = self.limbs[i] + carry
+            self.limbs[i] = sum & 0xffffffff
+            carry = sum >> 32
+            i += 1
+        }
+        if carry != 0 { self.limbs.push(carry) }
+    }
+
+    // A single 32-bit factor keeps each product plus carry within u64.
+    fn mul(mut self, factor: u32) -> void {
+        if factor == 0 { self.limbs.clear(); return }
+        let mut carry: u64 = 0
+        for i in 0..self.limbs.len() {
+            let product = self.limbs[i] * builtin.to[u64](factor) + carry
+            self.limbs[i] = product & 0xffffffff
+            carry = product >> 32
+        }
+        if carry != 0 { self.limbs.push(carry) }
+    }
+
+    fn shl(self, bits: i64) -> DecimalBigUint {
+        let mut result = DecimalBigUint.zero()
+        if self.is_zero() { return result }
+        for _ in 0..(bits / 32) { result.limbs.push(0) }
+        let shift = builtin.to[u64](bits % 32)
+        let mut carry: u64 = 0
+        for i in 0..self.limbs.len() {
+            let word = (self.limbs[i] << shift) | carry
+            result.limbs.push(word & 0xffffffff)
+            carry = word >> 32
+        }
+        if carry != 0 { result.limbs.push(carry) }
+        return result
+    }
+}
+
+fn decimal_big_uint(bytes: []u8, start: i64, end: i64) -> DecimalBigUint {
+    let mut value = DecimalBigUint.zero()
+    for i in start..end {
+        if bytes[i] == 46 { continue }
+        value.mul(10)
+        value.add(builtin.to[u32](bytes[i] - 48))
     }
     return value
 }
 
-fn decimal_power10(exponent: i64) -> BigUint {
-    let mut value = BigUint.one()
-    let ten = BigUint.from_u64(10)
-    defer ten.release()
-    let mut count: i64 = 0
-    while count < exponent {
-        let product = value.mul(ten)
-        value.release()
-        value = product
-        count += 1
-    }
-    return value
-}
-
-fn ratio_ge_power_of_two(numerator: BigUint, denominator: BigUint, exponent: i64) -> bool {
+fn ratio_ge_power_of_two(numerator: DecimalBigUint, denominator: DecimalBigUint, exponent: i64) -> bool {
     if exponent >= 0 {
         let scaled = denominator.shl(exponent)
-        defer scaled.release()
         return numerator.cmp(scaled) >= 0
     }
     let scaled = numerator.shl(-exponent)
-    defer scaled.release()
     return scaled.cmp(denominator) >= 0
 }
 
-fn round_exact_ratio(mut numerator: BigUint, mut denominator: BigUint, negative: bool)
+fn round_exact_ratio(numerator: DecimalBigUint, denominator: DecimalBigUint, negative: bool)
         -> Result[f32, ParseNumberError] {
-    defer { numerator.release(); denominator.release() }
     let exponent = numerator.bit_len() - denominator.bit_len()
     let binary_exponent = if ratio_ge_power_of_two(numerator, denominator, exponent) {
         exponent
@@ -587,35 +648,33 @@ fn round_exact_ratio(mut numerator: BigUint, mut denominator: BigUint, negative:
     if binary_exponent > 127 { return Err(ParseNumberError.Overflow) }
 
     let quantum_exponent = if binary_exponent < -126 { -149 } else { binary_exponent - 23 }
-    if quantum_exponent <= 0 {
-        let shifted = numerator.shl(-quantum_exponent)
-        numerator.release()
-        numerator = shifted
-    } else {
-        let shifted = denominator.shl(quantum_exponent)
-        denominator.release()
-        denominator = shifted
-    }
+    let scaled = numerator.shl(if quantum_exponent < 0 { -quantum_exponent } else { 0 })
+    let mut unit = denominator.shl(if quantum_exponent > 0 { quantum_exponent } else { 0 })
 
-    let (quotient, remainder) = numerator.div_rem(denominator) catch {
-        return Err(ParseNumberError.Overflow)
-    }
-    defer { quotient.release(); remainder.release() }
-    let Some(significand) = parse_u64(quotient.to_str()) else {
-        return Err(ParseNumberError.Overflow)
+    // In units of one ULP the quotient is below 2^24, even for subnormals.
+    let mut significand: u32 = 0
+    let mut bit: u32 = 0x800000
+    let mut product = DecimalBigUint.zero()
+    while bit != 0 {
+        let candidate = significand | bit
+        product.limbs.clear()
+        product.limbs.extend(unit.limbs)
+        product.mul(candidate)
+        if scaled.cmp(product) >= 0 { significand = candidate }
+        bit = bit >> 1
     }
 
     let lower_bits: u32 = if binary_exponent < -126 {
-        builtin.truncate[u32](significand)
+        significand
     } else {
         let biased = builtin.to[u32](binary_exponent + 127)
-        (biased << 23) | (builtin.truncate[u32](significand) - builtin.to[u32](0x800000))
+        (biased << 23) | (significand - builtin.to[u32](0x800000))
     }
-    let twice_remainder = remainder.shl(1)
-    defer twice_remainder.release()
-    let comparison = twice_remainder.cmp(denominator)
-    let magnitude_bits: u32 = if remainder.is_zero() || comparison < 0 ||
-            (comparison == 0 && (lower_bits & 1) == 0) {
+    // Compare twice the exact value with the midpoint to round ties to even.
+    let twice = scaled.shl(1)
+    unit.mul(significand * 2 + 1)
+    let comparison = twice.cmp(unit)
+    let magnitude_bits: u32 = if comparison < 0 || (comparison == 0 && (lower_bits & 1) == 0) {
         lower_bits
     } else {
         lower_bits + 1
@@ -640,15 +699,13 @@ fn exact_f32_parse(text: String) -> Result[f32, ParseNumberError] {
         return Ok(builtin.bitcast[f32](zero_bits))
     }
 
-    let coefficient = decimal_big_uint(bytes, parts.digits_start, parts.digits_end)
+    let mut coefficient = decimal_big_uint(bytes, parts.digits_start, parts.digits_end)
+    let mut denominator = DecimalBigUint.one()
     if parts.exponent >= 0 {
-        let power = decimal_power10(parts.exponent)
-        let numerator = coefficient.mul(power)
-        coefficient.release()
-        power.release()
-        return round_exact_ratio(numerator, BigUint.one(), parts.negative)
+        for _ in 0..parts.exponent { coefficient.mul(10) }
+    } else {
+        for _ in 0..(-parts.exponent) { denominator.mul(10) }
     }
-    let denominator = decimal_power10(-parts.exponent)
     return round_exact_ratio(coefficient, denominator, parts.negative)
 }
 
