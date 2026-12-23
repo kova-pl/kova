@@ -1143,7 +1143,8 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     } else {
         wrapper->addFnAttr(llvm::Attribute::NoUnwind);
     }
-    if (config_.is_wasm) {
+    // Keep runtime C ABI wrappers linkable without making them wasm-ld GC roots.
+    if (config_.is_wasm && !runtime_package) {
         wrapper->addFnAttr("wasm-export-name", ename);
     }
 

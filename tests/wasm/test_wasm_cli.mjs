@@ -205,10 +205,7 @@ async function standalonePruning(compiler, work, t) {
     `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)
   const trimmedModule = await WebAssembly.compile(trimmedBytes)
   const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
-  assert.ok(exported.includes("keel_fn_main"))
-  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
-                        "last_trap_kind", "last_trap_message"])
-    assert.ok(!exported.includes(`keel_wasm_${bridge}`), `${bridge} remains exported`)
+  assert.deepEqual(exported.sort(), ["keel_fn_main", "memory"])
   assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
   const layered = join(work, "min-size-layered")
   build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
