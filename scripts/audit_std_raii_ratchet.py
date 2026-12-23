@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Audit public standard-library handle structs for RAII cleanup."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_ALLOWLIST: set[tuple[str, str]] = set()
+STRUCT_RE = re.compile(
+    r"(?m)^(?:(?P<unique>@unique)\s*\n)?pub\s+struct\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{"
+)
+IMPL_RE = re.compile(
+    r"(?m)^impl\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:\[[^\n{}]+\])?)\s*\{"
+)
+DESTROY_RE = re.compile(r"\bpub\s+fn\s+destroy\s*\(\s*self\s*\)")
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    name: str
+    line: int
+
+
+def _balanced_body(source: str, start: int) -> str:
+    depth = 0
+    opened = False
+    for index in range(start, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+            opened = True
+        elif char == "}" and opened:
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    return source[start:]
+
+
+def _impl_has_destroy(source: str, name: str, struct_end: int) -> bool:
+    for match in IMPL_RE.finditer(source, struct_end):
+        impl_name = match.group("name").split("[", 1)[0]
+        if impl_name != name:
+            continue
+        if DESTROY_RE.search(_balanced_body(source, match.start())):
+            return True
+    return False
+
+
+def find_manual_destroy_handles(root: Path = ROOT) -> list[Finding]:
+    findings: list[Finding] = []
+    std = root / "std"
+    for path in sorted(std.rglob("*.kova")):
+        source = path.read_text(encoding="utf-8")
+        for match in STRUCT_RE.finditer(source):
+            if match.group("unique") is None and _impl_has_destroy(
+                source, match.group("name"), match.end()
+            ):
+                findings.append(Finding(
+                    path=path.relative_to(root).as_posix(),
+                    name=match.group("name"),
+                    line=source.count("\n", 0, match.start()) + 1,
+                ))
+    return findings
+
+
+def audit(root: Path = ROOT, allowlist: set[tuple[str, str]] = DEFAULT_ALLOWLIST) -> list[Finding]:
+    return [item for item in find_manual_destroy_handles(root)
+            if (item.path, item.name) not in allowlist]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args()
+    findings = audit(args.root)
+    if findings:
+        for item in findings:
+            print(f"{item.path}:{item.line}: public non-@unique handle has destroy(self): {item.name}")
+        return 1
+    print("std RAII ratchet passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
