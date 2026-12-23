@@ -25,7 +25,13 @@ fn scalar_fp(x: f64) -> f64 {
     return (x + 3.5) * x
 }
 
+@inline(never)
+fn scalar_convert(x: f64) -> i64 {
+    return builtin.lossy_to[i64](x)
+}
+
 fn main() -> i64 {
+    if scalar_convert(builtin.lossy_to[f64](current_pid())) < 0 { return 1 }
     if scalar_fp(builtin.lossy_to[f64](current_pid())) < 0.0 { return 1 }
     if hot_sum(current_pid()) < 0 { return 1 }
     return 0
@@ -148,6 +154,11 @@ class BenchTests(unittest.TestCase):
 
     def test_scalar_fp_is_not_simd(self):
         audit = json.loads(self.bench("--asm=scalar_fp", "--asm-json", "--warmup=0"))
+        self.assertGreater(audit["instructions"], 0)
+        self.assertEqual(audit["simd_ops"], 0)
+
+    def test_scalar_fp_to_int_is_not_simd(self):
+        audit = json.loads(self.bench("--asm=scalar_convert", "--asm-json", "--warmup=0"))
         self.assertGreater(audit["instructions"], 0)
         self.assertEqual(audit["simd_ops"], 0)
 
