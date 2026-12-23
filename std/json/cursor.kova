@@ -184,14 +184,58 @@ struct JsonCursorState {
     pending: bool,
 }
 
+const JSON_BYTE_ONES: u64 = 0x0101010101010101
+const JSON_BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
+const JSON_BYTE_HIGHS: u64 = 0x8080808080808080
+const JSON_BYTE_CONTROL: u64 = 0x2020202020202020
+
+@no_alloc
+@no_suspend
+fn json_repeated_byte(byte: u8) -> u64 {
+    return builtin.to[u64](byte).wrapping_mul(JSON_BYTE_ONES)
+}
+
+@no_alloc
+@no_suspend
+fn json_marker_for_rep(rep: u64, word: u64) -> u64 {
+    let diff = word ^ rep
+    let lows = diff & JSON_BYTE_LOWS
+    return ~((lows + JSON_BYTE_LOWS) | diff) & JSON_BYTE_HIGHS
+}
+
+@no_alloc
+@no_suspend
+fn json_marker_for_lt_32(word: u64) -> u64 {
+    return ~((word | JSON_BYTE_HIGHS) - JSON_BYTE_CONTROL) & JSON_BYTE_HIGHS
+}
+
 @no_suspend
 fn json_value_delimiter(ch: i64) -> bool {
     return ch < 0 || is_ws(ch) || ch == 44 || ch == 93 || ch == 125
 }
 
+@no_alloc
 @no_suspend
 fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
     let mut pos = start
+    while pos < input.size && ((input.address + pos) & 7) != 0 {
+        let ch = unsafe { ptr_load[u8](input.address, pos) }
+        if ch != 32 && ch != 9 && ch != 13 && ch != 10 { return pos }
+        pos += 1
+    }
+    let spaces = json_repeated_byte(32)
+    let tabs = json_repeated_byte(9)
+    let returns = json_repeated_byte(13)
+    let newlines = json_repeated_byte(10)
+    while pos + 8 <= input.size {
+        let word = unsafe { ptr_load[u64](input.address + pos, 0) }
+        let whitespace = json_marker_for_rep(spaces, word) |
+            json_marker_for_rep(tabs, word) |
+            json_marker_for_rep(returns, word) |
+            json_marker_for_rep(newlines, word)
+        if whitespace != JSON_BYTE_HIGHS { break }
+        pos += 8
+    }
     while pos < input.size {
         let ch = unsafe { ptr_load[u8](input.address, pos) }
         if ch > 32 || (ch != 32 && ch != 9 && ch != 13 && ch != 10) { break }
@@ -240,26 +284,13 @@ fn json_scan_literal(input: JsonInput, start: i64, text: String) -> i64 {
 
 @no_suspend
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
-@pure
-@no_suspend
-extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i64
 
+@no_alloc
 @no_suspend
 @inline(always)
 fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
-    // Remaining document length is only an upper bound on token length.
-    // Probe the first 32 bytes locally, even in a large enclosing object.
     let mut pos = start
-    let limit = if input.size - start >= 32 { start + 32 } else { input.size }
-    while pos < input.size {
-        if pos >= limit {
-            // A short tail can share the validated prefix to fill the
-            // minimum native window. Never start inside a UTF-8 scalar.
-            let scan = if input.size - pos >= 32 { pos } else { start }
-            return unsafe { keel_json_scan_string_run(input.address, input.size, scan) }
-        }
-        pos = json_plain_end(input.address, pos, limit, true)
-        if pos == limit { continue }
+    while pos < input.size && ((input.address + pos) & 7) != 0 {
         let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
         if ch == 34 || ch == 92 { return pos }
         if ch < 32 { return JSON_CURSOR_SYNTAX }
@@ -267,6 +298,59 @@ fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
             let scalar = json_utf8_char(input, pos, ch)
             if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
             pos = scalar.end
+        } else {
+            pos += 1
+        }
+    }
+    let quote = json_repeated_byte(34)
+    let slash = json_repeated_byte(92)
+    while pos + 8 <= input.size {
+        let word = unsafe { ptr_load[u64](input.address + pos, 0) }
+        let stop = json_marker_for_rep(quote, word) |
+            json_marker_for_rep(slash, word) |
+            json_marker_for_lt_32(word) |
+            (word & JSON_BYTE_HIGHS)
+        if stop == 0 {
+            pos += 8
+            continue
+        }
+        let mut j = 0
+        let mut scalar_end = -1
+        while j < 8 {
+            let hit = pos + j
+            let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, hit)) }
+            if ch == 34 || ch == 92 { return hit }
+            if ch < 32 { return JSON_CURSOR_SYNTAX }
+            if ch >= 128 {
+                let scalar = json_utf8_char(input, hit, ch)
+                if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+                if scalar.end > pos + 8 {
+                    scalar_end = scalar.end
+                    break
+                }
+                j = scalar.end - pos
+            } else {
+                j += 1
+            }
+        }
+        if scalar_end >= 0 {
+            pos = scalar_end
+        } else if j < 8 {
+            pos += j
+        } else {
+            pos += 8
+        }
+    }
+    while pos < input.size {
+        let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
+        if ch == 34 || ch == 92 { return pos }
+        if ch < 32 { return JSON_CURSOR_SYNTAX }
+        if ch >= 128 {
+            let scalar = json_utf8_char(input, pos, ch)
+            if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+            pos = scalar.end
+        } else {
+            pos += 1
         }
     }
     return JSON_CURSOR_EOF
@@ -587,6 +671,21 @@ impl JsonCursor {
         if decoded.end < 0 { return Err(json_cursor_error(decoded.end)) }
         self.did_read(decoded.end)
         return Ok(decoded.value)
+    }
+
+    /// Borrow the bytes of an unescaped JSON string without allocating.
+    @no_alloc
+    @no_suspend
+    pub fn read_str_slice(self) -> Result[[]u8, JsonDecodeErr] {
+        let start = self.value_start_offset()
+        if start < 0 { return Err(json_cursor_error(start)) }
+        if self.peek_byte() != 34 { return Err(JsonDecodeErr.TypeMismatch) }
+        let end = json_unescaped_end(self.state[0].input, start + 1)
+        if end < 0 { return Err(json_cursor_error(end)) }
+        if self.state[0].input.byte(end) != 34 { return Err(JsonDecodeErr.InvalidEscape) }
+        let source = self.state[0].source
+        self.did_read(end + 1)
+        return Ok(source.as_bytes()[start + 1..end])
     }
 
     @no_suspend
