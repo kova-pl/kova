@@ -60,6 +60,7 @@ fn property_test() -> void {
         self.assertNotEqual(replay.returncode, 0)
         self.assertIn("[replay] " + token, replay.stderr)
         self.assertIn(message, replay.stderr)
+        self.assertNotIn("no matching test", replay.stderr)
         wrong_bound = self.cli("test", self.source, "--replay=" + token.replace("100,", "10,"))
         self.assertNotEqual(wrong_bound.returncode, 0)
         self.assertNotIn("[replay]", wrong_bound.stderr)
@@ -115,6 +116,20 @@ fn {name}_test() -> void {{
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("no matching test", json.loads(run.stdout)["data"]["stderr"])
 
+    def test_diagnostics_cannot_acknowledge_replay(self):
+        token = "prop-v1:1:0:1."
+        self.source.write_text(f"""
+import std.io.{{eprintln}}
+@test("plain")
+fn plain() -> void {{
+    eprintln("[replay] {token}")
+}}
+""")
+        run = self.cli("test", self.source, "--replay", token)
+        self.assertIn("[replay] " + token, run.stderr)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("no matching test", run.stderr)
+
     def test_replay_rejects_modes_that_skip_matching(self):
         self.source.write_text('@test("plain") fn plain() -> void {}\n')
         for mode in ("--doc", "--affected", "--verify-rts"):
@@ -166,6 +181,7 @@ fn schedule_test() -> void {
         stderr = json.loads(replay.stdout)["data"]["stderr"]
         self.assertIn("[replay] " + token, stderr)
         self.assertIn(message, stderr)
+        self.assertNotIn("no matching test", stderr)
         for invalid in [token.replace("902", "903"), token.replace("165", "256")]:
             rejected = self.cli("test", self.source, "--replay", invalid)
             self.assertNotEqual(rejected.returncode, 0)

@@ -2999,7 +2999,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
             let configured = if track == "" { child } else { child.env("KEEL_TRACK_ALLOC", track).env("KOVA_TRACK_ALLOC", track) }
-            let test_cmd = if replay == "" { configured } else { configured.env("KOVA_TEST_REPLAY", replay) }
+            // Each target has a private scratch directory. Diagnostics are user-controlled.
+            let ack = host_path_join(run_dir, "replay.ack")
+            defer { if replay != "" { let _ = unsafe { keel_remove_file(ack) } } }
+            let test_cmd = if replay == "" { configured } else {
+                configured.env("KOVA_TEST_REPLAY", replay).env("KOVA_TEST_REPLAY_ACK", ack)
+            }
             let test_args = qbuild_test_program_args(plan)
             defer test_args.drop()
             let result = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807).output() catch {
@@ -3011,7 +3016,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let mut stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
             if replay != "" {
                 let matches = progress.matches
-                matches.push(contains(stderr, "[replay] " + replay + "\n"))
+                matches.push(unsafe { keel_read_file(ack) } == replay)
                 if matches.len() == progress.target_count {
                     let mut matched = false
                     for i in 0..matches.len() {
