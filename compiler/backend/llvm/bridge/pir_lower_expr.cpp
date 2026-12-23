@@ -1,3 +1,4 @@
+// verify_cmd: cmake --build build --target kova_llvm_bridge && KOVA_NO_CACHE=1 ./build/kova run tests/kov_1796_indirect_fnptr_abi_test.kova
 #include "pir_lower_internal.h"
 
 #include <llvm/IR/Attributes.h>

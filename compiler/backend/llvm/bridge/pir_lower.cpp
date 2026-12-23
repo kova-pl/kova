@@ -1,3 +1,4 @@
+// verify_cmd: python3 -B scripts/check_cpp_loc_guard.py && cmake --build build --target kova_llvm_bridge kova_llvm_bridge_abi_tests && ctest --test-dir build -R '^kova_llvm_bridge_abi_tests$' --output-on-failure
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>

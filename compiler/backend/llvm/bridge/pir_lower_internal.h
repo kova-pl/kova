@@ -1,3 +1,4 @@
+// verify_cmd: cmake --build build --target kova_llvm_bridge && ctest --test-dir build -R '^kova_llvm_bridge_worker_cache$' --output-on-failure
 #ifndef KEEL_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
 #define KEEL_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
 
