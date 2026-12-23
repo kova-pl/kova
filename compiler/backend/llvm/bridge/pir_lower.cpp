@@ -813,6 +813,21 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
 
+        if (f.flags & CBPIR_FN_MV_TARGET_MASK) {
+            const llvm::Triple tr(mod_.getTargetTriple());
+            llvm::StringRef features;
+            if (tr.isX86()) {
+                if (f.flags & CBPIR_FN_MV_X86_V4) features = "+avx512f,+avx512bw,+avx512dq,+avx512vl,+avx2,+fma,+bmi,+bmi2,+popcnt,+sse4.2";
+                else if (f.flags & CBPIR_FN_MV_X86_V3) features = "+avx2,+fma,+bmi,+bmi2,+popcnt,+sse4.2,+lzcnt,+f16c,+movbe";
+                else if (f.flags & CBPIR_FN_MV_X86_V2) features = "+sse4.2,+popcnt,+sse3,+ssse3,+sse4.1,+cx16,+sahf";
+            } else if (tr.isAArch64()) {
+                if (f.flags & CBPIR_FN_MV_ARM64_SVE) features = "+sve,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_DOTPROD) features = "+dotprod,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_CRC32) features = "+crc,+neon";
+                else if (f.flags & CBPIR_FN_MV_ARM64_NEON) features = "+neon";
+            }
+            if (!features.empty()) fn->addFnAttr("target-features", features);
+        }
         // Function attributes
         if ((f.flags & CBPIR_FN_HOT) != 0u) fn->addFnAttr(llvm::Attribute::Hot);
         if ((f.flags & CBPIR_FN_COLD) != 0u) fn->addFnAttr(llvm::Attribute::Cold);
@@ -871,6 +886,12 @@ bool PirLowerer::emit_globals(std::string& err) {
     for (uint32_t i = 0; i < view_.global_count; ++i) {
         const auto& g = view_.globals[i];
         std::string_view gname = view_.sym_str(g.name_sym);
+        if (g.kind == CBPIR_GLOBAL_MV_CACHE) {
+            auto* cache = new llvm::GlobalVariable(mod_, llvm::Type::getInt64Ty(ctx_), false,
+                llvm::GlobalValue::InternalLinkage, llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), 0), gname);
+            cache->setAlignment(llvm::Align(8));
+            continue;
+        }
         if (g.kind == CBPIR_GLOBAL_CTX_SLOT || g.kind == CBPIR_GLOBAL_CTX_KEY) {
             if (!gname.empty()) {
                 ctx_slot_ids_[std::string(gname)] = g.context_id;

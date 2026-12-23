@@ -1776,7 +1776,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
     case CBPIR_OP_FN_ADDR:
     case CBPIR_OP_ADDRESS_OF: {
         llvm::Value* fn_ptr = nullptr;
-        if (ins.op0 != CBPIR_NONE && ins.op0 < funcs_.size() && funcs_[ins.op0]) {
+        if (ins.opcode == CBPIR_OP_FN_ADDR && ins.op0 != CBPIR_NONE && ins.op0 < funcs_.size() && funcs_[ins.op0]) {
             fn_ptr = funcs_[ins.op0];
         } else {
             uint32_t sym = (ins.opcode == CBPIR_OP_FN_ADDR) ? ins.op1 : ins.op0;
@@ -1786,6 +1786,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
                 std::string kname = "keel_fn_" + std::string(sname);
                 fn_ptr = mod_.getFunction(kname);
             }
+            if (!fn_ptr) fn_ptr = mod_.getNamedGlobal(llvm::StringRef(sname.data(), sname.size()));
             if (!fn_ptr) fn_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
         }
         const auto* ft_raw = types_.raw_type(ins.type_id);
