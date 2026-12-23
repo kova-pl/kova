@@ -104,6 +104,10 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {llvm::Constant::getNullValue(dst_ty), dst_type_id, 0};
         return true;
     }
+    if (llvm::isa<llvm::UndefValue>(in.v)) {
+        out = {llvm::PoisonValue::get(dst_ty), dst_type_id, 0};
+        return true;
+    }
     const auto* src_t = types_.raw_type(in.type_id);
     const auto* dst_t = types_.raw_type(dst_type_id);
     if (in.v->getType() == dst_ty) {
@@ -1434,6 +1438,12 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         }
         const auto& c = view_.consts[ins.op0];
         uint32_t tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : c.type_id;
+        if ((ins.flags & CBPIR_IF_AUX_A) != 0u && c.len_or_hi == CBPIR_CONST_UNDEF) {
+            llvm::Type* ty = types_.get_type(tid, err);
+            if (!ty) return false;
+            record_ssa({ty->isVoidTy() ? nullptr : static_cast<llvm::Value*>(llvm::PoisonValue::get(ty)), tid, 0});
+            return true;
+        }
         if (types_.is_text(tid)) {
             std::string_view raw;
             if (!resolve_cbpir_strtab_span(view_.strtab, view_.strtab_len,
@@ -1464,6 +1474,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!ty) return false;
         if (ty->isVoidTy()) {
             record_ssa({nullptr, tid, 0});
+            return true;
+        }
+        if (c.len_or_hi == CBPIR_CONST_UNDEF) {
+            record_ssa({llvm::PoisonValue::get(ty), tid, 0});
             return true;
         }
         if (ty->isFloatTy()) {
@@ -1539,14 +1553,21 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!eval_val(fctx, ins.op0, addr, err)) return false;
         if (!eval_val(fctx, ins.op1, val, err)) return false;
         if (val.v) {
-            uint64_t align = 1u;
-            if (val.type_id != CBPIR_NONE) {
-                PirTypeLayout l{};
-                if (types_.get_layout(val.type_id, l, err)) align = std::max<uint64_t>(1u, l.align);
+            const auto* pt = types_.raw_type(addr.type_id);
+            if (pt && (pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT) &&
+                pt->first != CBPIR_NONE && !types_.is_void(pt->first)) {
+                if (val.type_id != pt->first && !coerce_val(fctx, val, pt->first, val, err)) return false;
             }
-            auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
-            if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) st->setVolatile(true);
-            if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
+            if (val.v && !llvm::isa<llvm::UndefValue>(val.v)) {
+                uint64_t align = 1u;
+                if (val.type_id != CBPIR_NONE) {
+                    PirTypeLayout l{};
+                    if (types_.get_layout(val.type_id, l, err)) align = std::max<uint64_t>(1u, l.align);
+                }
+                auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
+                if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) st->setVolatile(true);
+                if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
+            }
         }
         out = {};
         return true;

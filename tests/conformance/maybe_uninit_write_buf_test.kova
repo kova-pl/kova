@@ -1,0 +1,434 @@
+package tests.conformance.maybe_uninit_write_buf_test
+
+import std.io.{IoErr, MemoryReader, Reader, WriteBuf}
+import std.mem.maybe_uninit.{
+    array_as_mut_slice,
+    as_mut_ptr,
+    as_ptr,
+    assume_init,
+    init,
+    slice_as_mut_ptr,
+    slice_as_ptr,
+    slice_assume_init,
+    slice_assume_init_mut,
+    uninit,
+    uninit_array,
+    write,
+}
+
+struct Pair {
+    first: i64,
+    second: u32,
+}
+
+struct LargeBlock {
+    words: [64]u64,
+}
+
+struct ChunkReader {
+    data: []u8,
+    pos: i64,
+    max_chunk: i64,
+    calls: i64,
+}
+
+impl Reader for ChunkReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        let avail = self.data.len() - self.pos
+        if avail <= 0 {
+            return Ok(0)
+        }
+        let mut n = avail
+        if dst.len() < n { n = dst.len() }
+        if self.max_chunk < n { n = self.max_chunk }
+        let mut i: i64 = 0
+        while i < n {
+            dst[i] = self.data[self.pos + i]
+            i += 1
+        }
+        self.pos += n
+        return Ok(builtin.lossy_to[usize](n))
+    }
+}
+
+struct ErrorReader {
+    calls: i64,
+}
+
+impl Reader for ErrorReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        if dst.len() > 0 {
+            dst[0] = 0xAA
+        }
+        return Err(IoErr.Canceled)
+    }
+}
+
+struct OverCountReader {
+    calls: i64,
+}
+
+impl Reader for OverCountReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        self.calls += 1
+        return Ok(builtin.lossy_to[usize](dst.len()) + 1)
+    }
+}
+
+@test("MaybeUninit single-slot helpers and methods work for scalars and structs")
+fn test_maybe_uninit_single_slot() {
+    let mut slot = uninit[i64]()
+    let p_mut = write[i64](mut slot, 42)
+    assert(unsafe { *p_mut } == 42)
+    unsafe { *p_mut = 99 }
+    assert(assume_init[i64](slot) == 99)
+
+    let mut initialized = init[Pair](Pair { first: -1234567, second: 77 })
+    let p_const = as_ptr[Pair](mut initialized)
+    assert(unsafe { *p_const }.first == -1234567)
+    let out = assume_init[Pair](initialized)
+    assert(out.first == -1234567)
+    assert(out.second == 77)
+
+    let mut direct = uninit[u32]()
+    let dp = direct.write(0x12345678)
+    assert(unsafe { *dp } == 0x12345678)
+    let ap = as_mut_ptr[u32](mut direct)
+    unsafe { *ap = 0xCAFEBABE }
+    assert(unsafe { *direct.as_ptr() } == 0xCAFEBABE)
+    assert(unsafe { direct.assume_init() } == 0xCAFEBABE)
+}
+
+@test("MaybeUninit arrays and slice helpers initialize without zeroing")
+fn test_maybe_uninit_array_and_slices() {
+    let mut arr = uninit_array[u8, 16]()
+    let mut_slice = array_as_mut_slice[u8, 16](mut arr)
+    let raw_mut = slice_as_mut_ptr[u8](mut_slice)
+    let raw_const = slice_as_ptr[u8](arr[0..16])
+    assert(unsafe { builtin.addr(raw_mut) } == unsafe { builtin.addr(raw_const) })
+
+    for i in 0..16 {
+        let _ = arr[i].write(builtin.lossy_to[u8](i * 3 + 1))
+    }
+
+    let ro = slice_assume_init[u8](arr[0..16])
+    assert_eq(ro.len(), 16)
+    for i in 0..16 {
+        assert(ro[i] == builtin.lossy_to[u8](i * 3 + 1))
+    }
+
+    let rw = slice_assume_init_mut[u8](array_as_mut_slice[u8, 16](mut arr))
+    rw[0] = 200
+    rw[15] = 250
+    let ro_after = slice_assume_init[u8](arr[0..16])
+    assert(ro_after[0] == 200)
+    assert(ro_after[15] == 250)
+
+    let mut rep: [8]MaybeUninit[u64] = [uninit[u64](); 8]
+    for i in 0..8 {
+        let _ = rep[i].write(builtin.lossy_to[u64](1000 + i))
+    }
+    let vals = slice_assume_init[u64](rep[0..8])
+    assert_eq(vals.len(), 8)
+    assert(vals[0] == 1000)
+    assert(vals[7] == 1007)
+}
+
+@test("WriteBuf.uninit tracks filled and initialized high-water marks across clear and unfilled_mut")
+fn test_write_buf_uninit_marks() {
+    let mut raw = uninit_array[u8, 16]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 16](mut raw))
+
+    assert(wb.capacity() == 16)
+    assert(wb.len() == 0)
+    assert(wb.filled_len() == 0)
+    assert(wb.initialized_len() == 0)
+    assert(wb.remaining() == 16)
+    assert_eq(wb.filled().len(), 0)
+    assert_eq(wb.initialized().len(), 0)
+
+    assert(wb.put_byte(65))
+    assert(wb.put_byte(66))
+    assert(wb.filled_len() == 2)
+    assert(wb.initialized_len() == 2)
+    assert(wb.remaining() == 14)
+
+    let msg = "CDEF"
+    assert(wb.append(msg.as_bytes()) == 4)
+    assert(wb.len() == 6)
+    assert(wb.filled_len() == 6)
+    assert(wb.initialized_len() == 6)
+    assert(wb.remaining() == 10)
+
+    let f = wb.filled()
+    assert_eq(f.len(), 6)
+    assert(f[0] == 65)
+    assert(f[5] == 70)
+
+    let fm = wb.filled_mut()
+    fm[0] = 97
+    assert(wb.filled()[0] == 97)
+
+    // clear() resets filled to 0 while preserving initialized high-water mark (6).
+    wb.clear()
+    assert(wb.filled_len() == 0)
+    assert(wb.len() == 0)
+    assert(wb.initialized_len() == 6)
+    assert(wb.remaining() == 16)
+    let init_view = wb.initialized()
+    assert_eq(init_view.len(), 6)
+    assert(init_view[0] == 97)
+    assert(init_view[5] == 70)
+
+    // Write 2 bytes after clear: initialized stays 6.
+    assert(wb.put_byte(88))
+    assert(wb.put_byte(89))
+    assert(wb.filled_len() == 2)
+    assert(wb.initialized_len() == 6)
+
+    // unfilled_mut() zeroes ONLY 6..16, preserving 2..6 (67, 68, 69, 70).
+    let tail = wb.unfilled_mut()
+    assert(wb.initialized_len() == 16)
+    assert_eq(tail.len(), 14)
+    assert(tail[0] == 67)
+    assert(tail[1] == 68)
+    assert(tail[2] == 69)
+    assert(tail[3] == 70)
+    for i in 4..14 {
+        assert(tail[i] == 0)
+    }
+}
+
+@test("WriteBuf.new, partial append, full put_byte, and unsafe raw cursor ops")
+fn test_write_buf_new_and_raw_ops() {
+    let mut backing: []mut u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+    let mut wb = WriteBuf.new(backing)
+    assert(wb.capacity() == 8)
+    assert(wb.filled_len() == 0)
+    assert(wb.initialized_len() == 8)
+    assert(wb.initialized()[7] == 8)
+
+    let big = "0123456789"
+    assert(wb.append(big.as_bytes()) == 8)
+    assert(wb.remaining() == 0)
+    assert(!wb.put_byte(99))
+    assert(wb.filled()[0] == 48)
+    assert(wb.filled()[7] == 55)
+
+    let mut raw = uninit_array[u8, 12]()
+    let mut uw = WriteBuf.uninit(array_as_mut_slice[u8, 12](mut raw))
+    let p0 = uw.unfilled_ptr()
+    unsafe {
+        *p0 = 11
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 1) = 22
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 2) = 33
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 3) = 44
+    }
+    uw.set_init(4)
+    assert(uw.initialized_len() == 4)
+    // Monotonic high-water mark: smaller set_init does not shrink initialized_len.
+    uw.set_init(2)
+    assert(uw.initialized_len() == 4)
+    uw.advance(3)
+    assert(uw.filled_len() == 3)
+    assert(uw.initialized_len() == 4)
+    assert(uw.filled()[0] == 11)
+    assert(uw.filled()[1] == 22)
+    assert(uw.filled()[2] == 33)
+    assert(uw.initialized()[3] == 44)
+}
+
+@test("WriteBuf.read_from reads incrementally, respects EOF, and guards errors")
+fn test_write_buf_read_from() {
+    let mut raw = uninit_array[u8, 10]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 10](mut raw))
+    let payload = "hello world!"
+    let mut reader = ChunkReader { data: payload.as_bytes(), pos: 0, max_chunk: 4, calls: 0 }
+
+    let n1 = wb.read_from(mut reader) catch { assert(false); return }
+    assert(n1 == 4)
+    assert(wb.filled_len() == 4)
+    assert(wb.initialized_len() == 10)
+
+    let n2 = wb.read_from(mut reader) catch { assert(false); return }
+    assert(n2 == 4)
+    assert(wb.filled_len() == 8)
+
+    let n3 = wb.read_from(mut reader) catch { assert(false); return }
+    assert(n3 == 2)
+    assert(wb.filled_len() == 10)
+    assert(wb.remaining() == 0)
+
+    // Full buffer returns Ok(0) without calling reader.
+    let calls_before = reader.calls
+    let n4 = wb.read_from(mut reader) catch { assert(false); return }
+    assert(n4 == 0)
+    assert_eq(reader.calls, calls_before)
+
+    let f = wb.filled()
+    assert(f[0] == 104)
+    assert(f[9] == 108)
+
+    // MemoryReader integration after clear().
+    wb.clear()
+    let short_src = "ok"
+    let mut mem_reader = MemoryReader.new(short_src.as_bytes())
+    let m1 = wb.read_from(mut mem_reader) catch { assert(false); return }
+    assert(m1 == 2)
+    assert(wb.filled_len() == 2)
+    assert(wb.filled()[0] == 111)
+    assert(wb.filled()[1] == 107)
+    let m2 = wb.read_from(mut mem_reader) catch { assert(false); return }
+    assert(m2 == 0)
+
+    // Error reader leaves filled_len unchanged.
+    let mut err_reader = ErrorReader { calls: 0 }
+    assert(match wb.read_from(mut err_reader) {
+        Err(IoErr.Canceled) => true,
+        _ => false,
+    })
+    assert(wb.filled_len() == 2)
+
+    // Over-count reader is rejected with InvalidInput and leaves filled_len unchanged.
+    let mut over_reader = OverCountReader { calls: 0 }
+    assert(match wb.read_from(mut over_reader) {
+        Err(IoErr.InvalidInput) => true,
+        _ => false,
+    })
+    assert(wb.filled_len() == 2)
+}
+
+@test("as_ptr and as_mut_ptr return identical address of caller slot without copying")
+fn test_maybe_uninit_as_ptr_address_identity() {
+    let mut scalar = uninit[i64]()
+    let _ = write[i64](mut scalar, 10)
+    let sp_const = as_ptr[i64](mut scalar)
+    let sp_mut = as_mut_ptr[i64](mut scalar)
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(sp_mut) })
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(scalar.as_ptr()) })
+    assert(unsafe { builtin.addr(sp_const) } == unsafe { builtin.addr(scalar.as_mut_ptr()) })
+    unsafe { *sp_mut = 777 }
+    assert(unsafe { *sp_const } == 777)
+    assert(assume_init[i64](scalar) == 777)
+
+    let mut pair_slot = init[Pair](Pair { first: 11, second: 22 })
+    let pp_const = as_ptr[Pair](mut pair_slot)
+    let pp_mut = as_mut_ptr[Pair](mut pair_slot)
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pp_mut) })
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pair_slot.as_ptr()) })
+    assert(unsafe { builtin.addr(pp_const) } == unsafe { builtin.addr(pair_slot.as_mut_ptr()) })
+    unsafe { *pp_mut = Pair { first: -999, second: 333 } }
+    assert(unsafe { *pp_const }.first == -999)
+    assert(unsafe { *pp_const }.second == 333)
+    let final_pair = assume_init[Pair](pair_slot)
+    assert(final_pair.first == -999)
+    assert(final_pair.second == 333)
+}
+
+@test("MaybeUninit supports large 512-byte structs ([64]u64)")
+fn test_maybe_uninit_large_struct() {
+    let mut slot = uninit[LargeBlock]()
+    let p_const = as_ptr[LargeBlock](mut slot)
+    let p_mut = as_mut_ptr[LargeBlock](mut slot)
+    assert(unsafe { builtin.addr(p_const) } == unsafe { builtin.addr(p_mut) })
+    assert(unsafe { builtin.addr(p_const) } == unsafe { builtin.addr(slot.as_ptr()) })
+
+    let mut payload = LargeBlock { words: [0; 64] }
+    for i in 0..64 {
+        payload.words[i] = builtin.lossy_to[u64](i * 17 + 3)
+    }
+    let written = write[LargeBlock](mut slot, payload)
+    assert(unsafe { builtin.addr(written) } == unsafe { builtin.addr(p_const) })
+
+    let snap = unsafe { *p_const }
+    assert(snap.words[0] == 3)
+    assert(snap.words[31] == 530)
+    assert(snap.words[63] == 1074)
+
+    let out = assume_init[LargeBlock](slot)
+    for i in 0..64 {
+        assert(out.words[i] == builtin.lossy_to[u64](i * 17 + 3))
+    }
+
+    let mut direct_arr = uninit[[64]u64]()
+    let mut raw_words: [64]u64 = [0; 64]
+    for i in 0..64 {
+        raw_words[i] = builtin.lossy_to[u64](1000 + i)
+    }
+    let wp = direct_arr.write(raw_words)
+    assert(unsafe { builtin.addr(wp) } == unsafe { builtin.addr(direct_arr.as_ptr()) })
+    let out_words = unsafe { direct_arr.assume_init() }
+    assert(out_words[0] == 1000)
+    assert(out_words[31] == 1031)
+    assert(out_words[63] == 1063)
+}
+
+@test("WriteBuf zero-capacity edge case and boundary advance/set_init safety")
+fn test_write_buf_zero_cap_and_boundaries() {
+    // Zero-capacity WriteBuf.uninit
+    let mut one_uninit = uninit_array[u8, 1]()
+    let empty_uninit = array_as_mut_slice[u8, 1](mut one_uninit)[0..0]
+    let mut zb = WriteBuf.uninit(empty_uninit)
+    assert(zb.capacity() == 0)
+    assert(zb.len() == 0)
+    assert(zb.filled_len() == 0)
+    assert(zb.initialized_len() == 0)
+    assert(zb.remaining() == 0)
+    assert_eq(zb.filled().len(), 0)
+    assert_eq(zb.filled_mut().len(), 0)
+    assert_eq(zb.initialized().len(), 0)
+    assert_eq(zb.unfilled_mut().len(), 0)
+    assert(!zb.put_byte(42))
+    assert(zb.append("abc".as_bytes()) == 0)
+    zb.set_init(0)
+    zb.advance(0)
+    zb.clear()
+    assert(zb.filled_len() == 0)
+    assert(zb.initialized_len() == 0)
+
+    let mut reader = ChunkReader { data: "hello".as_bytes(), pos: 0, max_chunk: 4, calls: 0 }
+    let zread = zb.read_from(mut reader) catch { assert(false); return }
+    assert(zread == 0)
+    assert_eq(reader.calls, 0)
+
+    // Zero-capacity WriteBuf.new
+    let mut one_init: []mut u8 = [7]
+    let mut zn = WriteBuf.new(one_init[0..0])
+    assert(zn.capacity() == 0)
+    assert(zn.filled_len() == 0)
+    assert(zn.initialized_len() == 0)
+    assert(zn.remaining() == 0)
+    assert_eq(zn.unfilled_mut().len(), 0)
+    assert(!zn.put_byte(9))
+    assert(zn.append("xyz".as_bytes()) == 0)
+    zn.set_init(0)
+    zn.advance(0)
+    assert(zn.filled_len() == 0)
+    assert(zn.initialized_len() == 0)
+
+    // Exact-capacity boundary safety for set_init and advance, plus append clamping
+    let mut raw = uninit_array[u8, 4]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
+    let p0 = wb.unfilled_ptr()
+    unsafe {
+        *p0 = 10
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 1) = 20
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 2) = 30
+        *ptr.from_addr[*mut u8](builtin.addr(p0) + 3) = 40
+    }
+    wb.set_init(4)
+    assert(wb.initialized_len() == 4)
+    wb.set_init(0)
+    assert(wb.initialized_len() == 4)
+    wb.advance(4)
+    assert(wb.filled_len() == 4)
+    assert(wb.remaining() == 0)
+    wb.advance(0)
+    assert(wb.filled_len() == 4)
+    assert(!wb.put_byte(50))
+    assert(wb.append("overflow".as_bytes()) == 0)
+    assert(wb.filled()[0] == 10)
+    assert(wb.filled()[3] == 40)
+}
