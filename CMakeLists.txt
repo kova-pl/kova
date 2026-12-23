@@ -14,6 +14,7 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
         VERBATIM)
     add_library(kova_train STATIC runtime/obs/kpgo.c "${kpgo_export_obj}")
+    target_include_directories(kova_train PRIVATE runtime/abi/include)
     set_target_properties(kova_train PROPERTIES PREFIX "lib" SUFFIX ".a")
     add_dependencies(kova kova_train)
     install(TARGETS kova_train ARCHIVE DESTINATION lib)

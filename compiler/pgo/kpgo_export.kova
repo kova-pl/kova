@@ -7,7 +7,7 @@ import std.bytes.{Bytes}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.fs.{write_bytes}
-import std.text.{byte_slice}
+import std.text.{byte_slice, repeat}
 
 @repr(.c)
 struct TrainRow {
@@ -24,8 +24,15 @@ fn text(p: i64) -> String {
     return data.to_str() catch { return "" }
 }
 
+fn runtime_site(index: i64, name: String, kind: String) -> String {
+    let sig = blake3_hex(name)
+    let sep = if index == 0 { "" } else { "," }
+    return sep + "{\"anchor\":{\"fn_sig_hash\":\"" + sig + "\",\"hir_structural_hash\":\"" + sig +
+        "\",\"pkg_path\":\"~runtime." + name + "\"},\"site_hash\":\"" + sig + "\",\"site_kind\":\"" + kind + "\"}"
+}
+
 @export("kova_train_export")
-fn export_profile(rows: i64, size: i64, path: i64, target: i64, workers: u32) -> i32 {
+fn export_profile(rows: i64, size: i64, path: i64, target: i64, workers: u32, slow: i64) -> i32 {
     let mut sites = Bytes.new()
     let mut calls = Bytes.new()
     let mut total: u64 = 0
@@ -45,16 +52,49 @@ fn export_profile(rows: i64, size: i64, path: i64, target: i64, workers: u32) ->
             "\",\"cost_metric\":\"calls\",\"sampled_calls\":\"" + fmt_u64(n) +
             "\",\"site_index\":" + fmt_i64(i) + ",\"type_args_hash\":\"" + empty + "\"}") catch { return 1 }
     }
+    // Runtime aggregates have distinct reserved paths ordered after Kova
+    // identifiers. Growth observations never stand in for retirements.
+    let mut arenas = ""
+    let mut coros = ""
+    let mut index = size
+    let growth = unsafe { ptr_load[u64](slow, 0) }
+    let oversized = unsafe { ptr_load[u64](slow, 1) }
+    let errors = unsafe { ptr_load[u64](slow, 2) }
+    let suspends = unsafe { ptr_load[u64](slow, 3) }
+    let fallbacks = unsafe { ptr_load[u64](slow, 4) }
+    if growth != 0 || oversized != 0 {
+        sites.append_str(runtime_site(index, "arena", "arena")) catch { return 1 }
+        arenas = "{\"growth_events\":\"" + fmt_u64(growth) + "\",\"histogram\":[\"0\"" +
+            repeat(",\"0\"", 64) + "],\"oversized_events\":\"" + fmt_u64(oversized) +
+            "\",\"peak_bytes\":\"0\",\"retirements\":\"0\",\"site_index\":" + fmt_i64(index) + ",\"used_sum_bytes\":\"0\"}"
+        index += 1
+    }
+    // Only suspension and fallback events are observable in this ABI.
+    // A fallback carries no readiness information.
+    if suspends != 0 || fallbacks != 0 {
+        if suspends > limit - fallbacks { return 1 }
+        sites.append_str(runtime_site(index, "coro", "coro")) catch { return 1 }
+        coros = "{\"attempts\":\"" + fmt_u64(suspends + fallbacks) + "\",\"pending\":\"" + fmt_u64(suspends) +
+            "\",\"site_index\":" + fmt_i64(index) + ",\"sync_completed\":\"0\",\"unknown\":\"" + fmt_u64(fallbacks) + "\"}"
+        index += 1
+    }
+    if errors != 0 {
+        sites.append_str(runtime_site(index, "errors", "generic")) catch { return 1 }
+        let sep = if size == 0 { "" } else { "," }
+        calls.append_str(sep + "{\"attributed_cost\":\"" + fmt_u64(errors) +
+            "\",\"cost_metric\":\"calls\",\"sampled_calls\":\"" + fmt_u64(errors) +
+            "\",\"site_index\":" + fmt_i64(index) + ",\"type_args_hash\":\"" + empty + "\"}") catch { return 1 }
+    }
     let refs = sites.to_str() catch { return 1 }
     let counts = calls.to_str() catch { return 1 }
     let triple = text(target)
     let build = blake3_hex(triple + refs)
-    let workload = blake3_hex(counts)
+    let workload = blake3_hex(counts + arenas + coros)
     let run = byte_slice(blake3_hex(build + workload), 0, 32)
     let w = fmt_u64(builtin.to[u64](workers))
     let t = fmt_u64(total)
-    let payload = "{\"anchor_version\":1,\"arena_rows\":[],\"build_id\":\"" + build +
-        "\",\"compiler_revision\":\"kpgo-v1\",\"coro_rows\":[],\"coverage\":{\"accepted\":\"" + t +
+    let payload = "{\"anchor_version\":1,\"arena_rows\":[" + arenas + "],\"build_id\":\"" + build +
+        "\",\"compiler_revision\":\"kpgo-v1\",\"coro_rows\":[" + coros + "],\"coverage\":{\"accepted\":\"" + t +
         "\",\"armed_workers\":" + w + ",\"attempts\":\"" + t + "\",\"complete\":true,\"dropped\":\"0\",\"expected_workers\":" +
         w + ",\"overflow_rows\":\"0\",\"reason\":null,\"sample_period\":1,\"unresolved_sites\":\"0\"},\"cpu_features_hash\":\"" +
         blake3_hex("generic") + "\",\"duration_ns\":\"0\",\"generic_rows\":[" + counts +

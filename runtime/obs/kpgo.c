@@ -1,5 +1,6 @@
 // Train-only worker shards. Each slot has one writer. The process collector
 // retains the shard after thread exit and snapshots it before domain shutdown.
+#include "keel/runtime/rt_perf_counters.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,7 +54,12 @@ static int compare(const void *a, const void *b) {
     return strcmp(((const row *)a)->key, ((const row *)b)->key);
 }
 
-extern int32_t kova_train_export(const row *, int64_t, const char *, const char *, uint32_t);
+typedef struct {
+    uint64_t growth, oversized, errors, suspends, fallbacks;
+} slow_counts;
+
+extern int32_t kova_train_export(const row *, int64_t, const char *, const char *, uint32_t,
+                                 const slow_counts *);
 
 void kova_train_flush(const char *path, const char *target) {
     if (!*path) path = getenv("KOVA_PGO_OUT");
@@ -79,7 +85,12 @@ void kova_train_flush(const char *path, const char *target) {
             rows[used - 1].counts[j] += rows[i].counts[j];
         }
     }
-    if (kova_train_export(rows, (int64_t)used, path, target, atomic_load(&workers))) goto failure;
+    keel_perf_counters_t snapshot;
+    keel_perf_counters_snapshot(&snapshot);
+    slow_counts slow = {snapshot.chunk_slow_path_growth, snapshot.chunk_slow_path_oversized,
+                        snapshot.cold_err_allocs_total, snapshot.stackless_suspends,
+                        snapshot.stackless_fallbacks};
+    if (kova_train_export(rows, (int64_t)used, path, target, atomic_load(&workers), &slow)) goto failure;
     free(rows);
     return;
 failure:
