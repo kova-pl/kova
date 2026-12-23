@@ -2,6 +2,7 @@ package signal_unit
 
 import std.signal.{ShutdownSignal, Signal, SignalErr, signal_from_num, signal_name, signal_to_num}
 import std.sync.{Completion, Mutex}
+import std.time.{Duration, Deadline}
 import std.task.{TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
 
 @cfg(target_os: "macos")
@@ -25,14 +26,14 @@ fn expect_error[T](result: Result[T, SignalErr], expected: SignalErr, message: S
 }
 
 fn expect_empty(watcher: ShutdownSignal, timeout_ms: i64) -> void {
-    match watcher.wait_timeout_ms(timeout_ms) {
+    match watcher.wait_timeout(Duration.from_ms(timeout_ms)) {
         Ok(None) => {},
         _ => assert_msg(false, "expected a timeout with no pending signal"),
     }
 }
 
 fn expect_delivery(watcher: ShutdownSignal, expected: Signal) -> void {
-    match watcher.wait_timeout_ms(1000) {
+    match watcher.wait_timeout(Duration.from_ms(1000)) {
         Ok(Some(actual)) => assert_msg(actual == expected, "expected " + signal_name(expected)),
         _ => assert_msg(false, "no delivery for " + signal_name(expected)),
     }
@@ -77,7 +78,7 @@ fn test_shutdown_subscription_is_exclusive_and_can_be_reopened_after_close() {
     trigger(watcher, Signal.SigTerm)
     watcher.close()
     expect_error(watcher.wait(), SignalErr.Closed, "closed watcher cannot wait")
-    expect_error(watcher.wait_timeout_ms(50), SignalErr.Closed, "closed watcher cannot wait with a deadline")
+    expect_error(watcher.wait_timeout(Duration.from_ms(50)), SignalErr.Closed, "closed watcher cannot wait with a deadline")
     expect_error(watcher.trigger_for_test(Signal.SigInt), SignalErr.Closed, "closed watcher cannot trigger")
 
     let reopened = ShutdownSignal.watch() catch {
@@ -86,7 +87,7 @@ fn test_shutdown_subscription_is_exclusive_and_can_be_reopened_after_close() {
     }
     defer reopened.close()
     watcher.close()
-    expect_error(watcher.wait_timeout_ms(50), SignalErr.Closed, "stale watcher cannot wait")
+    expect_error(watcher.wait_timeout(Duration.from_ms(50)), SignalErr.Closed, "stale watcher cannot wait")
     expect_error(watcher.trigger_for_test(Signal.SigInt), SignalErr.Closed, "stale watcher cannot trigger")
     expect_empty(reopened, 10)
     trigger(reopened, Signal.SigInt)
@@ -102,8 +103,8 @@ fn test_empty_waits_and_invalid_deadlines_leave_the_subscription_usable() {
     defer watcher.close()
     expect_empty(watcher, 0)
     expect_empty(watcher, 10)
-    expect_error(watcher.wait_timeout_ms(-1), SignalErr.InvalidSignal, "negative timeout must be invalid")
-    expect_error(watcher.wait_timeout_ms(9223372036854775807), SignalErr.System, "deadline overflow must fail")
+    expect_error(watcher.wait_timeout(Duration.from_ms(-1)), SignalErr.InvalidSignal, "negative timeout must be invalid")
+    expect_error(watcher.wait_timeout(Duration.from_ns(9223372036854775807)), SignalErr.System, "deadline overflow must fail")
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
 }
@@ -153,6 +154,51 @@ fn test_synthetic_signals_retain_order_and_repeated_deliveries() {
     defer next.close()
 }
 
+extern "C" fn signal_test_raise_interrupt() -> i32
+extern "C" fn signal_test_raise_coalesced_term() -> i32
+extern "C" fn signal_test_save_term_handler() -> i32
+extern "C" fn signal_test_check_term_handler(watching: i32) -> i32
+
+@cfg(target_os: "macos")
+fn check_process_signals() -> void { check_posix_signals() }
+@cfg(target_os: "linux")
+fn check_process_signals() -> void { check_posix_signals() }
+@cfg(target_os: "windows")
+fn check_process_signals() -> void {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for shutdown delivery")
+        return
+    }
+    defer watcher.close()
+    trigger(watcher, Signal.SigInt)
+    expect_delivery(watcher, Signal.SigInt)
+    trigger(watcher, Signal.SigTerm)
+    expect_delivery(watcher, Signal.SigTerm)
+    expect_empty(watcher, 10)
+}
+
+fn check_posix_signals() -> void {
+    assert_eq(builtin.to[i64](unsafe { signal_test_save_term_handler() }), 0)
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not install process signal handlers")
+        return
+    }
+    defer watcher.close()
+    assert_eq(builtin.to[i64](unsafe { signal_test_check_term_handler(1) }), 0)
+    assert_eq(builtin.to[i64](unsafe { signal_test_raise_interrupt() }), 0)
+    expect_delivery(watcher, Signal.SigInt)
+    assert_eq(builtin.to[i64](unsafe { signal_test_raise_coalesced_term() }), 0)
+    expect_delivery(watcher, Signal.SigTerm)
+    expect_empty(watcher, 10)
+    watcher.close()
+    assert_eq(builtin.to[i64](unsafe { signal_test_check_term_handler(0) }), 0)
+}
+
+@test("shutdown handlers deliver process signals and restore the previous handler")
+fn test_shutdown_handlers_deliver_process_signals_and_restore_the_previous_handler() {
+    check_process_signals()
+}
+
 @test("closing a subscription wakes its pending waiter")
 fn test_closing_a_subscription_wakes_its_pending_waiter() {
     let watcher = ShutdownSignal.watch() catch {
@@ -174,13 +220,13 @@ fn test_closing_a_subscription_wakes_its_pending_waiter() {
     }) catch { assert_msg(false, "could not spawn waiter") }
     // The local scheduler runs the first task until it parks, then the second.
     manager.spawn(move || {
-        busy.set(match watcher.wait_timeout_ms(0) {
+        busy.set(match watcher.wait_timeout(Duration.from_ms(0)) {
             Err(error) => error == SignalErr.Busy,
             Ok(_) => false,
         })
         watcher.close()
     }) catch { assert_msg(false, "could not spawn closer") }
-    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "close test did not finish")
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "close test did not finish")
     assert_msg(busy.get(), "second concurrent waiter must be busy")
     assert_msg(closed.get(), "closing must wake the first waiter with Closed")
 }
@@ -205,11 +251,199 @@ fn test_an_already_canceled_task_cannot_wait_for_a_signal() {
             Ok(_) => {},
         }
     }) catch { assert_msg(false, "could not spawn canceled waiter") }
-    assert_msg(manager.join(monotonic_now_ns() + 5000000000), "canceled wait did not finish")
-    match canceled.wait_until(monotonic_now_ns() + 1000000000) {
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "canceled wait did not finish")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "wait must report Canceled"),
     }
     trigger(watcher, Signal.SigTerm)
     expect_delivery(watcher, Signal.SigTerm)
+}
+
+@test("cancellation wakes a pending signal waiter")
+fn test_cancellation_wakes_a_pending_signal_waiter() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for pending cancellation")
+        return
+    }
+    defer watcher.close()
+    // A canceled task cannot acquire a mutex to report its result.
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    scope.spawn(move || {
+        match watcher.wait() {
+            Err(error) => {
+                if error == SignalErr.Canceled { canceled.complete() }
+            },
+            Ok(_) => {},
+        }
+    }) catch { assert_msg(false, "could not spawn pending waiter") }
+    manager.spawn(move || {
+        // The first task parks on the local scheduler before this task runs.
+        expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Busy, "wait must be pending before cancellation")
+        scope.cancel()
+    }) catch { assert_msg(false, "could not spawn canceling task") }
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "pending wait did not finish after cancellation")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "cancellation must wake the waiter with Canceled"),
+    }
+    trigger(watcher, Signal.SigTerm)
+    expect_delivery(watcher, Signal.SigTerm)
+}
+
+extern "C" fn keel_rt_isolate_call(entry: extern "C" fn(usize) -> i64, arg: usize,
+    decide: usize, ctx: usize, result: usize, trap: usize) -> bool
+extern "C" fn keel_sched_obs_set_resource_wait_hook_for_test(hook: extern "C" fn(usize), arg: usize)
+extern "C" fn keel_signal_test_wait_and_trap()
+extern "C" fn keel_trap(message: String)
+
+struct WaitTrapCtx {
+    watcher: ShutdownSignal,
+    close_during_wait: bool,
+}
+
+@cfg(target_os: "windows")
+fn signal_trap_recovery_supported() -> bool { return false }
+@cfg(target_os: "linux")
+fn signal_trap_recovery_supported() -> bool { return true }
+@cfg(target_os: "macos")
+fn signal_trap_recovery_supported() -> bool { return true }
+
+fn run_isolated_wait_trap(watcher: ShutdownSignal, close_during_wait: bool) -> bool {
+    if !signal_trap_recovery_supported() {
+        // Windows native trap recovery cannot cross the signal await boundary yet.
+        let _ = watcher
+        let _ = close_during_wait
+        return true
+    }
+    let mut ctx = WaitTrapCtx {
+        watcher: watcher,
+        close_during_wait: close_during_wait,
+    }
+    let ctx_addr = unsafe { builtin.addr(builtin.stack_addr(ctx)) }
+    let trapped = Mutex[bool].create(false)
+    defer trapped.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    manager.spawn(move || {
+        let entry: extern "C" fn(usize) -> i64 = |addr: usize| {
+            let _current = unsafe { *ptr.from_addr[*const WaitTrapCtx](addr) }
+            unsafe { keel_signal_test_wait_and_trap() }
+            return 0
+        }
+        let hook: extern "C" fn(usize) = |addr: usize| {
+            let state = unsafe { ptr.from_addr[*mut WaitTrapCtx](addr) }
+            let current = unsafe { (*state).watcher }
+            let close_during = unsafe { (*state).close_during_wait }
+            unsafe {
+                *state = WaitTrapCtx {
+                    watcher: current,
+                    close_during_wait: close_during,
+                }
+            }
+            if close_during {
+                current.close()
+            }
+        }
+        unsafe { keel_sched_obs_set_resource_wait_hook_for_test(hook, ctx_addr) }
+        let ok = unsafe { keel_rt_isolate_call(entry, ctx_addr, 0, 0, 0, 0) }
+        trapped.set(!ok)
+    }) catch { assert_msg(false, "could not spawn trapping signal waiter") }
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "trapping wait did not finish")
+    return trapped.get()
+}
+
+@test("a trap during signal wait clears waiting state so close releases the reader")
+fn test_trap_during_signal_wait_clears_waiting_state_so_close_releases_reader() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for trap unwind test")
+        return
+    }
+    defer watcher.close()
+    assert_msg(run_isolated_wait_trap(watcher, false), "signal wait must trap during await_signal")
+    expect_empty(watcher, 0)
+    watcher.close()
+    expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Closed, "closed watcher cannot wait after trap")
+
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "close after waiter trap must release the reader")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigInt)
+    expect_delivery(reopened, Signal.SigInt)
+}
+
+@test("a trap during signal wait retires the reader when closed concurrently")
+fn test_trap_during_signal_wait_retires_reader_when_closed_concurrently() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for concurrent close trap test")
+        return
+    }
+    defer watcher.close()
+    assert_msg(run_isolated_wait_trap(watcher, true), "signal wait must trap after concurrent close")
+    watcher.close()
+    expect_error(watcher.wait_timeout(Duration.from_ms(0)), SignalErr.Closed, "closed watcher cannot wait after concurrent trap")
+
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "wait unwind must retire the reader when closed concurrently")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigTerm)
+    expect_delivery(reopened, Signal.SigTerm)
+}
+
+@test("normal delivery, timeout, cancellation, and trap all leave signal watch reusable")
+fn test_all_signal_wait_exit_paths_leave_watch_reusable() {
+    let watcher = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not subscribe for exit-path matrix")
+        return
+    }
+    defer watcher.close()
+
+    // 1. Normal signal delivery
+    trigger(watcher, Signal.SigInt)
+    expect_delivery(watcher, Signal.SigInt)
+
+    // 2. Timeout
+    expect_empty(watcher, 10)
+
+    // 3. Cancellation
+    let canceled = Completion.create()
+    defer canceled.destroy()
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    manager.spawn(move || {
+        cancel_current()
+        match watcher.wait() {
+            Err(error) => {
+                if error == SignalErr.Canceled { canceled.complete() }
+            },
+            Ok(_) => {},
+        }
+    }) catch { assert_msg(false, "could not spawn canceled waiter in matrix") }
+    assert_msg(manager.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)), "canceled wait in matrix did not finish")
+    match canceled.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "cancellation exit path must report Canceled"),
+    }
+
+    // 4. Trap during await_signal
+    assert_msg(run_isolated_wait_trap(watcher, false), "trap exit path must unwind")
+
+    // Close, recreate, and wait again
+    watcher.close()
+    let reopened = ShutdownSignal.watch() catch {
+        assert_msg(false, "could not recreate signal watch after all four exit paths")
+        return
+    }
+    defer reopened.close()
+    trigger(reopened, Signal.SigTerm)
+    expect_delivery(reopened, Signal.SigTerm)
 }
