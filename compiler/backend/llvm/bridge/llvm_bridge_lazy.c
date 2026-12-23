@@ -381,11 +381,9 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bri
     if (!ensure_bridge_loaded()) { if (out_cgu != NULL) *out_cgu = NULL; return report_unavailable(error); }
     if (g_bridge_vt.cgu_create_with_cpu != NULL)
         return g_bridge_vt.cgu_create_with_cpu(options, target_cpu, out_cgu, error);
-    if (target_cpu == NULL || target_cpu[0] == '\0' || strcmp(target_cpu, "generic") == 0)
-        return g_bridge_vt.cgu_create(options, out_cgu, error);
     if (error != NULL)
         (void)snprintf(error->message, sizeof(error->message),
-                       "target CPU '%s' requires cgu_create_with_cpu", target_cpu);
+                       "loaded bridge library does not support keel_llvm_bridge_cgu_create_with_cpu");
     return KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET;
 }
 keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
