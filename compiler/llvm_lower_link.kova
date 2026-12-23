@@ -643,7 +643,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
     let enable_icf = options.opt_level > 0 && unsafe { keel_env_get("KOVA_NO_ICF") } != "1"
-    let debug_fast_link = options.opt_level == 0 && !shared && !options.self_link &&
+    let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
                           static_sysroot == "" &&
                           unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN") } != "1" &&
@@ -728,6 +728,21 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
+    if options.test_heap_budget {
+        // Reuse the benchmark wrappers so direct malloc calls (including
+        // Vec/Bytes growth) are counted even if immediately freed.
+        for symbol in ["malloc", "calloc", "realloc", "free"] {
+            if is_macos {
+                args.push("-alias")
+                args.push("_keel_bench_" + symbol)
+                args.push("_" + symbol)
+            } else if format == "linux" {
+                args.push("--wrap=" + symbol)
+            } else {
+                return Err("test heap allocation budgets require macOS or Linux")
+            }
+        }
+    }
     // Root the public recorder API even with section GC. In off mode the
     // standalone archive member (including its TLS) is never extracted.
     if options.obs_mode != "off" {

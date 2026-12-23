@@ -14,7 +14,7 @@ import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 
 // ── Lightweight Helpers ───────────────────────────────────────────────────────
 
@@ -1932,6 +1932,8 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                            mut hir: TypedHir, ctx: HirResolveContext) -> (TypedHir, Option[AstArena], Option[SyntaxTokenStream]) {
     let synth = buf_new()
     let test_names = DomainVec[String].new()
+    let budgets = DomainSet[String].new()
+    defer budgets.destroy()
     defer test_names.destroy()
     let mut fi: i64 = 0
     while fi < asts.len() {
@@ -2031,17 +2033,24 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                     }
                     dnames.destroy()
                 }
-            } else if test_mode && decl.kind == AST_FN_DECL {
+            } else if decl.kind == AST_FN_DECL {
                 let fname = arena.str_at(decl.data0)
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
+                let (budget, limit) = hdrv_find_ann_raw(arena, ann_list, "budget")
+                if !test_mode && !budget { i += 1; continue }
                 let (has_t, traw) = hdrv_find_ann_raw(arena, ann_list, "test")
+                if budget && (!has_t || limit != "max_heap_allocs : 0") {
+                    hir.diags.error("E0803", decl.span, "expected @budget(max_heap_allocs: 0) on a @test function")
+                }
+                if !test_mode { i += 1; continue }
                 let stream_opt = if fi < streams.len() { Some(streams.index_get(fi)) } else { None }
                 let ann_check = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 let cfg_off = ann_check.cfg_disabled
                 ann_check.destroy()
                 if has_t && !cfg_off && hdrv_extract_named_str(traw, "todo").is_none() {
                     test_names.push(fname)
+                    if budget { let _ = budgets.insert(fname) }
                 }
             }
             i += 1
@@ -2058,7 +2067,14 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
             app.link_sym = hir.pool.intern_sym(hir_mangle_fn_link(hir.module.pkg_name, "$application_main", false, false, false))
             funcs.index_set(hir_i64(id), app)
         }
+        // Start accounting outside the measured calls. The PASS printer and
+        // other tests must never be charged against the next test's budget.
+        if budgets.len() > 0 {
+            buf_push_str(synth, "extern \"C\" fn keel_bench_native_start() -> void\n")
+            buf_push_str(synth, "extern \"C\" fn keel_bench_thread_native_calls() -> u64\n")
+        }
         buf_push_str(synth, "fn main() -> void {\n")
+        if budgets.len() > 0 { buf_push_str(synth, "    unsafe { keel_bench_native_start() }\n") }
         let mut ti: i64 = 0
         while ti < test_names.len() {
             let tn = test_names.index_get(ti)
@@ -2067,10 +2083,17 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 let tf = hir.funcs.index_get(hir_i64(tfid))
                 if hir.pool.type_row(tf.ret_type).kind == HIR_TY_RES { is_res = true }
             }
+            if budgets.contains(tn) {
+                buf_push_str(synth, "    let before_" + tn + " = unsafe { keel_bench_thread_native_calls() }\n")
+            }
             if is_res {
                 buf_push_str(synth, "    let _ = " + tn + "() catch { assert_msg(false, " + hdrv_quote("test failed: " + tn) + ") }\n")
             } else {
                 buf_push_str(synth, "    " + tn + "()\n")
+            }
+            if budgets.contains(tn) {
+                buf_push_str(synth, "    assert_msg(unsafe { keel_bench_thread_native_calls() } == before_" +
+                    tn + ", " + hdrv_quote("heap allocation budget exceeded: " + tn + " (max_heap_allocs: 0)") + ")\n")
             }
             buf_push_str(synth, "    println(" + hdrv_quote("[PASS] " + tn) + ")\n")
             ti += 1

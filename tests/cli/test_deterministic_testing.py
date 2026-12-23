@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -135,3 +136,39 @@ fn unfinished() -> void { with_deterministic(7, pending) }
         run = self.cli("test", self.source)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("deterministic test left resources pending", run.stderr)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "native allocator hooks")
+    def test_heap_budget_counts_allocations_even_after_free(self):
+        source = """
+import std.collections.{Vec}
+
+@test("unrelated")
+fn unrelated() -> void {
+    let data = Vec[i64].with_capacity(1)
+    data.drop()
+}
+
+@test("no heap")
+@budget(max_heap_allocs: 0)
+fn limited() -> void {
+    let mut data = Vec[i64].new()
+    assert(data.len() == 0)
+    data.drop()
+}
+"""
+        self.source.write_text(source)
+        run = self.cli("test", self.source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("[PASS] limited", run.stdout)
+        self.source.write_text(source.replace("assert(data.len() == 0)", "data.push(42)"))
+        for _ in range(2):
+            failed = self.cli("test", self.source)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("heap allocation budget exceeded: limited", failed.stderr)
+            self.assertNotIn("[PASS] limited", failed.stdout)
+
+    def test_unknown_budget_is_not_silently_ignored(self):
+        self.source.write_text('@budget(typo: 0) @test("bad") fn bad() {}\n')
+        run = self.cli("test", self.source)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("@budget(max_heap_allocs: 0)", run.stderr)

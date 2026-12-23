@@ -2270,6 +2270,19 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
 
 // ── Top-Level Zero-KIR Parallel Build / Run / Check Dispatcher ────────────────
 
+// Scan the entry artifact so cached and freshly synthesized tests get the
+// same allocator hooks without changing links for ordinary test packages.
+fn qbuild_has_test_budget(blob: DomainBytes) -> Result[bool, String] {
+    let funcs = cbpir_read_section_dir(blob, 6)?
+    for i in 0..builtin.bitcast[i64](funcs.count) {
+        let fd = cbpir_read_func(blob, qdb_u32(i))?
+        if (fd.flags & CBPIR_FN_EXTERN) != 0 && cbpir_read_sym_str(blob, fd.link_sym)? == "keel_bench_thread_native_calls" {
+            return Ok(true)
+        }
+    }
+    return Ok(false)
+}
+
 fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
     return driver_test_program_args(plan)
 }
@@ -2933,7 +2946,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
     let roots = host_llvm_default_roots()
+    let test_budget = is_test_cmd && (qbuild_has_test_budget(
+        db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
+    ) catch err { return qbuild_err(err) })
     let backend_opts = LilBackendOptions {
+        test_heap_budget: test_budget,
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
