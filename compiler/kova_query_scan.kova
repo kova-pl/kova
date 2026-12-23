@@ -19,6 +19,17 @@ pub struct ScannedPackageHeader {
     pub imports: DomainVec[String],
 }
 
+pub struct ScannedSourceIdentity {
+    pub decl_index: DeclIndex,
+    pub body_hashes: BodyHashMap,
+}
+
+impl ScannedSourceIdentity {
+    pub fn destroy(self) -> void {
+        self.body_hashes.destroy()
+    }
+}
+
 impl ScannedPackageHeader {
     pub fn destroy(self) -> void {
         self.imports.destroy()
@@ -97,6 +108,123 @@ fn scan_skip_quoted(src: String, n: i64, mut i: i64, quote: i64) -> i64 {
         i += 1
     }
     return i
+}
+
+fn scan_find_matching_brace(src: String, n: i64, open: i64) -> i64 {
+    let mut depth: i64 = 0
+    let mut i = open
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 47 && i + 1 < n {
+            let next = unsafe { keel_str_byte_at_known(src, n, i + 1) }
+            if next == 47 || next == 42 {
+                i = scan_skip_ws_and_comments(src, n, i)
+                continue
+            }
+        }
+        if ch == 123 { depth += 1 }
+        else if ch == 125 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn scan_find_fn_body_open(src: String, n: i64, start: i64) -> (i64, i64) {
+    let mut i = start
+    let mut parens: i64 = 0
+    let mut brackets: i64 = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 47 && i + 1 < n {
+            let next = unsafe { keel_str_byte_at_known(src, n, i + 1) }
+            if next == 47 || next == 42 {
+                i = scan_skip_ws_and_comments(src, n, i)
+                continue
+            }
+        }
+        if ch == 40 { parens += 1 }
+        else if ch == 41 && parens > 0 { parens -= 1 }
+        else if ch == 91 { brackets += 1 }
+        else if ch == 93 && brackets > 0 { brackets -= 1 }
+        else if ch == 123 && parens == 0 && brackets == 0 {
+            let close = scan_find_matching_brace(src, n, i)
+            return (i, close)
+        } else if ch == 59 && parens == 0 && brackets == 0 {
+            return (-1, -1)
+        }
+        i += 1
+    }
+    return (-1, -1)
+}
+
+pub fn scan_source_identity(src: String) -> ScannedSourceIdentity {
+    let n = str_len(src)
+    let canonical = buf_new()
+    let bodies = BodyHashMap.empty()
+    let mut i: i64 = 0
+    let mut copied: i64 = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 47 && i + 1 < n {
+            let next = unsafe { keel_str_byte_at_known(src, n, i + 1) }
+            if next == 47 || next == 42 {
+                i = scan_skip_ws_and_comments(src, n, i)
+                continue
+            }
+        }
+        if scan_is_ident_start(ch) {
+            let word_start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+            let word = str_slice(src, word_start, i)
+            if word == "fn" {
+                let name_start = scan_skip_ws_and_comments(src, n, i)
+                let mut name_end = name_start
+                while name_end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, name_end) }) { name_end += 1 }
+                let name = if name_end > name_start { str_slice(src, name_start, name_end) } else { "<anonymous>" }
+                let (open, close) = scan_find_fn_body_open(src, n, i)
+                if open >= 0 && close >= open {
+                    if open > copied { buf_push_str(canonical, str_slice(src, copied, open)) }
+                    buf_push_str(canonical, "{}")
+                    let body = str_slice(src, open, close + 1)
+                    bodies.items.push(BodyHashEntry {
+                        fn_name: name,
+                        decl_index: qdb_u32(bodies.items.len()),
+                        digest: query_hash_blake3_u64(body),
+                    })
+                    copied = close + 1
+                    i = close + 1
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    if copied < n { buf_push_str(canonical, str_slice(src, copied, n)) }
+    let canonical_src = buf_as_str(canonical)
+    return ScannedSourceIdentity {
+        decl_index: DeclIndex {
+            digest: query_hash_blake3_u64(canonical_src),
+            source_digest: query_hash_blake3_u64(src),
+        },
+        body_hashes: bodies,
+    }
 }
 
 fn scan_read_dotted_path(src: String, n: i64, mut i: i64) -> (String, i64) {
