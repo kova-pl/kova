@@ -20,6 +20,12 @@ import client_pool
 
 const MAX_INTERIM_RESPONSES: i64 = 16
 
+struct PreparedRequest {
+    head: String,
+    chunked: bool,
+    body: Bytes,
+}
+
 pub struct HttpIncomingResponse {
     pub status: i64,
     pub content_type: String,
@@ -243,21 +249,32 @@ impl HttpClientConn {
         return Ok(headers)
     }
 
-    fn send_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
-        keep_alive: bool) -> Result[void, HttpErr] {
-        self.socket.check()?
+    fn prepare_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
+        keep_alive: bool) -> Result[PreparedRequest, HttpErr] {
         let parts = split_target(path)
         let mut request = HttpRequest { method: method.as_str(), path: parts.path, query: parts.query,
             headers: http_trace_request_headers(headers), body: move body }
         let fields = inspect_headers(request.headers)?
         let head = format_request_head(mut request, fields, keep_alive, self.socket.limits.body_bytes)?
-        if fields.chunked {
-            self.socket.send_text(head)?
+        let HttpRequest { body: move payload, .. } = move request
+        return Ok(PreparedRequest { head: head, chunked: fields.chunked, body: move payload })
+    }
+
+    fn send_prepared(self, move request: PreparedRequest) -> Result[void, HttpErr] {
+        self.socket.check()?
+        if request.chunked {
+            self.socket.send_text(request.head)?
             let mut writer = self.chunk_writer()
             writer.write_chunk(request.body.as_slice())?
             return writer.finish()
         }
-        return self.socket.send_spans(head, http_bytes_address(request.body.as_slice()), request.body.len())
+        return self.socket.send_spans(request.head, http_bytes_address(request.body.as_slice()), request.body.len())
+    }
+
+    fn send_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
+        keep_alive: bool) -> Result[void, HttpErr] {
+        let request = self.prepare_request(method, path, headers, move body, keep_alive)?
+        return self.send_prepared(move request)
     }
 
     fn request_with_connection(self, method: HttpMethod, path: String, content_type: String,
@@ -276,11 +293,21 @@ impl HttpClientConn {
         return self.receive(method)
     }
 
+    fn prepare_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
+        content_type: String, body: String) -> Result[PreparedRequest, HttpErr] {
+        let bytes = http_bytes_from_text(body)?
+        return self.prepare_request(method, path, self.request_headers(extra_headers, content_type)?, move bytes, true)
+    }
+
+    fn exchange(self, method: HttpMethod, move request: PreparedRequest) -> Result[HttpResponse, HttpErr] {
+        self.send_prepared(move request)?
+        return self.receive(method)
+    }
+
     pub fn request_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        let bytes = http_bytes_from_text(body)?
-        self.send_request(method, path, self.request_headers(extra_headers, content_type)?, move bytes, true)?
-        return self.receive(method)
+        let request = self.prepare_with_headers(method, path, extra_headers, content_type, body)?
+        return self.exchange(method, move request)
     }
 
     pub fn request_stream(self, method: HttpMethod, path: String, extra_headers: String,
