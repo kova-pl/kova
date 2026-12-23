@@ -119,6 +119,22 @@ class BenchTests(unittest.TestCase):
                 data = self.standalone_counters(flag)
                 self.assertIn("native_alloc_calls", data["logical_counters"])
 
+    @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires native allocation hooks")
+    def test_native_alloc_bytes_across_runs(self):
+        self.main.write_text("""package workload
+import std.process.{current_pid}
+import std.fmt.{fmt_i64}
+fn main() -> i64 {
+    println("value " + fmt_i64(current_pid() % 10))
+    return 0
+}
+""")
+        args = ("--alloc-audit", "--warmup=0", "--json")
+        single = json.loads(self.bench(*args, "--runs=1"))["data"]["logical_counters"]
+        multi = json.loads(self.bench(*args, "--runs=2"))["data"]["logical_counters"]
+        self.assertGreater(single["native_alloc_bytes"], 0)
+        self.assertEqual(multi["native_alloc_bytes"], single["native_alloc_bytes"])
+
     def test_standalone_pmu(self):
         data = self.standalone_counters("--pmu")
         self.assertIn(data["pmu"]["status"], ("ok", "unavailable"))
