@@ -46,6 +46,44 @@ class ComptimeDeriveTests(unittest.TestCase):
                 output = self.invoke("test", HERE / f"{suite}_test.kova")
                 self.assertEqual(output.count("[PASS]"), count, output)
 
+    def test_duplicate_codec_tags(self):
+        for kind, declaration in (
+            ("variant", "enum Wire { @codec(tag: 1) First, Second }"),
+            ("variant", "enum Wire { @codec(tag: 7) First, @codec(tag: 7) Second }"),
+            ("field", "struct Wire { @codec(tag: 2) pub a: i64, pub b: i64 }"),
+            ("field", "struct Wire { pub a: i64, @codec(tag: 1) pub b: i64 }"),
+            ("field", "struct Wire { @codec(tag: 7) pub a: i64, @codec(tag: 7) pub b: i64 }"),
+        ):
+            for call in ("w.encode_bytes()", "Wire.decode_bytes(raw)"):
+                with self.subTest(declaration=declaration, call=call):
+                    output = self.check(f"""
+import std.derive.{{Codec, codec}}
+@derive(Codec)
+{declaration}
+fn probe(w: Wire, raw: []u8) {{ let _ = {call} }}
+""", "E0202")
+                    self.assertIn(f"distinct_codec_{kind}_tag", output)
+
+    def test_valid_codec_tags(self):
+        self.check("""
+import std.derive.{Codec, codec}
+@derive(Codec)
+struct Wire {
+    pub first: i64,
+    @codec(skip: true) pub ignored: i64,
+    @codec(tag: 2) pub third: i64,
+    @codec(tag: 3) pub fourth: i64,
+}
+@derive(Codec)
+enum Event { @codec(tag: 1) Start, @codec(tag: 0) Stop }
+fn probe(w: Wire, e: Event) {
+    let record = w.encode_bytes()
+    let event = e.encode_bytes()
+    let _ = Wire.decode_bytes(record.as_slice())
+    let _ = Event.decode_bytes(event.as_slice())
+}
+""")
+
     def test_value_cycles(self):
         for fields in ("next: Cycle", "next: Link"):
             with self.subTest(fields=fields):
