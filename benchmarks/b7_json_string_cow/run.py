@@ -307,7 +307,7 @@ def build(compiler, archive, work, env, include_serde_json=False):
             args = ["rustc", "--edition=2024", "-C", "opt-level=3", "-C", "debug-assertions=no",
                     "-o", binary, source]
         elif profile == "rust-serde-json":
-            command(["cargo", "build", "--release", "--offline", "--manifest-path",
+            command(["cargo", "build", "--release", "--locked", "--manifest-path",
                      SUITE / "rust/serde_json_specimen/Cargo.toml"], cwd=SUITE, env=env, timeout=300)
             built = SUITE / "rust/serde_json_specimen/target/release/b7-serde-json"
             require(built.is_file(), f"cargo did not produce {built}")
