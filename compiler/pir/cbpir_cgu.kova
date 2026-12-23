@@ -1416,6 +1416,44 @@ fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: Cbp
     return Ok(result)
 }
 
+// Keep the entry and vtable owner fixed. Move matched hot definitions to
+// that CGU, preserving the sorted FuncId contract and cold shard order.
+pub fn cbpir_cluster_hot(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
+                         hot: DomainMap[String, bool]) -> Result[void, String] {
+    if shards.len() < 2 || hot.is_empty() { return Ok(void) }
+    let mut first = shards.index_get(0)
+    let mut next: i64 = 1
+    for i in 1..shards.len() {
+        let mut shard = shards.index_get(i)
+        let mut keep: i64 = 0
+        for j in 0..shard.fn_ids.len() {
+            let fid = shard.fn_ids.index_get(j)
+            let fd = cbpir_read_func(blob, fid)?
+            let link = if fd.link_sym == CBPIR_NONE { "" } else { cbpir_read_sym_str(blob, fd.link_sym)? }
+            let name = if link == "" { cbpir_read_sym_str(blob, fd.name_sym)? } else { link }
+            if hot.contains(name) {
+                let pod = cbpir_read_pod(blob, fd.pod_index)?
+                let weight = builtin.to[i64](pod.insts_len) + 1
+                first.inst_weight += weight
+                shard.inst_weight -= weight
+                first.fn_ids.push(fid)
+            } else {
+                if keep != j { let _ = shard.fn_ids.set(keep, fid) }
+                keep += 1
+            }
+        }
+        while shard.fn_ids.len() > keep { let _ = shard.fn_ids.pop() }
+        if keep == 0 { shard.destroy(); continue }
+        shard.shard_id = cgu_u32(next)
+        let _ = shards.set(next, shard)
+        next += 1
+    }
+    while shards.len() > next { let _ = shards.pop() }
+    cbpir_cgu_sort_u32_vec(mut first.fn_ids)
+    let _ = shards.set(0, first)
+    return Ok(void)
+}
+
 // Deterministic CGU partitioner directly over a validated CBPIR v1 binary blob.
 // - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
 // - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).

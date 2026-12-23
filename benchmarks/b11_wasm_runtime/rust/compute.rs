@@ -147,7 +147,8 @@ pub extern "C" fn compute(iterations: i64) -> i64 {
     for word in sha {
         fold = fold.wrapping_mul(33).wrapping_add(i64::from(word));
     }
-    checksum ^ fold ^ state
+    // Keep the exported result observable to the host and prevent workload DCE.
+    core::hint::black_box(checksum ^ fold ^ state)
 }
 
 #[no_mangle]
@@ -158,5 +159,5 @@ pub extern "C" fn math_kernel(iterations: i64) -> f64 {
         acc = acc + x.sin() * 0.5 + x.cos() * 0.25 + x.ln().exp() * 0.125 +
             x.sqrt() * 0.0625 + x.powf(1.5) * 0.03125;
     }
-    acc
+    core::hint::black_box(acc)
 }

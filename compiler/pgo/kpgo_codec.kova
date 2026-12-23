@@ -2,6 +2,7 @@
 //! Parse it directly so a map cannot silently discard duplicate fields.
 package stage1.pgo.kpgo_codec
 
+import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex}
 import std.bytes.{Bytes}
 import std.text.{byte_at, byte_slice, is_valid_utf8}
@@ -24,7 +25,19 @@ fn before(a: String, b: String) -> bool {
     return a.len() < b.len()
 }
 
+pub struct KpgoCounts {
+    pub calls: u64, pub taken: u64,
+}
+
+pub struct KpgoIndex {
+    pub sites: DomainMap[String, KpgoCounts],
+    pub peak: u64,
+}
+
 struct Reader {
+    rows: Option[DomainMap[i64, KpgoCounts]] = None,
+    index_by_key: Option[DomainMap[String, KpgoCounts]] = None,
+    peak: u64 = 0,
     s: String, pos: i64 = 0, highest: i64 = -1, sites: i64 = 0,
 }
 
@@ -236,18 +249,23 @@ impl Reader {
         if self.eat("]") { return Ok(void) }
         while true {
             self.need("{\"attributed_cost\":")?
-            let _ = self.count()?
+            let taken = self.count()?
             self.need(",\"cost_metric\":")?
             let metric = self.string_value()?
             if metric != "cpu" && metric != "instructions" && metric != "calls" { return Err("invalid cost") }
             self.need(",\"sampled_calls\":")?
-            let _ = self.count()?
+            let calls = self.count()?
             self.need(",\"site_index\":")?
             let index = self.index()?
             self.need(",\"type_args_hash\":")?
             let hash = self.digest(64)?
             if index < last || (index == last && !before(previous, hash)) { return Err("generic order") }
             last = index
+            if let Some(rows) = self.rows {
+                if metric == "calls" && hash == blake3_hex("[]") {
+                    let _ = rows.insert(index, KpgoCounts { calls: calls, taken: taken })
+                }
+            }
             previous = hash
             self.need("}")?
             if self.eat("]") { break }
@@ -274,6 +292,13 @@ impl Reader {
             if kind == "function" && hash != ZERO { return Err("function site hash") }
             let key = pkg + "\n" + sig + hir + kind + hash
             if !before(previous, key) { return Err("site order") }
+            if let Some(rows) = self.rows {
+                if let Some(counts) = rows.get(self.sites) {
+                    if kind == "generic" && counts.taken > counts.calls { return Err("taken exceeds branch evaluations") }
+                    if kind == "function" && counts.calls > self.peak { self.peak = counts.calls }
+                    if let Some(sites) = self.index_by_key { let _ = sites.insert(key, counts) }
+                }
+            }
             previous = key
             self.sites += 1
             self.need("}")?
@@ -353,7 +378,7 @@ pub fn kpgo_encode(payload: String) -> Result[Bytes, String] {
     return Ok(move out)
 }
 
-pub fn kpgo_decode(data: []u8) -> Result[String, String] {
+fn kpgo_payload(data: []u8) -> Result[String, String] {
     let size = data.len() - 64
     if size < 0 || size > LIMIT { return Err("container length") }
     let bytes = Bytes.from_slice(data[64..data.len()])
@@ -362,6 +387,22 @@ pub fn kpgo_decode(data: []u8) -> Result[String, String] {
     for i in 0..64 {
         if data[i] != header_byte(i, size, digest) { return Err("invalid KPGO header or digest") }
     }
+    return Ok(payload)
+}
+
+pub fn kpgo_decode(data: []u8) -> Result[String, String] {
+    let payload = kpgo_payload(data)?
     kpgo_validate(payload)?
     return Ok(payload)
+}
+
+// Join sparse call rows to their canonical site keys during validation.
+pub fn kpgo_index(data: []u8, sites: DomainMap[String, KpgoCounts]) -> Result[KpgoIndex, String] {
+    let payload = kpgo_payload(data)?
+    if !is_valid_utf8(payload) { return Err("invalid UTF-8") }
+    let rows = DomainMap[i64, KpgoCounts].new()
+    defer rows.drop()
+    let mut reader = Reader { s: payload, rows: Some(rows), index_by_key: Some(sites) }
+    reader.profile()?
+    return Ok(KpgoIndex { sites: sites, peak: reader.peak })
 }
