@@ -151,7 +151,7 @@ int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size,
     (void)scope;
     (void)size;
     (void)alignment;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size,
@@ -161,13 +161,13 @@ int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size,
     (void)scope;
     (void)size;
     (void)alignment;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK int64_t keel_vthread_spawn_permit_storage(int64_t permit);
 int64_t keel_vthread_spawn_permit_storage(int64_t permit) {
     (void)permit;
-    return 0;
+    return -1;
 }
 
 SEED_WEAK void keel_vthread_spawn_permit_commit(int64_t permit,
