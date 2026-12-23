@@ -8,7 +8,7 @@ import stage1.kova_hir_model.{
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, HIR_EXPR_UNARY, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
+    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
     HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERROR,
     HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
@@ -30,7 +30,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL,
     CBPIR_INTOP_WRAPPING_SUB, CBPIR_INTOP_CTZ,
     CBPIR_MOD_HAS_CORO, CBPIR_NONE,
-    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALIGNOF, CBPIR_OP_ARRAY_SUB, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALIGNOF, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
     CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
@@ -38,7 +38,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
     CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SPAWN_CLOSURE,
-    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
+    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
     CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WRAP,
@@ -549,6 +549,154 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     }
     if bname == "builtin.align_of" {
         return Ok((pb.emit_val(CBPIR_OP_ALIGNOF, 0, ctx.i64_tid, targ_cb, 0, 0, span), pb))
+    }
+    if starts_with(bname, "builtin.splat_u8x16") || starts_with(bname, "builtin.simd_splat_u8x16") ||
+       starts_with(bname, "builtin.splat_u16x8") || starts_with(bname, "builtin.simd_splat_u16x8") ||
+       starts_with(bname, "builtin.splat_u32x4") || starts_with(bname, "builtin.simd_splat_u32x4") ||
+       starts_with(bname, "builtin.splat_u16x16") || starts_with(bname, "builtin.simd_splat_u16x16") ||
+       starts_with(bname, "builtin.splat_u32x8") || starts_with(bname, "builtin.simd_splat_u32x8") {
+        if args_len < 1 { return Err("SIMD splat requires one lane value") }
+        let lane = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = lane.1
+        if h2c_is_unreachable_inst(ctx, pb, lane.0) { return Ok((lane.0, pb)) }
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?
+        let _ = ctx.pool.push_extra(ret_cb_ty)?
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = ctx.pool.push_extra(lane.0)?
+        return Ok((pb.emit_val(CBPIR_OP_ARRAY_REPEAT, 0, ret_cb_ty, start, 4, 0, span), pb))
+    }
+    if starts_with(bname, "builtin.load_u8x16") || starts_with(bname, "builtin.load_u16x8") ||
+       starts_with(bname, "builtin.load_u32x4") || starts_with(bname, "builtin.load_u16x16") ||
+       starts_with(bname, "builtin.load_u32x8") {
+        if args_len < 2 { return Err("SIMD load requires a slice and an offset") }
+        let base = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = base.1
+        let offset = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        pb = offset.1
+        if h2c_is_unreachable_inst(ctx, pb, base.0) { return Ok((base.0, pb)) }
+        if h2c_is_unreachable_inst(ctx, pb, offset.0) { return Ok((offset.0, pb)) }
+        let elem_hir: u32 = if starts_with(bname, "builtin.load_u8x16") { HIR_TID_U8 }
+            else if starts_with(bname, "builtin.load_u16") { HIR_TID_U16 } else { HIR_TID_U32 }
+        let elem_cb = h2c_map_ty(ctx, elem_hir)
+        let lanes: i64 = if starts_with(bname, "builtin.load_u8x16") || starts_with(bname, "builtin.load_u16x16") { 16 }
+            else if starts_with(bname, "builtin.load_u16x8") || starts_with(bname, "builtin.load_u32x8") { 8 } else { 4 }
+        let off = pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, offset.0, 0, 0, span)
+        let values = DomainVec[u32].with_capacity(lanes)
+        defer values.drop()
+        let mut lane: i64 = 0
+        while lane < lanes {
+            let cid = ctx.pool.intern_const_scalar(builtin.to[u64](lane), CBPIR_CONST_INT, ctx.i64_tid)?
+            let cv = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, cid, 0, 0, span)
+            let at = pb.emit_val(CBPIR_OP_ADD, 0, ctx.i64_tid, off, cv, 0, span)
+            let start = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(base.0)?
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(at)?
+            values.push(pb.emit_val(CBPIR_OP_SLICE_INDEX, 0, elem_cb, start, 4, 0, span))
+            lane += 1
+        }
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?
+        let _ = ctx.pool.push_extra(ret_cb_ty)?
+        lane = 0
+        while lane < values.len() {
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(values.index_get(lane))?
+            lane += 1
+        }
+        return Ok((pb.emit_val(CBPIR_OP_ARRAY_LIT, 0, ret_cb_ty, start, h2c_u32(2 + values.len() * 2), 0, span), pb))
+    }
+    if starts_with(bname, "builtin.eq_u8x16") || starts_with(bname, "builtin.lt_u8x16") ||
+       starts_with(bname, "builtin.or_u8x16") || starts_with(bname, "builtin.and_u8x16") {
+        if args_len < 2 { return Err("SIMD binary operation requires two vectors") }
+        let left = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = left.1
+        let right = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+        pb = right.1
+        let values = DomainVec[u32].with_capacity(16)
+        defer values.drop()
+        let u8_cb = h2c_map_ty(ctx, HIR_TID_U8)
+        let mut lane: i64 = 0
+        while lane < 16 {
+            let cid = ctx.pool.intern_const_scalar(builtin.to[u64](lane), CBPIR_CONST_INT, ctx.i64_tid)?
+            let cv = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, cid, 0, 0, span)
+            let ls = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(left.0)?
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(cv)?
+            let lv = pb.emit_val(CBPIR_OP_ARRAY_GET, 0, u8_cb, ls, 4, 0, span)
+            let rs = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(right.0)?
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(cv)?
+            let rv = pb.emit_val(CBPIR_OP_ARRAY_GET, 0, u8_cb, rs, 4, 0, span)
+            let op: u16 = if starts_with(bname, "builtin.eq_") { CBPIR_OP_EQ }
+                else if starts_with(bname, "builtin.lt_") { CBPIR_OP_LT }
+                else if starts_with(bname, "builtin.or_") { CBPIR_OP_BIT_OR } else { CBPIR_OP_BIT_AND }
+            values.push(pb.emit_val(op, 0, if op == CBPIR_OP_EQ || op == CBPIR_OP_LT { ctx.bool_tid } else { u8_cb }, lv, rv, 0, span))
+            lane += 1
+        }
+        let start = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = ctx.pool.push_extra(CBPIR_XTAG_TYPE)?; let _ = ctx.pool.push_extra(ret_cb_ty)?
+        lane = 0
+        while lane < values.len() {
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let value = if starts_with(bname, "builtin.eq_") || starts_with(bname, "builtin.lt_") {
+                pb.emit_val(CBPIR_OP_CAST, 0, u8_cb, values.index_get(lane), 0, 0, span)
+            } else { values.index_get(lane) }
+            let _ = ctx.pool.push_extra(value)?
+            lane += 1
+        }
+        return Ok((pb.emit_val(CBPIR_OP_ARRAY_LIT, 0, ret_cb_ty, start, h2c_u32(2 + values.len() * 2), 0, span), pb))
+    }
+    if starts_with(bname, "builtin.bitmask_u8x16") || starts_with(bname, "builtin.eq_mask_u16x8") ||
+       starts_with(bname, "builtin.lt_mask_u16x8") || starts_with(bname, "builtin.eq_mask_u32x4") ||
+       starts_with(bname, "builtin.lt_mask_u32x4") || starts_with(bname, "builtin.eq_mask_u16x16") ||
+       starts_with(bname, "builtin.lt_mask_u16x16") || starts_with(bname, "builtin.eq_mask_u32x8") ||
+       starts_with(bname, "builtin.lt_mask_u32x8") {
+        let is_bitmask = starts_with(bname, "builtin.bitmask_")
+        if args_len < (if is_bitmask { 1 } else { 2 }) { return Err("SIMD mask requires vector operands") }
+        let left = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
+        pb = left.1
+        let right = if is_bitmask { (CBPIR_NONE, pb) } else {
+            let rr = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))?
+            (rr.0, rr.1)
+        }
+        let right_id = right.0
+        pb = right.1
+        let lanes: i64 = if starts_with(bname, "builtin.bitmask_u8x16") || starts_with(bname, "builtin.eq_mask_u16x16") || starts_with(bname, "builtin.lt_mask_u16x16") { 16 }
+            else if starts_with(bname, "builtin.eq_mask_u16x8") || starts_with(bname, "builtin.lt_mask_u16x8") || starts_with(bname, "builtin.eq_mask_u32x8") || starts_with(bname, "builtin.lt_mask_u32x8") { 8 } else { 4 }
+        let elem_hir: u32 = if starts_with(bname, "builtin.bitmask_") { HIR_TID_U8 }
+            else if starts_with(bname, "builtin.eq_mask_u16") || starts_with(bname, "builtin.lt_mask_u16") { HIR_TID_U16 } else { HIR_TID_U32 }
+        let elem_cb = h2c_map_ty(ctx, elem_hir)
+        let zero_id = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, elem_cb)?
+        let zero = pb.emit_val(CBPIR_OP_CONST, 0, elem_cb, zero_id, 0, 0, span)
+        let out_zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ret_cb_ty)?
+        let mut acc = pb.emit_val(CBPIR_OP_CONST, 0, ret_cb_ty, out_zero, 0, 0, span)
+        let mut lane: i64 = 0
+        while lane < lanes {
+            let cid = ctx.pool.intern_const_scalar(builtin.to[u64](lane), CBPIR_CONST_INT, ctx.i64_tid)?
+            let cv = pb.emit_val(CBPIR_OP_CONST, 0, ctx.i64_tid, cid, 0, 0, span)
+            let ls = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(left.0)?
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(cv)?
+            let lv = pb.emit_val(CBPIR_OP_ARRAY_GET, 0, elem_cb, ls, 4, 0, span)
+            let cond = if is_bitmask { pb.emit_val(CBPIR_OP_NE, 0, ctx.bool_tid, lv, zero, 0, span) } else {
+                let rs = h2c_u32(ctx.pool.extra_u32.len())
+                let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(right_id)?
+                let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?; let _ = ctx.pool.push_extra(cv)?
+                let rv = pb.emit_val(CBPIR_OP_ARRAY_GET, 0, elem_cb, rs, 4, 0, span)
+                let op: u16 = if starts_with(bname, "builtin.eq_") { CBPIR_OP_EQ } else { CBPIR_OP_LT }
+                pb.emit_val(op, 0, ctx.bool_tid, lv, rv, 0, span)
+            }
+            let bit = pb.emit_val(CBPIR_OP_CAST, 0, ret_cb_ty, cond, 0, 0, span)
+            let shift_id = ctx.pool.intern_const_scalar(builtin.to[u64](lane), CBPIR_CONST_INT, ret_cb_ty)?
+            let shift = pb.emit_val(CBPIR_OP_CONST, 0, ret_cb_ty, shift_id, 0, 0, span)
+            let shifted = pb.emit_val(CBPIR_OP_SHL, 0, ret_cb_ty, bit, shift, 0, span)
+            acc = pb.emit_val(CBPIR_OP_BIT_OR, 0, ret_cb_ty, acc, shifted, 0, span)
+            lane += 1
+        }
+        return Ok((acc, pb))
     }
     if bname == "builtin.forget" {
         if args_len >= 1 {
