@@ -604,6 +604,69 @@ fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, owner, node.span, 0, 0, 0, 0), st)
 }
 
+fn meta_kind_name(hir: TypedHir, tid: TypeId) -> String {
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT && hir.pool.sym_text(row.name_sym) == "Vec" &&
+        hir.pool.sym_text(row.pkg_sym) == "std.collections" { return "Vec" }
+    if row.kind == HIR_TY_BYTES || (row.kind == HIR_TY_STRUCT && hir.pool.sym_text(row.name_sym) == "Bytes" &&
+        hir.pool.sym_text(row.pkg_sym) == "std.bytes") { return "Bytes" }
+    if row.kind == HIR_TY_STRUCT { return "Struct" }
+    if row.kind == HIR_TY_ENUM { return "Enum" }
+    if row.kind == HIR_TY_OPT { return "Option" }
+    if row.kind == HIR_TY_RES { return "Result" }
+    if row.kind == HIR_TY_STRING { return "String" }
+    if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT { return "Slice" }
+    if row.kind == HIR_TY_TUPLE { return "Tuple" }
+    if row.kind == HIR_TY_ARRAY { return "Array" }
+    if row.kind == HIR_TY_BOOL || row.kind == HIR_TY_CHAR || hir.pool.is_int(tid) || hir.pool.is_float(tid) { return "Primitive" }
+    return "Other"
+}
+
+pub fn meta_type_query(hir: TypedHir, tid: TypeId, op: String, span: AstSpan) -> ExprId {
+    let row = hir.pool.type_row(tid)
+    if op == "kind" {
+        for i in 0..hir.types.len() {
+            let td = hir.types.index_get(i)
+            if td.kind == HIR_TY_ENUM && hir.pool.sym_text(td.name_sym) == "TypeKind" && hir.pool.sym_text(td.pkg_sym) == "std.meta" {
+                let sym = hir.pool.intern_sym(meta_kind_name(hir, tid))
+                return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, td.type_id, span, sym, hir_u32(i), 0, 0)
+            }
+        }
+        hir.diags.error("E0201", span, "meta.kind requires std.meta.TypeKind in scope")
+        return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+    }
+    if op == "type_name" {
+        let sym = if row.def_id != HIR_NONE { row.name_sym } else { hir.pool.intern_sym(hir.pool.canonical_type_key(tid)) }
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, sym, 0, 0, 0)
+    }
+    if op == "field_count" || op == "variant_count" {
+        let def = hir_base_type_def_id(hir, tid)
+        let mut count: u32 = 0
+        if def != HIR_NONE {
+            let td = hir.types.index_get(hir_i64(def))
+            count = if op == "variant_count" { td.variant_len } else { td.field_len }
+        }
+        return hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_u32(count)), 0, 0, 0)
+    }
+    let flag = if op == "is_bytes" { meta_kind_name(hir, tid) == "Bytes" }
+        else if op == "is_i128" { tid == HIR_TID_I128 }
+        else if op == "is_u128" { tid == HIR_TID_U128 }
+        else if op == "is_struct" { row.kind == HIR_TY_STRUCT }
+        else if op == "is_enum" { row.kind == HIR_TY_ENUM }
+        else if op == "is_option" { row.kind == HIR_TY_OPT }
+        else if op == "is_result" { row.kind == HIR_TY_RES }
+        else if op == "is_vec" { meta_kind_name(hir, tid) == "Vec" }
+        else if op == "is_string" { row.kind == HIR_TY_STRING }
+        else if op == "is_bool" { row.kind == HIR_TY_BOOL }
+        else if op == "is_int" { hir.pool.is_int(tid) }
+        else if op == "is_float" { hir.pool.is_float(tid) }
+        else if op == "is_tuple" { row.kind == HIR_TY_TUPLE }
+        else if op == "is_slice" { row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT }
+        else if op == "is_array" { row.kind == HIR_TY_ARRAY }
+        else { return HIR_NONE }
+    return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if flag { 1 } else { 0 }, 0, 0, 0)
+}
+
 // Unresolved methods on nominal generic types cannot share a CBPIR callee
 // across instantiations. Diagnose the failed lookup at the source call.
 fn diagnose_missing_generic_method(hir: TypedHir, ty: TypeId, name: String, span: AstSpan) {
@@ -665,23 +728,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             defer mtargs.destroy()
             hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, callee_ast_id, mtargs)
             if mtargs.len() == 1 {
-                let target_tid = mtargs.index_get(0)
-                if str_eq(mm, "type_name") {
-                    let trow = hir.pool.type_row(target_tid)
-                    let tname = hir.pool.sym_text(trow.name_sym)
-                    let sym = hir.pool.intern_sym(tname)
-                    let eid = hir.alloc_expr(HIR_EXPR_STR, HIR_EFLAG_NONE, HIR_TID_STRING, node.span, sym, 0, 0, 0)
-                    return (eid, st)
-                }
-                if str_eq(mm, "field_count") {
-                    let trow = hir.pool.type_row(target_tid)
-                    let fcount: i64 = if trow.def_id != HIR_NONE {
-                        hir_i64(hir.types.index_get(hir_i64(trow.def_id)).field_len)
-                    } else { 0 }
-                    let sym = hir.pool.intern_sym(i64_text(fcount))
-                    let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, HIR_TID_I64, node.span, sym, 0, 0, 0)
-                    return (eid, st)
-                }
+                let value = meta_type_query(hir, mtargs.index_get(0), mm, node.span)
+                if value != HIR_NONE { return (value, st) }
             }
         }
         if fn_recv.kind == AST_EXPR_IDENT {
