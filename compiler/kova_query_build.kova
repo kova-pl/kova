@@ -1905,7 +1905,12 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
     defer order.drop()
     let selected = DomainMap[String, bool].new()
     defer selected.drop()
-    for name in ["keel_rt_core", "std_core"] { qbuild_static_order(base, name, order, selected)? }
+    let layers = DomainVec[String].new()
+    defer layers.drop()
+    layers.push("keel_rt_core")
+    layers.push("std_core")
+    if options.wasm_debug { layers.push("keel_rt_debug") }
+    for name in layers { qbuild_static_order(base, name, order, selected)? }
     for pkg in packages {
         qbuild_static_order(base, db.pkgs.index_get(qdb_i64(pkg.pid)).pkg_name, order, selected)?
     }
@@ -1931,11 +1936,11 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
     let seen = DomainMap[String, bool].new()
     defer seen.destroy()
     let mut i = packages.len() - 1
-    while i >= -2 {
+    while i >= -layers.len() {
         let inputs = DomainVec[String].new()
         defer inputs.drop()
         let mut opts = options
-        let name = if i == -2 { "keel_rt_core" } else if i == -1 { "std_core" }
+        let name = if i < 0 { layers.index_get(i + layers.len()) }
             else { db.pkgs.index_get(qdb_i64(packages.index_get(i).pid)).pkg_name }
         if selected.contains(name) {
             modules.push(DomainBytes.new())
@@ -1944,11 +1949,16 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         }
         if i < 0 {
             opts.libraries = ""
-            inputs.push("--no-export-dynamic")
-            for flag in needed { inputs.push(flag) }
+            // Debug hosts and dynamically loaded wakers call the runtime
+            // directly, outside the statically linked import graph.
+            if name != "keel_rt_debug" && !(options.wasm_debug && name == "keel_rt_core") {
+                inputs.push("--no-export-dynamic")
+                for flag in needed { inputs.push(flag) }
+            }
             inputs.push("--whole-archive")
-            for pack in ["micro", "bytes", "collections"] {
-                if (i == -2) != (pack == "micro") { continue }
+            for pack in ["micro", "bytes", "collections", "debug"] {
+                if (name == "keel_rt_core") != (pack == "micro") ||
+                   (name == "keel_rt_debug") != (pack == "debug") { continue }
                 let path = lil_find_wasm_archive(roots, "libkova_rt_" + pack + "_wasm32_pic.a")
                 if path == "" { return Err("missing layered Wasm runtime pack " + pack) }
                 inputs.push(path)
@@ -1966,15 +1976,15 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
         }
         let raw = qbuild_wasm_link(inputs, name, opts, roots, cache)?
         modules.push(raw)
-        if i > -2 {
+        if i > -layers.len() {
             let scan = qbuild_wasm_bind(raw, "", providers, seen, needed)?
             scan.drop()
         }
         i -= 1
     }
-    i = -2
+    i = -layers.len()
     while i < packages.len() {
-        let name = if i == -2 { "keel_rt_core" } else if i == -1 { "std_core" }
+        let name = if i < 0 { layers.index_get(i + layers.len()) }
             else { db.pkgs.index_get(qdb_i64(packages.index_get(i).pid)).pkg_name }
         if selected.contains(name) { i += 1; continue }
         let raw = modules.index_get(packages.len() - 1 - i)
@@ -1999,7 +2009,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
             k -= 1
             let external = order.index_get(k)
             let pack = base.packs.index_get(external)
-            if external == "keel_rt_core" || external == "std_core" || deps.contains(pack.id) {
+            if external == "keel_rt_core" || external == "std_core" || external == "keel_rt_debug" || deps.contains(pack.id) {
                 deps.insert(pack.id, true)
                 for dep in pack.preload { deps.insert(dep, true) }
             }
@@ -2012,7 +2022,7 @@ fn qbuild_wasm_bundle(objects: DomainVec[String], output: String, options: LilBa
             list = list + bmeta_quote(dep)
         }
         for chunk in chunks {
-            if chunk.id == "keel:keel_rt_core@1" || chunk.id == "keel:std_core@1" || deps.contains(chunk.id) {
+            if chunk.id == "keel:keel_rt_core@1" || chunk.id == "keel:std_core@1" || chunk.id == "keel:keel_rt_debug@1" || deps.contains(chunk.id) {
                 eager.push(chunk.id)
                 if list != "" { list = list + "," }
                 list = list + bmeta_quote(chunk.id)
