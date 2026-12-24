@@ -47,6 +47,7 @@ impl BTreeKey for i64 {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: i64) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -61,6 +62,7 @@ impl BTreeKey for i32 {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: i32) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -72,6 +74,7 @@ impl BTreeKey for u32 {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: u32) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -86,6 +89,7 @@ impl BTreeKey for u64 {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: u64) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -97,6 +101,7 @@ impl BTreeKey for usize {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: usize) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -108,6 +113,7 @@ impl BTreeKey for isize {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: isize) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -122,6 +128,7 @@ impl BTreeKey for bool {
     @pure
     @no_alloc
     @no_suspend
+    @inline(always)
     fn compare(self, other: bool) -> i64 {
         if self == other { return 0 }
         if !self { return -1 }
@@ -203,8 +210,10 @@ impl[T] BTreeSlots[T] {
         return BTreeSlots[T] { items: [None; 8], count: 0 }
     }
 
+    @inline(always)
     fn len(self) -> i64 { return self.count }
 
+    @inline(always)
     fn index_get(self, index: i64) -> T {
         return self.items[index] ?? {
             assert_msg(false, "empty B-tree slot")
@@ -212,6 +221,7 @@ impl[T] BTreeSlots[T] {
         }
     }
 
+    @inline(always)
     fn index_set(mut self, index: i64, value: T) -> void {
         self.items[index] = Some(value)
     }
@@ -282,13 +292,18 @@ fn new_btree_node[K, V](leaf: bool) -> BTreeNode[K, V] {
     }
 }
 
+@inline(always)
 fn btree_lower_bound[K: BTreeKey](keys: BTreeSlots[K], key: K) -> i64 {
     let mut low = 0
-    let mut high = keys.len()
+    let mut high = keys.count
     while low < high {
-        let middle = low + (high - low) / 2
-        if keys.index_get(middle).compare(key) < 0 {
-            low = middle + 1
+        let middle = low + ((high - low) >> 1)
+        if let Some(mk) = keys.items[middle] {
+            if mk.compare(key) < 0 {
+                low = middle + 1
+            } else {
+                high = middle
+            }
         } else {
             high = middle
         }
@@ -350,11 +365,17 @@ impl[K: BTreeKey, V] BTreeIndex[K, V] {
     }
 
     fn store_node(mut self, index: i64, mut node: BTreeNode[K, V]) -> void {
-        let mut length = node.keys.len()
-        let mut child = 0
-        while child < node.children.len() {
-            length += self.node_at(node.children.index_get(child)).subtree_len
-            child += 1
+        let mut length = node.keys.count
+        let child_count = node.children.count
+        if child_count > 0 {
+            let nodes = self.nodes.as_slice()
+            let mut child = 0
+            while child < child_count {
+                if let Some(cid) = node.children.items[child] {
+                    length += nodes[cid].subtree_len
+                }
+                child += 1
+            }
         }
         node.subtree_len = length
         self.nodes.index_set(index, node)
@@ -465,36 +486,81 @@ impl[K: BTreeKey, V] BTreeIndex[K, V] {
     }
 
     pub fn get(self, key: K) -> Option[V] {
-        let mut node_index = self.root()
+        if self.nodes.is_empty() { return None }
+        let nodes = self.nodes.as_slice()
+        let mut node_index = self.state.root
         while true {
-            let node = self.node_at(node_index)
-            let position = btree_lower_bound[K](node.keys, key)
-            if position < node.keys.len() && node.keys.index_get(position).compare(key) == 0 {
-                return Some(node.values.index_get(position))
+            let key_count = nodes[node_index].keys.count
+            let mut low = 0
+            let mut high = key_count
+            while low < high {
+                let middle = low + ((high - low) >> 1)
+                if let Some(mk) = nodes[node_index].keys.items[middle] {
+                    if mk.compare(key) < 0 {
+                        low = middle + 1
+                    } else {
+                        high = middle
+                    }
+                } else {
+                    high = middle
+                }
             }
-            if node.leaf {
+            if low < key_count {
+                if let Some(fk) = nodes[node_index].keys.items[low] {
+                    if fk.compare(key) == 0 {
+                        return nodes[node_index].values.items[low]
+                    }
+                }
+            }
+            if nodes[node_index].leaf {
                 return None
             }
-            node_index = node.children.index_get(position)
+            if let Some(next_child) = nodes[node_index].children.items[low] {
+                node_index = next_child
+            } else {
+                return None
+            }
         }
         return None
     }
 
     fn find_entry(self, key: K) -> Option[BTreeEntryView[K, V]] {
-        let mut node_index = self.root()
+        if self.nodes.is_empty() { return None }
+        let nodes = self.nodes.as_slice()
+        let mut node_index = self.state.root
         while true {
-            let node = self.node_at(node_index)
-            let position = btree_lower_bound[K](node.keys, key)
-            if position < node.keys.len() && node.keys.index_get(position).compare(key) == 0 {
-                return Some(BTreeEntryView[K, V] {
-                    key: node.keys.index_get(position),
-                    value: node.values.index_get(position),
-                })
+            let key_count = nodes[node_index].keys.count
+            let mut low = 0
+            let mut high = key_count
+            while low < high {
+                let middle = low + ((high - low) >> 1)
+                if let Some(mk) = nodes[node_index].keys.items[middle] {
+                    if mk.compare(key) < 0 {
+                        low = middle + 1
+                    } else {
+                        high = middle
+                    }
+                } else {
+                    high = middle
+                }
             }
-            if node.leaf {
+            if low < key_count {
+                if let Some(fk) = nodes[node_index].keys.items[low] {
+                    if fk.compare(key) == 0 {
+                        if let Some(fv) = nodes[node_index].values.items[low] {
+                            return Some(BTreeEntryView[K, V] { key: fk, value: fv })
+                        }
+                    }
+                }
+            }
+            if nodes[node_index].leaf {
                 return None
             }
-            node_index = node.children.index_get(position)
+            if let Some(next_child) = nodes[node_index].children.items[low] {
+                node_index = next_child
+            } else {
+                return None
+            }
         }
         return None
     }

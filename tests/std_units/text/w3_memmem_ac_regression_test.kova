@@ -1,0 +1,90 @@
+package main
+
+import std.collections.{Vec}
+import std.text.{AhoCorasick, AcErr, memmem}
+
+fn expect(cond: bool, msg: String) -> void {
+    assert_msg(cond, msg)
+}
+
+fn test_two_way_memmem_bad_char_and_periodic() -> void {
+    // Long (>32B) needle, periodic needle, prefix/suffix boundary, absent needle
+    let hay = "prefix_ababababababac_mid_fn drop(move self) -> void_end_0123456789abcdef_tail"
+    let hb = hay.as_bytes()
+
+    // Periodic needle (hits split < period branch in Two-Way)
+    let p1 = "ababababababac".as_bytes()
+    let Some(i1) = memmem(p1, hb) else { expect(false, "periodic needle not found"); return }
+    expect(i1 == 7, "periodic needle offset")
+
+    // Long non-periodic needle (> SHORT_NEEDLE_MAX)
+    let p2 = "fn drop(move self) -> void_end_0123456789abcdef".as_bytes()
+    let Some(i2) = memmem(p2, hb) else { expect(false, "long needle not found"); return }
+    expect(i2 == 26, "long needle offset")
+
+    // Absent long needle (exercises byteset/shift skip fast path)
+    let p3 = "zzzz_never_appears_in_kova_std_long_needle".as_bytes()
+    match memmem(p3, hb) {
+        Some(_) => expect(false, "absent needle should return None"),
+        None => {},
+    }
+
+    // Match at exact start and exact end
+    let p4 = "prefix_abab".as_bytes()
+    let Some(i4) = memmem(p4, hb) else { expect(false, "start needle not found"); return }
+    expect(i4 == 0, "start needle offset")
+
+    let p5 = "0123456789abcdef_tail".as_bytes()
+    let Some(i5) = memmem(p5, hb) else { expect(false, "end needle not found"); return }
+    expect(i5 == hb.len() - p5.len(), "end needle offset")
+}
+
+fn test_flat_aho_corasick_semantics() -> void {
+    let pats: [6]String = ["he", "she", "his", "hers", "her", "sh"]
+    let Ok(ac) = AhoCorasick.build(pats[0..6]) else {
+        expect(false, "AhoCorasick.build failed")
+        return
+    }
+    defer ac.drop()
+
+    expect(ac.pattern_count() == 6, "pattern_count")
+    expect(ac.is_match("ushers"), "is_match positive")
+    expect(!ac.is_match("xyzzy"), "is_match negative")
+
+    // Leftmost-first find: "sh" (pid 5) starts at 1, "she" (pid 1) starts at 1 -> smallest pid wins (pid 1)
+    let Some(m) = ac.find("ushers") else { expect(false, "find failed"); return }
+    expect(m.pattern_id == 1 && m.start == 1 && m.end == 4, "leftmost-first tie break")
+
+    // Overlapping matches on "ushers":
+    // pos 2: "sh"(5, 1..3)
+    // pos 3: "she"(1, 1..4), "he"(0, 2..4)
+    // pos 4: "her"(4, 2..5)
+    // pos 5: "hers"(3, 2..6)
+    let ov = ac.find_overlapping("ushers")
+    defer ov.drop()
+    expect(ov.len() == 5, "overlapping count")
+
+    // Non-overlapping find_all + replace_all
+    let all = ac.find_all("ushers and his")
+    defer all.drop()
+    expect(all.len() == 2, "find_all count")
+    expect(all[0].pattern_id == 1 && all[0].start == 1 && all[0].end == 4, "find_all[0]")
+    expect(all[1].pattern_id == 2 && all[1].start == 11 && all[1].end == 14, "find_all[1]")
+
+    let repls: [6]String = ["HE", "SHE", "HIS", "HERS", "HER", "SH"]
+    let replaced = ac.replace_all("ushers and his", repls[0..6])
+    expect(replaced == "uSHErs and HIS", "replace_all output")
+
+    // Empty pattern error
+    let empty_pats: [1]String = [""]
+    match AhoCorasick.build(empty_pats[0..1]) {
+        Err(AcErr.EmptyPattern) => {},
+        _ => expect(false, "expected EmptyPattern"),
+    }
+}
+
+fn main() -> void {
+    test_two_way_memmem_bad_char_and_periodic()
+    test_flat_aho_corasick_semantics()
+    println("W3 memmem + flat AhoCorasick regression PASS")
+}

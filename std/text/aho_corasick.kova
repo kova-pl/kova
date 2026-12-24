@@ -1,21 +1,24 @@
-//! Linear-time multi-pattern matching over a byte trie with DFA transitions
-//! and dictionary (output) links.
+//! Linear-time multi-pattern matching over a flattened byte-trie DFA
+//! with dictionary (output) links.
 //!
 //! `find` reports the leftmost-first match. `find_all` and `replace_all` share
 //! a linear-time non-overlapping leftmost-first selector backed by a reverse
-//! Aho-Corasick DFA (`rev_states`) that precomputes the minimum-`pattern_id`
+//! Aho-Corasick DFA (`rev_trans`) that precomputes the minimum-`pattern_id`
 //! match starting at every state. `find_overlapping` follows dictionary links
 //! at every input position in O(N + matches) time.
 //!
-//! Build cost, memory upper bound, and release paths for the reverse DFA:
-//! - Construction: O(M * 256) where M = sum(pattern_len) <= AC_MAX_PATTERN_BYTES
-//!   (16,384), symmetric with the forward DFA.
-//! - Automaton memory: at most M + 1 `RevSlot` states (<= 16,385 * 1,040 B ~= 16.3 MiB
-//!   worst case), owned by `AhoCorasick` and released in `Drop.drop` as well as
-//!   on every error path in `AhoCorasick.build`.
-//! - Scan scratch memory: `collect_non_overlapping` allocates a single chunk
-//!   buffer `Vec[i32]` capped at `AC_NONOVERLAP_CHUNK_BYTES` (16,384 * 4 B = 64 KiB)
-//!   regardless of input length, released via `defer rev_buf.drop()`.
+//! Data layout:
+//! - Both forward (`fwd_trans`) and reverse (`rev_trans`) transition tables are
+//!   stored as contiguous flat `Vec[i32]` buffers of `num_states * 256` entries
+//!   indexed by `(state << 8) | byte`. This replaces non-power-of-two struct
+//!   stride multiplies (`imul $1040`) with a single shift-or and separates cold
+//!   metadata from the hot transition table.
+//! - `fwd_out[state]` precomputes the nearest matching state (`state` if
+//!   terminal, otherwise `fwd_dict_link[state]`, or `-1`), allowing scan loops
+//!   to hoist slice views and execute zero per-byte helper calls.
+//! - Construction failure tables are temporary locals freed before `build`
+//!   returns. All owned buffers are released in `Drop.drop` and on every error
+//!   path in `AhoCorasick.build`.
 
 package std.text
 
@@ -42,138 +45,74 @@ pub struct AcMatch {
     pub end: i64,
 }
 
-struct Slot {
-    transitions: [256]i32,
-    fail: i32,
-    match_id: i32,
-    dict_link: i32,
-    depth: i32,
-}
-
-struct RevSlot {
-    transitions: [256]i32,
-    fail: i32,
-    best_pid: i32,
-    best_len: i32,
-    depth: i32,
-}
-
 @unique
 pub struct AhoCorasick {
-    states: Vec[Slot],
-    rev_states: Vec[RevSlot],
+    fwd_trans: Vec[i32],
+    fwd_out: Vec[i32],
+    fwd_match_id: Vec[i32],
+    fwd_dict_link: Vec[i32],
+    fwd_depth: Vec[i32],
+    rev_trans: Vec[i32],
+    rev_best_pid: Vec[i32],
+    rev_best_len: Vec[i32],
     num_patterns: i64,
     max_pattern_len: i64,
-}
-
-fn empty_slot() -> Slot {
-    return Slot {
-        transitions: [-1; 256],
-        fail: 0,
-        match_id: -1,
-        dict_link: -1,
-        depth: 0,
-    }
-}
-
-fn empty_rev_slot() -> RevSlot {
-    return RevSlot {
-        transitions: [-1; 256],
-        fail: 0,
-        best_pid: -1,
-        best_len: 0,
-        depth: 0,
-    }
 }
 
 impl Drop for AhoCorasick {
     fn drop(move self) -> void {
         let AhoCorasick {
-            states: move states,
-            rev_states: move rev_states,
+            fwd_trans: move fwd_trans,
+            fwd_out: move fwd_out,
+            fwd_match_id: move fwd_match_id,
+            fwd_dict_link: move fwd_dict_link,
+            fwd_depth: move fwd_depth,
+            rev_trans: move rev_trans,
+            rev_best_pid: move rev_best_pid,
+            rev_best_len: move rev_best_len,
             num_patterns: _,
             max_pattern_len: _,
         } = move self
-        states.drop()
-        rev_states.drop()
+        fwd_trans.drop()
+        fwd_out.drop()
+        fwd_match_id.drop()
+        fwd_dict_link.drop()
+        fwd_depth.drop()
+        rev_trans.drop()
+        rev_best_pid.drop()
+        rev_best_len.drop()
     }
 }
 
 impl AhoCorasick {
-    fn goto(self, state: i64, byte: i64) -> i64 {
-        return builtin.to[i64](self.states[state].transitions[byte])
-    }
-
-    fn next_state(self, state: i64, byte: u8) -> i64 {
-        return builtin.to[i64](self.states[state].transitions[builtin.to[i64](byte)])
-    }
-
-    fn fail(self, state: i64) -> i64 {
-        return builtin.to[i64](self.states[state].fail)
-    }
-
-    fn match_id(self, state: i64) -> i64 {
-        return builtin.to[i64](self.states[state].match_id)
-    }
-
-    fn dict_link(self, state: i64) -> i64 {
-        return builtin.to[i64](self.states[state].dict_link)
-    }
-
-    fn depth(self, state: i64) -> i64 {
-        return builtin.to[i64](self.states[state].depth)
-    }
-
-    fn rev_goto(self, state: i64, byte: i64) -> i64 {
-        return builtin.to[i64](self.rev_states[state].transitions[byte])
-    }
-
-    fn rev_next_state(self, state: i64, byte: u8) -> i64 {
-        return builtin.to[i64](self.rev_states[state].transitions[builtin.to[i64](byte)])
-    }
-
-    fn rev_fail(self, state: i64) -> i64 {
-        return builtin.to[i64](self.rev_states[state].fail)
-    }
-
-    fn rev_best_pid(self, state: i64) -> i64 {
-        return builtin.to[i64](self.rev_states[state].best_pid)
-    }
-
-    fn rev_best_len(self, state: i64) -> i64 {
-        return builtin.to[i64](self.rev_states[state].best_len)
-    }
-
-    fn longest_match_state(self, state: i64) -> i64 {
-        if self.match_id(state) >= 0 {
-            return state
-        }
-        return self.dict_link(state)
-    }
-
     // Leftmost-first search starting at `start`: smallest `start` wins, and on
     // a tie of `start`, smallest `pattern_id` wins.
     fn find_after(self, text: []u8, start: i64) -> Option[AcMatch] {
+        let trans = self.fwd_trans.as_slice()
+        let out_tbl = self.fwd_out.as_slice()
+        let match_id = self.fwd_match_id.as_slice()
+        let depth = self.fwd_depth.as_slice()
         let size = text.len()
-        let mut state = 0
+        let mut state: i64 = 0
         let mut pos = if start < 0 { 0 } else { start }
         let mut has_best = false
-        let mut best_pid = 0
-        let mut best_start = 0
-        let mut best_end = 0
+        let mut best_pid: i64 = 0
+        let mut best_start: i64 = 0
+        let mut best_end: i64 = 0
         while pos < size {
-            state = self.next_state(state, text[pos])
-            if has_best && (pos + 1 - self.depth(state)) > best_start {
+            let b = builtin.to[i64](text[pos])
+            state = builtin.to[i64](trans[(state << 8) | b])
+            if has_best && (pos + 1 - builtin.to[i64](depth[state])) > best_start {
                 return Some(AcMatch {
                     pattern_id: best_pid,
                     start: best_start,
                     end: best_end,
                 })
             }
-            let out_state = self.longest_match_state(state)
+            let out_state = builtin.to[i64](out_tbl[state])
             if out_state >= 0 {
-                let pid = self.match_id(out_state)
-                let m_start = pos + 1 - self.depth(out_state)
+                let pid = builtin.to[i64](match_id[out_state])
+                let m_start = pos + 1 - builtin.to[i64](depth[out_state])
                 let m_end = pos + 1
                 if !has_best || m_start < best_start || (m_start == best_start && pid < best_pid) {
                     has_best = true
@@ -196,30 +135,27 @@ impl AhoCorasick {
 
     // Shared linear-time non-overlapping leftmost-first selector used by both
     // `find_all` and `replace_all`.
-    //
-    // Processes `bytes` in chunks of at most `AC_NONOVERLAP_CHUNK_BYTES`.
-    // Each chunk scans backwards through `rev_states` from
-    // `min(size, chunk_end + max_pattern_len - 1) - 1` down to `pos` so every
-    // offset in `[pos, chunk_end)` observes its exact minimum-`pattern_id`
-    // match in O(1), then greedily selects non-overlapping matches forward.
     fn collect_non_overlapping(self, bytes: []u8) -> Vec[AcMatch] {
         let size = bytes.len()
         let mut output = Vec[AcMatch].new()
         if size == 0 {
             return output
         }
+        let rev_trans = self.rev_trans.as_slice()
+        let rev_best_pid = self.rev_best_pid.as_slice()
+        let rev_best_len = self.rev_best_len.as_slice()
+
         let chunk_cap = if size < AC_NONOVERLAP_CHUNK_BYTES { size } else { AC_NONOVERLAP_CHUNK_BYTES }
         let mut rev_buf = Vec[i32].with_capacity(chunk_cap)
         defer rev_buf.drop()
-        let mut init = 0
+        let mut init: i64 = 0
         while init < chunk_cap {
-            let zero: i32 = 0
-            rev_buf.push(zero)
+            rev_buf.push(0 as i32)
             init += 1
         }
 
         let lookahead = if self.max_pattern_len > 0 { self.max_pattern_len - 1 } else { 0 }
-        let mut pos = 0
+        let mut pos: i64 = 0
         while pos < size {
             let remaining = size - pos
             let chunk_len = if remaining < chunk_cap { remaining } else { chunk_cap }
@@ -227,22 +163,23 @@ impl AhoCorasick {
             let extra = size - chunk_end
             let scan_end = if lookahead < extra { chunk_end + lookahead } else { size }
 
-            let mut rev_state = 0
+            let mut rev_state: i64 = 0
             let mut idx = scan_end
             while idx > pos {
                 idx -= 1
-                rev_state = self.rev_next_state(rev_state, bytes[idx])
+                let b = builtin.to[i64](bytes[idx])
+                rev_state = builtin.to[i64](rev_trans[(rev_state << 8) | b])
                 if idx < chunk_end {
-                    let _ = rev_buf.set(idx - pos, builtin.truncate[i32](rev_state))
+                    rev_buf[idx - pos] = builtin.truncate[i32](rev_state)
                 }
             }
 
             let base = pos
             while pos < chunk_end {
                 let st = builtin.to[i64](rev_buf[pos - base])
-                let pid = self.rev_best_pid(st)
+                let pid = builtin.to[i64](rev_best_pid[st])
                 if pid >= 0 {
-                    let m_len = self.rev_best_len(st)
+                    let m_len = builtin.to[i64](rev_best_len[st])
                     let m_end = pos + m_len
                     output.push(AcMatch {
                         pattern_id: pid,
@@ -262,9 +199,9 @@ impl AhoCorasick {
         let count = patterns.len()
         if count == 0 { return Err(AcErr.EmptyPatterns) }
         if count > AC_MAX_PATTERNS { return Err(AcErr.TooManyPatterns) }
-        let mut total = 0
-        let mut max_len = 0
-        let mut index = 0
+        let mut total: i64 = 0
+        let mut max_len: i64 = 0
+        let mut index: i64 = 0
         while index < count {
             let size = patterns[index].len()
             if size == 0 { return Err(AcErr.EmptyPattern) }
@@ -276,112 +213,177 @@ impl AhoCorasick {
             if total > AC_MAX_PATTERN_BYTES { return Err(AcErr.TotalBytesTooLarge) }
             index += 1
         }
-        let states = Vec[Slot].try_with_capacity(total + 1) catch { return Err(AcErr.OutOfMemory) }
-        let rev_states = Vec[RevSlot].try_with_capacity(total + 1) catch {
-            states.drop()
+
+        let max_states = total + 1
+        let mut fwd_trans = Vec[i32].try_with_capacity(max_states * 256) catch { return Err(AcErr.OutOfMemory) }
+        let mut fwd_out = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
             return Err(AcErr.OutOfMemory)
         }
+        let mut fwd_match_id = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+        let mut fwd_dict_link = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            fwd_match_id.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+        let mut fwd_depth = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            fwd_match_id.drop()
+            fwd_dict_link.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+        let mut rev_trans = Vec[i32].try_with_capacity(max_states * 256) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            fwd_match_id.drop()
+            fwd_dict_link.drop()
+            fwd_depth.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+        let mut rev_best_pid = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            fwd_match_id.drop()
+            fwd_dict_link.drop()
+            fwd_depth.drop()
+            rev_trans.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+        let mut rev_best_len = Vec[i32].try_with_capacity(max_states) catch {
+            fwd_trans.drop()
+            fwd_out.drop()
+            fwd_match_id.drop()
+            fwd_dict_link.drop()
+            fwd_depth.drop()
+            rev_trans.drop()
+            rev_best_pid.drop()
+            return Err(AcErr.OutOfMemory)
+        }
+
         let mut ac = AhoCorasick {
-            states: move states,
-            rev_states: move rev_states,
+            fwd_trans: move fwd_trans,
+            fwd_out: move fwd_out,
+            fwd_match_id: move fwd_match_id,
+            fwd_dict_link: move fwd_dict_link,
+            fwd_depth: move fwd_depth,
+            rev_trans: move rev_trans,
+            rev_best_pid: move rev_best_pid,
+            rev_best_len: move rev_best_len,
             num_patterns: count,
             max_pattern_len: max_len,
         }
-        ac.insert_trie(patterns) catch error {
+        ac.build_forward(patterns) catch error {
             ac.drop()
             return Err(error)
         }
-        ac.link_failures() catch error {
-            ac.drop()
-            return Err(error)
-        }
-        ac.insert_rev_trie(patterns) catch error {
-            ac.drop()
-            return Err(error)
-        }
-        ac.link_rev_failures() catch error {
+        ac.build_reverse(patterns) catch error {
             ac.drop()
             return Err(error)
         }
         return Ok(move ac)
     }
 
-    fn insert_trie(mut self, source: []String) -> Result[void, AcErr] {
-        self.states.try_push(empty_slot()) catch { return Err(AcErr.OutOfMemory) }
+    fn alloc_fwd_state(mut self, depth: i32) -> Result[i64, AcErr] {
+        let id = self.fwd_match_id.len()
+        let mut b: i64 = 0
+        while b < 256 {
+            self.fwd_trans.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+            b += 1
+        }
+        self.fwd_out.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+        self.fwd_match_id.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+        self.fwd_dict_link.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+        self.fwd_depth.try_push(depth) catch { return Err(AcErr.OutOfMemory) }
+        return Ok(id)
+    }
+
+    fn build_forward(mut self, source: []String) -> Result[void, AcErr] {
+        let _ = self.alloc_fwd_state(0 as i32)?
         let count = source.len()
-        let mut id = 0
+        let mut id: i64 = 0
         while id < count {
-            let pattern = source[id]
-            let bytes = pattern.as_bytes()
+            let bytes = source[id].as_bytes()
             let size = bytes.len()
-            let mut state = 0
-            let mut index = 0
+            let mut state: i64 = 0
+            let mut index: i64 = 0
             while index < size {
                 let byte = builtin.to[i64](bytes[index])
-                let target = self.goto(state, byte)
+                let slot = (state << 8) | byte
+                let target = builtin.to[i64](self.fwd_trans[slot])
                 if target > 0 {
                     state = target
                 } else {
-                    let next = self.states.len()
-                    let next_depth = self.states[state].depth + 1
-                    self.states.try_push(empty_slot()) catch { return Err(AcErr.OutOfMemory) }
-                    let Some(mut added) = self.states.get_mut(next) else { return Err(AcErr.OutOfMemory) }
-                    added[0].depth = next_depth
-                    let Some(mut parent) = self.states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
-                    parent[0].transitions[byte] = builtin.truncate[i32](next)
+                    let next = self.alloc_fwd_state(builtin.truncate[i32](index + 1))?
+                    self.fwd_trans[slot] = builtin.truncate[i32](next)
                     state = next
                 }
                 index += 1
             }
-            let Some(mut terminal) = self.states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
-            if terminal[0].match_id < 0 {
-                terminal[0].match_id = builtin.truncate[i32](id)
+            if self.fwd_match_id[state] < 0 {
+                self.fwd_match_id[state] = builtin.truncate[i32](id)
             }
             id += 1
         }
-        return Ok(void)
-    }
 
-    // BFS over trie depth: completes full DFA transitions and dictionary links.
-    fn link_failures(mut self) -> Result[void, AcErr] {
-        let mut queue = Vec[i64].try_with_capacity(self.states.len()) catch { return Err(AcErr.OutOfMemory) }
+        let num_states = self.fwd_match_id.len()
+        let mut fail = Vec[i32].try_with_capacity(num_states) catch { return Err(AcErr.OutOfMemory) }
+        defer fail.drop()
+        let mut fi: i64 = 0
+        while fi < num_states {
+            fail.try_push(0 as i32) catch { return Err(AcErr.OutOfMemory) }
+            fi += 1
+        }
+        let mut queue = Vec[i32].try_with_capacity(num_states) catch { return Err(AcErr.OutOfMemory) }
         defer queue.drop()
-        let mut byte = 0
+
+        let mut byte: i64 = 0
         while byte < 256 {
-            let child = self.goto(0, byte)
+            let child = builtin.to[i64](self.fwd_trans[byte])
             if child > 0 {
-                let Some(mut node) = self.states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
-                node[0].fail = 0
-                node[0].dict_link = -1
-                queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+                fail[child] = 0 as i32
+                self.fwd_dict_link[child] = -1 as i32
+                self.fwd_out[child] = if self.fwd_match_id[child] >= 0 {
+                    builtin.truncate[i32](child)
+                } else {
+                    -1 as i32
+                }
+                queue.try_push(builtin.truncate[i32](child)) catch { return Err(AcErr.OutOfMemory) }
             } else {
-                let Some(mut root) = self.states.get_mut(0) else { return Err(AcErr.OutOfMemory) }
-                root[0].transitions[byte] = 0
+                self.fwd_trans[byte] = 0 as i32
             }
             byte += 1
         }
-        let mut head = 0
+
+        let mut head: i64 = 0
         while head < queue.len() {
-            let current = queue[head]
+            let current = builtin.to[i64](queue[head])
             head += 1
-            let fail_current = self.fail(current)
+            let fail_current = builtin.to[i64](fail[current])
+            let cur_base = current << 8
+            let fail_base = fail_current << 8
             byte = 0
             while byte < 256 {
-                let child = self.goto(current, byte)
-                let fallback = self.goto(fail_current, byte)
+                let child = builtin.to[i64](self.fwd_trans[cur_base | byte])
+                let fb_i32 = self.fwd_trans[fail_base | byte]
                 if child > 0 {
-                    let dict = if self.match_id(fallback) >= 0 {
-                        fallback
+                    let fb = builtin.to[i64](fb_i32)
+                    fail[child] = fb_i32
+                    let dl = self.fwd_out[fb]
+                    self.fwd_dict_link[child] = dl
+                    self.fwd_out[child] = if self.fwd_match_id[child] >= 0 {
+                        builtin.truncate[i32](child)
                     } else {
-                        self.dict_link(fallback)
+                        dl
                     }
-                    let Some(mut node) = self.states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
-                    node[0].fail = builtin.truncate[i32](fallback)
-                    node[0].dict_link = builtin.truncate[i32](dict)
-                    queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+                    queue.try_push(builtin.truncate[i32](child)) catch { return Err(AcErr.OutOfMemory) }
                 } else {
-                    let Some(mut node) = self.states.get_mut(current) else { return Err(AcErr.OutOfMemory) }
-                    node[0].transitions[byte] = builtin.truncate[i32](fallback)
+                    self.fwd_trans[cur_base | byte] = fb_i32
                 }
                 byte += 1
             }
@@ -389,87 +391,94 @@ impl AhoCorasick {
         return Ok(void)
     }
 
-    fn insert_rev_trie(mut self, source: []String) -> Result[void, AcErr] {
-        self.rev_states.try_push(empty_rev_slot()) catch { return Err(AcErr.OutOfMemory) }
+    fn alloc_rev_state(mut self) -> Result[i64, AcErr] {
+        let id = self.rev_best_pid.len()
+        let mut b: i64 = 0
+        while b < 256 {
+            self.rev_trans.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+            b += 1
+        }
+        self.rev_best_pid.try_push(-1 as i32) catch { return Err(AcErr.OutOfMemory) }
+        self.rev_best_len.try_push(0 as i32) catch { return Err(AcErr.OutOfMemory) }
+        return Ok(id)
+    }
+
+    fn build_reverse(mut self, source: []String) -> Result[void, AcErr] {
+        let _ = self.alloc_rev_state()?
         let count = source.len()
-        let mut id = 0
+        let mut id: i64 = 0
         while id < count {
-            let pattern = source[id]
-            let bytes = pattern.as_bytes()
-            let mut state = 0
-            let mut index = bytes.len()
+            let bytes = source[id].as_bytes()
+            let pat_len = bytes.len()
+            let mut state: i64 = 0
+            let mut index = pat_len
             while index > 0 {
                 index -= 1
                 let byte = builtin.to[i64](bytes[index])
-                let target = self.rev_goto(state, byte)
+                let slot = (state << 8) | byte
+                let target = builtin.to[i64](self.rev_trans[slot])
                 if target > 0 {
                     state = target
                 } else {
-                    let next = self.rev_states.len()
-                    let next_depth = self.rev_states[state].depth + 1
-                    self.rev_states.try_push(empty_rev_slot()) catch { return Err(AcErr.OutOfMemory) }
-                    let Some(mut added) = self.rev_states.get_mut(next) else { return Err(AcErr.OutOfMemory) }
-                    added[0].depth = next_depth
-                    let Some(mut parent) = self.rev_states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
-                    parent[0].transitions[byte] = builtin.truncate[i32](next)
+                    let next = self.alloc_rev_state()?
+                    self.rev_trans[slot] = builtin.truncate[i32](next)
                     state = next
                 }
             }
-            let Some(mut terminal) = self.rev_states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
-            if terminal[0].best_pid < 0 {
-                terminal[0].best_pid = builtin.truncate[i32](id)
-                terminal[0].best_len = terminal[0].depth
+            if self.rev_best_pid[state] < 0 {
+                self.rev_best_pid[state] = builtin.truncate[i32](id)
+                self.rev_best_len[state] = builtin.truncate[i32](pat_len)
             }
             id += 1
         }
-        return Ok(void)
-    }
 
-    // BFS over reverse trie depth: completes full DFA transitions and
-    // precomputes the minimum-`pattern_id` match (`best_pid`, `best_len`)
-    // reachable through failure links at every state.
-    fn link_rev_failures(mut self) -> Result[void, AcErr] {
-        let mut queue = Vec[i64].try_with_capacity(self.rev_states.len()) catch { return Err(AcErr.OutOfMemory) }
+        let num_states = self.rev_best_pid.len()
+        let mut fail = Vec[i32].try_with_capacity(num_states) catch { return Err(AcErr.OutOfMemory) }
+        defer fail.drop()
+        let mut fi: i64 = 0
+        while fi < num_states {
+            fail.try_push(0 as i32) catch { return Err(AcErr.OutOfMemory) }
+            fi += 1
+        }
+        let mut queue = Vec[i32].try_with_capacity(num_states) catch { return Err(AcErr.OutOfMemory) }
         defer queue.drop()
-        let mut byte = 0
+
+        let mut byte: i64 = 0
         while byte < 256 {
-            let child = self.rev_goto(0, byte)
+            let child = builtin.to[i64](self.rev_trans[byte])
             if child > 0 {
-                let Some(mut node) = self.rev_states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
-                node[0].fail = 0
-                queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+                fail[child] = 0 as i32
+                queue.try_push(builtin.truncate[i32](child)) catch { return Err(AcErr.OutOfMemory) }
             } else {
-                let Some(mut root) = self.rev_states.get_mut(0) else { return Err(AcErr.OutOfMemory) }
-                root[0].transitions[byte] = 0
+                self.rev_trans[byte] = 0 as i32
             }
             byte += 1
         }
-        let mut head = 0
+
+        let mut head: i64 = 0
         while head < queue.len() {
-            let current = queue[head]
+            let current = builtin.to[i64](queue[head])
             head += 1
-            let fail_current = self.rev_fail(current)
+            let fail_current = builtin.to[i64](fail[current])
+            let cur_base = current << 8
+            let fail_base = fail_current << 8
             byte = 0
             while byte < 256 {
-                let child = self.rev_goto(current, byte)
-                let fallback = self.rev_goto(fail_current, byte)
+                let child = builtin.to[i64](self.rev_trans[cur_base | byte])
+                let fb_i32 = self.rev_trans[fail_base | byte]
                 if child > 0 {
-                    let fb_pid = self.rev_best_pid(fallback)
-                    let fb_len = self.rev_best_len(fallback)
-                    let mut best_pid = self.rev_best_pid(child)
-                    let mut best_len = self.rev_best_len(child)
-                    if fb_pid >= 0 && (best_pid < 0 || fb_pid < best_pid) {
-                        best_pid = fb_pid
-                        best_len = fb_len
+                    let fb = builtin.to[i64](fb_i32)
+                    fail[child] = fb_i32
+                    let fb_pid = self.rev_best_pid[fb]
+                    let fb_len = self.rev_best_len[fb]
+                    let cur_pid = self.rev_best_pid[child]
+                    if fb_pid >= 0 && (cur_pid < 0 || fb_pid < cur_pid) {
+                        self.rev_best_pid[child] = fb_pid
+                        self.rev_best_len[child] = fb_len
                     }
-                    let Some(mut node) = self.rev_states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
-                    node[0].fail = builtin.truncate[i32](fallback)
-                    node[0].best_pid = builtin.truncate[i32](best_pid)
-                    node[0].best_len = builtin.truncate[i32](best_len)
-                    queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+                    queue.try_push(builtin.truncate[i32](child)) catch { return Err(AcErr.OutOfMemory) }
                 } else {
-                    let Some(mut node) = self.rev_states.get_mut(current) else { return Err(AcErr.OutOfMemory) }
-                    node[0].transitions[byte] = builtin.truncate[i32](fallback)
+                    self.rev_trans[cur_base | byte] = fb_i32
                 }
                 byte += 1
             }
@@ -483,12 +492,15 @@ impl AhoCorasick {
 
     pub fn is_match(self, text: String) -> bool {
         let bytes = text.as_bytes()
+        let trans = self.fwd_trans.as_slice()
+        let out_tbl = self.fwd_out.as_slice()
         let size = bytes.len()
-        let mut state = 0
-        let mut pos = 0
+        let mut state: i64 = 0
+        let mut pos: i64 = 0
         while pos < size {
-            state = self.next_state(state, bytes[pos])
-            if self.longest_match_state(state) >= 0 {
+            let b = builtin.to[i64](bytes[pos])
+            state = builtin.to[i64](trans[(state << 8) | b])
+            if out_tbl[state] >= 0 {
                 return true
             }
             pos += 1
@@ -506,22 +518,28 @@ impl AhoCorasick {
 
     pub fn find_overlapping(self, text: String) -> Vec[AcMatch] {
         let bytes = text.as_bytes()
+        let trans = self.fwd_trans.as_slice()
+        let out_tbl = self.fwd_out.as_slice()
+        let match_id = self.fwd_match_id.as_slice()
+        let dict_link = self.fwd_dict_link.as_slice()
+        let depth = self.fwd_depth.as_slice()
         let mut output = Vec[AcMatch].new()
         let size = bytes.len()
-        let mut state = 0
-        let mut pos = 0
+        let mut state: i64 = 0
+        let mut pos: i64 = 0
         while pos < size {
-            state = self.next_state(state, bytes[pos])
-            let mut out = self.longest_match_state(state)
+            let b = builtin.to[i64](bytes[pos])
+            state = builtin.to[i64](trans[(state << 8) | b])
+            let mut out = builtin.to[i64](out_tbl[state])
             while out >= 0 {
-                let pid = self.match_id(out)
-                let length = self.depth(out)
+                let pid = builtin.to[i64](match_id[out])
+                let length = builtin.to[i64](depth[out])
                 output.push(AcMatch {
                     pattern_id: pid,
                     start: pos + 1 - length,
                     end: pos + 1,
                 })
-                out = self.dict_link(out)
+                out = builtin.to[i64](dict_link[out])
             }
             pos += 1
         }
@@ -538,8 +556,8 @@ impl AhoCorasick {
         defer { unsafe { keel_buf_free(buffer) } }
         let matches = self.collect_non_overlapping(bytes)
         defer matches.drop()
-        let mut pos = 0
-        let mut idx = 0
+        let mut pos: i64 = 0
+        let mut idx: i64 = 0
         while idx < matches.len() {
             let matched = matches[idx]
             let mut copy = pos
