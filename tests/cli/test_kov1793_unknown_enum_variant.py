@@ -17,7 +17,6 @@ COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "stage1-bin" / f"kov
 def _run_kova(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.setdefault("KOVA_STD_DIR", str(ROOT / "std"))
-    env.setdefault("KOVA_STD_DIR", str(ROOT / "std"))
     return subprocess.run(
         [str(COMPILER), *args],
         cwd=str(cwd),

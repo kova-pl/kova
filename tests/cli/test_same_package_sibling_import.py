@@ -29,7 +29,6 @@ class SamePackageSiblingImportTests(unittest.TestCase):
                 env={
                     **os.environ,
                     "KOVA_STD_DIR": str(Path(__file__).resolve().parents[2] / "std"),
-                    "KOVA_STD_DIR": str(Path(__file__).resolve().parents[2] / "std"),
                     "KOVA_SOURCE_ROOT": str(Path(__file__).resolve().parents[2]),
                 },
             )

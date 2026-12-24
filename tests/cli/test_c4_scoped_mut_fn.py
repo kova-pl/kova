@@ -32,7 +32,6 @@ def bundled_kova(kova, monkeypatch):
     monkeypatch.setenv("KOVA_INSTALLED_ROOT", str(distribution))
     monkeypatch.setenv("KOVA_SOURCE_ROOT", str(distribution))
     monkeypatch.setenv("KOVA_STD_DIR", str(distribution / "std"))
-    monkeypatch.setenv("KOVA_STD_DIR", str(distribution / "std"))
     sources = distribution / "std" / "test-fixtures"
     sources.mkdir()
     return Compiler(binary, sources)
