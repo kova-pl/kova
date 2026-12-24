@@ -5,6 +5,7 @@
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -411,6 +412,84 @@ void capture_llvm_error(const llvm::DiagnosticInfo* info, void* data) {
         info->print(printer);
     }
 }
+
+bool vectorization_remarks_requested(const char* value) {
+    if (!value) return false;
+    llvm::StringRef requested(value);
+    for (llvm::StringRef token : llvm::split(requested, ',')) {
+        token = token.trim();
+        if (token == "vec" || token == "all") return true;
+    }
+    return false;
+}
+
+bool vectorization_blocker_mentions(llvm::StringRef message, llvm::StringRef first,
+                                    llvm::StringRef second = llvm::StringRef()) {
+    if (message.contains_insensitive(first)) return true;
+    return !second.empty() && message.contains_insensitive(second);
+}
+
+std::string concise_vectorization_reason(llvm::StringRef message) {
+    std::string reason = message.trim().str();
+    if (const auto end = reason.find('\n'); end != std::string::npos) reason.resize(end);
+    constexpr size_t limit = 240;
+    if (reason.size() > limit) {
+        reason.resize(limit);
+        reason += "...";
+    }
+    return reason;
+}
+
+class VectorizationRemarkHandler final : public llvm::DiagnosticHandler {
+public:
+    explicit VectorizationRemarkHandler(std::string& error) : error_(error) {}
+
+    bool handleDiagnostics(const llvm::DiagnosticInfo& info) override {
+        if (info.getSeverity() == llvm::DS_Error && error_.empty()) {
+            llvm::raw_string_ostream stream(error_);
+            llvm::DiagnosticPrinterRawOStream printer(stream);
+            info.print(printer);
+        }
+        if (const auto* remark = llvm::dyn_cast<llvm::DiagnosticInfoOptimizationBase>(&info))
+            print_remark(*remark);
+        return true;
+    }
+
+    bool isPassedOptRemarkEnabled(llvm::StringRef pass) const override {
+        return pass == "loop-vectorize" || pass == "slp-vectorize";
+    }
+
+    bool isMissedOptRemarkEnabled(llvm::StringRef pass) const override {
+        return pass == "loop-vectorize" || pass == "slp-vectorize";
+    }
+
+private:
+    void print_remark(const llvm::DiagnosticInfoOptimizationBase& remark) const {
+        const auto location = remark.getLocation();
+        if (location.isValid())
+            llvm::errs() << location.getAbsolutePath() << ':' << location.getLine();
+        else
+            llvm::errs() << remark.getFunction().getName();
+        llvm::errs() << ": vec-remark: ";
+        if (remark.getKind() == llvm::DK_OptimizationRemark)
+            llvm::errs() << "vectorized: " << remark.getMsg() << '\n';
+        else if (remark.getKind() == llvm::DK_OptimizationRemarkMissed)
+            llvm::errs() << "missed: " << missed_guidance(remark.getMsg()) << '\n';
+    }
+
+    static std::string missed_guidance(llvm::StringRef message) {
+        if (vectorization_blocker_mentions(message, "trap", "overflow") ||
+            vectorization_blocker_mentions(message, "nsw", "nuw") ||
+            vectorization_blocker_mentions(message, "call to trap"))
+            return "overflow check -> use wrapping_add or std.simd";
+        if (vectorization_blocker_mentions(message, "bounds", "out of bounds") ||
+            vectorization_blocker_mentions(message, "slice"))
+            return "bounds check -> prove bound <= slice.len()";
+        return concise_vectorization_reason(message);
+    }
+
+    std::string& error_;
+};
 
 // raw_fd_ostream treats unhandled write failures as fatal in its destructor.
 class ObjectOutput : public llvm::raw_fd_ostream {
@@ -874,7 +953,17 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         pipeline.addPass(llvm::ModuleThreadSanitizerPass());
         pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
     }
+    const bool remarks = level != llvm::OptimizationLevel::O0 &&
+        vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
+    if (!remarks) {
+        run_pipeline(*cgu.module, builder, pipeline);
+        return;
+    }
+    auto prior = cgu.context.getDiagnosticHandler();
+    cgu.context.setDiagnosticHandler(
+        std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
     run_pipeline(*cgu.module, builder, pipeline);
+    cgu.context.setDiagnosticHandler(std::move(prior));
 }
 
 template <typename Write>
