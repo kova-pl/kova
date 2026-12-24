@@ -347,6 +347,19 @@ fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
     return DRIVER_SUCCESS
 }
 
+fn driver_path_contains(key: String, name: String, suffix: String) -> bool {
+    let value = driver_env_get(key) ?? { "" }
+    if value == "" { return false }
+    let separator = if suffix == ".exe" { ";" } else { ":" }
+    let paths = domain_split(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
+    defer paths.drop()
+    for directory in paths {
+        let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
+        if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
+    }
+    return false
+}
+
 // The host adapter executes the plugin and enforces executable permissions.
 // Resolve candidates here so embedders retain the missing-tool diagnostic
 // even when their special callback only implements built-in tools.
@@ -357,15 +370,7 @@ fn driver_external_available(command: String, compiler: String) -> bool {
         let beside = host_path_join(host_path_dirname(replace_all(compiler, "\\", "/")), name)
         if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
         for key in ["KOVA_TOOL_PATH", "PATH"] {
-            let value = driver_env_get(key) ?? { "" }
-            if value == "" { continue }
-            let separator = if suffix == ".exe" { ";" } else { ":" }
-            let paths = domain_split(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
-            defer paths.drop()
-            for directory in paths {
-                let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
-                if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
-            }
+            if driver_path_contains(key, name, suffix) { return true }
         }
     }
     return false
@@ -516,7 +521,13 @@ fn driver_main_with_compiler_cwd(argv: DomainVec[String], services: DriverServic
         plan.args_start = plan.args_start + (argv.len() - parse_argv.len())
     }
     if executable.is_some() && plan.command == "bench" && plan.action == "host" {
-        return driver_bench_cli(argv, services.compiler, services.out, services.err)
+        // Keep explicitly configured bench plugins available without letting
+        // an older installation on PATH shadow the built-in driver.
+        if driver_path_contains("KOVA_TOOL_PATH", "kova-bench", host_executable_suffix()) {
+            session_forward_bench_cpu(plan)
+            return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
+        }
+        return driver_bench_cli(argv, services.compiler, plan, services.out, services.err)
     }
     let agent = driver_option(plan, "--format") == Some("agent")
     if executable.is_some() && !agent {

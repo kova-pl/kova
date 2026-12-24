@@ -1,6 +1,7 @@
 package kova_stage1
 
 import driver_cli
+import kova_query_scan.{scan_find_project_root}
 import driver_stdio
 import host_platform
 import runtime_abi
@@ -34,8 +35,8 @@ struct BenchOptions {
     runs: i64, warmup: i64, json: bool, forwarded: DomainVec[String],
 }
 
-fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
-    let mut opts = BenchOptions { target: "", path: "", cpu: "native", opt: "--release",
+fn bench_options(argv: DomainVec[String], plan: DriverCommandPlan, forwarded: DomainVec[String]) -> Result[BenchOptions, String] {
+    let mut opts = BenchOptions { target: "", path: "", cpu: "", opt: "--release",
         filter: "", symbol: "", asm_json: false, native_alloc: false, pmu: false, baseline: "", threshold: -1.0, runs: 0, warmup: 1, json: false, forwarded: forwarded }
     let mut i = 2
     while i < argv.len() {
@@ -99,6 +100,9 @@ fn bench_options(argv: DomainVec[String], forwarded: DomainVec[String]) -> Resul
     }
     if opts.threshold >= 0.0 && opts.baseline == "" { return Err("--fail-regression requires --compare") }
     if opts.target == "" { opts.target = "." }
+    if opts.cpu == "" {
+        opts.cpu = session_resolve_cpu(plan, scan_find_project_root(opts.target), plan.session.target_triple)?
+    }
     if opts.asm_json && opts.symbol == "" { return Err("--asm-json requires --asm") }
     if opts.runs == 0 { opts.runs = if opts.symbol == "" { 5 } else { 1 } }
     return Ok(opts)
@@ -590,7 +594,7 @@ fn bench_run(opts: BenchOptions, compiler: String, out: fn(String) -> bool, err:
     return Ok(true)
 }
 
-pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
+pub fn driver_bench_cli(argv: DomainVec[String], compiler: String, plan: DriverCommandPlan,
                         out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     for i in 2..argv.len() {
         if argv.index_get(i) == "--help" || argv.index_get(i) == "-h" {
@@ -599,7 +603,7 @@ pub fn driver_bench_cli(argv: DomainVec[String], compiler: String,
     }
     let forwarded = DomainVec[String].new()
     defer forwarded.drop()
-    let opts = bench_options(argv, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
+    let opts = bench_options(argv, plan, forwarded) catch message { return driver_write("bench: " + message + "\n", err, 1) }
     let written = bench_run(opts, compiler, out, err) catch message { return driver_write("bench: " + message + "\n", err, 1) }
     return if written { DRIVER_SUCCESS } else { DRIVER_USAGE }
 }

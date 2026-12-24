@@ -2367,6 +2367,16 @@ int main(int argc, char **argv)
 
     CHECK(argc >= 1 && argc <= 3);
     const char *directory = argc >= 2 ? argv[1] : KEEL_ABI_TEST_DIR;
+    char profile[16384];
+    CHECK(keel_llvm_bridge_host_cpu_profile(profile, sizeof(profile)) == KEEL_LLVM_BRIDGE_OK);
+    char *separator = strchr(profile, ':');
+    CHECK(separator && separator != profile);
+    char *prior = NULL;
+    for (char *flag = strtok(separator + 1, ","); flag; flag = strtok(NULL, ",")) {
+        CHECK((*flag == '+' || *flag == '-') && (!prior || strcmp(prior, flag) < 0));
+        prior = flag;
+    }
+    CHECK(keel_llvm_bridge_host_cpu_profile(profile, 1) != KEEL_LLVM_BRIDGE_OK);
     const keel_llvm_bridge_cgu_options wasm64 = {split_targets[3], 0, 1, NULL};
     keel_llvm_bridge_cgu *fixture = NULL;
     const keel_llvm_bridge_status wasm_status = keel_llvm_bridge_cgu_create(&wasm64, &fixture, &error);

@@ -3,7 +3,7 @@
 //!    package-private nominal types leak into cross-package `CBPIR_FN_SHARED_MONO` symbols.
 //! 2. `pub`-reachable `shared_monos` collector (`hir_collect_pub_reachable_shared_monos`)
 //!    for reuse of upstream definitions by downstream callers.
-//! 3. Compact resolved-HIR generic template body encoder & hydrator so downstream
+//! 3. Compact resolved-HIR generic and always-inline body encoder & hydrator so downstream
 //!    packages can specialize imported `pub` generic functions (including trait-bounded
 //!    generics and private upstream helper calls) to canonical `defining_pkg` symbols.
 package kova_stage1
@@ -21,7 +21,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 pub const CBPIR_FN_SHARED_MONO: u32 = 0x00400000
-const KGTM_MAGIC: u32 = 0x4d54474b // "KGTM" little-endian
+const KGTM_MAGIC: u32 = 0x3254474b // "KGT2" includes callee parameter flags
 
 // ── 1. Cross-Package Type-Arg Shareability & Pub-Reachable Collector ──────────
 
@@ -286,6 +286,14 @@ struct SgEncCtx {
     site_by_expr: DomainMap[i64, i64],
 }
 
+fn sg_param_flags(pm: HirParam) -> u8 {
+    let mut pfl: u8 = 0
+    if pm.is_mut { pfl = pfl | 1 }
+    if pm.is_move { pfl = pfl | 2 }
+    if pm.is_self { pfl = pfl | 4 }
+    return pfl
+}
+
 fn sg_encode_callee_ref(hir: TypedHir, callee_fid: DefId, buf: DomainBytes) -> Result[void, String] {
     if callee_fid == HIR_NONE || hir_i64(callee_fid) >= hir.funcs.len() {
         sg_put_u8(buf, 0)?
@@ -326,6 +334,7 @@ fn sg_encode_callee_ref(hir: TypedHir, callee_fid: DefId, buf: DomainBytes) -> R
     while pi < hir_i64(cf.param_len) {
         let pm = hir.params.index_get(hir_i64(cf.param_start) + pi)
         sg_put_str(buf, hir.pool.canonical_type_key(pm.type_id))?
+        sg_put_u8(buf, sg_param_flags(pm))?
         pi += 1
     }
     return Ok(void)
@@ -589,7 +598,7 @@ pub fn hir_encode_exported_generic_body(hir: TypedHir, fn_def_id: DefId, out_poo
 fn sg_encode_template(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) -> (u32, u32) {
     if fn_def_id == HIR_NONE || hir_i64(fn_def_id) >= hir.funcs.len() { return (0, 0) }
     let f = hir.funcs.index_get(hir_i64(fn_def_id))
-    if !f.is_generic || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return (0, 0) }
+    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return (0, 0) }
     let body = hir.bodies.index_get(hir_i64(f.body_id))
 
     if body.root_block == HIR_NONE { return (0, 0) }
@@ -654,11 +663,7 @@ fn sg_encode_body_inner(hir: TypedHir, f: HirFunc, body: HirBody, ectx: SgEncCtx
     let mut pi: i64 = 0
     while pi < hir_i64(f.param_len) {
         let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
-        let mut pfl: u8 = 0
-        if pm.is_mut { pfl = pfl | 1 }
-        if pm.is_move { pfl = pfl | 2 }
-        if pm.is_self { pfl = pfl | 4 }
-        sg_put_u8(buf, pfl)?
+        sg_put_u8(buf, sg_param_flags(pm))?
         sg_put_u32(buf, sg_rel_local(ectx, pm.local_id)?)?
         sg_put_str(buf, hir.pool.sym_text(pm.name_sym))?
         pi += 1
@@ -719,9 +724,13 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
 
     let ptypes = DomainVec[TypeId].with_capacity(hir_i64(plen))
     defer ptypes.destroy()
+    let flags = DomainVec[u8].with_capacity(hir_i64(plen))
+    defer flags.destroy()
     let mut pi: i64 = 0
     while pi < hir_i64(plen) {
-        let (pk, rn) = sg_read_str(r)?; r = rn
+        let (pk, rn) = sg_read_str(r)?
+        let (pfl, next) = sg_read_u8(rn)?; r = next
+        flags.push(pfl)
         ptypes.push(hir_resolve_type_key_str(hir, ctx, pk))
         pi += 1
     }
@@ -743,12 +752,13 @@ fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) 
     pi = 0
     while pi < ptypes.len() {
         let pty = ptypes.index_get(pi)
+        let pfl = flags.index_get(pi)
         hir.params.push(HirParam {
             name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(pi)),
             type_id: pty,
-            is_mut: false,
-            is_move: false,
-            is_self: false,
+            is_mut: (pfl & 1) != 0,
+            is_move: (pfl & 2) != 0,
+            is_self: (pfl & 4) != 0,
             is_callback: hir.pool.is_callable(pty),
             local_id: HIR_NONE,
         })
