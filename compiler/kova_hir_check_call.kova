@@ -1866,15 +1866,82 @@ fn resolve_impl_trait_id(hir: TypedHir, ctx: HirResolveContext, trait_sym: SymId
     return tr_id
 }
 
-fn caller_param_has_trait_bound(hir: TypedHir, caller_fn_id: DefId, param_idx: u32, trait_id: DefId) -> bool {
+fn ensure_fn_bounds_indexed(hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut i = ctx.bounds_by_fn_next.len()
+    let total = hir.type_param_bounds.len()
+    while i < total {
+        ctx.bounds_by_fn_next.push(-1)
+        let b = hir.type_param_bounds.index_get(i)
+        if b.owner_fn_id != HIR_NONE {
+            let key = hir_i64(b.owner_fn_id)
+            if let Some(prev_tail) = ctx.bounds_by_fn_tail.get(key) {
+                let mut next_ref = ctx.bounds_by_fn_next
+                next_ref.index_set(prev_tail, i)
+            } else {
+                let _ = ctx.bounds_by_fn_head.insert(key, i)
+            }
+            let _ = ctx.bounds_by_fn_tail.insert(key, i)
+        }
+        i += 1
+    }
+}
+
+fn ensure_impl_bounds_indexed(hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut i = ctx.impl_bounds_by_impl_next.len()
+    let total = hir.impl_type_param_bounds.len()
+    while i < total {
+        ctx.impl_bounds_by_impl_next.push(-1)
+        let b = hir.impl_type_param_bounds.index_get(i)
+        if b.owner_fn_id != HIR_NONE {
+            let key = hir_i64(b.owner_fn_id)
+            if let Some(prev_tail) = ctx.impl_bounds_by_impl_tail.get(key) {
+                let mut next_ref = ctx.impl_bounds_by_impl_next
+                next_ref.index_set(prev_tail, i)
+            } else {
+                let _ = ctx.impl_bounds_by_impl_head.insert(key, i)
+            }
+            let _ = ctx.impl_bounds_by_impl_tail.insert(key, i)
+        }
+        i += 1
+    }
+}
+
+fn ensure_impls_by_trait_indexed(hir: TypedHir, ctx: HirResolveContext) -> void {
+    let mut i = ctx.impls_by_trait_next.len()
+    let total = hir.impls.len()
+    while i < total {
+        ctx.impls_by_trait_next.push(-1)
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE {
+            let mut tr_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+            if tr_id == HIR_NONE {
+                tr_id = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+            }
+            if tr_id != HIR_NONE {
+                let key = hir_i64(tr_id)
+                if let Some(prev_tail) = ctx.impls_by_trait_tail.get(key) {
+                    let mut next_ref = ctx.impls_by_trait_next
+                    next_ref.index_set(prev_tail, i)
+                } else {
+                    let _ = ctx.impls_by_trait_head.insert(key, i)
+                }
+                let _ = ctx.impls_by_trait_tail.insert(key, i)
+            }
+        }
+        i += 1
+    }
+}
+
+fn caller_param_has_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId, param_idx: u32, trait_id: DefId) -> bool {
     if caller_fn_id == HIR_NONE || trait_id == HIR_NONE { return false }
-    let mut bi: i64 = 0
-    while bi < hir.type_param_bounds.len() {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let mut bi = ctx.bounds_by_fn_head.get(hir_i64(caller_fn_id)) ?? -1
+    while bi >= 0 {
         let b = hir.type_param_bounds.index_get(bi)
-        if b.owner_fn_id == caller_fn_id && b.param_idx == param_idx && b.trait_id == trait_id {
+        if b.param_idx == param_idx && b.trait_id == trait_id {
             return true
         }
-        bi += 1
+        bi = ctx.bounds_by_fn_next.index_get(bi)
     }
     return false
 }
@@ -2010,7 +2077,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     let arow = hir.pool.type_row(actual_ty)
 
     if arow.kind == HIR_TY_PARAM {
-        return caller_param_has_trait_bound(hir, caller_fn_id, arow.first, trait_id)
+        return caller_param_has_trait_bound(hir, ctx, caller_fn_id, arow.first, trait_id)
     }
 
     // Preserve `dyn Trait` dynamic dispatch path: `dyn T` satisfies bound `T`.
@@ -2033,83 +2100,134 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
         }
     }
 
-    let mut imi: i64 = 0
-    while imi < hir.impls.len() {
+    ensure_impls_by_trait_indexed(hir, ctx)
+    let mut has_target_keys = false
+    let mut target_owner_key = ""
+    let mut actual_key = ""
+    let mut imi = ctx.impls_by_trait_head.get(hir_i64(trait_id)) ?? -1
+    while imi >= 0 {
         let im = hir.impls.index_get(imi)
-        if im.trait_sym != HIR_NONE {
-            let im_trait_id = resolve_impl_trait_id(hir, ctx, im.trait_sym)
-            let target_matches = im.target_type_id == target_owner_tid || im.target_type_id == actual_ty ||
-                str_eq(hir.pool.canonical_type_key(im.target_type_id), hir.pool.canonical_type_key(target_owner_tid)) ||
-                str_eq(hir.pool.canonical_type_key(im.target_type_id), hir.pool.canonical_type_key(actual_ty))
-            if im_trait_id == trait_id && target_matches {
-                let mut im_matches = true
-                if arow.extra_len > 0 && im.method_len > 0 && hir_i64(im.method_start) < hir.extra_u32.len() {
-                    let m0_fid = hir.extra_u32.index_get(hir_i64(im.method_start))
-                    if hir_i64(m0_fid) < hir.funcs.len() {
-                        let m0 = hir.funcs.index_get(hir_i64(m0_fid))
-                        let mut impl_self_ty: TypeId = HIR_NONE
-                        if m0.param_len > 0 && hir_i64(m0.param_start) < hir.params.len() {
-                            let p0 = hir.params.index_get(hir_i64(m0.param_start))
-                            if p0.is_self {
-                                impl_self_ty = p0.type_id
-                            }
+        let mut target_matches = im.target_type_id == target_owner_tid || im.target_type_id == actual_ty
+        if !target_matches {
+            if !has_target_keys {
+                target_owner_key = hir.pool.canonical_type_key(target_owner_tid)
+                actual_key = hir.pool.canonical_type_key(actual_ty)
+                has_target_keys = true
+            }
+            let im_key = hir.pool.canonical_type_key(im.target_type_id)
+            target_matches = str_eq(im_key, target_owner_key) || str_eq(im_key, actual_key)
+        }
+        if target_matches {
+            let mut im_matches = true
+            if arow.extra_len > 0 && im.method_len > 0 && hir_i64(im.method_start) < hir.extra_u32.len() {
+                let m0_fid = hir.extra_u32.index_get(hir_i64(im.method_start))
+                if hir_i64(m0_fid) < hir.funcs.len() {
+                    let m0 = hir.funcs.index_get(hir_i64(m0_fid))
+                    let mut impl_self_ty: TypeId = HIR_NONE
+                    if m0.param_len > 0 && hir_i64(m0.param_start) < hir.params.len() {
+                        let p0 = hir.params.index_get(hir_i64(m0.param_start))
+                        if p0.is_self {
+                            impl_self_ty = p0.type_id
                         }
-                        if impl_self_ty == HIR_NONE && m0.ret_type != HIR_NONE && !hir.pool.is_error_or_unknown(m0.ret_type) {
-                            let rrow = hir.pool.type_row(m0.ret_type)
-                            if rrow.def_id == target_def_id {
-                                impl_self_ty = m0.ret_type
-                            }
+                    }
+                    if impl_self_ty == HIR_NONE && m0.ret_type != HIR_NONE && !hir.pool.is_error_or_unknown(m0.ret_type) {
+                        let rrow = hir.pool.type_row(m0.ret_type)
+                        if rrow.def_id == target_def_id {
+                            impl_self_ty = m0.ret_type
                         }
-                        if impl_self_ty != HIR_NONE && hir.pool.type_row(impl_self_ty).kind == HIR_TY_REF {
-                            impl_self_ty = hir.pool.type_row(impl_self_ty).first
+                    }
+                    if impl_self_ty != HIR_NONE && hir.pool.type_row(impl_self_ty).kind == HIR_TY_REF {
+                        impl_self_ty = hir.pool.type_row(impl_self_ty).first
+                    }
+                    if impl_self_ty != HIR_NONE {
+                        let impl_targs = DomainVec[u32].with_capacity(hir_i64(m0.type_param_len) + 1)
+                        defer impl_targs.destroy()
+                        let mut ti: i64 = 0
+                        while ti < hir_i64(m0.type_param_len) {
+                            impl_targs.push(HIR_NONE)
+                            ti += 1
                         }
-                        if impl_self_ty != HIR_NONE {
-                            let impl_targs = DomainVec[u32].with_capacity(hir_i64(m0.type_param_len) + 1)
-                            defer impl_targs.destroy()
-                            let mut ti: i64 = 0
-                            while ti < hir_i64(m0.type_param_len) {
-                                impl_targs.push(HIR_NONE)
-                                ti += 1
-                            }
-                            hir_unify_generic_param(hir, impl_self_ty, actual_ty, impl_targs)
-                            let inst_self_ty = hir_subst_type_list(hir, impl_self_ty, impl_targs)
-                            if !hir.pool.is_error_or_unknown(inst_self_ty) && !hir_type_has_param(hir, inst_self_ty) && inst_self_ty != actual_ty {
-                                im_matches = false
-                            }
-                            if im_matches {
-                                let mut bi: i64 = 0
-                                while bi < hir.type_param_bounds.len() {
-                                    let b = hir.type_param_bounds.index_get(bi)
-                                    if b.owner_fn_id == m0_fid && b.trait_id != HIR_NONE {
-                                        let pidx = hir_i64(b.param_idx)
-                                        if pidx >= 0 && pidx < impl_targs.len() {
-                                            let sub_ty = impl_targs.index_get(pidx)
-                                            if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {
-                                                let sub_row = hir.pool.type_row(sub_ty)
-                                                if sub_row.kind == HIR_TY_PARAM {
-                                                    if !caller_param_has_trait_bound(hir, caller_fn_id, sub_row.first, b.trait_id) {
-                                                        im_matches = false
-                                                        break
-                                                    }
-                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                        hir_unify_generic_param(hir, impl_self_ty, actual_ty, impl_targs)
+                        let inst_self_ty = hir_subst_type_list(hir, impl_self_ty, impl_targs)
+                        if !hir.pool.is_error_or_unknown(inst_self_ty) && !hir_type_has_param(hir, inst_self_ty) && inst_self_ty != actual_ty {
+                            im_matches = false
+                        }
+                        if im_matches {
+                            ensure_fn_bounds_indexed(hir, ctx)
+                            let mut bi = ctx.bounds_by_fn_head.get(hir_i64(m0_fid)) ?? -1
+                            while bi >= 0 {
+                                let b = hir.type_param_bounds.index_get(bi)
+                                if b.trait_id != HIR_NONE {
+                                    let pidx = hir_i64(b.param_idx)
+                                    if pidx >= 0 && pidx < impl_targs.len() {
+                                        let sub_ty = impl_targs.index_get(pidx)
+                                        if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {
+                                            let sub_row = hir.pool.type_row(sub_ty)
+                                            if sub_row.kind == HIR_TY_PARAM {
+                                                if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, sub_row.first, b.trait_id) {
                                                     im_matches = false
                                                     break
                                                 }
+                                            } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                                                im_matches = false
+                                                break
                                             }
                                         }
                                     }
-                                    bi += 1
                                 }
+                                bi = ctx.bounds_by_fn_next.index_get(bi)
                             }
                         }
                     }
                 }
-                if im_matches {
-                    return true
+            } else if arow.extra_len > 0 && im.method_len == 0 {
+                if let Some(impl_head_ty) = hir.impl_head_types.get(hir_i64(im.def_id)) {
+                    let itp_len = hir_i64(hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0)
+                    let impl_targs = DomainVec[u32].with_capacity(itp_len + 1)
+                    defer impl_targs.destroy()
+                    let mut ti: i64 = 0
+                    while ti < itp_len {
+                        impl_targs.push(HIR_NONE)
+                        ti += 1
+                    }
+                    hir_unify_generic_param(hir, impl_head_ty, actual_ty, impl_targs)
+                    let inst_head_ty = hir_subst_type_list(hir, impl_head_ty, impl_targs)
+                    if !hir.pool.is_error_or_unknown(inst_head_ty) && !hir_type_has_param(hir, inst_head_ty) && inst_head_ty != actual_ty {
+                        im_matches = false
+                    }
+                    if im_matches && itp_len > 0 {
+                        ensure_impl_bounds_indexed(hir, ctx)
+                        let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(im.def_id)) ?? -1
+                        while bi >= 0 {
+                            let b = hir.impl_type_param_bounds.index_get(bi)
+                            if b.trait_id != HIR_NONE {
+                                let pidx = hir_i64(b.param_idx)
+                                if pidx >= 0 && pidx < impl_targs.len() {
+                                    let sub_ty = impl_targs.index_get(pidx)
+                                    if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {
+                                        let sub_row = hir.pool.type_row(sub_ty)
+                                        if sub_row.kind == HIR_TY_PARAM {
+                                            if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, sub_row.first, b.trait_id) {
+                                                im_matches = false
+                                                break
+                                            }
+                                        } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, sub_ty, b.trait_id, depth + 1, active) {
+                                            im_matches = false
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+                        }
+                    }
                 }
             }
+            if im_matches {
+                return true
+            }
         }
-        imi += 1
+        imi = ctx.impls_by_trait_next.index_get(imi)
     }
 
     let tr = hir.traits.index_get(hir_i64(trait_id))
@@ -2189,17 +2307,18 @@ pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_
                            callee_fid: DefId, callee_name: String,
                            inferred_targs: DomainVec[u32], span: AstSpan) -> bool {
     let mut all_ok = true
-    let mut bi: i64 = 0
-    while bi < hir.type_param_bounds.len() {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let mut bi = ctx.bounds_by_fn_head.get(hir_i64(callee_fid)) ?? -1
+    while bi >= 0 {
         let b = hir.type_param_bounds.index_get(bi)
-        if b.owner_fn_id == callee_fid && b.trait_id != HIR_NONE {
+        if b.trait_id != HIR_NONE {
             let pidx = hir_i64(b.param_idx)
             if pidx >= 0 && pidx < inferred_targs.len() {
                 let actual_ty = inferred_targs.index_get(pidx)
                 if !hir.pool.is_error_or_unknown(actual_ty) {
                     let arow = hir.pool.type_row(actual_ty)
                     if arow.kind == HIR_TY_PARAM {
-                        if !caller_param_has_trait_bound(hir, caller_fn_id, arow.first, b.trait_id) {
+                        if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, arow.first, b.trait_id) {
                             let tname = bound_trait_display_name(hir, b)
                             let raw_pname = hir.pool.sym_text(arow.name_sym)
                             let pname = if !str_eq(raw_pname, "") { raw_pname } else { hir.pool.canonical_type_key(actual_ty) }
@@ -2219,7 +2338,7 @@ pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_
                 }
             }
         }
-        bi += 1
+        bi = ctx.bounds_by_fn_next.index_get(bi)
     }
     return all_ok
 }

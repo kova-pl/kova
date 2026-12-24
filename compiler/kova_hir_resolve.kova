@@ -1145,6 +1145,47 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
     }
 }
 
+fn hir_record_impl_type_param_bounds(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                                     tparams_node: u32, impl_id: DefId) -> void {
+    if tparams_node == AST_NONE || impl_id == HIR_NONE { return }
+    let list_node = arena.node(tparams_node)
+    if list_node.kind != AST_LIST { return }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    let mut tp_idx: u32 = 0
+    while i < count {
+        let tp_node = arena.node(arena.extra_at(hir_u32(start + i)))
+        if tp_node.kind == AST_TYPE_PARAM {
+            if (tp_node.flags & AST_FLAG_CONST) == 0 {
+                let b_start = hir_i64(tp_node.data1)
+                let b_len = hir_i64(tp_node.data2)
+                let mut bi: i64 = 0
+                while bi < b_len {
+                    let bnode = arena.node(arena.extra_at(hir_u32(b_start + bi)))
+                    if bnode.kind == AST_TYPE_NAMED {
+                        let raw_b = arena.str_at(bnode.data0)
+                        let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
+                        let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                        if tr_id == HIR_NONE {
+                            tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                        }
+                        hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            owner_fn_id: impl_id,
+                            param_idx: tp_idx,
+                            trait_id: tr_id,
+                            trait_sym: hir.pool.intern_sym(lookup),
+                        })
+                    }
+                    bi += 1
+                }
+            }
+            tp_idx += 1
+        }
+        i += 1
+    }
+}
+
 fn hir_rebind_imported_private_bounds(hir: TypedHir) {
     let mut bi: i64 = 0
     while bi < hir.type_param_bounds.len() {
@@ -1164,6 +1205,25 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
             }
         }
         bi += 1
+    }
+    let mut ibi: i64 = 0
+    while ibi < hir.impl_type_param_bounds.len() {
+        let mut bound = hir.impl_type_param_bounds.index_get(ibi)
+        if bound.trait_id == HIR_NONE {
+            let name = hir.pool.sym_text(bound.trait_sym)
+            let mut ti: i64 = 0
+            while ti < hir.traits.len() {
+                let tr = hir.traits.index_get(ti)
+                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) {
+                    bound.trait_id = tr.def_id
+                    let mut ibounds_ref = hir.impl_type_param_bounds
+                    ibounds_ref.index_set(ibi, bound)
+                    break
+                }
+                ti += 1
+            }
+        }
+        ibi += 1
     }
 }
 
@@ -2201,6 +2261,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
                 if impl_trait_id != HIR_NONE {
                     let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), impl_trait_id)
+                }
+                if itp_l > 0 {
+                    let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), itp_l)
+                    hir_record_impl_type_param_bounds(arena, hir, ctx, tparams_node, impl_id)
                 }
                 if !str_eq(trait_name, "") && impl_trait_id != HIR_NONE {
                     let p_arg_start = all_pending_trait_args.len()
