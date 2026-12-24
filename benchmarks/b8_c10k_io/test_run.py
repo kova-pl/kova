@@ -54,8 +54,8 @@ class ProvenanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             binary = root / "bin/kova"
-            runtime = root / "lib/libkeel_rt.a"
-            compact = root / "lib/libkeel_rt_compact.a"
+            runtime = root / "lib/libkova_rt.a"
+            compact = root / "lib/libkova_rt_compact.a"
             binary.parent.mkdir(parents=True)
             runtime.parent.mkdir(parents=True)
             binary.write_bytes(b"compiler")
@@ -72,8 +72,8 @@ class ProvenanceTest(unittest.TestCase):
             root = Path(temp)
             source = root / "source"
             compiler = source / "build/kova"
-            runtime = source / "build/libkeel_rt.a"
-            compact = source / "build/libkeel_rt_compact.a"
+            runtime = source / "build/libkova_rt.a"
+            compact = source / "build/libkova_rt_compact.a"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
             compiler.chmod(0o755)
@@ -85,8 +85,8 @@ class ProvenanceTest(unittest.TestCase):
             )
             self.assertEqual(toolchain, work / "toolchain")
             self.assertEqual(isolated, toolchain / "bin/kova")
-            self.assertEqual(isolated_runtime, toolchain / "lib/libkeel_rt.a")
-            self.assertEqual(isolated_compact, toolchain / "lib/libkeel_rt_compact.a")
+            self.assertEqual(isolated_runtime, toolchain / "lib/libkova_rt.a")
+            self.assertEqual(isolated_compact, toolchain / "lib/libkova_rt_compact.a")
             self.assertEqual(isolated.read_bytes(), b"compiler")
             self.assertEqual(isolated_runtime.read_bytes(), b"runtime")
             self.assertEqual(isolated_compact.read_bytes(), b"compact")

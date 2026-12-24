@@ -1,6 +1,6 @@
 /* The compiler's native filesystem archive also contains the test-only
  * simulated filesystem. The seed never binds one of those filesystems. */
-#include "keel/runtime/rt_sim.h"
+#include "kova/runtime/rt_sim.h"
 
 #include <stdlib.h>
 

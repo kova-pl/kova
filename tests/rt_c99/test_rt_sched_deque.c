@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include "../../runtime/native/rt_sched_deque.h"
 
 #include <stdatomic.h>

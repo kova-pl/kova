@@ -8,10 +8,10 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_debug.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
@@ -1685,9 +1685,9 @@ static void keel_hardening_verify_dylib_abi(void) {
         expected[32] = '\0';
         char msg[512];
         int n = snprintf(msg, sizeof(msg),
-                         "kova: fatal runtime ABI mismatch: executable expects libkeel_rt.dylib ABI %.32s, "
+                         "kova: fatal runtime ABI mismatch: executable expects libkova_rt.dylib ABI %.32s, "
                          "but loaded %.32s (%s)\nRebuild the Debug target or check DYLD_LIBRARY_PATH / RPATH.\n",
-                         expected, actual, info.dli_fname ? info.dli_fname : "libkeel_rt.dylib");
+                         expected, actual, info.dli_fname ? info.dli_fname : "libkova_rt.dylib");
         if (n > 0) {
             size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1;
             (void)write(STDERR_FILENO, msg, len);
@@ -1933,7 +1933,7 @@ uint32_t kova_pal_debug_symbol_flags(void) {
 }
 
 #if defined(__linux__)
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #pragma weak keel_obs_record_global_invariant_fatal
 #endif
 
@@ -1961,7 +1961,7 @@ void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
 }
 
 
-#include "keel/runtime/rt_host_os.h"
+#include "kova/runtime/rt_host_os.h"
 #if defined(_WIN32)
 #include "rt_windows_utf8.h"
 #include <io.h>

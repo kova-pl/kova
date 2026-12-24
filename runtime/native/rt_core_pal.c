@@ -1,10 +1,10 @@
 /* verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check */
 /* Native backing storage and OS calls used by runtime/core. Kova forbids
  * module-level mutable globals, including the process-wide crash packet. */
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_debug.h"
-#include "keel/runtime/rt_sim.h"
-#include "keel/runtime/rt_test.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_sim.h"
+#include "kova/runtime/rt_test.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +22,7 @@
 #endif
 
 #if defined(__linux__)
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #pragma weak keel_obs_record_process_fatal
 #endif
 

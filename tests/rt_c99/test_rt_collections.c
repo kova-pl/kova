@@ -1,6 +1,6 @@
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_http_tls.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_http_tls.h"
 
 /* Keep the runtime's C11 ABI declarations intact when compiling this C99 test. */
 #if defined(__clang__)
@@ -10,9 +10,9 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

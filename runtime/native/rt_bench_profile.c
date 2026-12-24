@@ -2,7 +2,7 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "keel/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 
 #include <inttypes.h>
 #include <stdint.h>

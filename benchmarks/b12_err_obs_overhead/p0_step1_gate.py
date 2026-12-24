@@ -39,7 +39,7 @@ def compiler_path(argument: str | None) -> Path:
 
 def runtime_path(compiler: Path) -> Path | None:
     candidates = (compiler.parent, compiler.parent.parent, compiler.parent.parent / "lib")
-    return next((path for path in candidates if (path / "libkeel_rt.a").is_file()), None)
+    return next((path for path in candidates if (path / "libkova_rt.a").is_file()), None)
 
 
 def check_breadcrumb_ir(module: str) -> None:

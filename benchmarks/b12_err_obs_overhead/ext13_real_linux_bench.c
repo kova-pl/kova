@@ -15,9 +15,9 @@
 #define _GNU_SOURCE
 #endif
 
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_obs_stub.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_sync.h"
 
 #include <arpa/inet.h>
 #include <errno.h>

@@ -20,7 +20,7 @@ class Kov1433Tests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
         self.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
-        self.runtime = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve() / "libkeel_rt.a"
+        self.runtime = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve() / "libkova_rt.a"
 
     def run_command(self, *args, status=0, env=None):
         # Keep complete output available for IR/JSON assertions and report

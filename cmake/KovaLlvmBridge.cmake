@@ -155,7 +155,7 @@ endif()
 endif()
 
 if(KEEL_SHARED_LLVM_BRIDGE)
-    include(cmake/KeelSharedLlvmBridge.cmake)
+    include(cmake/KovaSharedLlvmBridge.cmake)
     if(NOT _keel_prebuilt_shared_bridge)
         keel_select_shared_bridge_cxx_runtime()
     endif()
@@ -168,17 +168,17 @@ if(_keel_bridge_sdk_inputs)
         "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge/*")
     list(APPEND _keel_bridge_sources "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/hotpatch_reloc_core.h")
     if(KEEL_SHARED_LLVM_BRIDGE)
-        set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
     else()
-        set(_keel_bridge_filename "${CMAKE_STATIC_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        set(_keel_bridge_filename "${CMAKE_STATIC_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_STATIC_LIBRARY_SUFFIX}")
         set(_keel_bridge_cache_mode FINGERPRINT_ONLY)
     endif()
     keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX ${_keel_bridge_cache_mode}
         INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
             ${KEEL_PREBUILT_LLVM_BRIDGE}
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelSharedLlvmBridge.cmake"
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.exports"
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.map"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KovaSharedLlvmBridge.cmake"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kova_llvm_bridge.exports"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kova_llvm_bridge.map"
         OPTIONS "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
             ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${LLVM_DEFINITIONS_LIST}
             "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
@@ -199,8 +199,8 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}" OR IS_DIRECTORY "${KEEL_PREBUILT_LLVM_BRIDGE}")
         message(FATAL_ERROR "KEEL_PREBUILT_LLVM_BRIDGE must point to a bridge archive")
     endif()
-    add_library(keel_llvm_bridge STATIC IMPORTED)
-    set_target_properties(keel_llvm_bridge PROPERTIES
+    add_library(kova_llvm_bridge STATIC IMPORTED)
+    set_target_properties(kova_llvm_bridge PROPERTIES
         IMPORTED_LOCATION "${KEEL_PREBUILT_LLVM_BRIDGE}"
         INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge")
     if(UNIX AND KOVA_STATIC_TOOLCHAIN)
@@ -212,17 +212,17 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     else()
         set(_keel_bridge_cxx_runtime stdc++)
     endif()
-    target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
+    target_link_libraries(kova_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
 else()
     if(KEEL_LAZY_LLVM_BRIDGE)
+        set(_keel_bridge_impl_target kova_llvm_bridge_shared)
+        add_library(kova_llvm_bridge_shared SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    elseif(KEEL_SHARED_LLVM_BRIDGE)
         set(_keel_bridge_impl_target kova_llvm_bridge)
         add_library(kova_llvm_bridge SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
-    elseif(KEEL_SHARED_LLVM_BRIDGE)
-        set(_keel_bridge_impl_target keel_llvm_bridge)
-        add_library(keel_llvm_bridge SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
     else()
-        set(_keel_bridge_impl_target keel_llvm_bridge)
-        add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
+        set(_keel_bridge_impl_target kova_llvm_bridge)
+        add_library(kova_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
     endif()
     target_sources(${_keel_bridge_impl_target} PRIVATE
         compiler/backend/llvm/bridge/pir_types.cpp
@@ -245,10 +245,10 @@ else()
             KOVA_MACOS_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
     if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
-        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KEEL_LLVM_BRIDGE_HAS_WASM)
+        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KOVA_LLVM_BRIDGE_HAS_WASM)
     endif()
     if(_keel_has_llvm_jitlink)
-        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KEEL_LLVM_BRIDGE_HAS_JITLINK)
+        target_compile_definitions(${_keel_bridge_impl_target} PRIVATE KOVA_LLVM_BRIDGE_HAS_JITLINK)
     endif()
     if(DEFINED LLVM_ENABLE_RTTI AND NOT LLVM_ENABLE_RTTI)
         # ObjectOutput derives from LLVM's raw_fd_ostream.
@@ -261,33 +261,34 @@ else()
     target_link_libraries(${_keel_bridge_impl_target} PRIVATE ${_keel_bridge_libs})
     keel_enable_warnings(${_keel_bridge_impl_target})
     if(KEEL_LAZY_LLVM_BRIDGE)
-        set_target_properties(kova_llvm_bridge PROPERTIES
+        set_target_properties(kova_llvm_bridge_shared PROPERTIES
+            OUTPUT_NAME kova_llvm_bridge
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         if(APPLE)
-            set_target_properties(kova_llvm_bridge PROPERTIES
+            set_target_properties(kova_llvm_bridge_shared PROPERTIES
                 MACOSX_RPATH ON INSTALL_NAME_DIR "@rpath" BUILD_WITH_INSTALL_NAME_DIR ON)
-            target_link_options(kova_llvm_bridge PRIVATE "LINKER:-dead_strip")
+            target_link_options(kova_llvm_bridge_shared PRIVATE "LINKER:-dead_strip")
         endif()
         if(_keel_rpaths AND UNIX)
-            set_target_properties(kova_llvm_bridge PROPERTIES
+            set_target_properties(kova_llvm_bridge_shared PROPERTIES
                 BUILD_RPATH "${_keel_rpaths}"
                 INSTALL_RPATH "${_keel_rpaths}")
         endif()
-        add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge_lazy.c)
-        target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
-        target_compile_definitions(keel_llvm_bridge PRIVATE
-            KOVA_LLVM_BRIDGE_LIB_NAME="$<TARGET_FILE_NAME:kova_llvm_bridge>"
-            KOVA_LLVM_BRIDGE_DEFAULT_PATH="$<TARGET_FILE:kova_llvm_bridge>")
+        add_library(kova_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge_lazy.c)
+        target_include_directories(kova_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
+        target_compile_definitions(kova_llvm_bridge PRIVATE
+            KOVA_LLVM_BRIDGE_LIB_NAME="$<TARGET_FILE_NAME:kova_llvm_bridge_shared>"
+            KOVA_LLVM_BRIDGE_DEFAULT_PATH="$<TARGET_FILE:kova_llvm_bridge_shared>")
         if(UNIX AND NOT APPLE)
-            target_link_libraries(keel_llvm_bridge INTERFACE ${CMAKE_DL_LIBS} pthread)
+            target_link_libraries(kova_llvm_bridge INTERFACE ${CMAKE_DL_LIBS} pthread)
         endif()
-        keel_enable_warnings(keel_llvm_bridge)
-        add_dependencies(keel_llvm_bridge kova_llvm_bridge)
+        keel_enable_warnings(kova_llvm_bridge)
+        add_dependencies(kova_llvm_bridge kova_llvm_bridge_shared)
     elseif(KEEL_SHARED_LLVM_BRIDGE)
         keel_configure_shared_llvm_bridge()
         if(_keel_selected_bridge_dir)
-            set_target_properties(keel_llvm_bridge PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_keel_selected_bridge_dir}")
-            keel_publish_toolchain_cache(keel_llvm_bridge llvm-bridge)
+            set_target_properties(kova_llvm_bridge PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_keel_selected_bridge_dir}")
+            keel_publish_toolchain_cache(kova_llvm_bridge llvm-bridge)
         endif()
     endif()
 endif()

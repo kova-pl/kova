@@ -141,7 +141,7 @@ def main():
     cli = args.compiler.resolve(strict=True)
     root = args.root.resolve() if args.root else cli.parent.parent
     files = [root / "bootstrap.lock", root / "build/stage1-seed-bin/verified-seed.bc",
-             root / "build/libkeel_rt.a", root / "build/libkova_rt_core.a"]
+             root / "build/libkova_rt.a", root / "build/libkova_rt_core.a"]
     with tempfile.TemporaryDirectory(prefix="kova-m0d-") as tmp:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("KOVA_", "KEEL_"))}
         env.update(KEEL_INSTALLED_ROOT=str(root), KEEL_SOURCE_ROOT=str(root),

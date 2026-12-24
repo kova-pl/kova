@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_mem.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -23,7 +23,7 @@ void* keel_chunk_mgr_alloc_aligned(keel_chunk_mgr_t* mgr, size_t bytes, size_t a
     return keel_mem_alloc_aligned_from(mgr, bytes, align, CALLER_PC);
 }
 
-#include "keel/runtime/rt_alloc.h"
+#include "kova/runtime/rt_alloc.h"
 
 extern void* keel_mem_sys_alloc(void*, keel_layout_t, keel_alloc_err_t*);
 extern bool keel_mem_sys_resize(void*, void*, size_t, size_t, size_t);

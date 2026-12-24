@@ -27,7 +27,7 @@ produce standalone modules with no host imports.
 
 Runtime provenance looks for `libkova_rt_wasip2.a` in `../lib/wasm32`, beside
 `kova`, then in `../lib`, matching the compiler's archive search. It falls
-back to `libkeel_rt.a` when the WASI archive is absent.
+back to `libkova_rt.a` when the WASI archive is absent.
 
 ## Run
 

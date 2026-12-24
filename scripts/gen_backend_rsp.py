@@ -239,7 +239,7 @@ def validate_static_response(response):
         if shared_input.search(entry) or entry in {"-Bdynamic", "-dy", "-call_shared"}:
             reject(entry)
         # Backend libraries must name archives explicitly: -l lookup can select a shared library.
-        if re.match(r"-l(?:LLVM|LLD|keel_llvm_bridge$)", entry, re.IGNORECASE):
+        if re.match(r"-l(?:LLVM|LLD|(?:kova|keel)_llvm_bridge$)", entry, re.IGNORECASE):
             reject(entry)
         if entry.startswith("-"):
             continue
@@ -254,9 +254,9 @@ def validate_static_response(response):
 
 def shared_bridge_inputs(entries, bridge_dir=None):
     bridge_name = {
-        "darwin": "libkeel_llvm_bridge.dylib",
-        "win32": "keel_llvm_bridge.lib",
-    }.get(sys.platform, "libkeel_llvm_bridge.so")
+        "darwin": "libkova_llvm_bridge.dylib",
+        "win32": "kova_llvm_bridge.lib",
+    }.get(sys.platform, "libkova_llvm_bridge.so")
     if not any(Path(entry).name == bridge_name for entry in entries):
         raise ValueError(f"shared bridge link is missing {bridge_name}")
     result = []

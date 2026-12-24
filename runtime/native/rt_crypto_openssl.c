@@ -1,7 +1,7 @@
 /* Compatibility entry points for native embedders and older std.crypto
  * callers. Current Kova HKDF and JWT use the shared pure-Kova HMAC. */
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_collections.h"
+#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_collections.h"
 #include "rt_crypto_provider.h"
 
 #include <inttypes.h>

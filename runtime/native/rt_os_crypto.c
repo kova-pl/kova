@@ -8,8 +8,8 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 

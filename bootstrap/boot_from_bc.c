@@ -5,13 +5,13 @@
 #include <string.h>
 
 static int link_object(const char *output, int argc, char **argv) {
-    const keel_llvm_bridge_target target = {KEEL_LLVM_BRIDGE_NATIVE, NULL};
-    const keel_llvm_bridge_link_options link = {
-        target, KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE, output,
+    const kova_llvm_bridge_target target = {KOVA_LLVM_BRIDGE_NATIVE, NULL};
+    const kova_llvm_bridge_link_options link = {
+        target, KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE, output,
         (const char *const *)argv, (size_t)argc,
     };
-    keel_llvm_bridge_error error = {{0}};
-    if (keel_llvm_bridge_link_native(&link, &error) != KEEL_LLVM_BRIDGE_OK) {
+    kova_llvm_bridge_error error = {{0}};
+    if (kova_llvm_bridge_link_native(&link, &error) != KOVA_LLVM_BRIDGE_OK) {
         fprintf(stderr, "kova-seed-boot: %s\n", error.message);
         return 1;
     }
@@ -21,7 +21,7 @@ static int link_object(const char *output, int argc, char **argv) {
 int main(int argc, char **argv) {
     uint32_t level;
     if (argc == 3 && strcmp(argv[1], "__internal_llvm_worker") == 0)
-        return (int)keel_llvm_bridge_worker_entry(argv[2]);
+        return (int)kova_llvm_bridge_worker_entry(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "--link-object") == 0)
         return link_object(argv[2], argc - 3, argv + 3);
     if (argc < 7 || strcmp(argv[5], "--") != 0 ||
@@ -31,17 +31,17 @@ int main(int argc, char **argv) {
         return 2;
     }
     level = strcmp(argv[4], "--release") == 0 ? 3u : (uint32_t)(argv[4][6] - '0');
-    const keel_llvm_bridge_target target = {KEEL_LLVM_BRIDGE_NATIVE, NULL};
-    const keel_llvm_bridge_cgu_options compile = {target, level, 1, NULL};
-    keel_llvm_bridge_error error = {{0}};
-    keel_llvm_bridge_cgu *cgu = NULL;
-    keel_llvm_bridge_status status = keel_llvm_bridge_cgu_create(&compile, &cgu, &error);
-    if (status == KEEL_LLVM_BRIDGE_OK)
-        status = keel_llvm_bridge_cgu_load_portable_bitcode(cgu, argv[1], &error);
-    if (status == KEEL_LLVM_BRIDGE_OK)
-        status = keel_llvm_bridge_cgu_emit_object(cgu, argv[3], NULL, &error);
-    keel_llvm_bridge_cgu_destroy(cgu);
-    if (status != KEEL_LLVM_BRIDGE_OK) {
+    const kova_llvm_bridge_target target = {KOVA_LLVM_BRIDGE_NATIVE, NULL};
+    const kova_llvm_bridge_cgu_options compile = {target, level, 1, NULL};
+    kova_llvm_bridge_error error = {{0}};
+    kova_llvm_bridge_cgu *cgu = NULL;
+    kova_llvm_bridge_status status = kova_llvm_bridge_cgu_create(&compile, &cgu, &error);
+    if (status == KOVA_LLVM_BRIDGE_OK)
+        status = kova_llvm_bridge_cgu_load_portable_bitcode(cgu, argv[1], &error);
+    if (status == KOVA_LLVM_BRIDGE_OK)
+        status = kova_llvm_bridge_cgu_emit_object(cgu, argv[3], NULL, &error);
+    kova_llvm_bridge_cgu_destroy(cgu);
+    if (status != KOVA_LLVM_BRIDGE_OK) {
         fprintf(stderr, "kova-seed-boot: %s\n", error.message);
         return 1;
     }

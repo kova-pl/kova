@@ -2,9 +2,9 @@
 #define KEEL_RUNTIME_SDK_H
 
 #include <stdint.h>
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_types.h"
 
 /* Native C SDK revision, independent of the compiler/KIR format versions. */
 #define KEEL_RUNTIME_SDK_ABI_VERSION 1u

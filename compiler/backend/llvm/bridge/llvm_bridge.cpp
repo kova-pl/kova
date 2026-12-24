@@ -77,7 +77,7 @@
 #include <process.h>
 #include <windows.h>
 #else
-#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK)
+#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK)
 #include <llvm/ExecutionEngine/JITLink/EHFrameSupport.h>
 #include <llvm/ExecutionEngine/JITLink/JITLink.h>
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
@@ -85,8 +85,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unordered_map>
-#if (defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB)) || defined(KEEL_LLVM_BRIDGE_HAS_ORCJIT)
-#define KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN 1
+#if (defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB)) || defined(KOVA_LLVM_BRIDGE_HAS_ORCJIT)
+#define KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN 1
 #include <llvm/BinaryFormat/ELF.h>
 #include <llvm/BinaryFormat/MachO.h>
 #include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
@@ -123,7 +123,7 @@ public:
 #else
 LLD_HAS_DRIVER(elf)
 #endif
-struct keel_llvm_bridge_cgu {
+struct kova_llvm_bridge_cgu {
     enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
@@ -137,9 +137,9 @@ struct keel_llvm_bridge_cgu {
     std::unique_ptr<llvm::Module> module;
 };
 namespace {
-using Status = keel_llvm_bridge_status;
-using Error = keel_llvm_bridge_error;
-using State = keel_llvm_bridge_cgu::State;
+using Status = kova_llvm_bridge_status;
+using Error = kova_llvm_bridge_error;
+using State = kova_llvm_bridge_cgu::State;
 
 constexpr int worker_status_base = 64;
 constexpr char worker_command[] = "__internal_llvm_worker";
@@ -183,9 +183,9 @@ Status call_bridge(Error* error, Call call) noexcept {
     try {
         return call();
     } catch (const std::exception& exception) {
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, exception.what());
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, exception.what());
     } catch (...) {
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "unexpected LLVM bridge exception");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "unexpected LLVM bridge exception");
     }
 }
 
@@ -195,9 +195,9 @@ Status run_with_worker_stack(Fn fn) {
 #ifdef _WIN32
     struct Task {
         Fn& fn;
-        Status status = KEEL_LLVM_BRIDGE_INTERNAL_ERROR;
+        Status status = KOVA_LLVM_BRIDGE_INTERNAL_ERROR;
         std::exception_ptr error;
-    } task{fn, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, {}};
+    } task{fn, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, {}};
     const auto entry = [](void* ptr) -> unsigned {
         auto& work = *static_cast<Task*>(ptr);
         try {
@@ -235,9 +235,9 @@ Status run_with_worker_stack(Fn fn) {
 #endif
     struct Task {
         Fn& fn;
-        Status status = KEEL_LLVM_BRIDGE_INTERNAL_ERROR;
+        Status status = KOVA_LLVM_BRIDGE_INTERNAL_ERROR;
         std::exception_ptr error;
-    } task{fn, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, {}};
+    } task{fn, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, {}};
     pthread_attr_t attr;
     int rc = ::pthread_attr_init(&attr);
     if (rc != 0)
@@ -275,10 +275,10 @@ bool has_loaded_module(State state) {
 
 Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
     if (!buf || value.size() >= cap)
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "output buffer is missing or too small");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "output buffer is missing or too small");
     std::memcpy(buf, value.data(), value.size());
     buf[value.size()] = '\0';
-    return KEEL_LLVM_BRIDGE_OK;
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_name) {
@@ -293,13 +293,13 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
     return has_debug_unit;
 }
 
-Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
+Status verify_loaded_module(kova_llvm_bridge_cgu& cgu, llvm::Module& module, Error* error) {
     const auto& triple = cgu.machine->getTargetTriple();
     const auto& ir_triple = module.getTargetTriple();
     if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "IR target triple differs from the CGU triple");
     if (module.getDataLayout() != cgu.machine->createDataLayout())
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
     module.setTargetTriple(triple);
     for (auto& fn : module) {
         if (fn.isDeclaration()) continue;
@@ -311,13 +311,13 @@ Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Err
     std::string message;
     llvm::raw_string_ostream diagnostics(message);
     if (llvm::verifyModule(module, &diagnostics))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, message);
     if (!cgu.llvm_error.empty())
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, cgu.llvm_error);
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, cgu.llvm_error);
     if (!cgu.split_dwarf_name.empty() && !matches_split_dwarf(module, cgu.split_dwarf_name))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
                     "IR split DWARF metadata must specify the configured published name");
-    return KEEL_LLVM_BRIDGE_OK;
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 void initialize_targets() {
@@ -336,7 +336,7 @@ void initialize_targets() {
             LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
 #include <llvm/Config/Targets.def>
 #endif
-#ifdef KEEL_LLVM_BRIDGE_HAS_WASM
+#ifdef KOVA_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
         LLVMInitializeWebAssemblyTargetMC();
@@ -372,29 +372,29 @@ llvm::Triple host_triple() {
     return triple;
 }
 
-Status resolve_target(const keel_llvm_bridge_target& target, llvm::Triple& triple, Error* error) {
+Status resolve_target(const kova_llvm_bridge_target& target, llvm::Triple& triple, Error* error) {
     switch (target.kind) {
-    case KEEL_LLVM_BRIDGE_NATIVE:
+    case KOVA_LLVM_BRIDGE_NATIVE:
         triple = nonempty(target.triple) ? llvm::Triple(llvm::Triple::normalize(target.triple))
                                         : host_triple();
         if (triple.getArch() != llvm::Triple::UnknownArch && !triple.isWasm() &&
             !triple.isOSBinFormatWasm())
-            return KEEL_LLVM_BRIDGE_OK;
-        return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "expected a native target triple");
-    case KEEL_LLVM_BRIDGE_WASM32:
-    case KEEL_LLVM_BRIDGE_WASM64: {
+            return KOVA_LLVM_BRIDGE_OK;
+        return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "expected a native target triple");
+    case KOVA_LLVM_BRIDGE_WASM32:
+    case KOVA_LLVM_BRIDGE_WASM64: {
         if (!nonempty(target.triple))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "Wasm requires an explicit triple");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "Wasm requires an explicit triple");
         triple = llvm::Triple(llvm::Triple::normalize(target.triple));
-        const auto arch = target.kind == KEEL_LLVM_BRIDGE_WASM32 ? llvm::Triple::wasm32
+        const auto arch = target.kind == KOVA_LLVM_BRIDGE_WASM32 ? llvm::Triple::wasm32
                                                                : llvm::Triple::wasm64;
         if (triple.getArch() == arch && triple.isOSBinFormatWasm())
-            return KEEL_LLVM_BRIDGE_OK;
-        return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
+            return KOVA_LLVM_BRIDGE_OK;
+        return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET,
                     "Wasm triple does not match the selected pointer width and object format");
     }
     default:
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown target kind");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown target kind");
     }
 }
 
@@ -593,12 +593,12 @@ template <typename Write>
 Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     int fd;
     if (const auto ec = llvm::sys::fs::openFileForWrite(path, fd))
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open " + path.str() + ": " + ec.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot open " + path.str() + ": " + ec.message());
     ObjectOutput output(fd);
     write(output);
     if (const auto ec = output.finish())
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write " + path.str() + ": " + ec.message());
-    return KEEL_LLVM_BRIDGE_OK;
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot write " + path.str() + ": " + ec.message());
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 std::string worker_executable() {
@@ -633,7 +633,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
         for (const char* arg : arguments)
             out << arg << '\0';
     }, error);
-    if (status != KEEL_LLVM_BRIDGE_OK)
+    if (status != KOVA_LLVM_BRIDGE_OK)
         return status;
 
     const auto diagnostic = files.path("diagnostic");
@@ -642,15 +642,15 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
     bool launch_failed = false;
     const auto program = worker_executable();
     if (program.empty())
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "cannot resolve LLVM bridge worker executable");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "cannot resolve LLVM bridge worker executable");
     const int result = llvm::sys::ExecuteAndWait(program, {program, worker_command, request},
                                                std::nullopt, redirects, 0, 0, &launch_error, &launch_failed);
     if (launch_failed)
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "cannot start LLVM bridge worker: " + launch_error);
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "cannot start LLVM bridge worker: " + launch_error);
     if (result == 0)
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
 
-    const Status reported = result > worker_status_base && result <= worker_status_base + KEEL_LLVM_BRIDGE_INTERNAL_ERROR
+    const Status reported = result > worker_status_base && result <= worker_status_base + KOVA_LLVM_BRIDGE_INTERNAL_ERROR
                                 ? result - worker_status_base : fallback;
     const auto message = llvm::MemoryBuffer::getFile(diagnostic);
     if (message && (*message)->getBufferSize())
@@ -659,39 +659,39 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                                  (launch_error.empty() ? "" : ": " + launch_error));
 }
 
-Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
+Status emit_in_worker(kova_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
     WorkerFiles files;
     if (const auto ec = files.create())
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
     const auto bitcode = files.path("module.bc");
     const auto status = run_with_worker_stack([&] {
         return write_output_file(bitcode, [&](llvm::raw_ostream& out) {
             llvm::WriteBitcodeToFile(*cgu.module, out);
         }, error);
     });
-    if (status != KEEL_LLVM_BRIDGE_OK)
+    if (status != KOVA_LLVM_BRIDGE_OK)
         return status;
     const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
     const char* pic = cgu.machine->getRelocationModel() == llvm::Reloc::PIC_ ? "1" : "0";
     return run_worker(files, "emit-v2", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
                        cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : "", cgu.cpu_profile.c_str()},
-                      KEEL_LLVM_BRIDGE_EMIT_FAILED, error);
+                      KOVA_LLVM_BRIDGE_EMIT_FAILED, error);
 }
 
-Status emit_object_direct(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
+Status emit_object_direct(kova_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
     int fd;
     const auto open_error = llvm::sys::fs::openFileForWrite(path, fd);
     if (open_error)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open object output: " + open_error.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot open object output: " + open_error.message());
     ObjectOutput object(fd);
     std::optional<ObjectOutput> sidecar;
     if (dwo_path) {
         // A new object path may now also exist under a different spelling.
         if (llvm::sys::fs::equivalent(path, dwo_path))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
         const auto dwo_open_error = llvm::sys::fs::openFileForWrite(dwo_path, fd);
         if (dwo_open_error)
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR,
                         "cannot open split DWARF output: " + dwo_open_error.message());
         sidecar.emplace(fd);
     }
@@ -700,18 +700,18 @@ Status emit_object_direct(keel_llvm_bridge_cgu& cgu, const char* path, const cha
         llvm::legacy::PassManager passes;
         if (cgu.machine->addPassesToEmitFile(passes, object, sidecar ? &*sidecar : nullptr,
                                              llvm::CodeGenFileType::ObjectFile, /*DisableVerify=*/true))
-            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, "LLVM target cannot emit an object file");
+            return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, "LLVM target cannot emit an object file");
         passes.run(*cgu.module);
     }
     const auto object_error = object.finish();
     const auto dwo_error = sidecar ? sidecar->finish() : std::error_code{};
     if (object_error)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write object output: " + object_error.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot write object output: " + object_error.message());
     if (dwo_error)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write split DWARF output: " + dwo_error.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot write split DWARF output: " + dwo_error.message());
     if (!cgu.llvm_error.empty())
-        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu.llvm_error);
-    return KEEL_LLVM_BRIDGE_OK;
+        return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, cgu.llvm_error);
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options) {
@@ -719,7 +719,7 @@ bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options)
 }
 
 bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
-                              keel_llvm_bridge_link_kind kind) {
+                              kova_llvm_bridge_link_kind kind) {
     // Missing response files remain unexpanded. Mach-O also accepts literal
     // dyld paths beginning with @ as linker option values.
     if (arg.starts_with('@')) {
@@ -762,7 +762,7 @@ bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
     return one_of(name, {"output", "oformat", "shared", "Bshareable", "r", "relocatable",
                             "m", "EB", "EL", "lto-emit-asm", "lto-emit-llvm", "thinlto-index-only", "V", "v"}) ||
            one_of(plugin_mode, {"emit-asm", "emit-llvm", "thinlto-index-only"}) ||
-           (kind != KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+           (kind != KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
             one_of(name, {"pic-executable", "pie", "no-pie"})) ||
            (option.starts_with("-m") && !option.starts_with("-mllvm")) || joined_output;
 }
@@ -790,18 +790,18 @@ llvm::cl::TokenizerCallback response_tokenizer(llvm::ArrayRef<const char*> args,
     return llvm::cl::TokenizeGNUCommandLine;
 }
 
-Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flavor,
+Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flavor,
                   const std::vector<std::string>& selection, Error* error) {
     llvm::SmallVector<const char*, 32> inputs(options.arguments, options.arguments + options.argument_count);
     if (llvm::any_of(inputs, [](const char* arg) { return !nonempty(arg); }))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
     // Validate the flattened arguments and pass that same sequence to LLD.
     llvm::BumpPtrAllocator response_storage;
     llvm::cl::ExpansionContext response(response_storage, response_tokenizer(inputs, flavor));
     if (auto expansion_error = response.expandResponseFiles(inputs))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, llvm::toString(std::move(expansion_error)));
     if (inputs.empty())
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
 
     std::vector<std::string> owned_static_args;
     llvm::SmallVector<const char*, 32> argv;
@@ -809,15 +809,15 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
         argv.push_back(arg.c_str());
     for (const auto* arg : inputs) {
         if (!nonempty(arg))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link arguments must be nonempty");
         if (overrides_link_selection(arg, flavor, options.kind))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT,
                         "link argument overrides bridge selections: " + std::string(arg));
         argv.push_back(arg);
     }
     // Translate the glibc link plan emitted by the checked-in bootstrap seed.
     if (const char* static_sysroot = std::getenv("KOVA_BOOTSTRAP_LEGACY_SYSROOT");
-        flavor == lld::Gnu && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE && nonempty(static_sysroot) &&
+        flavor == lld::Gnu && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE && nonempty(static_sysroot) &&
         !llvm::is_contained(inputs, llvm::StringRef("-Bstatic")) &&
         !llvm::is_contained(inputs, llvm::StringRef("-static"))) {
         const std::string sysroot(static_sysroot);
@@ -842,18 +842,18 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
     // Isolate LLD exits and process-global state from the caller.
     WorkerFiles files;
     if (const auto ec = files.create())
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
     llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
     const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
-                                   KEEL_LLVM_BRIDGE_LINK_FAILED, error);
+                                   KOVA_LLVM_BRIDGE_LINK_FAILED, error);
 #ifdef __APPLE__
-    if (status == KEEL_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+    if (status == KOVA_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
         !keel_macho_stack(options.output_path, inputs.data(), inputs.size()))
-        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
+        return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
 #endif
-    if (status != KEEL_LLVM_BRIDGE_OK || !coff)
+    if (status != KOVA_LLVM_BRIDGE_OK || !coff)
         return status;
     // Verify that LLD wrote a fresh PE at the requested path.
     llvm::file_magic magic;
@@ -862,23 +862,23 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
          before.getLastModificationTime() == after.getLastModificationTime() &&
          before.getSize() == after.getSize()) ||
         llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable)
-        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "COFF linker did not produce the requested PE image");
-    return KEEL_LLVM_BRIDGE_OK;
+        return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "COFF linker did not produce the requested PE image");
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
-Status validate_link(const keel_llvm_bridge_link_options* options, bool wasm,
+Status validate_link(const kova_llvm_bridge_link_options* options, bool wasm,
                      llvm::Triple& triple, Error* error) {
     if (!options || !nonempty(options->output_path) || !options->arguments || !options->argument_count)
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires an output path and linker inputs");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires an output path and linker inputs");
     if (wasm) {
-        if ((options->kind != KEEL_LLVM_BRIDGE_WASM_STANDALONE &&
-             options->kind != KEEL_LLVM_BRIDGE_WASM_LAYERED) ||
-            (options->target.kind != KEEL_LLVM_BRIDGE_WASM32 && options->target.kind != KEEL_LLVM_BRIDGE_WASM64))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm link kind and target");
-    } else if ((options->kind != KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
-                options->kind != KEEL_LLVM_BRIDGE_NATIVE_SHARED) ||
-               options->target.kind != KEEL_LLVM_BRIDGE_NATIVE) {
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a native link kind and target");
+        if ((options->kind != KOVA_LLVM_BRIDGE_WASM_STANDALONE &&
+             options->kind != KOVA_LLVM_BRIDGE_WASM_LAYERED) ||
+            (options->target.kind != KOVA_LLVM_BRIDGE_WASM32 && options->target.kind != KOVA_LLVM_BRIDGE_WASM64))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm link kind and target");
+    } else if ((options->kind != KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
+                options->kind != KOVA_LLVM_BRIDGE_NATIVE_SHARED) ||
+               options->target.kind != KOVA_LLVM_BRIDGE_NATIVE) {
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a native link kind and target");
     }
     return resolve_target(options->target, triple, error);
 }
@@ -900,21 +900,21 @@ bool host_compatible(const llvm::Triple& target) {
 Status resolve_layout(const char* requested, std::string& triple, std::string& layout, Error* error) {
     triple = nonempty(requested) ? llvm::Triple::normalize(requested) : host_triple().str();
     const llvm::Triple target(triple);
-    const keel_llvm_bridge_target_kind kind = target.isWasm()
-        ? (target.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32)
-        : KEEL_LLVM_BRIDGE_NATIVE;
-    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
-    keel_llvm_bridge_cgu* handle = nullptr;
-    const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
-    if (status == KEEL_LLVM_BRIDGE_OK) {
-        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
+    const kova_llvm_bridge_target_kind kind = target.isWasm()
+        ? (target.isArch64Bit() ? KOVA_LLVM_BRIDGE_WASM64 : KOVA_LLVM_BRIDGE_WASM32)
+        : KOVA_LLVM_BRIDGE_NATIVE;
+    const kova_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
+    kova_llvm_bridge_cgu* handle = nullptr;
+    const auto status = kova_llvm_bridge_cgu_create(&options, &handle, error);
+    if (status == KOVA_LLVM_BRIDGE_OK) {
+        const std::unique_ptr<kova_llvm_bridge_cgu> cgu(handle);
         triple = cgu->triple;
         layout = cgu->data_layout;
         return status;
     }
 
     // ABI inspection of supported native triples needs only a data layout.
-    if (status == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET &&
+    if (status == KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET &&
         (target.getArch() == llvm::Triple::aarch64 || target.getArch() == llvm::Triple::x86_64) &&
         ((target.isMacOSX() && target.isOSBinFormatMachO()) ||
          (target.isOSLinux() && target.isOSBinFormatELF()) ||
@@ -923,7 +923,7 @@ Status resolve_layout(const char* requested, std::string& triple, std::string& l
         if (!layout.empty()) {
             if (error)
                 error->message[0] = '\0';
-            return KEEL_LLVM_BRIDGE_OK;
+            return KOVA_LLVM_BRIDGE_OK;
         }
     }
     return status;
@@ -933,7 +933,7 @@ Status invalid_assembly(const llvm::SMDiagnostic& diagnostic, Error* error) {
     std::string message;
     llvm::raw_string_ostream stream(message);
     diagnostic.print("LLVM bridge", stream, /*ShowColors=*/false);
-    return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+    return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, message);
 }
 
 void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::ModulePassManager& pipeline) {
@@ -949,7 +949,7 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
-void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
+void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
     // LLVM 23 represents Os/Oz as O2 with size attributes, including on ABI wrappers.
     const auto level = opt >= 4 ? llvm::OptimizationLevel::O2 : static_cast<llvm::OptimizationLevel>(opt);
     if (opt >= 4 || sanitizer) {
@@ -960,7 +960,7 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
                 if (opt == 5) fn.addFnAttr(llvm::Attribute::MinSize);
             }
             if (sanitizer && !fn.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
-                fn.addFnAttr(sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
+                fn.addFnAttr(sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS
                     ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread);
         }
     }
@@ -969,12 +969,12 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     pipeline.addPass(level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
         : builder.buildPerModuleDefaultPipeline(level));
-    if (level != llvm::OptimizationLevel::O0 && sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_NONE &&
+    if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE &&
         !std::getenv("KOVA_NO_MERGE_FUNCTIONS"))
         pipeline.addPass(llvm::MergeFunctionsPass());
-    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
+    if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
-    if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
+    if (sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_THREAD) {
         pipeline.addPass(llvm::ModuleThreadSanitizerPass());
         pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
     }
@@ -992,45 +992,45 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
 }
 
 template <typename Write>
-Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write write, Error* error) {
+Status emit_module(const kova_llvm_bridge_cgu* cgu, const char* path, Write write, Error* error) {
     if (!cgu || !nonempty(path))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU and an output path");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU and an output path");
     if (!has_loaded_module(cgu->state))
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
     return write_output_file(path, [&](llvm::raw_ostream& out) { write(*cgu->module, out); }, error);
 }
 
 } // namespace
 
 extern "C" {
-Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options, keel_llvm_bridge_cgu** out_cgu, Error* error) { return keel_llvm_bridge_cgu_create_with_cpu(options, nullptr, out_cgu, error); }
-Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* options, const char* target_cpu, keel_llvm_bridge_cgu** out_cgu, Error* error) {
+Status kova_llvm_bridge_cgu_create(const kova_llvm_bridge_cgu_options* options, kova_llvm_bridge_cgu** out_cgu, Error* error) { return kova_llvm_bridge_cgu_create_with_cpu(options, nullptr, out_cgu, error); }
+Status kova_llvm_bridge_cgu_create_with_cpu(const kova_llvm_bridge_cgu_options* options, const char* target_cpu, kova_llvm_bridge_cgu** out_cgu, Error* error) {
     if (out_cgu)
         *out_cgu = nullptr;
     return call_bridge(error, [&]() -> Status {
         if (!options || !out_cgu)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "create requires options and an output handle");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "create requires options and an output handle");
         const auto level = options->codegen_opt_level;
         if (level == 1 || level > 5 || options->position_independent > 1 ||
             (options->split_dwarf_name && !*options->split_dwarf_name))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid codegen level, PIC setting or split DWARF name");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid codegen level, PIC setting or split DWARF name");
 
         llvm::Triple triple;
-        if (const auto status = resolve_target(options->target, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+        if (const auto status = resolve_target(options->target, triple, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         // Keep the legacy native-only entry point's target contract.
         if (!target_cpu && !triple.isWasm() && triple.getArch() != host_triple().getArch())
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "foreign architecture requires a CPU profile");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "foreign architecture requires a CPU profile");
         if (options->split_dwarf_name && !triple.isOSBinFormatELF() &&
             !triple.isOSBinFormatCOFF() && !triple.isOSBinFormatWasm())
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "split DWARF requires an ELF, COFF or Wasm target");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "split DWARF requires an ELF, COFF or Wasm target");
         initialize_targets();
         std::string lookup_error;
         const auto* target = llvm::TargetRegistry::lookupTarget(triple, lookup_error);
         if (!target)
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, lookup_error);
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, lookup_error);
 
-        auto cgu = std::make_unique<keel_llvm_bridge_cgu>();
+        auto cgu = std::make_unique<kova_llvm_bridge_cgu>();
         llvm::TargetOptions machine_options;
         const bool wasm = triple.isWasm();
         const bool separate_sections = wasm || triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
@@ -1064,7 +1064,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
             std::nullopt, machine_opt_level(level)));
         if (!cgu->machine)
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "LLVM could not create a target machine");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "LLVM could not create a target machine");
         // Keep the stack argument ABI consistent across separately emitted CGUs.
         if (apple_arm && level == 0)
             cgu->machine->setGlobalISel(false);
@@ -1072,49 +1072,49 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         cgu->data_layout = cgu->machine->createDataLayout().getStringRepresentation();
         cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
         *out_cgu = cgu.release();
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_host_cpu_profile(char* buf, size_t cap) {
+Status kova_llvm_bridge_host_cpu_profile(char* buf, size_t cap) {
     return call_bridge(nullptr, [&] {
         return copy_output(llvm::sys::getHostCPUName().str() + ":" + host_cpu_features(), buf, cap, nullptr);
     });
 }
 
-Status keel_llvm_bridge_default_host_triple(char* buf, size_t cap) {
+Status kova_llvm_bridge_default_host_triple(char* buf, size_t cap) {
     if (buf && cap)
         buf[0] = '\0';
     return call_bridge(nullptr, [&] { return copy_output(host_triple().str(), buf, cap, nullptr); });
 }
 
-int32_t keel_llvm_bridge_is_host_target(const char* triple) {
+int32_t kova_llvm_bridge_is_host_target(const char* triple) {
     return call_bridge(nullptr, [&]() -> Status {
-        const keel_llvm_bridge_target target{KEEL_LLVM_BRIDGE_NATIVE, triple};
+        const kova_llvm_bridge_target target{KOVA_LLVM_BRIDGE_NATIVE, triple};
         llvm::Triple resolved;
-        return resolve_target(target, resolved, nullptr) == KEEL_LLVM_BRIDGE_OK &&
-               host_compatible(resolved) ? KEEL_LLVM_BRIDGE_OK : KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET;
-    }) == KEEL_LLVM_BRIDGE_OK;
+        return resolve_target(target, resolved, nullptr) == KOVA_LLVM_BRIDGE_OK &&
+               host_compatible(resolved) ? KOVA_LLVM_BRIDGE_OK : KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET;
+    }) == KOVA_LLVM_BRIDGE_OK;
 }
 
-Status keel_llvm_bridge_canonical_layout_target(const char* triple, char* buf, size_t cap) {
+Status kova_llvm_bridge_canonical_layout_target(const char* triple, char* buf, size_t cap) {
     const auto status = call_bridge(nullptr, [&]() -> Status {
         if (!buf || !cap)
-            return KEEL_LLVM_BRIDGE_INVALID_ARGUMENT;
+            return KOVA_LLVM_BRIDGE_INVALID_ARGUMENT;
         std::string resolved, data_layout;
-        if (const auto status = resolve_layout(triple, resolved, data_layout, nullptr); status != KEEL_LLVM_BRIDGE_OK)
+        if (const auto status = resolve_layout(triple, resolved, data_layout, nullptr); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         const llvm::DataLayout layout(data_layout);
         const auto description = resolved + " " + std::to_string(layout.getPointerSize()) +
                                  (layout.isLittleEndian() ? " little" : " big");
         return copy_output(description, buf, cap, nullptr);
     });
-    if (status != KEEL_LLVM_BRIDGE_OK && buf && cap)
+    if (status != KOVA_LLVM_BRIDGE_OK && buf && cap)
         buf[0] = '\0';
     return status;
 }
 
-Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, const char* type_name,
+Status kova_llvm_bridge_layout_query(const char* triple, const char* ir_decls, const char* type_name,
                                     uint64_t* out_size, uint64_t* out_align, char* out_field_offsets_json,
                                     size_t json_cap, Error* error) {
     if (out_size)
@@ -1125,9 +1125,9 @@ Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, c
         out_field_offsets_json[0] = '\0';
     return call_bridge(error, [&]() -> Status {
         if (!nonempty(type_name) || !out_size || !out_align || !out_field_offsets_json || !json_cap)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "layout query requires a type and all outputs");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "layout query requires a type and all outputs");
         std::string resolved, data_layout;
-        if (const auto status = resolve_layout(triple, resolved, data_layout, error); status != KEEL_LLVM_BRIDGE_OK)
+        if (const auto status = resolve_layout(triple, resolved, data_layout, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         const llvm::DataLayout layout(data_layout);
         llvm::LLVMContext context;
@@ -1149,10 +1149,10 @@ Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, c
         if (!type)
             return invalid_assembly(diagnostic, error);
         if (!type->isSized() && !type->isVoidTy())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "layout query requires a sized LLVM type or void");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "layout query requires a sized LLVM type or void");
         const auto size = type->isVoidTy() ? llvm::TypeSize::getFixed(0) : layout.getTypeAllocSize(type);
         if (size.isScalable())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "layout query requires a fixed-size LLVM type");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "layout query requires a fixed-size LLVM type");
 
         std::string offsets;
         llvm::raw_string_ostream json(offsets);
@@ -1167,40 +1167,40 @@ Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, c
         }
         json << ']';
         if (const auto status = copy_output(offsets, out_field_offsets_json, json_cap, error);
-            status != KEEL_LLVM_BRIDGE_OK)
+            status != KOVA_LLVM_BRIDGE_OK)
             return status;
         *out_size = size.getFixedValue();
         *out_align = type->isVoidTy() ? 1 : layout.getABITypeAlign(type).value();
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_get_target_info(const keel_llvm_bridge_cgu* cgu,
-                                            keel_llvm_bridge_target_info* out_target, Error* error) {
+Status kova_llvm_bridge_cgu_get_target_info(const kova_llvm_bridge_cgu* cgu,
+                                            kova_llvm_bridge_target_info* out_target, Error* error) {
     if (out_target)
         *out_target = {};
     return call_bridge(error, [&]() -> Status {
         if (!cgu || !out_target)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "target query requires a handle and output");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "target query requires a handle and output");
         if (cgu->state != State::Created)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "target query requires an unloaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "target query requires an unloaded CGU");
         *out_target = {cgu->triple.c_str(), cgu->data_layout.c_str()};
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, size_t ir_size, Error* error) {
+Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, size_t ir_size, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires a CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires a CGU");
         if (std::exchange(cgu->state, State::Finished) != State::Created)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "load requires an unloaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "load requires an unloaded CGU");
         if (!ir)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires LLVM assembly bytes");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "load requires LLVM assembly bytes");
         llvm::StringRef bytes(ir, ir_size);
         bytes.consume_back(llvm::StringRef("\0", 1));
         if (bytes.contains('\0'))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "LLVM assembly contains an embedded NUL");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "LLVM assembly contains an embedded NUL");
 
         const auto buffer = llvm::MemoryBuffer::getMemBufferCopy(bytes, "<llvm bridge>");
         llvm::SMDiagnostic diagnostic;
@@ -1214,32 +1214,32 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
             return invalid_assembly(diagnostic, error);
         if (bytes.starts_with("; kova.pgo.v1\n")) keel::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
-        if (status != KEEL_LLVM_BRIDGE_OK)
+        if (status != KOVA_LLVM_BRIDGE_OK)
             return status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_lower_pir(keel_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
-                                      const keel_llvm_bridge_pir_options* options, Error* error) {
+Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const kova_llvm_bridge_pir_options* options, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
         if (std::exchange(cgu->state, State::Finished) != State::Created)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "lower_pir requires an unloaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "lower_pir requires an unloaded CGU");
         if (!pir_blob || pir_size == 0 || !options)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CBPIR blob and options");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CBPIR blob and options");
         if (options->opt_level > 5 || options->opt_level == 1 ||
-            options->sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD ||
+            options->sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_THREAD ||
             (options->shard_fn_count > 0 && !options->shard_fn_ids))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
 
         keel::cbpir::CbpirView view{};
         const char* parse_err = nullptr;
         if (!keel::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
 
         keel::pir::PirLowerConfig cfg;
         cfg.opt_level = options->opt_level;
@@ -1272,89 +1272,89 @@ Status keel_llvm_bridge_cgu_lower_pir(keel_llvm_bridge_cgu* cgu, const uint8_t* 
         std::string lower_err;
         const auto lower_status = run_with_worker_stack([&] {
             if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
-                return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
                             lower_err.empty() ? "CBPIR lowering failed" : lower_err);
             return verify_loaded_module(*cgu, *module, error);
         });
-        if (lower_status != KEEL_LLVM_BRIDGE_OK)
+        if (lower_status != KOVA_LLVM_BRIDGE_OK)
             return lower_status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, const char* path, Error* error) {
+Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu || !nonempty(path))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "bitcode load requires a CGU and an input path");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "bitcode load requires a CGU and an input path");
         if (std::exchange(cgu->state, State::Finished) != State::Created)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "bitcode load requires an unloaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "bitcode load requires an unloaded CGU");
         if (cgu->machine->getTargetTriple().isWasm() ||
             !cgu->machine->getTargetTriple().isArch64Bit() || !cgu->split_dwarf_name.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "portable bitcode requires a native 64-bit CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "portable bitcode requires a native 64-bit CGU");
         const auto buffer = llvm::MemoryBuffer::getFile(path);
         if (!buffer)
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, buffer.getError().message());
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, buffer.getError().message());
         auto parsed = llvm::parseBitcodeFile((*buffer)->getMemBufferRef(), cgu->context);
         if (!parsed)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(parsed.takeError()));
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, llvm::toString(parsed.takeError()));
         auto module = std::move(*parsed);
         if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
         module->setDataLayout(cgu->machine->createDataLayout());
-        if (auto status = verify_loaded_module(*cgu, *module, error); status != KEEL_LLVM_BRIDGE_OK)
+        if (auto status = verify_loaded_module(*cgu, *module, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
-    return keel_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, KEEL_LLVM_BRIDGE_SANITIZER_NONE, error);
+Status kova_llvm_bridge_cgu_optimize(kova_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
+    return kova_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, KOVA_LLVM_BRIDGE_SANITIZER_NONE, error);
 }
 
-Status keel_llvm_bridge_cgu_optimize_sanitized(
-    keel_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, Error* error) {
+Status kova_llvm_bridge_cgu_optimize_sanitized(
+    kova_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu || opt_level > 5)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 5");
-        if (sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 5");
+        if (sanitizer > KOVA_LLVM_BRIDGE_SANITIZER_THREAD)
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "unknown LLVM sanitizer");
         if (cgu->state != State::Loaded)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
         cgu->state = State::Finished;
         run_with_worker_stack([&] {
             optimize_module(*cgu, opt_level, sanitizer);
-            return KEEL_LLVM_BRIDGE_OK;
+            return KOVA_LLVM_BRIDGE_OK;
         });
         if (!cgu->llvm_error.empty())
-            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+            return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*cgu->module, &diagnostics))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, message);
         cgu->state = State::Optimized;
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_run_coroutine_passes(keel_llvm_bridge_cgu* cgu, Error* error) {
+Status kova_llvm_bridge_cgu_run_coroutine_passes(kova_llvm_bridge_cgu* cgu, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu || cgu->state != State::Loaded)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "coroutine passes require a loaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "coroutine passes require a loaded CGU");
         // M23: coroutine splitting runs in CBPIR (`pir_coro_split`) before LLVM lowering;
         // verify module integrity directly with zero LLVM coroutine passes.
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*cgu->module, &diagnostics))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        return KEEL_LLVM_BRIDGE_OK;
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, message);
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-int64_t keel_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) {
+int64_t kova_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) {
     if (size < 0 || (!data && size != 0) || !llvm::compression::zlib::isAvailable())
         return -1;
     try {
@@ -1366,12 +1366,12 @@ int64_t keel_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) {
     }
 }
 
-Status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, Error* error) {
+Status kova_llvm_bridge_wasm_symbols(const char* path, const char* output_path, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!nonempty(path) || !nonempty(output_path))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "symbol inspection requires input and output paths");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "symbol inspection requires input and output paths");
         auto binary = llvm::object::createBinary(path);
-        if (!binary) return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(binary.takeError()));
+        if (!binary) return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, llvm::toString(binary.takeError()));
         llvm::json::Array result;
         const auto collect = [&](const llvm::object::WasmObjectFile& object) {
             for (const auto& entry : object.symbols()) {
@@ -1391,30 +1391,30 @@ Status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, 
                 auto member = child.getAsBinary();
                 if (!member) {
                     llvm::consumeError(std::move(failure));
-                    return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(member.takeError()));
+                    return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, llvm::toString(member.takeError()));
                 }
                 if (const auto* object = llvm::dyn_cast<llvm::object::WasmObjectFile>(member->get()))
                     collect(*object);
             }
-            if (failure) return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(std::move(failure)));
+            if (failure) return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, llvm::toString(std::move(failure)));
         } else {
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm object or archive");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "expected a Wasm object or archive");
         }
         std::error_code ec;
         llvm::raw_fd_ostream out(output_path, ec, llvm::sys::fs::OF_None);
-        if (ec) return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, ec.message());
+        if (ec) return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, ec.message());
         out << llvm::json::Value(std::move(result));
         out.close();
         if (out.has_error()) {
             ec = out.error();
             out.clear_error();
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, ec.message());
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, ec.message());
         }
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_cgu_emit_ir(keel_llvm_bridge_cgu* cgu, const char* output_path, Error* error) {
+Status kova_llvm_bridge_cgu_emit_ir(kova_llvm_bridge_cgu* cgu, const char* output_path, Error* error) {
     return call_bridge(error, [&] {
         return emit_module(cgu, output_path, [](const llvm::Module& module, llvm::raw_ostream& out) {
             module.print(out, nullptr);
@@ -1422,11 +1422,11 @@ Status keel_llvm_bridge_cgu_emit_ir(keel_llvm_bridge_cgu* cgu, const char* outpu
     });
 }
 
-Status keel_llvm_bridge_cgu_emit_bitcode(keel_llvm_bridge_cgu* cgu, const char* output_path,
+Status kova_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* output_path,
                                          uint32_t thin_lto, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (thin_lto > 1)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "thin_lto must be 0 or 1");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "thin_lto must be 0 or 1");
         return emit_module(cgu, output_path, [&](const llvm::Module& module, llvm::raw_ostream& out) {
             if (!thin_lto) {
                 llvm::WriteBitcodeToFile(module, out);
@@ -1446,20 +1446,20 @@ Status keel_llvm_bridge_cgu_emit_bitcode(keel_llvm_bridge_cgu* cgu, const char* 
     });
 }
 
-Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* output_path,
+Status kova_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* output_path,
                                         const char* split_dwarf_output_path, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU");
         if (!has_loaded_module(std::exchange(cgu->state, State::Finished)))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
         if (!nonempty(output_path) || (split_dwarf_output_path && !*split_dwarf_output_path) ||
             (cgu->split_dwarf_name.empty() != (split_dwarf_output_path == nullptr)))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires an object path and matching split DWARF settings");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires an object path and matching split DWARF settings");
         if (split_dwarf_output_path &&
             (std::strcmp(output_path, split_dwarf_output_path) == 0 ||
              llvm::sys::fs::equivalent(output_path, split_dwarf_output_path)))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
         // COFF resolves undefined symbols before /OPT:REF drops dead sections.
         // Run this at object emission so O0 IR inspection retains those bodies.
         if (cgu->machine->getOptLevel() == llvm::CodeGenOptLevel::None &&
@@ -1473,25 +1473,25 @@ Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* o
     });
 }
 
-void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu* cgu) {
+void kova_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu* cgu) {
     delete cgu;
 }
 
-Status keel_llvm_bridge_write_archive(const char* output_path, const char* const* member_paths,
+Status kova_llvm_bridge_write_archive(const char* output_path, const char* const* member_paths,
                                      size_t member_count, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!nonempty(output_path) || !member_paths || !member_count)
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
         std::vector<llvm::NewArchiveMember> members;
         std::vector<std::string> member_names;
         members.reserve(member_count);
         member_names.reserve(member_count);
         for (size_t i = 0; i < member_count; ++i) {
             if (!nonempty(member_paths[i]))
-                return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
+                return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
             auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
             if (!member)
-                return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
+                return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
             member_names.push_back("m" + std::to_string(i) + ".o");
             member->MemberName = member_names.back();
             members.push_back(std::move(*member));
@@ -1499,37 +1499,37 @@ Status keel_llvm_bridge_write_archive(const char* output_path, const char* const
         if (auto failure = llvm::writeArchive(output_path, members, llvm::SymtabWritingMode::NormalSymtab,
                                               members.front().detectKindFromObject(),
                                               /*Deterministic=*/true, /*Thin=*/false))
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(std::move(failure)));
-        return KEEL_LLVM_BRIDGE_OK;
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, llvm::toString(std::move(failure)));
+        return KOVA_LLVM_BRIDGE_OK;
     });
 }
 
-Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options, Error* error) {
+Status kova_llvm_bridge_link_native(const kova_llvm_bridge_link_options* options, Error* error) {
     return call_bridge(error, [&]() -> Status {
         llvm::Triple triple;
-        if (const auto status = validate_link(options, false, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+        if (const auto status = validate_link(options, false, triple, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         if (!host_compatible(triple))
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "native link requires a host-compatible triple");
-        const bool shared = options->kind == KEEL_LLVM_BRIDGE_NATIVE_SHARED;
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "native link requires a host-compatible triple");
+        const bool shared = options->kind == KOVA_LLVM_BRIDGE_NATIVE_SHARED;
 #if defined(__APPLE__)
         llvm::VersionTuple version;
         if (!triple.getMacOSXVersion(version))
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "invalid macOS target version");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "invalid macOS target version");
         std::vector<std::string> args{
             "ld64.lld", "-arch", triple.isAArch64() ? "arm64" : triple.getArchName().str(),
             "-platform_version", "macos", version.getAsString(), version.getAsString(),
             "-arch_errors_fatal", "-reproducible", shared ? "-dylib" : "-execute", "-o", linker_path(options->output_path)};
 #elif defined(_WIN32)
         if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported COFF host architecture");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported COFF host architecture");
         std::vector<std::string> args{"lld-link", "/nologo", triple.isAArch64() ? "/machine:arm64" : "/machine:x64",
                                       "/out:" + linker_path(options->output_path)};
         if (shared)
             args.push_back("/dll");
 #else
         if (!triple.isAArch64() && triple.getArch() != llvm::Triple::x86_64)
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported ELF host architecture");
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET, "unsupported ELF host architecture");
         const char* emulation = triple.isAArch64() ? "aarch64linux" : "elf_x86_64";
         std::vector<std::string> args{"ld.lld", "-m", emulation, "-o", linker_path(options->output_path)};
         if (shared)
@@ -1539,14 +1539,14 @@ Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options
     });
 }
 
-Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, Error* error) {
+Status kova_llvm_bridge_link_wasm(const kova_llvm_bridge_link_options* options, Error* error) {
     return call_bridge(error, [&]() -> Status {
         llvm::Triple triple;
-        if (const auto status = validate_link(options, true, triple, error); status != KEEL_LLVM_BRIDGE_OK)
+        if (const auto status = validate_link(options, true, triple, error); status != KOVA_LLVM_BRIDGE_OK)
             return status;
         std::vector<std::string> args{"wasm-ld", "-m", triple.isArch64Bit() ? "wasm64" : "wasm32",
                                       "-o", linker_path(options->output_path)};
-        if (options->kind == KEEL_LLVM_BRIDGE_WASM_LAYERED)
+        if (options->kind == KOVA_LLVM_BRIDGE_WASM_LAYERED)
             args.insert(args.end(), {"--experimental-pic", "--shared"});
         else
             args.push_back("--no-entry");
@@ -1556,7 +1556,7 @@ Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, 
 
 } // extern "C"
 
-#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
 namespace {
 
 struct BridgeHotpatchMeta {
@@ -1797,25 +1797,25 @@ Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
                        uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
     auto BufOrErr = llvm::MemoryBuffer::getFile(object_path);
     if (!BufOrErr)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open hotpatch object");
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot open hotpatch object");
     auto SSP = std::make_shared<llvm::orc::SymbolStringPool>();
     auto GraphOrErr = llvm::jitlink::createLinkGraphFromObject((*BufOrErr)->getMemBufferRef(), SSP);
     if (!GraphOrErr)
-        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(GraphOrErr.takeError()));
+        return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(GraphOrErr.takeError()));
 
     int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "socket(AF_UNIX) failed");
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "socket(AF_UNIX) failed");
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     if (std::strlen(uds_socket_path) >= sizeof(addr.sun_path)) {
         ::close(fd);
-        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "UDS socket path too long");
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "UDS socket path too long");
     }
     std::memcpy(addr.sun_path, uds_socket_path, std::strlen(uds_socket_path));
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         ::close(fd);
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot connect to UDS hotpatch listener");
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot connect to UDS hotpatch listener");
     }
 
     keel_hp_wire_hdr_t qhdr{KEEL_HP_MAGIC, KEEL_HP_OP_QUERY_SYMBOLS, 0, 0};
@@ -1823,14 +1823,14 @@ Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
     if (keel_hp_send_all(fd, &qhdr, sizeof(qhdr)) != 0 ||
         keel_hp_recv_all(fd, &sym_count, sizeof(sym_count)) != 0 || sym_count > 4096u) {
         ::close(fd);
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS failed");
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS failed");
     }
     std::unordered_map<std::string, uint64_t> remote_syms;
     for (uint32_t i = 0; i < sym_count; ++i) {
         keel_hp_wire_export_t es{};
         if (keel_hp_recv_all(fd, &es, sizeof(es)) != 0) {
             ::close(fd);
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS payload failed");
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "KLHP QUERY_SYMBOLS payload failed");
         }
         remote_syms[std::string(es.name, strnlen(es.name, sizeof(es.name)))] = es.addr;
     }
@@ -1847,16 +1847,16 @@ Status run_jitlink_uds(const char* object_path, const char* uds_socket_path,
     ::close(fd);
 
     if (link_err)
-        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, llvm::toString(std::move(link_err)));
+        return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, llvm::toString(std::move(link_err)));
     if (out_entry_addr) *out_entry_addr = meta.resolved_entry_addr;
     if (out_epoch) *out_epoch = meta.active_epoch;
-    return KEEL_LLVM_BRIDGE_OK;
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 } // namespace
 #endif
 
-extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
+extern "C" Status kova_llvm_bridge_jitlink_hotpatch(
     const char* object_path, const char* uds_socket_path,
     const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint,
     uint64_t* out_entry_addr, uint64_t* out_epoch, Error* error) {
@@ -1864,8 +1864,8 @@ extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
         if (out_entry_addr) *out_entry_addr = 0;
         if (out_epoch) *out_epoch = 0;
         if (!nonempty(object_path) || !nonempty(uds_socket_path) || !nonempty(entry_symbol))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid jitlink hotpatch argument");
-#if defined(KEEL_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid jitlink hotpatch argument");
+#if defined(KOVA_LLVM_BRIDGE_HAS_JITLINK) && !defined(_WIN32)
         return run_jitlink_uds(object_path, uds_socket_path, entry_symbol,
                                slot_index, addr_hint, out_entry_addr, out_epoch, error);
 #else
@@ -1875,12 +1875,12 @@ extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
             out_entry_addr, out_epoch, err_msg, sizeof(err_msg));
         if (rc != 0)
             return fail(error, rc, err_msg[0] ? err_msg : "UDS hotpatch object relocation failed");
-        return KEEL_LLVM_BRIDGE_OK;
+        return KOVA_LLVM_BRIDGE_OK;
 #endif
     });
 }
 
-#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+#if defined(KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
 namespace {
 
 struct OrcJitChildError {
@@ -2071,15 +2071,15 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
     buffers.reserve(object_count);
     for (size_t i = 0; i < object_count; ++i) {
         if (!nonempty(object_paths[i]))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "ORC JIT object path must be nonempty");
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "ORC JIT object path must be nonempty");
         auto buf_or_err = llvm::MemoryBuffer::getFile(object_paths[i]);
         if (!buf_or_err) {
-            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+            return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR,
                         "cannot open object " + std::string(object_paths[i]) + ": " +
                             buf_or_err.getError().message());
         }
         if (orc_object_requires_native_link((*buf_or_err)->getMemBufferRef())) {
-            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
+            return fail(error, KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET,
                         "native linking required for TLS sections or macOS isolated workers");
         }
         buffers.push_back(std::move(*buf_or_err));
@@ -2092,7 +2092,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
         for (llvm::StringRef part : parts) {
             if (part.empty()) continue;
             if (!llvm::sys::fs::exists(part))
-                return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR,
                             "cannot open runtime dylib: " + part.str());
             dylib_paths.push_back(part.str());
         }
@@ -2101,13 +2101,13 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
     std::fflush(nullptr);
     int err_pipe[2] = {-1, -1};
     if (::pipe(err_pipe) != 0)
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "pipe() failed for ORC JIT child");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "pipe() failed for ORC JIT child");
 
     const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(err_pipe[0]);
         ::close(err_pipe[1]);
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "fork() failed for ORC JIT child");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "fork() failed for ORC JIT child");
     }
 
     if (pid == 0) {
@@ -2116,7 +2116,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
             initialize_targets();
             auto jit_or_err = llvm::orc::LLJITBuilder().create();
             if (!jit_or_err)
-                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
                                "LLJIT create failed: " + llvm::toString(jit_or_err.takeError()));
             auto jit = std::move(*jit_or_err);
             const char global_prefix = jit->getDataLayout().getGlobalPrefix();
@@ -2125,7 +2125,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
             for (const std::string& dylib_path : dylib_paths) {
                 auto gen_or_err = OrcRuntimeDylibGenerator::load(dylib_path, global_prefix);
                 if (!gen_or_err)
-                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
                                    "cannot load runtime dylib " + dylib_path + ": " +
                                        llvm::toString(gen_or_err.takeError()));
                 main_jd.addGenerator(std::move(*gen_or_err));
@@ -2135,7 +2135,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
                 auto proc_or_err =
                     llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(global_prefix);
                 if (!proc_or_err)
-                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
                                    "cannot attach process symbols: " +
                                        llvm::toString(proc_or_err.takeError()));
                 main_jd.addGenerator(std::move(*proc_or_err));
@@ -2143,7 +2143,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
 
             for (auto& buf : buffers) {
                 if (auto err = jit->addObjectFile(std::move(buf)))
-                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                    orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
                                    "addObjectFile failed: " + llvm::toString(std::move(err)));
             }
 
@@ -2152,13 +2152,13 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
                     &main_jd, llvm::orc::JITDylibLookupFlags::MatchAllSymbols),
                 jit->mangleAndIntern("main"));
             if (!sym_or_err)
-                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
                                "lookup(main) failed: " + llvm::toString(sym_or_err.takeError()));
 
             using MainFn = int (*)(int, char**);
             MainFn main_fn = sym_or_err->getAddress().toPtr<MainFn>();
             if (!main_fn)
-                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_LINK_FAILED,
                                "resolved main symbol is null");
 
             // Closing the error pipe signals the parent that JIT linking succeeded.
@@ -2180,9 +2180,9 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
             std::fflush(nullptr);
             ::_exit(rc & 0xff);
         } catch (const std::exception& ex) {
-            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR, ex.what());
+            orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR, ex.what());
         } catch (...) {
-            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+            orc_child_fail(err_pipe[1], KOVA_LLVM_BRIDGE_INTERNAL_ERROR,
                            "unexpected exception in ORC JIT child");
         }
     }
@@ -2214,7 +2214,7 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
         return fail(error, child_err.status, child_err.message);
     }
     if (waited < 0)
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "waitpid() failed for ORC JIT child");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "waitpid() failed for ORC JIT child");
 
     if (WIFEXITED(wstatus)) {
         *out_exit_code = WEXITSTATUS(wstatus);
@@ -2223,13 +2223,13 @@ Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
     } else {
         *out_exit_code = 1;
     }
-    return KEEL_LLVM_BRIDGE_OK;
+    return KOVA_LLVM_BRIDGE_OK;
 }
 
 } // namespace
 #endif
 
-extern "C" Status keel_llvm_bridge_jit_run_objects(
+extern "C" Status kova_llvm_bridge_jit_run_objects(
     const char* const* object_paths, size_t object_count,
     const char* runtime_dylib_path, int argc, const char* const* argv,
     int* out_exit_code, char* error_buf) {
@@ -2238,14 +2238,14 @@ extern "C" Status keel_llvm_bridge_jit_run_objects(
         if (out_exit_code) *out_exit_code = 0;
         if (!object_paths || object_count == 0 || !out_exit_code || argc < 0 ||
             (argc > 0 && !argv))
-            return fail(&error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
+            return fail(&error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT,
                         "invalid ORC JIT run arguments");
-#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+#if defined(KOVA_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
         return run_orc_jit_objects(object_paths, object_count, runtime_dylib_path,
                                    argc, argv, out_exit_code, &error);
 #else
         (void)runtime_dylib_path;
-        return fail(&error, KEEL_LLVM_BRIDGE_UNAVAILABLE,
+        return fail(&error, KOVA_LLVM_BRIDGE_UNAVAILABLE,
                     "ORC JIT execution path is unavailable on this host build");
 #endif
     });
@@ -2273,23 +2273,23 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     unsigned pic;
     if ((args.size() != 7 && args.size() != 8) || llvm::StringRef(args[2]).getAsInteger(10, level) ||
         llvm::StringRef(args[3]).getAsInteger(10, pic))
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker emission request");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker emission request");
     const llvm::Triple triple(args[1]);
-    keel_llvm_bridge_target_kind kind = KEEL_LLVM_BRIDGE_NATIVE;
+    kova_llvm_bridge_target_kind kind = KOVA_LLVM_BRIDGE_NATIVE;
     if (triple.isWasm())
-        kind = triple.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
-    const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
-    keel_llvm_bridge_cgu* handle = nullptr;
-    const auto status = keel_llvm_bridge_cgu_create_with_cpu(&options, args.size() == 8 ? args[7] : nullptr, &handle, error);
-    if (status != KEEL_LLVM_BRIDGE_OK)
+        kind = triple.isArch64Bit() ? KOVA_LLVM_BRIDGE_WASM64 : KOVA_LLVM_BRIDGE_WASM32;
+    const kova_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
+    kova_llvm_bridge_cgu* handle = nullptr;
+    const auto status = kova_llvm_bridge_cgu_create_with_cpu(&options, args.size() == 8 ? args[7] : nullptr, &handle, error);
+    if (status != KOVA_LLVM_BRIDGE_OK)
         return status;
-    const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
+    const std::unique_ptr<kova_llvm_bridge_cgu> cgu(handle);
     const auto bitcode = llvm::MemoryBuffer::getFile(args[0]);
     if (!bitcode)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot read LLVM worker module: " + bitcode.getError().message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot read LLVM worker module: " + bitcode.getError().message());
     auto module = llvm::parseBitcodeFile((*bitcode)->getMemBufferRef(), cgu->context);
     if (!module)
-        return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(module.takeError()));
+        return fail(error, KOVA_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(module.takeError()));
     cgu->module = std::move(*module);
     return emit_object_direct(*cgu, args[5], *args[6] ? args[6] : nullptr, error);
 }
@@ -2297,10 +2297,10 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
 Status handle_worker_request(const char* path, Error* error) {
     const auto request = llvm::MemoryBuffer::getFile(path);
     if (!request)
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot read LLVM worker request: " + request.getError().message());
+        return fail(error, KOVA_LLVM_BRIDGE_IO_ERROR, "cannot read LLVM worker request: " + request.getError().message());
     const auto bytes = (*request)->getBuffer();
     if (bytes.empty() || bytes.back() != '\0')
-        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker request");
+        return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker request");
     llvm::SmallVector<llvm::StringRef, 32> fields;
     bytes.drop_back().split(fields, '\0');
     const auto operation = fields.front();
@@ -2320,21 +2320,21 @@ Status handle_worker_request(const char* path, Error* error) {
                     const auto& option = arg->getOption();
                     return option.getKind() == llvm::opt::Option::InputClass || option.getName() == "wholearchive:";
                 }))
-                return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "COFF link requires file inputs to produce the requested PE image");
+                return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "COFF link requires file inputs to produce the requested PE image");
         }
 #endif
         const auto driver = operation == "link-wasm-v1" ? &lld::wasm::link : native_link();
         // The process handles one link. Preserve fatal diagnostics on stderr
         // and let LLD exit directly, including when its state cannot be reused.
         return driver(args, llvm::errs(), llvm::errs(), /*exitEarly=*/true, /*disableOutput=*/false)
-                   ? KEEL_LLVM_BRIDGE_OK : KEEL_LLVM_BRIDGE_LINK_FAILED;
+                   ? KOVA_LLVM_BRIDGE_OK : KOVA_LLVM_BRIDGE_LINK_FAILED;
     }
-    return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "unknown LLVM worker operation");
+    return fail(error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "unknown LLVM worker operation");
 }
 
 } // namespace
 
-extern "C" int32_t keel_llvm_bridge_worker_entry(const char* request_path) {
+extern "C" int32_t kova_llvm_bridge_worker_entry(const char* request_path) {
     Error error;
     const auto status = call_bridge(&error, [&] {
         const char* argv_storage[] = {"kova LLVM bridge worker", request_path, nullptr};
@@ -2348,11 +2348,41 @@ extern "C" int32_t keel_llvm_bridge_worker_entry(const char* request_path) {
 #endif
         const auto result = nonempty(request_path)
             ? run_with_worker_stack([&] { return handle_worker_request(request_path, &error); })
-            : fail(&error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "expected an LLVM worker request path");
+            : fail(&error, KOVA_LLVM_BRIDGE_INTERNAL_ERROR, "expected an LLVM worker request path");
         if (error.message[0])
             llvm::errs() << error.message;
         return result;
     });
     // Reserve low exit codes for LLVM/LLD's own fatal failures.
-    return status == KEEL_LLVM_BRIDGE_OK ? 0 : worker_status_base + status;
+    return status == KOVA_LLVM_BRIDGE_OK ? 0 : worker_status_base + status;
+}
+
+// Dec-21 Stage-0 bootstrap seed compatibility forwarding aliases.
+extern "C" {
+int32_t keel_llvm_bridge_worker_entry(const char* request_path) { return kova_llvm_bridge_worker_entry(request_path); }
+int64_t keel_llvm_bridge_gzip_size(const uint8_t* data, int64_t size) { return kova_llvm_bridge_gzip_size(data, size); }
+kova_llvm_bridge_status keel_llvm_bridge_wasm_symbols(const char* path, const char* output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_wasm_symbols(path, output_path, error); }
+kova_llvm_bridge_status keel_llvm_bridge_default_host_triple(char* buf, size_t cap) { return kova_llvm_bridge_default_host_triple(buf, cap); }
+kova_llvm_bridge_status keel_llvm_bridge_host_cpu_profile(char* buf, size_t cap) { return kova_llvm_bridge_host_cpu_profile(buf, cap); }
+int32_t keel_llvm_bridge_is_host_target(const char* triple) { return kova_llvm_bridge_is_host_target(triple); }
+kova_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(const char* triple, char* buf, size_t cap) { return kova_llvm_bridge_canonical_layout_target(triple, buf, cap); }
+kova_llvm_bridge_status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, const char* type_name, uint64_t* out_size, uint64_t* out_align, char* out_field_offsets_json, size_t json_cap, kova_llvm_bridge_error* error) { return kova_llvm_bridge_layout_query(triple, ir_decls, type_name, out_size, out_align, out_field_offsets_json, json_cap, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_create(const kova_llvm_bridge_cgu_options* options, kova_llvm_bridge_cgu** out_cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_create(options, out_cgu, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_create_with_cpu(const kova_llvm_bridge_cgu_options* options, const char* target_cpu, kova_llvm_bridge_cgu** out_cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_create_with_cpu(options, target_cpu, out_cgu, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(const kova_llvm_bridge_cgu* cgu, kova_llvm_bridge_target_info* out_target, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_get_target_info(cgu, out_target, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, size_t ir_size, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_load_ir(cgu, ir, ir_size, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size, const kova_llvm_bridge_pir_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_load_portable_bitcode(cgu, path, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize(kova_llvm_bridge_cgu* cgu, uint32_t opt_level, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_optimize(cgu, opt_level, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_optimize_sanitized(kova_llvm_bridge_cgu* cgu, uint32_t opt_level, uint32_t sanitizer, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(kova_llvm_bridge_cgu* cgu, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_run_coroutine_passes(cgu, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(kova_llvm_bridge_cgu* cgu, const char* output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_ir(cgu, output_path, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* output_path, uint32_t thin_lto, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_bitcode(cgu, output_path, thin_lto, error); }
+kova_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* output_path, const char* split_dwarf_output_path, kova_llvm_bridge_error* error) { return kova_llvm_bridge_cgu_emit_object(cgu, output_path, split_dwarf_output_path, error); }
+void keel_llvm_bridge_cgu_destroy(kova_llvm_bridge_cgu* cgu) { kova_llvm_bridge_cgu_destroy(cgu); }
+kova_llvm_bridge_status keel_llvm_bridge_write_archive(const char* output_path, const char* const* member_paths, size_t member_count, kova_llvm_bridge_error* error) { return kova_llvm_bridge_write_archive(output_path, member_paths, member_count, error); }
+kova_llvm_bridge_status keel_llvm_bridge_link_native(const kova_llvm_bridge_link_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_link_native(options, error); }
+kova_llvm_bridge_status keel_llvm_bridge_link_wasm(const kova_llvm_bridge_link_options* options, kova_llvm_bridge_error* error) { return kova_llvm_bridge_link_wasm(options, error); }
+kova_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(const char* object_path, const char* uds_socket_path, const char* entry_symbol, uint32_t slot_index, uint64_t addr_hint, uint64_t* out_entry_addr, uint64_t* out_epoch, kova_llvm_bridge_error* error) { return kova_llvm_bridge_jitlink_hotpatch(object_path, uds_socket_path, entry_symbol, slot_index, addr_hint, out_entry_addr, out_epoch, error); }
+kova_llvm_bridge_status keel_llvm_bridge_jit_run_objects(const char* const* object_paths, size_t object_count, const char* runtime_dylib_path, int argc, const char* const* argv, int* out_exit_code, char* error_buf) { return kova_llvm_bridge_jit_run_objects(object_paths, object_count, runtime_dylib_path, argc, argv, out_exit_code, error_buf); }
 }

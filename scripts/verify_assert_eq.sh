@@ -5,12 +5,12 @@ cd "$(dirname "$0")/.."
 
 (
   export KOVA_BIN="$PWD/build/kova"
-  export KEEL_SOURCE_ROOT="$PWD"
-  export KOVA_RT_LIB="$PWD/build/libkeel_rt.a"
+  export KOVA_SOURCE_ROOT="$PWD"
+  export KOVA_RT_LIB="$PWD/build/libkova_rt.a"
   export KOVA_LLVM_BRIDGE_PATH="$PWD/build/libkova_llvm_bridge.dylib"
   export KOVA_NO_CACHE=1
 
-  cmake --build build --target kova_llvm_bridge keel_rt
+  cmake --build build --target kova_llvm_bridge kova_rt
   "$KOVA_BIN" run tests/kov_1796_indirect_fnptr_abi_test.kova
   "$KOVA_BIN" run tests/std_units/task/test_local_named_slots.kova
   "$KOVA_BIN" run tests/std_units/task/test_local_named_slots.kova --release

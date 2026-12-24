@@ -1,13 +1,13 @@
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_types.h"
 #include "rt_task_local_internal.h"
 
 #if defined(__wasm__)
 #include "rt_wasm_internal.h"
 #else
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_wasm.h"
 #include "task_envelope.h"
 #include <stdlib.h>
 #include <string.h>

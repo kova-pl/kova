@@ -4,7 +4,7 @@ Covers:
 1. 8 MiB default stack (ulimit -Ss 8192) self-check & multi-CGU worker execution.
 2. keel_rt_host_rss_bytes() > 0 & daemon RSS watermark configuration.
 3. Default CAS/cache LRU byte-quota pruning (preserving sockets/locks/generations).
-4. Debug libkeel_rt.dylib Mach-O ABI-hash binding, link-cache invalidation, and
+4. Debug libkova_rt.dylib Mach-O ABI-hash binding, link-cache invalidation, and
    runtime ABI mismatch rejection.
 """
 
@@ -67,7 +67,7 @@ class M17HardeningTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.compiler = _resolve_compiler()
-        cls.dylib = cls.compiler.parent / "libkeel_rt.dylib"
+        cls.dylib = cls.compiler.parent / "libkova_rt.dylib"
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="kova-m17-hardening-")
@@ -248,14 +248,14 @@ fn main() {
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe2], env=env_disabled)
         self.assertTrue(stay.exists(), "KOVA_CACHE_MAX_MB=0 must disable LRU pruning")
 
-    @unittest.skipUnless(sys.platform == "darwin", "libkeel_rt.dylib is macOS-only")
+    @unittest.skipUnless(sys.platform == "darwin", "libkova_rt.dylib is macOS-only")
     def test_debug_dylib_abi_binding_and_mismatch_detection(self) -> None:
         if not self.dylib.is_file():
-            self.skipTest("libkeel_rt.dylib not present alongside compiler")
+            self.skipTest("libkova_rt.dylib not present alongside compiler")
 
         rt_dir = self.work / "rt"
         rt_dir.mkdir()
-        staged_dylib = rt_dir / "libkeel_rt.dylib"
+        staged_dylib = rt_dir / "libkova_rt.dylib"
         shutil.copy2(self.dylib, staged_dylib)
 
         src = self.work / "dbg.kova"
@@ -268,12 +268,12 @@ fn main() {
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
 
         libs = self._run(["otool", "-L", exe]).stdout
-        self.assertIn("@rpath/libkeel_rt.dylib", libs)
+        self.assertIn("@rpath/libkova_rt.dylib", libs)
         loads = self._run(["otool", "-l", exe]).stdout
         self.assertIn("__keel_rt_abi", loads)
         self.assertEqual(self._run([exe], env=env).stdout.strip(), "abi-ok")
 
-        # Simulate toolchain upgrade replacing libkeel_rt.dylib with a different ABI UUID.
+        # Simulate toolchain upgrade replacing libkova_rt.dylib with a different ABI UUID.
         _patch_macho_uuid_and_resign(staged_dylib)
         mismatch = self._run([exe], env=env, check=False)
         self.assertNotEqual(mismatch.returncode, 0)
@@ -283,13 +283,13 @@ fn main() {
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
         self.assertEqual(self._run([exe], env=env).stdout.strip(), "abi-ok")
 
-        # Invalid dylib file must not crash linking; compiler falls back to static libkeel_rt.a.
-        bad_dylib = rt_dir / "bad_libkeel_rt.dylib"
+        # Invalid dylib file must not crash linking; compiler falls back to static libkova_rt.a.
+        bad_dylib = rt_dir / "bad_libkova_rt.dylib"
         bad_dylib.write_bytes(b"not-a-macho-dylib")
         exe_fallback = self.work / "dbg-fallback"
         env_bad = self._base_env(KEEL_RT_DYLIB=str(bad_dylib), KEEL_NOOP_FASTPATH="0")
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe_fallback], env=env_bad)
-        self.assertNotIn("libkeel_rt.dylib", self._run(["otool", "-L", exe_fallback]).stdout)
+        self.assertNotIn("libkova_rt.dylib", self._run(["otool", "-L", exe_fallback]).stdout)
         self.assertEqual(self._run([exe_fallback], env=env_bad).stdout.strip(), "abi-ok")
 
 

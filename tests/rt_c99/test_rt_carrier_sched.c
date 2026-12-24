@@ -14,7 +14,7 @@
  * From the repository root with the native runtime built:
  *   clang -std=c99 -pedantic-errors -Wall -Wextra -Werror -O3 -fexceptions \
  *      -I include tests/rt_c99/test_rt_carrier_sched.c \
- *      build/macos-arm64-release/libkeel_rt.a -pthread -o /tmp/carrier-sched-c99
+ *      build/macos-arm64-release/libkova_rt.a -pthread -o /tmp/carrier-sched-c99
  *   /tmp/carrier-sched-c99
  * With MSVC, use /std:c11 /experimental:c11atomics as in the runtime build.
  */
@@ -40,14 +40,14 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_sync.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_test.h"
-#include "keel/runtime/rt_stackless.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_sync.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_test.h"
+#include "kova/runtime/rt_stackless.h"
+#include "kova/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

@@ -1,6 +1,6 @@
 # B7 JSON, German String SSO, and MVS copy-on-write
 
-Compares Kova `-O3`, Go, Rust release (`opt-level=3`), and Apple Clang `-O3` on native macOS arm64. Builds require Python 3, the four compilers, and Kova's companion `libkeel_rt.a`. When the compiler package also provides `libkeel_rt_compact.a`, provenance records both runtime archive paths and SHA-256 hashes. The suite uses only local sources and standard libraries.
+Compares Kova `-O3`, Go, Rust release (`opt-level=3`), and Apple Clang `-O3` on native macOS arm64. Builds require Python 3, the four compilers, and Kova's companion `libkova_rt.a`. When the compiler package also provides `libkova_rt_compact.a`, provenance records both runtime archive paths and SHA-256 hashes. The suite uses only local sources and standard libraries.
 
 ```sh
 python3 benchmarks/b7_json_string_cow/run.py --rounds 3 --out-dir /tmp/bench-b7

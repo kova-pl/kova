@@ -42,7 +42,7 @@ def sample_report():
                 "sha256": "2" * 64,
                 "version": "kova test",
             },
-            "libkeel_rt": {"path": "/tmp/libkeel_rt.a", "sha256": "3" * 64},
+            "libkeel_rt": {"path": "/tmp/libkova_rt.a", "sha256": "3" * 64},
             "node": {"path": "/tmp/node", "version": "v-test"},
             "python": {"version": "3-test", "executable": "/tmp/python"},
             "time": {"path": "/usr/bin/time", "exists": True},
@@ -396,10 +396,10 @@ class BackendPreflightTest(unittest.TestCase):
             compiler = build / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
-            installed = build / "lib" / "libkeel_rt.a"
+            installed = build / "lib" / "libkova_rt.a"
             installed.parent.mkdir()
             installed.write_bytes(b"installed")
-            adjacent = build / "libkeel_rt.a"
+            adjacent = build / "libkova_rt.a"
             adjacent.write_bytes(b"adjacent")
 
             self.assertEqual(RUN.runtime_archive(compiler), installed.resolve())
@@ -412,7 +412,7 @@ class BackendPreflightTest(unittest.TestCase):
             compiler = directory / "bin" / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
-            runtime = directory / "lib" / "libkeel_rt.a"
+            runtime = directory / "lib" / "libkova_rt.a"
             runtime.parent.mkdir()
             runtime.write_bytes(b"runtime")
             response = directory / "keel_backend_libs.rsp"
@@ -435,7 +435,7 @@ class BackendPreflightTest(unittest.TestCase):
             compiler = directory / "build" / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
-            runtime = directory / "runtime" / "libkeel_rt.a"
+            runtime = directory / "runtime" / "libkova_rt.a"
             runtime.parent.mkdir()
             runtime.write_bytes(b"runtime")
 

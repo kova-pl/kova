@@ -39,7 +39,7 @@ EXCLUDED_ROOT_DIRECTORIES = (
     "tests", "third_party", "vendor",
 )
 C_HEADER_DIRECTORIES = (
-    "runtime/abi/include/keel/runtime", "runtime/abi/include/kova/runtime",
+    "runtime/abi/include/kova/runtime",
     "sdk/runtime", "runtime/native", "runtime/obs",
 )
 C_HEADER_SUFFIXES = (".h", ".inc")

@@ -1,5 +1,5 @@
 #include "carrier_heartbeat.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;

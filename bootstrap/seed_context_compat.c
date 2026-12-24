@@ -1,6 +1,6 @@
 /* Frozen bootstrap compilers and the first objects they generate may use
  * these entry points. Application runtime archives omit them. */
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>

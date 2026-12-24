@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 #if defined(__wasm__)
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 #else
 #include <stdlib.h>
 #endif

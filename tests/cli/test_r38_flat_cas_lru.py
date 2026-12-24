@@ -334,7 +334,7 @@ class FlatCasLruRuntimeTests(unittest.TestCase):
                 entry = line.strip()
                 if entry:
                     link_args.append(f"--link-lib={entry}")
-        obs_stub = build_dir / "libkeel_rt_obs_stub.a"
+        obs_stub = build_dir / "libkova_rt_obs_stub.a"
         if obs_stub.is_file():
             link_args.append(f"--link-lib={obs_stub}")
 

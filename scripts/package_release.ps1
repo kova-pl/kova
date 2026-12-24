@@ -55,18 +55,18 @@ try {
     }
 
     # The compiler's relocatable runtime lookup uses these names on every platform.
-    foreach ($runtimeName in @('keel_rt', 'keel_crypto_rt', 'keel_rt_compact', 'keel_rt_obs_stub')) {
+    foreach ($runtimeName in @('kova_rt', 'kova_crypto_rt', 'kova_rt_compact', 'kova_rt_obs_stub')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
         }
-        if ($runtimeName -in @('keel_rt', 'keel_crypto_rt') -or (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
+        if ($runtimeName -in @('kova_rt', 'kova_crypto_rt') -or (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
     $coreArchive = Join-Path $build 'libkova_rt_core.a'
     if (Test-Path -LiteralPath $coreArchive -PathType Leaf) {
-        & python (Join-Path $root 'scripts/package_sdk_runtime.py') $build (Join-Path $lib 'libkeel_rt.a') $coreArchive
+        & python (Join-Path $root 'scripts/package_sdk_runtime.py') $build (Join-Path $lib 'libkova_rt.a') $coreArchive
         if ($LASTEXITCODE -ne 0) { throw "Failed to combine native runtime archives ($LASTEXITCODE)." }
     }
     foreach ($pattern in @('libkova_rt_*_wasm*.a', 'libkova_rt_wasip2.a')) {
@@ -103,7 +103,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $build 'index') -Destination (Join-Path $package 'index') -Recurse
     $include = Join-Path $package 'include'
     New-Item -ItemType Directory -Force -Path $include | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/keel') -Destination $include -Recurse
+    Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/kova') -Destination $include -Recurse
 
     $forbidden = Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
         $_.Extension -in @('.dll', '.pdb', '.so', '.dylib', '.bc') -or $_.Name -like '*llvm_bridge*'

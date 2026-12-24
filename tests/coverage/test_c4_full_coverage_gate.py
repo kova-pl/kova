@@ -41,7 +41,7 @@ MAX_PROBES = 32768
 
 def coverage_link_archives(library_dir=BUILD_LIB_DIR, platform=None):
     """Return runtime archives that resolve cross-references on ELF linkers."""
-    runtime = (library_dir / "libkeel_rt.a").resolve()
+    runtime = (library_dir / "libkova_rt.a").resolve()
     core = runtime.with_name("libkova_rt_core.a")
     archives = [runtime]
     if core.is_file():
@@ -557,7 +557,7 @@ pub fn main() -> i32 {{
                         str(inst_obj_p),
                         str(cov_rt_o),
                         *coverage_link_archives(),
-                        str(BUILD_LIB_DIR / "libkeel_crypto_rt.a"),
+                        str(BUILD_LIB_DIR / "libkova_crypto_rt.a"),
                         *map(str, BUILD_LIB_DIR.glob("libkeel_common.a")),
                         "-lm",
                         "-lpthread",

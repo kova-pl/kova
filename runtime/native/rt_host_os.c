@@ -2,9 +2,9 @@
 #define _GNU_SOURCE
 #endif
 
-#include "keel/runtime/rt_host_os.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_host_os.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_mem.h"
 
 #include <errno.h>
 #include <fcntl.h>

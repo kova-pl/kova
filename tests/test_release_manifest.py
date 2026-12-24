@@ -44,8 +44,8 @@ def write_archive(directory, version, target, *, missing=(), extra=None, non_exe
     files = {
         f"{root}/bin/kova{suffix}": compiler,
         f"{root}/bin/kova-obsd{suffix}": companion,
-        f"{root}/lib/libkeel_rt.a": b"runtime",
-        f"{root}/lib/libkeel_crypto_rt.a": b"crypto",
+        f"{root}/lib/libkova_rt.a": b"runtime",
+        f"{root}/lib/libkova_crypto_rt.a": b"crypto",
         f"{root}/std/sync/sync.kova": b"package std.sync\n",
         f"{root}/include/keel/runtime_sdk.h": b"#pragma once\n",
         f"{root}/README.md": b"Kova\n",
@@ -193,7 +193,7 @@ class ManifestTests(unittest.TestCase):
         self.reset()
         write_archive(self.directory, VERSION, "macos-arm64", extra={
             f"._kova-{VERSION}-macos-arm64": b"metadata",
-            f"kova-{VERSION}-macos-arm64/lib/._libkeel_rt.a": b"metadata",
+            f"kova-{VERSION}-macos-arm64/lib/._libkova_rt.a": b"metadata",
         })
         refresh_checksums(self.directory)
         result = self.publish()
@@ -403,7 +403,7 @@ class ManifestTests(unittest.TestCase):
             "{root}/lib/libzstd.so.1",
             "{root}/bin/vcruntime140.dll",
             "{root}/bin/kova.pdb",
-            "{root}/lib/libkeel_llvm_bridge.a",
+            "{root}/lib/libkova_llvm_bridge.a",
             "{root}/lib/runtime.bc",
             "{root}/bootstrap/boot_from_bc.c",
         ):
@@ -456,7 +456,7 @@ class ManifestTests(unittest.TestCase):
         rejected("artifact asset set mismatch", mutate=lambda:
                  (self.directory / archive_name(VERSION, "linux-aarch64")).unlink())
         rejected("missing required files", options={"missing": ("{root}/LICENSE",)})
-        rejected("libkeel_crypto_rt.a", options={"missing": ("{root}/lib/libkeel_crypto_rt.a",)})
+        rejected("libkova_crypto_rt.a", options={"missing": ("{root}/lib/libkova_crypto_rt.a",)})
         rejected("outside", options={"extra": {"kova": b"duplicate root executable"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/kova-copy": b"legacy"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/keel-obsd": b"legacy"}})
@@ -538,7 +538,7 @@ class LayoutTests(unittest.TestCase):
             self.skipTest("C compiler required for ELF split-debuginfo test")
         with tempfile.TemporaryDirectory(prefix="kova-s5-pkg-") as tmp:
             root = Path(tmp)
-            for d in ("core/obs", "std/sync", "x", "runtime/abi/include/keel", "editors/vscode", "scripts"):
+            for d in ("core/obs", "std/sync", "x", "runtime/abi/include/kova", "editors/vscode", "scripts"):
                 (root / d).mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts/package_release.sh", root / "scripts/package_release.sh")
             (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
@@ -546,7 +546,7 @@ class LayoutTests(unittest.TestCase):
             (root / "std/sync/sync.kova").write_text("package std.sync\n", encoding="utf-8")
             (root / "core/obs/ledger.kova").write_text("package core.obs.ledger\n", encoding="utf-8")
             (root / "runtime/atomic.kova").write_text("package core.atomic\n", encoding="utf-8")
-            (root / "runtime/abi/include/keel/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
+            (root / "runtime/abi/include/kova/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
             (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
             build = root / "build"
             (build / "index").mkdir(parents=True)
@@ -586,7 +586,7 @@ class LayoutTests(unittest.TestCase):
             )
             subprocess.run([cc, "-g", "-O1", str(c_src), "-o", str(build / "kova")], check=True)
             unstripped_size = (build / "kova").stat().st_size
-            for rt in ("libkeel_rt.a", "libkeel_crypto_rt.a"):
+            for rt in ("libkova_rt.a", "libkova_crypto_rt.a"):
                 (build / rt).write_bytes(b"!<arch>\n")
 
             dist = root / "dist"

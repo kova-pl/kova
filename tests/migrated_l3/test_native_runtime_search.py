@@ -28,8 +28,8 @@ def check_search(root, probe):
     configured.mkdir(parents=True)
     bin_dir.mkdir()
     build.mkdir()
-    for name in ("libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a"):
-        is_main = name == "libkeel_rt.a"
+    for name in ("libkova_rt.a", "libkova_crypto_rt.a", "libkova_rt_compact.a"):
+        is_main = name == "libkova_rt.a"
         built = build / name
         adjacent = bin_dir / name
 

@@ -2,11 +2,11 @@
 
 /* Private C11 contract shared by the runtime modules. Keep platform and
  * scheduler representations out of the compiler-facing ABI. */
-#include "keel/runtime/rt_wait_core.h"
-#include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_sim.h"
+#include "kova/runtime/rt_wait_core.h"
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_sim.h"
 
 #if defined(__cplusplus)
 #include <atomic>

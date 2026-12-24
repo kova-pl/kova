@@ -85,7 +85,7 @@ fn main() {
         objcopy = os.getenv("LLVM_OBJCOPY") or shutil.which("llvm-objcopy")
         if not objcopy and Path("/opt/homebrew/opt/llvm/bin/llvm-objcopy").exists():
             objcopy = "/opt/homebrew/opt/llvm/bin/llvm-objcopy"
-        libraries = [ROOT / "build" / lib for lib in ("libkeel_rt.a", "libkova_rt_core.a")]
+        libraries = [ROOT / "build" / lib for lib in ("libkova_rt.a", "libkova_rt_core.a")]
         if not objcopy or not shutil.which("clang") or not all(p.exists() for p in libraries):
             self.skipTest("requires LLVM objcopy, clang and native runtime archives")
         prefix = "_" if sys.platform == "darwin" else ""
@@ -120,13 +120,13 @@ fn main() {
 
     @unittest.skipUnless(shutil.which("clang") and
                          all((ROOT / "build" / lib).exists() for lib in
-                             ("libkeel_rt.a", "libkova_rt_core.a")),
+                             ("libkova_rt.a", "libkova_rt_core.a")),
                          "requires clang and native runtime archives")
     def test_native_transfer_asan(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "buf"
             self.execute("clang", "-fsanitize=address", "-fno-omit-frame-pointer",
                          "-g", "-Iruntime/abi/include", "tests/fixtures/buf_take_text.c",
-                         "runtime/native/rt_types_core.c", "build/libkeel_rt.a",
+                         "runtime/native/rt_types_core.c", "build/libkova_rt.a",
                          "build/libkova_rt_core.a", "-o", binary)
             self.execute(binary)

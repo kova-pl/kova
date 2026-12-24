@@ -1,5 +1,5 @@
-#ifndef KEEL_RT_CPU_FEATURES_H
-#define KEEL_RT_CPU_FEATURES_H
+#ifndef KOVA_RT_CPU_FEATURES_H
+#define KOVA_RT_CPU_FEATURES_H
 
 #include <stdint.h>
 

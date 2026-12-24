@@ -12,8 +12,8 @@
 #include <unistd.h>
 #endif
 
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
 #include "kova_pal_io.h"
 #include "rt_stackless_internal.h"
 

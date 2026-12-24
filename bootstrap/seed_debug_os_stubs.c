@@ -1,10 +1,10 @@
 /* The portable seed and temporary Stage-1 need host I/O before the Kova
  * runtime exists. Keep their compatibility entry points in the seed link. */
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_host_os.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_host_os.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_os_crypto.h"
 #include "kova_pal_debug_os.h"
 
 #include <stdlib.h>

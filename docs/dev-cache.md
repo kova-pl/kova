@@ -7,7 +7,7 @@ works on macOS, Linux and Windows.
 
 The cache is content based, not commit based. Editing docs, tests, or scripts
 does not invalidate it. Editing `compiler/` invalidates only the compiler layer;
-editing `runtime/native/` or `runtime/abi/include/keel/runtime/` invalidates only the runtime
+editing `runtime/native/` or `runtime/abi/include/kova/runtime/` invalidates only the runtime
 layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK layer.
 
 ## Layers
@@ -15,9 +15,9 @@ layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK l
 | Layer | Key inputs | Cached artifacts |
 | --- | --- | --- |
 | `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `kova` compiler |
-| `native_sdk` | `compiler/backend/llvm/bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
+| `native_sdk` | `compiler/backend/llvm/bridge/` and `native_abi_version` | `libkova_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
 | `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/kova`, `kova`, `keel_backend_libs.rsp`, `kova-obsd` |
-| `runtime` | `runtime/native/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
+| `runtime` | `runtime/native/` and `runtime/abi/include/kova/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkova_rt_obs_stub.a`, Wasm runtime packs |
 
 The compiler shares its frontend, artifact and CGU CAS across worktrees.
 Set `KOVA_CACHE_DIR` to select the cache root. When it is unset or empty,

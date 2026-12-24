@@ -49,7 +49,7 @@ test("live WASM reports one first touch with its active caller across interactio
     const harness = join(work, "harness.c")
     const binary = join(work, "trace.wasm")
     await writeFile(harness, `
-#include "keel/runtime/rt_wasm_trace.h"
+#include "kova/runtime/rt_wasm_trace.h"
 #define EXPORT __attribute__((visibility("default")))
 static void paint(void) { keel_wasm_trace_leave(keel_wasm_trace_enter(1)); }
 static void pdf(void) { keel_wasm_trace_leave(keel_wasm_trace_enter(65535)); }

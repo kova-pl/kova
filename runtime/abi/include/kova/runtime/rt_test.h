@@ -1,9 +1,9 @@
 /* verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check */
 #pragma once
 
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_coro.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_coro.h"
 
 #include <stdbool.h>
 #include <stddef.h>

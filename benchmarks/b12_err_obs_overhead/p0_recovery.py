@@ -49,7 +49,7 @@ def linux_recovery_passed(report: dict) -> bool:
 
 
 def linux_runtime_archives(runtime: Path) -> list[Path]:
-    required = ("libkeel_rt_compact.a", "libkeel_rt.a", "libkeel_crypto_rt.a")
+    required = ("libkova_rt_compact.a", "libkova_rt.a", "libkova_crypto_rt.a")
     archives = [runtime / name for name in required]
     for archive in archives:
         if not archive.is_file():

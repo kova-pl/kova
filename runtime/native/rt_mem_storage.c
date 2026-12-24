@@ -123,7 +123,7 @@ KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
-#include "keel/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 #endif
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>

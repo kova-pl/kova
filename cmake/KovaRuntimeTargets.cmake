@@ -118,7 +118,7 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
 elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/keel/runtime/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/kova/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
@@ -367,20 +367,20 @@ if(WIN32)
     set_property(SOURCE runtime/native/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
         "KEEL_WIN_CRT=\"${_keel_msvc_runtime}\"")
 endif()
-add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
-add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
-add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
+add_library(kova_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
+add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
+add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
 set_target_properties(keel_rt_compact_objects keel_rt_core_objects keel_rt_sys_objects
-    keel_rt_compact keel_rt_core keel_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    kova_rt_compact kova_rt_c_core kova_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
 set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
-add_library(keel_rt STATIC
+add_library(kova_rt STATIC
     ${kova_obs_sources}
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
-set_target_properties(keel_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(kova_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
     # Merge the COFF builtins into the runtime shipped with the compiler.
@@ -389,7 +389,7 @@ if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
         HINTS ${LLVM_LIBRARY_DIRS} "${LLVM_DIR}/../.." "$ENV{LLVM_ROOT}/lib" ${_keel_sdk_windows_rt_dirs}
         PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
         NO_DEFAULT_PATH REQUIRED)
-    set_property(TARGET keel_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
+    set_property(TARGET kova_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
     set_property(SOURCE runtime/native/rt_core_pal.c APPEND PROPERTY OBJECT_DEPENDS "${KEEL_COFF_BUILTINS}")
 endif()
 if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86_64)$")
@@ -419,38 +419,38 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
         DEPENDS "${_keel_rt_arch_dir}/native.S" "${_keel_rt_arch_dir}/aarch64_aapcs.S"
                 "${_keel_rt_arch_dir}/x86_64_sysv.S" "${_keel_rt_arch_dir}/x86_64_windows.S"
         VERBATIM)
-    target_sources(keel_rt PRIVATE "${_keel_rt_arch_object}")
-    target_sources(keel_rt_sys PRIVATE "${_keel_rt_arch_object}")
+    target_sources(kova_rt PRIVATE "${_keel_rt_arch_object}")
+    target_sources(kova_rt_sys PRIVATE "${_keel_rt_arch_object}")
 endif()
 if(_keel_static_crypto AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # The native driver links libkeel_rt followed by libkeel_crypto_rt.
+    # The native driver links libkova_rt followed by libkova_crypto_rt.
     # Only callers of the libcrypto-backed operators pull in its objects.
     set(_keel_crypto_archive
-        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
     add_custom_command(OUTPUT "${_keel_crypto_archive}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 "${_keel_static_crypto}" "${_keel_crypto_archive}"
         DEPENDS "${_keel_static_crypto}"
         VERBATIM)
-    add_custom_target(keel_crypto_rt_stage ALL DEPENDS "${_keel_crypto_archive}")
-    add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)
-    set_target_properties(keel_crypto_rt PROPERTIES
+    add_custom_target(kova_crypto_rt_stage ALL DEPENDS "${_keel_crypto_archive}")
+    add_library(kova_crypto_rt STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_crypto_rt PROPERTIES
         IMPORTED_LOCATION "${_keel_crypto_archive}"
         INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include")
-    add_dependencies(keel_crypto_rt keel_crypto_rt_stage)
+    add_dependencies(kova_crypto_rt kova_crypto_rt_stage)
 elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The driver expects this archive even when the static backend is absent.
     # The portable operators and operating-system CSPRNG remain available.
-    set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/keel_crypto_compat.c")
+    set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/kova_crypto_compat.c")
     file(GENERATE OUTPUT "${_keel_crypto_compat_source}"
-        CONTENT "typedef int keel_crypto_compat_translation_unit;\n")
-    add_library(keel_crypto_rt STATIC "${_keel_crypto_compat_source}")
-    keel_enable_warnings(keel_crypto_rt)
+        CONTENT "typedef int kova_crypto_compat_translation_unit;\n")
+    add_library(kova_crypto_rt STATIC "${_keel_crypto_compat_source}")
+    keel_enable_warnings(kova_crypto_rt)
 endif()
-if(WIN32 AND TARGET keel_crypto_rt)
-    target_link_libraries(keel_crypto_rt INTERFACE crypt32)
+if(WIN32 AND TARGET kova_crypto_rt)
+    target_link_libraries(kova_crypto_rt INTERFACE crypt32)
 endif()
-foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
+foreach(runtime_archive IN ITEMS kova_rt_c_core kova_rt_sys kova_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
 # Embedded LLD links generated executables directly, without the compiler
@@ -495,27 +495,33 @@ if(NOT MSVC)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
+add_library(kova_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
 if(WIN32)
-    target_link_libraries(keel_rt PUBLIC advapi32)
-    target_link_libraries(keel_rt_obs_stub PUBLIC advapi32)
+    target_link_libraries(kova_rt PUBLIC advapi32)
+    target_link_libraries(kova_rt_obs_stub PUBLIC advapi32)
 endif()
 if(WIN32)
-    target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
+    target_sources(kova_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
     # The portable seed still imports the COFF UDS fallback. Keep its input
     # upstream of the compiler that produces the native observation object.
-    add_library(keel_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(keel_rt_obs_uds PRIVATE runtime/abi/include)
-    keel_enable_warnings(keel_rt_obs_uds)
+    add_library(kova_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(kova_rt_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(kova_rt_obs_uds)
 endif()
-target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
-set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
-keel_enable_warnings(keel_rt_obs_stub)
+target_include_directories(kova_rt_obs_stub PUBLIC runtime/abi/include)
+set_target_properties(kova_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
+keel_enable_warnings(kova_rt_obs_stub)
 if(UNIX)
-    target_compile_options(keel_rt_obs_stub PRIVATE
+    target_compile_options(kova_rt_obs_stub PRIVATE
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
 endif()
+
+# Temporary ALIAS targets until PR-ZK2 updates cmake/KovaTestSuites.cmake.
+add_library(keel_rt ALIAS kova_rt)
+add_library(keel_rt_compact ALIAS kova_rt_compact)
+add_library(keel_rt_obs_stub ALIAS kova_rt_obs_stub)
+add_library(keel_crypto_rt ALIAS kova_crypto_rt)
 
 if(WIN32)
     set(_keel_rt_system_libraries ws2_32 bcrypt synchronization)
@@ -531,9 +537,9 @@ else()
         target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
     endif()
 endif()
-foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
+foreach(runtime_archive IN ITEMS kova_rt_sys kova_rt)
     target_link_libraries(${runtime_archive} ${_keel_runtime_link_scope}
-        ${_keel_rt_system_libraries} keel_crypto_rt)
+        ${_keel_rt_system_libraries} kova_crypto_rt)
     if(MSVC)
         # C++ callers of the native runtime must allow traps to unwind through C linkage.
         target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")

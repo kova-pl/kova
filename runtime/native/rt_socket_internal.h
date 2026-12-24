@@ -1,7 +1,7 @@
 #pragma once
 
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_sync.h"
 
 #if defined(_WIN32)
 #include <winsock2.h>

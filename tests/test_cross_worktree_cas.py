@@ -79,7 +79,7 @@ def checkout_env(work, compiler, checkout, shared):
         "KEEL_STD_DIR": str(standard),
         "KEEL_SOURCE_ROOT": str(toolchain),
         "KEEL_INSTALLED_ROOT": str(toolchain),
-        "KEEL_RT_LIB": str(compiler.parent / "libkeel_rt.a"),
+        "KEEL_RT_LIB": str(compiler.parent / "libkova_rt.a"),
         "KEEL_CACHE_ACCEL": "1",
         "KEEL_NO_CACHE": "0",
         "KEEL_FRONTEND_CACHE": "1",

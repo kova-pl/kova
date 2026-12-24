@@ -218,19 +218,19 @@ def adjacent_artifact(kova, names, *, installed_first=False):
 
 
 def runtime_archive(kova):
-    return adjacent_artifact(kova, ("libkeel_rt.a",), installed_first=True)
+    return adjacent_artifact(kova, ("libkova_rt.a",), installed_first=True)
 
 
 def obs_runtime_archive(kova):
-    return adjacent_artifact(kova, ("libkeel_rt_obs_stub.a",))
+    return adjacent_artifact(kova, ("libkova_rt_obs_stub.a",))
 
 
 def runtime_headers(kova):
     candidates = (kova.parent.parent / "include", ROOT / "runtime/abi/include")
     for candidate in candidates:
-        if (candidate / "keel/runtime/rt_obs_stub.h").is_file():
+        if (candidate / "kova/runtime/rt_obs_stub.h").is_file():
             return candidate.resolve()
-    raise ValueError(f"cannot find keel/runtime/rt_obs_stub.h under {candidates[0]} or {candidates[1]}")
+    raise ValueError(f"cannot find kova/runtime/rt_obs_stub.h under {candidates[0]} or {candidates[1]}")
 
 
 def suite_digest():
@@ -1687,7 +1687,7 @@ def run_benchmark(args, kova):
 
         require(sha256(kova) == kova_hash, "kova changed during benchmarking")
         require(sha256(runtime_archive(kova)) == runtime_hash,
-                "libkeel_rt.a changed during benchmarking")
+                "libkova_rt.a changed during benchmarking")
         require(suite_digest() == initial_suite_hash,
                 "benchmark sources changed during benchmarking")
         require(value("git", "-C", ROOT, "rev-parse", "HEAD")

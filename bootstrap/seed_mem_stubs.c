@@ -1,8 +1,8 @@
 /* The portable compiler needs a scoped bump allocator before it can emit the
  * native Kova arena. These symbols are linked only into bootstrap producers. */
-#include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_perf_counters.h"
 
 #include <stdlib.h>
 

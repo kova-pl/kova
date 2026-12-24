@@ -18,8 +18,8 @@ STAGE0_LIBRARIES = {
     "keel_common", "keel_ir_analysis", "keel_codegen",
 }
 PRODUCTION_LIBRARIES = {
-    "keel_llvm_bridge",
-    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub", "keel_rt_obs_uds", "keel_rt_tls_static",
+    "kova_llvm_bridge",
+    "kova_rt", "kova_rt_compact", "kova_crypto_rt", "kova_rt_obs_stub", "kova_rt_obs_uds", "kova_rt_tls_static",
     "kova_rt_core",
 }
 STAGE0_OBJECT = re.compile(
@@ -229,10 +229,10 @@ class SelfTests(unittest.TestCase):
         directory = self.build_dir / "nested path"
         directory.mkdir()
         (directory / "more.rsp").write_text(
-            '"/DEFAULTLIB:keel_rt.lib" libkeel_crypto_rt.a libkeel_llvm_bridge.a libkeel_rt_tls_static.a',
+            '"/DEFAULTLIB:kova_rt.lib" libkova_crypto_rt.a libkova_llvm_bridge.a libkova_rt_tls_static.a',
             encoding="utf-8",
         )
-        self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkeel_rt_compact -lc++')
+        self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkova_rt_compact -lc++')
         audit_symbols(
             "0000 T main\n0001 W keel::sema::TypePool::get()\n0002 t keel::sema::Json::at()\n"
             "         U keel::sema::Checker::run()\n         w keel::comptime::evaluate()",
@@ -242,10 +242,10 @@ class SelfTests(unittest.TestCase):
     def test_forbidden_archive_with_no_extracted_members(self):
         (self.build_dir / "libkeel_frontend.a").write_bytes(b"!<arch>\n")
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
-            self.audit("libkeel_llvm_bridge.a -Wl,--start-group,libkeel_frontend.a,--end-group")
+            self.audit("libkova_llvm_bridge.a -Wl,--start-group,libkeel_frontend.a,--end-group")
 
     def test_bare_coff_library_names(self):
-        self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib keel_rt_obs_uds.lib")
+        self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib kova_rt_obs_uds.lib")
         with self.assertRaisesRegex(AuditError, "outside the production allowlist"):
             self.audit("keel_seed_obs_uds.lib")
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):

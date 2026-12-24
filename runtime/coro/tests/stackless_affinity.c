@@ -1,5 +1,5 @@
 // Native scheduler exercise. Use a bounded external test runner.
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>

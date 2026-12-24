@@ -27,7 +27,7 @@ import zipfile
 
 WASM_DIRS = ("runtime/wasm/", "runtime/obs/", "runtime/crypto/", "std/core/")
 WASM_CODE = (
-    "runtime/native/rt_wasm_*", "runtime/abi/include/keel/runtime/rt_wasm*",
+    "runtime/native/rt_wasm_*", "runtime/abi/include/kova/runtime/rt_wasm*",
     "compiler/*wasm*", "src/codegen/*wasm*", "compiler/backend/llvm/bridge/llvm_bridge.*",
 )
 COLD_DIRS = ("bootstrap/", "runtime/sync/", "runtime/abi/")

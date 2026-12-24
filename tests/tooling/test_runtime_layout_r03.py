@@ -26,7 +26,7 @@ class RuntimeLayoutTests(unittest.TestCase):
             "runtime/native/obs_windows/transport.inc",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "compiler/backend/llvm/bridge/llvm_bridge.h",
-            "runtime/abi/include/keel/runtime/rt_types.h",
+            "runtime/abi/include/kova/runtime/rt_types.h",
         ):
             self.assertTrue((ROOT / relative).is_file(), relative)
 
@@ -51,7 +51,7 @@ class RuntimeLayoutTests(unittest.TestCase):
             encoding="utf-8"
         )
         lookup = source.split("fn hpb_runtime_include()", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('let header = "keel/runtime/rt_types.h"', lookup)
+        self.assertIn('let header = "kova/runtime/rt_types.h"', lookup)
         installed, checkout = lookup.split("let source = host_source_root()", 1)
         self.assertIn("let installed = host_installed_root()", installed)
         self.assertIn('let include = host_path_join(installed, "include")', installed)

@@ -208,9 +208,9 @@ class EphemeralProbeMigration(unittest.TestCase):
         cls.compiler = stage_distribution_compiler(compiler, cls.distribution)
         for directory in ("std", "core", "runtime"):
             shutil.copytree(ROOT / directory, cls.distribution / directory, symlinks=True)
-        cls.runtime = compiler.with_name("libkeel_rt.a")
+        cls.runtime = compiler.with_name("libkova_rt.a")
         if not cls.runtime.is_file():
-            cls.runtime = compiler.parent.parent / "libkeel_rt.a"
+            cls.runtime = compiler.parent.parent / "libkova_rt.a"
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(dir=self.distribution / "std")

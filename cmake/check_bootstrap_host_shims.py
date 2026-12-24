@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 
-# Compiler-facing declarations in runtime/abi/include/keel/runtime/rt_host_os.h.
+# Compiler-facing declarations in runtime/abi/include/kova/runtime/rt_host_os.h.
 HOST_SHIMS = {
     b"keel_host_clonefile",
     b"keel_host_file_fileno",

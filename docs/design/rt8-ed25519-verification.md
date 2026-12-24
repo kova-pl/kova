@@ -2,7 +2,7 @@
 
 Ed25519 key derivation, signing, and strict verification now run in Kova. Streaming SHA-512 hashes both message spans directly for `verify_parts`. Temporary signing state uses source-level zeroing, and owned seeds retain the runtime wipe on destruction. [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032.html) · [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
 
-`llvm-nm --undefined-only` found zero Ed25519 imports in `bootstrap/stage1_seed.bc`. The release and runtime-cache contract keeps `libkeel_crypto_rt.a`. On macOS the compatibility archive is 520 bytes and exports zero symbols.
+`llvm-nm --undefined-only` found zero Ed25519 imports in `bootstrap/stage1_seed.bc`. The release and runtime-cache contract keeps `libkova_crypto_rt.a`. On macOS the compatibility archive is 520 bytes and exports zero symbols.
 
 ## Runtime LOC
 

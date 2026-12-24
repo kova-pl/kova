@@ -35,7 +35,7 @@ class CoverageLinkerArchiveTests(unittest.TestCase):
         return path
 
     def test_linux_groups_runtime_and_kova_core(self):
-        runtime = self.archive("libkeel_rt.a")
+        runtime = self.archive("libkova_rt.a")
         core = self.archive("libkova_rt_core.a")
 
         arguments = self.subject.coverage_link_archives(self.work, platform="linux")
@@ -51,7 +51,7 @@ class CoverageLinkerArchiveTests(unittest.TestCase):
         )
 
     def test_darwin_keeps_plain_archive_order(self):
-        runtime = self.archive("libkeel_rt.a")
+        runtime = self.archive("libkova_rt.a")
         core = self.archive("libkova_rt_core.a")
 
         arguments = self.subject.coverage_link_archives(self.work, platform="darwin")
@@ -59,7 +59,7 @@ class CoverageLinkerArchiveTests(unittest.TestCase):
         self.assertEqual(arguments, [str(runtime.resolve()), str(core.resolve())])
 
     def test_missing_kova_core_keeps_runtime_only(self):
-        runtime = self.archive("libkeel_rt.a")
+        runtime = self.archive("libkova_rt.a")
 
         arguments = self.subject.coverage_link_archives(self.work, platform="linux")
 

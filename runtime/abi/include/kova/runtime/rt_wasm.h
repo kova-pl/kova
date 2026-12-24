@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if defined(__wasm__) && defined(KEEL_RT_WASM_INTERNAL)
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_mem.h"
 #endif
 
 #if defined(KEEL_WASM_LAYERED)

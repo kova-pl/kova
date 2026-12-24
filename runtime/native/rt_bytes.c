@@ -1,12 +1,12 @@
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_perf_counters.h"
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_mem.h"
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
-#include "keel/runtime/rt_audit_internal.h"
+#include "kova/runtime/rt_wasm.h"
+#include "kova/runtime/rt_audit_internal.h"
 
 #if !defined(__wasm__)
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #endif

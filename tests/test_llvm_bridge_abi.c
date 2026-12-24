@@ -24,12 +24,12 @@ extern bool keel_macho_stack(const char *path, const char *const *args, size_t c
 #include <unistd.h>
 #endif
 
-#if KEEL_LLVM_BRIDGE_ABI_VERSION != 1
+#if KOVA_LLVM_BRIDGE_ABI_VERSION != 1
 #error This regression exercises LLVM bridge ABI v1.
 #endif
 
 static const char plain_ir[] = "define i32 @main() { ret i32 0 }\n";
-static keel_llvm_bridge_error error;
+static kova_llvm_bridge_error error;
 
 static void phase(const char *name)
 {
@@ -44,10 +44,10 @@ static void phase(const char *name)
     } \
 } while (0)
 
-static void check_status(keel_llvm_bridge_status got, keel_llvm_bridge_status expected, int line)
+static void check_status(kova_llvm_bridge_status got, kova_llvm_bridge_status expected, int line)
 {
     if (got != expected || !memchr(error.message, '\0', sizeof(error.message)) ||
-        (got == KEEL_LLVM_BRIDGE_OK) != (error.message[0] == '\0')) {
+        (got == KOVA_LLVM_BRIDGE_OK) != (error.message[0] == '\0')) {
         fprintf(stderr, "line %d: status %d, expected %d, diagnostic: %.*s\n",
                 line, (int)got, (int)expected, (int)sizeof(error.message), error.message);
         exit(1);
@@ -93,27 +93,27 @@ static int file_contains(const char *path, const void *needle, size_t length)
     return found;
 }
 
-static keel_llvm_bridge_cgu *create(const keel_llvm_bridge_cgu_options *options)
+static kova_llvm_bridge_cgu *create(const kova_llvm_bridge_cgu_options *options)
 {
-    keel_llvm_bridge_cgu *cgu = NULL;
-    STATUS(keel_llvm_bridge_cgu_create(options, &cgu, &error), KEEL_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu *cgu = NULL;
+    STATUS(kova_llvm_bridge_cgu_create(options, &cgu, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(cgu != NULL);
     return cgu;
 }
 
-static keel_llvm_bridge_cgu_options native_options(void)
+static kova_llvm_bridge_cgu_options native_options(void)
 {
-    keel_llvm_bridge_cgu_options options = {{KEEL_LLVM_BRIDGE_NATIVE, NULL}, 0, 1, NULL};
+    kova_llvm_bridge_cgu_options options = {{KOVA_LLVM_BRIDGE_NATIVE, NULL}, 0, 1, NULL};
     return options;
 }
 
-static void load_plain(keel_llvm_bridge_cgu *cgu)
+static void load_plain(kova_llvm_bridge_cgu *cgu)
 {
     size_t length = sizeof(plain_ir) - 1;
     char *bytes = malloc(length);
     CHECK(bytes != NULL);
     memcpy(bytes, plain_ir, length);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, bytes, length, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, bytes, length, &error), KOVA_LLVM_BRIDGE_OK);
     free(bytes);
 }
 
@@ -123,53 +123,53 @@ static void test_coroutine_passes(void)
         "define i32 @main() !keel.frame.owner !0 { ret i32 0 }\n"
         "!0 = !{!\"frame.sl\"}\n";
     const char malformed_ir[] = "define i32 @broken() { ret i32 }\n";
-    keel_llvm_bridge_cgu_options options = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&options);
+    kova_llvm_bridge_cgu_options options = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&options);
 
-    STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, malformed_ir, sizeof(malformed_ir) - 1, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_run_coroutine_passes(cgu, &error),
+           KOVA_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, malformed_ir, sizeof(malformed_ir) - 1, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, valid_ir, sizeof(valid_ir) - 1, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, valid_ir, sizeof(valid_ir) - 1, &error),
+           KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KOVA_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu_destroy(cgu);
 }
 
-static void test_coff_o0_dead_code(const char *directory, keel_llvm_bridge_target target)
+static void test_coff_o0_dead_code(const char *directory, kova_llvm_bridge_target target)
 {
     const char ir[] = "declare void @unused_coff_dependency()\n"
                       "define internal void @dead() { call void @unused_coff_dependency()\n ret void }\n"
                       "define void @public_coff_entry() { ret void }\n";
-    const keel_llvm_bridge_cgu_options options = {target, 0, 1, NULL};
-    keel_llvm_bridge_cgu *cgu = create(&options);
+    const kova_llvm_bridge_cgu_options options = {target, 0, 1, NULL};
+    kova_llvm_bridge_cgu *cgu = create(&options);
     char inspected[4096], object[4096];
     make_path(inspected, sizeof(inspected), directory, "coff inspect.ll");
     make_path(object, sizeof(object), directory, "coff strip.o");
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, inspected, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, inspected, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(inspected, "@dead()", sizeof("@dead()") - 1));
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(!file_contains(object, "unused_coff_dependency", sizeof("unused_coff_dependency") - 1));
     CHECK(file_contains(object, "public_coff_entry", sizeof("public_coff_entry") - 1));
     CHECK(remove(inspected) == 0 && remove(object) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
 static void test_x86_target(void)
 {
-    const keel_llvm_bridge_cgu_options options = {
-        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"}, 0, 1, NULL
+    const kova_llvm_bridge_cgu_options options = {
+        {KOVA_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"}, 0, 1, NULL
     };
-    keel_llvm_bridge_cgu *cgu = create(&options);
-    keel_llvm_bridge_target_info info;
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu *cgu = create(&options);
+    kova_llvm_bridge_target_info info;
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(strcmp(info.triple, options.target.triple) == 0 && *info.data_layout);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 }
 #endif
 
@@ -177,26 +177,26 @@ static void test_fatal_emission(const char *directory)
 {
     const char ir[] = "declare void @llvm.x86.sse2.pause()\n"
                       "define void @f() { call void @llvm.x86.sse2.pause()\n ret void }\n";
-    keel_llvm_bridge_cgu_options options = {
-        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 0, NULL
+    kova_llvm_bridge_cgu_options options = {
+        {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 0, NULL
     };
-    keel_llvm_bridge_cgu *cgu = create(&options);
+    kova_llvm_bridge_cgu *cgu = create(&options);
     char object[4096];
     make_path(object, sizeof(object), directory, "failed emission.o");
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_EMIT_FAILED);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_EMIT_FAILED);
     CHECK(strstr(error.message, "llvm.x86.sse2.pause") != NULL);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
     (void)remove(object);
 }
 
 static void test_lifecycle(const char *directory, int has_wasm)
 {
-    keel_llvm_bridge_cgu_options options = native_options();
-    keel_llvm_bridge_target_info info = {"old triple", "old layout"};
-    keel_llvm_bridge_cgu *cgu = create(&options);
-    keel_llvm_bridge_cgu *out = cgu;
+    kova_llvm_bridge_cgu_options options = native_options();
+    kova_llvm_bridge_target_info info = {"old triple", "old layout"};
+    kova_llvm_bridge_cgu *cgu = create(&options);
+    kova_llvm_bridge_cgu *out = cgu;
     char missing[4096];
     const char bad_asm[] = "module asm \"invalid_bridge_instruction\"\n"
                            "define void @f() { ret void }";
@@ -210,109 +210,109 @@ static void test_lifecycle(const char *directory, int has_wasm)
     };
     size_t i;
 
-    STATUS(keel_llvm_bridge_cgu_create(NULL, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(NULL, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(out == NULL);
-    STATUS(keel_llvm_bridge_cgu_create(&options, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_get_target_info(NULL, &info, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(&options, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(NULL, &info, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(info.triple == NULL && info.data_layout == NULL);
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_load_ir(NULL, plain_ir, sizeof(plain_ir) - 1, &error),
-           KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_emit_object(NULL, "unused.o", NULL, &error),
-           KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, "unused.o", NULL, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_load_ir(NULL, plain_ir, sizeof(plain_ir) - 1, &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_emit_object(NULL, "unused.o", NULL, &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, "unused.o", NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, &error),
+           KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
     /* The handle was released. NULL can be passed repeatedly. */
     cgu = NULL;
-    keel_llvm_bridge_cgu_destroy(cgu);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     options.codegen_opt_level = 1;
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(out == NULL);
     options.codegen_opt_level = 3;
     options.position_independent = 2;
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     options.position_independent = 1;
     options.split_dwarf_name = "";
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     options.split_dwarf_name = NULL;
     options.target.kind = 0;
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    options.target.kind = KEEL_LLVM_BRIDGE_WASM64;
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    options.target.kind = KOVA_LLVM_BRIDGE_WASM64;
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     options.target.triple = "wasm32-unknown-unknown";
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
     if (!has_wasm) {
-        options.target.kind = KEEL_LLVM_BRIDGE_WASM32;
-        STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+        options.target.kind = KOVA_LLVM_BRIDGE_WASM32;
+        STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
     }
-    options.target.kind = KEEL_LLVM_BRIDGE_NATIVE;
+    options.target.kind = KOVA_LLVM_BRIDGE_NATIVE;
     options.target.triple = "aarch64-apple-darwin";
     options.split_dwarf_name = "unsupported.dwo";
-    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+    STATUS(kova_llvm_bridge_cgu_create(&options, &out, &error), KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
 
     options = native_options();
     for (i = 0; i < sizeof(invalid_ir) / sizeof(invalid_ir[0]); ++i) {
         cgu = create(&options);
-        STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
-        STATUS(keel_llvm_bridge_cgu_load_ir(cgu, invalid_ir[i], strlen(invalid_ir[i]), &error),
-               KEEL_LLVM_BRIDGE_INVALID_IR);
-        STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
+        STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_load_ir(cgu, invalid_ir[i], strlen(invalid_ir[i]), &error),
+               KOVA_LLVM_BRIDGE_INVALID_IR);
+        STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
         CHECK(info.triple == NULL && info.data_layout == NULL);
-        CHECK(keel_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, NULL) ==
-              KEEL_LLVM_BRIDGE_INVALID_STATE);
-        keel_llvm_bridge_cgu_destroy(cgu);
+        CHECK(kova_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, NULL) ==
+              KOVA_LLVM_BRIDGE_INVALID_STATE);
+        kova_llvm_bridge_cgu_destroy(cgu);
     }
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, embedded_nul, sizeof(embedded_nul) - 1, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, embedded_nul, sizeof(embedded_nul) - 1, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, NULL, 0, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, NULL, 0, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, plain_ir, sizeof(plain_ir) - 1, &error),
+           KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, "", 0, &error), KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
-
-    cgu = create(&options);
-    load_plain(cgu);
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, "", NULL, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, "unused.o", NULL, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, "", 0, &error), KOVA_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
     load_plain(cgu);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, "unused.o", "unused.dwo", &error),
-           KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, "", NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, "unused.o", NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
+
+    cgu = create(&options);
+    load_plain(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, "unused.o", "unused.dwo", &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
     load_plain(cgu);
     make_path(missing, sizeof(missing), directory, "absent directory/output.o");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, missing, NULL, &error), KEEL_LLVM_BRIDGE_IO_ERROR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, missing, NULL, &error), KOVA_LLVM_BRIDGE_IO_ERROR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, bad_asm, sizeof(bad_asm) - 1, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, bad_asm, sizeof(bad_asm) - 1, &error), KOVA_LLVM_BRIDGE_OK);
     make_path(missing, sizeof(missing), directory, "failed object.o");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, missing, NULL, &error), KEEL_LLVM_BRIDGE_EMIT_FAILED);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, missing, NULL, &error), KOVA_LLVM_BRIDGE_EMIT_FAILED);
+    kova_llvm_bridge_cgu_destroy(cgu);
     CHECK(remove(missing) == 0);
 
 #if defined(__linux__)
     cgu = create(&options);
     load_plain(cgu);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, "/dev/full", NULL, &error), KEEL_LLVM_BRIDGE_IO_ERROR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, "/dev/full", NULL, &error), KOVA_LLVM_BRIDGE_IO_ERROR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 #endif
 }
 
@@ -322,8 +322,8 @@ static void test_coff_def_only(const char *directory, const char *existing_image
     char definition[4096], definition_arg[sizeof(definition) + sizeof("/def:")];
     char output[4096], import_library[4096];
     const char *args[] = {definition_arg, object, "/noentry", "/noimplib", "/subsystem:console"};
-    keel_llvm_bridge_link_options link = {
-        {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_SHARED, output, args, 1
+    kova_llvm_bridge_link_options link = {
+        {KOVA_LLVM_BRIDGE_NATIVE, NULL}, KOVA_LLVM_BRIDGE_NATIVE_SHARED, output, args, 1
     };
     FILE *file;
     int length;
@@ -339,22 +339,22 @@ static void test_coff_def_only(const char *directory, const char *existing_image
 
     make_path(import_library, sizeof(import_library), directory, "import only.lib");
     CHECK(remove(import_library) == 0 || errno == ENOENT);
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
     CHECK(fopen(output, "rb") == NULL && errno == ENOENT);
     CHECK(fopen(import_library, "rb") == NULL && errno == ENOENT);
 
-    link.kind = KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE;
+    link.kind = KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE;
     link.output_path = existing_image;
     make_path(import_library, sizeof(import_library), directory, "native executable.lib");
     CHECK(remove(import_library) == 0 || errno == ENOENT);
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
     CHECK(file_contains(existing_image, "MZ", 2));
     CHECK(fopen(import_library, "rb") == NULL && errno == ENOENT);
 
-    link.kind = KEEL_LLVM_BRIDGE_NATIVE_SHARED;
+    link.kind = KOVA_LLVM_BRIDGE_NATIVE_SHARED;
     link.output_path = output;
     link.argument_count = sizeof(args) / sizeof(args[0]);
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "MZ", 2));
     CHECK(remove(output) == 0);
     CHECK(remove(definition) == 0);
@@ -363,37 +363,37 @@ static void test_coff_def_only(const char *directory, const char *existing_image
 
 static void test_native(const char *directory, const char *sdk)
 {
-    keel_llvm_bridge_cgu_options options = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&options);
-    keel_llvm_bridge_target_info info;
+    kova_llvm_bridge_cgu_options options = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&options);
+    kova_llvm_bridge_target_info info;
     char object[4096], output[4096], ir[2048], triple[256];
     const char *args[8];
-    keel_llvm_bridge_link_options link = {
-        {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE, output, args, 1
+    kova_llvm_bridge_link_options link = {
+        {KOVA_LLVM_BRIDGE_NATIVE, NULL}, KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE, output, args, 1
     };
     int length;
 
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(info.triple && *info.triple && info.data_layout && *info.data_layout);
     length = snprintf(triple, sizeof(triple), "%s", info.triple);
     CHECK(length > 0 && (size_t)length < sizeof(triple));
     length = snprintf(ir, sizeof(ir), "target triple = \"%s\"\ntarget datalayout = \"%s\"\n%s",
                       info.triple, info.data_layout, plain_ir);
     CHECK(length > 0 && (size_t)length < sizeof(ir));
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     options.target.triple = triple;
     options.codegen_opt_level = 2;
     cgu = create(&options);
     triple[0] = '\0';
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(*info.triple);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, (size_t)length, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, ir, (size_t)length, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(*info.triple && *info.data_layout);
     make_path(object, sizeof(object), directory, "native object.o");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     make_path(output, sizeof(output), directory, "native executable.exe");
     args[0] = object;
@@ -420,17 +420,17 @@ static void test_native(const char *directory, const char *sdk)
     args[2] = "main";
     args[3] = "-orphan-handling-backup";
     link.argument_count = 4;
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     args[3] = "-orphan-handling=error";
     /* ELF LLD requires two dashes for remarks options. One dash selects -o. */
     args[4] = "-opt-remarks-format";
     args[5] = "yaml";
     link.argument_count = 6;
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     args[4] = "--opt-remarks-format";
 #endif
     (void)sdk;
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_OK);
 #if defined(__APPLE__)
     CHECK(remove(stack_arg + 1) == 0);
     FILE *image = fopen(output, "rb");
@@ -471,7 +471,7 @@ static void test_native(const char *directory, const char *sdk)
     CHECK(remove(output) == 0);
 
     make_path(output, sizeof(output), directory, "native shared library");
-    link.kind = KEEL_LLVM_BRIDGE_NATIVE_SHARED;
+    link.kind = KOVA_LLVM_BRIDGE_NATIVE_SHARED;
 #if defined(__APPLE__)
     args[4] = "-install_name";
     args[5] = "@rpath/libbridge.dylib";
@@ -486,7 +486,7 @@ static void test_native(const char *directory, const char *sdk)
 #else
     link.argument_count = 1;
 #endif
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_OK);
 #if defined(__APPLE__)
     CHECK(file_contains(output, args[5], strlen(args[5]) + 1));
 #endif
@@ -497,7 +497,7 @@ static void test_native(const char *directory, const char *sdk)
 #else
     link.target.triple = "x86_64-pc-windows-msvc";
 #endif
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
     link.target.triple = NULL;
 #if defined(__APPLE__)
     args[0] = "-arch";
@@ -506,13 +506,13 @@ static void test_native(const char *directory, const char *sdk)
 #else
     args[0] = "-m";
 #endif
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     args[0] = "missing-native-bridge-input.o";
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
     CHECK(remove(object) == 0);
 }
 
-static void test_split_dwarf(const char *directory, keel_llvm_bridge_target target)
+static void test_split_dwarf(const char *directory, kova_llvm_bridge_target target)
 {
     const char split_ir[] =
         "define i32 @f() !dbg !4 { ret i32 0, !dbg !7 }\n"
@@ -529,19 +529,19 @@ static void test_split_dwarf(const char *directory, keel_llvm_bridge_target targ
         "!5 = !DISubroutineType(types: !6)\n"
         "!6 = !{null}\n"
         "!7 = !DILocation(line: 1, column: 1, scope: !4)\n";
-    keel_llvm_bridge_cgu_options options = native_options();
-    keel_llvm_bridge_cgu *cgu;
+    kova_llvm_bridge_cgu_options options = native_options();
+    kova_llvm_bridge_cgu *cgu;
     char name[] = "published.dwo";
     char object[4096], sidecar[4096];
     options.target = target;
     options.split_dwarf_name = name;
     cgu = create(&options);
     name[0] = '\0';
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
     make_path(object, sizeof(object), directory, "temporary split object.o");
     make_path(sidecar, sizeof(sidecar), directory, "temporary sidecar.dwo");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, sidecar, &error), KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, sidecar, &error), KOVA_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu_destroy(cgu);
     CHECK(file_contains(object, "published.dwo", sizeof("published.dwo")));
     CHECK(!file_contains(object, "temporary sidecar.dwo", sizeof("temporary sidecar.dwo")));
     CHECK(file_contains(sidecar, ".debug_info.dwo", sizeof(".debug_info.dwo") - 1));
@@ -549,73 +549,73 @@ static void test_split_dwarf(const char *directory, keel_llvm_bridge_target targ
 
     name[0] = 'p';
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, object, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, object, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, "", &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, "", &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_OK);
     make_path(sidecar, sizeof(sidecar), directory, "absent directory/sidecar.dwo");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, sidecar, &error), KEEL_LLVM_BRIDGE_IO_ERROR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, sidecar, &error), KOVA_LLVM_BRIDGE_IO_ERROR);
+    kova_llvm_bridge_cgu_destroy(cgu);
     CHECK(remove(object) == 0);
 
     options.split_dwarf_name = "different.dwo";
     cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_load_ir(cgu, split_ir, sizeof(split_ir) - 1, &error), KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 }
 
 static void test_fatal_link(const char *directory, const char *wasm64_bitcode);
 
-static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target,
+static void test_wasm(const char *directory, kova_llvm_bridge_target_kind target,
                       const char *wasm64_bitcode)
 {
     char triple[32], object[4096], output[4096], response_arg[4097] = "@";
     const char *response_args[] = {response_arg};
     const char *args[] = {"--export=main", object};
-    keel_llvm_bridge_cgu_options options = {{target, triple}, 3, 1, NULL};
-    keel_llvm_bridge_link_options link = {
-        {target, triple}, KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
+    kova_llvm_bridge_cgu_options options = {{target, triple}, 3, 1, NULL};
+    kova_llvm_bridge_link_options link = {
+        {target, triple}, KOVA_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
-    keel_llvm_bridge_target_info info;
-    keel_llvm_bridge_cgu *cgu;
+    kova_llvm_bridge_target_info info;
+    kova_llvm_bridge_cgu *cgu;
     FILE *response;
-    const char *name = target == KEEL_LLVM_BRIDGE_WASM32 ? "wasm32" : "wasm64";
+    const char *name = target == KOVA_LLVM_BRIDGE_WASM32 ? "wasm32" : "wasm64";
     CHECK(snprintf(triple, sizeof(triple), "%s-unknown-unknown", name) > 0);
     cgu = create(&options);
     triple[0] = '\0';
-    STATUS(keel_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_get_target_info(cgu, &info, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(strncmp(info.triple, name, strlen(name)) == 0);
     CHECK(*info.data_layout);
     load_plain(cgu);
     make_path(object, sizeof(object), directory, "wasm input.o");
     make_path(output, sizeof(output), directory, "wasm linked.wasm");
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(strncmp(info.triple, name, strlen(name)) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     triple[0] = 'w';
     for (uint32_t level = 4; level <= 5; ++level) {
         options.codegen_opt_level = level;
         cgu = create(&options);
         load_plain(cgu);
-        STATUS(keel_llvm_bridge_cgu_optimize(cgu, 6, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-        STATUS(keel_llvm_bridge_cgu_optimize(cgu, level, &error), KEEL_LLVM_BRIDGE_OK);
-        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, output, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_optimize(cgu, 6, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(kova_llvm_bridge_cgu_optimize(cgu, level, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, output, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(output, "optsize", 7));
         CHECK(file_contains(output, "minsize", 7) == (level == 5));
         CHECK(remove(output) == 0);
-        keel_llvm_bridge_cgu_destroy(cgu);
+        kova_llvm_bridge_cgu_destroy(cgu);
     }
     options.codegen_opt_level = 3;
 
@@ -627,7 +627,7 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     link.arguments = response_args;
     link.argument_count = 1;
     test_fatal_link(directory, wasm64_bitcode);
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "\0asm", 4));
     CHECK(file_contains(output, "main", 4));
     CHECK(!file_contains(output, "dylink.0", 8));
@@ -637,21 +637,21 @@ static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target
     CHECK(response != NULL);
     CHECK(fputs("--output=wrong.wasm\n", response) >= 0);
     CHECK(fclose(response) == 0);
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(remove(response_arg + 1) == 0);
 
     link.arguments = args;
     link.argument_count = 2;
-    link.kind = KEEL_LLVM_BRIDGE_WASM_LAYERED;
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    link.kind = KOVA_LLVM_BRIDGE_WASM_LAYERED;
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "dylink.0", 8));
     CHECK(remove(output) == 0);
 
-    link.target.triple = target == KEEL_LLVM_BRIDGE_WASM32 ? "wasm64-unknown-unknown"
+    link.target.triple = target == KOVA_LLVM_BRIDGE_WASM32 ? "wasm64-unknown-unknown"
                                                         : "wasm32-unknown-unknown";
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
-    link.target.kind = target == KEEL_LLVM_BRIDGE_WASM32 ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+    link.target.kind = target == KOVA_LLVM_BRIDGE_WASM32 ? KOVA_LLVM_BRIDGE_WASM64 : KOVA_LLVM_BRIDGE_WASM32;
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
     CHECK(remove(object) == 0);
 }
 
@@ -659,12 +659,12 @@ static void test_fatal_link(const char *directory, const char *wasm64_bitcode)
 {
     char output[4096];
     const char *args[] = {"--export=main", wasm64_bitcode};
-    const keel_llvm_bridge_link_options link = {
-        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
-        KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
+    const kova_llvm_bridge_link_options link = {
+        {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
+        KOVA_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
     make_path(output, sizeof(output), directory, "failed link.wasm");
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_LINK_FAILED);
     CHECK(strstr(error.message, "wasm64") != NULL);
     (void)remove(output);
 }
@@ -684,39 +684,39 @@ static void test_link_validation(void)
     };
     char long_argument[1024];
     const char *args[] = {"absent.o", NULL};
-    keel_llvm_bridge_link_options link = {
-        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
-        KEEL_LLVM_BRIDGE_WASM_STANDALONE, "unused.wasm", args, 0
+    kova_llvm_bridge_link_options link = {
+        {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
+        KOVA_LLVM_BRIDGE_WASM_STANDALONE, "unused.wasm", args, 0
     };
     size_t i;
 
-    STATUS(keel_llvm_bridge_link_native(NULL, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_native(NULL, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     link.argument_count = 2;
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
+    STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     for (i = 0; i < sizeof(forbidden) / sizeof(forbidden[0]); ++i) {
         args[1] = forbidden[i];
-        STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     }
     memset(long_argument, 'x', sizeof(long_argument));
     long_argument[0] = '@';
     long_argument[sizeof(long_argument) - 1] = '\0';
     args[1] = long_argument;
-    CHECK(keel_llvm_bridge_link_wasm(&link, &error) == KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    CHECK(kova_llvm_bridge_link_wasm(&link, &error) == KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     CHECK(error.message[sizeof(error.message) - 1] == '\0');
 
     for (i = 0; i < sizeof(plugin_output_modes) / sizeof(plugin_output_modes[0]); ++i) {
         args[1] = plugin_output_modes[i];
-        STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     }
 #if !defined(__APPLE__) && !defined(_WIN32)
-    link.target.kind = KEEL_LLVM_BRIDGE_NATIVE;
+    link.target.kind = KOVA_LLVM_BRIDGE_NATIVE;
     link.target.triple = NULL;
-    link.kind = KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE;
+    link.kind = KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE;
     for (i = 0; i < sizeof(plugin_output_modes) / sizeof(plugin_output_modes[0]); ++i) {
         args[1] = plugin_output_modes[i];
-        STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+        STATUS(kova_llvm_bridge_link_native(&link, &error), KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     }
 #endif
 }
@@ -730,9 +730,9 @@ struct small_stack_job {
 static void *small_stack_o3_worker(void *arg)
 {
     struct small_stack_job *job = (struct small_stack_job *)arg;
-    keel_llvm_bridge_cgu_options opts = native_options();
-    keel_llvm_bridge_error local_err;
-    keel_llvm_bridge_cgu *cgu = NULL;
+    kova_llvm_bridge_cgu_options opts = native_options();
+    kova_llvm_bridge_error local_err;
+    kova_llvm_bridge_cgu *cgu = NULL;
     char object[4096];
     size_t cap = 65536, pos = 0;
     char *ir = (char *)malloc(cap);
@@ -756,12 +756,12 @@ static void *small_stack_o3_worker(void *arg)
     pos += (size_t)n;
 
     opts.codegen_opt_level = 3;
-    CHECK(keel_llvm_bridge_cgu_create(&opts, &cgu, &local_err) == KEEL_LLVM_BRIDGE_OK);
-    CHECK(keel_llvm_bridge_cgu_load_ir(cgu, ir, pos, &local_err) == KEEL_LLVM_BRIDGE_OK);
-    CHECK(keel_llvm_bridge_cgu_optimize(cgu, 3, &local_err) == KEEL_LLVM_BRIDGE_OK);
+    CHECK(kova_llvm_bridge_cgu_create(&opts, &cgu, &local_err) == KOVA_LLVM_BRIDGE_OK);
+    CHECK(kova_llvm_bridge_cgu_load_ir(cgu, ir, pos, &local_err) == KOVA_LLVM_BRIDGE_OK);
+    CHECK(kova_llvm_bridge_cgu_optimize(cgu, 3, &local_err) == KOVA_LLVM_BRIDGE_OK);
     make_path(object, sizeof(object), job->directory, "small stack o3.o");
-    CHECK(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &local_err) == KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    CHECK(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &local_err) == KOVA_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu_destroy(cgu);
     CHECK(remove(object) == 0);
     free(ir);
     job->ok = 1;
@@ -806,24 +806,24 @@ static void test_foreign_targets_and_layout_queries(void)
     size_t i;
 
     for (i = 0; i < sizeof(foreign_triples) / sizeof(foreign_triples[0]); ++i) {
-        const keel_llvm_bridge_cgu_options options = {
-            {KEEL_LLVM_BRIDGE_NATIVE, foreign_triples[i]}, 0, 1, NULL
+        const kova_llvm_bridge_cgu_options options = {
+            {KOVA_LLVM_BRIDGE_NATIVE, foreign_triples[i]}, 0, 1, NULL
         };
-        keel_llvm_bridge_cgu *cgu = NULL;
-        STATUS(keel_llvm_bridge_cgu_create(&options, &cgu, &error),
-               KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+        kova_llvm_bridge_cgu *cgu = NULL;
+        STATUS(kova_llvm_bridge_cgu_create(&options, &cgu, &error),
+               KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET);
         CHECK(cgu == NULL);
     }
 
     for (i = 0; i < sizeof(layout_triples) / sizeof(layout_triples[0]); ++i) {
         char canonical[256], offsets[128];
         uint64_t size, align;
-        CHECK(keel_llvm_bridge_canonical_layout_target(
-                  layout_triples[i], canonical, sizeof(canonical)) == KEEL_LLVM_BRIDGE_OK);
+        CHECK(kova_llvm_bridge_canonical_layout_target(
+                  layout_triples[i], canonical, sizeof(canonical)) == KOVA_LLVM_BRIDGE_OK);
         CHECK(strstr(canonical, " 8 little") != NULL);
-        STATUS(keel_llvm_bridge_layout_query(
+        STATUS(kova_llvm_bridge_layout_query(
                    layout_triples[i], "%Pair = type { i8, [15 x i8], i64 }", "%Pair",
-                   &size, &align, offsets, sizeof(offsets), &error), KEEL_LLVM_BRIDGE_OK);
+                   &size, &align, offsets, sizeof(offsets), &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(size == 24 && align == 8 && strcmp(offsets, "[0,1,16]") == 0);
     }
 }
@@ -831,25 +831,25 @@ static void test_foreign_targets_and_layout_queries(void)
 #ifndef _WIN32
 static void test_worker_self_exec(const char *directory)
 {
-    const keel_llvm_bridge_cgu_options options = {
-        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
+    const kova_llvm_bridge_cgu_options options = {
+        {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
     };
     char object[4096], output[4096];
     const char *args[] = {"--export=main", object};
-    const keel_llvm_bridge_link_options link = {
-        options.target, KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
+    const kova_llvm_bridge_link_options link = {
+        options.target, KOVA_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
-    keel_llvm_bridge_cgu *cgu;
+    kova_llvm_bridge_cgu *cgu;
 
     make_path(object, sizeof(object), directory, "worker self-exec.o");
     make_path(output, sizeof(output), directory, "worker self-exec.wasm");
     CHECK(setenv("KOVA_LLVM_BRIDGE_WORKER_EXE", "/dev/null", 1) == 0);
     cgu = create(&options);
     load_plain(cgu);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error),
-           KEEL_LLVM_BRIDGE_INTERNAL_ERROR);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error),
+           KOVA_LLVM_BRIDGE_INTERNAL_ERROR);
     CHECK(strstr(error.message, "cannot start LLVM bridge worker") != NULL);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     CHECK(unsetenv("KOVA_LLVM_BRIDGE_WORKER_EXE") == 0);
 
 #if defined(__linux__)
@@ -862,9 +862,9 @@ static void test_worker_self_exec(const char *directory)
 #endif
     cgu = create(&options);
     load_plain(cgu);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
-    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KOVA_LLVM_BRIDGE_OK);
+    kova_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_link_wasm(&link, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "\0asm", 4) && file_contains(output, "main", 4));
     CHECK(remove(object) == 0 && remove(output) == 0);
 }
@@ -1220,12 +1220,12 @@ static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_
 
 static void pir_compile_and_verify(const char *directory, const char *tag,
                                    const uint8_t *blob, size_t blob_size,
-                                   const keel_llvm_bridge_pir_options *pir_opts,
+                                   const kova_llvm_bridge_pir_options *pir_opts,
                                    uint32_t opt_level, uint32_t sanitizer,
                                    int run_coro_pass, const char *must_contain_ir)
 {
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096], obj_path[4096];
     char ir_name[128], obj_name[128];
     snprintf(ir_name, sizeof(ir_name), "pir_%s.ll", tag);
@@ -1233,21 +1233,21 @@ static void pir_compile_and_verify(const char *directory, const char *tag,
     make_path(ir_path, sizeof(ir_path), directory, ir_name);
     make_path(obj_path, sizeof(obj_path), directory, obj_name);
 
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, pir_opts, &error),
-           KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, pir_opts, &error),
+           KOVA_LLVM_BRIDGE_OK);
     if (must_contain_ir) {
-        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(ir_path, must_contain_ir, strlen(must_contain_ir)));
         CHECK(remove(ir_path) == 0);
     }
     if (run_coro_pass) {
-        STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KOVA_LLVM_BRIDGE_OK);
     }
-    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, &error),
+           KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(remove(obj_path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 }
 
 static void test_pir_unit_aggregate(const char *directory)
@@ -1268,9 +1268,9 @@ static void test_pir_unit_aggregate(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit.pir"};
+    kova_llvm_bridge_pir_options opts = {0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit.pir"};
     pir_compile_and_verify(directory, "unit", blob, sz, &opts, 0,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "ret void");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "ret void");
     free(blob);
 }
 
@@ -1301,13 +1301,13 @@ static void test_pir_unit_aggregate_void_call(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit_call.pir"};
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    kova_llvm_bridge_pir_options opts = {0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "unit_call.pir"};
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char path[4096];
     make_path(path, sizeof(path), directory, "pir_unit_call.ll");
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, path, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, path, &error), KOVA_LLVM_BRIDGE_OK);
     FILE *ir = fopen(path, "r");
     CHECK(ir != NULL);
     char line[4096];
@@ -1319,7 +1319,7 @@ static void test_pir_unit_aggregate_void_call(const char *directory)
     fclose(ir);
     CHECK(calls == 1);
     CHECK(remove(path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     free(blob);
 }
 
@@ -1405,11 +1405,11 @@ static void test_pir_arith_ctrl_main(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, fn_main, &sz);
-    keel_llvm_bridge_pir_options opts = {
-        2, KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "arith.pir"
+    kova_llvm_bridge_pir_options opts = {
+        2, KOVA_LLVM_BRIDGE_PIR_FLAG_ENTRY, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "arith.pir"
     };
     pir_compile_and_verify(directory, "arith_main", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_rt_domain_boot");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_rt_domain_boot");
     free(blob);
 }
 
@@ -1486,11 +1486,11 @@ static void test_pir_structs_sret_closures(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {
-        2, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "agg.pir"
+    kova_llvm_bridge_pir_options opts = {
+        2, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "agg.pir"
     };
     pir_compile_and_verify(directory, "structs_closures", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "sret(%struct.BigStruct)");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "sret(%struct.BigStruct)");
     free(blob);
 }
 
@@ -1517,9 +1517,9 @@ static void test_pir_seed_tuple_order(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "seed_tuple.pir"};
+    kova_llvm_bridge_pir_options opts = {0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "seed_tuple.pir"};
     pir_compile_and_verify(directory, "seed_tuple", blob, sz, &opts, 0,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "type { i32, %keel.text }");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "type { i32, %keel.text }");
     free(blob);
 }
 
@@ -1555,9 +1555,9 @@ static void test_pir_transparent_markers(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "transparent.pir"};
+    kova_llvm_bridge_pir_options opts = {0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "transparent.pir"};
     pir_compile_and_verify(directory, "transparent", blob, sz, &opts, 0,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "%struct.WrapF32 = type { float }");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "%struct.WrapF32 = type { float }");
     free(blob);
 }
 
@@ -1673,12 +1673,12 @@ static void test_pir_poly_tls_atomics(const char *directory)
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, (1u << 1) /*HAS_TLS*/, pkg, TB_NONE, &sz);
-    keel_llvm_bridge_pir_options opts = {
-        0, KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES, KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+    kova_llvm_bridge_pir_options opts = {
+        0, KOVA_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES, KOVA_LLVM_BRIDGE_SANITIZER_NONE,
         0, NULL, "poly_tls.pir"
     };
     pir_compile_and_verify(directory, "poly_tls_atomics", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_vthunk_vt_counter_greeter");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_vthunk_vt_counter_greeter");
     free(blob);
 }
 
@@ -1697,32 +1697,32 @@ typedef struct {
 static void *pir_shard_worker(void *raw)
 {
     pir_thread_arg *arg = (pir_thread_arg *)raw;
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_cgu *cgu = NULL;
-    keel_llvm_bridge_error local_err;
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_cgu *cgu = NULL;
+    kova_llvm_bridge_error local_err;
     memset(&local_err, 0, sizeof(local_err));
-    if (keel_llvm_bridge_cgu_create(&cgu_opts, &cgu, &local_err) != KEEL_LLVM_BRIDGE_OK) {
+    if (kova_llvm_bridge_cgu_create(&cgu_opts, &cgu, &local_err) != KOVA_LLVM_BRIDGE_OK) {
         return NULL;
     }
-    keel_llvm_bridge_pir_options pir_opts = {
-        2, arg->flags, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, &arg->fn_id, "shard.pir"
+    kova_llvm_bridge_pir_options pir_opts = {
+        2, arg->flags, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &arg->fn_id, "shard.pir"
     };
-    if (keel_llvm_bridge_cgu_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KEEL_LLVM_BRIDGE_OK) {
-        keel_llvm_bridge_cgu_destroy(cgu);
+    if (kova_llvm_bridge_cgu_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KOVA_LLVM_BRIDGE_OK) {
+        kova_llvm_bridge_cgu_destroy(cgu);
         return NULL;
     }
-    if (keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_NONE, &local_err) != KEEL_LLVM_BRIDGE_OK) {
-        keel_llvm_bridge_cgu_destroy(cgu);
+    if (kova_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KOVA_LLVM_BRIDGE_SANITIZER_NONE, &local_err) != KOVA_LLVM_BRIDGE_OK) {
+        kova_llvm_bridge_cgu_destroy(cgu);
         return NULL;
     }
     char obj[4096], name[64];
     snprintf(name, sizeof(name), "pir_shard_t%d.o", arg->idx);
     make_path(obj, sizeof(obj), arg->directory, name);
-    if (keel_llvm_bridge_cgu_emit_object(cgu, obj, NULL, &local_err) == KEEL_LLVM_BRIDGE_OK) {
+    if (kova_llvm_bridge_cgu_emit_object(cgu, obj, NULL, &local_err) == KOVA_LLVM_BRIDGE_OK) {
         (void)remove(obj);
         arg->ok = 1;
     }
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     return NULL;
 }
 #endif
@@ -1764,22 +1764,22 @@ static void test_pir_sharding_and_threads(const char *directory)
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
 
     /* Verify Shard 1 defines fn_b and only declares fn_a */
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     uint32_t shard1[1] = {f1};
-    keel_llvm_bridge_pir_options pir_opts = {
-        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, shard1, "shard1.pir"
+    kova_llvm_bridge_pir_options pir_opts = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, shard1, "shard1.pir"
     };
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "declare noundef i64 @keel_fn_fn_a(i64 noundef)",
                         strlen("declare noundef i64 @keel_fn_fn_a(i64 noundef)")));
     CHECK(file_contains(ir_path, "define hidden noundef i64 @keel_fn_fn_b(i64 noundef",
                         strlen("define hidden noundef i64 @keel_fn_fn_b(i64 noundef")));
     CHECK(remove(ir_path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
 #ifndef _WIN32
     /* Concurrent 4-thread smoke test sharing one immutable CBPIR blob */
@@ -1792,7 +1792,7 @@ static void test_pir_sharding_and_threads(const char *directory)
         args[i].blob = blob;
         args[i].size = sz;
         args[i].fn_id = (i % 2 == 0) ? f0 : f1;
-        args[i].flags = (i == 0) ? KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES : 0u;
+        args[i].flags = (i == 0) ? KOVA_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES : 0u;
         args[i].directory = directory;
         args[i].idx = i;
         args[i].ok = 0;
@@ -1868,32 +1868,32 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     uint8_t *blob = cb_serialize(&b, (1u << 2) /*HAS_CORO*/, pkg, TB_NONE, &sz);
 
     /* 5a: DWARF v5 LineTablesOnly + CoroSplit + O2 */
-    keel_llvm_bridge_pir_options opts = {
-        2, KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES, KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+    kova_llvm_bridge_pir_options opts = {
+        2, KOVA_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES, KOVA_LLVM_BRIDGE_SANITIZER_NONE,
         0, NULL, "async_dwarf.pir"
     };
     pir_compile_and_verify(directory, "dwarf_coro_o2", blob, sz, &opts, 2,
-                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "keel_coro_yield");
+                           KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, "keel_coro_yield");
 
     /* 5b: DWARF v5 metadata inspection + ASan + CoroSplit */
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_dwarf_asan.ll");
     make_path(obj_path, sizeof(obj_path), directory, "pir_dwarf_asan.o");
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
     CHECK(file_contains(ir_path, "keel_fn_async_worker", strlen("keel_fn_async_worker")));
     CHECK(file_contains(ir_path, "keel_coro_yield", strlen("keel_coro_yield")));
     CHECK(file_contains(ir_path, "keel_cancel_shield_enter", strlen("keel_cancel_shield_enter")));
     CHECK(remove(ir_path) == 0);
-    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS, &error),
+           KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(remove(obj_path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     free(blob);
 }
 
@@ -1922,37 +1922,37 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 
     size_t blob_size = 0;
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &blob_size);
-    const keel_llvm_bridge_cgu_options cgu_opts = {
+    const kova_llvm_bridge_cgu_options cgu_opts = {
 #if defined(__aarch64__) || defined(_M_ARM64)
-        {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"}, 0, 1, NULL
+        {KOVA_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"}, 0, 1, NULL
 #else
-        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 0, 1, NULL
+        {KOVA_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"}, 0, 1, NULL
 #endif
     };
     const uint32_t shard_ids[] = {helper, exported};
     const uint32_t modes[] = {
         0,
-        KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY | KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT,
+        KOVA_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY | KOVA_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT,
     };
 
     for (size_t mode = 0; mode < sizeof(modes) / sizeof(modes[0]); ++mode) {
-        keel_llvm_bridge_cgu *cgu = NULL;
-        keel_llvm_bridge_status create_status =
-            keel_llvm_bridge_cgu_create(&cgu_opts, &cgu, &error);
-        if (create_status == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET) {
+        kova_llvm_bridge_cgu *cgu = NULL;
+        kova_llvm_bridge_status create_status =
+            kova_llvm_bridge_cgu_create(&cgu_opts, &cgu, &error);
+        if (create_status == KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET) {
             free(blob);
             return;
         }
-        check_status(create_status, KEEL_LLVM_BRIDGE_OK, __LINE__);
-        keel_llvm_bridge_pir_options pir_opts = {
-            0, modes[mode], KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+        check_status(create_status, KOVA_LLVM_BRIDGE_OK, __LINE__);
+        kova_llvm_bridge_pir_options pir_opts = {
+            0, modes[mode], KOVA_LLVM_BRIDGE_SANITIZER_NONE,
             mode == 0 ? 2u : 0u, mode == 0 ? shard_ids : NULL, "coff_comdat.pir"
         };
         char ir_path[4096];
         snprintf(ir_path, sizeof(ir_path), "%s/pir_coff_comdat_%zu.ll", directory, mode);
-        STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
-               KEEL_LLVM_BRIDGE_OK);
-        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
+               KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(ir_path, "$keel_fn_coff_helper = comdat any",
                             strlen("$keel_fn_coff_helper = comdat any")));
         CHECK(file_contains(ir_path, "define weak_odr hidden void @keel_fn_coff_helper",
@@ -1962,7 +1962,7 @@ static void test_pir_coff_comdat_linkage(const char *directory)
         CHECK(file_contains(ir_path, "define weak_odr void @keel_coff_exported",
                             strlen("define weak_odr void @keel_coff_exported")));
         CHECK(remove(ir_path) == 0);
-        keel_llvm_bridge_cgu_destroy(cgu);
+        kova_llvm_bridge_cgu_destroy(cgu);
     }
     free(blob);
 }
@@ -1970,27 +1970,27 @@ static void test_pir_coff_comdat_linkage(const char *directory)
 /* Test 6: Malformed/truncated/invalid CBPIR blob fail-closed rejection */
 static void test_pir_malformed_rejection(void)
 {
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_pir_options pir_opts = {
-        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "bad.pir"
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_pir_options pir_opts = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "bad.pir"
     };
     uint8_t small_buf[16];
     memset(small_buf, 0, sizeof(small_buf));
 
     /* NULL blob / zero size / NULL options -> INVALID_ARGUMENT */
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, NULL, 400, &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, NULL, 400, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_ARGUMENT);
     /* State transitioned to Finished after failed lower_pir -> INVALID_STATE */
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_STATE);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Truncated blob -> INVALID_IR */
     cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Build a valid minimal blob and corrupt it in several ways */
     cbpir_builder b;
@@ -2005,38 +2005,38 @@ static void test_pir_malformed_rejection(void)
     memcpy(bad, valid, sz);
     bad[0] ^= 0xFFu;
     cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
     CHECK(strstr(error.message, "magic") != NULL);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Bad version */
     memcpy(bad, valid, sz);
     bad[4] = 99;
     cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
     CHECK(strstr(error.message, "version") != NULL);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Unaligned pointer */
     uint8_t *unaligned = malloc(sz + 8);
     CHECK(unaligned != NULL);
     memcpy(unaligned + 1, valid, sz);
     cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, unaligned + 1, sz, &pir_opts, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, unaligned + 1, sz, &pir_opts, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Out-of-bounds shard_fn_id */
     uint32_t oob_id = 9999u;
-    keel_llvm_bridge_pir_options bad_shard = {
-        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, &oob_id, "oob.pir"
+    kova_llvm_bridge_pir_options bad_shard = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 1, &oob_id, "oob.pir"
     };
     cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &bad_shard, &error),
-           KEEL_LLVM_BRIDGE_INVALID_IR);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &bad_shard, &error),
+           KOVA_LLVM_BRIDGE_INVALID_IR);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     free(unaligned);
     free(bad);
@@ -2113,7 +2113,7 @@ static void pir_init_const_fixture(pir_const_fixture *f, int empty_strtab)
 
 static void pir_check_const_case(const pir_const_fixture *f, uint32_t tid,
                                  uint64_t bits_or_off, uint32_t len_or_hi,
-                                 keel_llvm_bridge_status expected_status,
+                                 kova_llvm_bridge_status expected_status,
                                  const char *directory, const char *tag,
                                  const char *must_contain_ir,
                                  const char *must_contain_err)
@@ -2127,24 +2127,24 @@ static void pir_check_const_case(const pir_const_fixture *f, uint32_t tid,
 
     size_t sz = 0;
     uint8_t *blob = cb_serialize(&b, 0, f->pkg_sym, TB_NONE, &sz);
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_pir_options pir_opts = {
-        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "const_bounds.pir"
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_pir_options pir_opts = {
+        0, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "const_bounds.pir"
     };
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error),
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error),
            expected_status);
-    if (expected_status == KEEL_LLVM_BRIDGE_OK && must_contain_ir != NULL) {
+    if (expected_status == KOVA_LLVM_BRIDGE_OK && must_contain_ir != NULL) {
         char ir_path[4096], ir_name[128];
         snprintf(ir_name, sizeof(ir_name), "pir_const_%s.ll", tag);
         make_path(ir_path, sizeof(ir_path), directory, ir_name);
-        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(file_contains(ir_path, must_contain_ir, strlen(must_contain_ir)));
         CHECK(remove(ir_path) == 0);
-    } else if (expected_status != KEEL_LLVM_BRIDGE_OK && must_contain_err != NULL) {
+    } else if (expected_status != KOVA_LLVM_BRIDGE_OK && must_contain_err != NULL) {
         CHECK(strstr(error.message, must_contain_err) != NULL);
     }
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
     free(blob);
 }
 
@@ -2158,65 +2158,65 @@ static void test_pir_const_strtab_bounds(const char *directory)
     const uint32_t slen = norm.b.strtab_len;
 
     /* Valid empty strtab + empty text/bytes constants */
-    pir_check_const_case(&empty, empty.t_str, 0, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&empty, empty.t_str, 0, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "empty_str", NULL, NULL);
-    pir_check_const_case(&empty, empty.t_bytes, 0, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&empty, empty.t_bytes, 0, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "empty_bytes", NULL, NULL);
 
     /* Valid empty string at exact end of non-empty strtab */
-    pir_check_const_case(&norm, norm.t_str, slen, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_str, slen, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "end_empty", NULL, NULL);
 
     /* Valid ordinary text and bytes reaching exact end of strtab (no trailing NUL) */
-    pir_check_const_case(&norm, norm.t_str, norm.tail_off, 4, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_str, norm.tail_off, 4, KOVA_LLVM_BRIDGE_OK,
                          directory, "tail_str", "c\"tail\\00\"", NULL);
-    pir_check_const_case(&norm, norm.t_bytes, norm.tail_off, 4, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_bytes, norm.tail_off, 4, KOVA_LLVM_BRIDGE_OK,
                          directory, "tail_bytes", "c\"tail\\00\"", NULL);
 
     /* Valid NUL-terminated u8 / mut u8 pointer string constants */
-    pir_check_const_case(&norm, norm.t_ptr_u8, norm.cstr_off, 4, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.cstr_off, 4, KOVA_LLVM_BRIDGE_OK,
                          directory, "cstr_u8", "c\"cstr\\00\"", NULL);
-    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, 4, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, 4, KOVA_LLVM_BRIDGE_OK,
                          directory, "cstr_mut_u8", "c\"cstr\\00\"", NULL);
 
     /* Valid integer, null pointer, and numeric pointer constants */
-    pir_check_const_case(&norm, norm.t_i64, 42, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_i64, 42, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "int42", "ret i64 42", NULL);
-    pir_check_const_case(&norm, norm.t_ptr_u8, 0, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_ptr_u8, 0, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "null_ptr", "ret ptr null", NULL);
-    pir_check_const_case(&norm, norm.t_ptr_u8, 0x1000u, 0, KEEL_LLVM_BRIDGE_OK,
+    pir_check_const_case(&norm, norm.t_ptr_u8, 0x1000u, 0, KOVA_LLVM_BRIDGE_OK,
                          directory, "num_ptr", "inttoptr", NULL);
 
     /* Reject text/bytes out-of-bounds offset, wraparound offset, and out-of-bounds length */
-    pir_check_const_case(&norm, norm.t_str, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_str, UINT64_MAX - 1u, 4, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_str, (uint64_t)slen + 1u, 0, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_str, (uint64_t)slen + 1u, 0, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_str, (uint64_t)(slen - 2u), 3, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_str, (uint64_t)(slen - 2u), 3, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_str, 1, UINT32_MAX, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_str, 1, UINT32_MAX, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_bytes, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_bytes, UINT64_MAX - 1u, 4, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_bytes, slen, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_bytes, slen, 1, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
 
     /* Reject empty strtab with non-empty or non-zero offset constants */
-    pir_check_const_case(&empty, empty.t_str, 0, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&empty, empty.t_str, 0, 1, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&empty, empty.t_bytes, 1, 0, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&empty, empty.t_bytes, 1, 0, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&empty, empty.t_ptr_u8, 0, 1, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&empty, empty.t_ptr_u8, 0, 1, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
 
     /* Reject u8 / mut u8 pointer strings with wraparound, OOB, missing NUL room, or non-NUL */
-    pir_check_const_case(&norm, norm.t_ptr_u8, UINT64_MAX - 1u, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_ptr_u8, UINT64_MAX - 1u, 4, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 4, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 4, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 2, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_ptr_u8, norm.tail_off, 2, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
-    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, UINT32_MAX, KEEL_LLVM_BRIDGE_INVALID_IR,
+    pir_check_const_case(&norm, norm.t_ptr_mut_u8, norm.cstr_off, UINT32_MAX, KOVA_LLVM_BRIDGE_INVALID_IR,
                          directory, NULL, NULL, "strtab");
 }
 
@@ -2296,15 +2296,15 @@ static void test_pir_opt_attributes(const char *directory)
     uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
 
     /* Inspect unoptimized lowered IR for exact optimization attributes */
-    keel_llvm_bridge_cgu_options cgu_opts = native_options();
-    keel_llvm_bridge_pir_options pir_opts = {
-        2, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "opt_attrs.pir"
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_pir_options pir_opts = {
+        2, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "opt_attrs.pir"
     };
-    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
     char ir_path[4096], obj_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_opt_attrs.ll");
-    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "declare noalias ptr @keel_alloc_slab(i64 noundef)",
                         strlen("declare noalias ptr @keel_alloc_slab(i64 noundef)")));
     CHECK(file_contains(ir_path, "declare noalias ptr @keel_arena_alloc(ptr, i64 noundef)",
@@ -2318,57 +2318,57 @@ static void test_pir_opt_attributes(const char *directory)
     CHECK(file_contains(ir_path, "define noundef i64 @keel_fn_use_attrs(i64 noundef",
                         strlen("define noundef i64 @keel_fn_use_attrs(i64 noundef")));
     CHECK(remove(ir_path) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
+    kova_llvm_bridge_cgu_destroy(cgu);
 
     /* Verify O2, ASan, and TSan all optimize & emit object cleanly */
     const uint32_t sans[3] = {
-        KEEL_LLVM_BRIDGE_SANITIZER_NONE,
-        KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS,
-        KEEL_LLVM_BRIDGE_SANITIZER_THREAD
+        KOVA_LLVM_BRIDGE_SANITIZER_NONE,
+        KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS,
+        KOVA_LLVM_BRIDGE_SANITIZER_THREAD
     };
     for (int s = 0; s < 3; ++s) {
         cgu = create(&cgu_opts);
-        STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
-        STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, sans[s], &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_optimize_sanitized(cgu, 2, sans[s], &error), KOVA_LLVM_BRIDGE_OK);
         snprintf(obj_path, sizeof(obj_path), "%s/pir_opt_attrs_s%d.o", directory, s);
-        STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(kova_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KOVA_LLVM_BRIDGE_OK);
         CHECK(remove(obj_path) == 0);
-        keel_llvm_bridge_cgu_destroy(cgu);
+        kova_llvm_bridge_cgu_destroy(cgu);
     }
     free(blob);
 }
 
 int main(int argc, char **argv)
 {
-    const keel_llvm_bridge_target split_targets[] = {
+    const kova_llvm_bridge_target split_targets[] = {
 #if defined(__aarch64__) || defined(_M_ARM64)
-        {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-unknown-linux-gnu"},
-        {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"},
+        {KOVA_LLVM_BRIDGE_NATIVE, "aarch64-unknown-linux-gnu"},
+        {KOVA_LLVM_BRIDGE_NATIVE, "aarch64-pc-windows-msvc"},
 #else
-        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"},
-        {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"},
+        {KOVA_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"},
+        {KOVA_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"},
 #endif
-        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
-        {KEEL_LLVM_BRIDGE_WASM64, "wasm64-unknown-unknown"},
+        {KOVA_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
+        {KOVA_LLVM_BRIDGE_WASM64, "wasm64-unknown-unknown"},
     };
     size_t i;
 
     if (argc == 3 && strcmp(argv[1], "__internal_llvm_worker") == 0)
-        return (int)keel_llvm_bridge_worker_entry(argv[2]);
+        return (int)kova_llvm_bridge_worker_entry(argv[2]);
 
     if (argc == 3 && strcmp(argv[1], "--emit-worker-object") == 0) {
-        const keel_llvm_bridge_cgu_options options = native_options();
-        keel_llvm_bridge_cgu *cgu = create(&options);
+        const kova_llvm_bridge_cgu_options options = native_options();
+        kova_llvm_bridge_cgu *cgu = create(&options);
         load_plain(cgu);
-        STATUS(keel_llvm_bridge_cgu_emit_object(cgu, argv[2], NULL, &error), KEEL_LLVM_BRIDGE_OK);
-        keel_llvm_bridge_cgu_destroy(cgu);
+        STATUS(kova_llvm_bridge_cgu_emit_object(cgu, argv[2], NULL, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_destroy(cgu);
         return 0;
     }
 
     CHECK(argc >= 1 && argc <= 3);
     const char *directory = argc >= 2 ? argv[1] : KEEL_ABI_TEST_DIR;
     char profile[16384];
-    CHECK(keel_llvm_bridge_host_cpu_profile(profile, sizeof(profile)) == KEEL_LLVM_BRIDGE_OK);
+    CHECK(kova_llvm_bridge_host_cpu_profile(profile, sizeof(profile)) == KOVA_LLVM_BRIDGE_OK);
     char *separator = strchr(profile, ':');
     CHECK(separator && separator != profile);
     char *prior = NULL;
@@ -2376,18 +2376,18 @@ int main(int argc, char **argv)
         CHECK((*flag == '+' || *flag == '-') && (!prior || strcmp(prior, flag) < 0));
         prior = flag;
     }
-    CHECK(keel_llvm_bridge_host_cpu_profile(profile, 1) != KEEL_LLVM_BRIDGE_OK);
-    const keel_llvm_bridge_cgu_options wasm64 = {split_targets[3], 0, 1, NULL};
-    keel_llvm_bridge_cgu *fixture = NULL;
-    const keel_llvm_bridge_status wasm_status = keel_llvm_bridge_cgu_create(&wasm64, &fixture, &error);
-    const int has_wasm = wasm_status != KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET;
+    CHECK(kova_llvm_bridge_host_cpu_profile(profile, 1) != KOVA_LLVM_BRIDGE_OK);
+    const kova_llvm_bridge_cgu_options wasm64 = {split_targets[3], 0, 1, NULL};
+    kova_llvm_bridge_cgu *fixture = NULL;
+    const kova_llvm_bridge_status wasm_status = kova_llvm_bridge_cgu_create(&wasm64, &fixture, &error);
+    const int has_wasm = wasm_status != KOVA_LLVM_BRIDGE_UNSUPPORTED_TARGET;
     char wasm64_bitcode[4096];
     if (has_wasm) {
-        check_status(wasm_status, KEEL_LLVM_BRIDGE_OK, __LINE__);
+        check_status(wasm_status, KOVA_LLVM_BRIDGE_OK, __LINE__);
         load_plain(fixture);
         make_path(wasm64_bitcode, sizeof(wasm64_bitcode), directory, "wasm64 input.bc");
-        STATUS(keel_llvm_bridge_cgu_emit_bitcode(fixture, wasm64_bitcode, 0, &error), KEEL_LLVM_BRIDGE_OK);
-        keel_llvm_bridge_cgu_destroy(fixture);
+        STATUS(kova_llvm_bridge_cgu_emit_bitcode(fixture, wasm64_bitcode, 0, &error), KOVA_LLVM_BRIDGE_OK);
+        kova_llvm_bridge_cgu_destroy(fixture);
     }
 #if defined(__x86_64__) || defined(_M_X64)
     phase("test_x86_target");
@@ -2414,9 +2414,9 @@ int main(int argc, char **argv)
     }
     if (has_wasm) {
         phase("test_wasm32");
-        test_wasm(directory, KEEL_LLVM_BRIDGE_WASM32, wasm64_bitcode);
+        test_wasm(directory, KOVA_LLVM_BRIDGE_WASM32, wasm64_bitcode);
         phase("test_wasm64");
-        test_wasm(directory, KEEL_LLVM_BRIDGE_WASM64, wasm64_bitcode);
+        test_wasm(directory, KOVA_LLVM_BRIDGE_WASM64, wasm64_bitcode);
         CHECK(remove(wasm64_bitcode) == 0);
     }
 #ifndef _WIN32

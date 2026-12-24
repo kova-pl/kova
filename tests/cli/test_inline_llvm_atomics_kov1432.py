@@ -50,7 +50,7 @@ class InlineLLVMAtomics(unittest.TestCase):
         cls.bundled_kova = cls.distribution / "bin" / cls.kova.name
         cls.bundled_kova.parent.mkdir()
         shutil.copy2(cls.kova, cls.bundled_kova)
-        for name in ("keel_llvm_bridge.dll", "libkeel_llvm_bridge.dylib", "libkeel_llvm_bridge.so"):
+        for name in ("kova_llvm_bridge.dll", "libkova_llvm_bridge.dylib", "libkova_llvm_bridge.so"):
             bridge = cls.kova.with_name(name)
             if bridge.is_file():
                 shutil.copy2(bridge, cls.bundled_kova.parent)

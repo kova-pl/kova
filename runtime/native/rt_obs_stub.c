@@ -4,7 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #include "rt_atomic.h"
 
 #include <stdlib.h>

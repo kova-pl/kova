@@ -2,7 +2,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "keel/runtime/rt_hotpatch.h"
+#include "kova/runtime/rt_hotpatch.h"
 #include "hotpatch_reloc_core.h"
 
 #if defined(_WIN32)
@@ -62,7 +62,7 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 #include <stdbool.h>
 #include <pthread.h>
 #include <sys/time.h>
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
 #endif

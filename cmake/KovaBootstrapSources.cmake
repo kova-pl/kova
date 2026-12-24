@@ -106,7 +106,8 @@ endif()
 if(KEEL_CACHE_STAGE1_OBJECTS OR KEEL_PREBUILT_STAGE1_COMPILER OR
    (KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP))
     # Use this build's compact and crypto archives alongside the new bridge.
-    list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+    list(APPEND _keel_stage1_bootstrap_env
+        "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>" "KEEL_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
 if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
     list(APPEND _keel_stage1_bootstrap_env "KOVA_STATIC_TOOLCHAIN_SYSROOT=${KOVA_MUSL_SYSROOT}/lib")
@@ -268,21 +269,21 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
-    target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
-    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
+    add_library(kova_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
+    target_include_directories(kova_rt_tls_static PRIVATE runtime/abi/include)
+    target_compile_definitions(kova_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)
-        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)
-        target_include_directories(keel_rt_tls_static SYSTEM PRIVATE "${_keel_static_sdk_include}")
+        target_compile_definitions(kova_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)
+        target_include_directories(kova_rt_tls_static SYSTEM PRIVATE "${_keel_static_sdk_include}")
     else()
-        target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_OPENSSL)
+        target_compile_definitions(kova_rt_tls_static PRIVATE KEEL_TLS_STATIC_OPENSSL)
     endif()
-    target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+    target_compile_options(kova_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
         ${_keel_rt_atomic_flags})
-    keel_enable_warnings(keel_rt_tls_static)
-    target_link_libraries(keel_rt_tls_static PUBLIC "${_keel_static_ssl}" "${_keel_static_crypto}")
-    set(_keel_static_tls_target keel_rt_tls_static)
-    set(_keel_static_tls_inputs "$<TARGET_FILE:keel_rt_tls_static>" "${_keel_static_ssl}" "${_keel_static_crypto}")
+    keel_enable_warnings(kova_rt_tls_static)
+    target_link_libraries(kova_rt_tls_static PUBLIC "${_keel_static_ssl}" "${_keel_static_crypto}")
+    set(_keel_static_tls_target kova_rt_tls_static)
+    set(_keel_static_tls_inputs "$<TARGET_FILE:kova_rt_tls_static>" "${_keel_static_ssl}" "${_keel_static_crypto}")
     foreach(_lib IN LISTS _keel_static_tls_inputs)
         list(APPEND _keel_obsd_tls_args "--link-lib=${_lib}")
     endforeach()
@@ -372,7 +373,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         ${_keel_seed_causal_inputs} ${_keel_seed_cold_inputs} ${_keel_seed_mem_inputs}
         ${_keel_seed_cancel_inputs} ${_keel_seed_sched_inputs} ${_keel_seed_io_inputs}
         ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs})
-    target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
+    target_link_libraries(kova-seed-boot PRIVATE ${_keel_static_tls_target} kova_llvm_bridge kova_rt)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(kova-seed-boot PRIVATE bootstrap/seed_flight_compat.c)
         if(TARGET keel_bootstrap_wait_core)
@@ -407,7 +408,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
         # The observation VM lives in a separate member used after Stage-1.
-        target_link_libraries(kova-seed-boot PRIVATE keel_rt_obs_uds)
+        target_link_libraries(kova-seed-boot PRIVATE kova_rt_obs_uds)
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
             target_link_options(kova-seed-boot PRIVATE /STACK:33554432)
@@ -420,10 +421,10 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         # gen_backend_rsp.py reads the generated link line. It only needs the
         # linker inputs to exist when Stage-1 itself is already available.
         set_property(TARGET kova-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
-        set(_keel_backend_link_deps keel_llvm_bridge keel_rt ${_keel_static_tls_target}
+        set(_keel_backend_link_deps kova_llvm_bridge kova_rt ${_keel_static_tls_target}
             "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
-        if(TARGET keel_rt_obs_uds)
-            list(APPEND _keel_backend_link_deps keel_rt_obs_uds)
+        if(TARGET kova_rt_obs_uds)
+            list(APPEND _keel_backend_link_deps kova_rt_obs_uds)
         endif()
     else()
         set(_keel_backend_link_deps kova-seed-boot)
@@ -453,7 +454,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_linkage_args}
         DEPENDS ${_keel_backend_link_deps} ${_keel_static_tls_inputs}
-            keel_rt_compact keel_crypto_rt scripts/gen_backend_rsp.py
+            kova_rt_compact kova_crypto_rt scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from kova-seed-boot"
     )
@@ -643,16 +644,16 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         endif()
         set(compact "")
         if(STAGE1_OPTIMIZED)
-            set(compact "$<$<NOT:$<CONFIG:Debug>>:$<TARGET_FILE:keel_rt_compact>>")
+            set(compact "$<$<NOT:$<CONFIG:Debug>>:$<TARGET_FILE:kova_rt_compact>>")
         endif()
         set(runtime_core_args "")
         set(runtime_core_dep "")
         if(STAGE1_LINK_RUNTIME_CORE)
-            # The response file supplies the first keel_rt scan. Scan it again
+            # The response file supplies the first kova_rt scan. Scan it again
             # for native references introduced by kova_rt_core on ELF.
             set(runtime_core_args "$<TARGET_FILE:kova_rt_core>")
             if(NOT APPLE AND NOT WIN32)
-                list(APPEND runtime_core_args "$<TARGET_FILE:keel_rt>")
+                list(APPEND runtime_core_args "$<TARGET_FILE:kova_rt>")
             endif()
             set(runtime_core_dep kova_rt_core)
         endif()
@@ -660,8 +661,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} ${link_mode} --
                 "$<TARGET_FILE:kova-seed-boot>" --link-object "${output}"
                 ${_keel_seed_link_before} ${link_objects} ${compact} ${STAGE1_LINK_INPUTS} "@${STAGE1_BACKEND_RSP}"
-                ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
-            DEPENDS "${object}" kova-seed-boot "${STAGE1_BACKEND_RSP}" keel_rt_compact keel_crypto_rt
+                ${runtime_core_args} "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_link_after}"
+            DEPENDS "${object}" kova-seed-boot "${STAGE1_BACKEND_RSP}" kova_rt_compact kova_crypto_rt
                 ${runtime_core_dep} ${STAGE1_LINK_INPUTS} "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
@@ -765,9 +766,11 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
         set(_keel_staged_bootstrap "${_keel_bootstrap_bin}/kova${CMAKE_EXECUTABLE_SUFFIX}")
         get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
         set(_keel_bootstrap_bridge
-            "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
-        if(EXISTS "${_keel_original_bootstrap_dir}/libkova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
-            set(_keel_bootstrap_bridge "${_keel_original_bootstrap_dir}/libkova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+            "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        if(NOT EXISTS "${_keel_bootstrap_bridge}"
+           AND EXISTS "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+            set(_keel_bootstrap_bridge
+                "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
         endif()
         set(_keel_bootstrap_bridge_command)
         set(_keel_bootstrap_bridge_output)
@@ -793,8 +796,61 @@ endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
+set(_kova_bootstrap_compat_deps)
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
-    list(APPEND _keel_bootstrap_std_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+    set(_kova_bootstrap_compat_keel_rt
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_kova_rt
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_outputs
+        "${_kova_bootstrap_compat_keel_rt}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_kova_bootstrap_compat_kova_rt}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_commands
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_kova_bootstrap_compat_keel_rt}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_kova_bootstrap_compat_kova_rt}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    if(NOT ("${CMAKE_STATIC_LIBRARY_PREFIX}" STREQUAL "lib" AND "${CMAKE_STATIC_LIBRARY_SUFFIX}" STREQUAL ".a"))
+        list(APPEND _kova_bootstrap_compat_outputs
+            "${_keel_seed_dir}/libkeel_rt.a"
+            "${_keel_seed_dir}/libkeel_crypto_rt.a"
+            "${_keel_seed_dir}/libkeel_rt_compact.a"
+            "${_keel_seed_dir}/libkova_rt.a"
+            "${_keel_seed_dir}/libkova_crypto_rt.a"
+            "${_keel_seed_dir}/libkova_rt_compact.a")
+        list(APPEND _kova_bootstrap_compat_commands
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_keel_seed_dir}/libkeel_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_dir}/libkeel_crypto_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>" "${_keel_seed_dir}/libkeel_rt_compact.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_keel_seed_dir}/libkova_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_dir}/libkova_crypto_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>" "${_keel_seed_dir}/libkova_rt_compact.a")
+    endif()
+    add_custom_command(
+        OUTPUT ${_kova_bootstrap_compat_outputs}
+        ${_kova_bootstrap_compat_commands}
+        DEPENDS kova_rt kova_crypto_rt kova_rt_compact
+        VERBATIM
+        COMMENT "Staging Stage-0 bootstrap runtime compatibility archives"
+    )
+    set(_kova_bootstrap_compat_deps ${_kova_bootstrap_compat_outputs})
+    # Stage both legacy and renamed runtime archives in _keel_seed_dir so Dec-21
+    # seed/prebuilt compilers and pre-/post-ZK1 cached compilers all find their
+    # expected sibling archives during Stage-0 --self-link.
+    list(APPEND _keel_bootstrap_std_env
+        "KOVA_RT_LIB=${_kova_bootstrap_compat_kova_rt}"
+        "KEEL_RT_LIB=${_kova_bootstrap_compat_keel_rt}")
 endif()
 if(KEEL_BOOTSTRAP_FROM_SEED)
     if(UNIX)
@@ -819,7 +875,8 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 "${_keel_seed_context_lib}"
                 "${_keel_seed_rt_core_lib}"
                 "@${_keel_bootstrap_link_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
+        DEPENDS kova-seed-boot kova_rt kova_crypto_rt kova_rt_compact
+                "${_keel_seed_context_lib}" "${_keel_seed_rt_core_lib}" $<TARGET_OBJECTS:keel_seed_wait_stubs>
                 ${_keel_seed_mem_inputs} ${_keel_seed_fs_cache_inputs} ${_keel_seed_debug_os_inputs}
                 "${KEEL_BOOTSTRAP_SEED}" "${KOVA_BOOTSTRAP_SEED_MANIFEST}" "${_kova_seed_fetcher}"
                 "${_keel_bootstrap_link_rsp}" ${_keel_seed_dll}
@@ -848,7 +905,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib} ${_keel_seed_fs_cache_inputs}
             "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
-                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
+                ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -867,7 +924,7 @@ add_custom_command(
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"

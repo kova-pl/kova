@@ -3,7 +3,7 @@
 #endif
 
 #include "kova_pal_fs.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 
 #include <errno.h>
 #include <stdio.h>

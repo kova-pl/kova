@@ -222,7 +222,7 @@ Extern-binding audit for extraction candidates:
 | Package | Files with extern `"C"` | Declarations | Required action before extraction |
 | :--- | ---: | ---: | :--- |
 | `std.cache` | 3 | 12 | Replace `OpaqueHandle` with a public typed handle in `std.mem`/`std.io`; keep only public runtime ABI calls. |
-| `std.http` | 1 | 32 | Replace `server.kova` opaque handle and the implicit `wire.kova` use with a public socket/shutdown capability. Audit the 32 `kova_http_*` calls against `runtime/abi/include/keel/runtime/`. |
+| `std.http` | 1 | 32 | Replace `server.kova` opaque handle and the implicit `wire.kova` use with a public socket/shutdown capability. Audit the 32 `kova_http_*` calls against `runtime/abi/include/kova/runtime/`. |
 | `std.sql` | 2 | 37 | Audit OS mutex/condition and file I/O declarations; do not let platform syscalls leak through a private namespace. |
 | `std.schema` | 1 | 1 | Replace `kova_buf_take_text_value` with a public core buffer API or a pure-Kova implementation. |
 | `std.cli` | 2 | 3 | Audit `getenv`/`strlen`/`read` platform bindings; move them behind `std.os`/`std.io`. |

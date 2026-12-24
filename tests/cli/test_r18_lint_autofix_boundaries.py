@@ -247,7 +247,7 @@ class LintAutofixBoundariesTests(CliTest):
 
         build = COMPILER.parent
         libs = (build / "keel_backend_libs.rsp").read_text().splitlines()
-        libs.append(str(build / "libkeel_rt_obs_stub.a"))
+        libs.append(str(build / "libkova_rt_obs_stub.a"))
         stdout = self.invoke("run", harness, *(f"--link-lib={lib}" for lib in libs))
         self.assertIn("r18 autofix boundaries passed", stdout)
 

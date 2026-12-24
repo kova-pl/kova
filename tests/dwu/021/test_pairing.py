@@ -19,7 +19,7 @@ def exercise(args, root, generator):
     shutil.copytree(repository / "sdk/runtime", source / "sdk/runtime")
     headers = [Path("sdk/runtime/include/keel/runtime_sdk.h")]
     for name in ("rt_alloc.h", "rt_mem.h", "rt_types.h", "rt_collections.h"):
-        relative = Path("runtime/abi/include/keel/runtime") / name
+        relative = Path("runtime/abi/include/kova/runtime") / name
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repository / relative, destination)
@@ -94,9 +94,10 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
             header.write(b"\n/* source edit after archive build */\n")
     prefix = install("stale-source")
     for relative, original in originals.items():
-        installed = prefix / "sdk-headers/keel" / relative.name
-        if relative != headers[0]:
-            installed = installed.parent / "runtime" / installed.name
+        if relative == headers[0]:
+            installed = prefix / "sdk-headers/keel" / relative.name
+        else:
+            installed = prefix / "sdk-headers/kova/runtime" / relative.name
         check(installed.read_bytes() == original, f"Installed unbuilt source header: {relative}")
     archive = consume(prefix)
     check("_sdk" in archive.name, f"Wrong Release archive: {archive}")

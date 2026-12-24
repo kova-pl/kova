@@ -14,14 +14,14 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
 #include "../../runtime/native/rt_mem_internal.h"
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_sim.h"
-#include "keel/runtime/rt_test.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_sim.h"
+#include "kova/runtime/rt_test.h"
+#include "kova/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

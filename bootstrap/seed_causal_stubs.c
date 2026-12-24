@@ -1,6 +1,6 @@
 /* The bootstrap compiler has no task-cause consumers. Its native carrier can
  * still release task records and its emitted Err branches can record sites. */
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #include "rt_causal_internal.h"
 
 void keel_task_causal_clear_admissions(keel_task_causal_slot_t* slot) { (void)slot; }

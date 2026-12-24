@@ -2,11 +2,11 @@
  * the legacy FS and cache ABI before it can compile the native Kova runtime.
  * These entry points belong exclusively to the private bootstrap link. */
 #include "kova_pal_fs.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_fs.h"
-#include "keel/runtime/rt_host_os.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_fs.h"
+#include "kova/runtime/rt_host_os.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_mem.h"
 
 #include <errno.h>
 #include <stdio.h>

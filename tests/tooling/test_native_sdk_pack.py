@@ -39,7 +39,7 @@ class Fixture(unittest.TestCase):
         self.build.mkdir()
         self.write("compiler/backend/llvm/bridge/llvm_bridge.h", HEADER)
         self.write("compiler/backend/llvm/bridge/detail/abi.hpp", "#pragma once\n")
-        self.library = self.write("build/libkeel_llvm_bridge.a", b"!<arch>\nbridge")
+        self.library = self.write("build/libkova_llvm_bridge.a", b"!<arch>\nbridge")
         self.response = self.write("build/keel_backend_libs.rsp", "-lc++\n")
         self.out = self.root / "dist" / "native-sdk.tar.gz"
 
@@ -92,7 +92,7 @@ class PackTests(Fixture):
             "manifest.json",
             "include/llvm_bridge.h",
             "include/llvm_bridge/detail/abi.hpp",
-            "lib/libkeel_llvm_bridge.a",
+            "lib/libkova_llvm_bridge.a",
             "keel_backend_libs.rsp",
         })
         self.assertEqual(json.loads(contents["manifest.json"]), manifest)
@@ -102,12 +102,12 @@ class PackTests(Fixture):
             self.assertEqual(record["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_public_header_copy_takes_precedence(self):
-        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
+        self.write("runtime/abi/include/kova/runtime/llvm_bridge.h", HEADER)
         with (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").open("w") as stream:
             stream.write(HEADER.replace("7", "8"))
         manifest = self.pack()
         contents = self.members()
-        self.assertIn("include/keel/runtime/llvm_bridge.h", contents)
+        self.assertIn("include/kova/runtime/llvm_bridge.h", contents)
         self.assertNotIn("include/llvm_bridge.h", contents)
         self.assertIn("include/llvm_bridge/detail/abi.hpp", contents)
         self.assertEqual(manifest["abi_version"], 7)
@@ -121,7 +121,7 @@ class PackTests(Fixture):
             (other_root / path).parent.mkdir(parents=True, exist_ok=True)
             (other_root / path).write_bytes((self.root / path).read_bytes())
         (other_root / "build").mkdir()
-        (other_root / "build/libkeel_llvm_bridge.a").write_bytes(self.library.read_bytes())
+        (other_root / "build/libkova_llvm_bridge.a").write_bytes(self.library.read_bytes())
         (other_root / "build/keel_backend_libs.rsp").write_bytes(self.response.read_bytes())
         os.utime(other_root / "compiler/backend/llvm/bridge/llvm_bridge.h", (1, 1))
         second_out = other_root / "second.tar.gz"
@@ -141,12 +141,12 @@ class PackTests(Fixture):
         self.pack(backend_rsp=explicit)
 
     def test_explicit_artifacts_and_windows_naming(self):
-        library = self.write("private/keel_llvm_bridge.lib", b"archive")
+        library = self.write("private/kova_llvm_bridge.lib", b"archive")
         manifest = self.pack(
             target="windows-x86_64", bridge_lib=library, backend_rsp=self.response
         )
         self.assertEqual(manifest["target_triple"], "x86_64-pc-windows-msvc")
-        self.assertIn("lib/keel_llvm_bridge.lib", self.members())
+        self.assertIn("lib/kova_llvm_bridge.lib", self.members())
 
     def test_manifest_symlink_is_rejected(self):
         header = self.root / "compiler/backend/llvm/bridge/llvm_bridge.h"
@@ -159,10 +159,10 @@ class PackTests(Fixture):
 
     def test_public_header_without_bridge_copy_is_packaged(self):
         (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").unlink()
-        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
+        self.write("runtime/abi/include/kova/runtime/llvm_bridge.h", HEADER)
         manifest = self.pack()
         self.assertEqual(manifest["abi_version"], 7)
-        self.assertIn("include/keel/runtime/llvm_bridge.h", self.members())
+        self.assertIn("include/kova/runtime/llvm_bridge.h", self.members())
 
     def test_library_symlink_is_rejected(self):
         actual = self.root / "real.a"
@@ -178,7 +178,7 @@ class PackTests(Fixture):
         self.assertEqual(set(self.members(out)), {
             "manifest.json", "include/llvm_bridge.h",
             "include/llvm_bridge/detail/abi.hpp",
-            "lib/libkeel_llvm_bridge.a", "keel_backend_libs.rsp",
+            "lib/libkova_llvm_bridge.a", "keel_backend_libs.rsp",
         })
         with tempfile.TemporaryDirectory() as temporary:
             extracted = sdk.extract_directory(out, Path(temporary))
@@ -215,7 +215,7 @@ class VerifyTests(Fixture):
         self.pack()
         with tempfile.TemporaryDirectory() as temporary:
             extracted = sdk.extract_directory(self.out, Path(temporary))
-            library = extracted / "lib/libkeel_llvm_bridge.a"
+            library = extracted / "lib/libkova_llvm_bridge.a"
             library.write_bytes(library.read_bytes() + b"tampered")
             with self.assertRaisesRegex(sdk.PackError, "SHA-256 mismatch"):
                 sdk.verify_directory(extracted, expected_abi=7)

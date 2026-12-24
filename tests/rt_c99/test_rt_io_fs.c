@@ -1,12 +1,12 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_fs.h"
-#include "keel/runtime/rt_host_os.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_fs.h"
+#include "kova/runtime/rt_host_os.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include "../../runtime/native/kova_pal_fs.h"
 #include "../../runtime/native/kova_pal_io.h"
 #include <errno.h>

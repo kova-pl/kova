@@ -2,7 +2,7 @@
 
 > This page uses Kova names. Headers predating the rename use `keel_ws_sched_pressure` for `kova_ws_sched_pressure` and the same prefix change for other functions and constants.
 
-The native APIs are declared in [rt_coro.h](../../runtime/abi/include/keel/runtime/rt_coro.h).
+The native APIs are declared in [rt_coro.h](../../runtime/abi/include/kova/runtime/rt_coro.h).
 Keep the scheduler alive throughout sampling. Serialize destruction with external
 API calls, including readers and waiters.
 

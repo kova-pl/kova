@@ -1,7 +1,7 @@
 /* The compiler-only seed link has no native Kova I/O archive yet. */
 #include <stdlib.h>
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_stackless.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_stackless.h"
 #define SEED_IO(type, name, args) type name args { abort(); }
 SEED_IO(int64_t, keel_tcp_listen_loopback, (int64_t port))
 SEED_IO(int64_t, keel_tcp_local_port, (int64_t fd))

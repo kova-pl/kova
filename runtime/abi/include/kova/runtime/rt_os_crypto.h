@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/runtime/rt_io.h"
+#include "kova/runtime/rt_io.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -9,9 +9,9 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
 #include "../../runtime/native/rt_mem_internal.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_internal.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

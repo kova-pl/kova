@@ -1,5 +1,5 @@
 /* Link-only entry points for the portable seed and its LLVM worker. */
-#include "keel/runtime/rt_wait_core.h"
+#include "kova/runtime/rt_wait_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -40,7 +40,7 @@ KOVA_STAGE_MEM_TRACE=1 KOVA_LLVM_IR_TRACE=1 KOVA_NO_CACHE=1 \
 KOVA_FRONTEND_CACHE=0 KOVA_CGU_CACHE=0 KOVA_CGU_COUNT=4 KOVA_CGU_JOBS=1 \
 KOVA_SOURCE_ROOT="$PWD" KOVA_INSTALLED_ROOT="$PWD" \
 KOVA_STD_DIR="$PWD/std" \
-KOVA_RT_LIB="$PWD/build/libkeel_rt.a" KOVA_BACKEND_RSP="$PWD/build/keel_backend_libs.rsp" \
+KOVA_RT_LIB="$PWD/build/libkova_rt.a" KOVA_BACKEND_RSP="$PWD/build/keel_backend_libs.rsp" \
 /usr/bin/time -lp build/kova build compiler/kova_s1.kova --opt=0 --self-link \
   --timings --format=json -o "$out/kova" >"$out/trace.log" 2>&1
 ```

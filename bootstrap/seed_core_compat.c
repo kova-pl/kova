@@ -2,9 +2,9 @@
  * Stage-1 link. The seed calls keel_cap_require directly. It also starts the
  * native default domain and reaches scoped I/O, allocation and fatal handling
  * through the C runtime. The published compiler and runtime use runtime/core. */
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_test.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_test.h"
 
 #include <stdlib.h>
 #include <string.h>

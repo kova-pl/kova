@@ -106,8 +106,8 @@ def sha256(path):
 
 def runtime_archive():
     compiler_dir = KEEL.resolve().parent
-    installed = compiler_dir.parent / "lib/libkeel_rt.a"
-    return installed if installed.is_file() else compiler_dir / "libkeel_rt.a"
+    installed = compiler_dir.parent / "lib/libkova_rt.a"
+    return installed if installed.is_file() else compiler_dir / "libkova_rt.a"
 
 
 def artifact_identity():

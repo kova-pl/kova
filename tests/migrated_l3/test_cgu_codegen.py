@@ -948,8 +948,8 @@ ENDFN
             self.command(cc, f"--target={platform.machine()}-unknown-linux-musl", f"--sysroot={sysroot}",
                          "-fuse-ld=lld", "--rtlib=compiler-rt", "--unwindlib=none", "-static",
                          "-Wl,--gc-sections", driver, obj, "-Wl,--start-group",
-                         cmake_dir / "libkova_rt_core.a", cmake_dir / "libkeel_rt.a",
-                         cmake_dir / "libkeel_crypto_rt.a", "-Wl,--end-group",
+                         cmake_dir / "libkova_rt_core.a", cmake_dir / "libkova_rt.a",
+                         cmake_dir / "libkova_crypto_rt.a", "-Wl,--end-group",
                          sysroot / "lib/libunwind.a", "-lm", "-o", exe)
             self.run_binary(exe)
             return

@@ -1,7 +1,7 @@
 #ifndef KEEL_OBS_WINDOWS_TRANSPORT_H
 #define KEEL_OBS_WINDOWS_TRANSPORT_H
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -30,7 +30,7 @@ def main():
                             ("bootstrap", {".c", ".inc", ".S"}))),
         ("Private headers", (("runtime/native", {".h"}),
                              ("runtime/obs", {".h"}))),
-        ("Public ABI headers", (("runtime/abi/include/keel/runtime", {".h"}),)),
+        ("Public ABI headers", (("runtime/abi/include/kova/runtime", {".h"}),)),
     )
     total = 0
     for label, roots in groups:

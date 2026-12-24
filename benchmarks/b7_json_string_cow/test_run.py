@@ -75,8 +75,8 @@ class CliTests(unittest.TestCase):
             compiler.parent.mkdir()
             compiler.write_bytes(b"compiler")
             compiler.chmod(0o755)
-            runtime = package / "lib/libkeel_rt.a"
-            compact = package / "lib/libkeel_rt_compact.a"
+            runtime = package / "lib/libkova_rt.a"
+            compact = package / "lib/libkova_rt_compact.a"
             runtime.parent.mkdir()
             runtime.write_bytes(b"full")
             compact.write_bytes(b"compact")

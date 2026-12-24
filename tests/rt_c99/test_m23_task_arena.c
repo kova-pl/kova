@@ -5,15 +5,15 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_stackless.h"
-#include "keel/runtime/rt_sync.h"
-#include "keel/runtime/rt_test.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_stackless.h"
+#include "kova/runtime/rt_sync.h"
+#include "kova/runtime/rt_test.h"
+#include "kova/runtime/rt_types.h"
 #include "../../runtime/native/rt_stackless_internal.h"
 
 #include <inttypes.h>

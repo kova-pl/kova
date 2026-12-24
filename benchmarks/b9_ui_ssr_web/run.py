@@ -140,9 +140,9 @@ def find_tools(kova):
 
 def prebuilt_inputs(kova):
     compiler_dir = kova.parent
-    archive = next((path for path in (compiler_dir.parent / "lib/libkeel_rt.a",
-                                     compiler_dir / "libkeel_rt.a") if path.is_file()), None)
-    require(archive is not None, f"libkeel_rt.a is missing beside {kova}")
+    archive = next((path for path in (compiler_dir.parent / "lib/libkova_rt.a",
+                                     compiler_dir / "libkova_rt.a") if path.is_file()), None)
+    require(archive is not None, f"libkova_rt.a is missing beside {kova}")
     inputs = {"kova": kova, "libkeel_rt": archive}
     directories = (compiler_dir, compiler_dir.parent / "lib", *build_directories())
     for directory in directories:
@@ -160,7 +160,7 @@ def source_sha():
                    and path.name != "results.md" and path.is_file())
     paths.extend(sorted((ROOT / "src/view_backend").glob("*.[ch]*")))
     paths.extend(sorted((ROOT / "include/keel/view_backend").glob("*.hpp")))
-    paths.extend([LOADER, ROOT / "runtime/abi/include/keel/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
+    paths.extend([LOADER, ROOT / "runtime/abi/include/kova/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
     for path in paths:
         digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
         digest.update(bytes.fromhex(file_sha(path)))

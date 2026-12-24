@@ -21,7 +21,7 @@ python3 tests/v051_baseline/run.py build/kova --report /tmp/controller.json \
 |portable verified-seed.bc|528a9fda1d58a5b4bb7515a04f3b94af1bb5309d3b0da44d946c95ebde6110b6|
 |bootstrap.lock|8381ab6cc33365a3af4dc7a4946a94f9fcbdcde68d49ffc4576de2d79b9242a2|
 |std 路径与内容摘要|d8f4509b12dee0d5b562e96d3df313f1630d822f61559d15fef846c72cbeb7b8|
-|libkeel_rt.a|cc733321a16187f221ecfa10e41069c63a5141b739a37b6ebf69a05aae5c3ce9|
+|libkova_rt.a|cc733321a16187f221ecfa10e41069c63a5141b739a37b6ebf69a05aae5c3ce9|
 |libkova_rt_core.a|b38d49968072a733e943d61a32d8f2e031ccda87bfc10e7766688c9fe22e5d7e|
 
 严格运行返回 1。36 项核心结果中 21 项符合，9 项误放，6 项误拒。两项独立工具签名检查有缺口。下表位置均为 main.kova 的 1 起始行、列。

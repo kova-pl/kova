@@ -13,7 +13,7 @@ dependencies and writes only `results.json` and `results.md` to `--out-dir`.
 
 - Apple Silicon macOS, `/usr/bin/time`, and Apple Clang with C++23 support.
 - Go, Rust, and OpenSSL on `PATH`.
-- A prebuilt `kova`, `libkeel_rt.a`, `libkeel_rt_obs_stub.a`, and `keel-obsd`.
+- A prebuilt `kova`, `libkova_rt.a`, `libkova_rt_obs_stub.a`, and `keel-obsd`.
   `run.py` looks beside `--kova`, then beside the repository build directories.
 - No Python packages outside the standard library.
 

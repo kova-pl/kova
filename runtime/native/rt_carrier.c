@@ -1,9 +1,9 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_types.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
 #include "rt_sched_sync_internal.h"
@@ -13,7 +13,7 @@
 #include "task_envelope.h"
 #include "log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
-#include "keel/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 #endif
 
 #include <errno.h>

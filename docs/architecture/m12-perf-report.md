@@ -272,7 +272,7 @@ The following sections preserve the original author’s measurements. The settin
 - **Real UI Consumer (`kova-pl/ui @ 3e60940`)**: `kova check cmd/inbox/main.kova` **PASS** (`5833 ms`).
 - **Core Incremental / Cache / Concurrency / Closure Pytest Gate**: **46/46 PASSED** (`test_warm_noop.py`, `test_v051_incremental.py`, `test_m10_cache_publication.py`, `test_frontend_cache_port.py`, `test_borrowing_callback.py`, `test_consuming_closure.py`, `test_llvm_zero_ll_bootstrap.py -k "cgu or debug_parallel_deep_left_operands"`).
 - **LSP Lifecycle & 2,000-Version Memory Leak Gate**: `test_snapshot_lifecycle.py --versions 40` **PASS**; `probe_resident_memory.py` **0 bytes leaked** across 2,000 `edit`/`reopen`/`churn` cycles (`35.1 MiB` flat).
-- **Pre-existing Environment Note**: `scripts/verify_closure_ownership.sh build` C harness links `build/libkeel_rt.a` directly without `build/libkova_rt_core.a` on Linux glibc `ld` (pre-existing script link order; all 29 Kova closure/borrow CLI tests in `test_borrowing_callback.py` and `test_consuming_closure.py` passed).
+- **Pre-existing Environment Note**: `scripts/verify_closure_ownership.sh build` C harness links `build/libkova_rt.a` directly without `build/libkova_rt_core.a` on Linux glibc `ld` (pre-existing script link order; all 29 Kova closure/borrow CLI tests in `test_borrowing_callback.py` and `test_consuming_closure.py` passed).
 
 ### 4. Original scope by stage (`M12.1 → M12.10`)
 

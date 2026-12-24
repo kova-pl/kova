@@ -1,4 +1,4 @@
-"""Combine native runtime objects into the SDK's libkeel_rt.a."""
+"""Combine native runtime objects into the SDK's libkova_rt.a."""
 
 import shutil
 import subprocess

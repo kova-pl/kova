@@ -1,5 +1,5 @@
 // Scope permits must participate in both manager admission and scope retirement.
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdint.h>

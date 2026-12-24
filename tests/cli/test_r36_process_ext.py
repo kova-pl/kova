@@ -47,10 +47,10 @@ POSIX_MOCK_HARNESS_C = r"""
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_debug.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
@@ -72,7 +72,7 @@ POSIX_MOCK_HARNESS_C = r"""
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-#include "keel/runtime/rt_host_os.h"
+#include "kova/runtime/rt_host_os.h"
 #include <dirent.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -89,7 +89,7 @@ POSIX_MOCK_HARNESS_C = r"""
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #elif defined(__linux__)
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #include <link.h>
 #include <sys/auxv.h>
 #include <sys/random.h>

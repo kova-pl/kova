@@ -216,7 +216,7 @@ def native_bridge_key(root: Path, lock: dict) -> str:
                 raise DevCacheError(f"unsupported native bridge input: {path}")
 
     visit(bridge)
-    for relative in (Path("runtime/abi/include/keel/runtime/llvm_bridge.h"), HOTPATCH_RELOC_HEADER):
+    for relative in (Path("runtime/abi/include/kova/runtime/llvm_bridge.h"), HOTPATCH_RELOC_HEADER):
         header = root / relative
         if header.is_file():
             entries.append([relative.as_posix(), digest_file(header)])
@@ -266,14 +266,14 @@ def runtime_archive_names(target: str) -> set[str]:
     return {
         runtime_names(unit, target)
         for unit in (
-            "keel_rt", "keel_rt_sys", "keel_rt_core", "keel_rt_compact",
-            "keel_crypto_rt", "keel_rt_obs_stub",
+            "kova_rt", "kova_rt_sys", "kova_rt_c_core", "kova_rt_compact",
+            "kova_crypto_rt", "kova_rt_obs_stub",
         )
     }
 
 
 def bridge_library_name(target: str) -> str:
-    return f"{library_prefix(target)}keel_llvm_bridge{library_suffix(target)}"
+    return f"{library_prefix(target)}kova_llvm_bridge{library_suffix(target)}"
 
 
 def slot_metadata(path: Path) -> dict | None:
@@ -1527,18 +1527,18 @@ def runtime_cache_entries(build_dir: Path, target: str) -> list[tuple[Path, str]
             continue
         name = source.name
         if suffix == ".a" and name.endswith(".a") and (
-            name.startswith("libkeel_rt") or name == "libkeel_crypto_rt.a"
+            name.startswith("libkova_rt") or name == "libkova_crypto_rt.a"
         ):
             entries.append((source, name))
         elif suffix == ".lib" and name.endswith(".lib") and (
-            name.startswith("keel_rt") or name == "keel_crypto_rt.lib"
+            name.startswith("kova_rt") or name == "kova_crypto_rt.lib"
         ):
             entries.append((source, name))
     if suffix == ".lib":
         # Wasm packs stay in llvm-ar's .a format on every host.
         for source in sorted(build_dir.iterdir(), key=lambda item: item.name):
             if source.is_file() and source.name.endswith(".a") and (
-                source.name.startswith("libkeel_rt")
+                source.name.startswith("libkova_rt")
             ):
                 entries.append((source, source.name))
     for unit in ("keel_rt_arch.o", "keel_rt_atomic.o"):
@@ -1550,8 +1550,8 @@ def runtime_cache_entries(build_dir: Path, target: str) -> list[tuple[Path, str]
 
 def has_runtime_outputs(build_dir: Path, target: str) -> bool:
     units = (
-        "keel_rt", "keel_rt_sys", "keel_rt_compact", "keel_crypto_rt",
-        "keel_rt_obs_stub",
+        "kova_rt", "kova_rt_sys", "kova_rt_compact", "kova_crypto_rt",
+        "kova_rt_obs_stub",
     )
     return all((build_dir / runtime_names(unit, target)).is_file() for unit in units)
 

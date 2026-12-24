@@ -160,7 +160,7 @@ class LocReportTests(GuardTests):
         self.write("build-unified/CMakeCache.txt", b"")
 
         for path in (
-            "src/main.c", "runtime/native/transport.inc", "runtime/abi/include/keel/runtime/rt_core.h",
+            "src/main.c", "runtime/native/transport.inc",
             "runtime/abi/include/kova/runtime/rt_core.h",
             "sdk/runtime/include/abi.h", "tests/probe.cpp", "benchmarks/bench.hpp",
             "build/generated.cxx", "cmake-build-debug/generated.hpp", "generated/config.h",
@@ -175,7 +175,7 @@ class LocReportTests(GuardTests):
         self.assertTrue(report["passed"])
         self.assertIn("cmake-build-*", report["exclusions"]["root_directories"])
         self.assertIn("tests", report["exclusions"]["root_directories"])
-        self.assertIn("runtime/abi/include/keel/runtime", report["exclusions"]["c_header_directories"])
+        self.assertIn("runtime/abi/include/kova/runtime", report["exclusions"]["c_header_directories"])
 
     def test_observability_c_headers_and_fragments_are_excluded(self):
         self.write("runtime/native/flight_recorder.h", b"int recorder;\n")

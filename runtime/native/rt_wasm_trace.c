@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_wasm_trace.h"
+#include "kova/runtime/rt_wasm_trace.h"
 
 static uint32_t seen_words[2048];
 static uint32_t current_fn_id = KEEL_WASM_TRACE_NO_CALLER;

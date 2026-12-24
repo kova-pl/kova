@@ -1,7 +1,7 @@
 #ifndef KEEL_FLIGHT_WATCHDOG_PAL_H
 #define KEEL_FLIGHT_WATCHDOG_PAL_H
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 
 typedef struct {
     int64_t cpu_quota, cpu_period, mem_max;

@@ -26,9 +26,9 @@ CBPIR_OP_FMT_SPEC = 102
 CBPIR_XTAG_SYM = 4
 CBPIR_XTAG_CONST = 5
 
-KEEL_LLVM_BRIDGE_OK = 0
-KEEL_LLVM_BRIDGE_NATIVE = 1
-KEEL_LLVM_BRIDGE_WASM32 = 2
+KOVA_LLVM_BRIDGE_OK = 0
+KOVA_LLVM_BRIDGE_NATIVE = 1
+KOVA_LLVM_BRIDGE_WASM32 = 2
 
 
 class _BridgeError(ctypes.Structure):
@@ -71,9 +71,9 @@ def _find_llvm_bridge(kova_bin: Path) -> Path | None:
         "libkova_llvm_bridge.so",
         "libkova_llvm_bridge.dylib",
         "kova_llvm_bridge.dll",
-        "libkeel_llvm_bridge.so",
-        "libkeel_llvm_bridge.dylib",
-        "keel_llvm_bridge.dll",
+        "libkova_llvm_bridge.so",
+        "libkova_llvm_bridge.dylib",
+        "kova_llvm_bridge.dll",
     )
     for base in (kova_bin.parent, kova_bin.parent.parent):
         for name in names:
@@ -85,31 +85,31 @@ def _find_llvm_bridge(kova_bin: Path) -> Path | None:
 
 def _load_bridge(bridge_path: Path):
     lib = ctypes.CDLL(str(bridge_path))
-    lib.keel_llvm_bridge_cgu_create.argtypes = [
+    lib.kova_llvm_bridge_cgu_create.argtypes = [
         ctypes.POINTER(_BridgeCguOptions),
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(_BridgeError),
     ]
-    lib.keel_llvm_bridge_cgu_create.restype = ctypes.c_int32
+    lib.kova_llvm_bridge_cgu_create.restype = ctypes.c_int32
 
-    lib.keel_llvm_bridge_cgu_lower_pir.argtypes = [
+    lib.kova_llvm_bridge_cgu_lower_pir.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_size_t,
         ctypes.POINTER(_BridgePirOptions),
         ctypes.POINTER(_BridgeError),
     ]
-    lib.keel_llvm_bridge_cgu_lower_pir.restype = ctypes.c_int32
+    lib.kova_llvm_bridge_cgu_lower_pir.restype = ctypes.c_int32
 
-    lib.keel_llvm_bridge_cgu_emit_ir.argtypes = [
+    lib.kova_llvm_bridge_cgu_emit_ir.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.POINTER(_BridgeError),
     ]
-    lib.keel_llvm_bridge_cgu_emit_ir.restype = ctypes.c_int32
+    lib.kova_llvm_bridge_cgu_emit_ir.restype = ctypes.c_int32
 
-    lib.keel_llvm_bridge_cgu_destroy.argtypes = [ctypes.c_void_p]
-    lib.keel_llvm_bridge_cgu_destroy.restype = None
+    lib.kova_llvm_bridge_cgu_destroy.argtypes = [ctypes.c_void_p]
+    lib.kova_llvm_bridge_cgu_destroy.restype = None
     return lib
 
 
@@ -211,7 +211,7 @@ def _lower_cbpir_with_bridge(
     lib, blob: bytes, *, wasm: bool, ir_out: Path | None = None
 ) -> tuple[int, str, str]:
     target = _BridgeTarget(
-        kind=KEEL_LLVM_BRIDGE_WASM32 if wasm else KEEL_LLVM_BRIDGE_NATIVE,
+        kind=KOVA_LLVM_BRIDGE_WASM32 if wasm else KOVA_LLVM_BRIDGE_NATIVE,
         triple=b"wasm32-unknown-unknown" if wasm else None,
     )
     cgu_opts = _BridgeCguOptions(
@@ -222,10 +222,10 @@ def _lower_cbpir_with_bridge(
     )
     cgu = ctypes.c_void_p()
     err = _BridgeError()
-    rc = lib.keel_llvm_bridge_cgu_create(
+    rc = lib.kova_llvm_bridge_cgu_create(
         ctypes.byref(cgu_opts), ctypes.byref(cgu), ctypes.byref(err)
     )
-    assert rc == KEEL_LLVM_BRIDGE_OK, err.message.decode("utf-8", errors="replace")
+    assert rc == KOVA_LLVM_BRIDGE_OK, err.message.decode("utf-8", errors="replace")
 
     try:
         # Ensure 8-byte alignment required by CbpirView::parse.
@@ -240,7 +240,7 @@ def _lower_cbpir_with_bridge(
             shard_fn_ids=None,
             module_name=b"r34_fmt_spec",
         )
-        rc = lib.keel_llvm_bridge_cgu_lower_pir(
+        rc = lib.kova_llvm_bridge_cgu_lower_pir(
             cgu,
             ctypes.cast(aligned_buf, ctypes.c_void_p),
             len(blob),
@@ -249,15 +249,15 @@ def _lower_cbpir_with_bridge(
         )
         msg = err.message.decode("utf-8", errors="replace")
         ir_text = ""
-        if rc == KEEL_LLVM_BRIDGE_OK and ir_out is not None:
-            ir_rc = lib.keel_llvm_bridge_cgu_emit_ir(
+        if rc == KOVA_LLVM_BRIDGE_OK and ir_out is not None:
+            ir_rc = lib.kova_llvm_bridge_cgu_emit_ir(
                 cgu, os.fsencode(str(ir_out)), ctypes.byref(err)
             )
-            assert ir_rc == KEEL_LLVM_BRIDGE_OK, err.message.decode("utf-8", errors="replace")
+            assert ir_rc == KOVA_LLVM_BRIDGE_OK, err.message.decode("utf-8", errors="replace")
             ir_text = ir_out.read_text(encoding="utf-8", errors="replace")
         return rc, msg, ir_text
     finally:
-        lib.keel_llvm_bridge_cgu_destroy(cgu)
+        lib.kova_llvm_bridge_cgu_destroy(cgu)
 
 
 def test_valid_float_specs_and_invariants_e2e(kova):
@@ -380,7 +380,7 @@ def test_bridge_lower_pir_validates_fp_specs_uniformly(kova, tmp_path, use_const
         patched = _rewrite_cbpir_fmt_spec(seed_blob, raw_spec, use_const=use_const)
         ir_path = tmp_path / f"ok_{len(raw_spec)}_{expected_fmt.replace('%', 'p')}.ll"
         rc, msg, ir_text = _lower_cbpir_with_bridge(lib, patched, wasm=wasm, ir_out=ir_path)
-        assert rc == KEEL_LLVM_BRIDGE_OK, (raw_spec, use_const, wasm, msg)
+        assert rc == KOVA_LLVM_BRIDGE_OK, (raw_spec, use_const, wasm, msg)
         assert expected_fmt in ir_text, (raw_spec, expected_fmt, use_const, wasm)
 
     invalid_cases = [
@@ -405,5 +405,5 @@ def test_bridge_lower_pir_validates_fp_specs_uniformly(kova, tmp_path, use_const
     for raw_spec in invalid_cases:
         patched = _rewrite_cbpir_fmt_spec(seed_blob, raw_spec, use_const=use_const)
         rc, msg, _ = _lower_cbpir_with_bridge(lib, patched, wasm=wasm)
-        assert rc != KEEL_LLVM_BRIDGE_OK, (raw_spec, use_const, wasm)
+        assert rc != KOVA_LLVM_BRIDGE_OK, (raw_spec, use_const, wasm)
         assert "invalid floating-point format specifier" in msg, (raw_spec, use_const, wasm, msg)

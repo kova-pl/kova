@@ -289,7 +289,7 @@ try {
         'core/obs/log_anchor.kova',
         'core/obs/log_export.kova'
     )
-    foreach ($required in @('bin/kova.exe', 'lib/libkeel_rt.a') + $sharedCore) {
+    foreach ($required in @('bin/kova.exe', 'lib/libkova_rt.a') + $sharedCore) {
         $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue
         if (-not $entry -or $entry.PSIsContainer -or $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Archive is missing $required."

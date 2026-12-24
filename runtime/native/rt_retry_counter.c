@@ -1,5 +1,5 @@
 #define KEEL_RT_WASM_INTERNAL 1
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 
 typedef KEEL_RT_ATOMIC(int64_t) keel_retry_counter_t;
 

@@ -1,7 +1,7 @@
 #ifndef KEEL_OBS_CARRIER_HEARTBEAT_H
 #define KEEL_OBS_CARRIER_HEARTBEAT_H
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #include <stdatomic.h>
 
 typedef struct {

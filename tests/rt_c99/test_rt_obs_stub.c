@@ -6,9 +6,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "keel/runtime/rt_obs_stub.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>
