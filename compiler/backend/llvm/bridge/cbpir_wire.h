@@ -309,7 +309,34 @@ enum CbpirOpcode : uint16_t {
     CBPIR_OP_EXPR_STMT       = 115u,
     CBPIR_OP_VOID_VAL        = 116u,
 
-    CBPIR_OP_COUNT           = 117u,
+    CBPIR_OP_SIMD            = 117u,
+    CBPIR_OP_COUNT           = 118u,
+};
+
+// op0/op1 describe tagged value operands in extra_u32. op2 selects the operation.
+enum CbpirSimdOp : uint16_t {
+    CBPIR_SIMD_SPLAT = 1u,
+    CBPIR_SIMD_LOAD = 2u,
+    CBPIR_SIMD_STORE = 3u,
+    CBPIR_SIMD_ADD = 4u,
+    CBPIR_SIMD_SUB = 5u,
+    CBPIR_SIMD_MUL = 6u,
+    CBPIR_SIMD_FMA = 7u,
+    CBPIR_SIMD_AND = 8u,
+    CBPIR_SIMD_OR = 9u,
+    CBPIR_SIMD_XOR = 10u,
+    CBPIR_SIMD_SHL = 11u,
+    CBPIR_SIMD_LSHR = 12u,
+    CBPIR_SIMD_ROTR = 13u,
+    CBPIR_SIMD_ROTL = 14u,
+    CBPIR_SIMD_EQ = 15u,
+    CBPIR_SIMD_LT = 16u,
+    CBPIR_SIMD_GT = 17u,
+    CBPIR_SIMD_REDUCE_SUM = 18u,
+    CBPIR_SIMD_SHUFFLE = 19u,
+    CBPIR_SIMD_MOVEMASK = 20u,
+    CBPIR_SIMD_EQ_MASK = 21u,
+    CBPIR_SIMD_LT_MASK = 22u,
 };
 
 // ---------------------------------------------------------------------------

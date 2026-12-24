@@ -51,7 +51,7 @@ import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasSto
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
-    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
+    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
     cbpir_shard_fn_digest, cbpir_body_neutral_owner_digest,
 }
 import stage1.pir.cbpir_format.{
@@ -267,7 +267,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
                               shard_fn_digest: u64, is_pruned: bool) -> String {
     let split_dwarf = qbuild_want_split_dwarf(cfg)
     return blake3_hex(
-        "kova-m31-obj-v6\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
+        "kova-m31-obj-v7\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
         (if is_entry && cfg.obs_mode == "train" { "\nkpgo=" + cfg.pgo_build_id } else { "" }) +
@@ -330,6 +330,11 @@ fn qbuild_batch_monos(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
         while sh.fn_ids.len() > keep { let _ = sh.fn_ids.pop() }
     }
     if ids.len() > 0 {
+        // The new mono shard also needs the local inline bodies shared by all CGUs.
+        for fid in shards.index_get(0).fn_ids {
+            let fd = cbpir_read_func(blob, fid)?
+            if cbpir_is_local_inline(fd.flags) { ids.push(fid) }
+        }
         shards.push(CbpirCguShard {
             shard_id: QBUILD_MONO_SHARD, defines_vtables: false,
             fn_ids: ids, inst_weight: ids.len(),
@@ -1179,6 +1184,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
         (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
+        ";cpu=" + backend_opts.cpu +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
         ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
@@ -3013,7 +3019,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let inspect = plan.action == "wire-shape"
     let input = if inspect { qbuild_wire_input(target) catch err { return qbuild_err(err) } } else { target }
     let roots = scan_discover_search_roots(input, compiler_exe)
-    let lock_check = qbuild_validate_project_lock(roots.project_root)
+    let project_root = roots.project_root
+    let lock_check = qbuild_validate_project_lock(project_root)
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
     let prove_stats = driver_has_option(plan, "--prove-stats")
@@ -3022,6 +3029,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         scan_path_join(plan.session.cwd, emit_cbpir_raw)
     } else { emit_cbpir_raw }
     let target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
+    let resolved_cpu = session_resolve_cpu(plan, project_root, target_triple) catch err { return qbuild_err(err) }
+    let mut backend_env = plan.session.opts
+    backend_env.cpu = resolved_cpu
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
     let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
     let pgo_profile = driver_option(plan, "--pgo-profile") ?? { "" }
@@ -3041,7 +3051,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if hot_reload && (self_link || shared || sanitizer_str != "") { return qbuild_err("--hot-reload requires unsanitized native executable or object") }
     let direct_backend = if hot_reload { "direct-strict" } else { driver_option(plan, "--backend") ?? { "" } }
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
-    let no_cache = unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || unsafe { keel_env_get("KOVA_NO_CACHE") } == "1"
+    // codegen_mode feeds object, link and early no-op keys. Older bridges
+    // cannot identify native features, so bypass reuse in that case.
+    let cpu_profile = if resolved_cpu == "native" { lil_host_cpu_profile() } else { "" }
+    let no_cache = unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || (resolved_cpu == "native" && cpu_profile == "")
 
     let libraries_buf = buf_new()
     defer { unsafe { keel_buf_free(libraries_buf) } }
@@ -3120,7 +3133,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if wasm_layered { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
-        "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
         pgo_key +
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
@@ -3132,7 +3145,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
-        env: plan.session.opts,
+        env: backend_env,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
@@ -3245,7 +3258,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let emit_llvm = driver_has_option(plan, "--emit-llvm")
     let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
-    let need_objects = check_bundle || (plan.command == "build" && !emit_llvm) || plan.command == "run" || is_test_cmd
+    let llvm_only = plan.command == "build" && emit_llvm && !emit_obj
+    let need_objects = check_bundle || (plan.command == "build" && !llvm_only) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
@@ -3397,41 +3411,41 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    if (plan.command == "check" && !check_bundle) || (plan.command == "build" && emit_llvm) {
-        if emit_llvm {
-            let ll_target = LilTarget {
-                kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
-                triple: target_triple,
-                data_layout: "",
-            }
-            let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
-            if emit_llvm_dir == "" {
-                let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
-                if plan.command == "build" && plan.output_specified {
-                    let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
-                    defer ir.drop()
-                    qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
-                } else { println(rendered) }
-            } else {
-                if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
-                let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
-                let mut package_index: i64 = 0
-                let mut ti: i64 = 0
-                while ti < graph.topo_order.len() {
-                    let pid = graph.topo_order.index_get(ti)
-                    ti += 1
-                    if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
-                    let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg) catch err { return qbuild_err(err) }
-                    let index_text = i64_text(package_index)
-                    let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
-                    let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
-                    let output_bytes = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM package output") }
-                    qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
-                    output_bytes.drop()
-                    package_index += 1
-                }
+    if emit_llvm {
+        let ll_target = LilTarget {
+            kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
+            triple: target_triple,
+            data_layout: "",
+        }
+        let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
+        if emit_llvm_dir == "" {
+            let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
+            if llvm_only && plan.output_specified {
+                let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
+                defer ir.drop()
+                qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
+            } else { println(rendered) }
+        } else {
+            if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
+            let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
+            let mut package_index: i64 = 0
+            let mut ti: i64 = 0
+            while ti < graph.topo_order.len() {
+                let pid = graph.topo_order.index_get(ti)
+                ti += 1
+                if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
+                let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg) catch err { return qbuild_err(err) }
+                let index_text = i64_text(package_index)
+                let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
+                let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")
+                let output_bytes = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM package output") }
+                qbuild_write_file_bytes(output_path, output_bytes) catch werr { output_bytes.drop(); return qbuild_err(werr) }
+                output_bytes.drop()
+                package_index += 1
             }
         }
+    }
+    if (plan.command == "check" && !check_bundle) || llvm_only {
         if inspect || metadata {
             let pid = qdb_i64(graph.entry_pkg_id)
             let he = db.pkg_hirs.index_get(pid)
@@ -3471,7 +3485,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     ) catch err { return qbuild_err(err) })
     let backend_opts = LilBackendOptions {
         test_heap_budget: test_budget,
-        target: target_triple, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
+        target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
@@ -3573,7 +3587,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
             let keep_backend_opts = LilBackendOptions {
-                target: backend_opts.target, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
+                target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level, sanitizer: backend_opts.sanitizer,
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
