@@ -8,7 +8,7 @@
 #include <time.h>
 
 #ifndef BENCH_OBS_DISABLED
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #endif
 
 #ifdef BENCH_OBS_DISABLED

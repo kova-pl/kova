@@ -270,8 +270,8 @@ class ArtifactTests(unittest.TestCase):
             library_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.write_bytes(b"compiler")
-            adjacent = compiler_dir / "libkeel_rt.a"
-            installed = library_dir / "libkeel_rt.a"
+            adjacent = compiler_dir / "libkova_rt.a"
+            installed = library_dir / "libkova_rt.a"
             adjacent.write_bytes(b"adjacent")
             installed.write_bytes(b"installed")
             self.assertEqual(run.runtime_archive(kova), installed.resolve())

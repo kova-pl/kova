@@ -392,10 +392,10 @@ try {
     $compiler = Join-Path $sdkRoot 'bin/kova.exe'
     $requiredFiles = @(
         'bin/kova.exe',
-        'lib/libkeel_rt.a',
-        'lib/libkeel_crypto_rt.a',
-        'lib/libkeel_rt_compact.a',
-        'lib/libkeel_rt_obs_stub.a'
+        'lib/libkova_rt.a',
+        'lib/libkova_crypto_rt.a',
+        'lib/libkova_rt_compact.a',
+        'lib/libkova_rt_obs_stub.a'
     )
     foreach ($relative in $requiredFiles) {
         $path = Join-Path $sdkRoot $relative

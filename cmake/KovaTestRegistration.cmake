@@ -8,13 +8,13 @@ enable_testing()
 option(KOVA_ENABLE_LEGACY_KIR_CTESTS "Enable pre-Zero-KIR legacy CTest suites and stage1-tests harness" OFF)
 add_test(NAME kova_rt_abi_parity_checker
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
-if(TARGET keel_llvm_bridge)
+if(TARGET kova_llvm_bridge)
     add_executable(kova_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
     if(APPLE AND (KEEL_SHARED_LLVM_BRIDGE OR KEEL_LAZY_LLVM_BRIDGE))
         target_sources(kova_llvm_bridge_abi_tests PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
     endif()
     set_target_properties(kova_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-    target_link_libraries(kova_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
+    target_link_libraries(kova_llvm_bridge_abi_tests PRIVATE kova_llvm_bridge)
     keel_enable_warnings(kova_llvm_bridge_abi_tests)
     keel_apply_host_link_options(kova_llvm_bridge_abi_tests)
 
@@ -290,7 +290,7 @@ set(_keel_native_test_runtime_env)
 if(KEEL_PREBUILT_STAGE1_COMPILER AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The copied compiler embeds its producer's runtime path. Link fixtures
     # against the runtime built for this configuration.
-    list(APPEND _keel_native_test_runtime_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+    list(APPEND _keel_native_test_runtime_env "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>")
 endif()
 
 add_test(NAME kova_rt_core_replay_conformance

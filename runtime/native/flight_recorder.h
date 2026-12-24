@@ -1,7 +1,7 @@
 #ifndef KEEL_OBS_FLIGHT_RECORDER_H
 #define KEEL_OBS_FLIGHT_RECORDER_H
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -21,7 +21,7 @@ enum {
 
 #if defined(__linux__)
 #include "carrier_heartbeat.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_sync.h"
 
 void keel_obs_flight_start(void);
 bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waiter, uint32_t site,

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 
 uint64_t keel_carrier_current_owner_id(void);
 

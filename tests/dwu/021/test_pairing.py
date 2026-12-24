@@ -19,7 +19,7 @@ def exercise(args, root, generator):
     shutil.copytree(repository / "sdk/runtime", source / "sdk/runtime")
     headers = [Path("sdk/runtime/include/keel/runtime_sdk.h")]
     for name in ("rt_alloc.h", "rt_mem.h", "rt_types.h", "rt_collections.h"):
-        relative = Path("runtime/abi/include/keel/runtime") / name
+        relative = Path("runtime/abi/include/kova/runtime") / name
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repository / relative, destination)
@@ -35,7 +35,7 @@ cmake_minimum_required(VERSION 3.23)
 project(pairing_regression LANGUAGES C)
 enable_testing()
 add_library(keel_rt_core_objects OBJECT empty.c)
-add_library(keel_rt_sys_objects OBJECT empty.c)
+add_library(kova_rt_sys_objects OBJECT empty.c)
 add_subdirectory(sdk/runtime)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive-$<CONFIG>.txt"
     CONTENT "$<TARGET_FILE:keel_runtime_sdk>")

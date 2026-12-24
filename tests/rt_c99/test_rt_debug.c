@@ -29,7 +29,7 @@
 #endif
 #endif
 
-#include "keel/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 /* The runtime's private ABI header uses C11 declarations. Keep its actual
  * types and layout while checking the test itself in strict C99 mode. */
 #if defined(__clang__) && __STDC_VERSION__ < 201112L
@@ -40,13 +40,13 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #if defined(__clang__) && __STDC_VERSION__ < 201112L
 #pragma clang diagnostic pop
 #elif defined(__GNUC__) && __STDC_VERSION__ < 201112L
 #pragma GCC diagnostic pop
 #endif
-#include "keel/runtime/rt_stackless.h"
+#include "kova/runtime/rt_stackless.h"
 
 #include <stdio.h>
 #include <stdlib.h>

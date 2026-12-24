@@ -73,7 +73,7 @@ class ObsdLlvmBridgeReachability(unittest.TestCase):
                         text=True,
                         check=True,
                     ).stdout.splitlines()
-                    bridge_refs = [line for line in symbols if "keel_llvm_bridge" in line]
+                    bridge_refs = [line for line in symbols if "llvm_bridge" in line]
                     log_text = log_path.read_text(errors="replace")
                     self.assertEqual([], bridge_refs, log_text)
                     if result.returncode != 0 and "keel_obs_uds_" not in log_text:

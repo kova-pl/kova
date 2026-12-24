@@ -43,7 +43,7 @@ def write_release(directory, tag, target, *, omit_runtime=False, omit_shared_cor
     files = {
         compiler: b"windows test executable" if windows else b"#!/bin/sh\necho 'kova fixture'\n",
         companion: b"windows companion executable" if windows else b"#!/bin/sh\necho 'kova-obsd fixture'\n",
-        "lib/libkeel_rt.a": b"new runtime",
+        "lib/libkova_rt.a": b"new runtime",
         "include/keel/runtime.h": b"new header",
         "std/core.kova": b"new standard library",
         "x/module.kova": b"new package",
@@ -53,7 +53,7 @@ def write_release(directory, tag, target, *, omit_runtime=False, omit_shared_cor
         for module in SHARED_CORE_MODULES
     })
     if omit_runtime:
-        del files["lib/libkeel_rt.a"]
+        del files["lib/libkova_rt.a"]
     if omit_shared_core:
         files = {name: contents for name, contents in files.items()
                  if not name.startswith("core/")}
@@ -126,7 +126,7 @@ class InstallerCases:
         return result.stdout
 
     def seed_install(self):
-        for name in (self.compiler, self.companion, "bin/other-tool", "lib/libkeel_rt.a",
+        for name in (self.compiler, self.companion, "bin/other-tool", "lib/libkova_rt.a",
                      "lib/other.a", "include/keel/other.h", "std/stale.kova", "x/stale.kova"):
             path = self.prefix / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,7 +144,7 @@ class InstallerCases:
         self.assertTrue((self.prefix / self.companion).is_file())
         self.assertFalse((self.prefix / "bin" / "kova-stage1").exists())
         self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
-        self.assertEqual((self.prefix / "lib/libkeel_rt.a").read_bytes(), b"new runtime")
+        self.assertEqual((self.prefix / "lib/libkova_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
         self.assertTrue((self.prefix / "core/obs/ledger.kova").is_file())
         self.assertTrue((self.prefix / "std/core.kova").is_file())
@@ -207,7 +207,7 @@ class InstallerCases:
                 write_release(self.assets, tag, self.target)
                 self.env.update(KOVA_VERSION=tag, KOVA_PREFIX=str(prefix))
                 self.invoke()
-                for name in (self.compiler, self.companion, "lib/libkeel_rt.a"):
+                for name in (self.compiler, self.companion, "lib/libkova_rt.a"):
                     self.assertTrue((prefix / name).is_file(), name)
 
     def test_invalid_nightly_stamps_are_rejected(self):
@@ -297,7 +297,7 @@ class InstallerCases:
     def test_required_files_checked_before_upgrade(self):
         write_release(self.assets, STABLE, self.target, omit_runtime=True)
         original = self.seed_install()
-        self.invoke(error="libkeel_rt.a")
+        self.invoke(error="libkova_rt.a")
         self.assert_preserved(original)
 
     def test_archive_missing_shared_core_obs_sources_is_rejected(self):

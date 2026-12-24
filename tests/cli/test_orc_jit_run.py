@@ -297,21 +297,21 @@ class OrcJitRunTest(unittest.TestCase):
         self.assertEqual(tls_res.stdout, "tls=16\n")
         self.assertIn("kova jit-run fallback reason=thread-local", tls_res.stderr)
 
-    @unittest.skipUnless(_jit_supported(), "prebuilt libkeel_rt.dylib reuse is macOS-only")
+    @unittest.skipUnless(_jit_supported(), "prebuilt libkova_rt.dylib reuse is macOS-only")
     def test_reuses_prebuilt_dylib_and_falls_back_when_absent(self):
         hello = str(ROOT / "examples" / "hello.kova")
-        sibling_dylib = self.compiler.parent / "libkeel_rt.dylib"
+        sibling_dylib = self.compiler.parent / "libkova_rt.dylib"
         if not sibling_dylib.is_file():
             # Respect KEEL_BACKEND_RSP when compiler is in an iterative build dir.
             rsp = os.environ.get("KEEL_BACKEND_RSP", "")
             if rsp:
-                candidate = Path(rsp).resolve().parent / "libkeel_rt.dylib"
+                candidate = Path(rsp).resolve().parent / "libkova_rt.dylib"
                 if candidate.is_file():
                     sibling_dylib = candidate
         if not sibling_dylib.is_file():
-            self.skipTest("prebuilt libkeel_rt.dylib not found")
+            self.skipTest("prebuilt libkova_rt.dylib not found")
 
-        # Cold-cache run must reuse prebuilt libkeel_rt.dylib without creating cache/jit-rt/.
+        # Cold-cache run must reuse prebuilt libkova_rt.dylib without creating cache/jit-rt/.
         res = self.run_kova(
             ["run", hello],
             extra_env={"KEEL_JIT_RUN": "1", "KEEL_JIT_RUN_TRACE": "1", "KEEL_RT_DYLIB": str(sibling_dylib)},
@@ -322,7 +322,7 @@ class OrcJitRunTest(unittest.TestCase):
         self.assertIn("kova jit-run ok ", res.stderr)
         self.assertFalse((self.cache / "jit-rt").exists())
 
-        # When prebuilt libkeel_rt.dylib is absent in an isolated toolchain dir, fall back to building jit-rt.
+        # When prebuilt libkova_rt.dylib is absent in an isolated toolchain dir, fall back to building jit-rt.
         isolated_bin = self.tmp_path / "isolated-bin"
         isolated_lib = self.tmp_path / "isolated-rt"
         isolated_bin.mkdir()
@@ -330,7 +330,7 @@ class OrcJitRunTest(unittest.TestCase):
         isolated_kova = isolated_bin / "kova"
         shutil.copy2(self.compiler, isolated_kova)
         rt_dir = sibling_dylib.parent
-        for name in ("libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a"):
+        for name in ("libkova_rt.a", "libkova_rt_core.a", "libkova_crypto_rt.a"):
             src = rt_dir / name
             if src.is_file():
                 shutil.copy2(src, isolated_lib / name)
@@ -341,7 +341,7 @@ class OrcJitRunTest(unittest.TestCase):
         fb_env["KEEL_GLOBAL_CACHE_DIR"] = str(self.cache)
         fb_env["KEEL_JIT_RUN"] = "1"
         fb_env["KEEL_JIT_RUN_TRACE"] = "1"
-        fb_env["KEEL_RT_LIB"] = str(isolated_lib / "libkeel_rt.a")
+        fb_env["KEEL_RT_LIB"] = str(isolated_lib / "libkova_rt.a")
         fb_env.pop("KEEL_RT_DYLIB", None)
         fb_env.pop("KEEL_BACKEND_RSP", None)
         fb = subprocess.run(

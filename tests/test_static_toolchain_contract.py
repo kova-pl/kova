@@ -194,7 +194,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         for archive in ("libssl.a", "libcrypto.a"):
             self.assertEqual(cmake.count(f"find_file(_keel_static_{archive[3:-2]} {archive}"), 1)
         runtime_sources = re.search(
-            r"add_library\(keel_rt_sys_objects OBJECT\n(.*?)\n\)",
+            r"add_library\(kova_rt_sys_objects OBJECT\n(.*?)\n\)",
             cmake,
             re.DOTALL,
         )
@@ -217,7 +217,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             static_binding.group(1),
         )
         self.assertIn(
-            "target_compile_definitions(keel_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)",
+            "target_compile_definitions(kova_rt_tls_static PRIVATE KEEL_TLS_STATIC_AWS_LC)",
             cmake,
         )
         crypto = re.search(
@@ -228,10 +228,10 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         )
         self.assertIsNotNone(crypto)
         self.assertIn('"${_keel_static_crypto}"', crypto.group(1))
-        self.assertIn("add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
-        self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt', crypto.group(1))
+        self.assertIn("add_library(kova_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
+        self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt', crypto.group(1))
         self.assertIn(
-            '${_keel_rt_system_libraries} keel_crypto_rt)',
+            '${_kova_rt_system_libraries} kova_crypto_rt)',
             cmake,
         )
         self.assertNotIn(
@@ -463,15 +463,15 @@ class GenBackendRspStaticTests(unittest.TestCase):
             "libclang_rt.builtins-x86_64.a",
         ):
             (self.sdk_lib / archive).write_bytes(b"!<arch>\n")
-        (self.build / "libkeel_llvm_bridge.a").write_bytes(b"!<arch>\n")
-        (self.build / "libkeel_rt.a").write_bytes(b"!<arch>\n")
+        (self.build / "libkova_llvm_bridge.a").write_bytes(b"!<arch>\n")
+        (self.build / "libkova_rt.a").write_bytes(b"!<arch>\n")
 
     def write_link_txt(self, extra):
         link_txt = self.build / "CMakeFiles" / "kova-seed-boot.dir" / "link.txt"
         link_txt.write_text(
             f"/usr/bin/clang -static -Wl,-z,stack-size=8388608 -nostdlib++ "
             f"CMakeFiles/kova-seed-boot.dir/bootstrap/boot_from_bc.c.o "
-            f"-o kova-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
+            f"-o kova-seed-boot libkova_llvm_bridge.a libkova_rt.a "
             f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
             encoding="utf-8",
         )

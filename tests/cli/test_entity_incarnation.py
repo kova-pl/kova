@@ -19,7 +19,7 @@ def run_native(tmp_path, source, opt, sdk=ROOT):
     exe = tmp_path / "program"
     env = dict(os.environ, KOVA_STD_DIR=str(sdk / "std"), KEEL_STD_DIR=str(sdk / "std"),
                KEEL_SOURCE_ROOT=str(sdk), KEEL_INSTALLED_ROOT=str(sdk),
-               KEEL_RT_LIB=str(KOVA.with_name("libkeel_rt.a")), KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache"), KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+               KEEL_RT_LIB=str(KOVA.with_name("libkova_rt.a")), KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache"), KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
     compiler = KOVA if sdk == ROOT else stage_distribution_compiler(KOVA, sdk)
     build = subprocess.run([compiler, "build", main, "--backend=llvm", "--verify-llvm",
                             f"--opt={opt}", "-o", exe],

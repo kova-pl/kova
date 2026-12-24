@@ -42,7 +42,7 @@ def probe(build: Path) -> None:
         env = dict(os.environ, KEEL_SOURCE_ROOT=str(root), KEEL_INSTALLED_ROOT=str(sources),
                    KOVA_STD_DIR=str(sources / "std"), KEEL_STD_DIR=str(sources / "std"),
                    KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0", KEEL_GLOBAL_CACHE_DIR=tmp,
-                   KEEL_CGU_COUNT="1", KEEL_CGU_JOBS="1", KEEL_RT_LIB=str(build / "libkeel_rt.a"),
+                   KEEL_CGU_COUNT="1", KEEL_CGU_JOBS="1", KEEL_RT_LIB=str(build / "libkova_rt.a"),
                    KEEL_BACKEND_RSP=str(response), KOVA_BOOTSTRAP_WITHOUT_RT_CORE="1")
         for budget, status in ((65536, 42), (64, 101)):
             source = Path(tmp) / f"cell{budget}.kova"

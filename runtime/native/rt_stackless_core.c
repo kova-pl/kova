@@ -2,9 +2,9 @@
  * O(1) Iterative Trampoline, and Sync Dual-Entry Block-On Driver.
  * Kept strictly independent of libkova_rt_core.a so bootstrap / C99 / minimal
  * static links never pull in high-level Kova runtime park wrappers. */
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_perf_counters.h"
 #include "rt_stackless_internal.h"
 
 #include <stdlib.h>

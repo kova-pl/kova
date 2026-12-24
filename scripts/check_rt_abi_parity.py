@@ -98,7 +98,7 @@ def read_manifest(path):
 def audit_runtime_loc(root):
     groups = {
         "C sources": sorted(root.glob("runtime/native/*.c")),
-        "C headers": sorted([*root.glob("runtime/native/*.h"), *root.glob("runtime/abi/include/keel/runtime/*.h")]),
+        "C headers": sorted([*root.glob("runtime/native/*.h"), *root.glob("runtime/abi/include/kova/runtime/*.h")]),
         "Kova sources": sorted(root.glob("runtime/**/*.kova")),
     }
     totals = {}

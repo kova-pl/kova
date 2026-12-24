@@ -152,13 +152,13 @@ def wasm_runtime_archive(kova: Path) -> Path:
     compiler_dir = kova.resolve().parent
     lib = compiler_dir.parent / "lib"
     search_dirs = (lib / "wasm32", compiler_dir, lib)
-    for name in ("libkova_rt_wasip2.a", "libkeel_rt.a"):
+    for name in ("libkova_rt_wasip2.a", "libkova_rt.a"):
         for directory in search_dirs:
             candidate = directory / name
             if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
-        f"no libkova_rt_wasip2.a or libkeel_rt.a found beside {kova} "
+        f"no libkova_rt_wasip2.a or libkova_rt.a found beside {kova} "
         f"or in {compiler_dir.parent / 'lib'}"
     )
 

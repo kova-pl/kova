@@ -41,7 +41,7 @@ class RepositoryFixture(unittest.TestCase):
         self.write(helper.HARNESS_INPUTS[1], "package harness\nimport kova_s1\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
-        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("runtime/abi/include/kova/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", self.cmake_document())
         self.write("CMakePresets.json", "{}\n")
@@ -97,9 +97,9 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}")
         message(FATAL_ERROR "missing bridge")
     endif()
-    add_library(keel_llvm_bridge STATIC IMPORTED)
+    add_library(kova_llvm_bridge STATIC IMPORTED)
 else()
-    add_executable(keel_llvm_bridge_worker compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    add_executable(kova_llvm_bridge_worker compiler/backend/llvm/bridge/llvm_bridge.cpp)
 endif()
 set(_keel_bridge_libs ${_keel_bridge_libs})
 """
@@ -331,8 +331,8 @@ lazy import std . bytes . { Bytes as Buffer }
         self.write(
             "CMakeLists.txt",
             self.cmake_document().replace(
-                "add_executable(keel_llvm_bridge_worker",
-                "add_executable(keel_llvm_bridge_worker_v2",
+                "add_executable(kova_llvm_bridge_worker",
+                "add_executable(kova_llvm_bridge_worker_v2",
             ),
         )
         changed = self.keys()
@@ -495,7 +495,7 @@ class NativeKeysTests(RepositoryFixture):
             "runtime/fs/walk.kova", "runtime/host/cache_c_abi_exports.kova",
             "bootstrap/seed_debug_os_stubs.c",
             "runtime/debug/packet.kova", "runtime/os/c_abi_exports.kova", "runtime/host/os_c_abi_exports.kova",
-            "runtime/arch/native.S", "runtime/abi/include/keel/runtime/rt.h",
+            "runtime/arch/native.S", "runtime/abi/include/kova/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_bc.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
         ):
@@ -577,10 +577,10 @@ class NativeKeysTests(RepositoryFixture):
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "compiler/backend/llvm/bridge/llvm_bridge.h",
             "runtime/native/hotpatch_reloc_core.h",
-            "cmake/KeelSharedLlvmBridge.cmake",
-            "cmake/keel_llvm_bridge.def",
-            "cmake/keel_llvm_bridge.exports",
-            "cmake/keel_llvm_bridge.map",
+            "cmake/KovaSharedLlvmBridge.cmake",
+            "cmake/kova_llvm_bridge.def",
+            "cmake/kova_llvm_bridge.exports",
+            "cmake/kova_llvm_bridge.map",
         ):
             with self.subTest(path=path):
                 self.write(path, "new bridge input\n")
@@ -623,7 +623,7 @@ class NativeKeysTests(RepositoryFixture):
         previous = baseline
         for relative in (
             "runtime/native/rt_carrier.c",
-            "runtime/abi/include/keel/runtime/cache_fixture.h",
+            "runtime/abi/include/kova/runtime/cache_fixture.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "bootstrap/boot_from_bc.c",
             "tests/rt_c99/test_rt_carrier_sched.c",
@@ -952,9 +952,9 @@ class ArtifactFixture(RepositoryFixture):
         quote = '"' if windows else ""
         separator = "\\" if windows else "/"
         lines = [
-            f"{quote}{self.build}{separator}libkeel_rt.a{quote}",
+            f"{quote}{self.build}{separator}libkova_rt.a{quote}",
             "-lm",
-            f"{quote}{self.build}{separator}libkeel_crypto_rt.a{quote}",
+            f"{quote}{self.build}{separator}libkova_crypto_rt.a{quote}",
         ]
         return self.artifact("keel_backend_libs.rsp", "\n".join(lines).encode())
 
@@ -966,7 +966,7 @@ class ArtifactFixture(RepositoryFixture):
             self.artifact(f"kova-obsd{suffix}", b"obsd", executable=True)
             self.backend()
         elif layer == "bridge":
-            library = "keel_llvm_bridge.lib" if windows else "libkeel_llvm_bridge.a"
+            library = "kova_llvm_bridge.lib" if windows else "libkova_llvm_bridge.a"
             self.artifact(library, b"bridge")
             self.backend()
         elif layer == "runtime":
@@ -990,9 +990,9 @@ class ArtifactFixture(RepositoryFixture):
 class RoundTripTests(ArtifactFixture):
     def test_shared_bridge_bundles_round_trip(self):
         platforms = (
-            ("macos", "libkeel_llvm_bridge.dylib", None),
-            ("linux", "libkeel_llvm_bridge.so", None),
-            ("windows", "keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
+            ("macos", "libkova_llvm_bridge.dylib", None),
+            ("linux", "libkova_llvm_bridge.so", None),
+            ("windows", "kova_llvm_bridge.dll", "kova_llvm_bridge.lib"),
         )
         for os_name, library, implib in platforms:
             with self.subTest(os_name=os_name):
@@ -1045,11 +1045,11 @@ class RoundTripTests(ArtifactFixture):
                 outputs = self.stage_restore(layer, "linux")
                 if layer == "bridge":
                     self.assertEqual(
-                        Path(outputs["bridge_lib"]), self.destination / "libkeel_llvm_bridge.a"
+                        Path(outputs["bridge_lib"]), self.destination / "libkova_llvm_bridge.a"
                     )
                 elif layer == "runtime":
                     self.assertEqual(Path(outputs["runtime_dir"]), self.destination)
-                    self.assertEqual(os.stat(self.destination / "libkeel_rt.a").st_mode & 0o111, 0)
+                    self.assertEqual(os.stat(self.destination / "libkova_rt.a").st_mode & 0o111, 0)
                 else:
                     self.assertEqual(
                         Path(outputs["stage1_compiler"]),
@@ -1075,7 +1075,7 @@ class RoundTripTests(ArtifactFixture):
                 if layer == "bridge":
                     self.assertEqual(
                         Path(outputs["bridge_lib"]),
-                        self.destination / "keel_llvm_bridge.lib",
+                        self.destination / "kova_llvm_bridge.lib",
                     )
                 elif layer == "compiler":
                     self.assertTrue(Path(outputs["stage1_compiler"]).name.endswith(".exe"))
@@ -1088,7 +1088,7 @@ class RoundTripTests(ArtifactFixture):
                     )
                 if layer == "runtime":
                     self.assertTrue(
-                        (self.destination / "keel_rt_sys.lib").is_file()
+                        (self.destination / "kova_rt_sys.lib").is_file()
                     )
 
     def test_stage_infers_windows_layout_without_os(self):
@@ -1114,7 +1114,7 @@ class RoundTripTests(ArtifactFixture):
             "bridge", self.cache, self.destination, self.key, self.root / "other build"
         )
         restored = (self.destination / "keel_backend_libs.rsp").read_text()
-        self.assertIn(f"{self.root / 'other build'}/libkeel_rt.a", restored)
+        self.assertIn(f"{self.root / 'other build'}/libkova_rt.a", restored)
         self.assertNotIn(helper.BUILD_DIR_TOKEN, restored)
 
     def test_windows_rsp_tokenization_preserves_quoting(self):
@@ -1128,17 +1128,17 @@ class RoundTripTests(ArtifactFixture):
             windows=True,
         )
         restored = (self.destination / "keel_backend_libs.rsp").read_text()
-        self.assertIn(r"C:\work\build\libkeel_rt.a", restored)
+        self.assertIn(r"C:\work\build\libkova_rt.a", restored)
 
     def test_windows_unquoted_backslash_paths_are_preserved(self):
         rsp = self.build / "keel_backend_libs.rsp"
         rsp.parent.mkdir(parents=True, exist_ok=True)
         rsp.write_text(
-            f"C:\\build\\libkeel_rt.a\n"
-            f'"{self.build}\\libkeel_crypto_rt.a"\n',
+            f"C:\\build\\libkova_rt.a\n"
+            f'"{self.build}\\libkova_crypto_rt.a"\n',
             encoding="utf-8",
         )
-        self.artifact("keel_llvm_bridge.lib", b"bridge")
+        self.artifact("kova_llvm_bridge.lib", b"bridge")
         helper.stage_layer("bridge", self.build, self.cache, self.key, "windows")
         self.assertIn(
             helper.BUILD_DIR_TOKEN,
@@ -1161,7 +1161,7 @@ class Stage1ExecutableTests(ArtifactFixture):
         self.artifact(f"stage1-bin/{compiler}", b"compiler", executable=True)
         for sidecar in sidecars:
             self.artifact(sidecar, sidecar.encode())
-        self.artifact("libkeel_rt.a", b"runtime")
+        self.artifact("libkova_rt.a", b"runtime")
         self.artifact("libkova_rt_core.a", b"runtime core")
         self.artifact("std/io.kova", b"stdlib")
         return helper.stage_layer(
@@ -1216,7 +1216,7 @@ class Stage1ExecutableTests(ArtifactFixture):
                 with self.assertRaises(helper.CacheError):
                     self.restore()
         helper.atomic_json(manifest_path, manifest)
-        for name in ("kova", "libkeel_llvm_bridge.dylib"):
+        for name in ("kova", "libkova_llvm_bridge.dylib"):
             with self.subTest(file=name):
                 path = self.cache / name
                 contents = path.read_bytes()
@@ -1224,11 +1224,11 @@ class Stage1ExecutableTests(ArtifactFixture):
                 with self.assertRaisesRegex(helper.CacheError, "SHA-256"):
                     self.restore()
                 path.write_bytes(contents)
-        (self.cache / "libkeel_rt.a").touch()
+        (self.cache / "libkova_rt.a").touch()
         with self.assertRaisesRegex(helper.CacheError, "inventory"):
             self.restore()
-        (self.cache / "libkeel_rt.a").unlink()
-        (self.cache / "libkeel_llvm_bridge.dylib").unlink()
+        (self.cache / "libkova_rt.a").unlink()
+        (self.cache / "libkova_llvm_bridge.dylib").unlink()
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(helper.main([
                 "restore", "--layer", "stage1-exe", "--os", "macos",
@@ -1257,10 +1257,10 @@ class Stage1ExecutableTests(ArtifactFixture):
 
 class VerificationTests(ArtifactFixture):
     def test_incomplete_windows_shared_bridge_bundle_is_rejected(self):
-        self.artifact("keel_llvm_bridge.dll", b"shared bridge")
-        with self.assertRaisesRegex(helper.CacheError, "keel_llvm_bridge.lib"):
+        self.artifact("kova_llvm_bridge.dll", b"shared bridge")
+        with self.assertRaisesRegex(helper.CacheError, "kova_llvm_bridge.lib"):
             helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
-        self.artifact("keel_llvm_bridge.lib", b"import library")
+        self.artifact("kova_llvm_bridge.lib", b"import library")
         manifest = helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
         manifest["files"].pop()
         helper.atomic_json(self.cache / helper.MANIFEST_NAME, manifest)
@@ -1271,7 +1271,7 @@ class VerificationTests(ArtifactFixture):
     def test_tampered_file_is_a_clean_miss(self):
         self.make_layer("bridge", "linux")
         helper.stage_layer("bridge", self.build, self.cache, self.key, "linux")
-        (self.cache / "libkeel_llvm_bridge.a").write_bytes(b"tampered")
+        (self.cache / "libkova_llvm_bridge.a").write_bytes(b"tampered")
         with redirect_stdout(io.StringIO()) as output, \
                 redirect_stderr(io.StringIO()):
             code = helper.main([
@@ -1284,7 +1284,7 @@ class VerificationTests(ArtifactFixture):
             ])
         self.assertEqual(code, 0)
         self.assertIn("hit=false", output.getvalue())
-        self.assertFalse((self.destination / "libkeel_llvm_bridge.a").exists())
+        self.assertFalse((self.destination / "libkova_llvm_bridge.a").exists())
 
     def test_missing_file_and_missing_manifest_are_clean_misses(self):
         self.make_layer("runtime", "linux")
@@ -1293,7 +1293,7 @@ class VerificationTests(ArtifactFixture):
             with self.subTest(action=action):
                 shutil.rmtree(self.destination, ignore_errors=True)
                 if action == "missing-file":
-                    (self.cache / "libkeel_rt_compact.a").unlink()
+                    (self.cache / "libkova_rt_compact.a").unlink()
                 else:
                     (self.cache / "cache-manifest.json").unlink()
                 result = subprocess.run(

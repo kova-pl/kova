@@ -345,7 +345,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.write('compiler-source/std/checkout_probe.kova', 'package std.checkout_probe\nimport checkout_leaf\npub struct CheckoutLayout { bytes: []u8 }\n')
         leaf = self.write('compiler-source/std/checkout_leaf.kova', 'package std.checkout_probe\n')
         checkout_compiler = stage_distribution_compiler(Path(COMPILER), checkout)
-        header = 'runtime/abi/include/keel/runtime/rt_types.h'
+        header = 'runtime/abi/include/kova/runtime/rt_types.h'
         self.write(f'compiler-source/{header}', (ROOT / header).read_text(encoding='utf-8'))
         checkout_env = self.env(KEEL_STD_DIR=None, KEEL_INSTALLED_ROOT=None)
         initial = self.run_check(entry, '--format=json', compiler=checkout_compiler, cwd=checkout, env=checkout_env)

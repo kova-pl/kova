@@ -282,7 +282,7 @@ class RuntimeArchiveTest(unittest.TestCase):
             compiler_dir.mkdir()
             kova = compiler_dir / "kova"
             kova.touch()
-            adjacent = compiler_dir / "libkeel_rt.a"
+            adjacent = compiler_dir / "libkova_rt.a"
             adjacent.touch()
             self.assertEqual(RUN.wasm_runtime_archive(kova), adjacent.resolve())
 

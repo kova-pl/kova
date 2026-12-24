@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_mem.h"
 
 #ifdef __cplusplus
 extern "C" {

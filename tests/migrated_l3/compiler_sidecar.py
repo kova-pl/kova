@@ -16,9 +16,9 @@ def stage_distribution_compiler(compiler: Path, root: Path) -> Path:
 
 def stage_shared_bridge(compiler: Path, executable: Path) -> Path | None:
     name = {
-        "darwin": "libkeel_llvm_bridge.dylib",
-        "win32": "keel_llvm_bridge.dll",
-    }.get(sys.platform, "libkeel_llvm_bridge.so")
+        "darwin": "libkova_llvm_bridge.dylib",
+        "win32": "kova_llvm_bridge.dll",
+    }.get(sys.platform, "libkova_llvm_bridge.so")
     bridge = compiler.with_name(name)
     destination = executable.with_name(name)
     if not bridge.is_file():

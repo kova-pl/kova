@@ -82,7 +82,7 @@ class LinkArgsTest(CliTest):
         obj = self.work / "exports.o"
         source = ROOT / "tests/fixtures/c_abi_shared_lib.kova"
         self.kova("build", source, "--emit-obj", "--export-only", "-o", obj)
-        c_file = self.write("host.c", """#include <keel/runtime/rt_wait_core.h>
+        c_file = self.write("host.c", """#include <kova/runtime/rt_wait_core.h>
 #include <stdint.h>
 
 int64_t keel_fib_runtime(int64_t);
@@ -101,7 +101,7 @@ int main(void) {
         self.assertEqual(json.loads(self.kova("print-link-args", f"--target={info['target']}", "--json")), info)
         self.assertFalse(any("--start-group" in arg for arg in args))
         archives = [Path(arg) for arg in args if arg.endswith(".a")]
-        self.assertEqual([path.name for path in archives], ["libkeel_rt.a", "libkeel_crypto_rt.a"])
+        self.assertEqual([path.name for path in archives], ["libkova_rt.a", "libkova_crypto_rt.a"])
         self.assertTrue(all(path.is_file() and path.parent == self.sdk / "lib" for path in archives))
         self.assertFalse((self.sdk / "lib/libkova_rt_core.a").exists())
 

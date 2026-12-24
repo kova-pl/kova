@@ -1,4 +1,4 @@
-"""Targeted tests for Debug dynamic libkeel_rt.dylib linking and -dead_strip omission."""
+"""Targeted tests for Debug dynamic libkova_rt.dylib linking and -dead_strip omission."""
 
 from __future__ import annotations
 
@@ -35,7 +35,10 @@ def _raise_stack_limit() -> None:
     stack = 32 * 1024 * 1024
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     if 0 < soft < stack and (hard == resource.RLIM_INFINITY or hard >= stack):
-        resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
+        try:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
+        except (OSError, ValueError):
+            pass
 
 
 def _resolve_compiler_and_dylib() -> tuple[Path | None, Path | None]:
@@ -48,20 +51,20 @@ def _resolve_compiler_and_dylib() -> tuple[Path | None, Path | None]:
         candidates.append(ROOT / rel)
     for exe in candidates:
         if exe.is_file():
-            dylib = exe.parent / "libkeel_rt.dylib"
+            dylib = exe.parent / "libkova_rt.dylib"
             if dylib.is_file():
                 return exe, dylib
     return None, None
 
 
-@unittest.skipUnless(sys.platform == "darwin", "libkeel_rt.dylib is macOS-only")
+@unittest.skipUnless(sys.platform == "darwin", "libkova_rt.dylib is macOS-only")
 class DebugDylibLinkTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         _raise_stack_limit()
         cls.compiler, cls.dylib = _resolve_compiler_and_dylib()
         if cls.compiler is None or cls.dylib is None:
-            raise unittest.SkipTest("kova binary with sibling libkeel_rt.dylib not found")
+            raise unittest.SkipTest("kova binary with sibling libkova_rt.dylib not found")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="kova-debug-dylib-")
@@ -71,22 +74,28 @@ class DebugDylibLinkTest(unittest.TestCase):
     def _base_env(self, **overrides: str) -> dict[str, str]:
         env = os.environ.copy()
         for key in (
+            "KOVA_RT_LIB",
             "KEEL_RT_LIB",
+            "KOVA_RT_DYLIB",
             "KEEL_RT_DYLIB",
+            "KOVA_DEBUG_STATIC_RT",
             "KEEL_DEBUG_STATIC_RT",
+            "KOVA_BACKEND_RSP",
             "KEEL_BACKEND_RSP",
+            "KOVA_GLOBAL_CACHE_DIR",
             "KEEL_GLOBAL_CACHE_DIR",
+            "KOVA_LOCAL_CACHE_DIR",
             "KEEL_LOCAL_CACHE_DIR",
+            "KOVA_BRIDGE_WORKER_CACHE_DIR",
             "KEEL_BRIDGE_WORKER_CACHE_DIR",
         ):
             env.pop(key, None)
-        env["KEEL_SOURCE_ROOT"] = str(ROOT)
-        env["KEEL_INSTALLED_ROOT"] = str(ROOT)
+        env["KOVA_SOURCE_ROOT"] = str(ROOT)
+        env["KOVA_INSTALLED_ROOT"] = str(ROOT)
         env["KOVA_STD_DIR"] = str(ROOT / "std")
-        env["KEEL_STD_DIR"] = str(ROOT / "std")
-        env["KEEL_GLOBAL_CACHE_DIR"] = str(self.work / "global-cache")
-        env["KEEL_LOCAL_CACHE_DIR"] = str(self.work / "local-cache")
-        env["KEEL_BRIDGE_WORKER_CACHE_DIR"] = str(self.work / "bridge-cache")
+        env["KOVA_GLOBAL_CACHE_DIR"] = str(self.work / "global-cache")
+        env["KOVA_LOCAL_CACHE_DIR"] = str(self.work / "local-cache")
+        env["KOVA_BRIDGE_WORKER_CACHE_DIR"] = str(self.work / "bridge-cache")
         env.update(overrides)
         return env
 
@@ -117,7 +126,7 @@ class DebugDylibLinkTest(unittest.TestCase):
 
     def test_dylib_install_name(self):
         out = self._run(["otool", "-D", self.dylib]).strip().splitlines()
-        self.assertEqual(out[-1].strip(), "@rpath/libkeel_rt.dylib")
+        self.assertEqual(out[-1].strip(), "@rpath/libkova_rt.dylib")
 
     def test_debug_links_dylib_without_dead_strip_and_runs(self):
         src = self.work / "app.kova"
@@ -127,7 +136,7 @@ class DebugDylibLinkTest(unittest.TestCase):
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
 
         libs = self._otool_libs(exe)
-        self.assertIn("@rpath/libkeel_rt.dylib", libs)
+        self.assertIn("@rpath/libkova_rt.dylib", libs)
         load_cmds = self._otool_load(exe)
         self.assertIn(str(self.dylib.parent.resolve()), load_cmds)
         self.assertIn("dead_sentinel_fn", self._nm_symbols(exe))
@@ -137,10 +146,10 @@ class DebugDylibLinkTest(unittest.TestCase):
         src = self.work / "app.kova"
         src.write_text(SAMPLE_SOURCE, encoding="utf-8")
         exe = self.work / "app-debug-static"
-        env = self._base_env(KEEL_DEBUG_STATIC_RT="1")
+        env = self._base_env(KOVA_DEBUG_STATIC_RT="1")
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
 
-        self.assertNotIn("libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertNotIn("libkova_rt.dylib", self._otool_libs(exe))
         self.assertNotIn("dead_sentinel_fn", self._nm_symbols(exe))
         self.assertEqual(self._run([exe], env=env).strip(), EXPECTED_OUT)
 
@@ -151,7 +160,7 @@ class DebugDylibLinkTest(unittest.TestCase):
         env = self._base_env()
         self._run([self.compiler, "build", src, "--release", "-o", exe], env=env)
 
-        self.assertNotIn("libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertNotIn("libkova_rt.dylib", self._otool_libs(exe))
         self.assertNotIn("dead_sentinel_fn", self._nm_symbols(exe))
         self.assertEqual(self._run([exe], env=env).strip(), EXPECTED_OUT)
 
@@ -165,7 +174,7 @@ class DebugDylibLinkTest(unittest.TestCase):
             shutil.copytree(ROOT / tree, isolated_root / tree)
         compiler_copy = isolated_bin / "kova"
         shutil.copy2(self.compiler, compiler_copy)
-        for name in ("libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a"):
+        for name in ("libkova_rt.a", "libkova_rt_core.a", "libkova_crypto_rt.a"):
             src_lib = self.compiler.parent / name
             if src_lib.is_file():
                 shutil.copy2(src_lib, isolated_lib / name)
@@ -175,21 +184,20 @@ class DebugDylibLinkTest(unittest.TestCase):
 
         exe_static = self.work / "app-fallback"
         env_fallback = self._base_env(
-            KEEL_INSTALLED_ROOT=str(isolated_root),
-            KEEL_SOURCE_ROOT=str(isolated_root),
+            KOVA_INSTALLED_ROOT=str(isolated_root),
+            KOVA_SOURCE_ROOT=str(isolated_root),
             KOVA_STD_DIR=str(isolated_root / "std"),
-            KEEL_STD_DIR=str(isolated_root / "std"),
-            KEEL_RT_LIB=str(isolated_lib / "libkeel_rt.a"),
+            KOVA_RT_LIB=str(isolated_lib / "libkova_rt.a"),
         )
         self._run([compiler_copy, "build", src, "--opt=0", "-o", exe_static], env=env_fallback)
-        self.assertNotIn("libkeel_rt.dylib", self._otool_libs(exe_static))
+        self.assertNotIn("libkova_rt.dylib", self._otool_libs(exe_static))
         self.assertIn("dead_sentinel_fn", self._nm_symbols(exe_static))
         self.assertEqual(self._run([exe_static], env=env_fallback).strip(), EXPECTED_OUT)
 
         exe_override = self.work / "app-override"
-        env_override = dict(env_fallback, KEEL_RT_DYLIB=str(self.dylib))
+        env_override = dict(env_fallback, KOVA_RT_DYLIB=str(self.dylib))
         self._run([compiler_copy, "build", src, "--opt=0", "-o", exe_override], env=env_override)
-        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe_override))
+        self.assertIn("@rpath/libkova_rt.dylib", self._otool_libs(exe_override))
         self.assertIn("dead_sentinel_fn", self._nm_symbols(exe_override))
         self.assertEqual(self._run([exe_override], env=env_override).strip(), EXPECTED_OUT)
 
@@ -203,21 +211,21 @@ class DebugDylibLinkTest(unittest.TestCase):
         env = self._base_env()
 
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
-        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertIn("@rpath/libkova_rt.dylib", self._otool_libs(exe))
         self.assertEqual(self._run([exe], env=env).strip(), "v1")
 
         # No-op rebuild hits link/noop cache while keeping dynamic linkage.
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
-        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertIn("@rpath/libkova_rt.dylib", self._otool_libs(exe))
         self.assertEqual(self._run([exe], env=env).strip(), "v1")
 
-        # Source edit relinks dynamically against libkeel_rt.dylib.
+        # Source edit relinks dynamically against libkova_rt.dylib.
         src.write_text(
             'package main\nimport std.io.{println}\nfn main() { println("v2") }\n',
             encoding="utf-8",
         )
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
-        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertIn("@rpath/libkova_rt.dylib", self._otool_libs(exe))
         self.assertEqual(self._run([exe], env=env).strip(), "v2")
 
     def test_debug_dylib_noop_skips_cas_copy_and_invalidates_on_dylib_change(self):
@@ -229,9 +237,9 @@ class DebugDylibLinkTest(unittest.TestCase):
         exe = proj / "app-fastpath"
         rt_dir = self.work / "rt"
         rt_dir.mkdir()
-        dylib_copy = rt_dir / "libkeel_rt.dylib"
+        dylib_copy = rt_dir / "libkova_rt.dylib"
         shutil.copy2(self.dylib, dylib_copy)
-        env = self._base_env(KEEL_RT_DYLIB=str(dylib_copy))
+        env = self._base_env(KOVA_RT_DYLIB=str(dylib_copy))
 
         first = json.loads(
             self._run([self.compiler, "build", proj, "--opt=0", "-o", exe, "--timings", "--format=json"], env=env)
@@ -240,7 +248,7 @@ class DebugDylibLinkTest(unittest.TestCase):
         self.assertFalse(first.get("noop_fastpath"))
         self.assertEqual(self._run([exe], env=env).strip(), EXPECTED_OUT)
 
-        global_cache = Path(env["KEEL_GLOBAL_CACHE_DIR"])
+        global_cache = Path(env["KOVA_GLOBAL_CACHE_DIR"])
         self.assertEqual(list((global_cache / "link-actions-v2").glob("*/*")), [])
         exe_bytes = exe.read_bytes()
         self.assertFalse(
@@ -255,9 +263,9 @@ class DebugDylibLinkTest(unittest.TestCase):
         self.assertTrue(noop.get("noop_fastpath"))
         self.assertFalse(noop.get("noop_restored"))
 
-        # Replacing libkeel_rt.dylib (even preserving size & mtime) must invalidate noop.
+        # Replacing libkova_rt.dylib (even preserving size & mtime) must invalidate noop.
         stat = dylib_copy.stat()
-        replacement = rt_dir / "libkeel_rt_replacement.dylib"
+        replacement = rt_dir / "libkova_rt_replacement.dylib"
         shutil.copy2(dylib_copy, replacement)
         data = bytearray(replacement.read_bytes())
         data[-1] ^= 0x01
@@ -278,11 +286,11 @@ class DebugDylibLinkTest(unittest.TestCase):
             .splitlines()[-1]
         )
         self.assertFalse(rebuilt.get("noop_fastpath"))
-        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
+        self.assertIn("@rpath/libkova_rt.dylib", self._otool_libs(exe))
 
         # Static RT and Release continue publishing executable blobs to CAS.
         exe_static = proj / "app-static-cas"
-        self._run([self.compiler, "build", proj, "--opt=0", "-o", exe_static], env=self._base_env(KEEL_DEBUG_STATIC_RT="1"))
+        self._run([self.compiler, "build", proj, "--opt=0", "-o", exe_static], env=self._base_env(KOVA_DEBUG_STATIC_RT="1"))
         self.assertTrue(list((global_cache / "link-actions-v2").glob("*/*")))
 
 

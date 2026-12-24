@@ -1,5 +1,5 @@
 /* Keep carrier fallbacks separate from the Stage-1 wait-core exports. */
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 
 #define SEED_WAIT_STUB(result, name, ...) result name(__VA_ARGS__) { abort(); }

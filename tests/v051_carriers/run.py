@@ -138,7 +138,7 @@ def main():
     summary = dict(compiler=digest(compiler), host=platform.platform(), complete=False,
                    sources={source.name: digest(source) for source in sorted(HERE.glob("*.kova"))},
                    adjacent_archives={file.name: digest(file) for file in
-                                      (compiler.parent / "libkeel_rt.a", compiler.parent / "libkova_rt_core.a")
+                                      (compiler.parent / "libkova_rt.a", compiler.parent / "libkova_rt_core.a")
                                       if file.is_file()}, runs=[])
 
     def checkpoint():

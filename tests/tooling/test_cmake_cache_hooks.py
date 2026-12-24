@@ -15,11 +15,11 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {"Linux": "linux-x64", "Darwin": "macos-arm64", "Windows": "windows-x64"}
 RUNTIME_ARCHIVES = (
-    "keel_rt",
-    "keel_rt_sys",
-    "keel_rt_compact",
-    "keel_crypto_rt",
-    "keel_rt_obs_stub",
+    "kova_rt",
+    "kova_rt_sys",
+    "kova_rt_compact",
+    "kova_crypto_rt",
+    "kova_rt_obs_stub",
 )
 FAKE_KOVA = """\
 #!@@PYTHON@@
@@ -134,7 +134,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
     def test_windows_runtime_and_seed_link_system_libraries(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         runtime = re.search(
-            r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
+            r"if\(WIN32\)\n    set\(_kova_rt_system_libraries ([^)]*)\)", cmake
         )
         self.assertIsNotNone(runtime)
         for library in ("ws2_32", "bcrypt", "synchronization", "advapi32", "crypt32", "user32"):
@@ -160,14 +160,14 @@ class CMakeCacheHooksTests(unittest.TestCase):
 
         runtime_branch = cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
         runtime_branch_end = cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
-        shared_windows_links = cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
+        shared_windows_links = cmake.index("set(_kova_rt_system_libraries", runtime_branch_end)
         self.assertGreater(shared_windows_links, runtime_branch_end)
         self.assertIn(
-            "target_link_libraries(keel_crypto_rt INTERFACE crypt32 user32 advapi32)",
+            "target_link_libraries(kova_crypto_rt INTERFACE crypt32 user32 advapi32)",
             cmake[shared_windows_links:],
         )
         self.assertIn(
-            "target_link_libraries(keel_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
+            "target_link_libraries(kova_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
             cmake[shared_windows_links:],
         )
         uds = cmake.index("target_link_libraries(keel_rt_obs_uds PUBLIC advapi32)")
@@ -181,9 +181,9 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn("KEEL_PREBUILT_RUNTIME_DIR is not a directory", result.stderr)
 
         cache.mkdir()
-        (cache / "libkeel_rt.a").write_bytes(b"!<arch>\n")
+        (cache / "libkova_rt.a").write_bytes(b"!<arch>\n")
         result = self.configure(build, option, succeeds=False)
-        self.assertRegex(result.stderr, r"KEEL_PREBUILT_RUNTIME_DIR is missing (lib)?keel_rt_sys\.(a|lib)")
+        self.assertRegex(result.stderr, r"KEEL_PREBUILT_RUNTIME_DIR is missing (lib)?kova_rt_sys\.(a|lib)")
 
     def test_default_and_stage1_only_register_same_tests(self):
         default = self.work / "default"
@@ -272,7 +272,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                     os.environ.get("CC", "cc"), "--msvc-runtime=MultiThreaded",
                 )
                 rsp = (build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
-                self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
+                self.assertRegex(rsp.replace("\\", "/"), r"/libkova_rt\.a|kova_rt\.lib")
                 self.assertNotIn(archive, rsp)
                 self.assertNotIn(seed_context, rsp)
                 bootstrap = self.command(
@@ -318,7 +318,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                                 link, r"--link-object .*@.*keel_backend_libs\.rsp.*?/libkova_rt_core\.a",
                             )
                             if platform.system() == "Linux":
-                                self.assertLess(link.index(f"/{archive}"), link.rindex("/libkeel_rt.a"))
+                                self.assertLess(link.index(f"/{archive}"), link.rindex("/libkova_rt.a"))
                         else:
                             self.assertIn("--self-link", link)
                             self.assertIn("KEEL_BACKEND_RSP=", link)
@@ -331,7 +331,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             self.skipTest("Clang is unavailable")
         build = self.work / "sanitizers"
         self.configure(build, "-DKEEL_NATIVE_SANITIZER_TESTS=ON", f"-DCMAKE_C_COMPILER={clang}")
-        for archive in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
+        for archive in ("libkova_rt.a", "libkova_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
             with self.subTest(archive=archive):
                 query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
                 self.assertIn("\n    keel_rt_arch.o\n", query)
@@ -391,7 +391,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 stubs = [f"CMakeFiles/kova-seed-boot.dir/bootstrap/{source.name}.{extension}"
                          for source in sources]
                 (target / "link.txt").write_text(
-                    f"cc {' '.join(stubs)} -o kova-seed-boot libkeel_rt.a\n", encoding="utf-8",
+                    f"cc {' '.join(stubs)} -o kova-seed-boot libkova_rt.a\n", encoding="utf-8",
                 )
                 self.command(
                     sys.executable, ROOT / "scripts/gen_backend_rsp.py", self.work,
@@ -401,7 +401,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 for source in sources:
                     with self.subTest(source=source.name):
                         self.assertNotIn(f"{source.name}.{extension}", response)
-                self.assertIn("libkeel_rt.a", response)
+                self.assertIn("libkova_rt.a", response)
 
     def test_backend_response_rejects_unexpanded_generator_expressions(self):
         script = ROOT / "scripts/gen_backend_rsp.py"
@@ -438,7 +438,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             for name in ("libc.a", "crt1.o"):
                 (sysroot / "lib" / name).touch()
             options.extend(("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON", f"-DKOVA_MUSL_SYSROOT={sysroot}"))
-        for mode, library in (("KOVA_STATIC_DIST", "libkeel_llvm_bridge.dylib"),
+        for mode, library in (("KOVA_STATIC_DIST", "libkova_llvm_bridge.dylib"),
                               ("KOVA_STATIC_TOOLCHAIN", "libLLVM.so.23.1")):
             with self.subTest(mode=mode):
                 entry = f'"{self.work / library}"\n'
@@ -451,7 +451,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 self.assertIn("forbids shared backend input", result.stderr)
                 self.assertIn(library, result.stderr)
 
-                rsp.write_text(valid_backend + f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
+                rsp.write_text(valid_backend + f'"{self.work / "libkova_llvm_bridge.a"}"\n', encoding="utf-8")
                 self.configure(build, *options, f"-D{mode}=ON")
 
     def test_static_response_rejects_backend_library_flags(self):
@@ -460,8 +460,8 @@ class CMakeCacheHooksTests(unittest.TestCase):
         nested = self.work / "nested backend.rsp"
         for flag in (
             "-lLLVM", "-lLLVM-23", "-lLLVMCore", "-lLLD", "-llldELF",
-            "-lkeel_llvm_bridge", "-l LLVM", "-l keel_llvm_bridge",
-            "-l:libLLVM.so.23", "-l:libkeel_llvm_bridge.dylib",
+            "-lkova_llvm_bridge", "-l LLVM", "-l kova_llvm_bridge",
+            "-l:libLLVM.so.23", "-l:libkova_llvm_bridge.dylib",
             "-l:backend.dll", "-l:backend.tbd",
         ):
             for indirect in (False, True):
@@ -480,7 +480,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         rsp.write_text(
             "-lSystem -lm -lpthread -ldl -lz -lzstd -lcurses -lncurses "
             "-lc++ -lstdc++ -lrt -lc -l m "
-            "-l:libLLVM.a -l:libLLD.a -l:libkeel_llvm_bridge.a -l :libLLVM.a\n",
+            "-l:libLLVM.a -l:libLLD.a -l:libkova_llvm_bridge.a -l :libLLVM.a\n",
             encoding="utf-8",
         )
         self.command(sys.executable, script, "--validate-static-response", rsp)
@@ -556,7 +556,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         # A build-tree response file names only the C runtime. Self-link
         # also loads the sibling pure-Kova archive containing the host shims.
         shutil.copyfile(current, self.work / "libkova_rt_core.a")
-        for name in ("libkeel_rt.a", "keel_rt.lib"):
+        for name in ("libkova_rt.a", "kova_rt.lib"):
             with self.subTest(runtime=name):
                 runtime = self.work / name
                 shutil.copyfile(legacy, runtime)
@@ -766,7 +766,7 @@ int main(int argc, char **argv) {
         cache.mkdir()
         suffix = ".exe" if os.name == "nt" else ""
         compiler = self.fake_compiler(cache)
-        for archive in (*RUNTIME_ARCHIVES, "keel_llvm_bridge", "kova_rt_wasip2"):
+        for archive in (*RUNTIME_ARCHIVES, "kova_llvm_bridge", "kova_rt_wasip2"):
             (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         launchers = self.work / "launchers"
         launchers.mkdir()
@@ -781,7 +781,7 @@ int main(int argc, char **argv) {
             build,
             f"-DKEEL_PREBUILT_RUNTIME_DIR={cache}",
             f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
-            f"-DKEEL_PREBUILT_LLVM_BRIDGE={cache / 'libkeel_llvm_bridge.a'}",
+            f"-DKEEL_PREBUILT_LLVM_BRIDGE={cache / 'libkova_llvm_bridge.a'}",
             f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
             f"-DCMAKE_PROGRAM_PATH={launchers}",
             "-DCMAKE_C_COMPILER_LAUNCHER=",
@@ -829,7 +829,7 @@ int main(int argc, char **argv) {
         runtime.mkdir()
         for archive in RUNTIME_ARCHIVES:
             (runtime / f"lib{archive}.a").write_bytes(b"!<arch>\n")
-        bridge = runtime / "libkeel_llvm_bridge.a"
+        bridge = runtime / "libkova_llvm_bridge.a"
         bridge.write_bytes(b"!<arch>\n")
         probe = source / "runtime/cache_probe.kova"
         probe.write_text("package rt.cache_probe\n", encoding="utf-8")

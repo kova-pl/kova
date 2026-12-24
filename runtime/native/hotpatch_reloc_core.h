@@ -3,7 +3,7 @@
 
 /*
  * Self-contained ELF64 x86_64 out-of-process UDS object relocator (KOV-370).
- * Shared by keel_llvm_bridge_jitlink_hotpatch fallback and keel_rt_hotpatch_object_uds.
+ * Shared by kova_llvm_bridge_jitlink_hotpatch fallback and keel_rt_hotpatch_object_uds.
  *
  * Implements KLHP v1 QUERY_SYMBOLS -> RESERVE_SLAB -> section layout ->
  * relocation with > 2 GiB 64-bit PLT jump-island & GOT synthesis -> COMMIT_SLAB.

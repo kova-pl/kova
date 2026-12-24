@@ -33,12 +33,12 @@ TARGETS = {
     "windows-x86_64": "x86_64-pc-windows-msvc",
 }
 LIBRARY_NAMES = {
-    "libkeel_llvm_bridge.a",
-    "libkeel_llvm_bridge.lib",
-    "keel_llvm_bridge.lib",
-    "keel_llvm_bridge.dll",
-    "keel_llvm_bridge.dylib",
-    "keel_llvm_bridge.so",
+    "libkova_llvm_bridge.a",
+    "libkova_llvm_bridge.lib",
+    "kova_llvm_bridge.lib",
+    "kova_llvm_bridge.dll",
+    "kova_llvm_bridge.dylib",
+    "kova_llvm_bridge.so",
 }
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
@@ -92,7 +92,7 @@ def safe_relative_path(value: str) -> str:
 
 
 def source_bridge_header(root: Path) -> Path:
-    candidate = root / "runtime/abi/include/keel/runtime/llvm_bridge.h"
+    candidate = root / "runtime/abi/include/kova/runtime/llvm_bridge.h"
     if candidate.exists():
         return regular_file(candidate, "LLVM bridge header")
     return regular_file(root / BRIDGE_SOURCE / BRIDGE_HEADER, "LLVM bridge header")
@@ -126,8 +126,8 @@ def locate_library(build_dir: Path, explicit: Path | None) -> Path:
             if candidate is not None:
                 return candidate
     raise PackError(
-        f"cannot find a keel_llvm_bridge library under {build_dir}; "
-        "pass --bridge-lib, build keel_llvm_bridge, or point --build-dir at the packaging prefix"
+        f"cannot find a kova_llvm_bridge library under {build_dir}; "
+        "pass --bridge-lib, build kova_llvm_bridge, or point --build-dir at the packaging prefix"
     )
 
 
@@ -172,8 +172,8 @@ def manifest_files(
         root, build_dir, bridge_lib=bridge_lib, backend_rsp=backend_rsp
     )
     entries: list[tuple[str, Path]] = []
-    if header.parent == root / "runtime/abi/include/keel/runtime":
-        entries.append(("include/keel/runtime/llvm_bridge.h", header))
+    if header.parent == root / "runtime/abi/include/kova/runtime":
+        entries.append(("include/kova/runtime/llvm_bridge.h", header))
     else:
         entries.append(("include/llvm_bridge.h", header))
     entries.append((f"lib/{library.name}", library))
@@ -330,8 +330,8 @@ def pack(
         backend_rsp=backend_rsp.resolve() if backend_rsp else None,
     )
     header_name = (
-        "include/keel/runtime/llvm_bridge.h"
-        if header.parent == root / "runtime/abi/include/keel/runtime"
+        "include/kova/runtime/llvm_bridge.h"
+        if header.parent == root / "runtime/abi/include/kova/runtime"
         else "include/llvm_bridge.h"
     )
     source_map: dict[str, Path] = {}

@@ -5,10 +5,10 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_mem.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

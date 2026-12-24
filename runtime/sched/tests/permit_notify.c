@@ -1,5 +1,5 @@
 // No task may retain its LimitMgr slot after either terminal continuation.
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdint.h>

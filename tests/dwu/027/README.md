@@ -24,7 +24,7 @@ the selected sanitizer runtime; unsupported toolchains fail configuration.
 
 The build presets build `kova_runtime_sanitizer_smoke`. Its dependency,
 `keel_rt_sanitizer`, recompiles the actual sources of `keel_rt_core_objects`
-and `keel_rt_sys_objects` with either `-fsanitize=address,undefined` or
+and `kova_rt_sys_objects` with either `-fsanitize=address,undefined` or
 `-fsanitize=thread`. The archive propagates instrumentation to its caller and
 the sanitizer link option to the final C executable. It retains the native
 runtime's include paths, definitions, compile options and system libraries.

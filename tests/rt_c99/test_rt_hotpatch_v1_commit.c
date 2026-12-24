@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 
-#include "keel/runtime/rt_hotpatch.h"
+#include "kova/runtime/rt_hotpatch.h"
 
 #include <assert.h>
 #include <errno.h>

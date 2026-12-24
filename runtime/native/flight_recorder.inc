@@ -2,7 +2,7 @@
 // applications. The transport archive builds a weak copy for standalone users.
 #include "flight_recorder.h"
 #include "log_export.h"
-#include "keel/runtime/rt_wait_core.h"
+#include "kova/runtime/rt_wait_core.h"
 
 #include <errno.h>
 #include <poll.h>

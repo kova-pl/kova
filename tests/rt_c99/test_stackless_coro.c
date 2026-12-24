@@ -33,11 +33,11 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_stackless.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_stackless.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_types.h"
 
 #include <inttypes.h>
 #include <stdarg.h>

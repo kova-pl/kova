@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "../../runtime/native/flight_recorder.h"
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_internal.h"
 
 #include <assert.h>
 #include <errno.h>

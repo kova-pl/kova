@@ -6,7 +6,7 @@ Run from the repository root on macOS arm64.
 bash benchmarks/cross_lang/run_all.sh
 ```
 
-The runner needs Python 3.11 or later, Xcode command-line tools, the Git history containing the pinned standard library, and the existing read-only `build/macos-arm64-release/{kova,libkeel_rt.a}` artifacts. It checks for Go 1.27.3, Rust 1.96.1, and Apple Clang 21.0.0 build `clang-2100.1.1.101`. It fingerprints the exact Keel compiler, runtime archive, benchmark sources, and standard library snapshot. The supplied compiler predates `kova --version`, so its SHA-256 identifies the executable.
+The runner needs Python 3.11 or later, Xcode command-line tools, the Git history containing the pinned standard library, and the existing read-only `build/macos-arm64-release/{kova,libkova_rt.a}` artifacts. It checks for Go 1.27.3, Rust 1.96.1, and Apple Clang 21.0.0 build `clang-2100.1.1.101`. It fingerprints the exact Keel compiler, runtime archive, benchmark sources, and standard library snapshot. The supplied compiler predates `kova --version`, so its SHA-256 identifies the executable.
 
 The runner creates and removes `build/wave-prod-bench/`. A successful run stages [results.md](results.md) and [results.json](results.json) together and publishes each file by atomic rename. Both reports contain the same provenance, per-round measurements, and median, minimum, and maximum values. Run `python3 benchmarks/cross_lang/run_all.py --verify-sync` to check whether the reports came from the same run without measuring again.
 

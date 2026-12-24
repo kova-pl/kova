@@ -15,7 +15,7 @@ from test_direct_x86_64_pir_diff import CompilerTest, ROOT
 
 
 HOTPATCH_PUBLISHER = r"""
-#include "keel/runtime/rt_hotpatch.h"
+#include "kova/runtime/rt_hotpatch.h"
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
 # Supply the unmanaged thread context for the cross-linked compact runtime.
 # The cleanup stack, isolate boundary and register restoration are real.
 HOTPATCH_CROSS_BOOT = """
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <time.h>
 

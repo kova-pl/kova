@@ -182,7 +182,7 @@ class R38LinkArgsTests(unittest.TestCase):
                 entry = line.strip()
                 if entry:
                     link_args.append(f"--link-lib={entry}")
-        for candidate in (build_dir / "libkeel_rt_obs_stub.a", build_dir.parent / "lib" / "libkeel_rt_obs_stub.a"):
+        for candidate in (build_dir / "libkova_rt_obs_stub.a", build_dir.parent / "lib" / "libkova_rt_obs_stub.a"):
             if candidate.is_file():
                 link_args.append(f"--link-lib={candidate}")
                 break

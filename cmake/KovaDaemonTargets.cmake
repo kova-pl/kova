@@ -8,11 +8,11 @@ if(UNIX OR WIN32)
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
         COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${_keel_obsd_entry}"
-                "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" ${_keel_obsd_tls_args} -o "${_keel_obsd_exe}"
+                "--link-lib=$<TARGET_FILE:kova_rt_obs_stub>" ${_keel_obsd_tls_args} -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll} ${_keel_bootstrap_source_deps}
-            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub kova_rt_core ${_keel_static_tls_inputs}
+            kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_core ${_keel_static_tls_inputs}
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
     )
@@ -50,10 +50,10 @@ if(KOVA_BUILD_THIN_CLIENT AND CMAKE_C_COMPILER_LOADED)
     install(TARGETS kova_thin RUNTIME DESTINATION bin)
 endif()
 
-install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
-install(FILES "$<TARGET_FILE:keel_crypto_rt>" DESTINATION lib RENAME libkeel_crypto_rt.a)
-install(FILES "$<TARGET_FILE:keel_rt_compact>" DESTINATION lib RENAME libkeel_rt_compact.a)
-install(FILES "$<TARGET_FILE:keel_rt_obs_stub>" DESTINATION lib RENAME libkeel_rt_obs_stub.a)
+install(FILES "$<TARGET_FILE:kova_rt>" DESTINATION lib RENAME libkova_rt.a)
+install(FILES "$<TARGET_FILE:kova_crypto_rt>" DESTINATION lib RENAME libkova_crypto_rt.a)
+install(FILES "$<TARGET_FILE:kova_rt_compact>" DESTINATION lib RENAME libkova_rt_compact.a)
+install(FILES "$<TARGET_FILE:kova_rt_obs_stub>" DESTINATION lib RENAME libkova_rt_obs_stub.a)
 if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
@@ -133,6 +133,6 @@ install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
 install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
-install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
+install(DIRECTORY runtime/abi/include/kova/runtime DESTINATION include/kova)
 install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
     "${_kova_seed_manifest}" DESTINATION bootstrap)

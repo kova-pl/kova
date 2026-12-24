@@ -39,8 +39,8 @@ def resolve_rt_lib() -> str:
     if env_rt and Path(env_rt).exists():
         return env_rt
     for cand in (
-        ROOT / "build" / "libkeel_rt.a",
-        ROOT.parent / "keel-wt-m20-cutover" / "build" / "libkeel_rt.a",
+        ROOT / "build" / "libkova_rt.a",
+        ROOT.parent / "keel-wt-m20-cutover" / "build" / "libkova_rt.a",
     ):
         if cand.exists():
             return str(cand)

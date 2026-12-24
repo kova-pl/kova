@@ -1,6 +1,6 @@
 // Link with keel_rt and kova_rt_core. Exercise the real scheduler, including
 // reservations that race with closure of admission and final retirement.
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>

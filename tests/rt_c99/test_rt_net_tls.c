@@ -4,9 +4,9 @@
  * (53 for sockets, 63 for Bytes, 73 for TLS) and their call-site lines.
  * The case matrices in test_tls and main keep the C++ invocation order.
  *
- * After building libkeel_rt.a with the macos-arm64-release preset:
+ * After building libkova_rt.a with the macos-arm64-release preset:
  * clang -std=c99 -Wall -Wextra -Werror -pedantic-errors -Iinclude -pthread \
- *   tests/rt_c99/test_rt_net_tls.c build/macos-arm64-release/libkeel_rt.a \
+ *   tests/rt_c99/test_rt_net_tls.c build/macos-arm64-release/libkova_rt.a \
  *   -o /tmp/keel-test-rt-net-tls && /tmp/keel-test-rt-net-tls
  */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
@@ -27,13 +27,13 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_http_tls.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_net_public.h"
-#include "keel/runtime/rt_os_crypto.h"
-#include "keel/runtime/rt_tls_dyn.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_http_tls.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_net_public.h"
+#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/rt_tls_dyn.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

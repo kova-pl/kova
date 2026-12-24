@@ -353,7 +353,7 @@ def validate_archive(path, target, extension):
     suffix = ".exe" if extension == "zip" else ""
     compiler = f"{root}/bin/kova{suffix}"
     companion = f"{root}/bin/kova-obsd{suffix}"
-    native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
+    native_libraries = ("libkova_rt.a", "libkova_crypto_rt.a")
     shared_core_modules = (
         "core/obs/event_ring.kova",
         "core/obs/events.kova",
@@ -449,7 +449,7 @@ def validate_archive(path, target, extension):
             elif len(parts) >= 3 and parts[1] == "index" and parts[-1].endswith((".json", ".index", ".txt", ".kova")):
                 pass
             elif len(parts) == 3 and parts[1] == "lib" and (
-                parts[2] in {*native_libraries, "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a"}
+                parts[2] in {*native_libraries, "libkova_rt_compact.a", "libkova_rt_obs_stub.a"}
             ):
                 pass
             elif len(parts) == 4 and parts[1] == "lib" and parts[2] in {"wasm32", "wasm64"} and (

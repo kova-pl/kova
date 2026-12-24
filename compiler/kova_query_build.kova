@@ -3,7 +3,7 @@
 //! Routes `kova build|run|check` through `kova_query_scan` (`mod.kova` + multi-file
 //! pkgs + short aliases + std/runtime) -> `kova_query_dag` (parallel Red-Green DAG +
 //! JIT disk hydration) -> `hir_emit_cbpir_with_files` (CBPIR v1) -> parallel per-pkg
-//! `keel_llvm_bridge_cgu_lower_pir` -> `BuildCas` `.o` cache -> `llvm_lower_link` /
+//! `kova_llvm_bridge_cgu_lower_pir` -> `BuildCas` `.o` cache -> `llvm_lower_link` /
 //! Debug ORC JITLink!
 package kova_stage1
 
@@ -118,7 +118,7 @@ fn kova_obs_cache_stat(hits: i64, misses: i64) {
     unsafe { kova_obs_emit(0x6003, 0, 0, 0, builtin.lossy_to[u64](hits), builtin.lossy_to[u64](misses)) }
 }
 
-extern "C" fn keel_llvm_bridge_jit_run_objects(
+extern "C" fn kova_llvm_bridge_jit_run_objects(
     object_paths: *mut usize,
     object_count: usize,
     runtime_dylib_path: *mut u8,
@@ -417,7 +417,7 @@ fn qbuild_profile_cgu(raw: String, options: LilBackendOptions, storage: DomainVe
     let ir = kpgo_annotate(raw, pkg, profile, None)?
     let loaded = lil_cgu_open(options, pic, storage)?
     lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir) catch err {
-        unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) }
+        unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) }
         return Err(err)
     }
     return Ok(loaded)
@@ -496,7 +496,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     }
     let pic = !str_starts_with(cfg.target_triple, "wasm") || cfg.wasm_layered || cfg.freestanding_archive == "layered"
     let cgu = lil_cgu_open(backend_opts, pic, storage)?
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
     let t_low0 = unsafe { keel_monotonic_now_ns() }
@@ -506,14 +506,14 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     )?
     if let Some(profile) = cfg.pgo_use {
         let loaded = qbuild_profile_cgu(lil_cgu_render_ir(cgu)?, backend_opts, storage, pkg_name, profile, true)?
-        defer { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } }
+        defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
         if need_opt { lil_cgu_optimize(loaded, backend_opts.opt_level, backend_opts.sanitizer)? }
         return lil_emit_loaded_object(loaded, backend_opts, out_obj_path, storage)
     }
     if cfg.obs_mode == "train" {
         let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
         let trained = lil_cgu_open(backend_opts, true, storage)?
-        defer { unsafe { keel_llvm_bridge_cgu_destroy(trained.handle) } }
+        defer { unsafe { kova_llvm_bridge_cgu_destroy(trained.handle) } }
         lil_cgu_parse(trained, ir)?
         if need_opt { lil_cgu_optimize(trained, backend_opts.opt_level, backend_opts.sanitizer)? }
         return lil_emit_loaded_object(trained, backend_opts, out_obj_path, storage)
@@ -1105,7 +1105,7 @@ fn qbuild_find_jit_runtime_dylib(roots: LilRoots) -> String {
     if os == "macos" || os == "darwin" { return lil_find_debug_runtime_dylib(libs) }
     let configured = unsafe { keel_env_get("KOVA_RT_DYLIB") }
     if !str_eq(configured, "") && scan_file_exists(configured) { return configured }
-    let sibling = host_path_join(host_path_dirname(libs.full), "libkeel_rt.so")
+    let sibling = host_path_join(host_path_dirname(libs.full), "libkova_rt.so")
     return if scan_file_exists(sibling) { sibling } else { "" }
 }
 
@@ -1137,7 +1137,7 @@ fn qbuild_try_jit_run(objects: DomainVec[String], roots: LilRoots, entry_file: S
     let exit_addr = lil_bytes_addr(exit_slot)
     let status = unsafe {
         ptr_store[i32](exit_addr, 0, 0)
-        keel_llvm_bridge_jit_run_objects(
+        kova_llvm_bridge_jit_run_objects(
             ptr.from_addr[*mut usize](builtin.addr(obj_table.as_mut_ptr())),
             builtin.lossy_to[usize](objects.len()), dylib_ptr,
             builtin.lossy_to[i32](argv.len()),
@@ -1661,7 +1661,7 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
         defer inputs.drop()
         lil_native_inputs(inputs, objects, backend_opts, target, native_roots, false, output)?
         for arg in inputs {
-            if ends_with(arg, "/libkeel_rt.dylib") {
+            if ends_with(arg, "/libkova_rt.dylib") {
                 let libs = lil_find_native_runtime_libs(native_roots, false)?
                 for lib in [libs.full, libs.kova_core, libs.crypto] { if lib != "" { args.push(lib) } }
             } else if arg != "-dead_strip" { args.push(arg) }
@@ -1673,7 +1673,7 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = lil_cgu_open(backend_opts, true, storage)?
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
     let backend = lil_backend_create(roots, LilHooks {})
     defer lil_backend_destroy(backend)
     return lil_link_objects(backend, cgu, kind, output, backend_opts, objects, storage)
@@ -3138,7 +3138,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         let storage = DomainVec[DomainBytes].new()
         defer lil_free_storage(storage)
         let loaded = qbuild_profile_cgu(raw, options, storage, pkg, profile, false)?
-        defer { unsafe { keel_llvm_bridge_cgu_destroy(loaded.handle) } }
+        defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
         if cfg.opt_level > 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
         return lil_cgu_render_ir(loaded)
     }

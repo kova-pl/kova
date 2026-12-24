@@ -15,7 +15,7 @@ if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
                 "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
-                keel_rt keel_rt_compact keel_crypto_rt kova_rt_core
+                kova_rt kova_rt_compact kova_crypto_rt kova_rt_core
         VERBATIM
         COMMENT "Building self-hosted kova with OBS lite")
     set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -34,12 +34,12 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_kova_obs_sym} ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
-if(TARGET keel_rt_obs_stub)
-    add_dependencies(kova keel_rt_obs_stub)
+if(TARGET kova_rt_obs_stub)
+    add_dependencies(kova kova_rt_obs_stub)
 endif()
-if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
-    add_dependencies(keel_stage1_executable kova_llvm_bridge)
-    add_dependencies(kova kova_llvm_bridge)
+if(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge_shared)
+    add_dependencies(keel_stage1_executable kova_llvm_bridge_shared)
+    add_dependencies(kova kova_llvm_bridge_shared)
 endif()
 if(_keel_local_bootstrap_cache_enabled AND NOT DEFINED ENV{CI})
     add_custom_command(TARGET kova POST_BUILD
@@ -53,16 +53,16 @@ if(TARGET keel_stage_compiler_only_shared_bridge)
 endif()
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_custom_target(keel_stage1_backend DEPENDS "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
-    add_dependencies(keel_stage1_backend keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub keel_rt_wasm)
+    add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub keel_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 if(_keel_compiler_only_bridge_install)
     install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
-elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
-    install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
-elseif(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
+elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
     install(FILES "$<TARGET_FILE:kova_llvm_bridge>" DESTINATION bin)
+elseif(KEEL_LAZY_LLVM_BRIDGE AND TARGET kova_llvm_bridge_shared)
+    install(FILES "$<TARGET_FILE:kova_llvm_bridge_shared>" DESTINATION bin)
 endif()
 
 # The public compiler reads this generated data at runtime. Keep the std
@@ -218,7 +218,7 @@ foreach(source IN LISTS _keel_obs_roots)
     # Imported observation archives already contain these objects. Linux
     # still needs the standalone flight objects for the core and its tests.
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-        target_sources(keel_rt_obs_stub PRIVATE "${object}")
+        target_sources(kova_rt_obs_stub PRIVATE "${object}")
     endif()
 endforeach()
 # Use relative paths and content digests so this stamp survives a checkout
@@ -433,49 +433,49 @@ add_dependencies(kova kova_rt_core)
 
 if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
    AND TARGET keel_rt_core_objects AND TARGET keel_rt_sys_objects)
-    # Build a shared runtime library alongside libkeel_rt.a so Debug builds
+    # Build a shared runtime library alongside libkova_rt.a so Debug builds
     # can link dynamically without scanning static runtime archives.
     # Recompile the C runtime objects without -fvisibility=hidden so the dylib
     # exports the runtime ABI, while static archives stay hidden for user dylibs.
-    add_library(keel_rt_shared SHARED)
+    add_library(kova_rt_shared SHARED)
     foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
         get_target_property(sources ${objects} SOURCES)
-        target_sources(keel_rt_shared PRIVATE ${sources})
+        target_sources(kova_rt_shared PRIVATE ${sources})
     endforeach()
     if(_keel_rt_arch_object)
-        target_sources(keel_rt_shared PRIVATE "${_keel_rt_arch_object}")
+        target_sources(kova_rt_shared PRIVATE "${_keel_rt_arch_object}")
     endif()
-    target_include_directories(keel_rt_shared PRIVATE runtime/abi/include)
-    target_compile_options(keel_rt_shared PRIVATE
+    target_include_directories(kova_rt_shared PRIVATE runtime/abi/include)
+    target_compile_options(kova_rt_shared PRIVATE
         -ffunction-sections -fdata-sections -fexceptions ${_keel_rt_atomic_flags})
     if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND _keel_macos_program_min_version)
-        target_compile_options(keel_rt_shared PRIVATE
+        target_compile_options(kova_rt_shared PRIVATE
             "-mmacosx-version-min=${_keel_macos_program_min_version}")
-        target_link_options(keel_rt_shared PRIVATE
+        target_link_options(kova_rt_shared PRIVATE
             "-mmacosx-version-min=${_keel_macos_program_min_version}")
     endif()
-    set_target_properties(keel_rt_shared PROPERTIES
-        OUTPUT_NAME keel_rt
+    set_target_properties(kova_rt_shared PROPERTIES
+        OUTPUT_NAME kova_rt
         LINKER_LANGUAGE C
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         INSTALL_NAME_DIR "@rpath"
         BUILD_WITH_INSTALL_RPATH ON
         POSITION_INDEPENDENT_CODE ON
     )
-    target_link_options(keel_rt_shared PRIVATE
+    target_link_options(kova_rt_shared PRIVATE
         "-Wl,-exported_symbol,_keel_*"
         "-Wl,-exported_symbol,_kova_*"
         "-Wl,-exported_symbol,_kovar_*"
         "-Wl,-dead_strip"
     )
-    target_link_libraries(keel_rt_shared PRIVATE
+    target_link_libraries(kova_rt_shared PRIVATE
         "-Wl,-force_load,$<TARGET_FILE:kova_rt_core>"
         ${_keel_rt_system_libraries}
-        keel_crypto_rt
+        kova_crypto_rt
     )
-    add_dependencies(keel_rt_shared kova_rt_core)
+    add_dependencies(kova_rt_shared kova_rt_core)
     # The force_load linker flag orders the build but does not track archive changes.
-    set_property(TARGET keel_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
-    add_dependencies(kova keel_rt_shared)
-    install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
+    set_property(TARGET kova_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
+    add_dependencies(kova kova_rt_shared)
+    install(FILES "$<TARGET_FILE:kova_rt_shared>" DESTINATION lib)
 endif()

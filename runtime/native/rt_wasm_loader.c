@@ -1,5 +1,5 @@
 #include "rt_wasm_internal.h"
-#include "keel/runtime/rt_stackless.h"
+#include "kova/runtime/rt_stackless.h"
 
 #define WASM_HOST(name) __attribute__((import_module("keel:host"), import_name(#name)))
 

@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "log_export.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include "carrier_heartbeat.h"
 #include "rt_stackless_internal.h"
 

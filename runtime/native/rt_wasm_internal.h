@@ -1,7 +1,7 @@
 #pragma once
 
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 
 #if defined(__wasm__)
 extern KEEL_WASM_TLS keel_cleanup_node_t* keel_wasm_cleanup_chain;

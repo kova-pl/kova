@@ -1,5 +1,5 @@
 #ifdef KOVA_BOOTSTRAP_NET_STUBS
-#include "keel/runtime/rt_net_public.h"
+#include "kova/runtime/rt_net_public.h"
 #include <stdlib.h>
 
 /* The seed and Stage-1 build tools do not perform public network I/O. */
@@ -17,7 +17,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #else
 #include "kova_pal_net.h"
 #include "kova_pal_tls.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include <string.h>
 
 struct addrinfo* kova_pal_net_lookup(const char* host, const char* service, bool udp, bool numeric) {

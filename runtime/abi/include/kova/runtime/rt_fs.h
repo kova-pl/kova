@@ -1,7 +1,7 @@
 #pragma once
 
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_sim.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_sim.h"
 
 #include <stdbool.h>
 #include <stddef.h>

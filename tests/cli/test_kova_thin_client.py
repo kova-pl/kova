@@ -57,8 +57,8 @@ def _clean_env(cache_dir: Path, include_core_bin: bool = True, **extra: str) -> 
     )
     if (core_parent / "keel_backend_libs.rsp").exists():
         env["KEEL_BACKEND_RSP"] = str(core_parent / "keel_backend_libs.rsp")
-    if (core_parent / "libkeel_rt.a").exists():
-        env["KEEL_RT_LIB"] = str(core_parent / "libkeel_rt.a")
+    if (core_parent / "libkova_rt.a").exists():
+        env["KEEL_RT_LIB"] = str(core_parent / "libkova_rt.a")
     if include_core_bin:
         env["KOVA_CORE_BIN"] = str(KOVA_CORE)
     env.update(extra)

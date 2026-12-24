@@ -14,9 +14,9 @@ def stage_sdk(compiler, directory):
     for tree in ("std", "core", "runtime"):
         shutil.copytree(root / tree, distribution / tree)
     std = distribution / "std"
-    env = dict(KEEL_INSTALLED_ROOT=str(distribution), KEEL_SOURCE_ROOT=str(distribution),
-               KEEL_STD_DIR=str(std), KOVA_STD_DIR=str(std))
-    for name in ("libkeel_rt.a", "libkeel_crypto_rt.a", "libkova_rt_core.a"):
+    env = dict(KOVA_INSTALLED_ROOT=str(distribution), KOVA_SOURCE_ROOT=str(distribution),
+               KOVA_STD_DIR=str(std))
+    for name in ("libkova_rt.a", "libkova_crypto_rt.a", "libkova_rt_core.a"):
         if (compiler.parent / name).is_file():
             shutil.copy2(compiler.parent / name, binary.parent / name)
     return binary, std, env

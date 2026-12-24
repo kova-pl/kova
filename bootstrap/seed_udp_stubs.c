@@ -1,5 +1,5 @@
 /* Link-only networking entry points for the portable seed and its LLVM worker. */
-#include "keel/runtime/rt_net_public.h"
+#include "kova/runtime/rt_net_public.h"
 
 /* Networking is unavailable until the self-hosted runtime is built. */
 int64_t keel_udp_bind_addr(const char* host, int64_t port) {

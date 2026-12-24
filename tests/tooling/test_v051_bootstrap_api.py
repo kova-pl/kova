@@ -82,7 +82,7 @@ def probe(build, root, source, seed, reject=None):
         compiler = build / ("stage1-seed-bin/kova-seed" if seed else "kova")
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(library),
                    KOVA_STD_DIR=str(library / "std"), KEEL_STD_DIR=str(library / "std"),
-                   KEEL_SOURCE_ROOT=str(root), KEEL_RT_LIB=str(build / "libkeel_rt.a"),
+                   KEEL_SOURCE_ROOT=str(root), KEEL_RT_LIB=str(build / "libkova_rt.a"),
                    KEEL_CGU_COUNT="1", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
                    KEEL_NO_CACHE="1", KEEL_GLOBAL_CACHE_DIR=tmp)
         if reject:

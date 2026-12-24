@@ -45,8 +45,8 @@ def _clean_env(cache_dir: Path, core_bin: Path, **extra: str) -> dict[str, str]:
     )
     if (core_parent / "keel_backend_libs.rsp").is_file():
         env["KEEL_BACKEND_RSP"] = str(core_parent / "keel_backend_libs.rsp")
-    if (core_parent / "libkeel_rt.a").is_file():
-        env["KEEL_RT_LIB"] = str(core_parent / "libkeel_rt.a")
+    if (core_parent / "libkova_rt.a").is_file():
+        env["KEEL_RT_LIB"] = str(core_parent / "libkova_rt.a")
     env.update(extra)
     return env
 
@@ -111,6 +111,7 @@ class M21CrossplatParityTests(unittest.TestCase):
                 self.assertNotIn("LLVM", ln, out)
                 self.assertNotIn("lld", ln, out)
                 self.assertNotIn("libc++", ln, out)
+                self.assertNotIn("kova_rt", ln, out)
                 self.assertNotIn("keel_rt", ln, out)
                 self.assertTrue(ln.startswith("/usr/lib/libSystem."), f"unexpected dylib: {ln}")
         elif sys.platform.startswith("linux"):

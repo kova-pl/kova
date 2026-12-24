@@ -1,8 +1,8 @@
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_sync.h"
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_io.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_sync.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_io.h"
 #include "../../runtime/native/rt_sched_sync_internal.h"
 #include <stdio.h>
 #include <stdlib.h>

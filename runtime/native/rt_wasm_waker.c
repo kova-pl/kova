@@ -1,7 +1,7 @@
 #include "rt_wasm_internal.h"
 
 #if defined(__wasm__)
-#include "keel/runtime/rt_stackless.h"
+#include "kova/runtime/rt_stackless.h"
 #else
 static bool keel_wasm_stepping;
 #endif

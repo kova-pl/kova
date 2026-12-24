@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "keel/runtime/rt_core.h"
+#include "kova/runtime/rt_core.h"
 
 #if defined(__cplusplus)
 #include <atomic>

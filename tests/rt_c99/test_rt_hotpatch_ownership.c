@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "keel/runtime/rt_hotpatch.h"
+#include "kova/runtime/rt_hotpatch.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <sys/file.h>

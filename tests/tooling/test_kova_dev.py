@@ -63,9 +63,9 @@ if "--build" in sys.argv:
         (build / name).chmod(0o755)
     (build / "keel_backend_libs.rsp").write_text("-lm\\n")
     (build / f"kova-obsd{suffix}").write_text("obsd")
-    for name in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_core.a",
-                 "libkeel_rt_compact.a", "libkeel_crypto_rt.a",
-                 "libkeel_rt_obs_stub.a", "libkeel_llvm_bridge.a"):
+    for name in ("libkova_rt.a", "libkova_rt_sys.a", "libkova_rt_c_core.a",
+                 "libkova_rt_compact.a", "libkova_crypto_rt.a",
+                 "libkova_rt_obs_stub.a", "libkova_llvm_bridge.a"):
         (build / name).write_bytes(b"!<arch>\\n")
     (build / "CTestTestfile.cmake").write_text("# tests\\n")
 else:
@@ -93,7 +93,7 @@ class Fixture(unittest.TestCase):
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
-        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("runtime/abi/include/kova/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n")
         self.write("CMakePresets.json", json.dumps(self.presets()))
@@ -329,10 +329,10 @@ class Stage0Tests(Fixture):
         (compiler / f"kova{suffix}").chmod(0o755)
         runtime = self.cache / "runtime" / keys["runtime"]
         runtime.mkdir(parents=True)
-        (runtime / f"{prefix}keel_rt{library}").write_bytes(b"!<arch>\n")
+        (runtime / f"{prefix}kova_rt{library}").write_bytes(b"!<arch>\n")
         native = self.cache / "native_sdk" / keys["native_sdk"]
         (native / "lib").mkdir(parents=True)
-        (native / "lib" / f"{prefix}keel_llvm_bridge{library}").write_bytes(b"!<arch>\n")
+        (native / "lib" / f"{prefix}kova_llvm_bridge{library}").write_bytes(b"!<arch>\n")
         (native / "keel_backend_libs.rsp").write_text("-lm\n")
         (native / "manifest.json").write_text('{"files": []}\n')
         document = json.loads(self.cli("status", "--json").stdout)
@@ -355,8 +355,8 @@ class Stage0Tests(Fixture):
         (compiler / "keel_backend_libs.rsp").write_text("-lm\n")
         runtime = self.cache / "runtime" / status["keys"]["runtime_cache_key"]
         runtime.mkdir(parents=True)
-        for unit in ("keel_rt", "keel_rt_sys", "keel_rt_compact",
-                     "keel_crypto_rt", "keel_rt_obs_stub"):
+        for unit in ("kova_rt", "kova_rt_sys", "kova_rt_compact",
+                     "kova_crypto_rt", "kova_rt_obs_stub"):
             (runtime / f"{prefix}{unit}{library}").write_bytes(b"!<arch>\n")
         self.clear_log()
         result = self.cli("build", "--json")
@@ -403,7 +403,7 @@ class StatusTests(Fixture):
         lock = kova_dev.load_lock(self.root)
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write(
-            "runtime/abi/include/keel/runtime/llvm_bridge.h",
+            "runtime/abi/include/kova/runtime/llvm_bridge.h",
             "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n// public\n",
         )
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
@@ -432,7 +432,7 @@ class EnsureStage0Tests(Fixture):
         native = Path(status["native_sdk"]["path"])
         self.assertTrue((native / "manifest.json").is_file())
         self.assertTrue((native / "keel_backend_libs.rsp").is_file())
-        self.assertTrue(list(native.rglob("libkeel_llvm_bridge.a")))
+        self.assertTrue(list(native.rglob("libkova_llvm_bridge.a")))
 
         self.clear_log()
         result = self.cli("build", "--json")

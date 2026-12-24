@@ -23,7 +23,7 @@ class BindSeals(unittest.TestCase):
             bundled = root / "bin" / COMPILER.name
             bundled.parent.mkdir()
             shutil.copy2(COMPILER, bundled)
-            for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+            for pattern in ("libkova_llvm_bridge.*", "kova_llvm_bridge.dll"):
                 for library in COMPILER.parent.glob(pattern):
                     shutil.copy2(library, bundled.parent)
             std = root / "std"

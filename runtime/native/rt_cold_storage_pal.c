@@ -1,12 +1,12 @@
 /* Platform backing storage, wait gate, and allocation accounting. Packet
  * and slab ownership are managed by runtime/err/cold_storage.kova. */
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 #include "rt_alloc_alignment.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
-#include "keel/runtime/rt_perf_counters.h"
-#include "keel/runtime/rt_test.h"
+#include "kova/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_test.h"
 #endif
 
 typedef struct {
@@ -30,7 +30,7 @@ static keel_wasm_lock_t kova_cold_gate;
 void kova_cold_lock_store(void) { keel_wasm_lock(&kova_cold_gate); }
 void kova_cold_unlock_store(void) { keel_wasm_unlock(&kova_cold_gate); }
 #else
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 static keel_wait_gate_t kova_cold_gate;
 void kova_cold_lock_store(void) { keel_wait_gate_lock(&kova_cold_gate); }
 void kova_cold_unlock_store(void) { keel_wait_gate_unlock(&kova_cold_gate); }

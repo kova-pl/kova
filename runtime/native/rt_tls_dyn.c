@@ -5,9 +5,9 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/runtime/rt_tls_dyn.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_tls_dyn.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_socket_internal.h"
 #include "rt_tls_config.h"
 

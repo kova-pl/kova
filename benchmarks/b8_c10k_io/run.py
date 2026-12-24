@@ -192,16 +192,16 @@ def compiler_artifacts(explicit):
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             compiler = candidate.resolve()
-            for runtime in (compiler.parent.parent / "lib/libkeel_rt.a", compiler.parent / "libkeel_rt.a"):
+            for runtime in (compiler.parent.parent / "lib/libkova_rt.a", compiler.parent / "libkova_rt.a"):
                 if runtime.is_file():
                     compact = next((
                         archive for archive in (
-                            compiler.parent.parent / "lib/libkeel_rt_compact.a",
-                            compiler.parent / "libkeel_rt_compact.a",
+                            compiler.parent.parent / "lib/libkova_rt_compact.a",
+                            compiler.parent / "libkova_rt_compact.a",
                         ) if archive.is_file()
                     ), None)
                     return compiler, runtime.resolve(), compact.resolve() if compact else None
-    raise ValueError("a prebuilt kova and libkeel_rt.a are required (set --kova to select a compiler)")
+    raise ValueError("a prebuilt kova and libkova_rt.a are required (set --kova to select a compiler)")
 
 
 def isolate_toolchain(work, compiler, runtime, compact):
@@ -215,11 +215,11 @@ def isolate_toolchain(work, compiler, runtime, compact):
     shutil.copy2(runtime, runtime_copy)
     if compact:
         shutil.copy2(compact, compact_copy)
-    for name in ("libkeel_crypto_rt.a", "libkova_rt_core.a"):
+    for name in ("libkova_crypto_rt.a", "libkova_rt_core.a"):
         archive = runtime.parent / name
         if archive.is_file():
             shutil.copy2(archive, runtime_copy.parent / name)
-    bridge = compiler.parent / "libkeel_llvm_bridge.dylib"
+    bridge = compiler.parent / "libkova_llvm_bridge.dylib"
     if bridge.is_file():
         shutil.copy2(bridge, binary.parent / bridge.name)
     return root, binary, runtime_copy, compact_copy
@@ -297,7 +297,7 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
         "git_dirty": bool(value("git", "-C", ROOT, "status", "--porcelain")),
         "kova_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(runtime),
-        "libkeel_rt_compact_sha256": sha256(compact) if compact else None,
+        "libkova_rt_compact_sha256": sha256(compact) if compact else None,
         "stdlib": {
             "resolved_path": str(stdlib),
             "tree_sha256": tree_sha256(stdlib),

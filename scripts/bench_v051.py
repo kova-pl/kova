@@ -119,7 +119,7 @@ def main():
         if not (root / "std").is_dir():
             parser.error(f"missing std directory in {root}")
         libs = [compiler, *(compiler.parent / name for name in (
-            "libkeel_rt.a", "libkeel_rt_compact.a", "libkova_rt_core.a", "libkeel_crypto_rt.a"))]
+            "libkova_rt.a", "libkova_rt_compact.a", "libkova_rt_core.a", "libkova_crypto_rt.a"))]
         result["tools"][side] = dict(root=str(root), compiler=str(compiler),
                                      sha256={f.name: output_digest(f) for f in libs if f.is_file()})
     save(args.output, result)

@@ -7,7 +7,7 @@ M14 合入的主要优化轨道：
 - **Track A（`1133a3e07`）**：新增紧凑 KPRI 读索引 sidecar，避免增量构建全量读取旧 PIR。
 - **Track B（`c8ddc712c`）**：CGU worker 上限扩至 16、无冲突分片命名、并行发布/查找与快速分区。
 - **Track C（`3d522ad26`）**：缓存运行时 ABI 查询，并行化 PIR 校验/哈希/独占检查，优化 capture 与 projection。
-- **Track D（`86c618bad`）**：Debug 构建改用动态链接 `libkeel_rt.dylib` 并关闭 `-dead_strip`。
+- **Track D（`86c618bad`）**：Debug 构建改用动态链接 `libkova_rt.dylib` 并关闭 `-dead_strip`。
 - **Track E（`a29e203de`、`971dfacd2`）**：为 `kova run` / `test` 新增基于 LLVM 23 ORC JITLink 的 `KOVA_JIT_RUN=1` 执行路径。
 
 ## 测试口径
@@ -104,7 +104,7 @@ macOS 27.0.1（Build 26A434）arm64，Apple M2 Max，12 个逻辑 CPU，栈上�
 | `A.debug`（`--opt=0`） | 533.92, 548.90, 535.96, 563.39, 561.51 | 548.90 | 513.90, 595.54, 528.88, 508.04, 517.76 | 517.76 | +31.14 ms（+6.0%） |
 | `C.debug`（`--opt=0`） | 906.13, 934.70, 875.40, 982.88, 883.84 | 906.13 | 905.19, 851.63, 914.65, 832.05, 906.83 | 905.19 | +0.94 ms（+0.1%） |
 
-实测表明，在单次冷启动 `kova run` 场景下，ORC JITLink 目前在 `hello`（+12.5%）与 `A.debug`（+6.0%）上仍慢于 AOT 路径，仅在规模更大的 `C.debug`（384 个 trait 实例）上打平（906.13 ms vs 905.19 ms）。其原因在于单次进程内 JIT 会话与 `libkeel_rt.dylib` 符号解析/重定位的固定开销大于小工程 `ld64` 链接单个动态库可执行文件的成本；因此当前默认路径下小工程 AOT `run` 仍具优势，ORC JITLink 需配合更轻量的运行时符号绑定或跨测试/多入口复用才能在冷启动 `run` 中体现正收益。
+实测表明，在单次冷启动 `kova run` 场景下，ORC JITLink 目前在 `hello`（+12.5%）与 `A.debug`（+6.0%）上仍慢于 AOT 路径，仅在规模更大的 `C.debug`（384 个 trait 实例）上打平（906.13 ms vs 905.19 ms）。其原因在于单次进程内 JIT 会话与 `libkova_rt.dylib` 符号解析/重定位的固定开销大于小工程 `ld64` 链接单个动态库可执行文件的成本；因此当前默认路径下小工程 AOT `run` 仍具优势，ORC JITLink 需配合更轻量的运行时符号绑定或跨测试/多入口复用才能在冷启动 `run` 中体现正收益。
 
 ## 后续瓶颈与优先方向
 

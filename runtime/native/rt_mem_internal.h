@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/runtime/rt_mem.h"
+#include "kova/runtime/rt_mem.h"
 
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
 #ifdef __cplusplus
@@ -38,12 +38,12 @@ void keel_mem_arena_memory(keel_arena_memory_t* out);
 #endif
 
 #ifndef __cplusplus
-#include "keel/runtime/rt_alloc.h"
+#include "kova/runtime/rt_alloc.h"
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 
 #if !defined(__wasm__)
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 typedef struct arena_cache arena_cache_t;
 typedef struct {
     struct keel_chunk_record* first;

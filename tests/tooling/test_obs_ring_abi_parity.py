@@ -31,7 +31,7 @@ class ObservationRingAbiParityTests(unittest.TestCase):
     def test_site_ids_preserve_rt_obs_stub_numbering(self):
         source = """
         #include <kova/runtime/kova_obs_ring.h>
-        #include <keel/runtime/rt_obs_stub.h>
+        #include <kova/runtime/rt_obs_stub.h>
         _Static_assert((int)KOVA_OBS_SITE_ISLAND_CREATE == (int)KEEL_OBS_ISLAND_CREATE, "site 1");
         _Static_assert((int)KOVA_OBS_SITE_TASK_PARK == (int)KEEL_OBS_TASK_PARK, "site 11");
         _Static_assert((int)KOVA_OBS_SITE_IO_ORPHAN_CQE == (int)KEEL_OBS_IO_ORPHAN_CQE, "site 28");

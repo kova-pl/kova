@@ -14,17 +14,17 @@ class RuntimeArchiveTests(unittest.TestCase):
             runtime = sdk / "lib"
             compiler.parent.mkdir()
             runtime.mkdir()
-            for name in ("libkeel_rt_compact.a", "libkeel_rt.a", "libkeel_crypto_rt.a"):
+            for name in ("libkova_rt_compact.a", "libkova_rt.a", "libkova_crypto_rt.a"):
                 (runtime / name).touch()
             self.assertEqual(runtime_path(compiler), runtime)
             self.assertEqual([path.name for path in linux_runtime_archives(runtime)], [
-                "libkeel_rt_compact.a", "libkeel_rt.a", "libkeel_crypto_rt.a",
+                "libkova_rt_compact.a", "libkova_rt.a", "libkova_crypto_rt.a",
             ])
             (runtime / "libkova_rt_core.a").touch()
             self.assertEqual([path.name for path in linux_runtime_archives(runtime)], [
-                "libkeel_rt_compact.a", "libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a",
+                "libkova_rt_compact.a", "libkova_rt.a", "libkova_rt_core.a", "libkova_crypto_rt.a",
             ])
-            (runtime / "libkeel_crypto_rt.a").unlink()
+            (runtime / "libkova_crypto_rt.a").unlink()
             with self.assertRaises(FileNotFoundError):
                 linux_runtime_archives(runtime)
 

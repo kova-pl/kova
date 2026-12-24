@@ -21,7 +21,7 @@ unrelated worktree edits do not invalidate a compiler cache or runtime cache.
 
 `scripts/native_sdk_pack.py` owns the SDK publication contract:
 
-- Inputs are the bridge archive (`libkeel_llvm_bridge.a` or its platform
+- Inputs are the bridge archive (`libkova_llvm_bridge.a` or its platform
   equivalent), the public `llvm_bridge.h`, optional private `.h`/`.hpp` bridge
   headers, and `keel_backend_libs.rsp`.
 - `manifest.json` records `schema`, `abi_version`, target and LLVM triple,
@@ -38,13 +38,13 @@ unrelated worktree edits do not invalidate a compiler cache or runtime cache.
 ```text
 kova-native-<abi>-<target>/
   manifest.json
-  include/llvm_bridge.h              # or runtime/abi/include/keel/runtime/llvm_bridge.h
+  include/llvm_bridge.h              # or runtime/abi/include/kova/runtime/llvm_bridge.h
   include/llvm_bridge/...            # optional private bridge headers
-  lib/libkeel_llvm_bridge.a
+  lib/libkova_llvm_bridge.a
   keel_backend_libs.rsp
 ```
 
-The SDK carries no compiler, Kova standard library, `libkeel_rt`, generated
+The SDK carries no compiler, Kova standard library, `libkova_rt`, generated
 code or host application sources. Runtime delivery remains a separate contract.
 
 ### Compatibility
@@ -62,7 +62,7 @@ implementation does not. Never silently substitute a different target or ABI.
 
 Executables that use bridge object emission or linking must handle
 `__internal_llvm_worker <request>` at their entry point. Pass the request path to
-`keel_llvm_bridge_worker_entry` and return its exit code. The bridge launches the
+`kova_llvm_bridge_worker_entry` and return its exit code. The bridge launches the
 same executable for each isolated LLVM or LLD operation.
 
 ## Stage-0 anchor
@@ -106,7 +106,7 @@ mode of every file in the configured slices:
 | Cache | Inputs | Rebuild consequence |
 | --- | --- | --- |
 | `compiler_cache_key` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | rebuild compiler stages when changed |
-| `runtime_cache_key` | `runtime/native/`, `runtime/abi/include/keel/runtime/` | rebuild `libkeel_rt` when changed |
+| `runtime_cache_key` | `runtime/native/`, `runtime/abi/include/kova/runtime/` | rebuild `libkova_rt` when changed |
 
 The working-tree overlay includes staged, unstaged, added, deleted, renamed,
 symlink and executable-bit changes. Ignored artifacts (including build outputs

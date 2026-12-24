@@ -87,10 +87,10 @@ def compiler_path(explicit: Path | None) -> Path:
 
 def runtime_archive(kova: Path) -> Path:
     for directory in (kova.parent.parent / "lib", kova.parent):
-        archive = directory / "libkeel_rt.a"
+        archive = directory / "libkova_rt.a"
         if archive.is_file():
             return archive
-    raise FileNotFoundError(f"libkeel_rt.a unavailable beside {kova} or in its install prefix")
+    raise FileNotFoundError(f"libkova_rt.a unavailable beside {kova} or in its install prefix")
 
 
 def sha256_file(path: Path) -> str:

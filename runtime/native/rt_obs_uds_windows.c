@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 
 /* The portable seed references these unavailable UDS operations on COFF.
  * Keep them in their own archive member, independent of the observation VM. */

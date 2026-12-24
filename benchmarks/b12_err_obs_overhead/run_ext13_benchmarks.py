@@ -104,7 +104,7 @@ def run_all_benchmarks_and_slices(*, postmortem_only: bool = False) -> Dict[str,
         common_cflags = ["-std=c11", "-pthread", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror"]
         build_dir = pathlib.Path(os.environ.get("KOVA_TEST_BUILD_DIR", ROOT / "build"))
         runtime_archives = [build_dir / name for name in
-                            ("libkova_rt_core.a", "libkeel_rt.a", "libkeel_crypto_rt.a")]
+                            ("libkova_rt_core.a", "libkova_rt.a", "libkova_crypto_rt.a")]
         for archive in runtime_archives:
             if not archive.is_file():
                 raise FileNotFoundError(f"Build the kova target in {build_dir} to provide {archive.name}")

@@ -180,7 +180,7 @@ def verify_layout(entries, root, platform):
     for path in files:
         if path.startswith("bin/") and path not in allowed_bins:
             raise ValueError(f"disallowed binary in archive: {path}")
-    for path in (f"bin/kova{suffix}", "lib/libkeel_rt.a", "lib/libkeel_crypto_rt.a", "README.md"):
+    for path in (f"bin/kova{suffix}", "lib/libkova_rt.a", "lib/libkova_crypto_rt.a", "README.md"):
         if path not in files:
             raise ValueError(f"missing archive member: {path}")
     if not windows and (files[f"bin/kova{suffix}"][1] & 0o111 == 0):

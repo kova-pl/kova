@@ -48,7 +48,7 @@ def resolve_rt_lib() -> str:
     env_rt = os.environ.get("KEEL_RT_LIB", "")
     if env_rt and Path(env_rt).exists():
         return env_rt
-    cand = ROOT / "build" / "libkeel_rt.a"
+    cand = ROOT / "build" / "libkova_rt.a"
     if cand.exists():
         return str(cand)
     return ""

@@ -6,7 +6,7 @@
 
 | 里程碑 / 轨道 | 核心变更 | 关键产出模块 |
 |---|---|---|
-| **M17（热驻留与生产加固）** | 零 LLVM 极薄 C11 客户端 `kova-thin`（54,632 B）、`kova dev` UDS 热补丁闭环、8 MiB 默认栈自举、`KOVA_DAEMON_MAX_RSS_MB` 守护进程水位回收、Debug `libkeel_rt.dylib` Mach-O ABI 校验、共享模块索引与 `KPRC/KPRF/KPRI` 内存热缓存 | `kova-thin`（53.4 KiB）、`driver_daemon.kova`、`driver_dev.kova`、`host_hardening.kova` |
+| **M17（热驻留与生产加固）** | 零 LLVM 极薄 C11 客户端 `kova-thin`（54,632 B）、`kova dev` UDS 热补丁闭环、8 MiB 默认栈自举、`KOVA_DAEMON_MAX_RSS_MB` 守护进程水位回收、Debug `libkova_rt.dylib` Mach-O ABI 校验、共享模块索引与 `KPRC/KPRF/KPRI` 内存热缓存 | `kova-thin`（53.4 KiB）、`driver_daemon.kova`、`driver_dev.kova`、`host_hardening.kova` |
 | **M18-A/B/C/D（CBPIR v1 与直降 C++ IRBuilder）** | 用紧凑二进制中间表示 `CBPIR v1` + C++ `llvm::IRBuilder` 直降替代文本 LLVM IR 序列化与解析；删除 16 个旧文本后端文件（净删 9,575 LOC）；将 6,114L `pir_lower.cpp` 拆为 5 个 ≤1,345L 单元，移除废弃 `ModuleApi v4`，并为 `dps_sret`/分配器/只读运行时查询补充 `noalias`/`noundef`/`willreturn`/`nounwind` LLVM 优化属性 | `compiler/pir/cbpir_{format,encode,verify,cgu}.kova`、`compiler/backend/llvm/bridge/pir_lower*.cpp` |
 | **M19-A/B/C（新一代零 KIR 编译器前端）** | 独立可错误恢复、有界栈、Arena 分配的 `kova_syntax`（≤1,146L/文件）；线程安全、驻留 `InternPool`、支持 `PkgExports` 摘要与 C1/C2/C3/`@unique` 检查的 `kova_hir`（≤1,296L/文件）；直接从 `TypedHir` 发射 `CBPIR v1` 的 `hir_to_cbpir` | `compiler/kova_syntax*.kova`、`compiler/kova_hir*.kova`、`compiler/pir/hir_to_cbpir*.kova` |
 | **M20（Red-Green 查询引擎、单文件 CAS 与 `std.sysroot`）** | `kova_query` 内存级 Red-Green `QueryDb` + 并行工作窃取 DAG 执行器；单文件自校验 `BuildCas`（消除独立完整性头）；`KSYS1` 预编译 `std.sysroot` 包及 `<1 ms` `QueryDb` 水合；将持久 `QueryDb` + `std.sysroot` 接入 `kova daemon`，Debug `run`/`test` 默认启用 ORC JITLink，并清理 1,327 LOC 死代码（`compiler/web/*` 等 15 个文件） | `compiler/kova_query*.kova`、`compiler/kova_std_sysroot.kova`、`compiler/driver_daemon_query.kova`、`compiler/driver_sysroot.kova` |

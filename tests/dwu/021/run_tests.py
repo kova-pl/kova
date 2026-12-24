@@ -75,7 +75,7 @@ def main():
                     expect_pairing_failure=True)
             finally:
                 artifact.write_bytes(original)
-        public_header = prefix / args.include_dir / "keel/runtime/rt_types.h"
+        public_header = prefix / args.include_dir / "kova/runtime/rt_types.h"
         public_header.unlink()
         run([*configure, "-B", str(root / "missing-header")],
             expect_pairing_failure=True)

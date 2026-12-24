@@ -149,9 +149,9 @@ try {
     }
     # Self-build both stages from the checkout, even when a different SDK is
     # active in the shell. The Stage-2 executable lives outside the SDK tree.
-    $rtLib = Join-Path $BuildDir 'keel_rt.lib'
+    $rtLib = Join-Path $BuildDir 'kova_rt.lib'
     if (-not (Test-Path -LiteralPath $rtLib -PathType Leaf)) {
-        $rtLib = Join-Path $BuildDir 'libkeel_rt.a'
+        $rtLib = Join-Path $BuildDir 'libkova_rt.a'
     }
     $rtLib = (Resolve-Path -LiteralPath $rtLib).ProviderPath
     $backend = (Resolve-Path -LiteralPath (Join-Path $BuildDir 'keel_backend_libs.rsp')).ProviderPath

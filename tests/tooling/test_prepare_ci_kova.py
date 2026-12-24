@@ -24,7 +24,7 @@ class PrepareCiKovaTests(unittest.TestCase):
                     sdk_name = f"kova-v{version}-{target}"
                     sdk = root / sdk_name
                     compiler = Path("bin") / f"kova{suffix}"
-                    for file in (compiler, Path("lib/libkeel_rt.a"), Path("std/core.kova")):
+                    for file in (compiler, Path("lib/libkova_rt.a"), Path("std/core.kova")):
                         (sdk / file).parent.mkdir(parents=True, exist_ok=True)
                         (sdk / file).touch()
                     archive = Path(shutil.make_archive(str(root / "release"), archive_format, root, sdk_name))
@@ -58,7 +58,7 @@ class PrepareCiKovaTests(unittest.TestCase):
                     build_env = build_call.kwargs["env"]
                     for key in ("KEEL_STD_DIR", "KOVA_STD_DIR"):
                         self.assertEqual(build_env[key], str(extracted / sdk_name / "std"))
-                    self.assertEqual(build_env["KEEL_RT_LIB"], str(extracted / sdk_name / "lib/libkeel_rt.a"))
+                    self.assertEqual(build_env["KEEL_RT_LIB"], str(extracted / sdk_name / "lib/libkova_rt.a"))
                     self.assertEqual(build_env["KEEL_NO_CACHE"], "1")
                     self.assertEqual(build_env["KEEL_CGU_CACHE"], "0")
                     self.assertEqual(build_env["KEEL_FRONTEND_CACHE"], "0")
@@ -72,7 +72,7 @@ class PrepareCiKovaTests(unittest.TestCase):
                 (sdk / directory).mkdir()
             kova = sdk / "bin/kova"
             kova.touch()
-            (sdk / "lib/libkeel_rt.a").touch()
+            (sdk / "lib/libkova_rt.a").touch()
             output = sdk / "github-output"
             env = {"SETUP_KOVA_PATH": str(kova), "GITHUB_OUTPUT": str(output)}
             failure = subprocess.CalledProcessError(-6, [kova, "build"])

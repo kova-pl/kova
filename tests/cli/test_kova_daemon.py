@@ -650,7 +650,7 @@ class KovaDaemonTests(unittest.TestCase):
             maps = subprocess.check_output(["lsof", "-p", str(pid)], text=True, timeout=15)
         else:
             maps = Path(f"/proc/{pid}/maps").read_text()
-        for name in ("libkova_llvm_bridge", "libkeel_llvm_bridge", "libLLVM", "liblld"):
+        for name in ("libkova_llvm_bridge", "libkova_llvm_bridge", "libLLVM", "liblld"):
             self.assertNotIn(name, maps)
         print(f"git worktrees: 4/4, pid={pid}, peak grants={peak}/{info['cpu_budget']}, LLVM mappings=0")
 

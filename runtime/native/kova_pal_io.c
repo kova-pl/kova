@@ -112,7 +112,7 @@ int32_t kova_pal_socket_close(int64_t fd) {
 #endif
 }
 
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"
 #include <limits.h>
 

@@ -1,7 +1,7 @@
 // Train-only worker shards. Each slot has one writer. The process collector
 // retains the shard after thread exit and snapshots it before domain shutdown.
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_perf_counters.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>

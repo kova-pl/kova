@@ -1,5 +1,5 @@
 // Link against keel_rt and kova_rt_core. Do not use NDEBUG.
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <assert.h>
 #include <stdint.h>
 #include <sched.h>

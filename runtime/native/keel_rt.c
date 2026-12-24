@@ -1,16 +1,16 @@
 /* verify_cmd: cmake --build /tmp/build-686-macos --target kova && python3 scripts/run_std_units.py /tmp/build-686-macos/kova */
-#include "keel/runtime/rt_core.h"
-#include "keel/runtime/rt_debug.h"
-#include "keel/runtime/rt_host_os.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_host_os.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_types.h"
 #include "rt_mem_handle.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
-#include "keel/runtime/rt_test.h"
+#include "kova/runtime/rt_test.h"
 #endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_perf_counters.h"
 #include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_wait_crash_packet(void);

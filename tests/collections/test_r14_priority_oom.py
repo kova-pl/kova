@@ -355,7 +355,7 @@ class PriorityQueueOomTests(unittest.TestCase):
         objcopy = find_objcopy()
         cc = shutil.which("clang") or shutil.which("cc")
         build_dir = COMPILER.parent
-        libraries = [build_dir / lib for lib in ("libkeel_rt.a", "libkova_rt_core.a")]
+        libraries = [build_dir / lib for lib in ("libkova_rt.a", "libkova_rt_core.a")]
         if not COMPILER.exists() or not objcopy or not cc or not all(p.exists() for p in libraries):
             self.skipTest("requires kova compiler, objcopy, C compiler, and native runtime archives")
 

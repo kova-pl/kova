@@ -2,9 +2,9 @@
 #define _GNU_SOURCE
 #endif
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_wasm.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_perf_counters.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -56,7 +56,7 @@ int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, 
 }
 
 #if !defined(__wasm__)
-#include "keel/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 #include "rt_bench_native.h"
 
 // The linker pulls these hooks only for an instrumented benchmark executable.

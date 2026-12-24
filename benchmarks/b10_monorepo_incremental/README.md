@@ -4,7 +4,7 @@ B10 compares native Keel and Go builds with debug `cargo check` and `cargo build
 
 ## Run
 
-Use Python 3, a prebuilt Keel compiler with `libkeel_rt.a`, Go, and Rust with Cargo. The driver uses `/usr/bin/time` on macOS or GNU time on Linux. All builds use local source and installed toolchains. Go module and toolchain downloads are disabled, and Cargo runs offline using only path dependencies.
+Use Python 3, a prebuilt Keel compiler with `libkova_rt.a`, Go, and Rust with Cargo. The driver uses `/usr/bin/time` on macOS or GNU time on Linux. All builds use local source and installed toolchains. Go module and toolchain downloads are disabled, and Cargo runs offline using only path dependencies.
 
 ```sh
 python3 benchmarks/b10_monorepo_incremental/run.py --kova /path/to/kova

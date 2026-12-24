@@ -124,12 +124,12 @@ def compiler_paths(requested):
     require(compiler is not None and compiler.is_file() and os.access(compiler, os.X_OK),
             f"cannot find executable kova: {compiler or ', '.join(map(str, candidates))}")
     compiler = compiler.resolve()
-    candidates = (compiler.parent.parent / "lib/libkeel_rt.a", compiler.with_name("libkeel_rt.a"))
+    candidates = (compiler.parent.parent / "lib/libkova_rt.a", compiler.with_name("libkova_rt.a"))
     archive = next((path for path in candidates if path.is_file()), None)
-    require(archive is not None, f"cannot find companion libkeel_rt.a for {compiler}")
+    require(archive is not None, f"cannot find companion libkova_rt.a for {compiler}")
     compact_candidates = (
-        compiler.parent.parent / "lib/libkeel_rt_compact.a",
-        compiler.with_name("libkeel_rt_compact.a"),
+        compiler.parent.parent / "lib/libkova_rt_compact.a",
+        compiler.with_name("libkova_rt_compact.a"),
     )
     compact_archive = next((path for path in compact_candidates if path.is_file()), None)
     return compiler, archive, compact_archive
@@ -170,7 +170,7 @@ def provenance(args, compiler, archive, compact_archive, env):
         "git_dirty": bool(value("git", "status", "--porcelain", "--untracked-files=normal")),
         "kova_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(archive),
-        "libkeel_rt_compact_sha256": sha256(compact_archive) if compact_archive else None,
+        "libkova_rt_compact_sha256": sha256(compact_archive) if compact_archive else None,
         "platform": platform.platform(),
         "cpu": value("sysctl", "-n", "machdep.cpu.brand_string"),
         "logical_cpus": int(value("sysctl", "-n", "hw.logicalcpu")),

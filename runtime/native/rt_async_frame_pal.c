@@ -1,8 +1,8 @@
 #define KEEL_RT_WASM_INTERNAL
 #include "rt_stackless_internal.h"
-#include "keel/runtime/rt_wasm.h"
+#include "kova/runtime/rt_wasm.h"
 #if !defined(KEEL_WASM_MINIMAL)
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_perf_counters.h"
 #endif
 #if !defined(__wasm__)
 #include "carrier_heartbeat.h"

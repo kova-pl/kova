@@ -1,8 +1,8 @@
 /* The portable seed can initialize borrowed tokens, park without a token,
  * and release native records. Live subscriptions require the Kova runtime. */
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>

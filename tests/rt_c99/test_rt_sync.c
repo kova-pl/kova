@@ -3,7 +3,7 @@
  * The native unwind callback uses longjmp, then checks the cleaned guard.
  *
  * clang -std=c99 -Wall -Wextra -Werror -pedantic-errors -Iinclude -pthread \
- *   tests/rt_c99/test_rt_sync.c build/macos-arm64-release/libkeel_rt.a \
+ *   tests/rt_c99/test_rt_sync.c build/macos-arm64-release/libkova_rt.a \
  *   -o /tmp/keel-test-rt-sync && /tmp/keel-test-rt-sync
  */
 #if defined(__APPLE__)
@@ -21,12 +21,12 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_test.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_test.h"
+#include "kova/runtime/rt_types.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

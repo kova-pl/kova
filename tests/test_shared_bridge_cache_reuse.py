@@ -42,7 +42,7 @@ class CacheTest(unittest.TestCase):
 
     def test_concurrent_publication_keeps_one_complete_entry(self):
         key = "a" * 64
-        artifact = self.root / "cache" / key / "libkeel_llvm_bridge.so"
+        artifact = self.root / "cache" / key / "libkova_llvm_bridge.so"
         source = self.root / "bridge.h"
         source.write_text("#define ABI_VERSION 1\n", encoding="utf-8")
         digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -115,7 +115,7 @@ class CacheTest(unittest.TestCase):
         bridge_key = cold["llvm-bridge"][1]
         bridge_dir = cache / "toolchains" / "llvm-bridge" / bridge_key
         suffix = ".dylib" if sys.platform == "darwin" else ".so"
-        bridge = bridge_dir / ("libkeel_llvm_bridge" + suffix)
+        bridge = bridge_dir / ("libkova_llvm_bridge" + suffix)
         for artifact in (bridge, cache / "toolchains/runtime-core" / cold["runtime-core"][1] / "libkova_rt_core.a"):
             self.assertTrue(artifact.is_file())
             self.assertTrue(artifact.with_name("metadata.json").is_file())
@@ -168,7 +168,7 @@ class CacheTest(unittest.TestCase):
         self.assertIn(str(changed / "llvm-bridge" / updated["llvm-bridge"][1]), output)
         self.assertNotIn(str(bridge_dir), output)
 
-        runtime_header = source_b / "runtime/abi/include/keel/runtime/rt_wait_core.h"
+        runtime_header = source_b / "runtime/abi/include/kova/runtime/rt_wait_core.h"
         with runtime_header.open("a", encoding="utf-8") as stream:
             stream.write("\n/* Runtime cache regression input. */\n")
         runtime_changed = configure(source_b, changed, "configure-runtime-modified")

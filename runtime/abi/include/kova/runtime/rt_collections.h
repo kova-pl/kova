@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_types.h"
 
 #ifdef __cplusplus
 extern "C" {

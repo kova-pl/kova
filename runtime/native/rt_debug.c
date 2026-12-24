@@ -1,13 +1,13 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "keel/runtime/rt_debug.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_internal.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
 #if defined(__linux__)
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 #pragma weak keel_obs_record_process_fatal
 #endif
 

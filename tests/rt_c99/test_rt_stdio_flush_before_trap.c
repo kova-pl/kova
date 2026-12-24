@@ -16,7 +16,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #if defined(__clang__) && __STDC_VERSION__ < 201112L
 #pragma clang diagnostic pop
 #elif defined(__GNUC__) && __STDC_VERSION__ < 201112L

@@ -24,7 +24,7 @@ REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 TREE_SCOPES = {
     "compiler": ("compiler", "compiler/backend/llvm/bridge", "bootstrap.lock"),
     # Wasm runtime packs include the platform shim and generated GC from runtime/mem.
-    "runtime": ("runtime/native", "runtime/abi/include/keel/runtime", "runtime/mem"),
+    "runtime": ("runtime/native", "runtime/abi/include/kova/runtime", "runtime/mem"),
 }
 
 

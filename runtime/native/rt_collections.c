@@ -2,17 +2,17 @@
 #define _POSIX_C_SOURCE 200112L
 #endif
 
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_mem.h"
-#include "keel/runtime/rt_types.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_types.h"
 #define KEEL_RT_WASM_INTERNAL
-#include "keel/runtime/rt_wasm.h"
-#include "keel/runtime/rt_audit_internal.h"
+#include "kova/runtime/rt_wasm.h"
+#include "kova/runtime/rt_audit_internal.h"
 #if defined(__wasm__)
 typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 #else
-#include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_internal.h"
 
 #include <stdlib.h>
 #include <string.h>

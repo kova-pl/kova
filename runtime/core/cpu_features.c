@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_cpu_features.h"
+#include "kova/runtime/rt_cpu_features.h"
 
 #if !defined(__wasm__)
 #include <stdlib.h>

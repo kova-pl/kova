@@ -2,7 +2,7 @@
 """Exercise keel-obsd and kova obs as separate processes over loopback TLS.
 
 Run with python3 tests/migrated_l3/test_obsd_mtls.py [keel-obsd].
-By default kova and libkeel_rt_obs_stub.a come from the daemon's build directory.
+By default kova and libkova_rt_obs_stub.a come from the daemon's build directory.
 
 The daemon CLI does not expose the listener's rejected counter. The tests
 check TLS alerts when available, server-side verification failures, and audit exclusion.
@@ -57,7 +57,7 @@ ALPHA_POLL, BETA_POLL, ALPHA_CLOSE, BETA_CLOSE = 900, 901, 902, 903
 # The fixture provides the original deterministic snapshot and emit controls.
 # Admission, authentication, ring storage, and UDS serving use the built stub.
 TARGET_SOURCE = r"""
-#include "keel/runtime/rt_coro.h"
+#include "kova/runtime/rt_coro.h"
 
 #include <inttypes.h>
 #include <poll.h>
@@ -182,7 +182,7 @@ def observation_link_arguments(stub, platform=None):
     archives = [stub.resolve(), core.resolve()]
     platform = sys.platform if platform is None else platform
     if platform.startswith("linux"):
-        runtime = stub.with_name("libkeel_rt.a")
+        runtime = stub.with_name("libkova_rt.a")
         if stub.name != runtime.name and runtime.is_file():
             archives.append(runtime.resolve())
         return ["-Wl,--start-group", *archives, "-Wl,--end-group"]
@@ -503,7 +503,7 @@ class ObsdMtlsTests(unittest.TestCase):
         cls.daemon_binary = require_command(cls.daemon_path or os.environ.get("KEEL_OBSD") or default)
         build_dir = cls.daemon_binary.parent
         cls.compiler = require_command(cls.compiler_path or os.environ.get("KOVA") or build_dir / "kova")
-        stub = cls.stub_library or build_dir / "libkeel_rt_obs_stub.a"
+        stub = cls.stub_library or build_dir / "libkova_rt_obs_stub.a"
         if not stub.is_file():
             raise RuntimeError(f"required runtime stub library missing: {stub}")
 
@@ -994,7 +994,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("obsd", type=Path, nargs="?", help="path to the built keel-obsd")
     parser.add_argument("--kova", type=Path, help="path to the built kova client")
-    parser.add_argument("--stub-library", type=Path, help="path to the built libkeel_rt_obs_stub.a")
+    parser.add_argument("--stub-library", type=Path, help="path to the built libkova_rt_obs_stub.a")
     options, unittest_args = parser.parse_known_args()
     ObsdMtlsTests.daemon_path = options.obsd.absolute() if options.obsd is not None else None
     ObsdMtlsTests.compiler_path = options.kova.absolute() if options.kova is not None else None

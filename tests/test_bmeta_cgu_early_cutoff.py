@@ -381,7 +381,7 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
 
         producer = self.work / COMPILER.name
         shutil.copy2(COMPILER, producer)
-        for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+        for pattern in ("libkova_llvm_bridge.*", "kova_llvm_bridge.dll"):
             for library in COMPILER.parent.glob(pattern):
                 shutil.copy2(library, self.work / library.name)
         self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
@@ -453,7 +453,7 @@ pub fn result() -> i64 {
         self.assertEqual(self.counts(self.build()), (0, 27))
         toolchain = self.work / "toolchain"
         (toolchain / "std").mkdir(parents=True)
-        relative = Path("runtime/abi/include/keel/runtime")
+        relative = Path("runtime/abi/include/kova/runtime")
         headers = toolchain / relative
         shutil.copytree(ROOT / relative, headers)
         options = {"KEEL_SOURCE_ROOT": str(toolchain), "KEEL_INSTALLED_ROOT": str(toolchain),

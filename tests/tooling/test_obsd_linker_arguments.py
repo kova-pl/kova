@@ -32,9 +32,9 @@ class ObservationLinkerArgumentsTests(unittest.TestCase):
         return path
 
     def test_linux_groups_all_mutually_dependent_archives(self):
-        stub = self.archive("libkeel_rt_obs_stub.a")
+        stub = self.archive("libkova_rt_obs_stub.a")
         core = self.archive("libkova_rt_core.a")
-        runtime = self.archive("libkeel_rt.a")
+        runtime = self.archive("libkova_rt.a")
 
         arguments = self.subject.observation_link_arguments(stub, platform="linux")
 
@@ -50,7 +50,7 @@ class ObservationLinkerArgumentsTests(unittest.TestCase):
         )
 
     def test_linux_does_not_group_the_runtime_with_itself(self):
-        runtime = self.archive("libkeel_rt.a")
+        runtime = self.archive("libkova_rt.a")
         core = self.archive("libkova_rt_core.a")
 
         arguments = self.subject.observation_link_arguments(runtime, platform="linux")
@@ -61,16 +61,16 @@ class ObservationLinkerArgumentsTests(unittest.TestCase):
         )
 
     def test_darwin_keeps_plain_archive_order(self):
-        stub = self.archive("libkeel_rt_obs_stub.a")
+        stub = self.archive("libkova_rt_obs_stub.a")
         core = self.archive("libkova_rt_core.a")
-        self.archive("libkeel_rt.a")
+        self.archive("libkova_rt.a")
 
         arguments = self.subject.observation_link_arguments(stub, platform="darwin")
 
         self.assertEqual(arguments, [stub.resolve(), core.resolve()])
 
     def test_missing_kova_core_keeps_stub_only(self):
-        stub = self.archive("libkeel_rt_obs_stub.a")
+        stub = self.archive("libkova_rt_obs_stub.a")
 
         arguments = self.subject.observation_link_arguments(stub, platform="linux")
 

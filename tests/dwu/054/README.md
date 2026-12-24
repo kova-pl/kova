@@ -59,8 +59,8 @@ dispatch when it returns `None`.
 The `keel-obsd` build target must generate the native executable from
 `compiler/obsd_main.kova` using the bootstrapped Kova compiler and its standard
 library and runtime. Include the Stage-1 source dependencies and
-`keel_rt_obs_stub` in the target dependencies. Link the C99 archive via
-`--link-lib=$<TARGET_FILE:keel_rt_obs_stub>` for instance routing and stop
+`kova_rt_obs_stub` in the target dependencies. Link the C99 archive via
+`--link-lib=$<TARGET_FILE:kova_rt_obs_stub>` for instance routing and stop
 signals.
 
 ```sh

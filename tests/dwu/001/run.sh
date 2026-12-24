@@ -76,7 +76,7 @@ if [[ "$mode" == standard || "$mode" == both ]]; then
     mkdir -p standard toolchain/bin
     ln -s "$root/std" toolchain/std
     runtime_dir="$(dirname "$(dirname "$compiler")")/lib"
-    if [[ -f "$runtime_dir/libkeel_rt.a" ]]; then
+    if [[ -f "$runtime_dir/libkova_rt.a" ]]; then
         ln -s "$runtime_dir" toolchain/lib
     fi
     staged_compiler="toolchain/bin/$(basename "$compiler")"
@@ -84,9 +84,9 @@ if [[ "$mode" == standard || "$mode" == both ]]; then
     cp "$here"/standard.kova "$here"/*_cases.kova standard/
 
     standard_args=(test standard/standard.kova)
-    if [[ -f "$runtime_dir/libkeel_rt.a" ]]; then
+    if [[ -f "$runtime_dir/libkova_rt.a" ]]; then
         # A baked-in build path can mask a missing staged archive during linking.
-        if [[ ! -f toolchain/lib/libkeel_rt.a ]]; then
+        if [[ ! -f toolchain/lib/libkova_rt.a ]]; then
             echo "error: staged compiler is missing the installed runtime archive" >&2
             exit 1
         fi

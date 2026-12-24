@@ -1,9 +1,9 @@
 /* M23 Stackless Coroutine Trampoline, TaskFrameArena Allocator, Sync Dual-Entry
  * Driver (`keel_sl_block_on_frame`), and Unified 5-Kind Non-Blocking Park Primitives. */
-#include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_perf_counters.h"
 #include "rt_stackless_internal.h"
 
 #include <stdatomic.h>

@@ -75,7 +75,7 @@ class AtomicCacheTest(unittest.TestCase):
         cls.compiler = Path(os.environ["KOVA_BIN"]).resolve()
         cls.env = {
             **os.environ, "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std"),
-            "KEEL_RT_LIB": str(cls.compiler.parent / "libkeel_rt.a"),
+            "KEEL_RT_LIB": str(cls.compiler.parent / "libkova_rt.a"),
             "KEEL_BACKEND_RSP": os.environ.get("KEEL_BACKEND_RSP",
                                               str(cls.compiler.parent / "keel_backend_libs.rsp")),
             "KOVA_CACHE_MIN_FREE_BYTES": "0", "KOVA_CACHE_MAX_BYTES": "24GiB",

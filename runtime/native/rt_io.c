@@ -13,9 +13,9 @@
 #include <string.h>
 #include <time.h>
 
-#include "keel/runtime/rt_io.h"
-#include "keel/runtime/rt_keel_abi.h"
-#include "keel/runtime/rt_internal.h"
+#include "kova/runtime/rt_io.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_internal.h"
 #include "kova_pal_io.h"
 #if !defined(_WIN32)
 #include <fcntl.h>

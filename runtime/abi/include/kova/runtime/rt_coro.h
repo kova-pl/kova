@@ -3,9 +3,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_sync.h"
 
-#include "keel/runtime/rt_obs_stub.h"
+#include "kova/runtime/rt_obs_stub.h"
 
 #ifdef __cplusplus
 extern "C" {

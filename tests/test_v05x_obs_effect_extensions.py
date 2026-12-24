@@ -58,7 +58,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
     def test_03_clockcap_rngcap_and_invariant_fatal_packet_v1(self) -> None:
         caps = (ROOT / "std/contracts/sim_caps.kova").read_text()
         dbg = (ROOT / "runtime/native/rt_debug.c").read_text()
-        obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
+        obs_h = (ROOT / "runtime/abi/include/kova/runtime/rt_obs_stub.h").read_text()
 
         self.assertIn("@repr(.transparent)\npub struct ClockCap", caps)
         self.assertIn("@repr(.transparent)\npub struct RngCap", caps)
@@ -90,8 +90,8 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         self.assertIn('"explain"', dcli)
 
     def test_06_r_boot_r_spin_r_frag_r_holder_s_subbucket_s_netslow_s_digest(self) -> None:
-        obs_h = (ROOT / "runtime/abi/include/keel/runtime/rt_obs_stub.h").read_text()
-        sync_h = (ROOT / "runtime/abi/include/keel/runtime/rt_sync.h").read_text()
+        obs_h = (ROOT / "runtime/abi/include/kova/runtime/rt_obs_stub.h").read_text()
+        sync_h = (ROOT / "runtime/abi/include/kova/runtime/rt_sync.h").read_text()
         fl = (ROOT / "std/sys/foreign_lease.kova").read_text()
         ns = (ROOT / "std/net/slowpath_diag.kova").read_text()
         insp_k = (ROOT / "cmd/kova_inspect/main.kova").read_text()

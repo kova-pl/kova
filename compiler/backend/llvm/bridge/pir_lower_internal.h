@@ -1,6 +1,6 @@
 // verify_cmd: cmake --build build --target kova_llvm_bridge && ctest --test-dir build -R '^kova_llvm_bridge_worker_cache$' --output-on-failure
-#ifndef KEEL_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
-#define KEEL_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
+#ifndef KOVA_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
+#define KOVA_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
 
 #include "cbpir_wire.h"
 #include "llvm_bridge.h"
@@ -49,7 +49,7 @@ inline bool vectorization_remarks_requested(const char* value) noexcept {
 struct PirLowerConfig {
     uint32_t opt_level = 0;
     uint32_t flags = 0;
-    uint32_t sanitizer = KEEL_LLVM_BRIDGE_SANITIZER_NONE;
+    uint32_t sanitizer = KOVA_LLVM_BRIDGE_SANITIZER_NONE;
     bool optimized = false;
     bool is_wasm = false;
     bool is_wasm32 = false;
@@ -65,21 +65,21 @@ struct PirLowerConfig {
     bool has_shard = false;
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
-    bool entry() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY); }
+    bool entry() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_ENTRY); }
     bool line_tables() const noexcept {
-        return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES) ||
+        return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES) ||
                vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
     }
-    bool shared() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_SHARED); }
-    bool export_only() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY); }
-    bool package_object() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT); }
-    bool coff_exe() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_COFF_EXE); }
-    bool tls_pic() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_TLS_PIC); }
-    bool bench_profile() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_BENCH_PROFILE); }
-    bool legacy_spawn() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN); }
-    bool compact_wasm() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM); }
+    bool shared() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_SHARED); }
+    bool export_only() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY); }
+    bool package_object() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT); }
+    bool coff_exe() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_COFF_EXE); }
+    bool tls_pic() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_TLS_PIC); }
+    bool bench_profile() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_BENCH_PROFILE); }
+    bool legacy_spawn() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN); }
+    bool compact_wasm() const noexcept { return flag(KOVA_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM); }
     bool defines_vtables() const noexcept {
-        return !has_shard || flag(KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES);
+        return !has_shard || flag(KOVA_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES);
     }
 };
 
@@ -507,4 +507,4 @@ private:
 
 } // namespace keel::pir
 
-#endif // KEEL_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H
+#endif // KOVA_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H

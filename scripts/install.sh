@@ -336,8 +336,8 @@ if entry_exists "$package/bin/kova-obsd"; then
     [ -f "$package/bin/kova-obsd" ] && [ ! -L "$package/bin/kova-obsd" ] && has_exec_mode "$package/bin/kova-obsd" ||
         fail "archive contains invalid bin/kova-obsd"
 fi
-[ -f "$package/lib/libkeel_rt.a" ] && [ ! -L "$package/lib/libkeel_rt.a" ] ||
-    fail "archive does not contain lib/libkeel_rt.a"
+[ -f "$package/lib/libkova_rt.a" ] && [ ! -L "$package/lib/libkova_rt.a" ] ||
+    fail "archive does not contain lib/libkova_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
 for required in \
     core/obs/event_ring.kova \

@@ -38,9 +38,9 @@ STAGE1_OBJECTS = {
 RUNTIME_CORE_FILES = ("libkova_rt_core.a", "kova_rt_core.inputs")
 EXACT_ARTIFACTS = {**STAGE1_OBJECTS, "runtime-core": RUNTIME_CORE_FILES}
 SHARED_BRIDGE_FILES = {
-    "linux": ("libkeel_llvm_bridge.so",),
-    "macos": ("libkeel_llvm_bridge.dylib",),
-    "windows": ("keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
+    "linux": ("libkova_llvm_bridge.so",),
+    "macos": ("libkova_llvm_bridge.dylib",),
+    "windows": ("kova_llvm_bridge.dll", "kova_llvm_bridge.lib"),
 }
 LAYERS = ("compiler", "runtime", "bridge", "bridge-shared", "stage1-exe", *EXACT_ARTIFACTS)
 STAGE1_EXE_SCHEMA = "kova-stage1-v1"
@@ -84,11 +84,11 @@ NATIVE_SOURCE_SUFFIXES = (
 )
 
 RUNTIME_BASES = (
-    "keel_rt",
-    "keel_rt_sys",
-    "keel_rt_compact",
-    "keel_crypto_rt",
-    "keel_rt_obs_stub",
+    "kova_rt",
+    "kova_rt_sys",
+    "kova_rt_compact",
+    "kova_crypto_rt",
+    "kova_rt_obs_stub",
 )
 BACKEND_FILE = "keel_backend_libs.rsp"
 WASM_ARCHIVE = re.compile(r"^libkova_rt_.*(?:wasm|wasip2).*\.a$")
@@ -394,7 +394,7 @@ def bridge_section(path: Path) -> str:
         if line_end < 0:
             break
         body = text[line_end + 1 :]
-        if "add_library(keel_llvm_bridge" in body.split("\nendif()", 1)[0]:
+        if "add_library(kova_llvm_bridge" in body.split("\nendif()", 1)[0] or "add_library(keel_llvm_bridge" in body.split("\nendif()", 1)[0]:
             marker = candidate
             break
         search = line_end + 1
@@ -1104,8 +1104,8 @@ def host_os() -> str:
 def infer_stage_os(build_dir: Path) -> str:
     if (
         (build_dir / "stage1-bin/kova.exe").is_file()
-        or (build_dir / "keel_llvm_bridge.lib").is_file()
-        or (build_dir / "keel_rt.lib").is_file()
+        or (build_dir / "kova_llvm_bridge.lib").is_file()
+        or (build_dir / "kova_rt.lib").is_file()
     ):
         return "windows"
     return host_os()
@@ -1172,7 +1172,7 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
         return located
 
     if layer == "bridge":
-        library = "keel_llvm_bridge.lib" if os_name == "windows" else "libkeel_llvm_bridge.a"
+        library = "kova_llvm_bridge.lib" if os_name == "windows" else "libkova_llvm_bridge.a"
         return [
             (library, exact_artifact(build_dir, library, "bridge library", required=True)),
             (BACKEND_FILE, exact_artifact(build_dir, BACKEND_FILE, BACKEND_FILE, required=True)),
@@ -1463,9 +1463,9 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
             require(relative)
     elif layer == "bridge":
         library = (
-            "keel_llvm_bridge.lib"
-            if "keel_llvm_bridge.lib" in files
-            else "libkeel_llvm_bridge.a"
+            "kova_llvm_bridge.lib"
+            if "kova_llvm_bridge.lib" in files
+            else "libkova_llvm_bridge.a"
         )
         if library not in files:
             raise CacheError("cache manifest is missing the bridge library")

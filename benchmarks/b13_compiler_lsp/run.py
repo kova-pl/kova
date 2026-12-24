@@ -136,16 +136,16 @@ def default_kova() -> Path:
 def runtime_archive(kova: Path) -> Path:
     compiler_dir = kova.resolve().parent
     candidates = (
-        compiler_dir / "lib" / "libkeel_rt.a",
-        compiler_dir / "libkeel_rt.a",
-        compiler_dir.parent / "libkeel_rt.a",
-        compiler_dir.parent / "lib" / "libkeel_rt.a",
+        compiler_dir / "lib" / "libkova_rt.a",
+        compiler_dir / "libkova_rt.a",
+        compiler_dir.parent / "libkova_rt.a",
+        compiler_dir.parent / "lib" / "libkova_rt.a",
     )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(
-        f"libkeel_rt.a not found beside {kova}, in its build parent, "
+        f"libkova_rt.a not found beside {kova}, in its build parent, "
         "or in the packaged lib/ directory"
     )
 

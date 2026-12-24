@@ -1,8 +1,8 @@
 #pragma once
 
-#include "keel/runtime/rt_alloc.h"
-#include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_sync.h"
+#include "kova/runtime/rt_alloc.h"
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_sync.h"
 
 #include <stdbool.h>
 #include <stddef.h>

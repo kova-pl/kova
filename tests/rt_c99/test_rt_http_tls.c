@@ -4,9 +4,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "keel/runtime/rt_http_tls.h"
-#include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_tls_dyn.h"
+#include "kova/runtime/rt_http_tls.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_tls_dyn.h"
 #include "../../runtime/native/rt_tls_config.h"
 
 #if defined(__clang__)
@@ -17,7 +17,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "keel/runtime/rt_io.h"
+#include "kova/runtime/rt_io.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)

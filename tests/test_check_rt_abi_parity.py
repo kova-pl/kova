@@ -59,7 +59,7 @@ second S 0 1
             for name, content in {
                 "runtime/native/a.c": b"// line\n\n",
                 "runtime/native/private.h": b"",
-                "runtime/abi/include/keel/runtime/public.h": b"last line",
+                "runtime/abi/include/kova/runtime/public.h": b"last line",
                 "runtime/obs/wire.kova": b"one\r\ntwo\r\n",
                 "std/ignored.kova": b"ignored\n",
             }.items():
@@ -71,7 +71,7 @@ second S 0 1
                 parity.audit_runtime_loc(root)
             self.assertEqual(output.getvalue().split(), [
                 "2", "runtime/native/a.c", "2", "C", "sources", "total",
-                "1", "runtime/abi/include/keel/runtime/public.h", "0", "runtime/native/private.h",
+                "1", "runtime/abi/include/kova/runtime/public.h", "0", "runtime/native/private.h",
                 "1", "C", "headers", "total", "2", "runtime/obs/wire.kova",
                 "2", "Kova", "sources", "total", "3", "C", "runtime", "total",
             ])

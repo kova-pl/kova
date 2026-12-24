@@ -88,15 +88,15 @@ if [[ -f "$build/kova-obsd$suffix" ]]; then
     install -m 755 "$build/kova-obsd$suffix" "$package/bin/kova-obsd$suffix"
 fi
 
-for runtime_name in keel_rt keel_crypto_rt; do
+for runtime_name in kova_rt kova_crypto_rt; do
     runtime="$build/lib$runtime_name.a"
     if [[ "$target" == windows-x86_64 && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
     install -m 644 "$runtime" "$package/lib/lib$runtime_name.a"
 done
 if [[ -f "$build/libkova_rt_core.a" ]]; then
-    python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkeel_rt.a" "$build/libkova_rt_core.a"
+    python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkova_rt.a" "$build/libkova_rt_core.a"
 fi
-for runtime in "$build"/libkeel_rt_{compact,obs_stub}.a \
+for runtime in "$build"/libkova_rt_{compact,obs_stub}.a \
         "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
     [[ -f "$runtime" ]] || continue
     destination="$package/lib"
@@ -123,7 +123,7 @@ while IFS= read -r -d '' source; do
 done < <(find "$root/runtime" -type f \( -name '*.kova' -o -name '*.def' -o -name '*.mjs' \) -print0)
 cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
-cp -R "$root/runtime/abi/include/keel" "$package/include/"
+cp -R "$root/runtime/abi/include/kova" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"
 done

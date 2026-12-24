@@ -67,9 +67,9 @@ class Case(unittest.TestCase):
     def use_bundled_sources(self):
         distribution = self.work / 'distribution'
         build = self.executable.parent
-        if not (build / 'libkeel_rt.a').is_file():
+        if not (build / 'libkova_rt.a').is_file():
             build = build.parent
-        runtime = build / 'libkeel_rt.a'
+        runtime = build / 'libkova_rt.a'
         if runtime.is_file():
             self.env.setdefault('KEEL_RT_LIB', str(runtime))
         self.executable = stage_distribution_compiler(self.executable, distribution)

@@ -3,9 +3,9 @@
 #include "../runtime/native/rt_stackless_internal.h"
 #include "../runtime/native/rt_causal_internal.h"
 #include "../runtime/native/rt_task_local_internal.h"
-#include "keel/runtime/rt_coro.h"
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_keel_abi.h"
 #include <stdlib.h>
 
 /* The bootstrap compiler can fall back to the scheduler injection queue

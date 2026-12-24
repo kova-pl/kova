@@ -1064,7 +1064,7 @@ def check_descriptor(
     if target == "wasm32-wasip2":
         findings.equal(names, ["libkova_rt_wasip2.a"], f"{prefix} WASI runtime archive")
     else:
-        findings.require("libkeel_rt.a" in names, f"{prefix}: missing default runtime archive")
+        findings.require("libkova_rt.a" in names, f"{prefix}: missing default runtime archive")
         default_archives = [archive for archive in archives if archive.get("profile") == "default"]
         findings.require(len(default_archives) == 1, f"{prefix}: exactly one default runtime archive is required")
     findings.require(bool(runtime.get("required_symbols")), f"{prefix}: runtime symbols are required")

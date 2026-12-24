@@ -149,7 +149,7 @@ if(_keel_auto_shared_bridge AND _keel_development_config AND NOT _keel_compiler_
     set(KEEL_SHARED_LLVM_BRIDGE ON)
 endif()
 if(_keel_compiler_only)
-    include(cmake/KeelSharedLlvmBridge.cmake)
+    include(cmake/KovaSharedLlvmBridge.cmake)
 endif()
 
 keel_enable_compiler_cache()
