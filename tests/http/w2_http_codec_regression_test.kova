@@ -1,0 +1,110 @@
+package tests.http.w2_http_codec_regression_test
+
+import std.http.{parse_http_request, parse_http_response, HttpErr}
+
+@test
+fn parse_18_header_get_and_chunked_post() -> void {
+    let get_raw =
+        "GET /api/v2/orders/checkout?region=us-west-2&currency=USD&retry=1 HTTP/1.1\r\n" +
+        "Host: api.payments.example.com:8443\r\n" +
+        "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\r\n" +
+        "Accept: application/json, text/plain, */*\r\n" +
+        "Accept-Encoding: gzip, deflate, br, zstd\r\n" +
+        "Accept-Language: en-US,en;q=0.9\r\n" +
+        "Authorization: Bearer tok_1234567890\r\n" +
+        "Content-Type: application/json; charset=utf-8\r\n" +
+        "X-Request-Id: 9f8e7d6c-5b4a-4321-9876-543210fedcba\r\n" +
+        "X-Forwarded-For: 203.0.113.195\r\n" +
+        "X-Forwarded-Proto: https\r\n" +
+        "X-Trace-Id: 4bf92f3577b34da6a3ce929d0e0e4736\r\n" +
+        "Cache-Control: no-cache\r\n" +
+        "Connection: keep-alive\r\n" +
+        "Cookie: session_id=abc123\r\n" +
+        "Origin: https://checkout.example.com\r\n" +
+        "Referer: https://checkout.example.com/cart\r\n" +
+        "Sec-Fetch-Mode: cors\r\n" +
+        "Sec-Fetch-Site: same-site\r\n" +
+        "\r\n"
+
+    let req = parse_http_request(get_raw) catch {
+        assert_msg(false, "18-header GET should parse")
+        return
+    }
+    defer req.body.drop()
+    assert_eq(req.method, "GET")
+    assert_eq(req.path, "/api/v2/orders/checkout")
+    assert_eq(req.query, "region=us-west-2&currency=USD&retry=1")
+    assert_eq(req.body.len(), 0)
+
+    let chk_raw =
+        "POST /api/v2/orders?ok=1 HTTP/1.1\r\n" +
+        "Host: api.example.com\r\n" +
+        "Transfer-Encoding: ChUnKeD\r\n" +
+        "Content-Type: application/json\r\n" +
+        "\r\n" +
+        "5\r\nhello\r\n" +
+        "6\r\n world\r\n" +
+        "0\r\n\r\n"
+
+    let creq = parse_http_request(chk_raw) catch {
+        assert_msg(false, "chunked POST should parse")
+        return
+    }
+    defer creq.body.drop()
+    assert_eq(creq.method, "POST")
+    assert_eq(creq.path, "/api/v2/orders")
+    assert_eq(creq.query, "ok=1")
+    let body_str = creq.body_text() catch { "" }
+    assert_eq(body_str, "hello world")
+}
+
+@test
+fn parse_headerless_204_response_and_options_star() -> void {
+    let resp = parse_http_response("HTTP/1.1 204 No Content\r\n\r\n") catch {
+        assert_msg(false, "headerless 204 response should parse")
+        return
+    }
+    defer resp.body.drop()
+    assert_eq(resp.status, 204)
+    assert_eq(resp.headers, "")
+    assert_eq(resp.body.len(), 0)
+
+    let opt = parse_http_request("OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n") catch {
+        assert_msg(false, "OPTIONS * should parse")
+        return
+    }
+    defer opt.body.drop()
+    assert_eq(opt.method, "OPTIONS")
+    assert_eq(opt.path, "*")
+    assert_eq(opt.query, "")
+}
+
+@test
+fn validate_percent_encoding_and_host_edge_cases() -> void {
+    // Valid percent-encoded path & query
+    let ok_req = parse_http_request("GET /a%20b/c%2Fd?k=%3D%26 HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") catch {
+        assert_msg(false, "valid percent-encoded request with IPv6 host should parse")
+        return
+    }
+    defer ok_req.body.drop()
+    assert_eq(ok_req.path, "/a%20b/c%2Fd")
+    assert_eq(ok_req.query, "k=%3D%26")
+
+    // Invalid percent-encoding in path
+    let bad_pct = parse_http_request("GET /a%2G HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    assert(bad_pct.is_err())
+
+    // Duplicate Content-Length / CL+TE smuggling rejected
+    let dup_cl = parse_http_request("POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na")
+    assert(dup_cl.is_err())
+
+    let cl_te = parse_http_request("POST /x HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert(cl_te.is_err())
+
+    // Invalid port 0 or > 65535
+    let bad_port = parse_http_request("GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n")
+    assert(bad_port.is_err())
+
+    let big_port = parse_http_request("GET / HTTP/1.1\r\nHost: example.com:70000\r\n\r\n")
+    assert(big_port.is_err())
+}

@@ -3,6 +3,7 @@
 package std.http
 
 import std.bytes.{Bytes}
+import std.mem.buffer.{buffer_slice}
 import std.net
 import std.err.{ErrorStatus, ErrorStatusProvider}
 import std.net.address.{Ipv6Addr, AddrPort}
@@ -50,51 +51,41 @@ extern "C" fn keel_http_wire_claim(handle: i64) -> i32
 extern "C" fn keel_http_wire_can_keep_alive(handle: i64) -> i32
 extern "C" fn keel_http_wire_complete(handle: i64) -> i32
 
-fn http_wire_octet(text: String, offset: i64) -> i64 {
-    if offset < 0 || offset >= byte_len(text) {
-        return -1
-    }
-    return http_byte(text, offset)
+@inline(always)
+@no_alloc
+@no_suspend
+fn t_byte(address: i64, offset: i64) -> i64 {
+    return builtin.to[i64](unsafe { ptr_load[u8](address, offset) })
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
+fn t_ows(ch: i64) -> bool {
+    return ch == 32 || ch == 9
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn http_wire_octet(text: String, offset: i64) -> i64 {
+    let bytes = text.as_bytes()
+    if offset < 0 || offset >= bytes.len() {
+        return -1
+    }
+    return builtin.to[i64](bytes[offset])
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
 fn http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64 {
-    let size = byte_len(text)
+    let bytes = text.as_bytes()
+    let size = bytes.len()
     if start < 0 || end < start || end > size {
         return -1
     }
-    let mut offset = start
-    while offset < end {
-        if http_wire_octet(text, offset) == builtin.to[i64](octet) {
-            return offset
-        }
-        offset += 1
-    }
-    return -1
-}
-
-fn http_strspn(text: String, accept: String) -> i64 {
-    let size = byte_len(text)
-    let mut match_size = 0
-    while match_size < size {
-        let ch = http_byte(text, match_size)
-        if !http_octet_in(ch, accept) {
-            break
-        }
-        match_size += 1
-    }
-    return match_size
-}
-
-fn http_octet_in(ch: i64, accept: String) -> bool {
-    let size = byte_len(accept)
-    let mut index = 0
-    while index < size {
-        if http_byte(accept, index) == ch {
-            return true
-        }
-        index += 1
-    }
-    return false
+    return scan_find(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), start, end, builtin.to[i64](octet))
 }
 
 pub enum HttpErr {
@@ -353,82 +344,101 @@ impl HttpLimits {
 fn max_body_bytes() -> i64 { return HttpLimits.defaults().body_bytes }
 fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn http_slice(s: String, start: i64, end: i64) -> String {
-    return byte_slice_raw(s, start, end)
-}
-
-fn http_byte(s: String, index: i64) -> i64 {
-    return unsafe { keel_str_byte_at(s, index) }
-}
-
-fn is_token(s: String) -> bool {
-    let size = byte_len(s)
-    return size > 0 &&
-        http_strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~") == size
-}
-
-fn is_field_value(s: String) -> bool {
-    let size = byte_len(s)
-    let mut index = 0
-    while index < size {
-        let ch = http_byte(s, index)
-        if (ch < 32 && ch != 9) || ch == 127 {
-            return false
-        }
-        index += 1
+    let size = s.as_bytes().len()
+    if start < 0 || end > size || start >= end {
+        return ""
     }
-    return true
+    return s[start..end]
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
+fn http_byte(s: String, index: i64) -> i64 {
+    let bytes = s.as_bytes()
+    if index < 0 || index >= bytes.len() {
+        return -1
+    }
+    return builtin.to[i64](bytes[index])
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn is_token(s: String) -> bool {
+    let bytes = s.as_bytes()
+    let size = bytes.len()
+    if size <= 0 { return false }
+    let addr = builtin.lossy_to[i64](builtin.addr(bytes.as_ptr()))
+    return chunk_token(addr, 0, size) == size
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn is_field_value(s: String) -> bool {
+    let bytes = s.as_bytes()
+    return scan_field_value(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
 fn trim_ows(s: String) -> String {
-    let mut start = 0
-    let mut end = byte_len(s)
-    while start < end && (http_byte(s, start) == 32 || http_byte(s, start) == 9) {
+    let bytes = s.as_bytes()
+    let size = bytes.len()
+    let mut start: i64 = 0
+    let mut end = size
+    while start < end && t_ows(builtin.to[i64](bytes[start])) {
         start += 1
     }
-    while end > start && (http_byte(s, end - 1) == 32 || http_byte(s, end - 1) == 9) {
+    while end > start && t_ows(builtin.to[i64](bytes[end - 1])) {
         end -= 1
     }
-    if start == 0 && end == byte_len(s) {
+    if start == 0 && end == size {
         return s
     }
     return http_slice(s, start, end)
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn same_header(name: String, lower: String) -> bool {
-    let size = byte_len(name)
-    if size != byte_len(lower) {
-        return false
-    }
-    let mut i = 0
-    while i < size {
-        let ch = http_byte(name, i)
-        let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-        if folded != http_byte(lower, i) {
-            return false
-        }
-        i += 1
-    }
-    return true
+    let bytes = name.as_bytes()
+    return scan_matches(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len(), lower)
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32 {
-    if start < 0 || colon <= start || end <= colon || end > byte_len(headers) ||
-        http_wire_octet(headers, colon) != 58 {
+    let bytes = headers.as_bytes()
+    let size = bytes.len()
+    if start < 0 || colon <= start || end <= colon || end > size || bytes[colon] != 58 {
         return -1
     }
-    return scan_field_kind(string_base(headers), start, colon, end)
+    return scan_field_kind(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), start, colon, end)
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn same_header_ci(left: String, right: String) -> bool {
-    let size = byte_len(left)
-    if size != byte_len(right) {
+    let lb = left.as_bytes()
+    let rb = right.as_bytes()
+    let size = lb.len()
+    if size != rb.len() {
         return false
     }
-    let mut i = 0
+    let mut i: i64 = 0
     while i < size {
-        let a = http_byte(left, i)
-        let b = http_byte(right, i)
+        let a = builtin.to[i64](lb[i])
+        let b = builtin.to[i64](rb[i])
         let folded_a = if a >= 65 && a <= 90 { a + 32 } else { a }
         let folded_b = if b >= 65 && b <= 90 { b + 32 } else { b }
         if folded_a != folded_b {
@@ -439,35 +449,49 @@ fn same_header_ci(left: String, right: String) -> bool {
     return true
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn http_hex_digit(ch: i64) -> bool {
     return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
 }
 
-fn valid_percent_encoding(s: String) -> bool {
-    let size = byte_len(s)
-    let mut pos = 0
-    while true {
-        let Some(percent) = find_byte_offset(s, "%", pos) else { return true }
-        if percent + 2 >= size || !http_hex_digit(http_byte(s, percent + 1)) || !http_hex_digit(http_byte(s, percent + 2)) {
-            return false
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_target_component(address: i64, start: i64, end: i64, query: bool) -> bool {
+    let mut pos = start
+    while pos < end {
+        let ch = t_byte(address, pos)
+        if !http_target_byte(ch, query) { return false }
+        if ch == 37 {
+            if pos + 2 >= end || !http_hex_digit(t_byte(address, pos + 1)) || !http_hex_digit(t_byte(address, pos + 2)) {
+                return false
+            }
+            pos += 3
+        } else {
+            pos += 1
         }
-        pos = percent + 3
     }
     return true
 }
 
 fn is_target_component(s: String, query: bool) -> bool {
-    let path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/%"
-    let chars = if query { path_chars + "?" } else { path_chars }
-    return http_strspn(s, chars) == byte_len(s) && valid_percent_encoding(s)
+    let bytes = s.as_bytes()
+    return scan_target_component(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len(), query)
 }
 
 fn valid_target(method: String, path: String, query: String) -> bool {
     if method == "OPTIONS" && path == "*" {
         return query == ""
     }
-    return starts_with(path, "/") && is_target_component(path, false) &&
-        (query == "" || is_target_component(query, true))
+    let pb = path.as_bytes()
+    if pb.len() == 0 || pb[0] != 47 { return false }
+    if !scan_target_component(builtin.lossy_to[i64](builtin.addr(pb.as_ptr())), 0, pb.len(), false) {
+        return false
+    }
+    let qb = query.as_bytes()
+    return qb.len() == 0 || scan_target_component(builtin.lossy_to[i64](builtin.addr(qb.as_ptr())), 0, qb.len(), true)
 }
 
 struct RequestTarget {
@@ -476,17 +500,21 @@ struct RequestTarget {
 }
 
 fn split_target(target: String) -> RequestTarget {
-    let Some(question) = find_byte_offset(target, "?", 0) else {
+    let bytes = target.as_bytes()
+    let size = bytes.len()
+    let question = scan_find(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, size, 63)
+    if question < 0 {
         return RequestTarget { path: target, query: "" }
     }
     return RequestTarget {
         path: http_slice(target, 0, question),
-        query: http_slice(target, question + 1, byte_len(target)),
+        query: http_slice(target, question + 1, size),
     }
 }
 
 fn parse_content_length(s: String) -> Result[i64, HttpErr] {
-    let length = scan_content_length(string_base(s), 0, byte_len(s))
+    let bytes = s.as_bytes()
+    let length = scan_content_length(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
     if length == -3 { return Err(HttpErr.MessageTooLarge) }
     if length < 0 { return Err(HttpErr.Malformed) }
     return Ok(length)
@@ -508,28 +536,33 @@ fn scan_content_length(address: i64, start: i64, end: i64) -> i64 {
 }
 
 fn valid_ipv_future(literal: String) -> bool {
-    let size = byte_len(literal)
+    let bytes = literal.as_bytes()
+    let size = bytes.len()
     if size < 4 {
         return false
     }
-    let first = http_byte(literal, 0)
+    let first = builtin.to[i64](bytes[0])
     if first != 118 && first != 86 {
         return false
     }
-    let mut i = 1
-    while i < size && http_hex_digit(http_byte(literal, i)) {
+    let mut i: i64 = 1
+    while i < size && http_hex_digit(builtin.to[i64](bytes[i])) {
         i += 1
     }
-    if i == 1 || i >= size || http_byte(literal, i) != 46 {
+    if i == 1 || i >= size || bytes[i] != 46 {
         return false
     }
-    let suffix = http_slice(literal, i + 1, size)
-    return suffix != "" &&
-        http_strspn(suffix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:") == byte_len(suffix)
+    i += 1
+    if i >= size { return false }
+    while i < size {
+        if !http_ipv_future_byte(builtin.to[i64](bytes[i])) { return false }
+        i += 1
+    }
+    return true
 }
 
 fn valid_ip_literal(literal: String) -> bool {
-    if literal == "" {
+    if literal.as_bytes().len() == 0 {
         return false
     }
     if valid_ipv_future(literal) {
@@ -541,63 +574,91 @@ fn valid_ip_literal(literal: String) -> bool {
     }
 }
 
-fn validate_host_port(port: String) -> Result[void, HttpErr] {
-    let size = byte_len(port)
-    if size == 0 {
-        return Err(HttpErr.Malformed)
-    }
-    let mut value = 0
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_host_port(address: i64, start: i64, end: i64) -> i32 {
+    if start >= end { return -1 }
+    let mut value: i64 = 0
     let mut overflow = false
-    let mut i = 0
-    while i < size {
-        let digit = http_byte(port, i) - 48
-        if digit < 0 || digit > 9 {
-            return Err(HttpErr.Malformed)
-        }
+    let mut i = start
+    while i < end {
+        let digit = t_byte(address, i) - 48
+        if digit < 0 || digit > 9 { return -1 }
         if !overflow {
             value = value * 10 + digit
-            if value > 65535 {
-                overflow = true
-            }
+            if value > 65535 { overflow = true }
         }
         i += 1
     }
-    if overflow || value < 1 {
-        return Err(HttpErr.InvalidPort)
-    }
+    if overflow || value < 1 { return -2 }
+    return 0
+}
+
+fn validate_host_port(port: String) -> Result[void, HttpErr] {
+    let bytes = port.as_bytes()
+    let rc = scan_host_port(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
+    if rc == -1 { return Err(HttpErr.Malformed) }
+    if rc == -2 { return Err(HttpErr.InvalidPort) }
     return Ok(void)
 }
 
-fn validate_host_authority(s: String) -> Result[void, HttpErr] {
-    let size = byte_len(s)
-    if size == 0 {
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_reg_name(address: i64, start: i64, end: i64) -> bool {
+    if start >= end { return false }
+    let mut pos = start
+    while pos < end {
+        let ch = t_byte(address, pos)
+        if !http_reg_name_byte(ch) { return false }
+        if ch == 37 {
+            if pos + 2 >= end || !http_hex_digit(t_byte(address, pos + 1)) || !http_hex_digit(t_byte(address, pos + 2)) {
+                return false
+            }
+            pos += 3
+        } else {
+            pos += 1
+        }
+    }
+    return true
+}
+
+fn validate_host_authority_span(s: String, address: i64, start: i64, stop: i64) -> Result[void, HttpErr] {
+    if start >= stop {
         return Err(HttpErr.Malformed)
     }
-    let mut end = size
-    if starts_with(s, "[") {
-        let Some(bracket) = find_byte_offset(s, "]", 1) else { return Err(HttpErr.Malformed) }
-        let literal = http_slice(s, 1, bracket)
+    let mut end = stop
+    if t_byte(address, start) == 91 {
+        let bracket = scan_find(address, start + 1, stop, 93)
+        if bracket < 0 { return Err(HttpErr.Malformed) }
+        let literal = http_slice(s, start + 1, bracket)
         if !valid_ip_literal(literal) {
             return Err(HttpErr.Malformed)
         }
         end = bracket + 1
     } else {
-        end = find_byte_offset(s, ":", 0) ?? size
-        let name = http_slice(s, 0, end)
-        if name == "" ||
-            http_strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+;=%") != byte_len(name) ||
-            !valid_percent_encoding(name) {
+        let colon = scan_find(address, start, stop, 58)
+        end = if colon < 0 { stop } else { colon }
+        if !scan_reg_name(address, start, end) {
             return Err(HttpErr.Malformed)
         }
     }
-    if end == size {
+    if end == stop {
         return Ok(void)
     }
-    if http_byte(s, end) != 58 {
+    if t_byte(address, end) != 58 {
         return Err(HttpErr.Malformed)
     }
-    let port = http_slice(s, end + 1, size)
-    return validate_host_port(port)
+    let rc = scan_host_port(address, end + 1, stop)
+    if rc == -1 { return Err(HttpErr.Malformed) }
+    if rc == -2 { return Err(HttpErr.InvalidPort) }
+    return Ok(void)
+}
+
+fn validate_host_authority(s: String) -> Result[void, HttpErr] {
+    let bytes = s.as_bytes()
+    return validate_host_authority_span(s, builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
 }
 
 fn valid_host(s: String) -> bool {
@@ -614,21 +675,33 @@ struct HeaderFields {
     close_connection: bool,
 }
 
-fn connection_closes(value: String) -> bool {
-    let size = byte_len(value)
-    let mut offset = 0
-    while offset < size {
-        let end = find_byte_offset(value, ",", offset) ?? size
-        if same_header(trim_ows(http_slice(value, offset, end)), "close") {
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_connection_closes(address: i64, start: i64, end: i64) -> bool {
+    let mut offset = start
+    while offset < end {
+        let comma = scan_find(address, offset, end, 44)
+        let seg_end = if comma < 0 { end } else { comma }
+        let mut s = offset
+        while s < seg_end && t_ows(t_byte(address, s)) { s += 1 }
+        let mut e = seg_end
+        while e > s && t_ows(t_byte(address, e - 1)) { e -= 1 }
+        if scan_is_close(address, s, e) {
             return true
         }
-        offset = end + 1
+        offset = seg_end + 1
     }
     return false
 }
 
-fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
-    if byte_len(headers) > max_head_bytes() {
+fn connection_closes(value: String) -> bool {
+    let bytes = value.as_bytes()
+    return scan_connection_closes(builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
+}
+
+fn inspect_headers_span(headers: String, address: i64, base: i64, size: i64) -> Result[HeaderFields, HttpErr] {
+    if size > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
     let mut fields = HeaderFields {
@@ -636,35 +709,41 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
         has_host: false, has_connection: false, close_connection: false,
     }
     let mut encoding = false
-    let size = byte_len(headers)
-    let mut offset = 0
-    while offset < size {
-        let lf = http_wire_find_octet(headers, offset, size, 10)
-        let mut end = size
+    let limit = base + size
+    let mut offset = base
+    while offset < limit {
+        let lf = scan_find(address, offset, limit, 10)
+        let mut end = limit
         if lf >= 0 {
-            if lf == offset || http_wire_octet(headers, lf - 1) != 13 || lf + 1 == size {
+            if lf == offset || t_byte(address, lf - 1) != 13 || lf + 1 == limit {
                 return Err(HttpErr.Malformed)
             }
             end = lf - 1
         }
-        let colon = http_wire_find_octet(headers, offset, end, 58)
+        let colon = scan_find(address, offset, end, 58)
         if colon <= offset { return Err(HttpErr.Malformed) }
-        let kind = header_kind(headers, offset, colon, end)
+        let kind = scan_field_kind(address, offset, colon, end)
         offset = end + 2
         if kind < 0 { return Err(HttpErr.Malformed) }
         if kind == 0 { continue }
-        let value = http_slice(headers, colon + 1, end)
+        let mut v_start = colon + 1
+        while v_start < end && t_ows(t_byte(address, v_start)) { v_start += 1 }
+        let mut v_end = end
+        while v_end > v_start && t_ows(t_byte(address, v_end - 1)) { v_end -= 1 }
         if kind == 1 {
             if fields.content_length >= 0 || encoding {
                 return Err(HttpErr.Malformed)
             }
-            fields.content_length = parse_content_length(trim_ows(value))?
+            let length = scan_content_length(address, v_start, v_end)
+            if length == -3 { return Err(HttpErr.MessageTooLarge) }
+            if length < 0 { return Err(HttpErr.Malformed) }
+            fields.content_length = length
         } else if kind == 2 {
             if encoding || fields.content_length >= 0 { return Err(HttpErr.Malformed) }
             encoding = true
-            fields.chunked = same_header(trim_ows(value), "chunked")
+            fields.chunked = scan_is_chunked(address, v_start, v_end)
         } else if kind == 3 {
-            if fields.has_host || !valid_host(trim_ows(value)) {
+            if fields.has_host || validate_host_authority_span(headers, address, v_start, v_end).is_err() {
                 return Err(HttpErr.Malformed)
             }
             fields.has_host = true
@@ -673,16 +752,21 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
                 return Err(HttpErr.Malformed)
             }
             fields.has_content_type = true
-            fields.content_type = trim_ows(value)
+            fields.content_type = http_slice(headers, v_start, v_end)
         } else if kind == 5 {
             fields.has_connection = true
-            if connection_closes(value) {
+            if scan_connection_closes(address, v_start, v_end) {
                 fields.close_connection = true
             }
         }
     }
     if encoding && !fields.chunked { return Err(HttpErr.UnsupportedTransferEncoding) }
     return Ok(fields)
+}
+
+fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
+    let bytes = headers.as_bytes()
+    return inspect_headers_span(headers, builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), 0, bytes.len())
 }
 
 
@@ -706,13 +790,8 @@ fn http_bytes_address(bytes: []u8) -> i64 {
 
 fn http_append_span(mut dst: Bytes, address: i64, count: i64) -> Result[void, HttpErr] {
     if count == 0 { return Ok(void) }
-    let end = dst.len()
-    dst.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(HttpErr.OutOfMemory) }
-    unsafe {
-        let _ = memcpy(ptr.from_addr[*mut u8](builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)),
-            ptr.from_addr[*const u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](count))
-    }
-    dst.set_len(end + count)
+    let [..span] = buffer_slice[u8](address, count)
+    dst.append(span) catch { return Err(HttpErr.OutOfMemory) }
     return Ok(void)
 }
 
