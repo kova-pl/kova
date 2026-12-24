@@ -6,7 +6,6 @@
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
-#include <llvm/ADT/StringSwitch.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -414,83 +413,107 @@ void capture_llvm_error(const llvm::DiagnosticInfo* info, void* data) {
     }
 }
 
-bool vectorization_remarks_requested(const char* value) {
-    if (!value) return false;
-    llvm::StringRef requested(value);
-    for (llvm::StringRef token : llvm::split(requested, ',')) {
-        token = token.trim();
-        if (token == "vec" || token == "all") return true;
-    }
-    return false;
-}
-
-bool vectorization_blocker_mentions(llvm::StringRef message, llvm::StringRef first,
-                                    llvm::StringRef second = llvm::StringRef()) {
-    if (message.contains_insensitive(first)) return true;
-    return !second.empty() && message.contains_insensitive(second);
-}
-
-std::string concise_vectorization_reason(llvm::StringRef message) {
-    std::string reason = message.trim().str();
-    if (const auto end = reason.find('\n'); end != std::string::npos) reason.resize(end);
-    constexpr size_t limit = 240;
-    if (reason.size() > limit) {
-        reason.resize(limit);
-        reason += "...";
-    }
-    return reason;
-}
-
 class VectorizationRemarkHandler final : public llvm::DiagnosticHandler {
 public:
     explicit VectorizationRemarkHandler(std::string& error) : error_(error) {}
 
     bool handleDiagnostics(const llvm::DiagnosticInfo& info) override {
-        llvm::errs() << "VECDBG kind=" << info.getKind() << " sev=" << info.getSeverity() << "\n";
         if (info.getSeverity() == llvm::DS_Error && error_.empty()) {
             llvm::raw_string_ostream stream(error_);
             llvm::DiagnosticPrinterRawOStream printer(stream);
             info.print(printer);
         }
         if (const auto* remark = llvm::dyn_cast<llvm::DiagnosticInfoOptimizationBase>(&info))
-            print_remark(*remark);
+            handle_remark(*remark);
         return true;
     }
 
-    bool isPassedOptRemarkEnabled(llvm::StringRef pass) const override {
-        return pass == "loop-vectorize" || pass == "slp-vectorize";
-    }
-
-    bool isMissedOptRemarkEnabled(llvm::StringRef pass) const override {
-        return pass == "loop-vectorize" || pass == "slp-vectorize";
-    }
+    using llvm::DiagnosticHandler::isAnyRemarkEnabled;
+    bool isAnyRemarkEnabled() const override { return true; }
+    bool isPassedOptRemarkEnabled(llvm::StringRef pass) const override { return is_vec_pass(pass); }
+    bool isMissedOptRemarkEnabled(llvm::StringRef pass) const override { return is_vec_pass(pass); }
+    bool isAnalysisRemarkEnabled(llvm::StringRef pass) const override { return pass == "loop-vectorize"; }
 
 private:
-    void print_remark(const llvm::DiagnosticInfoOptimizationBase& remark) const {
-        const auto location = remark.getLocation();
-        if (location.isValid())
-            llvm::errs() << location.getAbsolutePath() << ':' << location.getLine();
-        else
-            llvm::errs() << remark.getFunction().getName();
-        llvm::errs() << ": vec-remark: ";
-        if (remark.getKind() == llvm::DK_OptimizationRemark)
-            llvm::errs() << "vectorized: " << remark.getMsg() << '\n';
-        else if (remark.getKind() == llvm::DK_OptimizationRemarkMissed)
-            llvm::errs() << "missed: " << missed_guidance(remark.getMsg()) << '\n';
+    struct AnalysisScope {
+        const llvm::Function* fn = nullptr;
+        const llvm::BasicBlock* region = nullptr;
+        std::string path;
+        unsigned line = 0;
+
+        bool matches(const AnalysisScope& other) const {
+            if (!fn || fn != other.fn) return false;
+            if (region && region == other.region) return true;
+            return line != 0 && line == other.line && path == other.path;
+        }
+    };
+
+    static AnalysisScope scope_of(const llvm::DiagnosticInfoOptimizationBase& remark) {
+        AnalysisScope scope{&remark.getFunction(), nullptr, {}, 0};
+        if (const auto* ir_remark = llvm::dyn_cast<llvm::DiagnosticInfoIROptimization>(&remark))
+            scope.region = ir_remark->getCodeRegion();
+        if (const auto loc = remark.getLocation(); loc.isValid()) {
+            scope.path = loc.getAbsolutePath();
+            scope.line = loc.getLine();
+        }
+        return scope;
     }
 
-    static std::string missed_guidance(llvm::StringRef message) {
-        if (vectorization_blocker_mentions(message, "trap", "overflow") ||
-            vectorization_blocker_mentions(message, "nsw", "nuw") ||
-            vectorization_blocker_mentions(message, "call to trap"))
+    static bool is_vec_pass(llvm::StringRef pass) { return pass == "loop-vectorize" || pass == "slp-vectorize"; }
+
+    void handle_remark(const llvm::DiagnosticInfoOptimizationBase& remark) {
+        const auto pass = remark.getPassName();
+        if (!is_vec_pass(pass)) return;
+        const auto kind = remark.getKind();
+        const auto scope = scope_of(remark);
+        if (kind == llvm::DK_OptimizationRemarkAnalysis || kind == llvm::DK_OptimizationRemarkAnalysisFPCommute ||
+            kind == llvm::DK_OptimizationRemarkAnalysisAliasing) {
+            if (pass == "loop-vectorize") {
+                last_analysis_ = remark.getMsg();
+                last_analysis_scope_ = scope;
+            }
+            return;
+        }
+        if (kind != llvm::DK_OptimizationRemark && kind != llvm::DK_OptimizationRemarkMissed) return;
+        const auto loc = remark.getLocation();
+        if (loc.isValid()) llvm::errs() << loc.getAbsolutePath() << ':' << loc.getLine();
+        else llvm::errs() << remark.getFunction().getName();
+        llvm::errs() << ": vec-remark: ";
+        if (kind == llvm::DK_OptimizationRemark) {
+            if (pass == "loop-vectorize") {
+                last_analysis_.clear();
+                last_analysis_scope_ = {};
+            }
+            llvm::errs() << "vectorized: " << remark.getMsg() << '\n';
+            return;
+        }
+        std::string msg = remark.getMsg();
+        if (pass == "loop-vectorize" && msg == "loop not vectorized" &&
+            !last_analysis_.empty() && last_analysis_scope_.matches(scope))
+            msg = last_analysis_;
+        if (pass == "loop-vectorize") {
+            last_analysis_.clear();
+            last_analysis_scope_ = {};
+        }
+        llvm::errs() << "missed: " << missed_guidance(msg) << '\n';
+    }
+
+    static std::string missed_guidance(llvm::StringRef msg) {
+        if (msg.contains_insensitive("keel_trap") || msg.contains_insensitive("overflow") ||
+            msg.contains_insensitive("nsw") || msg.contains_insensitive("nuw") || msg.contains_insensitive("trap"))
             return "overflow check -> use wrapping_add or std.simd";
-        if (vectorization_blocker_mentions(message, "bounds", "out of bounds") ||
-            vectorization_blocker_mentions(message, "slice"))
+        if (msg.contains_insensitive("bounds") || msg.contains_insensitive("slice") ||
+            msg.contains_insensitive("out of bounds"))
             return "bounds check -> prove bound <= slice.len()";
-        return concise_vectorization_reason(message);
+        std::string reason = msg.trim().str();
+        if (const auto end = reason.find('\n'); end != std::string::npos) reason.resize(end);
+        if (reason.size() > 240) { reason.resize(240); reason += "..."; }
+        return reason;
     }
 
     std::string& error_;
+    std::string last_analysis_;
+    AnalysisScope last_analysis_scope_;
 };
 
 // raw_fd_ostream treats unhandled write failures as fatal in its destructor.
@@ -956,7 +979,7 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
     }
     const bool remarks = level != llvm::OptimizationLevel::O0 &&
-        vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
+        keel::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
     if (!remarks) {
         run_pipeline(*cgu.module, builder, pipeline);
         return;
@@ -1047,11 +1070,7 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
             cgu->machine->setGlobalISel(false);
         cgu->triple = cgu->machine->getTargetTriple().str();
         cgu->data_layout = cgu->machine->createDataLayout().getStringRepresentation();
-        if (std::getenv("KOVA_OPT_REMARKS"))
-            cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error,
-                                                       /*RespectFilters=*/true);
-        else
-            cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
+        cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
         *out_cgu = cgu.release();
         return KEEL_LLVM_BRIDGE_OK;
     });
