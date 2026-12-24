@@ -13,7 +13,6 @@ extern "C" {
 #endif
 
 #define KOVA_LLVM_BRIDGE_ABI_VERSION 1
-#define KOVA_LLVM_BRIDGE_ABI_VERSION 1
 
 typedef struct kova_llvm_bridge_cgu kova_llvm_bridge_cgu;
 

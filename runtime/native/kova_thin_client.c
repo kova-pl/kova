@@ -930,8 +930,8 @@ static void canonicalize_cache_root(const char *raw, char *out, size_t cap) {
 
 static void resolve_cache_root(char *out, size_t cap) {
     out[0] = '\0';
-    static const char *const vars[3] = { "KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR" };
-    for (int i = 0; i < 3; ++i) {
+    static const char *const vars[4] = { "KOVA_CACHE_DIR", "KOVA_GLOBAL_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR" };
+    for (int i = 0; i < 4; ++i) {
         const char *v = getenv(vars[i]);
         if (v && *v) {
             canonicalize_cache_root(v, out, cap);
