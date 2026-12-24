@@ -961,6 +961,35 @@ fn capture_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     return HIR_NONE
 }
 
+fn capture_safe_assign_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
+    let mut cur = expr_id
+    let mut depth: i64 = 0
+    while depth < 64 && cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_LOCAL { return e.data0 }
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+                let bk = hir.pool.type_row(hir.exprs.index_get(hir_i64(e.data0)).type_id).kind
+                if bk == HIR_TY_PTR || bk == HIR_TY_PTR_MUT { return HIR_NONE }
+            }
+            cur = e.data0
+            depth += 1
+            continue
+        }
+        if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+            if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+                let ik = hir.pool.type_row(hir.exprs.index_get(hir_i64(e.data1)).type_id).kind
+                if ik == HIR_TY_PTR || ik == HIR_TY_PTR_MUT { return HIR_NONE }
+            }
+            cur = e.data1
+            depth += 1
+            continue
+        }
+        return HIR_NONE
+    }
+    return HIR_NONE
+}
+
 fn mark_frame_capture_mut(mut frame: ClosureCaptureFrame, lid: LocalId) -> ClosureCaptureFrame {
     if lid == HIR_NONE { return frame }
     let mut i: i64 = 0
@@ -1304,6 +1333,7 @@ fn analyze_closure_body_block(hir: TypedHir, mut frame: ClosureCaptureFrame, blo
                     frame = analyze_closure_body_block(hir, frame, st.data3)
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
+                frame = mark_frame_capture_mut(frame, capture_safe_assign_root_local(hir, st.data1))
                 frame = analyze_closure_body_expr(hir, frame, st.data2, true)
                 frame = analyze_closure_body_expr(hir, frame, st.data1, false)
             } else if st.kind == HIR_STMT_EXPR {

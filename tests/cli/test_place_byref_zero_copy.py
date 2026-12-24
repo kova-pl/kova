@@ -13,8 +13,8 @@ fn helper(s: BigStruct) -> i64 { return s.data[0] }
 """
 
 
-def run_and_ir(kova, program, opts=(0,)):
-    source = kova.source("main.kova", BIG + program)
+def run_and_ir(kova, program, opts=(0,), imports=""):
+    source = kova.source("main.kova", imports + BIG + program)
     for opt in opts:
         args = ["run", source, "--backend=llvm", "--verify-llvm", f"--opt={opt}"]
         if opt == 0:
@@ -227,6 +227,78 @@ fn main() -> i64 {
     assert "@keel_fn_take(%struct.BigStruct " in function(ir, "take")
 
 
+def test_packed_field_borrow_ref_alignment(kova):
+    ir = run_and_ir(kova, """
+@repr(.packed)
+struct PackedOuter { tag: u8, big: BigStruct }
+struct NestedInner { pad: u8, big: BigStruct }
+@repr(.packed)
+struct PackedNested { tag: u8, inner: NestedInner }
+impl BigStruct {
+    @inline(never)
+    fn addr_mod8(self) -> i64 {
+        return unsafe { builtin.lossy_to[i64](builtin.addr(self.data[0..1].as_ptr())) % 8 }
+    }
+    @inline(never)
+    fn sum(self) -> i64 {
+        return self.data[0] + self.data[7]
+    }
+}
+@inline(never)
+fn call_packed_ref(p: PackedOuter) -> i64 {
+    let r = field(PackedOuter.big).borrow(p)
+    return r.addr_mod8() * 1000 + r.sum()
+}
+@inline(never)
+fn call_packed_ref_field(p: PackedNested) -> i64 {
+    let r = field(PackedNested.inner).borrow(p)
+    return r.big.addr_mod8() * 1000 + r.big.sum()
+}
+fn main() -> i64 {
+    let p = PackedOuter { tag: 1, big: BigStruct { data: [21; 8] } }
+    let n = PackedNested { tag: 2, inner: NestedInner { pad: 3, big: BigStruct { data: [10; 8] } } }
+    return if call_packed_ref(p) == 42 && call_packed_ref_field(n) == 20 { 0 } else { 1 }
+}
+""", opts=(0, 2))
+    for fn_name in ("call_packed_ref", "call_packed_ref_field"):
+        body = function(ir, fn_name)
+        assert "borrow.tmp" in body, body
+        assert "load %struct.BigStruct, ptr " in body and ", align 1" in body, body
+
+
+def test_computed_slice_base_spills_byref(kova):
+    ir = run_and_ir(kova, """
+@inline(never)
+fn read_direct_slice(sl: []BigStruct) -> i64 {
+    return helper(sl[0])
+}
+@inline(never)
+fn read_and_mut(b: BigStruct, mut v: Vec[BigStruct]) -> i64 {
+    let before = b.data[0]
+    v.set(0, BigStruct { data: [99; 8] })
+    let after = b.data[0]
+    return before * 1000 + after
+}
+@inline(never)
+fn read_computed_slice_and_mut(cond: bool, mut v1: Vec[BigStruct], v2: Vec[BigStruct]) -> i64 {
+    return read_and_mut((if cond { v1.as_slice() } else { v2.as_slice() })[0], mut v1)
+}
+fn main() -> i64 {
+    let mut v1 = Vec[BigStruct].new()
+    v1.push(BigStruct { data: [1; 8] })
+    let mut v2 = Vec[BigStruct].new()
+    v2.push(BigStruct { data: [2; 8] })
+    let direct = read_direct_slice(v1.as_slice())
+    let res = read_computed_slice_and_mut(true, mut v1, v2)
+    return if direct == 1 && res == 1001 && v1[0].data[0] == 99 { 0 } else { 1 }
+}
+""", opts=(0, 2), imports="import std.collections.{Vec}\n")
+    direct_body = function(ir, "read_direct_slice")
+    assert "borrow.tmp" not in direct_body, direct_body
+    computed_body = function(ir, "read_computed_slice_and_mut")
+    assert "borrow.tmp" in computed_body, computed_body
+
+
 if __name__ == "__main__":
     for test in (
         test_indexed_places,
@@ -236,6 +308,8 @@ if __name__ == "__main__":
         test_byref_aliased_mutation_not_noalias,
         test_indirect_and_vtable,
         test_rvalue_and_small_parameters,
+        test_packed_field_borrow_ref_alignment,
+        test_computed_slice_base_spills_byref,
     ):
         with tempfile.TemporaryDirectory() as directory:
             test(Compiler(Path(sys.argv[1]).resolve(strict=True), Path(directory)))
