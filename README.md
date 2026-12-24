@@ -25,3 +25,11 @@ CI workflows can use the [`kova-pl/setup-kova`](https://github.com/kova-pl/setup
 
 Original Kova code and documentation are available under [Apache 2.0](./LICENSE-APACHE) or [MIT](./LICENSE-MIT) at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE).
 See the [governance](https://github.com/kova-pl/.github/blob/main/GOVERNANCE.md), [contribution guide](https://github.com/kova-pl/.github/blob/main/CONTRIBUTING.md), [AI policy](https://github.com/kova-pl/.github/blob/main/AI_POLICY.md), and [trademark and brand artwork policy](https://github.com/kova-pl/.github/blob/main/TRADEMARK.md).
+
+## Agent Skills
+
+Official Kova Agent Skills are maintained in `skills/` and can be referenced directly in-repo or installed under `~/.agents/skills/<name>/SKILL.md`:
+
+- [`skills/kova/SKILL.md`](./skills/kova/SKILL.md) — Compact Kova standard library reference checked against `std/` by `scripts/check_skill_drift.py`.
+- [`skills/kova-idiomatic/SKILL.md`](./skills/kova-idiomatic/SKILL.md) — Idiomatic Kova ownership, slices, collections, derives, scoped arenas, zero-allocation encodings, and `kova query` lookup guide.
+- [`skills/kova-perf-systems/SKILL.md`](./skills/kova-perf-systems/SKILL.md) — Systems performance playbook covering the hot-loop 4-piece kit, SIMD, multiversioning, `std.par`, disassembly/PMU triage, and fair A/B benchmarking.

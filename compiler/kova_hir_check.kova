@@ -16,6 +16,7 @@ import kova_hir_check_closures
 import kova_hir_mono
 import kova_hir_derive.{hir_wire_kind}
 import kova_hir_check_expr
+import kova_hir_check_call.{validate_transparent_structs}
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
@@ -1780,9 +1781,46 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
     return root
 }
 
+// Annotation arguments are token ranges. Parse typed preconditions before
+// checking the body, while only parameters and type parameters are in scope.
+fn check_requires(arena: AstArena, stream: SyntaxTokenStream, annotations: u32,
+                  hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState,
+                  entry: DomainVec[u32]) -> FnCheckState {
+    let list = arena.node(annotations)
+    for i in 0..hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind != AST_ANNOTATION || ann.flags == 0 || arena.str_at(ann.data0) != "requires" { continue }
+        let start = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        if start >= end || end > stream.len() { continue }
+        // Legacy SMT strings are not Kova expressions.
+        if stream.kinds.index_get(start) == TOK_STR ||
+            (end - start >= 3 && stream.texts.index_get(start) == "expr" &&
+             stream.texts.index_get(start + 1) == ":" && stream.kinds.index_get(start + 2) == TOK_STR) { continue }
+        let mut parser = syntax_parser_from_stream(stream, start, ann.span.file_id)
+        defer parser.destroy_state()
+        defer parser.arena.destroy()
+        parser.block_hook = Some(syn_parse_block)
+        parser.expr_hook = Some(parse_expr)
+        let ast = parse_expr(parser, 1, false, false)
+        if parser.pos() != end || parser.arena.error_count() != 0 { continue }
+        let before = hir.error_count()
+        let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
+        if hir.error_count() != before || hir.exprs.index_get(hir_i64(cond)).type_id != HIR_TID_BOOL { continue }
+        st = next
+        let args = hir_u32(hir.extra_u32.len())
+        hir.extra_u32.push(cond)
+        let call = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, HIR_TID_VOID, ann.span,
+                                  HIR_NONE, args, 1, hir.pool.intern_sym("builtin.assume"))
+        entry.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, ann.span, call, 0, 0, 0))
+    }
+    return st
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    validate_transparent_structs(hir, ctx)
     // Hydrate exported tables before checking consumers, so reads never
     // become calls to the provider's runtime accessor.
     for src in upstream_hirs {
@@ -1883,7 +1921,25 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             let hdr = hir_i64(fn_ast.data1)
             let body_ast_id = arena.extra_at(hir_u32(hdr + 5))
             if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
+                let entry = DomainVec[u32].new()
+                defer entry.destroy()
+                let annotations = arena.extra_at(hir_u32(hdr))
+                if annotations != AST_NONE {
+                    if let Some(stream) = stream_opt {
+                        st = check_requires(arena, stream, annotations, hir, ctx, st, entry)
+                    }
+                }
                 let (rb, _bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+                if entry.len() > 0 && rb != HIR_NONE {
+                    let mut block = hir.blocks.index_get(hir_i64(rb))
+                    for i in 0..hir_i64(block.stmt_len) {
+                        entry.push(hir.extra_u32.index_get(hir_i64(block.stmt_start) + i))
+                    }
+                    block.stmt_start = hir.push_extra_vec(entry)
+                    block.stmt_len = hir_u32(entry.len())
+                    let mut blocks = hir.blocks
+                    blocks.index_set(hir_i64(rb), block)
+                }
                 root_blk = rb
                 st_done = st_b
             }
