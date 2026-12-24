@@ -308,6 +308,9 @@ private:
     struct FnCtx;
     void apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name);
     bool is_non_poison_scalar_type(uint32_t type_id) const noexcept;
+    bool is_mut_slice_type(uint32_t type_id) const noexcept;
+    bool is_exclusive_fn(const cbpir::CbpirFuncDecl& f) const noexcept;
+    bool expands_mut_slice_params(uint32_t fn_id) const noexcept;
     bool emit_string_address(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err);
     bool emit_string_view(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err);
     bool emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str_tid, PirVal& out, std::string& err);
@@ -453,6 +456,7 @@ private:
     std::vector<bool> fn_is_defined_;
     std::vector<bool> fn_is_dps_sret_;
     std::vector<bool> fn_is_compact_res_;
+    std::vector<bool> fn_expands_mut_slice_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
     std::unordered_map<uint32_t, PirPlace> tls_by_sym_;
     std::unordered_map<uint32_t, PirPlace> rodata_by_sym_;

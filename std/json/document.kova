@@ -440,10 +440,9 @@ impl JsonMemberIndex {
         if !self.active || self.degraded {
             let mut entry = list
             while entry.len() > 0 {
-                let member = entry[0]
                 self.comparisons += 1
-                if json_key_matches(source, member.key, query_source, key, true) { return entry }
-                entry = member.next
+                if json_key_matches(source, entry[0].key, query_source, key, true) { return entry }
+                entry = entry[0].next
             }
             return entry
         }
@@ -473,9 +472,8 @@ fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSp
 fn json_find_member(source: JsonInput, list: []mut JsonMember, name: JsonInput, key: JsonSpan, quoted: bool) -> []mut JsonMember {
     let mut entry = list
     while entry.len() > 0 {
-        let member = entry[0]
-        if json_key_matches(source, member.key, name, key, quoted) { return entry }
-        entry = member.next
+        if json_key_matches(source, entry[0].key, name, key, quoted) { return entry }
+        entry = entry[0].next
     }
     return entry
 }
@@ -597,12 +595,20 @@ fn json_read_data(source: String, start: i64, path: []JsonPathStep, depth: i64) 
     return Err(json_error(path, pos, "expected JSON value"))
 }
 
+fn json_read_child_push(source: String, pos: i64, path: []JsonPathStep, depth: i64, move vals: Vec[JsonData]) -> Result[(i64, Vec[JsonData]), JsonPathError] {
+    let v = json_read_data(source, pos, path, depth + 1)?
+    let end_pos = v.span.end
+    let mut out = move vals
+    out.push(v)
+    return Ok((end_pos, move out))
+}
+
 fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i64, object: bool) -> Result[JsonData, JsonPathError] {
     let close = if object { 125 } else { 93 }
     let kind = if object { JsonKind.Object } else { JsonKind.Array }
     let mut pos = json_skip_ws(source, start + 1)
-    let mut children: []mut JsonMember = []
-    let mut tail: []mut JsonMember = []
+    let mut keys = Vec[JsonSpan].new()
+    let mut vals = Vec[JsonData].new()
     let mut index = 0
     if json_byte(source, pos) == close { return Ok(json_atom(kind, start, pos + 1)) }
     let input = JsonInput.open(source)
@@ -616,28 +622,49 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
             step.key = key
             step.index = -1
             if index >= JSON_OBJECT_INDEX_THRESHOLD && !member_index.active && !member_index.degraded {
-                let _ = member_index.activate(input, children, index + 1)
+                let mut seeded: []mut JsonMember = []
+                let mut si = keys.len() - 1
+                while si >= 0 {
+                    seeded = [JsonMember { key: keys.index_get(si), value: json_atom(JsonKind.Null, 0, 0), next: seeded }]
+                    si -= 1
+                }
+                let _ = member_index.activate(input, seeded, index + 1)
             }
-            if member_index.find(input, children, input, key).len() > 0 {
-                return Err(json_error([step], pos, "duplicate object key"))
+            if member_index.active && !member_index.degraded {
+                let empty_list: []mut JsonMember = []
+                if member_index.find(input, empty_list, input, key).len() > 0 {
+                    return Err(json_error([step], pos, "duplicate object key"))
+                }
+            } else {
+                for ki in 0..keys.len() {
+                    if json_key_matches(input, keys.index_get(ki), input, key, true) {
+                        return Err(json_error([step], pos, "duplicate object key"))
+                    }
+                }
             }
             pos = json_skip_ws(source, key.end)
             if json_byte(source, pos) != 58 { return Err(json_error([step], pos, "expected ':'")) }
             pos += 1
         }
         let child_path: []JsonPathStep = [step]
-        let value = json_read_data(source, pos, child_path, depth + 1)?
-        let entry: []mut JsonMember = [JsonMember { key: key, value: value, next: [] }]
-        if tail.len() == 0 { children = entry } else { tail[0].next = entry }
-        tail = entry
+        let (value_end, next_vals) = json_read_child_push(source, pos, child_path, depth, move vals)?
+        vals = move next_vals
+        keys.push(key)
         if object && member_index.active {
+            let entry: []mut JsonMember = [JsonMember { key: key, value: json_atom(JsonKind.Null, 0, 0), next: [] }]
             let _ = member_index.insert(input, entry)
         }
         index += 1
-        pos = json_skip_ws(source, value.span.end)
+        pos = json_skip_ws(source, value_end)
         let delimiter = json_byte(source, pos)
         if delimiter == close {
-            return Ok(JsonData { span: JsonSpan { start: start, end: pos + 1 }, kind: kind, children: children })
+            let mut ordered: []mut JsonMember = []
+            let mut oi = vals.len() - 1
+            while oi >= 0 {
+                ordered = [JsonMember { key: keys.index_get(oi), value: vals.index_get(oi), next: ordered }]
+                oi -= 1
+            }
+            return Ok(JsonData { span: JsonSpan { start: start, end: pos + 1 }, kind: kind, children: ordered })
         }
         if delimiter != 44 { return Err(json_error(child_path, pos, "expected ',' or end of container")) }
         pos = json_skip_ws(source, pos + 1)
@@ -690,6 +717,21 @@ fn json_write_key(buffer: i64, source: String, key: JsonSpan, comma: bool) -> vo
     unsafe { keel_buf_push_byte(buffer, 58) }
 }
 
+fn json_write_patch_member(buffer: i64, doc: String, source: String, member: JsonMember, change: []mut JsonMember, comma: bool) -> bool {
+    if change.len() == 0 {
+        json_write_key(buffer, doc, member.key, comma)
+        json_write_span(buffer, doc, member.value.span)
+        return true
+    }
+    let value = change[0].value
+    if value.kind != JsonKind.Null {
+        json_write_key(buffer, doc, member.key, comma)
+        json_write_patch(buffer, doc, member.value, source, value)
+        return true
+    }
+    return comma
+}
+
 fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, patch: JsonData) -> void {
     if patch.kind != JsonKind.Object {
         json_write_span(buffer, source, patch.span)
@@ -708,36 +750,26 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
     let mut cursor = original
     let mut comma = false
     while cursor.len() > 0 {
-        let member = cursor[0]
-        let change = patch_index.find(patch_input, patch.children, doc_input, member.key)
-        if change.len() == 0 {
-            json_write_key(buffer, doc, member.key, comma)
-            json_write_span(buffer, doc, member.value.span)
-            comma = true
-        } else {
-            let value = change[0].value
-            if value.kind != JsonKind.Null {
-                json_write_key(buffer, doc, member.key, comma)
-                json_write_patch(buffer, doc, member.value, source, value)
-                comma = true
-            }
-        }
-        cursor = member.next
+        comma = json_write_patch_member(
+            buffer, doc, source, cursor[0],
+            patch_index.find(patch_input, patch.children, doc_input, cursor[0].key),
+            comma,
+        )
+        cursor = cursor[0].next
     }
     patch_index.release()
     let mut original_index = JsonMemberIndex.new()
     if patch_count > 0 && original_count >= JSON_OBJECT_INDEX_THRESHOLD {
         let _ = original_index.activate(doc_input, original, original_count)
     }
-    cursor = patch.children
-    while cursor.len() > 0 {
-        let member = cursor[0]
-        if member.value.kind != JsonKind.Null && original_index.find(doc_input, original, patch_input, member.key).len() == 0 {
-            json_write_key(buffer, source, member.key, comma)
-            json_write_patch(buffer, doc, json_atom(JsonKind.Null, 0, 0), source, member.value)
+    let mut cursor2 = patch.children
+    while cursor2.len() > 0 {
+        if cursor2[0].value.kind != JsonKind.Null && original_index.find(doc_input, original, patch_input, cursor2[0].key).len() == 0 {
+            json_write_key(buffer, source, cursor2[0].key, comma)
+            json_write_patch(buffer, doc, json_atom(JsonKind.Null, 0, 0), source, cursor2[0].value)
             comma = true
         }
-        cursor = member.next
+        cursor2 = cursor2[0].next
     }
     unsafe { keel_buf_push_byte(buffer, 125) }
 }
@@ -921,7 +953,7 @@ fn json_member_index_complexity() -> void {
     assert(dup_index.activate(doc_input, empty_list, 256))
     let mut cursor = doc.children
     while cursor.len() > 0 {
-        assert_eq(dup_index.find(doc_input, doc.children, doc_input, cursor[0].key).len(), 0)
+        assert_eq(dup_index.find(doc_input, empty_list, doc_input, cursor[0].key).len(), 0)
         assert(dup_index.insert(doc_input, cursor))
         cursor = cursor[0].next
     }
@@ -932,7 +964,7 @@ fn json_member_index_complexity() -> void {
     assert(dup_index.reseed(doc_input))
     cursor = doc.children
     while cursor.len() > 0 {
-        assert_eq(dup_index.find(doc_input, doc.children, doc_input, cursor[0].key).len(), 1)
+        assert_eq(dup_index.find(doc_input, empty_list, doc_input, cursor[0].key).len(), 1)
         cursor = cursor[0].next
     }
 
@@ -950,7 +982,7 @@ fn json_member_index_complexity() -> void {
     let mut hits = 0
     cursor = doc.children
     while cursor.len() > 0 {
-        if patch_index.find(patch_input, patch.children, doc_input, cursor[0].key).len() > 0 {
+        if patch_index.find(patch_input, empty_list, doc_input, cursor[0].key).len() > 0 {
             hits += 1
         }
         cursor = cursor[0].next
@@ -964,7 +996,7 @@ fn json_member_index_complexity() -> void {
     let mut new_keys = 0
     cursor = patch.children
     while cursor.len() > 0 {
-        if original_index.find(doc_input, doc.children, patch_input, cursor[0].key).len() == 0 {
+        if original_index.find(doc_input, empty_list, patch_input, cursor[0].key).len() == 0 {
             new_keys += 1
         }
         cursor = cursor[0].next
