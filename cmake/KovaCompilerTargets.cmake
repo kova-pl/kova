@@ -53,7 +53,7 @@ if(TARGET keel_stage_compiler_only_shared_bridge)
 endif()
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_custom_target(keel_stage1_backend DEPENDS "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
-    add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub keel_rt_wasm)
+    add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
@@ -99,7 +99,7 @@ endif()
 # Bootstrap DAG: native C archives + bridge -> seed helper / Stage-0 -> the
 # compiler for Kova runtime objects -> kova_rt_core -> public kova.
 # The native toolchain does a final Stage-1 link using the Kova archive. Stage-2/3 and user
-# programs find the same archive beside keel_rt.
+# programs find the same archive beside kova_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 # Native subsystem export roots compile their imported Kova implementation
 # into kova_rt_core. Observation has a separate native archive.
@@ -279,7 +279,7 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         endforeach()
     endforeach()
 endif()
-add_dependencies(kova keel_rt_wasm)
+add_dependencies(kova kova_rt_wasm)
 
 set(_kova_rt_cached FALSE)
 if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -323,7 +323,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         if(NOT KEEL_SHARED_LLVM_BRIDGE)
             list(APPEND _kova_rt_producer ${_keel_bridge_sdk_inputs})
         endif()
-        keel_toolchain_cache(runtime-core libkova_rt_core.a C
+        kova_toolchain_cache(runtime-core libkova_rt_core.a C
             INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources}
                 ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_bc.c"
@@ -419,7 +419,7 @@ else()
     add_library(kova_rt_core STATIC ${_kova_rt_objects} ${_keel_flight_objects})
     set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
     if(_keel_runtime-core_cache_artifact)
-        keel_publish_toolchain_cache(kova_rt_core runtime-core)
+        kova_publish_toolchain_cache(kova_rt_core runtime-core)
     endif()
     install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
 endif()
@@ -427,18 +427,18 @@ if(TARGET keel_bootstrap_wait_core)
     # The relink reuses the object produced by the legacy bootstrap compiler.
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT LINK_RUNTIME_CORE
         RELINK_OBJECT "${_keel_stage1_dir}/kova.o"
-        LINK_INPUTS ${_keel_seed_context_lib})
+        LINK_INPUTS)
 endif()
 add_dependencies(kova kova_rt_core)
 
 if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
-   AND TARGET keel_rt_core_objects AND TARGET keel_rt_sys_objects)
+   AND TARGET kova_rt_core_objects AND TARGET kova_rt_sys_objects)
     # Build a shared runtime library alongside libkova_rt.a so Debug builds
     # can link dynamically without scanning static runtime archives.
     # Recompile the C runtime objects without -fvisibility=hidden so the dylib
     # exports the runtime ABI, while static archives stay hidden for user dylibs.
     add_library(kova_rt_shared SHARED)
-    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+    foreach(objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects)
         get_target_property(sources ${objects} SOURCES)
         target_sources(kova_rt_shared PRIVATE ${sources})
     endforeach()

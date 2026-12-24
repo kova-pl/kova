@@ -386,7 +386,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c)
         target_link_libraries(kova-seed-boot PRIVATE keel_bootstrap_wait_core)
     else()
-        # Cached Stage-1 skips the bootstrap archive, but keel_rt still needs its core ABI.
+        # Cached Stage-1 skips the bootstrap archive, but kova_rt still needs its core ABI.
         target_sources(kova-seed-boot PRIVATE
             bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
             bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
@@ -486,7 +486,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             "$<IF:${_keel_win_crt_static},libcmt,msvcrt>${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
-            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib)
+            legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
+            advapi32.lib crypt32.lib user32.lib)
     else()
         if(KOVA_STATIC_TOOLCHAIN)
             set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")

@@ -1,3 +1,7 @@
+if(_keel_compiler_only)
+    return()
+endif()
+
 # Build the native daemon on all supported compiler hosts. Its trusted UDS
 # deployment mode is available where the POSIX obs transport is present.
 if(UNIX OR WIN32)

@@ -31,6 +31,9 @@ import sys
 import tempfile
 
 arguments = sys.argv[1:]
+if arguments[:1] == ["check"] and "--emit-sema-json" in arguments:
+    sys.stdout.write('{"symbols":[]}\\n')
+    sys.exit(0)
 if arguments[:1] != ["build"]:
     sys.stderr.write(f"fake kova: unsupported invocation: {arguments}\\n")
     sys.exit(2)
@@ -132,9 +135,10 @@ class CMakeCacheHooksTests(unittest.TestCase):
             self.assertEqual(self.command("cmake", option).stderr, "")
 
     def test_windows_runtime_and_seed_link_system_libraries(self):
-        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        runtime_cmake = (ROOT / "cmake/KovaRuntimeTargets.cmake").read_text(encoding="utf-8")
+        bootstrap_cmake = (ROOT / "cmake/KovaBootstrapSources.cmake").read_text(encoding="utf-8")
         runtime = re.search(
-            r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
+            r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", runtime_cmake
         )
         self.assertIsNotNone(runtime)
         for library in ("ws2_32", "bcrypt", "synchronization", "advapi32", "crypt32", "user32"):
@@ -143,7 +147,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         seed = re.search(
             r'set\(_keel_seed_link_before ""\).*?'
             r"    elseif\(WIN32\)(.*?)\n    else\(\)",
-            cmake,
+            bootstrap_cmake,
             re.DOTALL,
         )
         self.assertIsNotNone(seed)
@@ -158,19 +162,19 @@ class CMakeCacheHooksTests(unittest.TestCase):
         ):
             self.assertIn(library, entries)
 
-        runtime_branch = cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
-        runtime_branch_end = cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
-        shared_windows_links = cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
+        runtime_branch = runtime_cmake.index("if(KEEL_PREBUILT_RUNTIME_DIR)")
+        runtime_branch_end = runtime_cmake.index("\nendif()\n\nif(WIN32)", runtime_branch)
+        shared_windows_links = runtime_cmake.index("set(_keel_rt_system_libraries", runtime_branch_end)
         self.assertGreater(shared_windows_links, runtime_branch_end)
         self.assertIn(
             "target_link_libraries(kova_crypto_rt INTERFACE crypt32 user32 advapi32)",
-            cmake[shared_windows_links:],
+            runtime_cmake[shared_windows_links:],
         )
         self.assertIn(
             "target_link_libraries(kova_rt_obs_stub ${_keel_runtime_link_scope} advapi32)",
-            cmake[shared_windows_links:],
+            runtime_cmake[shared_windows_links:],
         )
-        uds = cmake.index("target_link_libraries(kova_rt_obs_uds PUBLIC advapi32)")
+        uds = runtime_cmake.index("target_link_libraries(kova_rt_obs_uds PUBLIC advapi32)")
         self.assertGreater(uds, runtime_branch_end)
 
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
@@ -331,7 +335,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             self.skipTest("Clang is unavailable")
         build = self.work / "sanitizers"
         self.configure(build, "-DKEEL_NATIVE_SANITIZER_TESTS=ON", f"-DCMAKE_C_COMPILER={clang}")
-        for archive in ("libkova_rt.a", "libkova_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
+        for archive in ("libkova_rt.a", "libkova_rt_sys.a", "libkova_rt_native_sanitizers.a"):
             with self.subTest(archive=archive):
                 query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
                 self.assertIn("\n    keel_rt_arch.o\n", query)
@@ -344,14 +348,14 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 link = commands.stdout.splitlines()[-1]
                 if platform.system() == "Linux":
                     self.assertRegex(
-                        link, r"--start-group\b.*libkeel_rt_native_sanitizers\.a\b"
+                        link, r"--start-group\b.*libkova_rt_native_sanitizers\.a\b"
                         r".*libkova_rt_core\.a\b.*--end-group\b",
                     )
                 else:
                     self.assertNotIn("--start-group", link)
                     self.assertRegex(
-                        link, r"libkeel_rt_native_sanitizers\.a\b.*libkova_rt_core\.a\b"
-                        r".*libkeel_rt_native_sanitizers\.a\b",
+                        link, r"libkova_rt_native_sanitizers\.a\b.*libkova_rt_core\.a\b"
+                        r".*libkova_rt_native_sanitizers\.a\b",
                     )
 
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
@@ -757,7 +761,7 @@ int main(int argc, char **argv) {
             (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         build = self.work / "build"
         self.configure(build, f"-DKEEL_PREBUILT_RUNTIME_DIR={cache}")
-        self.command("cmake", "--build", build, "--target", "keel_rt_wasm")
+        self.command("cmake", "--build", build, "--target", "kova_rt_wasm")
         for archive in packs:
             self.assertEqual((build / f"lib{archive}.a").read_bytes(), b"!<arch>\n")
 

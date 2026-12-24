@@ -112,10 +112,10 @@ if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
 endif()
 
 if(_keel_backend_candidate)
-    include(cmake/KeelBootstrapBackend.cmake)
-    keel_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
+    include(cmake/KovaBootstrapBackend.cmake)
+    kova_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
     if(NOT _keel_backend_error AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-        keel_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
+        kova_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
             ${_keel_prebuilt_backend_inputs})
     endif()
     if(NOT _keel_backend_error)
@@ -277,7 +277,7 @@ if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
 endif()
-include(cmake/KeelToolchainCache.cmake)
+include(cmake/KovaToolchainCache.cmake)
 
 function(keel_enable_warnings target)
     if(MSVC)

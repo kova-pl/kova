@@ -173,7 +173,17 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("exit 1", guard_tail)
 
     def cmake(self):
-        return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        return "\n".join(
+            (ROOT / path).read_text(encoding="utf-8")
+            for path in (
+                "CMakeLists.txt",
+                "cmake/KovaOptions.cmake",
+                "cmake/KovaHostToolchain.cmake",
+                "cmake/KovaRuntimeTargets.cmake",
+                "cmake/KovaBootstrapSources.cmake",
+                "cmake/KovaTestSuites.cmake",
+            )
+        )
 
     def test_static_musl_keeps_os_runtime_independent_of_openssl(self):
         os_crypto = (ROOT / "runtime" / "native" / "rt_os_crypto.c").read_text(
@@ -194,7 +204,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         for archive in ("libssl.a", "libcrypto.a"):
             self.assertEqual(cmake.count(f"find_file(_keel_static_{archive[3:-2]} {archive}"), 1)
         runtime_sources = re.search(
-            r"add_library\(keel_rt_sys_objects OBJECT\n(.*?)\n\)",
+            r"add_library\(kova_rt_sys_objects OBJECT\n(.*?)\n\)",
             cmake,
             re.DOTALL,
         )

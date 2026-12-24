@@ -1,4 +1,4 @@
-# verify_cmd: cmake --build build/local-dev --target keel_rt_core_objects && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check
+# verify_cmd: cmake --build build/local-dev --target kova_rt_core_objects && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B -m unittest discover -s tests/tooling -p "*ratchet*.py" && git diff --check
 # 0. runtime: Share source lists between the native core and WASM packs.
 set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_core.c
@@ -73,7 +73,7 @@ find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR
 find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 set(_keel_wasm_archives "")
 
-function(keel_compile_wasm_objects result triple directory)
+function(kova_compile_wasm_objects result triple directory)
     cmake_parse_arguments(PARSE_ARGV 3 pack "" "" "SOURCES;FLAGS;EXTRA_DEPENDS")
     set(objects "")
     foreach(source IN LISTS pack_SOURCES)
@@ -93,7 +93,7 @@ function(keel_compile_wasm_objects result triple directory)
     set(${result} "${objects}" PARENT_SCOPE)
 endfunction()
 
-function(keel_add_wasm_archive name)
+function(kova_add_wasm_archive name)
     set(archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_${name}.a")
     # Recreate the archive so members removed from a pack cannot linger.
     add_custom_command(OUTPUT "${archive}"
@@ -139,13 +139,13 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(KEEL_HAS_RUNTIME_${arch} TRUE)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
-            keel_compile_wasm_objects(objects "${triple}" "${directory}"
+            kova_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c runtime/core/cpu_features.c
                         ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
                         runtime/native/rt_compress_native.c ${_keel_http_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
                               runtime/native/rt_compress_native.h ${_keel_http_headers})
-            keel_add_wasm_archive(wasip2 ${objects})
+            kova_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
 
@@ -182,7 +182,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "micro" OR pack STREQUAL "json")
                 list(APPEND extra_depends runtime/native/rt_json_strings.inc)
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
+            kova_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "micro")
                 list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o")
@@ -198,11 +198,11 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                     list(APPEND objects "${directory}/standalone/${stem}.o")
                 endforeach()
             endif()
-            keel_add_wasm_archive("${pack}_${arch}" ${objects})
+            kova_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
-            keel_compile_wasm_objects(objects "${triple}" "${directory}/pic"
+            kova_compile_wasm_objects(objects "${triple}" "${directory}/pic"
                 SOURCES ${sources} FLAGS ${pack_pic_flags} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "micro")
                 # Member order affects the linked L0 gzip size. Keep the memory objects first.
@@ -217,7 +217,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                     list(APPEND objects "${directory}/pic/${stem}.o")
                 endforeach()
             endif()
-            keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
+            kova_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")
                 list(APPEND compat_objects ${objects})
             endif()
@@ -225,32 +225,32 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(math_sources runtime/native/rt_wasm_math.c
             ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
             runtime/native/rt_compress_native.c ${_keel_http_sources})
-        keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
+        kova_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
-        keel_add_wasm_archive("math_${arch}" ${math_objects})
-        keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
+        kova_add_wasm_archive("math_${arch}" ${math_objects})
+        kova_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
-        keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
+        kova_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
         # the backtrace entry point. Keep those callers working during migration.
-        keel_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
+        kova_compile_wasm_objects(backtrace "${triple}" "${directory}/compat"
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
-        keel_compile_wasm_objects(compat_builtins "${triple}" "${directory}/compat"
+        kova_compile_wasm_objects(compat_builtins "${triple}" "${directory}/compat"
             SOURCES runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags} -fvisibility=default)
-        keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins})
-        keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
+        kova_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace} ${compat_builtins})
+        kova_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
             SOURCES runtime/native/rt_wasm_trace.c)
-        keel_add_wasm_archive("trace_${arch}" ${trace})
+        kova_add_wasm_archive("trace_${arch}" ${trace})
     endforeach()
 endif()
 # Out-of-tree compilers also need the loader when invoked outside the source tree.
 foreach(loader IN ITEMS keel-loader.mjs keel-wasm-host.mjs)
     configure_file("runtime/wasm/loader/${loader}" "runtime/wasm/loader/${loader}" COPYONLY)
 endforeach()
-add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
+add_custom_target(kova_rt_wasm DEPENDS ${_keel_wasm_archives})
 
 if(KEEL_PREBUILT_RUNTIME_DIR)
     set(_keel_runtime_link_scope INTERFACE)
@@ -259,7 +259,7 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
     endif()
 else()
 set(_keel_runtime_link_scope PUBLIC)
-add_library(keel_rt_core_objects OBJECT
+add_library(kova_rt_core_objects OBJECT
     runtime/core/cpu_features.c
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
@@ -270,11 +270,11 @@ add_library(keel_rt_core_objects OBJECT
     runtime/native/rt_types_legacy.c
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
-    target_sources(keel_rt_core_objects PRIVATE
+    target_sources(kova_rt_core_objects PRIVATE
         ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
 endif()
 
-add_library(keel_rt_sys_objects OBJECT
+add_library(kova_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
     runtime/native/rt_stackless_pal.c
@@ -307,7 +307,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_debug.c
 )
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(keel_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
+    target_sources(kova_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
 if(_keel_static_crypto)
     set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c
@@ -351,34 +351,34 @@ if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
         endif()
     endif()
 endif()
-# Release executables can select these entry objects ahead of keel_rt.
+# Release executables can select these entry objects ahead of kova_rt.
 # The full runtime remains available to diagnostics clients and embedders.
-add_library(keel_rt_compact_objects OBJECT
+add_library(kova_rt_compact_objects OBJECT
     runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c)
 if(MSVC)
     set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
 else()
     set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()
-target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
+target_compile_definitions(kova_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
 set_property(SOURCE runtime/native/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
     "KEEL_RT_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(WIN32)
     set_property(SOURCE runtime/native/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
         "KEEL_WIN_CRT=\"${_keel_msvc_runtime}\"")
 endif()
-add_library(kova_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
-add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
-add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
-set_target_properties(keel_rt_compact_objects keel_rt_core_objects keel_rt_sys_objects
+add_library(kova_rt_compact STATIC $<TARGET_OBJECTS:kova_rt_compact_objects>)
+add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:kova_rt_core_objects>)
+add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:kova_rt_sys_objects>)
+set_target_properties(kova_rt_compact_objects kova_rt_core_objects kova_rt_sys_objects
     kova_rt_compact kova_rt_c_core kova_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
 set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
 add_library(kova_rt STATIC
     ${kova_obs_sources}
-    $<TARGET_OBJECTS:keel_rt_core_objects>
-    $<TARGET_OBJECTS:keel_rt_sys_objects>
+    $<TARGET_OBJECTS:kova_rt_core_objects>
+    $<TARGET_OBJECTS:kova_rt_sys_objects>
 )
 set_target_properties(kova_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
@@ -447,9 +447,6 @@ elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_library(kova_crypto_rt STATIC "${_keel_crypto_compat_source}")
     keel_enable_warnings(kova_crypto_rt)
 endif()
-if(WIN32 AND TARGET kova_crypto_rt)
-    target_link_libraries(kova_crypto_rt INTERFACE crypt32)
-endif()
 foreach(runtime_archive IN ITEMS kova_rt_c_core kova_rt_sys kova_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
@@ -459,7 +456,7 @@ endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(_keel_rt_atomic_flags -mno-outline-atomics)
 endif()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
+foreach(runtime_objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects kova_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
@@ -491,22 +488,13 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
     endif()
 endforeach()
 if(NOT MSVC)
-    foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
+    foreach(runtime_objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects kova_rt_compact_objects)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
 add_library(kova_rt_obs_stub STATIC runtime/native/rt_obs_stub.c ${kova_obs_sources})
 if(WIN32)
-    target_link_libraries(kova_rt PUBLIC advapi32)
-    target_link_libraries(kova_rt_obs_stub PUBLIC advapi32)
-endif()
-if(WIN32)
     target_sources(kova_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
-    # The portable seed still imports the COFF UDS fallback. Keep its input
-    # upstream of the compiler that produces the native observation object.
-    add_library(kova_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
-    target_include_directories(kova_rt_obs_uds PRIVATE runtime/abi/include)
-    keel_enable_warnings(kova_rt_obs_uds)
 endif()
 target_include_directories(kova_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(kova_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -517,14 +505,23 @@ if(UNIX)
 endif()
 endif()
 
-# Temporary ALIAS targets until PR-ZK2 updates cmake/KovaTestSuites.cmake.
-add_library(keel_rt ALIAS kova_rt)
-add_library(keel_rt_compact ALIAS kova_rt_compact)
-add_library(keel_rt_obs_stub ALIAS kova_rt_obs_stub)
-add_library(keel_crypto_rt ALIAS kova_crypto_rt)
+if(WIN32)
+    # The portable seed still imports the COFF UDS fallback. Define this target
+    # outside the runtime cache-miss block so cache hits can link it as well.
+    add_library(kova_rt_obs_uds STATIC runtime/native/rt_obs_uds_windows.c)
+    target_include_directories(kova_rt_obs_uds PRIVATE runtime/abi/include)
+    keel_enable_warnings(kova_rt_obs_uds)
+    target_link_libraries(kova_rt_obs_uds PUBLIC advapi32)
+endif()
 
 if(WIN32)
-    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization)
+    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization advapi32 crypt32 user32)
+    if(TARGET kova_crypto_rt)
+        target_link_libraries(kova_crypto_rt INTERFACE crypt32 user32 advapi32)
+    endif()
+    if(TARGET kova_rt_obs_stub)
+        target_link_libraries(kova_rt_obs_stub ${_keel_runtime_link_scope} advapi32)
+    endif()
 else()
     find_package(Threads REQUIRED)
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
@@ -532,9 +529,9 @@ else()
         list(APPEND _keel_rt_system_libraries "${KOVA_MUSL_SYSROOT}/lib/libunwind.a")
     endif()
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-        target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
-        target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
-        target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
+        target_link_libraries(kova_rt_sys_objects PRIVATE Threads::Threads)
+        target_link_libraries(kova_rt_core_objects PRIVATE Threads::Threads)
+        target_link_libraries(kova_rt_compact_objects PRIVATE Threads::Threads)
     endif()
 endif()
 foreach(runtime_archive IN ITEMS kova_rt_sys kova_rt)
@@ -549,30 +546,30 @@ endforeach()
 # Dedicated CSPRNG fault-injection object compiled only for tests that exercise
 # OS RNG failure propagation. Production archives never include this object or
 # define KEEL_CSPRNG_FAULT_INJECTION.
-add_library(keel_rt_os_crypto_fault_test_objects OBJECT runtime/native/rt_os_crypto.c)
-target_include_directories(keel_rt_os_crypto_fault_test_objects PRIVATE runtime/abi/include)
-target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
-set_target_properties(keel_rt_os_crypto_fault_test_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE ${_keel_rt_atomic_flags})
+add_library(kova_rt_os_crypto_fault_test_objects OBJECT runtime/native/rt_os_crypto.c)
+target_include_directories(kova_rt_os_crypto_fault_test_objects PRIVATE runtime/abi/include)
+target_compile_definitions(kova_rt_os_crypto_fault_test_objects PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
+set_target_properties(kova_rt_os_crypto_fault_test_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(kova_rt_os_crypto_fault_test_objects PRIVATE ${_keel_rt_atomic_flags})
 if(MSVC)
-    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE /Gy /utf-8 /experimental:c11atomics)
+    target_compile_options(kova_rt_os_crypto_fault_test_objects PRIVATE /Gy /utf-8 /experimental:c11atomics)
 else()
-    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE
+    target_compile_options(kova_rt_os_crypto_fault_test_objects PRIVATE
         -ffunction-sections -fdata-sections -fvisibility=hidden -fexceptions)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE _GNU_SOURCE)
+        target_compile_definitions(kova_rt_os_crypto_fault_test_objects PRIVATE _GNU_SOURCE)
     endif()
 endif()
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    target_compile_options(keel_rt_os_crypto_fault_test_objects PRIVATE "-mmacosx-version-min=14.0")
+    target_compile_options(kova_rt_os_crypto_fault_test_objects PRIVATE "-mmacosx-version-min=14.0")
 endif()
 if(WIN32)
-    target_compile_definitions(keel_rt_os_crypto_fault_test_objects PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_definitions(kova_rt_os_crypto_fault_test_objects PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 else()
-    target_link_libraries(keel_rt_os_crypto_fault_test_objects PRIVATE Threads::Threads)
+    target_link_libraries(kova_rt_os_crypto_fault_test_objects PRIVATE Threads::Threads)
 endif()
 
-function(keel_enable_csprng_fault_test target)
-    target_sources(${target} PRIVATE $<TARGET_OBJECTS:keel_rt_os_crypto_fault_test_objects>)
+function(kova_enable_csprng_fault_test target)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:kova_rt_os_crypto_fault_test_objects>)
     target_compile_definitions(${target} PRIVATE KEEL_CSPRNG_FAULT_INJECTION=1)
 endfunction()

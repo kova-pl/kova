@@ -28,7 +28,9 @@ if(TARGET kova_llvm_bridge)
     add_test(NAME kova_llvm_bridge_worker_cache
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
             "$<TARGET_FILE:kova_llvm_bridge_abi_tests>" "${_keel_public_exe}")
-    add_dependencies(kova kova_llvm_bridge_abi_tests)
+    if(NOT KEEL_PREBUILT_LLVM_BRIDGE)
+        add_dependencies(kova kova_llvm_bridge_abi_tests)
+    endif()
 endif()
 
 set(_keel_bootstrap_dependency_test
@@ -389,21 +391,21 @@ endforeach()
 # Each RSS fixture has its own compiler invocation budget. Run the two most
 # expensive fixtures separately so their cumulative time cannot exhaust the
 # suite's CTest deadline.
-set(_keel_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
+set(_kova_memory_test_class tests.cli.test_compiler_and_lint_memory_budget.CompilerAndLintMemoryBudgetTests)
 set(_keel_memory_environment "KOVA_BIN=${_keel_public_exe};KOVA_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR};KOVA_STD_SDK=${_kova_std_sdk};KOVA_TEST_LLVM_BIN=${LLVM_TOOLS_BINARY_DIR};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli")
 add_test(NAME kova_compiler_and_lint_memory_budget
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest
-        ${_keel_memory_test_class}.test_borrow_diagnostic_after_frontend_release
-        ${_keel_memory_test_class}.test_trace_preserves_check_diagnostics
-        ${_keel_memory_test_class}.test_hello_check_and_build_memory
-        ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
-        ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
-        ${_keel_memory_test_class}.test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings
-        ${_keel_memory_test_class}.test_lint_rechecks_siblings_after_package_analysis_fails
-        ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
-foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
-    add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
-        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_keel_memory_test_class}.test_${_keel_memory_case})
+        ${_kova_memory_test_class}.test_borrow_diagnostic_after_frontend_release
+        ${_kova_memory_test_class}.test_trace_preserves_check_diagnostics
+        ${_kova_memory_test_class}.test_hello_check_and_build_memory
+        ${_kova_memory_test_class}.test_materialized_kir_retains_shared_body_digest
+        ${_kova_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_kova_memory_test_class}.test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings
+        ${_kova_memory_test_class}.test_lint_rechecks_siblings_after_package_analysis_fails
+        ${_kova_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
+foreach(_kova_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
+    add_test(NAME kova_compiler_and_lint_memory_budget_${_kova_memory_case}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest ${_kova_memory_test_class}.test_${_kova_memory_case})
 endforeach()
 set_tests_properties(kova_compiler_and_lint_memory_budget
     kova_compiler_and_lint_memory_budget_compiler_check_memory_and_phase_trace

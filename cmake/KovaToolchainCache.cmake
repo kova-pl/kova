@@ -12,7 +12,7 @@ get_filename_component(KOVA_CACHE_DIR "${KOVA_CACHE_DIR}" ABSOLUTE BASE_DIR "${C
 set(_keel_toolchain_cache_script "${CMAKE_CURRENT_LIST_DIR}/../scripts/toolchain_cache.py")
 
 # Resolve the imported link closure as well as explicitly selected archives.
-function(keel_toolchain_sdk_inputs result)
+function(kova_toolchain_sdk_inputs result)
     set(queue ${ARGN})
     set(inputs "")
     foreach(directory IN LISTS LLVM_INCLUDE_DIRS LLD_INCLUDE_DIRS _keel_bridge_cxx_includes)
@@ -86,7 +86,7 @@ function(keel_toolchain_sdk_inputs result)
     set(${result} "${inputs}" PARENT_SCOPE)
 endfunction()
 
-function(keel_toolchain_cache kind filename language)
+function(kova_toolchain_cache kind filename language)
     cmake_parse_arguments(CACHE "FINGERPRINT_ONLY" "" "INPUTS;OPTIONS" ${ARGN})
     set(inputs "")
     foreach(input IN ITEMS ${CACHE_INPUTS} "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" "${_keel_toolchain_cache_script}")
@@ -169,7 +169,7 @@ function(keel_toolchain_cache kind filename language)
     set(_keel_${kind}_cache_manifest "${manifest_file}" PARENT_SCOPE)
 endfunction()
 
-function(keel_publish_toolchain_cache target kind)
+function(kova_publish_toolchain_cache target kind)
     # Force a new archive/link if CMake selects a different key but the
     # target's output filename is fixed (the runtime archive).
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${_keel_${kind}_cache_manifest}")

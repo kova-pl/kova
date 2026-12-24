@@ -265,7 +265,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     endif()
     find_program(KEEL_SANITIZER_CLANG NAMES clang HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED)
 
-    function(keel_strip_sanitizer_musl_options target)
+    function(kova_strip_sanitizer_musl_options target)
         if(_keel_musl_triple)
             # Clang's Linux sanitizer runtimes need a dynamically linked glibc executable.
             # The Kova core archive and freestanding leaf objects use the native calling convention.
@@ -282,33 +282,33 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         endif()
     endfunction()
 
-    # This archive replaces keel_rt only in sanitizer tests. Keep the compiler's
+    # This archive replaces kova_rt only in sanitizer tests. Keep the compiler's
     # runtime uninstrumented: its embedded linker does not link sanitizer runtimes.
-    add_library(keel_rt_native_sanitizers STATIC)
-    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+    add_library(kova_rt_native_sanitizers STATIC)
+    foreach(objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects)
         get_target_property(sources ${objects} SOURCES)
-        target_sources(keel_rt_native_sanitizers PRIVATE ${sources})
+        target_sources(kova_rt_native_sanitizers PRIVATE ${sources})
     endforeach()
     if(_keel_rt_arch_object)
-        target_sources(keel_rt_native_sanitizers PRIVATE "${_keel_rt_arch_object}")
+        target_sources(kova_rt_native_sanitizers PRIVATE "${_keel_rt_arch_object}")
     endif()
-    target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
-    target_compile_definitions(keel_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
-    target_compile_options(keel_rt_native_sanitizers PUBLIC
+    target_include_directories(kova_rt_native_sanitizers PUBLIC runtime/abi/include)
+    target_compile_definitions(kova_rt_native_sanitizers PRIVATE KEEL_ASAN_FIBERS=1)
+    target_compile_options(kova_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
-    target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
-    target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} keel_crypto_rt)
-    keel_strip_sanitizer_musl_options(keel_rt_native_sanitizers)
+    target_link_options(kova_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
+    target_link_libraries(kova_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} kova_crypto_rt)
+    kova_strip_sanitizer_musl_options(kova_rt_native_sanitizers)
 
-    function(keel_link_sanitizer_runtime target)
+    function(kova_link_sanitizer_runtime target)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # Either archive can introduce new references to the other on any pass.
             # LINK_GROUP requires CMake 3.24; this project also supports 3.20.
             target_link_libraries(${target} PRIVATE
-                "-Wl,--start-group" keel_rt_native_sanitizers kova_rt_core "-Wl,--end-group")
+                "-Wl,--start-group" kova_rt_native_sanitizers kova_rt_core "-Wl,--end-group")
         else()
             target_link_libraries(${target} PRIVATE
-                keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
+                kova_rt_native_sanitizers kova_rt_core kova_rt_native_sanitizers)
         endif()
     endfunction()
     # Reuse the migrated C probe with the instrumented runtime archive.
@@ -331,14 +331,14 @@ Path(sys.argv[2]).write_text(
         DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
         VERBATIM)
     add_executable(kova_runtime_native_sanitizers "${_keel_runtime_probe_source}")
-    keel_strip_sanitizer_musl_options(kova_runtime_native_sanitizers)
-    keel_link_sanitizer_runtime(kova_runtime_native_sanitizers)
+    kova_strip_sanitizer_musl_options(kova_runtime_native_sanitizers)
+    kova_link_sanitizer_runtime(kova_runtime_native_sanitizers)
     add_test(NAME kova_runtime_native_sanitizers COMMAND kova_runtime_native_sanitizers)
     set_tests_properties(kova_runtime_native_sanitizers PROPERTIES ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
     add_test(NAME kova_issue071_err_guard_fault_native_sanitizers
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_err_guard_native_sanitizers.py"
-            "${_keel_public_exe}" "${KEEL_SANITIZER_CLANG}" "$<TARGET_FILE:keel_rt_native_sanitizers>"
+            "${_keel_public_exe}" "${KEEL_SANITIZER_CLANG}" "$<TARGET_FILE:kova_rt_native_sanitizers>"
             "$<TARGET_FILE:kova_rt_core>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
@@ -373,30 +373,30 @@ if(KEEL_NODE_EXECUTABLE)
             set_tests_properties(kova_wasm_trace_recorder_tests PROPERTIES
                 ENVIRONMENT "CLANG=${KEEL_WASM_CLANG}")
         endif()
-        function(keel_add_wasm_node_test name mode)
+        function(kova_add_wasm_node_test name mode)
             add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
                 "${mode}" "${_keel_public_exe}")
         endfunction()
         if(KEEL_HAS_RUNTIME_wasm32)
-            keel_add_wasm_node_test(kova_wasm32_node_tests wasm32-unknown-unknown)
+            kova_add_wasm_node_test(kova_wasm32_node_tests wasm32-unknown-unknown)
             add_test(NAME kova_direct_backend_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_direct_backend.py"
                 "${_keel_public_exe}" "${KEEL_NODE_EXECUTABLE}")
             if(KEEL_SPLIT_SLOW_CTESTS)
                 foreach(shard RANGE 1 3)
-                    keel_add_wasm_node_test(kova_wasm_layered_node_tests_${shard} layered-${shard})
+                    kova_add_wasm_node_test(kova_wasm_layered_node_tests_${shard} layered-${shard})
                     set_tests_properties(kova_wasm_layered_node_tests_${shard}
                         PROPERTIES COST 24 PROCESSORS 1)
                 endforeach()
             else()
-                keel_add_wasm_node_test(kova_wasm_layered_node_tests layered)
+                kova_add_wasm_node_test(kova_wasm_layered_node_tests layered)
             endif()
             add_test(NAME kova_wasm_ai_split_e2e_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" "${_keel_public_exe}")
             if(KEEL_HAS_RUNTIME_wasip2)
-                keel_add_wasm_node_test(kova_wasip2_node_tests wasm32-wasip2)
-                keel_add_wasm_node_test(kova_wasip2_structured_log_tests wasip2-structured-logs)
+                kova_add_wasm_node_test(kova_wasip2_node_tests wasm32-wasip2)
+                kova_add_wasm_node_test(kova_wasip2_structured_log_tests wasip2-structured-logs)
                 add_test(NAME kova_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
                     "${CMAKE_CURRENT_BINARY_DIR}")
@@ -405,18 +405,18 @@ if(KEEL_NODE_EXECUTABLE)
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
-            keel_add_wasm_node_test(kova_wasm64_node_tests wasm64-unknown-unknown)
+            kova_add_wasm_node_test(kova_wasm64_node_tests wasm64-unknown-unknown)
         endif()
     endif()
 endif()
 
-function(keel_add_migrated_l3_test suite)
+function(kova_add_migrated_l3_test suite)
     add_test(NAME kova_${suite}_tests
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_${suite}.py"
                 ${ARGN})
 endfunction()
 
-function(keel_add_migrated_l3_shard suite shard count cost)
+function(kova_add_migrated_l3_shard suite shard count cost)
     add_test(NAME kova_${suite}_tests_${shard}
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/run_unittest_shard.py"
@@ -428,7 +428,7 @@ function(keel_add_migrated_l3_shard suite shard count cost)
         ENVIRONMENT "KEEL_TEST_TMP_PARENT=${CMAKE_CURRENT_BINARY_DIR}/it")
 endfunction()
 
-function(keel_check_l3_llvm_tool result executable)
+function(kova_check_l3_llvm_tool result executable)
     execute_process(COMMAND "${executable}" --version
         RESULT_VARIABLE status OUTPUT_VARIABLE version ERROR_QUIET TIMEOUT 10)
     string(REGEX MATCH "LLVM version ([0-9]+\\.[0-9]+\\.[0-9]+)" reported "${version}")
@@ -449,10 +449,10 @@ function(keel_check_l3_llvm_tool result executable)
     endif()
 endfunction()
 
-function(keel_find_l3_llvm_tool variable tool)
+function(kova_find_l3_llvm_tool variable tool)
     set(${variable} "" CACHE FILEPATH "Path to ${tool} from the selected LLVM SDK")
     if(${variable})
-        keel_check_l3_llvm_tool(matches "${${variable}}")
+        kova_check_l3_llvm_tool(matches "${${variable}}")
         if(NOT matches)
             message(FATAL_ERROR "${variable} (${${variable}}) is not a compatible LLVM ${tool}.")
         endif()
@@ -475,7 +475,7 @@ function(keel_find_l3_llvm_tool variable tool)
         foreach(name IN ITEMS "${tool}" "${tool}-${major}")
             set(candidate "${directory}/${name}${CMAKE_EXECUTABLE_SUFFIX}")
             if(EXISTS "${candidate}")
-                keel_check_l3_llvm_tool(matches "${candidate}")
+                kova_check_l3_llvm_tool(matches "${candidate}")
                 if(matches)
                     set(${variable} "${candidate}" PARENT_SCOPE)
                     return()
@@ -485,13 +485,13 @@ function(keel_find_l3_llvm_tool variable tool)
     endforeach()
 endfunction()
 
-keel_find_l3_llvm_tool(KEEL_L3_LLVM_OPT opt)
-keel_find_l3_llvm_tool(KEEL_L3_LLVM_AS llvm-as)
+kova_find_l3_llvm_tool(KEEL_L3_LLVM_OPT opt)
+kova_find_l3_llvm_tool(KEEL_L3_LLVM_AS llvm-as)
 if((NOT KEEL_L3_LLVM_OPT OR NOT KEEL_L3_LLVM_AS) AND NOT KEEL_SHARED_LLVM_BRIDGE)
     # The Windows CI fallback SDK installs LLVM libraries with LLVM_BUILD_TOOLS=OFF.
     # Use that same SDK's IR reader, verifier and pass pipeline for the test invocations.
-    set(_keel_l3_llvm_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_llvm_probe.cpp")
-    file(GENERATE OUTPUT "${_keel_l3_llvm_probe}" CONTENT [=[
+    set(_kova_l3_llvm_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_llvm_probe.cpp")
+    file(GENERATE OUTPUT "${_kova_l3_llvm_probe}" CONTENT [=[
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
@@ -544,33 +544,33 @@ int main(int argc, char** argv) {
     return 0;
 }
 ]=])
-    add_executable(keel_l3_llvm_probe "${_keel_l3_llvm_probe}")
-    target_include_directories(keel_l3_llvm_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    add_executable(kova_l3_llvm_probe "${_kova_l3_llvm_probe}")
+    target_include_directories(kova_l3_llvm_probe SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
     if(_keel_lld_is_shared)
-        target_link_libraries(keel_l3_llvm_probe PRIVATE ${_keel_llvm_link_libs})
+        target_link_libraries(kova_l3_llvm_probe PRIVATE ${_keel_llvm_link_libs})
     else()
         llvm_map_components_to_libnames(_keel_l3_llvm_libs irreader passes)
-        target_link_libraries(keel_l3_llvm_probe PRIVATE ${_keel_l3_llvm_libs})
+        target_link_libraries(kova_l3_llvm_probe PRIVATE ${_keel_l3_llvm_libs})
     endif()
-    keel_apply_host_link_options(keel_l3_llvm_probe)
+    keel_apply_host_link_options(kova_l3_llvm_probe)
     foreach(tool IN ITEMS KEEL_L3_LLVM_OPT KEEL_L3_LLVM_AS)
         if(NOT ${tool})
-            set(${tool} "$<TARGET_FILE:keel_l3_llvm_probe>")
+            set(${tool} "$<TARGET_FILE:kova_l3_llvm_probe>")
         endif()
     endforeach()
 endif()
 if(KEEL_L3_LLVM_AS)
-    keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
+    kova_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
         --llvm-as "${KEEL_L3_LLVM_AS}" --probe-harness "${_keel_stage1_test_exe}")
 else()
     message(STATUS "LLVM 23 llvm-as unavailable. Install it to enable the cgu_codegen suite.")
 endif()
-keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
+kova_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
 if(KEEL_L3_LLVM_OPT)
-    keel_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
-    keel_add_migrated_l3_test(llvm_ir_contracts "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
+    kova_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
+    kova_add_migrated_l3_test(llvm_ir_contracts "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
 else()
-    keel_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}")
+    kova_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}")
     message(STATUS "LLVM 23 opt unavailable. Install it to enable the llvm_ir_contracts suite.")
 endif()
 
@@ -581,26 +581,26 @@ if(KEEL_SPLIT_SLOW_CTESTS)
     list(REMOVE_ITEM _keel_parallel_migrated_l3_suites build_system lint_check)
 endif()
 foreach(suite IN LISTS _keel_parallel_migrated_l3_suites)
-    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}")
+    kova_add_migrated_l3_test(${suite} "${_keel_public_exe}")
 endforeach()
 foreach(suite IN ITEMS obs_agent_stream obs_manifest_gov)
     add_custom_target(kova_${suite}_tests DEPENDS kova)
 endforeach()
 if(KEEL_SPLIT_SLOW_CTESTS)
     foreach(shard RANGE 1 4)
-        keel_add_migrated_l3_shard(lint_check ${shard} 4 58)
+        kova_add_migrated_l3_shard(lint_check ${shard} 4 58)
     endforeach()
     foreach(shard RANGE 1 3)
-        keel_add_migrated_l3_shard(build_system ${shard} 3 32)
+        kova_add_migrated_l3_shard(build_system ${shard} 3 32)
     endforeach()
 endif()
 
 foreach(suite IN ITEMS frontend global_cache pipeline)
-    keel_add_migrated_l3_test(${suite})
+    kova_add_migrated_l3_test(${suite})
     set_tests_properties(kova_${suite}_tests PROPERTIES ENVIRONMENT "KOVA=${_keel_public_exe}")
 endforeach()
 
-keel_add_migrated_l3_test(ed25519)
+kova_add_migrated_l3_test(ed25519)
 set_tests_properties(kova_ed25519_tests PROPERTIES
     ENVIRONMENT "KOVA=${_keel_public_exe};KEEL_BACKEND_RSP=${_keel_backend_rsp}")
 
@@ -642,19 +642,19 @@ __attribute__((used, section("__DATA,__interpose")))
 static const struct { write_fn replacement; write_fn original; }
     append_limit_interposer = {write_with_append_limit, write};
 ]=])
-        add_library(keel_obsd_test_append_limit SHARED "${_keel_obsd_test_source}")
-        keel_enable_warnings(keel_obsd_test_append_limit)
+        add_library(kova_obsd_test_append_limit SHARED "${_keel_obsd_test_source}")
+        keel_enable_warnings(kova_obsd_test_append_limit)
         set(_keel_obsd_test_daemon "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/run-obsd")
         file(GENERATE OUTPUT "${_keel_obsd_test_daemon}" CONTENT [=[#!/bin/sh
 export DYLD_INSERT_LIBRARIES="$KEEL_OBSD_TEST_APPEND_LIMIT"
 exec "$KEEL_OBSD_TEST_BINARY" "$@"
 ]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
     endif()
-    keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
-        --kova "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
-    add_custom_target(kova_obsd_mtls_tests DEPENDS kova kova-obsd keel_rt_obs_stub)
-    if(TARGET keel_obsd_test_append_limit)
-        add_dependencies(kova_obsd_mtls_tests keel_obsd_test_append_limit)
+    kova_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
+        --kova "${_keel_public_exe}" --stub-library "$<TARGET_FILE:kova_rt_obs_stub>")
+    add_custom_target(kova_obsd_mtls_tests DEPENDS kova kova-obsd kova_rt_obs_stub)
+    if(TARGET kova_obsd_test_append_limit)
+        add_dependencies(kova_obsd_mtls_tests kova_obsd_test_append_limit)
     endif()
     # The mTLS fixture compiles a C client against the two observation archives.
     # Append the host runtime after those archives for native runtime services.
@@ -664,17 +664,17 @@ exec "$KEEL_OBSD_TEST_CC" "$@" "$KEEL_OBSD_TEST_RT"
 ]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
     set_property(TEST kova_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
         "CC=\"${_keel_obsd_test_cc}\"" "KEEL_OBSD_TEST_CC=${CMAKE_C_COMPILER}"
-        "KEEL_OBSD_TEST_RT=$<TARGET_FILE:keel_rt>")
+        "KEEL_OBSD_TEST_RT=$<TARGET_FILE:kova_rt>")
     if(APPLE)
         set_property(TEST kova_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>"
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:kova_obsd_test_append_limit>"
             "KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
     endif()
 endif()
 
-keel_add_migrated_l3_test(tool_dispatch "${_keel_public_exe}")
+kova_add_migrated_l3_test(tool_dispatch "${_keel_public_exe}")
 set_tests_properties(kova_tool_dispatch_tests PROPERTIES TIMEOUT 120)
-keel_add_migrated_l3_test(tooling_ffi "${_keel_public_exe}")
+kova_add_migrated_l3_test(tooling_ffi "${_keel_public_exe}")
 
 add_test(NAME kova_native_runtime_search
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_native_runtime_search.py"
@@ -685,27 +685,27 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/relocated_sdk.py" crypto
         "${_keel_public_exe}"
         "${_keel_std_crypto_ed25519}"
-        "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>"
+        "$<TARGET_FILE:kova_rt>" "$<TARGET_FILE:kova_crypto_rt>" "$<TARGET_FILE:kova_rt_compact>"
         "$<TARGET_FILE:kova_rt_core>")
     add_test(NAME kova_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py"
         "${_keel_public_exe}" "${_keel_stage1_test_exe}")
 endif()
 
-function(keel_link_test_runtime target)
+function(kova_link_test_runtime target)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # Adapters can both supply and consume runtime symbols. CMake 3.20
         # predates LINK_GROUP, so use the linker flags directly.
         target_link_libraries(${target} PRIVATE
-            "-Wl,--start-group" ${ARGN} keel_rt kova_rt_core "-Wl,--end-group")
+            "-Wl,--start-group" ${ARGN} kova_rt kova_rt_core "-Wl,--end-group")
     else()
-        target_link_libraries(${target} PRIVATE ${ARGN} keel_rt kova_rt_core ${ARGN} keel_rt)
+        target_link_libraries(${target} PRIVATE ${ARGN} kova_rt kova_rt_core ${ARGN} kova_rt)
     endif()
 endfunction()
 
 add_executable(kova_obs_safepoint_tests tests/rt_c99/test_kova_obs_safepoint.c)
 target_compile_features(kova_obs_safepoint_tests PRIVATE c_std_11)
-keel_link_test_runtime(kova_obs_safepoint_tests)
+kova_link_test_runtime(kova_obs_safepoint_tests)
 if(NOT WIN32)
     target_link_libraries(kova_obs_safepoint_tests PRIVATE Threads::Threads)
 endif()
@@ -716,7 +716,7 @@ keel_enable_warnings(kova_obs_safepoint_tests)
 add_test(NAME kova_obs_safepoint_tests COMMAND kova_obs_safepoint_tests)
 
 add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
-keel_link_test_runtime(kova_obs_ring_tests)
+kova_link_test_runtime(kova_obs_ring_tests)
 if(APPLE)
     target_link_options(kova_obs_ring_tests PRIVATE "LINKER:-dead_strip")
 endif()
@@ -726,7 +726,7 @@ add_test(NAME kova_obs_ring_tests COMMAND kova_obs_ring_tests)
 if(UNIX AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_hotpatch_v2 tests/rt_c99/test_rt_hotpatch_v2.c)
     target_include_directories(kova_hotpatch_v2 PRIVATE runtime/abi/include)
-    keel_link_test_runtime(kova_hotpatch_v2 Threads::Threads ${CMAKE_DL_LIBS})
+    kova_link_test_runtime(kova_hotpatch_v2 Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME kova_hotpatch_v2 COMMAND kova_hotpatch_v2)
     set_tests_properties(kova_hotpatch_v2 PROPERTIES TIMEOUT 60)
 endif()
@@ -734,7 +734,7 @@ endif()
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(kova_rt_wasm_json_tests tests/test_rt_wasm_json.c)
     if(KOVA_RT_PURE_TYPES)
-        keel_link_test_runtime(kova_rt_wasm_json_tests)
+        kova_link_test_runtime(kova_rt_wasm_json_tests)
     else()
         target_sources(kova_rt_wasm_json_tests PRIVATE runtime/native/rt_wasm_json.c)
     endif()
@@ -749,16 +749,16 @@ if(MSVC)
     set(_keel_runtime_test_c_standard 11)
 endif()
 
-function(keel_add_runtime_test module)
+function(kova_add_runtime_test module)
     set(target kova_rt_${module}_tests)
     add_executable(${target} tests/rt_c99/test_rt_${module}.c)
     set_target_properties(${target} PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    keel_link_test_runtime(${target} ${ARGN})
+    kova_link_test_runtime(${target} ${ARGN})
     keel_enable_warnings(${target})
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
-keel_add_runtime_test(carrier_sched)
+kova_add_runtime_test(carrier_sched)
 if(NOT MSVC)
     target_compile_options(kova_rt_carrier_sched_tests PRIVATE -fexceptions)
 endif()
@@ -766,22 +766,22 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(kova_rt_carrier_sched_tests PRIVATE m)
 endif()
 set_tests_properties(kova_rt_carrier_sched_tests PROPERTIES TIMEOUT 90)
-keel_add_runtime_test(sched_pressure)
+kova_add_runtime_test(sched_pressure)
 set_target_properties(kova_rt_sched_pressure_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_pressure_tests PROPERTIES TIMEOUT 60)
-keel_add_runtime_test(sched_deque)
+kova_add_runtime_test(sched_deque)
 set_target_properties(kova_rt_sched_deque_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_deque_tests PROPERTIES TIMEOUT 60)
-keel_add_runtime_test(sched_park)
+kova_add_runtime_test(sched_park)
 set_target_properties(kova_rt_sched_park_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_park_tests PROPERTIES TIMEOUT 60)
-keel_add_runtime_test(sched_timer)
+kova_add_runtime_test(sched_timer)
 set_target_properties(kova_rt_sched_timer_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_sched_timer_tests PROPERTIES TIMEOUT 60)
-keel_add_runtime_test(wait_core keel_rt_obs_stub)
+kova_add_runtime_test(wait_core kova_rt_obs_stub)
 set_target_properties(kova_rt_wait_core_tests PROPERTIES C_STANDARD 11)
 set_tests_properties(kova_rt_wait_core_tests PROPERTIES TIMEOUT 60)
-keel_add_runtime_test(sync)
+kova_add_runtime_test(sync)
 add_test(NAME kova_rt_select_cancel COMMAND kova_rt_sync_tests)
 set_tests_properties(kova_rt_select_cancel PROPERTIES ENVIRONMENT "KOVA_SYNC_TEST=select_cancel" TIMEOUT 60)
 add_test(NAME kova_rt_select_budget COMMAND kova_rt_sync_tests)
@@ -790,8 +790,8 @@ set_tests_properties(kova_rt_select_budget PROPERTIES
     PASS_REGULAR_EXPRESSION "async frame budget exceeded" TIMEOUT 60)
 # Run the native exception check alongside the standalone C99 sync suite.
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rt_sync_native_unwind.cpp" CONTENT [=[
-#include "keel/runtime/rt_conc.h"
-#include "keel/runtime/rt_core.h"
+#include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_core.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -876,20 +876,20 @@ target_compile_definitions(kova_rt_sync_tests PRIVATE "$<$<COMPILE_LANGUAGE:C>:m
 if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_apply_host_link_options(kova_rt_sync_tests)
 endif()
-keel_add_runtime_test(io_fs)
+kova_add_runtime_test(io_fs)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(kova_rt_io_fs_tests PRIVATE
         LINKER:--wrap=keel_pal_fs_open_beneath
         LINKER:--wrap=keel_pal_fs_info_at
         LINKER:--wrap=keel_pal_fs_scan_borrowed)
 endif()
-keel_add_runtime_test(net_tls ${_keel_static_tls_target})
+kova_add_runtime_test(net_tls ${_keel_static_tls_target})
 if(_keel_static_tls_target)
     # The DNS assertions need a resolver hook in a fully static executable.
     target_compile_definitions(kova_rt_net_tls_tests PRIVATE KEEL_TEST_STATIC_MUSL)
     target_link_options(kova_rt_net_tls_tests PRIVATE LINKER:--wrap=getaddrinfo)
 endif()
-keel_add_runtime_test(http_tls)
+kova_add_runtime_test(http_tls)
 set_tests_properties(kova_rt_http_tls_tests PROPERTIES RUN_SERIAL TRUE)
 # Share std.http's frame scanner with the native transport test harness.
 set(_keel_http_frame_object "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_C_OUTPUT_EXTENSION}")
@@ -909,34 +909,36 @@ add_custom_command(
         "${_keel_http_frame_fixture}" ${_keel_std_sources}
     VERBATIM)
 target_sources(kova_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
-keel_add_runtime_test(os_crypto)
-keel_enable_csprng_fault_test(kova_rt_os_crypto_tests)
+kova_add_runtime_test(os_crypto)
+kova_enable_csprng_fault_test(kova_rt_os_crypto_tests)
 add_executable(kova_rt_os_crypto_prod_tests tests/rt_c99/test_rt_os_crypto.c)
 set_target_properties(kova_rt_os_crypto_prod_tests PROPERTIES
     C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-keel_link_test_runtime(kova_rt_os_crypto_prod_tests)
+kova_link_test_runtime(kova_rt_os_crypto_prod_tests)
 keel_enable_warnings(kova_rt_os_crypto_prod_tests)
 add_test(NAME kova_rt_os_crypto_prod_tests COMMAND kova_rt_os_crypto_prod_tests)
 add_dependencies(kova_rt_os_crypto_tests kova_rt_os_crypto_prod_tests)
-keel_add_runtime_test(core_mem)
-keel_add_runtime_test(arena_dma_reclaim)
+kova_add_runtime_test(core_mem)
+kova_add_runtime_test(arena_dma_reclaim)
 add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_io_fs_tests)
 set_tests_properties(kova_rt_arena_dma_reclaim_tests PROPERTIES TIMEOUT 30)
 if(KEEL_NATIVE_SANITIZER_TESTS)
     add_executable(kova_rt_arena_dma_reclaim_sanitizers tests/rt_c99/test_rt_arena_dma_reclaim.c)
-    keel_strip_sanitizer_musl_options(kova_rt_arena_dma_reclaim_sanitizers)
+    kova_strip_sanitizer_musl_options(kova_rt_arena_dma_reclaim_sanitizers)
     set_target_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES
         C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    keel_link_sanitizer_runtime(kova_rt_arena_dma_reclaim_sanitizers)
+    kova_link_sanitizer_runtime(kova_rt_arena_dma_reclaim_sanitizers)
     add_dependencies(kova_rt_arena_dma_reclaim_tests kova_rt_arena_dma_reclaim_sanitizers)
     add_test(NAME kova_rt_arena_dma_reclaim_sanitizers COMMAND kova_rt_arena_dma_reclaim_sanitizers)
     set_tests_properties(kova_rt_arena_dma_reclaim_sanitizers PROPERTIES TIMEOUT 30 ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1;LSAN_OPTIONS=exitcode=23")
 endif()
-keel_add_runtime_test(mem_arena_obs)
-keel_add_runtime_test(debug)
-add_dependencies(kova kova_rt_debug_tests)
-keel_add_runtime_test(stdio_flush_before_trap)
+kova_add_runtime_test(mem_arena_obs)
+kova_add_runtime_test(debug)
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    add_dependencies(kova kova_rt_debug_tests)
+endif()
+kova_add_runtime_test(stdio_flush_before_trap)
 
 add_executable(kova_pal_windows_env_tests tests/test_pal_windows_env.c)
 set_target_properties(kova_pal_windows_env_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
@@ -944,16 +946,16 @@ target_include_directories(kova_pal_windows_env_tests PRIVATE runtime/native)
 keel_enable_warnings(kova_pal_windows_env_tests)
 add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
 
-keel_add_runtime_test(collections)
-keel_add_runtime_test(obs_stub keel_rt_obs_stub)
-keel_enable_csprng_fault_test(kova_rt_obs_stub_tests)
+kova_add_runtime_test(collections)
+kova_add_runtime_test(obs_stub kova_rt_obs_stub)
+kova_enable_csprng_fault_test(kova_rt_obs_stub_tests)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
 if(UNIX)
     add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        keel_link_test_runtime(kova_obs_log_export_tests)
+        kova_link_test_runtime(kova_obs_log_export_tests)
     else()
-        target_link_libraries(kova_obs_log_export_tests PRIVATE kova_rt_core keel_rt kova_rt_core keel_rt)
+        target_link_libraries(kova_obs_log_export_tests PRIVATE kova_rt_core kova_rt kova_rt_core kova_rt)
     endif()
     keel_enable_warnings(kova_obs_log_export_tests)
     add_test(NAME kova_obs_log_export_tests COMMAND kova_obs_log_export_tests)
@@ -966,14 +968,14 @@ endif()
 if(TARGET kova-obsd)
     add_dependencies(kova_rt_obs_stub_tests kova-obsd)
 endif()
-if(TARGET keel_obsd_test_append_limit)
-    add_dependencies(kova_rt_obs_stub_tests keel_obsd_test_append_limit)
+if(TARGET kova_obsd_test_append_limit)
+    add_dependencies(kova_rt_obs_stub_tests kova_obsd_test_append_limit)
 endif()
 
 if(UNIX)
     add_executable(kova_rt_stack_guard_tests tests/test_rt_stack_guard.c)
     set_target_properties(kova_rt_stack_guard_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
-    keel_link_test_runtime(kova_rt_stack_guard_tests)
+    kova_link_test_runtime(kova_rt_stack_guard_tests)
     keel_enable_warnings(kova_rt_stack_guard_tests)
     add_test(NAME kova_rt_stack_guard_tests COMMAND kova_rt_stack_guard_tests)
     set_tests_properties(kova_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
@@ -981,7 +983,7 @@ endif()
 
 add_executable(kova_m23_task_arena_tests tests/rt_c99/test_m23_task_arena.c)
 set_target_properties(kova_m23_task_arena_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
-keel_link_test_runtime(kova_m23_task_arena_tests)
+kova_link_test_runtime(kova_m23_task_arena_tests)
 keel_apply_rpath(kova_m23_task_arena_tests)
 keel_enable_warnings(kova_m23_task_arena_tests)
 add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
@@ -989,7 +991,7 @@ set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-keel_link_test_runtime(kova_stackless_coro_tests)
+kova_link_test_runtime(kova_stackless_coro_tests)
 keel_apply_rpath(kova_stackless_coro_tests)
 add_dependencies(kova_stackless_coro_tests kova)
 keel_enable_warnings(kova_stackless_coro_tests)

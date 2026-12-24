@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run deterministic Pre-R1 checks on the committed changes between two refs.
 
-For Wasm, build kova and keel_rt_wasm with the pinned toolchain SDK. Set
+For Wasm, build kova and kova_rt_wasm with the pinned toolchain SDK. Set
 KOVA_GATE_BUILD_DIR to a build or installed Kova SDK from --head if it is
 outside the checkout's build directories (or --head is not the checked-out ref).
 """
@@ -161,7 +161,7 @@ def wasm_inputs(revisions: RevisionRange) -> tuple[Path, Path]:
                     return compiler, runtime
     raise GateError(
         "missing Stage-1 kova or wasm32 core/PIC math archives. Configure a build with the "
-        "sdk-v2 toolchain, run cmake --build <build-dir> --target kova keel_rt_wasm, "
+        "sdk-v2 toolchain, run cmake --build <build-dir> --target kova kova_rt_wasm, "
         "and set KOVA_GATE_BUILD_DIR=<build-dir> (or to the installed Kova SDK)"
     )
 
