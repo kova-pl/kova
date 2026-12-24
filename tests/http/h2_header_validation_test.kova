@@ -1,0 +1,96 @@
+package tests.http.h2_header_validation_test
+
+import std.bytes.{Bytes}
+import std.http.h2.{H2Header, encode_h2_header_block, decode_h2_header_block}
+import std.http.h2_sansio.{H2Err}
+
+fn is_invalid_enc(headers: []H2Header) -> bool {
+    return match encode_h2_header_block(headers) {
+        Err(H2Err.Invalid) => true,
+        _ => false,
+    }
+}
+
+fn is_invalid_dec(raw: String) -> bool {
+    let block = Bytes.from_str(raw) catch { return false }
+    defer block.drop()
+    return match decode_h2_header_block(block) {
+        Err(H2Err.Invalid) => true,
+        _ => false,
+    }
+}
+
+@test("H2 header block accepts valid RFC 9113 token names, empty value, and internal OWS")
+fn h2_valid_headers_roundtrip() -> void {
+    let valid = [
+        H2Header { name: ":method", value: "GET" },
+        H2Header { name: ":scheme", value: "https" },
+        H2Header { name: ":authority", value: "example.test" },
+        H2Header { name: ":path", value: "/" },
+        H2Header { name: "x-empty", value: "" },
+        H2Header { name: "x-tchar_!#$%&'*+-.^`|~", value: "a b\tc" },
+    ]
+    let block = encode_h2_header_block(valid[..]) catch { assert(false); return }
+    defer block.drop()
+    let decoded = decode_h2_header_block(block) catch { assert(false); return }
+    assert_eq(decoded.len(), 6)
+    assert_eq(decoded.as_slice()[4].name, "x-empty")
+    assert_eq(decoded.as_slice()[4].value, "")
+    assert_eq(decoded.as_slice()[5].value, "a b\tc")
+}
+
+@test("H2 encode_h2_header_block rejects non-tchar names, uppercase, C0/DEL, and edge OWS")
+fn h2_encode_rejects_invalid_fields() -> void {
+    let bad_names = [
+        "",
+        ":",
+        "X-Upper",
+        "x,comma",
+        "x;semi",
+        "x=eq",
+        "x/slash",
+        "x:colon",
+        ":bad,pseudo",
+        ":METHOD",
+    ]
+    for name in bad_names {
+        let hs = [H2Header { name: name, value: "ok" }]
+        assert(is_invalid_enc(hs[..]))
+    }
+
+    let bad_values = [
+        "val\x0bvt",
+        "val\x1fus",
+        "val\x01soh",
+        "val\x7fdel",
+        " leading-sp",
+        "trailing-sp ",
+        "\tleading-tab",
+        "trailing-tab\t",
+    ]
+    for value in bad_values {
+        let hs = [H2Header { name: "x-val", value: value }]
+        assert(is_invalid_enc(hs[..]))
+    }
+}
+
+@test("H2 decode_h2_header_block rejects empty blocks, bare colon, misordered pseudo-headers, and bad chars")
+fn h2_decode_rejects_malformed_blocks() -> void {
+    let empty = Bytes.new()
+    assert(match decode_h2_header_block(empty) {
+        Err(H2Err.Invalid) => true,
+        _ => false,
+    })
+
+    // Bare ":" header name
+    assert(is_invalid_dec(":\x00bare\x00"))
+    // Pseudo-header after regular header
+    assert(is_invalid_dec("host\x00example.com\x00:path\x00/admin\x00"))
+    // Non-token header name
+    assert(is_invalid_dec("x,bad;name=1\x00ok\x00"))
+    // C0 / DEL / leading & trailing OWS in value
+    assert(is_invalid_dec("x-ctl\x00a\x0bb\x00"))
+    assert(is_invalid_dec("x-del\x00a\x7fb\x00"))
+    assert(is_invalid_dec("x-sp\x00 lead\x00"))
+    assert(is_invalid_dec("x-tab\x00trail\t\x00"))
+}

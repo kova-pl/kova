@@ -120,20 +120,15 @@ impl HpackEncoder {
             return self.write_fields(mut output, fields, policy)
         }
 
-        // Lookups within the block see prior insertions and evictions. The live
-        // table owns its existing entries until the entire block succeeds.
-        let mut staged = HpackEncoder {
-            table: self.table.stage()?,
-            huffman: self.huffman,
-            pending_min_size: -1,
-            pending_final_size: -1,
-        }
-        staged.write_fields(mut output, fields, policy) catch error {
-            staged.drop()
+        // Lookups within the block see prior insertions and evictions.
+        // In-place checkpointing preserves zero-allocation atomic rollback on failure.
+        let checkpoint = self.table.begin_tx()
+        self.write_fields(mut output, fields, policy) catch error {
+            self.table.rollback_tx(checkpoint)
             return Err(error)
         }
-        let HpackEncoder { table: move table, .. } = move staged
-        return self.table.commit(move table)
+        self.table.commit_tx(checkpoint)
+        return Ok(void)
     }
 
     fn encode_block(mut self, fields: []HeaderField, policy: Option[HeaderIndexing])

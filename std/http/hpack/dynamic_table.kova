@@ -21,13 +21,20 @@ pub fn header_field_size(field: HeaderField) -> i64 {
 // Entries are stored oldest-first. Wire indices count newest-first, so the
 // newest dynamic entry is always 62. Eviction advances the start of the live
 // range, and compaction moves each survivor only when enough slots are vacant.
+struct TableCheckpoint {
+    orig_first: i64,
+    orig_len: i64,
+    orig_size: i64,
+}
+
 @unique
 pub struct DynamicTable {
     max_size: i64,
     limit: i64,
     size: i64,
     first: i64,
-    // Slots before first contain empty buffers until compaction.
+    tx_active: bool,
+    // Slots before first contain empty buffers until compaction (or deferred evictions during a tx).
     entries: Vec[FieldBytes],
 }
 
@@ -39,6 +46,7 @@ impl DynamicTable {
             limit: max_size,
             size: 0,
             first: 0,
+            tx_active: false,
             entries: Vec[FieldBytes].new(),
         }
     }
@@ -50,6 +58,11 @@ impl DynamicTable {
     pub fn is_empty(self) -> bool { return self.len() == 0 }
 
     fn evict_oldest(mut self) -> void {
+        if self.tx_active {
+            self.size -= self.entries.as_slice()[self.first].size()
+            self.first += 1
+            return
+        }
         let empty = FieldBytes { name: Bytes.new(), value: Bytes.new() }
         let Ok(move oldest) = self.entries.replace(self.first, move empty) else {
             assert_msg(false, "missing oldest HPACK entry")
@@ -80,45 +93,40 @@ impl DynamicTable {
         self.first = 0
     }
 
-    fn stage(self) -> Result[DynamicTable, HpackErr] {
-        // Staged evictions must never release the live table's buffers.
-        let mut entries = Vec[FieldBytes].try_with_capacity(self.len()) catch {
-            return Err(HpackErr.BufferError)
+    fn begin_tx(mut self) -> TableCheckpoint {
+        self.tx_active = true
+        return TableCheckpoint {
+            orig_first: self.first,
+            orig_len: self.entries.len(),
+            orig_size: self.size,
         }
-        let fields = self.entries.as_slice()
-        for index in self.first..self.entries.len() {
-            let entry = FieldBytes.copy_buffers(fields[index].name, fields[index].value) catch error {
-                destroy_entries(move entries)
-                return Err(error)
-            }
-            entries.push(move entry)
-        }
-        return Ok(DynamicTable {
-            max_size: self.max_size,
-            limit: self.limit,
-            size: self.size,
-            first: 0,
-            entries: move entries,
-        })
     }
 
-    fn commit(mut self, move staged: DynamicTable) -> Result[void, HpackErr] {
-        // Reserve before releasing the original entries so failure is atomic.
-        self.entries.try_reserve_total(builtin.lossy_to[usize](staged.len())) catch {
-            staged.drop()
-            return Err(HpackErr.BufferError)
+    fn commit_tx(mut self, cp: TableCheckpoint) -> void {
+        self.tx_active = false
+        let mut idx = cp.orig_first
+        while idx < self.first {
+            let empty = FieldBytes { name: Bytes.new(), value: Bytes.new() }
+            let Ok(move evicted) = self.entries.replace(idx, move empty) else {
+                assert_msg(false, "missing evicted HPACK entry")
+                return
+            }
+            evicted.drop()
+            idx += 1
         }
-        self.clear()
-        let DynamicTable { entries: move entries, size: size, first: first, .. } = move staged
-        let mut source = move entries
-        while source.len() > first {
-            let Some(move entry) = source.pop() else { break }
-            self.entries.push(move entry)
+        if self.first > 0 && self.first >= self.len() {
+            self.compact()
         }
-        source.drop()
-        self.entries.reverse()
-        self.size = size
-        return Ok(void)
+    }
+
+    fn rollback_tx(mut self, cp: TableCheckpoint) -> void {
+        self.tx_active = false
+        while self.entries.len() > cp.orig_len {
+            let Some(move added) = self.entries.pop() else { break }
+            added.drop()
+        }
+        self.first = cp.orig_first
+        self.size = cp.orig_size
     }
 
     fn copy_name(self, index: i64, remaining: i64) -> Result[Bytes, HpackErr] {
@@ -232,7 +240,7 @@ impl DynamicTable {
 
     fn insert(mut self, move field: FieldBytes) -> Result[void, HpackErr] {
         let entry_size = field.size()
-        if self.first > 0 && self.first >= self.len() {
+        if !self.tx_active && self.first > 0 && self.first >= self.len() {
             self.compact()
         }
         self.entries.try_reserve(1) catch {
@@ -273,6 +281,11 @@ impl DynamicTable {
     }
 
     pub fn clear(mut self) -> void {
+        if self.tx_active {
+            self.first = self.entries.len()
+            self.size = 0
+            return
+        }
         while !self.is_empty() {
             self.evict_oldest()
         }
