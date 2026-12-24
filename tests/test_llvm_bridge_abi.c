@@ -1494,6 +1494,73 @@ static void test_pir_structs_sret_closures(const char *directory)
     free(blob);
 }
 
+static void test_pir_seed_tuple_order(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "seed_tuple");
+    uint32_t i32 = cb_type(&b, 5 /*I32*/, 0, 0, 4, cb_sym(&b, "i32"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t str = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t start = cb_field(&b, cb_sym(&b, "0"), i32, 0, 0);
+    cb_field(&b, cb_sym(&b, "1"), str, 0, 0);
+    /* Stage-0 emits tuples without STRUCT_C. */
+    uint32_t tuple = cb_type(&b, 23 /*STRUCT*/, 0, 0, 0, cb_sym(&b, "$tuple_2560"),
+                             TB_NONE, TB_NONE, start, 2);
+    uint32_t param = cb_field(&b, cb_sym(&b, "pair"), tuple, 0, 0);
+    uint32_t fn = cb_func(&b, "first", "first", i32, param, 1, 0, TB_NONE);
+    b.funcs[fn].pod_index = b.pod_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, tuple, b.fields[param].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 16 /*EXTRACT*/, 0, 1, i32, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    cb_block(&b, cb_extra(&b, 2), 1, 1);
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "seed_tuple.pir"};
+    pir_compile_and_verify(directory, "seed_tuple", blob, sz, &opts, 0,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "type { i32, %keel.text }");
+    free(blob);
+}
+
+static void test_pir_transparent_markers(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "transparent_demo");
+    uint32_t scalar = cb_type(&b, 15 /*F32*/, 0, 0, 4, cb_sym(&b, "f32"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t marker = cb_type(&b, 23 /*STRUCT*/, 0, 0, 1, cb_sym(&b, "Marker"), TB_NONE, TB_NONE, 0, 0);
+    /* Even stale alignment requests must not enlarge the C ABI packing buffer's payload. */
+    uint32_t start = cb_field(&b, cb_sym(&b, "before"), marker, 0, 0);
+    cb_field(&b, cb_sym(&b, "value"), scalar, 32, 0);
+    cb_field(&b, cb_sym(&b, "after"), marker, 0, 0);
+    uint32_t wrap = cb_type(&b, 23 /*STRUCT*/, 4 /*TRANSPARENT*/, 0, 64, cb_sym(&b, "WrapF32"),
+                            TB_NONE, TB_NONE, start, 3);
+    uint32_t param = cb_field(&b, cb_sym(&b, "w"), wrap, 0, 0);
+    uint32_t take = cb_func(&b, "take_transparent", "take_transparent", wrap, param, 1, 1 /*EXTERN*/, TB_NONE);
+    uint32_t fn = cb_func(&b, "roundtrip", "roundtrip", scalar, param, 1, 0, TB_NONE);
+    b.funcs[fn].pod_index = b.pod_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, wrap, b.fields[param].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 71 /*FIELD*/, 0, 1, marker, 0, 2, b.fields[start + 2].name_sym, TB_NONE);
+    cb_inst(&b, 16 /*EXTRACT*/, 0, 2, scalar, 0, 1, 0, TB_NONE);
+    uint32_t fields = cb_extra(&b, 1);
+    cb_extra(&b, 2);
+    cb_extra(&b, 1);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 3, wrap, fields, 3, 0, TB_NONE);
+    cb_inst(&b, 13 /*CALL*/, 0, 4, wrap, cb_extra(&b, 3), 1, take, TB_NONE);
+    cb_inst(&b, 71 /*FIELD*/, 0, 5, scalar, 4, 1, b.fields[start + 1].name_sym, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 5, 0, 0, TB_NONE);
+    cb_block(&b, cb_extra(&b, 6), 1, 1);
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn, 0, 1, 0, 7, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "transparent.pir"};
+    pir_compile_and_verify(directory, "transparent", blob, sz, &opts, 0,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "%struct.WrapF32 = type { float }");
+    free(blob);
+}
+
 /* Test 3: $poly VTables + MAKE_DYN + DYN_CALL + TLS + Atomics */
 static void test_pir_poly_tls_atomics(const char *directory)
 {
@@ -2298,7 +2365,8 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    CHECK(argc == 2 || argc == 3);
+    CHECK(argc >= 1 && argc <= 3);
+    const char *directory = argc >= 2 ? argv[1] : KEEL_ABI_TEST_DIR;
     char profile[16384];
     CHECK(keel_llvm_bridge_host_cpu_profile(profile, sizeof(profile)) == KEEL_LLVM_BRIDGE_OK);
     char *separator = strchr(profile, ':');
@@ -2309,7 +2377,6 @@ int main(int argc, char **argv)
         prior = flag;
     }
     CHECK(keel_llvm_bridge_host_cpu_profile(profile, 1) != KEEL_LLVM_BRIDGE_OK);
-    const char *directory = argv[1];
     const keel_llvm_bridge_cgu_options wasm64 = {split_targets[3], 0, 1, NULL};
     keel_llvm_bridge_cgu *fixture = NULL;
     const keel_llvm_bridge_status wasm_status = keel_llvm_bridge_cgu_create(&wasm64, &fixture, &error);
@@ -2337,7 +2404,7 @@ int main(int argc, char **argv)
         test_fatal_link(directory, wasm64_bitcode);
     }
     phase("test_native");
-    test_native(directory, argc == 3 ? argv[2] : NULL);
+    test_native(directory, argc == 3 ? argv[2] : KEEL_ABI_TEST_SDK);
     phase("test_coff_o0_dead_code");
     test_coff_o0_dead_code(directory, split_targets[1]);
     const size_t split_count = has_wasm ? sizeof(split_targets) / sizeof(split_targets[0]) : 2;
@@ -2374,6 +2441,10 @@ int main(int argc, char **argv)
     test_pir_arith_ctrl_main(directory);
     phase("test_pir_structs_sret_closures");
     test_pir_structs_sret_closures(directory);
+    phase("test_pir_seed_tuple_order");
+    test_pir_seed_tuple_order(directory);
+    phase("test_pir_transparent_markers");
+    test_pir_transparent_markers(directory);
     phase("test_pir_poly_tls_atomics");
     test_pir_poly_tls_atomics(directory);
     phase("test_pir_sharding_and_threads");

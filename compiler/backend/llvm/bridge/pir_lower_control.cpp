@@ -1176,30 +1176,45 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
     case CBPIR_OP_BRANCH_HINT: {
         PirVal v{};
         if (!eval_val(fctx, ins.op0, v, err)) return false;
-        if ((ins.flags & CBPIR_IF_LIKELY) != 0u) v.likelihood = 1;
-        else if ((ins.flags & CBPIR_IF_UNLIKELY) != 0u) v.likelihood = -1;
+        if ((ins.flags & (CBPIR_IF_LIKELY | CBPIR_IF_UNLIKELY)) != 0u) {
+            v.likelihood = ((ins.flags & CBPIR_IF_LIKELY) != 0u) ? 1 : -1;
+            if (v.v && v.v->getType()->isIntegerTy(1)) {
+                auto* expect = llvm::Intrinsic::getOrInsertDeclaration(&mod_, llvm::Intrinsic::expect, {builder_.getInt1Ty()});
+                v.v = builder_.CreateCall(expect, {v.v, builder_.getInt1(v.likelihood > 0)});
+            }
+        }
         record_ssa(v);
         return true;
     }
 
     case CBPIR_OP_ASSERT: {
+        const bool is_assume = (ins.flags & CBPIR_IF_AUX_A) != 0u;
         std::vector<TaggedArg> targs;
-        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
-        if (targs.size() < 2u) { err = "cbpir: ASSERT requires cond and message"; return false; }
+        if (ins.op1 && !parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if ((!is_assume && targs.size() < 2u) || (ins.op1 && targs.empty())) {
+            err = "cbpir: missing ASSERT operands";
+            return false;
+        }
         PirVal ok{}, msg{};
-        if (!eval_val(fctx, targs[0].payload, ok, err)) return false;
+        if (!eval_val(fctx, ins.op1 ? targs[0].payload : ins.op0, ok, err)) return false;
+        if (is_assume && config_.optimized) {
+            builder_.CreateAssumption(ok.v);
+            out = {};
+            return true;
+        }
         auto* fail_bb = llvm::BasicBlock::Create(ctx_, "assert.fail." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* next_bb = llvm::BasicBlock::Create(ctx_, "assert.ok." + std::to_string(fctx.tmp_counter++), fctx.fn);
         auto* br = builder_.CreateCondBr(ok.v, next_bb, fail_bb);
         attach_branch_weights(br, 1);
 
         builder_.SetInsertPoint(fail_bb);
-        if (!eval_val(fctx, targs[1].payload, msg, err)) return false;
         llvm::Value* cstr = nullptr;
-        if (types_.is_text(msg.type_id)) {
-            if (!emit_string_as_cstr(fctx, msg, cstr, err)) return false;
+        if (targs.size() < 2u) {
+            cstr = builder_.CreateGlobalString("assumption failed");
         } else {
+            if (!eval_val(fctx, targs[1].payload, msg, err)) return false;
             cstr = msg.v;
+            if (types_.is_text(msg.type_id) && !emit_string_as_cstr(fctx, msg, cstr, err)) return false;
         }
         auto* trap_fn = get_runtime_fn("keel_trap_with_kind", llvm::Type::getVoidTy(ctx_),
                                        {llvm::Type::getInt32Ty(ctx_), types_.ptr_type()});
