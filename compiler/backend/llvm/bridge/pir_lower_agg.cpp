@@ -160,6 +160,12 @@ llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
         const auto guaranteed = llvm::commonAlignment(slot->getAlign(), offset.getZExtValue());
         return std::min(guaranteed, dl.getABITypeAlign(field));
     }
+    if (const auto* arg = llvm::dyn_cast<llvm::Argument>(base)) {
+        if (auto param_align = arg->getParamAlign()) {
+            const auto guaranteed = llvm::commonAlignment(*param_align, offset.getZExtValue());
+            return std::min(guaranteed, dl.getABITypeAlign(field));
+        }
+    }
     return llvm::Align(std::max<uint64_t>(1, declared));
 }
 struct CheckedIndex {
@@ -624,6 +630,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             if (!eval_val(fctx, ins.op0, bv, err)) return false; if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
             const auto* bt = types_.raw_type(bv.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
+                // `Field.borrow` on `@repr(.packed)` can yield an unaligned `ref T`.
                 base = {bv.v, bt->first, 1u};
             } else {
                 base = alloc_local(fctx, bv.type_id, err, "fld.tmp");
@@ -634,10 +641,13 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             out = {nullptr, CBPIR_NONE, 0}; return true;
         } else if (const auto* bt = types_.raw_type(base.type_id);
                    bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
-            auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
+            auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr,
+                                                       llvm::Align(std::max<uint64_t>(1u, base.align)));
+            // `Field.borrow` on `@repr(.packed)` can yield an unaligned `ref T`.
             base = {ptr_val, bt->first, 1u};
         }
-        if (const auto* base_type = types_.raw_type(base.type_id); !base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
+        const auto* base_type = types_.raw_type(base.type_id);
+        if (!base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(base.type_id, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
@@ -666,7 +676,17 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (fld->custom_layout) gep_idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
         gep_idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
         auto* fptr = builder_.CreateInBoundsGEP(struct_ty, base.ptr, gep_idx);
-        out = {fptr, fld->type_id, fld->field_align};
+        uint64_t falign = fld->field_align > 0u ? fld->field_align : 1u;
+        if ((base_type->flags & CBPIR_TYF_PACKED) == 0u) {
+            PirTypeLayout fl{};
+            if (types_.get_layout(fld->type_id, fl, err)) {
+                falign = std::max<uint64_t>(falign, fl.align);
+            } else {
+                err.clear();
+            }
+        }
+        const uint64_t palign = std::max<uint64_t>(1u, std::min<uint64_t>(base.align, falign));
+        out = {fptr, fld->type_id, palign};
         return true;
     }
     if (ins.opcode == CBPIR_OP_SLICE_INDEX) {
@@ -741,8 +761,11 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             arr_ty, base.ptr, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
         PirTypeLayout el{};
         uint64_t ealign = 1u;
-        if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
-        else err.clear();
+        if (types_.get_layout(elem_tid, el, err)) {
+            ealign = std::max<uint64_t>(1u, std::min<uint64_t>(base.align, el.align));
+        } else {
+            err.clear();
+        }
         out = {gep, elem_tid, ealign};
         return true;
     }
@@ -1043,6 +1066,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         uint32_t struct_tid = CBPIR_NONE;
         // Prefer in-place GEP+load when base is an addressable place so large structs
         // (e.g., 8 KiB entities behind $scoped_mut.*) are never loaded by value.
+        bool base_is_indirect = false;
         PirPlace base_pl{};
         if (eval_place(fctx, ins.op0, base_pl, err)) { if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base_pl.type_id);
@@ -1050,6 +1074,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 base_ptr = builder_.CreateAlignedLoad(types_.ptr_type(), base_pl.ptr,
                                                       llvm::Align(std::max<uint64_t>(1u, base_pl.align)));
                 struct_tid = bt->first;
+                base_is_indirect = true;
             } else {
                 base_ptr = base_pl.ptr;
                 struct_tid = base_pl.type_id;
@@ -1062,6 +1087,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (is_ref) {
                 base_ptr = base.v;
                 struct_tid = bt->first;
+                base_is_indirect = true;
             } else {
                 struct_tid = base.type_id;
             }
@@ -1101,7 +1127,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (fld->custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
             idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
             auto* gep = builder_.CreateInBoundsGEP(struct_ty, base_ptr, idx);
-            const auto align = field_access_align(mod_.getDataLayout(), gep, field_ty, fld->field_align);
+            const auto align = base_is_indirect
+                ? llvm::Align(1)
+                : field_access_align(mod_.getDataLayout(), gep, field_ty, fld->field_align);
             res = builder_.CreateAlignedLoad(field_ty, gep, align);
         } else {
             llvm::SmallVector<unsigned, 2> idx;

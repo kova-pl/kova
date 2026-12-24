@@ -898,15 +898,20 @@ impl BigUint {
                 let (left, right) = ct_swap(r0, r1, mask)
                 r0 = left
                 r1 = right
-                r1.ct_product(r0, r1, modulus, scratch)
-                r0.ct_product(r0, r0, modulus, scratch)
+                let r1_val = r1.ct_copy_struct()
+                r1.ct_product(r0, r1_val, modulus, scratch)
+                let r0_val = r0.ct_copy_struct()
+                r0.ct_product(r0_val, r0_val, modulus, scratch)
                 let (next0, next1) = ct_swap(r0, r1, mask)
                 r0 = next0
                 r1 = next1
             }
         }
         r1.release()
-        if scratch.inverse != 0 { r0.ct_product(r0, BigUint.one(), modulus, scratch) }
+        if scratch.inverse != 0 {
+            let r0_val = r0.ct_copy_struct()
+            r0.ct_product(r0_val, BigUint.one(), modulus, scratch)
+        }
         return Ok(r0.normalize())
     }
 
@@ -931,6 +936,15 @@ impl BigUint {
         while i < self.count {
             self.put(i, 0)
             i += 1
+        }
+    }
+
+    fn ct_copy_struct(self) -> BigUint {
+        return BigUint {
+            inline: self.inline,
+            heap: self.heap,
+            heap_capacity: self.heap_capacity,
+            count: self.count,
         }
     }
 
@@ -1018,7 +1032,7 @@ impl BigUint {
         let mut bit = 32 * n
         while bit > 0 {
             bit -= 1
-            accumulator.ct_add_mod(accumulator, accumulator, modulus, scratch.words)
+            accumulator.ct_double_mod(modulus, scratch.words)
             candidate.ct_add_mod(accumulator, a, modulus, scratch.words)
             let mask = ct_mask(b.bit(bit))
             let mut i = 0
@@ -1033,6 +1047,22 @@ impl BigUint {
             self.put(i, accumulator.word(i))
             i += 1
         }
+    }
+
+    fn ct_double_mod(mut self, modulus: BigUint, scratch: BigUint) -> void {
+        let n = modulus.count
+        let mut words = scratch
+        let mut carry: u64 = 0
+        let mut i = 0
+        while i < n {
+            let limb = builtin.to[u64](self.word(i))
+            let sum = limb.wrapping_add(limb).wrapping_add(carry)
+            words.put(i, builtin.truncate[u32](sum))
+            carry = sum >> 32
+            i += 1
+        }
+        words.put(n, builtin.truncate[u32](carry))
+        self.ct_reduce(words, 0, modulus)
     }
 
     fn ct_add_mod(mut self, a: BigUint, b: BigUint, modulus: BigUint, scratch: BigUint) -> void {

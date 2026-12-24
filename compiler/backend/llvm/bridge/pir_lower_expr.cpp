@@ -117,8 +117,9 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {in.v, dst_type_id, in.likelihood};
         return true;
     }
-    // Implicit ref<T> -> T load coercion
-    if (src_t && src_t->kind == CBPIR_TY_REF && src_t->first == dst_type_id && in.v->getType()->isPointerTy()) {
+    // Implicit ref<T> / raw *T -> T load coercion (conservative align 1 for raw pointers)
+    if (src_t && (src_t->kind == CBPIR_TY_REF || src_t->kind == CBPIR_TY_PTR || src_t->kind == CBPIR_TY_PTR_MUT) &&
+        src_t->first == dst_type_id && in.v->getType()->isPointerTy()) {
         auto* ld = builder_.CreateAlignedLoad(dst_ty, in.v, llvm::Align(1));
         out = {ld, dst_type_id, 0};
         return true;
@@ -1381,13 +1382,89 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             call_args.push_back(ptr);
             continue;
         }
+        const bool byref = is_borrow_byref_param(callee_id, i);
         PirVal av{};
-        if (!eval_val(fctx, arg_id, av, err)) return false;
+        bool have_value = false;
+        if (byref) {
+            // Even a successful place can be an alloca in this frame.
+            musttail = false;
+            const auto expected = view_.fields[cf.params_start + i].type_id;
+            PirPlace pl{};
+            if (eval_place(fctx, arg_id, pl, err)) {
+                if (is_block_terminated()) { out = {}; return true; }
+                PirTypeLayout layout{};
+                if (!types_.get_layout(expected, layout, err)) return false;
+                auto is_direct_byref_place = [&](uint32_t inst_local) -> bool {
+                    for (unsigned depth = 0; depth < 32u; ++depth) {
+                        if (inst_local < fctx.result_to_inst.size() &&
+                            fctx.result_to_inst[inst_local] != CBPIR_NONE) {
+                            inst_local = fctx.result_to_inst[inst_local];
+                        }
+                        if (inst_local >= fctx.pod->insts_len) return false;
+                        const auto& pl_ins = view_.insts[fctx.pod->insts_start + inst_local];
+                        if (pl_ins.opcode == CBPIR_OP_VAR) return true;
+                        if (pl_ins.opcode == CBPIR_OP_FIELD) {
+                            inst_local = pl_ins.op0;
+                            continue;
+                        }
+                        if (pl_ins.opcode == CBPIR_OP_ARRAY_GET || pl_ins.opcode == CBPIR_OP_SLICE_INDEX) {
+                            std::vector<TaggedArg> targs;
+                            std::string tmp_err;
+                            if (!parse_tagged_args(pl_ins.op0, pl_ins.op1, targs, tmp_err) || targs.empty()) {
+                                return false;
+                            }
+                            inst_local = targs[0].payload;
+                            continue;
+                        }
+                        return false;
+                    }
+                    return false;
+                };
+                const auto* pt = types_.raw_type(pl.type_id);
+                if (pl.type_id != expected && pt &&
+                    (pt->kind == CBPIR_TY_REF || pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT) &&
+                    pt->first == expected) {
+                    auto* raw_ptr = builder_.CreateAlignedLoad(
+                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align)));
+                    if (pt->kind == CBPIR_TY_REF && layout.align <= 1u && is_direct_byref_place(arg_id)) {
+                        call_args.push_back(raw_ptr);
+                        continue;
+                    }
+                    auto* ty = types_.get_type(expected, err);
+                    if (!ty) return false;
+                    av = {builder_.CreateAlignedLoad(ty, raw_ptr, llvm::Align(1)), expected, 0};
+                    have_value = true;
+                }
+                if (!have_value) {
+                    if (pl.type_id == expected && pl.align >= layout.align && is_direct_byref_place(arg_id)) {
+                        call_args.push_back(pl.ptr);
+                        continue;
+                    }
+                    // Packed, computed-base, or coercible place. Do not evaluate its index twice.
+                    auto* ty = types_.get_type(pl.type_id, err);
+                    if (!ty) return false;
+                    av = {builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))),
+                          pl.type_id, 0};
+                    have_value = true;
+                }
+            } else {
+                err.clear();
+            }
+        }
+        if (!have_value && !eval_val(fctx, arg_id, av, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         if (i < cf.params_len) {
             uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
             if (!coerce_val(fctx, av, expected_tid, av, err)) {
                 err = "call " + std::string(cname) + ": " + err;
                 return false;
+            }
+            if (byref) {
+                auto tmp = alloc_local(fctx, expected_tid, err, "borrow.tmp");
+                if (!tmp.ptr) return false;
+                builder_.CreateAlignedStore(av.v, tmp.ptr, llvm::Align(tmp.align));
+                call_args.push_back(tmp.ptr);
+                continue;
             }
             if (expand_mut_slice && is_mut_slice_type(expected_tid)) {
                 call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));

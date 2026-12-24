@@ -272,7 +272,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         return lower_atomic(cur, unit, fctx, ins)
     }
     if op == CBPIR_OP_WRAP {
-        let v = fctx.spill_if_reg(eval_val(cur, unit, fctx, ins.op0)?)
+        let raw_v = eval_val(cur, unit, fctx, ins.op0)?
+        let v = fctx.spill_if_reg(raw_v)
         if ins.op2 != CBPIR_NONE { let _ = eval_val(cur, unit, fctx, ins.op2)? }
         if fctx.is_terminated() { return Ok(empty_val()) }
         return wrap_value(cur, unit, fctx, ins.type_id, ins.op1, v)
@@ -515,7 +516,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 3 { return Err(DirectError.InvalidCbpir("PTR_LOAD/STORE requires 3 args")) }
         let etid = if targs.index_get(0).tag == CBPIR_XTAG_TYPE { targs.index_get(0).payload } else { ins.type_id }
-        let base_v = fctx.spill_if_reg(eval_val(cur, unit, fctx, targs.index_get(1).payload)?)
+        let raw_base = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
+        let base_v = fctx.spill_if_reg(raw_base)
         let idx_v = eval_val(cur, unit, fctx, targs.index_get(2).payload)?
         let pl = emit_ptr_indexed_place(cur, fctx, base_v, idx_v, etid)?
         if op == CBPIR_OP_PTR_LOAD { return Ok(load_from_place(fctx, pl)) }
@@ -1216,7 +1218,8 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             }
             let expected = (cur.field_row(a64_u32_i64(cf.params_start) + i)?).type_id
             if cur.is_ptr_like(pl.type_id) && !cur.is_ptr_like(expected) {
-                let ptr = fctx.spill_if_reg(load_from_place(fctx, pl))
+                let loaded_ptr = load_from_place(fctx, pl)
+                let ptr = fctx.spill_if_reg(loaded_ptr)
                 args.push(EvalVal { op: ptr.op, type_id: CBPIR_NONE })
             } else if let Some(off) = pl.sp_offset {
                 args.push(EvalVal { op: Operand.StackAddr(off), type_id: CBPIR_NONE })
@@ -1764,8 +1767,8 @@ fn lower_text_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
     let s = staged(cur, fctx, text)?
     let mut arg = empty_val()
     let mut last = empty_val()
-    if ins.op1 >= 2 { arg = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 1)?)?) }
-    if ins.op1 >= 3 { last = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?) }
+    if ins.op1 >= 2 { let v = eval_val(cur, unit, fctx, cur.extra_at(start + 1)?)?; arg = fctx.spill_if_reg(v) }
+    if ins.op1 >= 3 { let v = eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?; last = fctx.spill_if_reg(v) }
     fctx.spill_ssa_temps()
     fctx.code.compute_addr(X0, SP, builtin.to[i64](s))
     if name == "keel_str_address" { fctx.code.bl_sym(unit.intern_sym("keel_str_value_address")) }
@@ -1775,7 +1778,8 @@ fn lower_text_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_byte_at"))
     } else if name == "keel_str_eq_cstr" {
         if !cur.is_text(arg.type_id) { return Err(DirectError.Fallback("non-text string comparison")) }
-        fctx.code.compute_addr(X1, SP, builtin.to[i64](staged(cur, fctx, arg)?))
+        let arg_slot = staged(cur, fctx, arg)?
+        fctx.code.compute_addr(X1, SP, builtin.to[i64](arg_slot))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_eq"))
         fctx.code.and_imm1(X0, X0)
     } else {
@@ -1852,8 +1856,10 @@ fn lower_subrange(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cb
     cur.parse_tagged_args(ins.op0, ins.op1, args)?
     if args.len() < 3 { return Err(DirectError.InvalidCbpir("missing range")) }
     let s = slice_view(cur, unit, fctx, args.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_SUB)?
-    let first = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(1).payload)?)
-    let last = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(2).payload)?)
+    let raw_first = eval_val(cur, unit, fctx, args.index_get(1).payload)?
+    let first = fctx.spill_if_reg(raw_first)
+    let raw_last = eval_val(cur, unit, fctx, args.index_get(2).payload)?
+    let last = fctx.spill_if_reg(raw_last)
     fctx.spill_ssa_temps()
     fctx.ra.load_into_gp(fctx.code, first.op, X3)
     fctx.ra.load_into_gp(fctx.code, last.op, X2)
@@ -1901,15 +1907,18 @@ fn lower_alloc(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
     } else if ins.opcode == CBPIR_OP_TYPED_ALLOC {
         if args.len() < 2 { return Err(DirectError.InvalidCbpir("missing allocation count")) }
         elem = args.index_get(0).payload
-        count = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(1).payload)?).op
+        let raw_count = eval_val(cur, unit, fctx, args.index_get(1).payload)?
+        count = fctx.spill_if_reg(raw_count).op
     } else {
         let mut i: i64 = 0
         if (ins.flags & CBPIR_IF_AUX_A) != 0 && args.len() > 1 {
-            manager = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(0).payload)?).op
+            let raw_mgr = eval_val(cur, unit, fctx, args.index_get(0).payload)?
+            manager = fctx.spill_if_reg(raw_mgr).op
             i = 1
         }
         if i >= args.len() { return Err(DirectError.InvalidCbpir("missing allocation value")) }
-        init = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(i).payload)?)
+        let raw_init = eval_val(cur, unit, fctx, args.index_get(i).payload)?
+        init = fctx.spill_if_reg(raw_init)
         elem = init.type_id
     }
     let l = cur.type_layout(elem)?
@@ -2049,17 +2058,21 @@ fn lower_atomic(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpi
     let cx = op == CBPIR_OP_ATOMIC_CMPXCHG
     let start = a64_u32_i64(ins.op0)
     let addr_id = if cx { cur.extra_at(start)? } else { ins.op0 }
-    let addr = fctx.spill_if_reg(eval_val(cur, unit, fctx, addr_id)?)
+    let raw_addr = eval_val(cur, unit, fctx, addr_id)?
+    let addr = fctx.spill_if_reg(raw_addr)
     let mut value = empty_val()
     let mut desired = empty_val()
     let mut observed = empty_val()
     if op != CBPIR_OP_ATOMIC_LOAD {
         let id = if cx { cur.extra_at(start + 1)? } else { ins.op1 }
-        value = fctx.spill_if_reg(eval_val(cur, unit, fctx, id)?)
+        let raw_val = eval_val(cur, unit, fctx, id)?
+        value = fctx.spill_if_reg(raw_val)
     }
     if cx {
-        desired = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?)
-        observed = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 3)?)?)
+        let raw_desired = eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?
+        desired = fctx.spill_if_reg(raw_desired)
+        let raw_observed = eval_val(cur, unit, fctx, cur.extra_at(start + 3)?)?
+        observed = fctx.spill_if_reg(raw_observed)
     }
     let sym = if op == CBPIR_OP_ATOMIC_RMW { "" }
         else { cur.sym_str(if op == CBPIR_OP_ATOMIC_STORE { ins.op2 } else { ins.op1 })? }
