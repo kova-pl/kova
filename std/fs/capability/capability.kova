@@ -324,10 +324,15 @@ pub struct ReadDirBuilder {
 
 impl ReadDirBuilder {
     pub fn new(max_entries: i64) -> Result[ReadDirBuilder, FsErr] {
+        return ReadDirBuilder.with_capacity(max_entries, 0)
+    }
+
+    pub fn with_capacity(max_entries: i64, capacity: i64) -> Result[ReadDirBuilder, FsErr] {
         if max_entries < 0 {
             return Err(FsErr.InvalidOptions)
         }
-        let entries = match Vec[DirEntry].try_with_capacity(0) {
+        let initial = if capacity < 0 { 0 } else if capacity > max_entries { max_entries } else { capacity }
+        let entries = match Vec[DirEntry].try_with_capacity(initial) {
             Ok(move value) => value,
             Err(_) => { return Err(FsErr.LimitExceeded) },
         }
@@ -397,6 +402,34 @@ impl ReadDir {
         self.closed = true
         self.entries = Vec[DirEntry].new()
         return Ok(void)
+    }
+
+    // Consumes the iterator and returns its remaining entries without copying
+    // when no entries have been consumed yet.
+    pub fn into_entries(move self) -> Result[Vec[DirEntry], FsErr] {
+        let ReadDir { entries: move entries, cursor: cursor, closed: closed } = move self
+        if closed {
+            entries.drop()
+            return Err(FsErr.Closed)
+        }
+        if cursor == 0 {
+            return Ok(move entries)
+        }
+        let remaining = entries.len() - cursor
+        let mut out = match Vec[DirEntry].try_with_capacity(remaining) {
+            Ok(move value) => value,
+            Err(_) => {
+                entries.drop()
+                return Err(FsErr.LimitExceeded)
+            },
+        }
+        let mut i = cursor
+        while i < entries.len() {
+            out.push(entries[i])
+            i += 1
+        }
+        entries.drop()
+        return Ok(move out)
     }
 }
 

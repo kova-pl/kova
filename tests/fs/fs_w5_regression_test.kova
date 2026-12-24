@@ -1,0 +1,447 @@
+import rt.fs.beneath.{DIRECTORY, Root, check_parent, check_parent_fallback, close_fd, info, keel_pal_fs_open_child, keel_pal_fs_open_root}
+import rt.fs.views.{DENIED, OK, free, load, malloc, memcpy, store}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{File, OsFs, ScopedTempDir}
+import std.fs.capability.{DirEntry, FileKind, FsErr, OpenOptions, ReadDirBuilder}
+import std.testing.{assert, assert_eq, assert_msg}
+
+@cfg(target_family: "unix")
+extern "C" fn symlink(target: String, linkpath: String) -> i32
+
+@cfg(target_family: "native")
+extern "C" fn keel_fs_os_open(root: String) -> i64
+@cfg(target_family: "native")
+extern "C" fn keel_fs_os_destroy(fs: i64) -> void
+@cfg(target_family: "native")
+extern "C" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
+
+fn make_temp_root() -> Result[(OsFs, String), FsErr] {
+    let base = OsFs.open(".")?
+    let name = base.temp_dir()?
+    let root = OsFs.open(name) catch err {
+        base.remove_all(name) catch {}
+        base.destroy()
+        return Err(err)
+    }
+    base.destroy()
+    return Ok((root, name))
+}
+
+fn cleanup_temp_root(name: String) -> void {
+    let base = OsFs.open(".") catch { return }
+    defer base.destroy()
+    base.remove_all(name) catch {}
+}
+
+@cfg(target_os: "linux")
+fn check_linux_procfs_zero_size() -> void {
+    let proc_fs = OsFs.open("/proc") catch {
+        assert_msg(false, "open /proc")
+        return
+    }
+    defer proc_fs.destroy()
+    let ver = proc_fs.read_bytes("version", ByteSize.b(65536 as u64)) catch {
+        assert_msg(false, "read /proc/version")
+        return
+    }
+    assert(ver.len() > 0)
+    ver.drop()
+
+    match proc_fs.read_bytes("version", ByteSize.b(0 as u64)) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "/proc/version exceeded max=0") },
+        Err(_) => assert_msg(false, "wrong error for /proc/version max=0"),
+    }
+}
+
+@cfg(target_os: "macos")
+fn check_linux_procfs_zero_size() -> void {}
+
+@cfg(target_os: "windows")
+fn check_linux_procfs_zero_size() -> void {}
+
+@test
+fn finding4_read_bytes_boundaries_and_copy() -> void {
+    let (fs, root_rel) = make_temp_root() catch {
+        assert_msg(false, "setup temp root")
+        return
+    }
+    defer {
+        fs.destroy()
+        cleanup_temp_root(root_rel)
+    }
+
+    // 0-byte empty file with max_bytes == 0 succeeds
+    fs.write_atomic("empty.bin", "") catch { assert_msg(false, "write empty"); return }
+    let empty_b = fs.read_bytes("empty.bin", ByteSize.b(0 as u64)) catch {
+        assert_msg(false, "read empty with max=0")
+        return
+    }
+    assert_eq(empty_b.len(), 0)
+    empty_b.drop()
+
+    // 1-byte file with max_bytes == 0 returns LimitExceeded
+    fs.write_atomic("one.bin", "x") catch { assert_msg(false, "write one"); return }
+    match fs.read_bytes("one.bin", ByteSize.b(0 as u64)) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "1-byte file exceeded max=0") },
+        Err(_) => assert_msg(false, "wrong error for 1-byte file max=0"),
+    }
+
+    // Exact max_bytes succeeds; max_bytes - 1 returns LimitExceeded
+    let payload = "0123456789abcdef"
+    fs.write_atomic("exact.bin", payload) catch { assert_msg(false, "write exact"); return }
+    let exact_b = fs.read_bytes("exact.bin", ByteSize.b(16 as u64)) catch {
+        assert_msg(false, "read exact max_bytes")
+        return
+    }
+    assert_eq(exact_b.len(), 16)
+    exact_b.drop()
+
+    match fs.read_bytes("exact.bin", ByteSize.b(15 as u64)) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "16-byte file exceeded max=15") },
+        Err(_) => assert_msg(false, "wrong error for max+1"),
+    }
+
+    // Multi-KiB (> 4096 B) file read_bytes and copy
+    let chunk64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let chunk256 = chunk64 + chunk64 + chunk64 + chunk64
+    let chunk1024 = chunk256 + chunk256 + chunk256 + chunk256
+    let big_str = chunk1024 + chunk1024 + chunk1024 + chunk1024 + chunk1024 + chunk1024 + chunk1024 + chunk1024
+    assert_eq(big_str.len(), 8192)
+    fs.write_atomic("big.bin", big_str) catch { assert_msg(false, "write big"); return }
+    fs.copy("big.bin", "big_copy.bin", ByteSize.b(16384 as u64)) catch {
+        assert_msg(false, "copy big")
+        return
+    }
+    let copied = fs.read_bytes("big_copy.bin", ByteSize.b(8192 as u64)) catch {
+        assert_msg(false, "read copied big")
+        return
+    }
+    assert_eq(copied.len(), 8192)
+    assert_eq(copied.as_slice()[0], 48)
+    assert_eq(copied.as_slice()[8191], 102)
+    copied.drop()
+
+    // Directory path returns InvalidPath
+    fs.mkdir_all("adir") catch { assert_msg(false, "mkdir adir"); return }
+    match fs.read_bytes("adir", ByteSize.b(1024 as u64)) {
+        Err(FsErr.InvalidPath) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "dir read_bytes succeeded") },
+        Err(_) => assert_msg(false, "wrong error for dir read_bytes"),
+    }
+
+    // Symlink returns PermissionDenied
+    let link_rc = unsafe { symlink("exact.bin", root_rel + "/sym.bin") }
+    assert_eq(link_rc, 0)
+    match fs.read_bytes("sym.bin", ByteSize.b(1024 as u64)) {
+        Err(FsErr.PermissionDenied) => {},
+        Ok(move b) => { b.drop(); assert_msg(false, "symlink read_bytes succeeded") },
+        Err(_) => assert_msg(false, "wrong error for symlink read_bytes"),
+    }
+
+    check_linux_procfs_zero_size()
+}
+
+@test
+fn finding5_deep_path_walk_and_errors() -> void {
+    let (fs, root_rel) = make_temp_root() catch {
+        assert_msg(false, "setup temp root")
+        return
+    }
+    defer {
+        fs.destroy()
+        cleanup_temp_root(root_rel)
+    }
+
+    let deep_dir = "a1/a2/a3/a4/a5/a6/a7/a8/a9/a10"
+    let deep_file = deep_dir + "/leaf.txt"
+    let deep_moved = deep_dir + "/moved.txt"
+
+    fs.mkdir_all(deep_dir) catch { assert_msg(false, "mkdir_all D=10"); return }
+    assert(fs.exists(deep_dir))
+    assert(fs.is_dir(deep_dir))
+    assert(!fs.is_file(deep_dir))
+
+    fs.write_atomic(deep_file, "deep-content") catch { assert_msg(false, "write D=10"); return }
+    assert(fs.exists(deep_file))
+    assert(fs.is_file(deep_file))
+    assert(!fs.is_dir(deep_file))
+
+    let b = fs.read_bytes(deep_file, ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read_bytes D=10")
+        return
+    }
+    assert_eq(b.len(), 12)
+    b.drop()
+
+    let f = fs.open_file(deep_file, OpenOptions.read_only()) catch {
+        assert_msg(false, "open_file D=10")
+        return
+    }
+    let meta = f.metadata() catch { f.drop(); assert_msg(false, "meta D=10"); return }
+    assert(meta.is_file())
+    assert_eq(meta.len, 12 as u64)
+    f.close() catch { assert_msg(false, "close D=10"); return }
+
+    fs.rename(deep_file, deep_moved) catch { assert_msg(false, "rename D=10"); return }
+    assert(!fs.exists(deep_file))
+    assert(fs.exists(deep_moved))
+    fs.remove(deep_moved) catch { assert_msg(false, "remove D=10"); return }
+    assert(!fs.exists(deep_moved))
+
+    // Intermediate symlink must be denied
+    let sym_rc = unsafe { symlink("a2", root_rel + "/a1/sym") }
+    assert_eq(sym_rc, 0)
+    assert(!fs.exists("a1/sym/a3/a4/a5/a6/a7/a8/a9/a10"))
+    match fs.read_bytes("a1/sym/a3/leaf.txt", ByteSize.b(64 as u64)) {
+        Err(FsErr.PermissionDenied) => {},
+        Ok(move x) => { x.drop(); assert_msg(false, "intermediate symlink allowed") },
+        Err(_) => assert_msg(false, "wrong error for intermediate symlink"),
+    }
+
+    // Missing intermediate directory returns NotFound
+    assert(!fs.exists("a1/missing/a3/leaf.txt"))
+    match fs.read_bytes("a1/missing/a3/leaf.txt", ByteSize.b(64 as u64)) {
+        Err(FsErr.NotFound) => {},
+        Ok(move x) => { x.drop(); assert_msg(false, "missing intermediate allowed") },
+        Err(_) => assert_msg(false, "wrong error for missing intermediate"),
+    }
+
+    // Non-directory intermediate component is rejected
+    fs.write_atomic("a1/regular.txt", "hi") catch { assert_msg(false, "write regular"); return }
+    assert(!fs.exists("a1/regular.txt/child"))
+    match fs.read_bytes("a1/regular.txt/child", ByteSize.b(64 as u64)) {
+        Err(_) => {},
+        Ok(move x) => { x.drop(); assert_msg(false, "non-dir intermediate allowed") },
+    }
+}
+
+@test
+fn finding3_remove_all_and_scoped_temp_dir_with_symlinks() -> void {
+    let (fs, root_rel) = make_temp_root() catch {
+        assert_msg(false, "setup temp root")
+        return
+    }
+    defer {
+        fs.destroy()
+        cleanup_temp_root(root_rel)
+    }
+
+    fs.mkdir_all("ext_dir") catch { assert_msg(false, "mkdir ext_dir"); return }
+    fs.write_atomic("ext_file.txt", "keep-me") catch { assert_msg(false, "write ext_file"); return }
+    fs.write_atomic("ext_dir/inner.txt", "keep-dir") catch { assert_msg(false, "write inner"); return }
+
+    fs.mkdir_all("victim") catch { assert_msg(false, "mkdir victim"); return }
+    assert_eq(unsafe { symlink("../ext_file.txt", root_rel + "/victim/file_link") }, 0)
+    assert_eq(unsafe { symlink("../ext_dir", root_rel + "/victim/dir_link") }, 0)
+
+    // OsFs.remove must still reject symlinks
+    match fs.remove("victim/file_link") {
+        Err(FsErr.PermissionDenied) => {},
+        Err(FsErr.InvalidPath) => {},
+        Ok(_) => assert_msg(false, "OsFs.remove must reject symlink"),
+        Err(_) => assert_msg(false, "unexpected error from OsFs.remove on symlink"),
+    }
+
+    // OsFs.remove_all must unlink symlinks without touching targets
+    fs.remove_all("victim") catch { assert_msg(false, "remove_all with symlinks failed"); return }
+    assert(!fs.exists("victim"))
+    assert(fs.exists("ext_file.txt"))
+    assert(fs.exists("ext_dir/inner.txt"))
+
+    // ScopedTempDir.close() with symlink inside must succeed cleanly
+    let tmp = ScopedTempDir.new(root_rel) catch { assert_msg(false, "ScopedTempDir.new"); return }
+    let tmp_path = tmp.path()
+    assert_eq(unsafe { symlink("../ext_file.txt", tmp_path + "/link") }, 0)
+    tmp.close() catch { assert_msg(false, "ScopedTempDir.close with symlink"); return }
+    match OsFs.open(tmp_path) {
+        Err(FsErr.NotFound) => {},
+        Ok(d) => { d.destroy(); assert_msg(false, "ScopedTempDir was not removed") },
+        Err(_) => assert_msg(false, "unexpected error checking removed ScopedTempDir"),
+    }
+    assert(fs.exists("ext_file.txt"))
+}
+
+@test
+fn finding6_dir_arena_readdir_into_entries_and_walk_dir() -> void {
+    let (fs, root_rel) = make_temp_root() catch {
+        assert_msg(false, "setup temp root")
+        return
+    }
+    defer {
+        fs.destroy()
+        cleanup_temp_root(root_rel)
+    }
+
+    // 1. Empty directory
+    fs.mkdir_all("empty_dir") catch { assert_msg(false, "mkdir empty_dir"); return }
+    let empty_f = File.open(fs, "empty_dir", OpenOptions.read_only()) catch {
+        assert_msg(false, "open empty_dir")
+        return
+    }
+    let empty_rd = empty_f.readdir(10) catch { empty_f.drop(); assert_msg(false, "readdir empty"); return }
+    let empty_entries = empty_rd.into_entries() catch { empty_f.drop(); assert_msg(false, "into_entries empty"); return }
+    assert_eq(empty_entries.len(), 0)
+    empty_entries.drop()
+    empty_f.drop()
+
+    let empty_walk = fs.walk_dir("empty_dir") catch { assert_msg(false, "walk empty"); return }
+    assert_eq(empty_walk.len(), 0)
+    empty_walk.drop()
+
+    // 2. ReadDirBuilder.with_capacity + ReadDir.close() -> into_entries() returns Closed
+    let mut builder = ReadDirBuilder.with_capacity(2, 100) catch {
+        assert_msg(false, "with_capacity")
+        return
+    }
+    assert(builder.try_push(DirEntry { name: "b", kind: FileKind.File }))
+    assert(builder.try_push(DirEntry { name: "a", kind: FileKind.File }))
+    assert(!builder.try_push(DirEntry { name: "c", kind: FileKind.File }))
+    let mut rd = builder.finish()
+    rd.close() catch { assert_msg(false, "close rd"); return }
+    match rd.into_entries() {
+        Err(FsErr.Closed) => {},
+        Ok(move v) => { v.drop(); assert_msg(false, "closed ReadDir returned entries") },
+        Err(_) => assert_msg(false, "wrong error for closed into_entries"),
+    }
+
+    // 3. Partial consumption before into_entries returns only remaining items
+    let mut b2 = ReadDirBuilder.with_capacity(5, 3) catch { assert_msg(false, "b2"); return }
+    assert(b2.try_push(DirEntry { name: "first", kind: FileKind.File }))
+    assert(b2.try_push(DirEntry { name: "second", kind: FileKind.File }))
+    assert(b2.try_push(DirEntry { name: "third", kind: FileKind.File }))
+    let mut rd2 = b2.finish()
+    let first = rd2.next() catch { assert_msg(false, "rd2.next"); return }
+    assert(first.is_some())
+    let rem = rd2.into_entries() catch { assert_msg(false, "rd2.into_entries"); return }
+    assert_eq(rem.len(), 2)
+    assert_eq(rem[0].name, "second")
+    assert_eq(rem[1].name, "third")
+    rem.drop()
+
+    // 4. Deterministic pre-order walk_dir & never follows symlinks
+    fs.mkdir_all("order/z_dir") catch { assert_msg(false, "mkdir z_dir"); return }
+    fs.mkdir_all("order/a_dir") catch { assert_msg(false, "mkdir a_dir"); return }
+    fs.write_atomic("order/z_dir/f1.txt", "1") catch { assert_msg(false, "w f1"); return }
+    fs.write_atomic("order/a_dir/b.txt", "b") catch { assert_msg(false, "w b"); return }
+    fs.write_atomic("order/a_dir/a.txt", "a") catch { assert_msg(false, "w a"); return }
+    fs.write_atomic("order/m.txt", "m") catch { assert_msg(false, "w m"); return }
+    assert_eq(unsafe { symlink("z_dir", root_rel + "/order/b_link") }, 0)
+
+    let walked = fs.walk_dir("order") catch { assert_msg(false, "walk order"); return }
+    defer walked.drop()
+    assert_eq(walked.len(), 7)
+    assert_eq(walked[0].path, "order/a_dir")
+    assert_eq(walked[1].path, "order/a_dir/a.txt")
+    assert_eq(walked[2].path, "order/a_dir/b.txt")
+    assert_eq(walked[3].path, "order/b_link")
+    assert(walked[3].is_symlink())
+    assert_eq(walked[4].path, "order/m.txt")
+    assert_eq(walked[5].path, "order/z_dir")
+    assert_eq(walked[6].path, "order/z_dir/f1.txt")
+
+    // 5. keel_fs_os_read_dir returns sorted newline-separated list (heapsort + arena)
+    let raw_fs = unsafe { keel_fs_os_open(root_rel) }
+    assert(raw_fs != 0)
+    let listed = unsafe { keel_fs_os_read_dir(raw_fs, "order") }
+    unsafe { keel_fs_os_destroy(raw_fs) }
+    assert_eq(listed, "a_dir\nb_link\nm.txt\nz_dir\n")
+
+    // 6. Large directory (> 4,000 entries triggering multiple arena reallocs) + max_entries limit
+    fs.mkdir_all("large") catch { assert_msg(false, "mkdir large"); return }
+    let create_opts = OpenOptions.create_new()
+    for i in 0..4050 {
+        let f = File.open(fs, f"large/entry_{i}.txt", create_opts) catch {
+            assert_msg(false, "create large entry")
+            return
+        }
+        f.drop()
+    }
+    let lf = File.open(fs, "large", OpenOptions.read_only()) catch { assert_msg(false, "open large"); return }
+    defer lf.drop()
+    match lf.readdir(4000) {
+        Err(FsErr.LimitExceeded) => {},
+        Ok(move r) => { r.drop(); assert_msg(false, "large readdir should exceed 4000") },
+        Err(_) => assert_msg(false, "wrong error for large readdir limit"),
+    }
+    let lrd = lf.readdir(5000) catch { assert_msg(false, "readdir 5000"); return }
+    let lentries = lrd.into_entries() catch { assert_msg(false, "into_entries large"); return }
+    assert_eq(lentries.len(), 4050)
+    lentries.drop()
+}
+
+@cfg(target_os: "linux")
+fn check_linux_componentwise_fallback(root: Root, parent: i64, buf: usize, split: usize, expected: i32) -> void {
+    assert_eq(check_parent_fallback(root, parent, buf, split), expected)
+}
+
+@cfg(target_os: "macos")
+fn check_linux_componentwise_fallback(_root: Root, _parent: i64, _buf: usize, _split: usize, _expected: i32) -> void {}
+
+@cfg(target_os: "windows")
+fn check_linux_componentwise_fallback(_root: Root, _parent: i64, _buf: usize, _split: usize, _expected: i32) -> void {}
+
+@test
+fn finding2_check_parent_and_linux_fallback_confinement() -> void {
+    let base = OsFs.open(".") catch { assert_msg(false, "open ."); return }
+    let tmp = base.temp_dir() catch { base.destroy(); assert_msg(false, "temp_dir"); return }
+    defer {
+        base.remove_all(tmp) catch {}
+        base.destroy()
+    }
+    base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "mkdir root/a/b"); return }
+    base.mkdir_all(tmp + "/outside") catch { assert_msg(false, "mkdir outside"); return }
+
+    let root_path = tmp + "/root"
+    let root_fd = unsafe { keel_pal_fs_open_root(builtin.addr(root_path.as_bytes().as_ptr())) }
+    assert(root_fd >= 0)
+    defer close_fd(root_fd)
+    let root_info = info(root_fd, 0)
+    let root = Root { handle: root_fd, canonical: 0, device: root_info.device }
+
+    let a_name = "a"
+    let b_name = "b"
+    let fd_a = unsafe { keel_pal_fs_open_child(root_fd, builtin.addr(a_name.as_bytes().as_ptr()), DIRECTORY) }
+    assert(fd_a >= 0)
+    defer close_fd(fd_a)
+    let fd_b = unsafe { keel_pal_fs_open_child(fd_a, builtin.addr(b_name.as_bytes().as_ptr()), DIRECTORY) }
+    assert(fd_b >= 0)
+    defer close_fd(fd_b)
+
+    let orig = "a/b/leaf"
+    let buf = unsafe { malloc(9) }
+    assert(buf != 0)
+    defer unsafe { free(buf) }
+    unsafe { let _ = memcpy(buf, builtin.addr(orig.as_bytes().as_ptr()), 8) }
+    store[u8](buf + 8, 0)
+    let leaf = buf + 4
+    let split = leaf - 1
+
+    // 1. Normal path returns OK and preserves relative buffer bytes verbatim
+    assert_eq(check_parent(root, fd_b, buf, leaf), OK)
+    check_linux_componentwise_fallback(root, fd_b, buf, split, OK)
+    for i in 0..8 {
+        assert_eq(load[u8](buf + builtin.lossy_to[usize](i)), orig.as_bytes()[i])
+    }
+    assert_eq(load[u8](buf + 8), 0 as u8)
+
+    // 2. Rename parent dir out of root -> DENIED on both openat2 and componentwise fallback
+    base.rename(tmp + "/root/a/b", tmp + "/outside/escaped") catch { assert_msg(false, "rename out"); return }
+    assert_eq(check_parent(root, fd_b, buf, leaf), DENIED)
+    check_linux_componentwise_fallback(root, fd_b, buf, split, DENIED)
+    for i in 0..8 {
+        assert_eq(load[u8](buf + builtin.lossy_to[usize](i)), orig.as_bytes()[i])
+    }
+    assert_eq(load[u8](buf + 8), 0 as u8)
+
+    // 3. Recreate root/a/b with a new inode -> still DENIED (inode drift caught)
+    base.mkdir_all(tmp + "/root/a/b") catch { assert_msg(false, "recreate root/a/b"); return }
+    assert_eq(check_parent(root, fd_b, buf, leaf), DENIED)
+    check_linux_componentwise_fallback(root, fd_b, buf, split, DENIED)
+    for i in 0..8 {
+        assert_eq(load[u8](buf + builtin.lossy_to[usize](i)), orig.as_bytes()[i])
+    }
+    assert_eq(load[u8](buf + 8), 0 as u8)
+}

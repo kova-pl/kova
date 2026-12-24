@@ -1811,6 +1811,26 @@ static void test_osfs_windows_delete_type(void) {
     CHECK(path_exists(child.text));
     CHECK(keel_pal_fs_unlink(-1, root, "replacement", true) == KEEL_IO_OK);
     CHECK(!path_exists(child.text));
+    // Verify Windows keel_pal_fs_unlink unlinks file/directory symlinks when opened < 0
+    // without touching targets, while remove_all succeeds on directories containing symlinks.
+    const test_path_t ext_file = join_path(fixture.root.text, "ext_target.txt");
+    const test_path_t ext_dir = join_path(fixture.root.text, "ext_dir");
+    const test_path_t file_link = join_path(fixture.root.text, "file_link");
+    const test_path_t dir_link = join_path(fixture.root.text, "dir_link");
+    write_test_file(ext_file.text, "keep");
+    CHECK(create_directory(ext_dir.text));
+    if (CreateSymbolicLinkA(file_link.text, ext_file.text, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        CHECK(keel_pal_fs_unlink(-1, root, "file_link", true) == KEEL_IO_INVALID_PATH);
+        CHECK(keel_pal_fs_unlink(-1, root, "file_link", false) == KEEL_IO_OK);
+        CHECK(!path_exists(file_link.text));
+        CHECK(path_exists(ext_file.text));
+    }
+    if (CreateSymbolicLinkA(dir_link.text, ext_dir.text,
+                            SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        CHECK(keel_pal_fs_unlink(-1, root, "dir_link", false) == KEEL_IO_OK);
+        CHECK(!path_exists(dir_link.text));
+        CHECK(path_exists(ext_dir.text));
+    }
     CHECK(keel_pal_fs_close(root) == KEEL_IO_OK);
     fs_fixture_destroy(&fixture);
 }

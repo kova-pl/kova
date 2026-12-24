@@ -50,8 +50,13 @@ extern "C" fn keel_fs_os_destroy(fs: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_last_err() -> i64
 @cfg(target_family: "native")
-extern "C" fn keel_osfs_read_at_bytes(fs: i64, path: String, path_len: usize, offset: u64,
-    data: *mut u8, len: usize, count: *mut usize) -> i32
+extern "C" fn keel_osfs_open_read_info(fs: i64, path: String, path_len: usize, max_bytes: i64,
+    size_out: *mut u64) -> i64
+@cfg(target_family: "native")
+extern "C" fn keel_osfs_read_fd(fd: i64, offset: i64, data: usize, size: usize) -> i64
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn keel_osfs_close_fd(fd: i64) -> void
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_stream_open(fs: i64, path: String, path_len: i64, mode: i64) -> i64
@@ -146,23 +151,6 @@ fn str_less_than(a: String, b: String) -> bool {
         i += 1
     }
     return ab.len() < bb.len()
-}
-
-fn sort_dir_entries(mut entries: Vec[DirEntry]) -> void {
-    let n = entries.len()
-    let mut gap = n / 2
-    while gap > 0 {
-        let mut i = gap
-        while i < n {
-            let mut j = i
-            while j >= gap && str_less_than(entries[j].name, entries[j - gap].name) {
-                let _ = entries.swap(j, j - gap)
-                j -= gap
-            }
-            i += 1
-        }
-        gap = gap / 2
-    }
 }
 
 fn normalize_walk_prefix(path: String) -> String {
@@ -283,44 +271,77 @@ impl OsFs {
         io_manifest_record_fs_read(path_join(self.root, rel_path))
         let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
         let path_len = builtin.lossy_to[usize](rel_path.len())
-        let count_buffer = Bytes.try_with_capacity(builtin.size_of[usize]()) catch { return Err(FsErr.Other) }
-        defer count_buffer.drop()
-        let count = unsafe { builtin.ptr_cast[*mut usize](keel_bytes_data(count_buffer.runtime_handle())) }
-        let limit = max.saturating_add(1)
-        let mut capacity = if limit < 4096 { limit } else { 4096 }
-        while true {
-            let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
-            let handle = buffer.runtime_handle()
-            let status = unsafe {
-                keel_osfs_read_at_bytes(
-                    self.handle.raw(),
-                    rel_path,
-                    path_len,
-                    0,
-                    keel_bytes_data(handle),
-                    builtin.lossy_to[usize](capacity),
-                    count,
-                )
-            }
-            if status != 0 {
-                buffer.drop()
-                return Err(fs_error(builtin.to[i64](status)))
-            }
-            let size = builtin.lossy_to[i64](unsafe { *count })
-            if size > max {
-                buffer.drop()
-                return Err(FsErr.LimitExceeded)
-            }
-            if size < capacity || capacity == limit {
-                buffer.set_len(size)
-                return Ok(buffer)
-            }
-            // Retry from offset zero so replacement between calls cannot
-            // splice together bytes read from different files.
-            buffer.drop()
-            capacity = if capacity <= limit / 2 { capacity * 2 } else { limit }
+        let size_slot: []mut u64 = [0]
+        let fd = unsafe {
+            keel_osfs_open_read_info(
+                self.handle.raw(),
+                rel_path,
+                path_len,
+                max,
+                ptr.from_addr[*mut u64](builtin.addr(size_slot.as_ptr())),
+            )
         }
-        return Err(FsErr.Other)
+        if fd < 0 { return Err(fs_error(-fd)) }
+        defer { unsafe { keel_osfs_close_fd(fd) } }
+        let file_size = size_slot[0]
+        let limit = max.saturating_add(1)
+        let limit_u64 = builtin.lossy_to[u64](limit)
+        let probe: i64 = if file_size > 0 {
+            let want = file_size + 1
+            if want < limit_u64 { builtin.lossy_to[i64](want) } else { limit }
+        } else {
+            if limit < 4096 { limit } else { 4096 }
+        }
+        let mut buffer = Bytes.try_with_capacity(probe) catch { return Err(FsErr.Other) }
+        let mut total: i64 = 0
+        let mut target_cap: i64 = probe
+        while true {
+            if total >= limit {
+                if total > max {
+                    buffer.drop()
+                    return Err(FsErr.LimitExceeded)
+                }
+                let extra_buf: []mut u8 = [0]
+                let extra_n = unsafe {
+                    keel_osfs_read_fd(fd, total, builtin.addr(extra_buf.as_ptr()), 1)
+                }
+                if extra_n < 0 {
+                    buffer.drop()
+                    return Err(fs_error(-extra_n))
+                }
+                if extra_n > 0 {
+                    buffer.drop()
+                    return Err(FsErr.LimitExceeded)
+                }
+                break
+            }
+            if total >= buffer.capacity() {
+                buffer.set_len(total)
+                let next_cap = if target_cap <= limit / 2 { target_cap * 2 } else { limit }
+                target_cap = if next_cap > total { next_cap } else { limit }
+                buffer.try_reserve_total(builtin.lossy_to[usize](target_cap)) catch {
+                    buffer.drop()
+                    return Err(FsErr.Other)
+                }
+            }
+            let cap = buffer.capacity()
+            let bound = if cap < limit { cap } else { limit }
+            let room = builtin.lossy_to[usize](bound - total)
+            let base = builtin.addr(buffer.as_mut_ptr())
+            let n = unsafe { keel_osfs_read_fd(fd, total, base + builtin.lossy_to[usize](total), room) }
+            if n < 0 {
+                buffer.drop()
+                return Err(fs_error(-n))
+            }
+            if n == 0 { break }
+            total += n
+        }
+        if total > max {
+            buffer.drop()
+            return Err(FsErr.LimitExceeded)
+        }
+        buffer.set_len(total)
+        return Ok(buffer)
     }
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
@@ -387,23 +408,14 @@ impl OsFs {
 
     fn walk_dir_into(self, dir_path: String, prefix: String, mut out: Vec[WalkEntry]) -> Result[void, FsErr] {
         let dir = File.open(self, dir_path, OpenOptions.read_only())?
-        let mut reader = dir.readdir(1048576) catch err {
+        let reader = dir.readdir(1048576) catch err {
             dir.drop()
             return Err(err)
         }
         dir.drop()
-        let mut entries = Vec[DirEntry].new()
+        let mut entries = reader.into_entries()?
         defer entries.drop()
-        while true {
-            let next_item = reader.next() catch err {
-                reader.drop()
-                return Err(err)
-            }
-            let Some(entry) = next_item else { break }
-            entries.push(entry)
-        }
-        reader.drop()
-        sort_dir_entries(mut entries)
+        entries.sort_by(|a: DirEntry, b: DirEntry| -> bool { str_less_than(a.name, b.name) })
         let mut index = 0
         while index < entries.len() {
             let entry = entries[index]
@@ -608,8 +620,8 @@ impl File {
         let snapshot = unsafe { keel_fs_stream_readdir(self.handle.raw(), max_entries) }
         if snapshot < 0 { return Err(fs_error(-snapshot)) }
         defer { unsafe { keel_fs_stream_dir_destroy(snapshot) } }
-        let mut builder = ReadDirBuilder.create(max_entries) catch { return Err(FsErr.Other) }
         let count = unsafe { keel_fs_stream_dir_count(snapshot) }
+        let mut builder = ReadDirBuilder.with_capacity(max_entries, count) catch { return Err(FsErr.Other) }
         for index in 0..count {
             let name = unsafe { keel_fs_stream_dir_name(snapshot, index) }
             if name.len() == 0 {
