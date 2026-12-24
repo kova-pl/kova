@@ -7,6 +7,11 @@
 package kova_stage1
 
 import runtime_abi
+import stage1.abi_flags.{
+    cbpir_simd_builtin, CBPIR_SIMD_SPLAT, CBPIR_SIMD_LOAD, CBPIR_SIMD_STORE,
+    CBPIR_SIMD_FMA, CBPIR_SIMD_AND, CBPIR_SIMD_SHL, CBPIR_SIMD_ROTL,
+    CBPIR_SIMD_REDUCE_SUM, CBPIR_SIMD_SHUFFLE, CBPIR_SIMD_MOVEMASK,
+}
 import kinds
 import kova_syntax_arena
 import kova_hir_pool
@@ -15,7 +20,6 @@ import kova_hir_resolve_exports
 import kova_hir_check_closures
 import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_len, byte_slice, starts_with}
 
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
@@ -293,15 +297,59 @@ fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpan, s
     }
 }
 
-fn hir_normalize_simd_builtin(name: String) -> String {
-    if starts_with(name, "builtin.simd_") { return "builtin." + byte_slice(name, 13, byte_len(name)) }
-    return name
+fn hir_parse_simd_builtin(hir: TypedHir, name: String, span: AstSpan, argc: i64) -> (u16, TypeId, TypeId) {
+    let (op, shape) = cbpir_simd_builtin(name)
+    if op == 0 { return (0, HIR_NONE, HIR_NONE) }
+    let vec = hir.pool.lookup_primitive(shape)
+    if vec == HIR_NONE || hir.pool.type_row(vec).kind != HIR_TY_ARRAY { return (0, HIR_NONE, HIR_NONE) }
+    let row = hir.pool.type_row(vec)
+    let fp = hir.pool.is_float(row.first)
+    if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) || (!fp && op == CBPIR_SIMD_FMA) {
+        hir.diags.error("E0202", span, "invalid SIMD operation for lane type")
+    }
+    let arity: i64 = if op == CBPIR_SIMD_STORE || op == CBPIR_SIMD_FMA { 3 }
+        else if op == CBPIR_SIMD_SPLAT || op == CBPIR_SIMD_REDUCE_SUM || op == CBPIR_SIMD_MOVEMASK { 1 }
+        else { 2 }
+    if argc != arity { hir.diags.error("E0202", span, "wrong number of SIMD operands") }
+    let result = if op == CBPIR_SIMD_STORE { HIR_TID_VOID }
+        else if op == CBPIR_SIMD_REDUCE_SUM { row.first }
+        else if op >= CBPIR_SIMD_MOVEMASK { if row.second > 8 { HIR_TID_U16 } else { HIR_TID_U8 } }
+        else { vec }
+    return (op, vec, result)
+}
+
+fn hir_simd_argument(hir: TypedHir, op: u16, vec: TypeId, index: i64) -> TypeId {
+    let row = hir.pool.type_row(vec)
+    if op == CBPIR_SIMD_SPLAT { return row.first }
+    if op == CBPIR_SIMD_LOAD || op == CBPIR_SIMD_STORE {
+        if index == 0 { return hir.pool.intern_slice(row.first, op == CBPIR_SIMD_STORE) }
+        if index == 1 { return HIR_TID_I64 }
+    }
+    if index == 1 && op == CBPIR_SIMD_SHUFFLE { return hir.pool.intern_array(HIR_TID_U32, row.second) }
+    if index == 1 && op >= CBPIR_SIMD_SHL && op <= CBPIR_SIMD_ROTL { return HIR_TID_U32 }
+    return vec
+}
+
+// LLVM shufflevector requires a constant permutation, including repeated lanes.
+fn hir_check_simd_shuffle(hir: TypedHir, mask: HirExpr) -> void {
+    if mask.kind != HIR_EXPR_ARRAY_LIT || (mask.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        hir.diags.error("E0202", mask.span, "SIMD shuffle requires an explicit array of lane indices")
+        return
+    }
+    for i in 0..hir_i64(mask.data1) {
+        let lane = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(mask.data0) + i)))
+        if lane.kind == HIR_EXPR_INT {
+            if let Some(index) = hir_parse_int_literal(hir.pool.sym_text(lane.data0)) {
+                if index >= 0 && index < hir_i64(mask.data1) { continue }
+            }
+        }
+        hir.diags.error("E0202", lane.span, "SIMD shuffle index must be an integer literal within the vector")
+    }
 }
 
 fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
-                      raw_bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
-    let bname = hir_normalize_simd_builtin(raw_bname)
+                      bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
     let is_io_or_ctrl = str_eq(bname, "println") || str_eq(bname, "print") || str_eq(bname, "print_str") ||
         str_eq(bname, "print_i64") || str_eq(bname, "print_bool") || str_eq(bname, "print_f64") ||
         str_eq(bname, "eprintln") || str_eq(bname, "trap") || str_eq(bname, "assert") ||
@@ -325,21 +373,10 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "builtin.ptr_add") || str_eq(bname, "builtin.ptr_offset") ||
         str_eq(bname, "builtin.stack_addr") || str_eq(bname, "builtin.rotl") ||
         str_eq(bname, "builtin.rotr") || str_eq(bname, "builtin.ctz_u8") ||
-        str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32")
-    let is_simd = str_eq(bname, "builtin.splat_u8x16") || str_eq(bname, "builtin.splat_u16x8") ||
-        str_eq(bname, "builtin.splat_u32x4") || str_eq(bname, "builtin.splat_u16x16") ||
-        str_eq(bname, "builtin.splat_u32x8") || str_eq(bname, "builtin.simd_splat_u8x16") ||
-        str_eq(bname, "builtin.simd_splat_u16x8") || str_eq(bname, "builtin.simd_splat_u32x4") ||
-        str_eq(bname, "builtin.simd_splat_u16x16") || str_eq(bname, "builtin.simd_splat_u32x8") ||
-        str_eq(bname, "builtin.load_u8x16") || str_eq(bname, "builtin.load_u16x8") ||
-        str_eq(bname, "builtin.load_u32x4") || str_eq(bname, "builtin.load_u16x16") ||
-        str_eq(bname, "builtin.load_u32x8") || str_eq(bname, "builtin.eq_u8x16") ||
-        str_eq(bname, "builtin.lt_u8x16") || str_eq(bname, "builtin.or_u8x16") ||
-        str_eq(bname, "builtin.and_u8x16") || str_eq(bname, "builtin.bitmask_u8x16") ||
-        str_eq(bname, "builtin.eq_mask_u16x8") || str_eq(bname, "builtin.lt_mask_u16x8") ||
-        str_eq(bname, "builtin.eq_mask_u32x4") || str_eq(bname, "builtin.lt_mask_u32x4") ||
-        str_eq(bname, "builtin.eq_mask_u16x16") || str_eq(bname, "builtin.lt_mask_u16x16") ||
-        str_eq(bname, "builtin.eq_mask_u32x8") || str_eq(bname, "builtin.lt_mask_u32x8")
+        str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32") ||
+        str_eq(bname, "builtin.uninit")
+    let (simd_op, simd_vec, simd_result) = hir_parse_simd_builtin(hir, bname, node.span, a_len)
+    let is_simd = simd_op != 0
     let is_ptr_ns = str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null") || str_eq(bname, "ptr.null_mut")
     let is_atomic = str_eq(bname, "atomic_load_u64") || str_eq(bname, "atomic_store_u64") ||
         str_eq(bname, "atomic_fetch_add_u64") || str_eq(bname, "atomic_fetch_sub_u64") ||
@@ -416,7 +453,20 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
                 aexp = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
             }
         }
+        else if is_simd { aexp = hir_simd_argument(hir, simd_op, simd_vec, ai) }
         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, aexp)
+        if is_simd {
+            let actual = hir.exprs.index_get(hir_i64(ae)).type_id
+            let shift = ai == 1 && simd_op >= CBPIR_SIMD_SHL && simd_op <= CBPIR_SIMD_ROTL
+            let read_mut = ai == 0 && simd_op == CBPIR_SIMD_LOAD && actual == hir.pool.intern_slice(hir.pool.type_row(simd_vec).first, true)
+            let offset = ai == 1 && (simd_op == CBPIR_SIMD_LOAD || simd_op == CBPIR_SIMD_STORE) &&
+                (actual == HIR_TID_I32 || actual == HIR_TID_U64)
+            if actual != aexp && !offset && !read_mut && !(shift && (actual == simd_vec || hir.pool.is_int(actual))) {
+                hir.diags.error("E0202", arena.node(arg_ast).span, "invalid SIMD operand type for " + bname)
+            } else if simd_op == CBPIR_SIMD_SHUFFLE && ai == 1 {
+                hir_check_simd_shuffle(hir, hir.exprs.index_get(hir_i64(ae)))
+            }
+        }
         cur_st = next_st
         if same_type_arith && ai == 1 && args_out.len() > 0 {
             let first_ty = hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id
@@ -462,6 +512,9 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     if is_typed_alloc && (targs.len() != 1 || a_len != 1) {
         hir.diags.error("E0202", node.span, "typed allocation requires one element type and one count")
     }
+    if str_eq(bname, "builtin.uninit") && (targs.len() != 1 || a_len != 0) {
+        hir.diags.error("E0202", node.span, "builtin.uninit requires one type argument and zero value arguments")
+    }
     if is_size || is_typed_alloc {
         ret_ty = HIR_TID_I64
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
@@ -486,20 +539,7 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     } else if str_eq(bname, "builtin.ctz_u8") || str_eq(bname, "builtin.ctz_u16") || str_eq(bname, "builtin.ctz_u32") {
         ret_ty = HIR_TID_U32
     } else if is_simd {
-        if str_eq(bname, "builtin.splat_u8x16") || str_eq(bname, "builtin.simd_splat_u8x16") { ret_ty = hir.pool.lookup_primitive("u8x16") }
-        else if str_eq(bname, "builtin.splat_u16x8") || str_eq(bname, "builtin.simd_splat_u16x8") { ret_ty = hir.pool.lookup_primitive("u16x8") }
-        else if str_eq(bname, "builtin.splat_u32x4") || str_eq(bname, "builtin.simd_splat_u32x4") { ret_ty = hir.pool.lookup_primitive("u32x4") }
-        else if str_eq(bname, "builtin.splat_u16x16") || str_eq(bname, "builtin.simd_splat_u16x16") { ret_ty = hir.pool.lookup_primitive("u16x16") }
-        else if str_eq(bname, "builtin.bitmask_u8x16") || str_eq(bname, "builtin.eq_mask_u16x8") ||
-                str_eq(bname, "builtin.lt_mask_u16x8") || str_eq(bname, "builtin.eq_mask_u32x4") ||
-                str_eq(bname, "builtin.lt_mask_u32x4") || str_eq(bname, "builtin.eq_mask_u16x16") ||
-                str_eq(bname, "builtin.lt_mask_u16x16") || str_eq(bname, "builtin.eq_mask_u32x8") ||
-                str_eq(bname, "builtin.lt_mask_u32x8") { ret_ty = if str_eq(bname, "builtin.bitmask_u8x16") || str_eq(bname, "builtin.eq_mask_u16x16") || str_eq(bname, "builtin.lt_mask_u16x16") { HIR_TID_U16 } else { HIR_TID_U8 } }
-        else if str_eq(bname, "builtin.load_u8x16") || str_eq(bname, "builtin.eq_u8x16") || str_eq(bname, "builtin.lt_u8x16") || str_eq(bname, "builtin.or_u8x16") || str_eq(bname, "builtin.and_u8x16") { ret_ty = hir.pool.lookup_primitive("u8x16") }
-        else if str_eq(bname, "builtin.load_u16x8") { ret_ty = hir.pool.lookup_primitive("u16x8") }
-        else if str_eq(bname, "builtin.load_u32x4") { ret_ty = hir.pool.lookup_primitive("u32x4") }
-        else if str_eq(bname, "builtin.load_u16x16") { ret_ty = hir.pool.lookup_primitive("u16x16") }
-        else { ret_ty = hir.pool.lookup_primitive("u32x8") }
+        ret_ty = simd_result
     } else if str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") {
         ret_ty = hir.pool.intern_opt(targ0)
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
@@ -1074,6 +1114,50 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_bname = "$prim.slice_as_mut_ptr"
                 prim_ret = hir.pool.intern_ptr(rrow.first, true)
             }
+        } else if rrow.kind == HIR_TY_MAYBE_UNINIT {
+            if str_eq(mname, "as_mut_ptr") {
+                if !maybe_uninit_receiver_is_mutable(hir, recv_e) {
+                    hir.diags.error("E0203", node.span, "cannot mutate immutable or temporary MaybeUninit")
+                }
+                if a_len != 0 {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.as_mut_ptr expects 0 arguments, got " + hir_fmt_i64(a_len))
+                    let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                    return (eid, cur_st)
+                }
+                prim_bname = "$prim.maybe_uninit_as_mut_ptr"
+                prim_ret = hir.pool.intern_ptr(rrow.first, true)
+            } else if str_eq(mname, "as_ptr") {
+                if a_len != 0 {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.as_ptr expects 0 arguments, got " + hir_fmt_i64(a_len))
+                    let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                    return (eid, cur_st)
+                }
+                prim_bname = "$prim.maybe_uninit_as_ptr"
+                prim_ret = hir.pool.intern_ptr(rrow.first, false)
+            } else if str_eq(mname, "write") {
+                if !maybe_uninit_receiver_is_mutable(hir, recv_e) {
+                    hir.diags.error("E0203", node.span, "cannot mutate immutable or temporary MaybeUninit")
+                }
+                if a_len != 1 {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.write expects 1 argument, got " + hir_fmt_i64(a_len))
+                    let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                    return (eid, cur_st)
+                }
+                prim_bname = "$prim.maybe_uninit_write"
+                prim_ret = hir.pool.intern_ptr(rrow.first, true)
+                prim_arg_exp = rrow.first
+            } else if str_eq(mname, "assume_init") {
+                if cur_st.unsafe_mem_level != cur_st.closure_level {
+                    hir.diags.error("E0224", node.span, "MaybeUninit.assume_init requires unsafe")
+                }
+                if a_len != 0 {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.assume_init expects 0 arguments, got " + hir_fmt_i64(a_len))
+                    let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
+                    return (eid, cur_st)
+                }
+                prim_bname = "$prim.maybe_uninit_assume_init"
+                prim_ret = rrow.first
+            }
         } else if rrow.kind == HIR_TY_ARRAY {
             if str_eq(mname, "len") && a_len == 0 {
                 prim_bname = "$prim.len"
@@ -1125,6 +1209,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             ai += 1
         }
         if !str_eq(prim_bname, "") {
+            if str_eq(prim_bname, "$prim.maybe_uninit_write") && args_out.len() >= 2 {
+                let val_ty = hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id
+                if !hir.pool.types_compatible(rrow.first, val_ty) {
+                    hir.diags.error("E0202", node.span, "MaybeUninit.write argument type mismatch")
+                }
+            }
             let as_ = hir.push_extra_vec(args_out)
             let bsym = hir.pool.intern_sym(prim_bname)
             let pflags = HIR_EFLAG_BUILTIN | (if str_eq(prim_bname, "$prim.str_as_bytes") { HIR_EFLAG_BORROW_LOAN } else { 0 })
@@ -1467,6 +1557,57 @@ fn receiver_expr_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
         return receiver_expr_is_mutable(hir, inner_id)
     }
     return true
+}
+
+fn maybe_uninit_receiver_is_mutable(hir: TypedHir, eid: ExprId) -> bool {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
+    let ex = hir.exprs.index_get(hir_i64(eid))
+    if ex.kind == HIR_EXPR_ERROR { return true }
+    let trow = hir.pool.type_row(ex.type_id)
+    if trow.kind == HIR_TY_PTR_MUT { return true }
+    if trow.kind == HIR_TY_REF {
+        return trow.tag_bits == HIR_REF_MUT || trow.tag_bits == HIR_REF_SCOPED_MUT
+    }
+    if trow.kind == HIR_TY_PTR { return false }
+    if ex.kind == HIR_EXPR_LOCAL {
+        if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.locals.len() { return true }
+        return hir.locals.index_get(hir_i64(ex.data0)).is_mut
+    }
+    if ex.kind == HIR_EXPR_GLOBAL {
+        if ex.data0 == HIR_NONE || hir_i64(ex.data0) >= hir.globals.len() { return true }
+        return !hir.globals.index_get(hir_i64(ex.data0)).is_const
+    }
+    if ex.kind == HIR_EXPR_FIELD {
+        return maybe_uninit_receiver_is_mutable(hir, ex.data0)
+    }
+    if ex.kind == HIR_EXPR_INDEX {
+        if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return trow.kind == HIR_TY_SLICE_MUT
+        }
+        let base_id = ex.data0
+        if base_id != HIR_NONE && hir_i64(base_id) < hir.exprs.len() {
+            let base_row = hir.pool.type_row(hir.exprs.index_get(hir_i64(base_id)).type_id)
+            if base_row.kind == HIR_TY_SLICE_MUT || base_row.kind == HIR_TY_PTR_MUT {
+                return true
+            }
+            if base_row.kind == HIR_TY_SLICE || base_row.kind == HIR_TY_PTR {
+                return false
+            }
+        }
+        return maybe_uninit_receiver_is_mutable(hir, base_id)
+    }
+    if ex.kind == HIR_EXPR_UNARY && hir_i64(ex.data0) == TOK_STAR {
+        let inner_id = ex.data1
+        if inner_id == HIR_NONE || hir_i64(inner_id) >= hir.exprs.len() { return true }
+        let inner_row = hir.pool.type_row(hir.exprs.index_get(hir_i64(inner_id)).type_id)
+        if inner_row.kind == HIR_TY_PTR_MUT { return true }
+        if inner_row.kind == HIR_TY_REF {
+            return inner_row.tag_bits == HIR_REF_MUT || inner_row.tag_bits == HIR_REF_SCOPED_MUT
+        }
+        if inner_row.kind == HIR_TY_PTR { return false }
+        return maybe_uninit_receiver_is_mutable(hir, inner_id)
+    }
+    return false
 }
 
 fn hir_type_has_error(hir: TypedHir, tid: TypeId) -> bool {

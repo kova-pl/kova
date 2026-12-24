@@ -1,6 +1,7 @@
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
+#include <string_view>
 #include <lld/Common/Driver.h>
 #include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringMap.h>
@@ -56,6 +57,7 @@
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -126,6 +128,7 @@ struct keel_llvm_bridge_cgu {
     std::string triple;
     std::string data_layout;
     std::string split_dwarf_name;
+    std::string cpu_profile;
     std::string llvm_error;
     // Reverse member order releases the module, context, then target machine.
     std::unique_ptr<llvm::TargetMachine> machine;
@@ -297,6 +300,13 @@ Status verify_loaded_module(keel_llvm_bridge_cgu& cgu, llvm::Module& module, Err
     if (module.getDataLayout() != cgu.machine->createDataLayout())
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
     module.setTargetTriple(triple);
+    for (auto& fn : module) {
+        if (fn.isDeclaration()) continue;
+        if (!fn.hasFnAttribute("target-cpu"))
+            fn.addFnAttr("target-cpu", cgu.machine->getTargetCPU());
+        if (!fn.hasFnAttribute("target-features"))
+            fn.addFnAttr("target-features", cgu.machine->getTargetFeatureString());
+    }
     std::string message;
     llvm::raw_string_ostream diagnostics(message);
     if (llvm::verifyModule(module, &diagnostics))
@@ -314,6 +324,17 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
+#if defined(LLVM_BUILD_LLVM_DYLIB) && !defined(_WIN32)
+#if defined(__aarch64__)
+        constexpr std::string_view other_arch = "X86";
+#else
+        constexpr std::string_view other_arch = "AArch64";
+#endif
+#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) == other_arch) { \
+            LLVMInitialize##Name##TargetInfo(); LLVMInitialize##Name##Target(); \
+            LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
+#include <llvm/Config/Targets.def>
+#endif
 #ifdef KEEL_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
@@ -324,6 +345,22 @@ void initialize_targets() {
         return true;
     }();
     (void)initialized;
+}
+
+const std::string& host_cpu_features() {
+    static const auto features = [] {
+        std::vector<std::string> flags;
+        for (const auto& feature : llvm::sys::getHostCPUFeatures())
+            flags.push_back((feature.getValue() ? "+" : "-") + feature.getKey().str());
+        std::sort(flags.begin(), flags.end());
+        std::string result;
+        for (const auto& flag : flags) {
+            if (!result.empty()) result += ',';
+            result += flag;
+        }
+        return result;
+    }();
+    return features;
 }
 
 llvm::Triple host_triple() {
@@ -532,8 +569,8 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
         return status;
     const auto level = std::to_string(static_cast<unsigned>(cgu.machine->getOptLevel()));
     const char* pic = cgu.machine->getRelocationModel() == llvm::Reloc::PIC_ ? "1" : "0";
-    return run_worker(files, "emit-v1", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
-                       cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : ""},
+    return run_worker(files, "emit-v2", {bitcode.c_str(), cgu.triple.c_str(), level.c_str(), pic,
+                       cgu.split_dwarf_name.c_str(), path, dwo_path ? dwo_path : "", cgu.cpu_profile.c_str()},
                       KEEL_LLVM_BRIDGE_EMIT_FAILED, error);
 }
 
@@ -867,6 +904,9 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         llvm::Triple triple;
         if (const auto status = resolve_target(options->target, triple, error); status != KEEL_LLVM_BRIDGE_OK)
             return status;
+        // Keep the legacy native-only entry point's target contract.
+        if (!target_cpu && !triple.isWasm() && triple.getArch() != host_triple().getArch())
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "foreign architecture requires a CPU profile");
         if (options->split_dwarf_name && !triple.isOSBinFormatELF() &&
             !triple.isOSBinFormatCOFF() && !triple.isOSBinFormatWasm())
             return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "split DWARF requires an ELF, COFF or Wasm target");
@@ -889,20 +929,22 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         }
         const bool apple_arm = triple.isAArch64() && triple.isMacOSX();
         std::string features = wasm ? "+bulk-memory,+sign-ext,+nontrapping-fptoint" : "", cpu;
-        if (!nonempty(target_cpu)) cpu = apple_arm ? "apple-m1" : "generic";
-        else if (std::string(target_cpu) == "generic") cpu = "generic";
-        else if (!wasm && std::string(target_cpu) == "native") {
+        cpu = nonempty(target_cpu) ? target_cpu : (apple_arm ? "apple-m1" : "generic");
+        cgu->cpu_profile = cpu;
+        if (cpu == "default-release")
+            cpu = triple.getArch() == llvm::Triple::x86_64 ? "x86-64-v2" :
+                  triple.isAArch64() ? (triple.isOSDarwin() ? "apple-m1" : "armv8.2-a") : "generic";
+        // Armv8.2-A is an LLVM architecture feature, not a processor name.
+        if (triple.isAArch64() && cpu == "armv8.2-a") {
+            cpu = "generic";
+            features = "+v8.2a";
+        }
+        if (cpu == "native" && (wasm || triple.getArch() != host_triple().getArch()))
+            cpu = "generic";
+        if (cpu == "native") {
             cpu = llvm::sys::getHostCPUName().str();
-            const auto host_features = llvm::sys::getHostCPUFeatures();
-            if (!features.empty()) features += ',';
-            bool first_feature = true;
-            for (const auto& feature : host_features) {
-                if (!first_feature) features += ',';
-                first_feature = false;
-                features += feature.getValue() ? "+" : "-";
-                features += feature.getKey().str();
-            }
-        } else cpu = target_cpu;
+            features = host_cpu_features();
+        }
         cgu->machine.reset(target->createTargetMachine(
             triple, cpu, features, machine_options,
             options->position_independent ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
@@ -917,6 +959,12 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
         cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
         *out_cgu = cgu.release();
         return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_host_cpu_profile(char* buf, size_t cap) {
+    return call_bridge(nullptr, [&] {
+        return copy_output(llvm::sys::getHostCPUName().str() + ":" + host_cpu_features(), buf, cap, nullptr);
     });
 }
 
@@ -1140,12 +1188,9 @@ Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, con
         auto module = std::move(*parsed);
         if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
-        module->setTargetTriple(cgu->machine->getTargetTriple());
         module->setDataLayout(cgu->machine->createDataLayout());
-        std::string message;
-        llvm::raw_string_ostream diagnostics(message);
-        if (llvm::verifyModule(*module, &diagnostics))
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        if (auto status = verify_loaded_module(*cgu, *module, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
         cgu->module = std::move(module);
         cgu->state = State::Loaded;
         return KEEL_LLVM_BRIDGE_OK;
@@ -2112,7 +2157,7 @@ auto native_link() {
 Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     unsigned level;
     unsigned pic;
-    if (args.size() != 7 || llvm::StringRef(args[2]).getAsInteger(10, level) ||
+    if ((args.size() != 7 && args.size() != 8) || llvm::StringRef(args[2]).getAsInteger(10, level) ||
         llvm::StringRef(args[3]).getAsInteger(10, pic))
         return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "invalid LLVM worker emission request");
     const llvm::Triple triple(args[1]);
@@ -2121,7 +2166,7 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
         kind = triple.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32;
     const keel_llvm_bridge_cgu_options options{{kind, args[1]}, level, pic, *args[4] ? args[4] : nullptr};
     keel_llvm_bridge_cgu* handle = nullptr;
-    const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
+    const auto status = keel_llvm_bridge_cgu_create_with_cpu(&options, args.size() == 8 ? args[7] : nullptr, &handle, error);
     if (status != KEEL_LLVM_BRIDGE_OK)
         return status;
     const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
@@ -2148,7 +2193,7 @@ Status handle_worker_request(const char* path, Error* error) {
     llvm::SmallVector<const char*, 32> args;
     for (const auto field : llvm::ArrayRef(fields).drop_front())
         args.push_back(field.data());
-    if (operation == "emit-v1")
+    if (operation == "emit-v1" || operation == "emit-v2")
         return emit_worker_request(args, error);
     if (!args.empty() && (operation == "link-native-v1" || operation == "link-wasm-v1")) {
 #ifdef _WIN32

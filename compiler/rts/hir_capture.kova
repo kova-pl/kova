@@ -6,23 +6,27 @@
 
 package stage1.rts.hir_capture
 
-import stage1.kova_hir_model.{HirFunc, TypedHir}
+import stage1.kova_hir_model.{HIR_EFF_IO, HirFunc, TypedHir}
 import stage1.rts.dep_graph.{
     RTS_PIR_CALL_RESOLVED,
     RtaGlobalBinding,
+    RtsDeclRead,
     RtaTraitImpl,
     RtsAnalysisConfig,
     RtsAnalysisOutput,
     RtsPirInst,
     RtsPirModule,
     RtsPirPod,
+    RtsTaintOverride,
+    TAINT_UNCACHEABLE_IO,
     analyze_pir_rts,
     rts_decl_digest,
 }
 import stage1.rts.sidecars.{RtsDigest}
-import std.collections.{Vec}
+import stage1.runtime_abi.{buf_as_str, buf_new, buf_push_str, keel_buf_free}
+import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_u64}
-import std.text.{starts_with}
+import std.text.{contains, starts_with}
 
 fn capture_digest(text: String) -> Result[RtsDigest, String] {
     let digest = rts_decl_digest(text) catch { return Err("failed to hash RTS capture") }
@@ -39,26 +43,28 @@ fn hir_func_index(hir: TypedHir, def_id: u32) -> i64 {
 }
 
 fn hir_func_symbol(hir: TypedHir, func: HirFunc) -> String {
-    return hir.pool.sym_text(func.name_sym)
+    return hir.module.pkg_name + "::" + hir.pool.sym_text(func.name_sym)
 }
 
 fn hir_layout_fingerprint(hir: TypedHir) -> String {
-    let mut text = "hir.layout.v1|" + hir.module.pkg_name + "|" + fmt_u64(hir.module.exports_digest)
+    let text = buf_new()
+    defer { unsafe { keel_buf_free(text) } }
+    buf_push_str(text, "hir.layout.v1|" + hir.module.pkg_name + "|" + fmt_u64(hir.module.exports_digest))
     let mut i: i64 = 0
     while i < hir.types.len() {
         let td = hir.types.index_get(i)
-        text = text + "|t:" + hir.pool.sym_text(td.name_sym) + ":" + fmt_u64(builtin.to[u64](td.kind)) +
-            ":" + fmt_u64(builtin.to[u64](td.align)) + ":" + fmt_u64(builtin.to[u64](td.field_len))
+        buf_push_str(text, "|t:" + hir.pool.sym_text(td.name_sym) + ":" + fmt_u64(builtin.to[u64](td.kind)) +
+            ":" + fmt_u64(builtin.to[u64](td.align)) + ":" + fmt_u64(builtin.to[u64](td.field_len)))
         let mut fi: i64 = 0
         while fi < builtin.to[i64](td.field_len) {
             let field = hir.fields.index_get(builtin.to[i64](td.field_start) + fi)
-            text = text + ":f:" + hir.pool.sym_text(field.name_sym) + ":" +
-                fmt_u64(builtin.to[u64](field.type_id)) + ":" + fmt_u64(builtin.to[u64](field.align))
+            buf_push_str(text, ":f:" + hir.pool.sym_text(field.name_sym) + ":" +
+                fmt_u64(builtin.to[u64](field.type_id)) + ":" + fmt_u64(builtin.to[u64](field.align)))
             fi += 1
         }
         i += 1
     }
-    return text
+    return buf_as_str(text)
 }
 
 fn hir_func_signature(hir: TypedHir, func: HirFunc) -> String {
@@ -67,7 +73,22 @@ fn hir_func_signature(hir: TypedHir, func: HirFunc) -> String {
         fmt_u64(builtin.to[u64](func.param_len))
 }
 
-fn hir_func_body(hir: TypedHir, func: HirFunc, layout: String) -> String {
+pub struct RtsBodyHash {
+    pub symbol: String,
+    pub digest: u64,
+}
+
+fn hir_body_hash(hashes: DomainVec[RtsBodyHash], symbol: String) -> u64 {
+    let mut i: i64 = 0
+    while i < hashes.len() {
+        let hash = hashes.index_get(i)
+        if hash.symbol == symbol { return hash.digest }
+        i += 1
+    }
+    return 0
+}
+
+fn hir_func_body(hir: TypedHir, func: HirFunc, layout: String, hashes: DomainVec[RtsBodyHash]) -> String {
     let body_index = builtin.to[i64](func.body_id)
     let body = if body_index >= 0 && body_index < hir.bodies.len() { Some(hir.bodies.index_get(body_index)) } else { None }
     let body_bits = match body {
@@ -76,19 +97,38 @@ fn hir_func_body(hir: TypedHir, func: HirFunc, layout: String) -> String {
             (if value.may_suspend { "1" } else { "0" }),
         None => "missing",
     }
-    return "hir.body.v1|" + hir_func_symbol(hir, func) + "|" + body_bits + "|" + layout
+    let symbol = hir_func_symbol(hir, func)
+    return "hir.body.v1|" + symbol + "|" + body_bits + "|" + layout +
+        "|source_body_hash:" + fmt_u64(hir_body_hash(hashes, symbol))
 }
 
 fn hir_test_symbol(symbol: String) -> bool {
-    return starts_with(symbol, "test_") || starts_with(symbol, "test.")
+    return starts_with(symbol, "test_") || starts_with(symbol, "test.") ||
+        contains(symbol, "::test_") || contains(symbol, "::test.")
 }
 
-pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
+fn rts_capture_hir_module_with_hashes(hir: TypedHir, hashes: DomainVec[RtsBodyHash]) -> Result[RtsPirModule, String] {
     let layout = hir_layout_fingerprint(hir)
-    let mut pods = Vec[RtsPirPod].new()
-    let mut insts = Vec[RtsPirInst].new()
-    let mut tests = Vec[String].new()
+    let mut pods = DomainVec[RtsPirPod].new()
+    let mut insts = DomainVec[RtsPirInst].new()
+    let mut func_to_pod = DomainVec[i64].new()
+    let mut tests = DomainVec[String].new()
+    defer func_to_pod.drop()
     let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        func_to_pod.push(-1)
+        i += 1
+    }
+    let mut pod_index: i64 = 0
+    i = 0
+    while i < hir.funcs.len() {
+        if !hir.funcs.index_get(i).is_imported {
+            func_to_pod.index_set(i, pod_index)
+            pod_index += 1
+        }
+        i += 1
+    }
+    i = 0
     while i < hir.funcs.len() {
         let func = hir.funcs.index_get(i)
         if func.is_imported {
@@ -96,7 +136,7 @@ pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
             continue
         }
         let symbol = hir_func_symbol(hir, func)
-        let body_digest = capture_digest(hir_func_body(hir, func, layout)) catch error {
+        let body_digest = capture_digest(hir_func_body(hir, func, layout, hashes)) catch error {
             pods.drop()
             insts.drop()
             tests.drop()
@@ -117,10 +157,11 @@ pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
                 let target_symbol = if target_index >= 0 {
                     hir_func_symbol(hir, hir.funcs.index_get(target_index))
                 } else { "" }
+                let target_pod = if target_index >= 0 { func_to_pod.index_get(target_index) } else { -1 }
                 insts.push(RtsPirInst {
                     opcode: RTS_PIR_CALL_RESOLVED,
                     target_symbol: target_symbol,
-                    target_pod: target_index,
+                    target_pod: target_pod,
                 })
             }
             ci += 1
@@ -140,13 +181,34 @@ pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
         module_name: hir.module.pkg_name,
         pods: move pods,
         insts: move insts,
-        decl_reads: Vec[stage1.rts.dep_graph.RtsDeclRead].new(),
+        decl_reads: DomainVec[RtsDeclRead].new(),
     })
 }
 
-pub fn rts_analyze_hir(hir: TypedHir) -> Result[RtsAnalysisOutput, String] {
-    let module = rts_capture_hir_module(hir) catch error { return Err(error) }
-    let mut test_symbols = Vec[String].new()
+pub fn rts_capture_hir_module(hir: TypedHir) -> Result[RtsPirModule, String] {
+    let hashes = DomainVec[RtsBodyHash].new()
+    defer hashes.destroy()
+    return rts_capture_hir_module_with_hashes(hir, hashes)
+}
+
+fn rts_analyze_hir_module(hir: TypedHir, hashes: DomainVec[RtsBodyHash]) -> Result[RtsAnalysisOutput, String] {
+    let mut extra_taints = DomainVec[RtsTaintOverride].new()
+    let mut fi = 0
+    while fi < hir.funcs.len() {
+        let func = hir.funcs.index_get(fi)
+        if (func.effect_flags & HIR_EFF_IO) != 0 {
+            extra_taints.push(RtsTaintOverride {
+                symbol: hir_func_symbol(hir, func),
+                taint_flags: TAINT_UNCACHEABLE_IO,
+            })
+        }
+        fi += 1
+    }
+    let module = rts_capture_hir_module_with_hashes(hir, hashes) catch error {
+        extra_taints.drop()
+        return Err(error)
+    }
+    let mut test_symbols = DomainVec[String].new()
     let mut i: i64 = 0
     while i < module.pods.len() {
         let symbol = module.pods.index_get(i).symbol
@@ -156,10 +218,23 @@ pub fn rts_analyze_hir(hir: TypedHir) -> Result[RtsAnalysisOutput, String] {
     let config = RtsAnalysisConfig {
         module_name: module.module_name,
         test_symbols: move test_symbols,
-        trait_impls: Vec[RtaTraitImpl].new(),
-        globals: Vec[RtaGlobalBinding].new(),
-        extra_taints: Vec[stage1.rts.dep_graph.RtsTaintOverride].new(),
+        trait_impls: DomainVec[RtaTraitImpl].new(),
+        globals: DomainVec[RtaGlobalBinding].new(),
+        extra_taints: move extra_taints,
     }
     let output = analyze_pir_rts(move module, move config) catch { return Err("failed to analyze captured HIR") }
     return Ok(output)
+}
+
+pub fn rts_analyze_hir(hir: TypedHir) -> Result[RtsAnalysisOutput, String] {
+    let hashes = DomainVec[RtsBodyHash].new()
+    defer hashes.destroy()
+    return rts_analyze_hir_module(hir, hashes)
+}
+
+pub fn rts_analyze_hir_with_body_hashes(
+    hir: TypedHir,
+    hashes: DomainVec[RtsBodyHash],
+) -> Result[RtsAnalysisOutput, String] {
+    return rts_analyze_hir_module(hir, hashes)
 }

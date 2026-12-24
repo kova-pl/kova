@@ -39,6 +39,7 @@ import stage1.rts.sidecars.{
     TAINT_EXTERN_C,
     TAINT_NETWORK,
     TAINT_NONE,
+    TAINT_UNCACHEABLE_IO,
     rts_append_digest,
     rts_append_u32,
     rts_append_word,
@@ -49,6 +50,7 @@ import stage1.rts.sidecars.{
 }
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.{contains, starts_with}
 
 // Concrete PIR opcodes aligned with `stage1.pir.pir_grammar`
@@ -84,9 +86,9 @@ pub struct RtsPirPod {
 /// Input concrete PIR module view for RTS/TIA analysis.
 pub struct RtsPirModule {
     pub module_name: String,
-    pub pods: Vec[RtsPirPod],
-    pub insts: Vec[RtsPirInst],
-    pub decl_reads: Vec[RtsDeclRead],
+    pub pods: DomainVec[RtsPirPod],
+    pub insts: DomainVec[RtsPirInst],
+    pub decl_reads: DomainVec[RtsDeclRead],
 }
 
 /// RTA-lite mapping from an instantiated trait dispatch slot (e.g.
@@ -110,10 +112,10 @@ pub struct RtsTaintOverride {
 
 pub struct RtsAnalysisConfig {
     pub module_name: String,
-    pub test_symbols: Vec[String],
-    pub trait_impls: Vec[RtaTraitImpl],
-    pub globals: Vec[RtaGlobalBinding],
-    pub extra_taints: Vec[RtsTaintOverride],
+    pub test_symbols: DomainVec[String],
+    pub trait_impls: DomainVec[RtaTraitImpl],
+    pub globals: DomainVec[RtaGlobalBinding],
+    pub extra_taints: DomainVec[RtsTaintOverride],
 }
 
 pub struct RtsAnalysisOutput {
@@ -185,13 +187,13 @@ fn dg_is_known_pure_or_modeled_external(name: String) -> bool {
         name == "keel_fs_os_remove" || name == "keel_fs_os_destroy" ||
         name == "keel_task_local_push" || name == "keel_task_local_get" ||
         name == "keel_task_local_pop" || name == "keel_task_local_create" ||
-        name == "keel_os_cwd" || name == "getenv" ||
+        name == "keel_os_cwd" ||
         name == "dyn_call" || name == "INVOKE" ||
         starts_with(name, "$trait_slot:") || starts_with(name, "$global:") ||
         starts_with(name, "std.testing.") || starts_with(name, "std.math.") ||
         starts_with(name, "std.bytes.") || starts_with(name, "std.collections.") ||
-        starts_with(name, "std.crypto.") || starts_with(name, "std.fs.") ||
-        starts_with(name, "std.process.") || starts_with(name, "keel_str_") ||
+        starts_with(name, "std.crypto.") ||
+        starts_with(name, "keel_str_") ||
         starts_with(name, "keel_buf_") || starts_with(name, "keel_bytes_") ||
         starts_with(name, "keel_vec_") {
         return true
@@ -202,6 +204,11 @@ fn dg_is_known_pure_or_modeled_external(name: String) -> bool {
 /// Static UNCACHEABLE_IO taint classifier for external symbols.
 pub fn classify_external_taint(name: String) -> u32 {
     let mut flags: u32 = TAINT_NONE
+    if starts_with(name, "std.fs.") || starts_with(name, "std.io.") || starts_with(name, "std.process.") ||
+        starts_with(name, "keel_fs_os_") || starts_with(name, "keel_osfs_") ||
+        name == "getenv" || name == "env_get" {
+        flags = flags | TAINT_UNCACHEABLE_IO
+    }
     if starts_with(name, "std.net.") || starts_with(name, "keel_net_") ||
         starts_with(name, "keel_tls_") || starts_with(name, "http_") ||
         starts_with(name, "tcp_") || starts_with(name, "udp_") ||
@@ -247,11 +254,11 @@ fn dg_hash_domain(domain: String, text: String) -> Result[RtsDigest, SidecarErro
     return rts_blake3_slice(out.as_slice())
 }
 
-fn dg_sort_decl_reads(src: []DeclReadItem) -> Vec[DeclReadItem] {
-    let mut out = Vec[DeclReadItem].new()
+fn dg_sort_decl_reads(src: DomainVec[DeclReadItem]) -> DomainVec[DeclReadItem] {
+    let mut out = DomainVec[DeclReadItem].new()
     let mut i = 0
     while i < src.len() {
-        out.push(src[i])
+        out.push(src.index_get(i))
         i += 1
     }
     let mut j = 1
@@ -273,11 +280,11 @@ fn dg_ext_edge_lt(a: ExtEdgeItem, b: ExtEdgeItem) -> bool {
     return a.kind < b.kind
 }
 
-fn dg_sort_ext_edges(src: []ExtEdgeItem) -> Vec[ExtEdgeItem] {
-    let mut out = Vec[ExtEdgeItem].new()
+fn dg_sort_ext_edges(src: DomainVec[ExtEdgeItem]) -> DomainVec[ExtEdgeItem] {
+    let mut out = DomainVec[ExtEdgeItem].new()
     let mut i = 0
     while i < src.len() {
-        out.push(src[i])
+        out.push(src.index_get(i))
         i += 1
     }
     let mut j = 1
@@ -294,19 +301,19 @@ fn dg_sort_ext_edges(src: []ExtEdgeItem) -> Vec[ExtEdgeItem] {
     return move out
 }
 
-fn dg_sort_indices_by_symbol(indices: []i64, symbols: []String) -> Vec[i64] {
-    let mut out = Vec[i64].new()
+fn dg_sort_indices_by_symbol(indices: DomainVec[i64], symbols: DomainVec[String]) -> DomainVec[i64] {
+    let mut out = DomainVec[i64].new()
     let mut i = 0
     while i < indices.len() {
-        out.push(indices[i])
+        out.push(indices.index_get(i))
         i += 1
     }
     let mut j = 1
     while j < out.len() {
         let cur = out.index_get(j)
-        let cur_sym = symbols[cur]
+        let cur_sym = symbols.index_get(cur)
         let mut k = j
-        while k > 0 && rts_str_lt(cur_sym, symbols[out.index_get(k - 1)]) {
+        while k > 0 && rts_str_lt(cur_sym, symbols.index_get(out.index_get(k - 1))) {
             let _ = out.set(k, out.index_get(k - 1))
             k -= 1
         }
@@ -321,25 +328,26 @@ fn dg_sort_indices_by_symbol(indices: []i64, symbols: []String) -> Vec[i64] {
 /// Uses flattened CSR adjacency arrays `(dep_offsets, dep_targets)` to keep all
 /// vectors flat and copyable under Kova 0.5.0 `@unique` rules.
 struct TarjanSccResult {
-    starts: Vec[i64],
-    lens: Vec[i64],
-    members: Vec[i64],
+    starts: DomainVec[i64],
+    lens: DomainVec[i64],
+    members: DomainVec[i64],
 }
 
 fn dg_tarjan_scc_batches(
     count: i64,
-    dep_starts: []i64,
-    dep_lens: []i64,
-    dep_targets: []i64,
-    roots: []i64,
+    dep_starts: DomainVec[i64],
+    dep_lens: DomainVec[i64],
+    dep_targets: DomainVec[i64],
+    roots: DomainVec[i64],
 ) -> TarjanSccResult {
     // Returns (comp_starts, comp_lens, comp_members) flattened CSR of SCCs in dependency order.
-    let mut visits = Vec[TarjanVisit].with_capacity(count)
-    let mut stack = Vec[TarjanFrame].new()
-    let mut active = Vec[i64].new()
-    let mut comp_starts = Vec[i64].new()
-    let mut comp_lens = Vec[i64].new()
-    let mut comp_members = Vec[i64].new()
+    let mut visits = DomainVec[TarjanVisit].new()
+    visits.reserve(count)
+    let mut stack = DomainVec[TarjanFrame].new()
+    let mut active = DomainVec[i64].new()
+    let mut comp_starts = DomainVec[i64].new()
+    let mut comp_lens = DomainVec[i64].new()
+    let mut comp_members = DomainVec[i64].new()
     defer visits.drop()
     defer stack.drop()
     defer active.drop()
@@ -353,7 +361,7 @@ fn dg_tarjan_scc_batches(
     let mut next_index: i64 = 0
     let mut r_idx = 0
     while r_idx < roots.len() {
-        let root = roots[r_idx]
+        let root = roots.index_get(r_idx)
         r_idx += 1
         if visits.index_get(root).index >= 0 { continue }
         let _ = visits.set(root, TarjanVisit { index: next_index, low: next_index, active: true })
@@ -363,10 +371,10 @@ fn dg_tarjan_scc_batches(
 
         while let Some(mut frame) = stack.pop() {
             let u = frame.node
-            let d_start = dep_starts[u]
-            let d_len = dep_lens[u]
+            let d_start = dep_starts.index_get(u)
+            let d_len = dep_lens.index_get(u)
             if frame.next < d_len {
-                let child = dep_targets[d_start + frame.next]
+                let child = dep_targets.index_get(d_start + frame.next)
                 frame.next += 1
                 stack.push(frame)
                 let cv = visits.index_get(child)
@@ -386,7 +394,7 @@ fn dg_tarjan_scc_batches(
                 let uv = visits.index_get(u)
                 if !stack.is_empty() {
                     if let Some(parent_frame) = stack.get(stack.len() - 1) {
-                        let p = parent_frame[0].node
+                        let p = parent_frame.node
                         let mut pv = visits.index_get(p)
                         if uv.low < pv.low {
                             pv.low = uv.low
@@ -423,12 +431,13 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
     defer config.trait_impls.drop()
     defer config.globals.drop()
     defer config.extra_taints.drop()
-    let pods = module.pods.as_slice()
-    let insts = module.insts.as_slice()
-    let decl_reads = module.decl_reads.as_slice()
+    let pods = module.pods
+    let insts = module.insts
+    let decl_reads = module.decl_reads
     let pod_count = pods.len()
 
-    let mut pod_symbols = Vec[String].with_capacity(pod_count)
+    let mut pod_symbols = DomainVec[String].new()
+    pod_symbols.reserve(pod_count)
     let mut sym_to_pod = HashMap[String, i64].with_capacity(pod_count)
     let mut test_set = HashSet[String].new()
     let mut extra_taint_map = HashMap[String, u32].new()
@@ -440,26 +449,26 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
     defer extra_taint_map.drop()
     defer global_digest_map.drop()
     defer global_init_map.drop()
-    let test_syms = config.test_symbols.as_slice()
+    let test_syms = config.test_symbols
     let mut ti = 0
     while ti < test_syms.len() {
-        let _ = test_set.insert(test_syms[ti] + "")
+        let _ = test_set.insert(test_syms.index_get(ti) + "")
         ti += 1
     }
-    let extra_taints = config.extra_taints.as_slice()
+    let extra_taints = config.extra_taints
     let mut eti = 0
     while eti < extra_taints.len() {
-        let item = extra_taints[eti]
+        let item = extra_taints.index_get(eti)
         let prev: u32 = if let Some(v) = extra_taint_map.get(item.symbol) { v[0] } else { TAINT_NONE }
         let _ = extra_taint_map.insert(item.symbol + "", prev | item.taint_flags)
         eti += 1
     }
-    let globals = config.globals.as_slice()
+    let globals = config.globals
     let mut gi = 0
     while gi < globals.len() {
-        let g_sym = globals[gi].global_symbol
-        let g_dig = globals[gi].digest
-        let g_init = globals[gi].initializer_symbol
+        let g_sym = globals.index_get(gi).global_symbol
+        let g_dig = globals.index_get(gi).digest
+        let g_init = globals.index_get(gi).initializer_symbol
         let _ = global_digest_map.insert(g_sym + "", g_dig)
         let _ = global_init_map.insert(g_sym + "", g_init + "")
         gi += 1
@@ -467,42 +476,46 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
 
     let mut pi = 0
     while pi < pod_count {
-        let sym = pods[pi].symbol
+        let sym = pods.index_get(pi).symbol
         pod_symbols.push(sym + "")
         let _ = sym_to_pod.insert(sym + "", pi + 0)
         pi += 1
     }
 
     // Per-pod Layer 1 & Layer 2 flat edge collectors
-    let mut all_edges = Vec[RtsDepEdge].new()
-    let mut extra_symbols = Vec[SymbolRecord].new()
+    let mut all_edges = DomainVec[RtsDepEdge].new()
+    let mut extra_symbols = DomainVec[SymbolRecord].new()
     let mut extra_sym_seen = HashSet[String].new()
     defer extra_symbols.drop()
     defer extra_sym_seen.drop()
 
-    let mut dep_starts = Vec[i64].with_capacity(pod_count)
-    let mut dep_lens = Vec[i64].with_capacity(pod_count)
-    let mut dep_targets = Vec[i64].new()
-    let mut local_digests = Vec[RtsDigest].with_capacity(pod_count)
-    let mut pod_taints = Vec[u32].with_capacity(pod_count)
+    let mut dep_starts = DomainVec[i64].new()
+    dep_starts.reserve(pod_count)
+    let mut dep_lens = DomainVec[i64].new()
+    dep_lens.reserve(pod_count)
+    let mut dep_targets = DomainVec[i64].new()
+    let mut local_digests = DomainVec[RtsDigest].new()
+    local_digests.reserve(pod_count)
+    let mut pod_taints = DomainVec[u32].new()
+    pod_taints.reserve(pod_count)
     defer dep_starts.drop()
     defer dep_lens.drop()
     defer dep_targets.drop()
     defer local_digests.drop()
     defer pod_taints.drop()
 
-    let trait_impls = config.trait_impls.as_slice()
+    let trait_impls = config.trait_impls
 
     // Collect Layer 1 + Layer 2 per pod
     let mut i = 0
     while i < pod_count {
-        let pod = pods[i]
+        let pod = pods.index_get(i)
         let from_sym = pod.symbol
         let mut taint: u32 = if let Some(v) = extra_taint_map.get(from_sym) { v[0] } else { TAINT_NONE }
 
-        let mut my_decls = Vec[DeclReadItem].new()
-        let mut my_exts = Vec[ExtEdgeItem].new()
-        let mut my_deps = Vec[i64].new()
+        let mut my_decls = DomainVec[DeclReadItem].new()
+        let mut my_exts = DomainVec[ExtEdgeItem].new()
+        let mut my_deps = DomainVec[i64].new()
         defer my_decls.drop()
         defer my_exts.drop()
         defer my_deps.drop()
@@ -510,7 +523,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         // Layer 1: Pre-folding declaration reads ($const / $layout / $comptime)
         let mut dr_i = 0
         while dr_i < decl_reads.len() {
-            let read = decl_reads[dr_i]
+            let read = decl_reads.index_get(dr_i)
             if read.pod_index == i {
                 let kind = classify_decl_read_kind(read.declaration)
                 my_decls.push(DeclReadItem {
@@ -540,7 +553,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         let mut at = pod.insts_start
         let end = pod.insts_start + pod.insts_len
         while at < end {
-            let row = insts[at]
+            let row = insts.index_get(at)
             at += 1
 
             // 2a. PIR_CALL_RESOLVED
@@ -550,7 +563,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                     my_deps.push(tp + 0)
                     all_edges.push(RtsDepEdge {
                         from_symbol: from_sym + "",
-                        to_symbol: pods[tp].symbol + "",
+                        to_symbol: pods.index_get(tp).symbol + "",
                         kind: EDGE_CALL_RESOLVED,
                     })
                 } else if let Some(v) = sym_to_pod.get(row.target_symbol) {
@@ -562,7 +575,10 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                     })
                 } else {
                     let ext_t: u32 = if let Some(v) = extra_taint_map.get(row.target_symbol) { v[0] } else { TAINT_NONE }
-                    taint = taint | classify_external_taint(row.target_symbol) | ext_t
+                    let qualified_external_taint: u32 = if contains(row.target_symbol, "::") {
+                        TAINT_UNCACHEABLE_IO
+                    } else { TAINT_NONE }
+                    taint = taint | classify_external_taint(row.target_symbol) | qualified_external_taint | ext_t
                     let ed = dg_hash_domain("kova.rts.ext.v1", row.target_symbol)?
                     my_exts.push(ExtEdgeItem { target: row.target_symbol + "", kind: EDGE_CALL_RESOLVED, digest: ed })
                     all_edges.push(RtsDepEdge { from_symbol: from_sym + "", to_symbol: row.target_symbol + "", kind: EDGE_CALL_RESOLVED })
@@ -576,7 +592,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                 if row.target_pod >= 0 && row.target_pod < pod_count {
                     let tp = row.target_pod
                     my_deps.push(tp + 0)
-                    all_edges.push(RtsDepEdge { from_symbol: from_sym + "", to_symbol: pods[tp].symbol + "", kind: EDGE_CALL })
+                    all_edges.push(RtsDepEdge { from_symbol: from_sym + "", to_symbol: pods.index_get(tp).symbol + "", kind: EDGE_CALL })
                 } else if let Some(v) = sym_to_pod.get(target) {
                     my_deps.push(v[0])
                     all_edges.push(RtsDepEdge { from_symbol: from_sym + "", to_symbol: target + "", kind: EDGE_CALL })
@@ -595,7 +611,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                     }
                     let mut tr_i = 0
                     while tr_i < trait_impls.len() {
-                        let impl_rec = trait_impls[tr_i]
+                        let impl_rec = trait_impls.index_get(tr_i)
                         if impl_rec.trait_slot == target {
                             all_edges.push(RtsDepEdge {
                                 from_symbol: from_sym + "",
@@ -696,7 +712,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         }
 
         // Store sorted internal dependencies in flat CSR
-        let sorted_my_deps = dg_sort_indices_by_symbol(my_deps.as_slice(), pod_symbols.as_slice())
+        let sorted_my_deps = dg_sort_indices_by_symbol(my_deps, pod_symbols)
         defer sorted_my_deps.drop()
         let d_start = dep_targets.len()
         let mut dk = 0
@@ -714,7 +730,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         dg_append_str_len(mut lbuf, "kova.rts.local.v1")?
         dg_append_str_len(mut lbuf, from_sym)?
         rts_append_digest(mut lbuf, pod.body_digest)?
-        let s_decls = dg_sort_decl_reads(my_decls.as_slice())
+        let s_decls = dg_sort_decl_reads(my_decls)
         defer s_decls.drop()
         rts_append_u32(mut lbuf, builtin.truncate[u32](s_decls.len()))?
         let mut di = 0
@@ -725,7 +741,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
             rts_append_digest(mut lbuf, d.digest)?
             di += 1
         }
-        let s_exts = dg_sort_ext_edges(my_exts.as_slice())
+        let s_exts = dg_sort_ext_edges(my_exts)
         defer s_exts.drop()
         rts_append_u32(mut lbuf, builtin.truncate[u32](s_exts.len()))?
         let mut xi = 0
@@ -741,33 +757,37 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
     }
 
     // Sort roots by symbol name for complete pod-order independence
-    let mut raw_roots = Vec[i64].with_capacity(pod_count)
+    let mut raw_roots = DomainVec[i64].new()
+    raw_roots.reserve(pod_count)
     defer raw_roots.drop()
     let mut ri = 0
     while ri < pod_count {
         raw_roots.push(ri + 0)
         ri += 1
     }
-    let roots = dg_sort_indices_by_symbol(raw_roots.as_slice(), pod_symbols.as_slice())
+    let roots = dg_sort_indices_by_symbol(raw_roots, pod_symbols)
     defer roots.drop()
 
     let scc_res = dg_tarjan_scc_batches(
         pod_count,
-        dep_starts.as_slice(),
-        dep_lens.as_slice(),
-        dep_targets.as_slice(),
-        roots.as_slice(),
+        dep_starts,
+        dep_lens,
+        dep_targets,
+        roots,
     )
     defer scc_res.starts.drop()
     defer scc_res.lens.drop()
     defer scc_res.members.drop()
-    let comp_starts = scc_res.starts.as_slice()
-    let comp_lens = scc_res.lens.as_slice()
-    let comp_members = scc_res.members.as_slice()
+    let comp_starts = scc_res.starts
+    let comp_lens = scc_res.lens
+    let comp_members = scc_res.members
 
-    let mut h_trans_list = Vec[RtsDigest].with_capacity(pod_count)
-    let mut scc_ids = Vec[u32].with_capacity(pod_count)
-    let mut final_taints = Vec[u32].with_capacity(pod_count)
+    let mut h_trans_list = DomainVec[RtsDigest].new()
+    h_trans_list.reserve(pod_count)
+    let mut scc_ids = DomainVec[u32].new()
+    scc_ids.reserve(pod_count)
+    let mut final_taints = DomainVec[u32].new()
+    final_taints.reserve(pod_count)
     defer h_trans_list.drop()
     defer scc_ids.drop()
     defer final_taints.drop()
@@ -781,16 +801,17 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
 
     let mut ci: i64 = 0
     while ci < comp_starts.len() {
-        let cs = comp_starts[ci]
-        let cl = comp_lens[ci]
-        let mut raw_m = Vec[i64].with_capacity(cl)
+        let cs = comp_starts.index_get(ci)
+        let cl = comp_lens.index_get(ci)
+        let mut raw_m = DomainVec[i64].new()
+        raw_m.reserve(cl)
         defer raw_m.drop()
         let mut mi = 0
         while mi < cl {
-            raw_m.push(comp_members[cs + mi])
+            raw_m.push(comp_members.index_get(cs + mi))
             mi += 1
         }
-        let sorted_m = dg_sort_indices_by_symbol(raw_m.as_slice(), pod_symbols.as_slice())
+        let sorted_m = dg_sort_indices_by_symbol(raw_m, pod_symbols)
         defer sorted_m.drop()
 
         let mut m_set = HashSet[i64].new()
@@ -830,7 +851,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         rts_append_u32(mut scc_buf, scc_taint)?
         rts_append_u32(mut scc_buf, builtin.truncate[u32](sorted_m.len()))?
 
-        let mut ext_callees = Vec[i64].new()
+        let mut ext_callees = DomainVec[i64].new()
         let mut ext_seen = HashSet[i64].new()
         defer ext_callees.drop()
         defer ext_seen.drop()
@@ -840,7 +861,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
             let m = sorted_m.index_get(k4)
             dg_append_str_len(mut scc_buf, pod_symbols.index_get(m))?
             rts_append_digest(mut scc_buf, local_digests.index_get(m))?
-            let mut int_edges = Vec[i64].new()
+            let mut int_edges = DomainVec[i64].new()
             let mut int_seen = HashSet[i64].new()
             defer int_edges.drop()
             defer int_seen.drop()
@@ -856,7 +877,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                 }
                 dj += 1
             }
-            let s_int = dg_sort_indices_by_symbol(int_edges.as_slice(), pod_symbols.as_slice())
+            let s_int = dg_sort_indices_by_symbol(int_edges, pod_symbols)
             defer s_int.drop()
             rts_append_u32(mut scc_buf, builtin.truncate[u32](s_int.len()))?
             let mut ii = 0
@@ -867,7 +888,7 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
             k4 += 1
         }
 
-        let s_ext = dg_sort_indices_by_symbol(ext_callees.as_slice(), pod_symbols.as_slice())
+        let s_ext = dg_sort_indices_by_symbol(ext_callees, pod_symbols)
         defer s_ext.drop()
         rts_append_u32(mut scc_buf, builtin.truncate[u32](s_ext.len()))?
         let mut ei = 0
@@ -896,24 +917,25 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
         ci += 1
     }
 
-    let mut sym_records = Vec[SymbolRecord].new()
+    let mut sym_records = DomainVec[SymbolRecord].new()
     let mut rts_nodes = Vec[RtsNodeDigest].new()
     let mut oi = 0
     while oi < pod_count {
+        let pod = pods.index_get(oi)
         let sym = pod_symbols.index_get(oi)
         let is_test = test_set.contains(sym) || starts_with(sym, "test_") || starts_with(sym, "test.")
         sym_records.push(SymbolRecord {
             symbol: sym,
             kind: if is_test { SYM_KIND_TEST } else { SYM_KIND_FN },
-            body_digest: pods[oi].body_digest,
-            signature_digest: pods[oi].signature_digest,
+            body_digest: pod.body_digest,
+            signature_digest: pod.signature_digest,
             taint_flags: final_taints.index_get(oi),
         })
         rts_nodes.push(RtsNodeDigest {
             symbol: sym,
             scc_id: scc_ids.index_get(oi),
             is_test: is_test,
-            body_digest: pods[oi].body_digest,
+            body_digest: pod.body_digest,
             h_trans: h_trans_list.index_get(oi),
             taint_flags: final_taints.index_get(oi),
         })

@@ -2,9 +2,14 @@
 package kova_stage1
 
 import std.process.{env_get}
+import std.text.{starts_with, byte_slice}
+import stage1.storage.manifest.{domain_manifest_cpu}
+import runtime_abi.{keel_read_file, keel_rt_host_arch, keel_rt_host_os}
+import kova_query_scan.{scan_find_project_root, scan_path_join}
 import daemon_protocol
 import stage1.storage.vec.{DomainVec}
 
+extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
 extern "C" fn keel_os_cwd() -> String
 
 pub struct BackendEnvOptions {
@@ -62,6 +67,57 @@ fn session_request_env(name: String, request_env: DomainVec[DaemonEnvPair], has_
     return session_env(name)
 }
 
+fn session_default_cpu(plan: DriverCommandPlan, requested: String, target: String) -> String {
+    if requested != "" && requested != "default-release" { return requested }
+    if starts_with(target, "wasm") { return "generic" }
+    if requested == "" && (plan.command == "run" || plan.command == "bench") &&
+        (target == "" || unsafe { keel_llvm_bridge_is_host_target(target) } != 0) { return "native" }
+    if requested == "default-release" || driver_has_option(plan, "--release") || plan.opt_level >= 2 {
+        let triple = if target == "" {
+            unsafe { keel_rt_host_arch() } + (if unsafe { keel_rt_host_os() } == "macos" { "-apple-" } else { "-" })
+        } else { target }
+        if starts_with(triple, "x86_64-") { return "x86-64-v2" }
+        if starts_with(triple, "aarch64-apple-") || starts_with(triple, "arm64-apple-") { return "apple-m1" }
+        if starts_with(triple, "aarch64-") || starts_with(triple, "arm64-") { return "armv8.2-a" }
+    }
+    return "generic"
+}
+
+pub fn session_resolve_cpu(plan: DriverCommandPlan, root: String, target: String) -> Result[String, String] {
+    let mut requested = driver_option(plan, "--cpu") ?? { "" }
+    if requested == "" && root != "" {
+        let settings = domain_manifest_cpu(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) })?
+        requested = settings.cpu
+    }
+    return Ok(session_default_cpu(plan, requested, target))
+}
+
+// Preserve the external bench plugin grammar and program arguments
+// following -- while forwarding the same CPU choice as an in-process run.
+pub fn session_forward_bench_cpu(plan: DriverCommandPlan) {
+    let args = plan.program_args
+    let mut target = plan.session.target_triple
+    let mut input = ""
+    let mut i = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { return }
+        if starts_with(arg, "--cpu=") { return }
+        if arg == "--cpu" && i + 1 < args.len() { return }
+        if starts_with(arg, "--target=") { target = byte_slice(arg, 9, arg.len()) }
+        if arg == "--target" && i + 1 < args.len() { i += 1; target = args.index_get(i) }
+        if input == "" && !starts_with(arg, "-") { input = arg }
+        i += 1
+    }
+    if input == "" { return }
+    let cpu = session_resolve_cpu(plan, scan_find_project_root(input), target) catch { return }
+    args.push("--cpu=" + cpu)
+    let mut j = args.len() - 1
+    while j > i { args.set(j, args.index_get(j - 1)); j -= 1 }
+    args.set(i, "--cpu=" + cpu)
+}
+
 pub fn compile_session_from_plan_with_env(plan: DriverCommandPlan,
                                           request_env: DomainVec[DaemonEnvPair],
                                           has_request_env: bool) -> CompileSession {
@@ -69,7 +125,7 @@ pub fn compile_session_from_plan_with_env(plan: DriverCommandPlan,
     let target = driver_option(plan, "--target") ?? { session_request_env("KOVA_TARGET", request_env, has_request_env) }
     let sysroot = session_request_env("KOVA_STD_SYSROOT", request_env, has_request_env)
     let mut opts = backend_env_options_default()
-    opts.cpu = driver_option(plan, "--cpu") ?? { if plan.command == "bench" { "native" } else { "generic" } }
+    opts.cpu = driver_option(plan, "--cpu") ?? { "" }
     opts.debug_backend = session_request_env("KOVA_DEBUG_BACKEND", request_env, has_request_env)
     opts.direct_trace = session_request_env("KOVA_DIRECT_TRACE", request_env, has_request_env) == "1" || session_request_env("KOVA_CGU_TIMINGS", request_env, has_request_env) == "1"
     let cgu_text = session_request_env("KOVA_CGU_COUNT", request_env, has_request_env)

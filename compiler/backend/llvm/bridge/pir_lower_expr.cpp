@@ -104,6 +104,10 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {llvm::Constant::getNullValue(dst_ty), dst_type_id, 0};
         return true;
     }
+    if (llvm::isa<llvm::UndefValue>(in.v)) {
+        out = {llvm::PoisonValue::get(dst_ty), dst_type_id, 0};
+        return true;
+    }
     const auto* src_t = types_.raw_type(in.type_id);
     const auto* dst_t = types_.raw_type(dst_type_id);
     if (in.v->getType() == dst_ty) {
@@ -663,8 +667,138 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
     return true;
 }
 
+// Keep the array ABI at call boundaries. Only SIMD instructions use LLVM vectors.
+static llvm::Value* arr_to_vec(llvm::IRBuilder<>& b, llvm::Value* a) {
+    auto* ty = llvm::cast<llvm::ArrayType>(a->getType());
+    llvm::Value* v = llvm::PoisonValue::get(llvm::FixedVectorType::get(ty->getElementType(), ty->getNumElements()));
+    for (unsigned i = 0; i < ty->getNumElements(); ++i)
+        v = b.CreateInsertElement(v, b.CreateExtractValue(a, i), i);
+    return v;
+}
+
+static llvm::Value* vec_to_arr(llvm::IRBuilder<>& b, llvm::Value* v) {
+    auto* ty = llvm::cast<llvm::FixedVectorType>(v->getType());
+    llvm::Value* a = llvm::PoisonValue::get(llvm::ArrayType::get(ty->getElementType(), ty->getNumElements()));
+    for (unsigned i = 0; i < ty->getNumElements(); ++i)
+        a = b.CreateInsertValue(a, b.CreateExtractElement(v, i), i);
+    return a;
+}
+
+llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* result,
+                                 llvm::Value* x, llvm::Value* y, llvm::Value* z, bool uns) {
+    using namespace llvm;
+    auto& b = builder_;
+    auto* arr = dyn_cast<ArrayType>(op == CBPIR_SIMD_LOAD || op == CBPIR_SIMD_SPLAT ? result :
+                                    op == CBPIR_SIMD_STORE && z ? z->getType() : x->getType());
+    if (!arr || !arr->getNumElements() || arr->getNumElements() > 16) return nullptr;
+    unsigned n = arr->getNumElements();
+    auto* elem = arr->getElementType();
+    bool fp = elem->isFloatingPointTy();
+    if (!fp && !elem->isIntegerTy()) return nullptr;
+    auto* vt = FixedVectorType::get(elem, n);
+    if (op == CBPIR_SIMD_SPLAT)
+        return x->getType() == elem ? vec_to_arr(b, b.CreateVectorSplat(n, x)) : nullptr;
+    if (op == CBPIR_SIMD_LOAD || op == CBPIR_SIMD_STORE) {
+        auto* slice = dyn_cast<StructType>(x->getType());
+        if (!slice || slice->getNumElements() < 2 || !slice->getElementType(0)->isPointerTy() ||
+            !y || !y->getType()->isIntegerTy()) return nullptr;
+        auto* len = b.CreateExtractValue(x, 1);
+        auto* offset = b.CreateSExtOrTrunc(y, b.getInt64Ty());
+        len = b.CreateZExtOrTrunc(len, b.getInt64Ty());
+        auto* outside = b.CreateOr(b.CreateICmpSLT(offset, b.getInt64(0)), b.CreateICmpUGT(offset, len));
+        auto* short_window = b.CreateICmpULT(b.CreateSub(len, offset), b.getInt64(n));
+        emit_trap_if(fctx, b.CreateOr(outside, short_window), 0, "slice index out of bounds");
+        auto* ptr = b.CreateGEP(elem, b.CreateExtractValue(x, 0), offset);
+        if (op == CBPIR_SIMD_LOAD) return vec_to_arr(b, b.CreateAlignedLoad(vt, ptr, Align(1)));
+        return z ? b.CreateAlignedStore(arr_to_vec(b, z), ptr, Align(1)) : nullptr;
+    }
+    auto* a = arr_to_vec(b, x);
+    auto* bits = FixedVectorType::getInteger(vt);
+    auto pack = [&](Value* mask) {
+        return b.CreateZExtOrTrunc(b.CreateBitCast(mask, b.getIntNTy(n)), result);
+    };
+    if (op == CBPIR_SIMD_MOVEMASK)
+        return pack(b.CreateICmpSLT(b.CreateBitCast(a, bits), Constant::getNullValue(bits)));
+    if (op == CBPIR_SIMD_REDUCE_SUM)
+        return fp ? b.CreateFAddReduce(ConstantFP::get(elem, 0.0), a) : b.CreateAddReduce(a);
+    if (!y) return nullptr;
+    if (op == CBPIR_SIMD_SHUFFLE) {
+        auto* indices = dyn_cast<Constant>(y);
+        if (!indices || !indices->getType()->isArrayTy() || indices->getType()->getArrayNumElements() != n) return nullptr;
+        SmallVector<int, 16> mask;
+        for (unsigned i = 0; i < n; ++i) {
+            auto* index = dyn_cast_or_null<ConstantInt>(indices->getAggregateElement(i));
+            if (!index || index->getValue().uge(n)) return nullptr;
+            mask.push_back(index->getZExtValue());
+        }
+        return vec_to_arr(b, b.CreateShuffleVector(a, mask));
+    }
+    bool shift = op >= CBPIR_SIMD_SHL && op <= CBPIR_SIMD_ROTL;
+    if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) return nullptr;
+    if (y->getType() != arr && !(shift && y->getType()->isIntegerTy())) return nullptr;
+    auto* rhs = y->getType() == arr ? arr_to_vec(b, y) : y;
+    if (!fctx.is_raw_ssa && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
+        auto* limit = ConstantInt::get(rhs->getType(), elem->getIntegerBitWidth());
+        auto* oob = b.CreateICmpUGE(rhs, limit);
+        if (oob->getType()->isVectorTy()) oob = b.CreateOrReduce(oob);
+        emit_trap_if(fctx, oob, 0, "shift count out of bounds");
+    }
+    if (rhs == y) rhs = b.CreateVectorSplat(n, b.CreateIntCast(y, elem, false));
+    Value* v = nullptr;
+    switch (op) {
+    case CBPIR_SIMD_ADD: v = fp ? b.CreateFAdd(a, rhs) : b.CreateAdd(a, rhs); break;
+    case CBPIR_SIMD_SUB: v = fp ? b.CreateFSub(a, rhs) : b.CreateSub(a, rhs); break;
+    case CBPIR_SIMD_MUL: v = fp ? b.CreateFMul(a, rhs) : b.CreateMul(a, rhs); break;
+    case CBPIR_SIMD_FMA:
+        if (!fp || !z || z->getType() != arr) return nullptr;
+        v = b.CreateIntrinsic(Intrinsic::fma, {vt}, {a, rhs, arr_to_vec(b, z)});
+        break;
+    case CBPIR_SIMD_AND: v = b.CreateAnd(a, rhs); break;
+    case CBPIR_SIMD_OR: v = b.CreateOr(a, rhs); break;
+    case CBPIR_SIMD_XOR: v = b.CreateXor(a, rhs); break;
+    case CBPIR_SIMD_SHL: v = b.CreateShl(a, rhs); break;
+    case CBPIR_SIMD_LSHR: v = uns ? b.CreateLShr(a, rhs) : b.CreateAShr(a, rhs); break;
+    case CBPIR_SIMD_ROTR:
+    case CBPIR_SIMD_ROTL:
+        v = b.CreateIntrinsic(op == CBPIR_SIMD_ROTR ? Intrinsic::fshr : Intrinsic::fshl, {vt}, {a, a, rhs});
+        break;
+    case CBPIR_SIMD_EQ: case CBPIR_SIMD_EQ_MASK:
+        v = fp ? b.CreateFCmpOEQ(a, rhs) : b.CreateICmpEQ(a, rhs); break;
+    case CBPIR_SIMD_LT: case CBPIR_SIMD_LT_MASK:
+        v = fp ? b.CreateFCmpOLT(a, rhs) : uns ? b.CreateICmpULT(a, rhs) : b.CreateICmpSLT(a, rhs); break;
+    case CBPIR_SIMD_GT:
+        v = fp ? b.CreateFCmpOGT(a, rhs) : uns ? b.CreateICmpUGT(a, rhs) : b.CreateICmpSGT(a, rhs); break;
+    default: return nullptr;
+    }
+    if (op == CBPIR_SIMD_EQ_MASK || op == CBPIR_SIMD_LT_MASK) return pack(v);
+    if (op >= CBPIR_SIMD_EQ && op <= CBPIR_SIMD_GT) v = b.CreateBitCast(b.CreateSExt(v, bits), vt);
+    return vec_to_arr(b, v);
+}
+
 bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lhs_in,
                              const PirVal& rhs_in, PirVal& out, std::string& err) {
+    if (lhs_in.v && lhs_in.v->getType()->isArrayTy()) {
+        unsigned simd = 0;
+        switch (ins.opcode) {
+        case CBPIR_OP_ADD: simd = CBPIR_SIMD_ADD; break;
+        case CBPIR_OP_SUB: simd = CBPIR_SIMD_SUB; break;
+        case CBPIR_OP_MUL: simd = CBPIR_SIMD_MUL; break;
+        case CBPIR_OP_BIT_AND: simd = CBPIR_SIMD_AND; break;
+        case CBPIR_OP_BIT_OR: simd = CBPIR_SIMD_OR; break;
+        case CBPIR_OP_BIT_XOR: simd = CBPIR_SIMD_XOR; break;
+        case CBPIR_OP_SHL: simd = CBPIR_SIMD_SHL; break;
+        case CBPIR_OP_SHR: simd = CBPIR_SIMD_LSHR; break;
+        default: break;
+        }
+        if (simd) {
+            const auto* array = types_.raw_type(lhs_in.type_id);
+            const bool is_uns = array && types_.is_unsigned(array->first);
+            auto* v = emit_simd_op(fctx, simd, lhs_in.v->getType(), lhs_in.v, rhs_in.v, nullptr, is_uns);
+            if (!v) { err = "cbpir: invalid SIMD binary operands"; return false; }
+            out = {v, ins.type_id, 0};
+            return true;
+        }
+    }
     PirVal lhs = lhs_in;
     PirVal rhs = rhs_in;
     if (lhs.v && rhs.v && lhs.v->getType() != rhs.v->getType()) {
@@ -1417,6 +1551,27 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
     };
     (void)record_ssa;
     switch (ins.opcode) {
+    case CBPIR_OP_SIMD: {
+        std::vector<TaggedArg> args;
+        if (!parse_tagged_args(ins.op0, ins.op1, args, err)) return false;
+        if (args.empty() || args.size() > 3) { err = "cbpir: invalid SIMD arity"; return false; }
+        PirVal vals[3]{};
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i].tag != CBPIR_XTAG_VALUE) { err = "cbpir: expected SIMD value"; return false; }
+            if (!eval_val(fctx, args[i].payload, vals[i], err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+        }
+        auto* result = types_.get_type(ins.type_id, err);
+        if (!result || !vals[0].v) return false;
+        const auto* t = types_.raw_type(vals[0].type_id);
+        auto* v = emit_simd_op(fctx, ins.op2, result, vals[0].v, vals[1].v, vals[2].v,
+                               ins.op2 == CBPIR_SIMD_LSHR || (t && types_.is_unsigned(t->first)));
+        if (!v || v->getType() != result) { err = "cbpir: invalid SIMD operands or shuffle mask"; return false; }
+        if (ins.op2 == CBPIR_SIMD_STORE) out = {};
+        else record_ssa({v, ins.type_id, 0});
+        return true;
+    }
+
     case CBPIR_OP_PARAM: {
         if (ins.op0 >= fctx.param_vals.size()) {
             err = "cbpir: PARAM index out of bounds";
@@ -1434,6 +1589,12 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         }
         const auto& c = view_.consts[ins.op0];
         uint32_t tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : c.type_id;
+        if ((ins.flags & CBPIR_IF_AUX_A) != 0u && c.len_or_hi == CBPIR_CONST_UNDEF) {
+            llvm::Type* ty = types_.get_type(tid, err);
+            if (!ty) return false;
+            record_ssa({ty->isVoidTy() ? nullptr : static_cast<llvm::Value*>(llvm::PoisonValue::get(ty)), tid, 0});
+            return true;
+        }
         if (types_.is_text(tid)) {
             std::string_view raw;
             if (!resolve_cbpir_strtab_span(view_.strtab, view_.strtab_len,
@@ -1464,6 +1625,10 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!ty) return false;
         if (ty->isVoidTy()) {
             record_ssa({nullptr, tid, 0});
+            return true;
+        }
+        if (c.len_or_hi == CBPIR_CONST_UNDEF) {
+            record_ssa({llvm::PoisonValue::get(ty), tid, 0});
             return true;
         }
         if (ty->isFloatTy()) {
@@ -1539,14 +1704,21 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         if (!eval_val(fctx, ins.op0, addr, err)) return false;
         if (!eval_val(fctx, ins.op1, val, err)) return false;
         if (val.v) {
-            uint64_t align = 1u;
-            if (val.type_id != CBPIR_NONE) {
-                PirTypeLayout l{};
-                if (types_.get_layout(val.type_id, l, err)) align = std::max<uint64_t>(1u, l.align);
+            const auto* pt = types_.raw_type(addr.type_id);
+            if (pt && (pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT) &&
+                pt->first != CBPIR_NONE && !types_.is_void(pt->first)) {
+                if (val.type_id != pt->first && !coerce_val(fctx, val, pt->first, val, err)) return false;
             }
-            auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
-            if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) st->setVolatile(true);
-            if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
+            if (val.v && !llvm::isa<llvm::UndefValue>(val.v)) {
+                uint64_t align = 1u;
+                if (val.type_id != CBPIR_NONE) {
+                    PirTypeLayout l{};
+                    if (types_.get_layout(val.type_id, l, err)) align = std::max<uint64_t>(1u, l.align);
+                }
+                auto* st = builder_.CreateAlignedStore(val.v, addr.v, llvm::Align(align));
+                if ((ins.flags & CBPIR_IF_VOLATILE) != 0u) st->setVolatile(true);
+                if (fctx.stack_slots.count(addr.v)) attach_stack_md(st, addr.v);
+            }
         }
         out = {};
         return true;
