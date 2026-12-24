@@ -143,12 +143,30 @@ pub fn hdrv_extract_quoted_args(raw: String) -> DomainVec[String] {
     return out
 }
 
+fn hdrv_is_ident_byte(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
 fn hdrv_extract_named_str(raw: String, key: String) -> Option[String] {
     let len = str_len(raw)
     let klen = str_len(key)
     let mut i: i64 = 0
-    while i + klen < len {
-        if str_eq(str_slice(raw, i, i + klen), key) {
+    let mut depth: i64 = 0
+    while i < len {
+        let ch = str_at(raw, i)
+        if ch == 34 {
+            i += 1
+            while i < len && str_at(raw, i) != 34 {
+                if str_at(raw, i) == 92 && i + 1 < len { i += 2 } else { i += 1 }
+            }
+            if i < len { i += 1 }
+        } else if ch == 40 || ch == 91 || ch == 123 {
+            depth += 1
+            i += 1
+        } else if ch == 41 || ch == 93 || ch == 125 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if depth == 0 && i + klen < len && (i == 0 || !hdrv_is_ident_byte(str_at(raw, i - 1))) && str_eq(str_slice(raw, i, i + klen), key) {
             let mut j = i + klen
             while j < len && str_at(raw, j) == 32 { j += 1 }
             if j < len && (str_at(raw, j) == 58 || str_at(raw, j) == 61) {
@@ -160,11 +178,13 @@ fn hdrv_extract_named_str(raw: String, key: String) -> Option[String] {
                     while j < len && str_at(raw, j) != 34 {
                         if str_at(raw, j) == 92 && j + 1 < len { j += 2 } else { j += 1 }
                     }
-                    return Some(str_slice(raw, start, j))
+                    if j < len && str_at(raw, j) == 34 { return Some(str_slice(raw, start, j)) }
                 }
             }
+            i += 1
+        } else {
+            i += 1
         }
-        i += 1
     }
     return None
 }
@@ -173,17 +193,35 @@ fn hdrv_has_named_true(raw: String, key: String) -> bool {
     let len = str_len(raw)
     let klen = str_len(key)
     let mut i: i64 = 0
-    while i + klen <= len {
-        if str_eq(str_slice(raw, i, i + klen), key) {
+    let mut depth: i64 = 0
+    while i < len {
+        let ch = str_at(raw, i)
+        if ch == 34 {
+            i += 1
+            while i < len && str_at(raw, i) != 34 {
+                if str_at(raw, i) == 92 && i + 1 < len { i += 2 } else { i += 1 }
+            }
+            if i < len { i += 1 }
+        } else if ch == 40 || ch == 91 || ch == 123 {
+            depth += 1
+            i += 1
+        } else if ch == 41 || ch == 93 || ch == 125 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if depth == 0 && i + klen <= len && (i == 0 || !hdrv_is_ident_byte(str_at(raw, i - 1))) && str_eq(str_slice(raw, i, i + klen), key) {
             let mut j = i + klen
             while j < len && str_at(raw, j) == 32 { j += 1 }
             if j < len && (str_at(raw, j) == 58 || str_at(raw, j) == 61) {
                 j += 1
                 while j < len && str_at(raw, j) == 32 { j += 1 }
-                if j + 4 <= len && str_eq(str_slice(raw, j, j + 4), "true") { return true }
+                if j + 4 <= len && str_eq(str_slice(raw, j, j + 4), "true") && (j + 4 == len || !hdrv_is_ident_byte(str_at(raw, j + 4))) {
+                    return true
+                }
             }
+            i += 1
+        } else {
+            i += 1
         }
-        i += 1
     }
     return false
 }
@@ -333,20 +371,23 @@ fn hdrv_emit_json_write_val(hir: TypedHir, out: i64, tid: TypeId, key: String, e
         buf_push_str(out, "}, None => { " + open + "raw(" + key_arg + "\"null\") } }\n")
     } else if vec_el != HIR_NONE {
         let idx = "__ji_" + i64_text(depth)
-        let itm = "__je_" + i64_text(depth)
-        buf_push_str(out, open + "raw(" + key_arg + "({ let mut builder = JsonBuilder.create()\nbuilder.begin_array()\nlet mut " + idx + ": i64 = 0\nwhile " + idx + " < " + expr + ".len() {\nlet " + itm + " = " + expr + ".index_get(" + idx + ")\n")
-        hdrv_emit_json_write_val(hir, out, vec_el, "", itm, depth + 1)
-        buf_push_str(out, idx + " += 1\n}\nbuilder.end_array()\nlet __jarr = builder.finish()\nbuilder.close()\n__jarr }))\n")
+        let slc = "__js_" + i64_text(depth)
+        if is_elem { buf_push_str(out, "builder.begin_array()\n") }
+        else { buf_push_str(out, "builder.begin_field_array(" + hdrv_quote(key) + ")\n") }
+        buf_push_str(out, "let " + slc + " = " + expr + ".as_slice()\nlet mut " + idx + ": i64 = 0\nwhile " + idx + " < " + slc + ".len() {\n")
+        hdrv_emit_json_write_val(hir, out, vec_el, "", slc + "[" + idx + "]", depth + 1)
+        buf_push_str(out, idx + " += 1\n}\nbuilder.end_array()\n")
     } else if row.kind == HIR_TY_STRING {
         buf_push_str(out, open + "str(" + key_arg + expr + ")\n")
     } else if row.kind == HIR_TY_BOOL {
         buf_push_str(out, open + "bool(" + key_arg + expr + ")\n")
     } else if row.kind == HIR_TY_F64 || row.kind == HIR_TY_F32 {
         let fexpr = if row.kind == HIR_TY_F32 { "builtin.to[f64](" + expr + ")" } else { expr }
-        if is_elem { buf_push_str(out, "builder.elem_raw(f\"{" + fexpr + "}\")\n") }
-        else { buf_push_str(out, "builder.field_f64(" + key_arg + fexpr + ")\n") }
+        buf_push_str(out, open + "f64(" + key_arg + fexpr + ")\n")
+    } else if row.kind == HIR_TY_U64 || row.kind == HIR_TY_USIZE {
+        buf_push_str(out, open + "u64(" + key_arg + "builtin.to[u64](" + expr + "))\n")
     } else if hdrv_is_int_kind(row.kind) {
-        buf_push_str(out, open + "i64(" + key_arg + "builtin.lossy_to[i64](" + expr + "))\n")
+        buf_push_str(out, open + "i64(" + key_arg + "builtin.to[i64](" + expr + "))\n")
     } else {
         buf_push_str(out, open + "raw(" + key_arg + expr + ".to_json())\n")
     }
@@ -361,10 +402,14 @@ fn hdrv_emit_json_decode_val(hir: TypedHir, out: i64, tid: TypeId) {
     }
     else if row.kind == HIR_TY_BOOL { buf_push_str(out, "(cursor.read_bool()?)") }
     else if row.kind == HIR_TY_I64 { buf_push_str(out, "(cursor.read_i64()?)") }
+    else if row.kind == HIR_TY_U64 { buf_push_str(out, "(cursor.read_u64()?)") }
+    else if row.kind == HIR_TY_USIZE {
+        buf_push_str(out, "({ let __v = cursor.read_u64()?; let __n = builtin.lossy_to[usize](__v); if builtin.to[u64](__n) != __v { return Err(JsonDecodeErr.InvalidNumber) }; __n })")
+    }
     else if row.kind == HIR_TY_F64 { buf_push_str(out, "(cursor.read_f64()?)") }
     else if row.kind == HIR_TY_F32 { buf_push_str(out, "builtin.lossy_to[f32](cursor.read_f64()?)") }
     else if hdrv_is_int_kind(row.kind) {
-        buf_push_str(out, "builtin.lossy_to[" + hdrv_type_spelling(hir, tid) + "](cursor.read_i64()?)")
+        buf_push_str(out, "({ let __v = cursor.read_i64()?; let __n = builtin.lossy_to[" + hdrv_type_spelling(hir, tid) + "](__v); if builtin.to[i64](__n) != __v { return Err(JsonDecodeErr.InvalidNumber) }; __n })")
     } else if row.kind == HIR_TY_OPT {
         buf_push_str(out, "(if cursor.is_null() { cursor.read_null()?; None } else { Some(")
         hdrv_emit_json_decode_val(hir, out, row.first)

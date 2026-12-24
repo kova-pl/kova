@@ -586,3 +586,48 @@ fn JSON_snapshot_nesting_allows_64_containers_and_a_scalar_at_depth_64() -> void
         }
     }
 }
+
+@test("canonicalize_json handles >16 keys with HashSet dedup, exact duplicate offset, and pretty format parity")
+fn canonicalize_json_hashset_dedup_and_pretty_parity() -> void {
+    let redactions = JsonRedactions.create()
+    defer redactions.drop()
+
+    // >16 keys (24 keys) unsorted input should canonicalize and sort cleanly
+    let many_keys = "{\"k23\":23,\"k02\":2,\"k19\":19,\"k00\":0,\"k15\":15,\"k08\":8,\"k21\":21,\"k04\":4," +
+        "\"k17\":17,\"k11\":11,\"k06\":6,\"k13\":13,\"k20\":20,\"k01\":1,\"k16\":16,\"k09\":9," +
+        "\"k22\":22,\"k03\":3,\"k18\":18,\"k12\":12,\"k05\":5,\"k14\":14,\"k07\":7,\"k10\":10}"
+    let canonical = canonicalize_json(many_keys, redactions) catch { assert(false) return }
+    require("first sorted key present", contains(canonical, "{\n  \"k00\": 0,\n  \"k01\": 1,"))
+    require("last sorted key present", contains(canonical, "  \"k22\": 22,\n  \"k23\": 23\n}\n"))
+
+    // Duplicate key at 20th+ key must fail with duplicate object key and exact byte offset
+    let dup_prefix = "{\"k00\":0,\"k01\":1,\"k02\":2,\"k03\":3,\"k04\":4,\"k05\":5,\"k06\":6,\"k07\":7," +
+        "\"k08\":8,\"k09\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15," +
+        "\"k16\":16,\"k17\":17,\"k18\":18,\"k19\":19,"
+    let expected_offset = dup_prefix.len()
+    let dup_json = dup_prefix + "\"k05\":99}"
+    match canonicalize_json(dup_json, redactions) {
+        Err(message) => {
+            require("reports duplicate key past HashSet threshold", contains(message, "duplicate object key"))
+            require("reports exact byte offset", contains(message, "at byte " + fmt_i64(expected_offset) + ":"))
+        },
+        Ok(_) => assert(false),
+    }
+
+    // Empty containers stay compact; nested containers use 2-space indent; control chars match uppercase hex
+    let containers = "{\"empty_arr\":[],\"empty_obj\":{},\"nested\":{\"arr\":[{},[],1],\"ctrl\":\"\\u0001\\u001f\"}}"
+    let pretty = canonicalize_json(containers, redactions) catch { assert(false) return }
+    let expected_pretty = "{\n" +
+        "  \"empty_arr\": [],\n" +
+        "  \"empty_obj\": {},\n" +
+        "  \"nested\": {\n" +
+        "    \"arr\": [\n" +
+        "      {},\n" +
+        "      [],\n" +
+        "      1\n" +
+        "    ],\n" +
+        "    \"ctrl\": \"\\u0001\\u001F\"\n" +
+        "  }\n" +
+        "}\n"
+    require("empty/nested containers and control escapes match byte-for-byte", pretty == expected_pretty)
+}

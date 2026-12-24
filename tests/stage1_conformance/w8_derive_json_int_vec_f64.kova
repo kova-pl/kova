@@ -1,0 +1,170 @@
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+
+@derive(Json)
+pub struct IntBoundsDto {
+    pub big_u64: u64,
+    pub big_usize: usize,
+    pub val_i64: i64,
+    pub val_isize: isize,
+    pub val_u32: u32,
+    pub val_u16: u16,
+    pub val_u8: u8,
+    pub val_i32: i32,
+    pub val_i16: i16,
+    pub val_i8: i8,
+}
+
+@derive(Json)
+pub struct NestedVecFloatDto {
+    pub floats64: Vec[f64],
+    pub floats32: Vec[f32],
+    pub matrix: Vec[Vec[i64]],
+    pub opt_tags: Option[Vec[String]],
+    pub opt_floats: Vec[Option[f64]],
+    pub cube: Vec[Vec[Vec[i64]]],
+}
+
+fn check_invalid_number(raw: String) -> void {
+    match IntBoundsDto.from_json_typed(raw) {
+        Ok(_) => assert_msg(false, "expected InvalidNumber for: " + raw),
+        Err(err) => assert(err == JsonDecodeErr.InvalidNumber),
+    }
+}
+
+fn test_u64_usize_and_narrow_ints() -> void {
+    let cases_u64: [4]u64 = [
+        0,
+        9223372036854775807,
+        9223372036854775808,
+        18446744073709551615,
+    ]
+    let cases_usize: [4]usize = [
+        0,
+        9223372036854775807,
+        9223372036854775808,
+        18446744073709551615,
+    ]
+    for i in 0..4 {
+        let dto = IntBoundsDto {
+            big_u64: cases_u64[i],
+            big_usize: cases_usize[i],
+            val_i64: -9223372036854775807,
+            val_isize: -123456,
+            val_u32: 4294967295,
+            val_u16: 65535,
+            val_u8: 255,
+            val_i32: -2147483648,
+            val_i16: -32768,
+            val_i8: -128,
+        }
+        let encoded = dto.to_json()
+        let decoded = IntBoundsDto.from_json_typed(encoded) catch {
+            assert_msg(false, "failed to decode valid IntBoundsDto: " + encoded)
+            return
+        }
+        assert_eq(decoded.big_u64, dto.big_u64)
+        assert_eq(decoded.big_usize, dto.big_usize)
+        assert_eq(decoded.val_i64, dto.val_i64)
+        assert_eq(decoded.val_isize, dto.val_isize)
+        assert_eq(decoded.val_u32, dto.val_u32)
+        assert_eq(decoded.val_u16, dto.val_u16)
+        assert_eq(decoded.val_u8, dto.val_u8)
+        assert_eq(decoded.val_i32, dto.val_i32)
+        assert_eq(decoded.val_i16, dto.val_i16)
+        assert_eq(decoded.val_i8, dto.val_i8)
+    }
+
+    // Verify u64::MAX does not serialize as -1
+    let max_dto = IntBoundsDto {
+        big_u64: 18446744073709551615,
+        big_usize: 18446744073709551615,
+        val_i64: 0,
+        val_isize: 0,
+        val_u32: 0,
+        val_u16: 0,
+        val_u8: 0,
+        val_i32: 2147483647,
+        val_i16: 32767,
+        val_i8: 127,
+    }
+    let max_json = max_dto.to_json()
+    assert_eq(max_json, "{\"big_u64\":18446744073709551615,\"big_usize\":18446744073709551615,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":0,\"val_i32\":2147483647,\"val_i16\":32767,\"val_i8\":127}")
+
+    // Out-of-range narrow integers must return Err(JsonDecodeErr.InvalidNumber)
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":300,\"val_i32\":0,\"val_i16\":0,\"val_i8\":0}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":-1,\"val_i32\":0,\"val_i16\":0,\"val_i8\":0}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":0,\"val_i32\":0,\"val_i16\":0,\"val_i8\":200}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":0,\"val_i32\":0,\"val_i16\":0,\"val_i8\":-129}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":70000,\"val_u8\":0,\"val_i32\":0,\"val_i16\":0,\"val_i8\":0}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":-1,\"val_u16\":0,\"val_u8\":0,\"val_i32\":0,\"val_i16\":0,\"val_i8\":0}")
+    check_invalid_number("{\"big_u64\":1,\"big_usize\":1,\"val_i64\":0,\"val_isize\":0,\"val_u32\":0,\"val_u16\":0,\"val_u8\":0,\"val_i32\":3000000000,\"val_i16\":0,\"val_i8\":0}")
+}
+
+fn test_streaming_vec_and_f64_elems() -> void {
+    let mut floats64 = Vec[f64].new()
+    floats64.push(0.0)
+    floats64.push(-1.5)
+    floats64.push(42.25)
+
+    let mut floats32 = Vec[f32].new()
+    floats32.push(1.5)
+    floats32.push(-2.25)
+
+    let mut r1 = Vec[i64].new()
+    r1.push(1)
+    r1.push(2)
+    let mut r2 = Vec[i64].new()
+    r2.push(3)
+    let mut matrix = Vec[Vec[i64]].new()
+    matrix.push(move r1)
+    matrix.push(move r2)
+
+    let mut tags = Vec[String].new()
+    tags.push("alpha")
+    tags.push("beta")
+
+    let mut opt_floats = Vec[Option[f64]].new()
+    opt_floats.push(Some(3.5))
+    opt_floats.push(None)
+    opt_floats.push(Some(-0.5))
+
+    let mut leaf = Vec[i64].new()
+    leaf.push(7)
+    leaf.push(8)
+    let mut mid = Vec[Vec[i64]].new()
+    mid.push(move leaf)
+    let mut cube = Vec[Vec[Vec[i64]]].new()
+    cube.push(move mid)
+
+    let dto = NestedVecFloatDto {
+        floats64: move floats64,
+        floats32: move floats32,
+        matrix: move matrix,
+        opt_tags: Some(move tags),
+        opt_floats: move opt_floats,
+        cube: move cube,
+    }
+
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    dto.encode_json(mut builder)
+    let encoded = builder.finish()
+    assert_eq(encoded, "{\"floats64\":[0,-1.5,42.25],\"floats32\":[1.5,-2.25],\"matrix\":[[1,2],[3]],\"opt_tags\":[\"alpha\",\"beta\"],\"opt_floats\":[3.5,null,-0.5],\"cube\":[[[7,8]]]}")
+
+    let decoded = NestedVecFloatDto.from_json_typed(encoded) catch {
+        assert_msg(false, "failed to decode NestedVecFloatDto")
+        return
+    }
+    assert_eq(decoded.floats64.len(), 3)
+    assert_eq(decoded.floats32.len(), 2)
+    assert_eq(decoded.matrix.len(), 2)
+    assert_eq(decoded.opt_floats.len(), 3)
+    assert_eq(decoded.cube.len(), 1)
+}
+
+fn main() -> void {
+    test_u64_usize_and_narrow_ints()
+    test_streaming_vec_and_f64_elems()
+    println("w8_derive_json_int_vec_f64_ok")
+}
