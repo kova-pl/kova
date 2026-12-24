@@ -1,10 +1,12 @@
 package tests.std_units.testing
 
+import std.mem.{ArenaMgr, ByteSize}
 import std.testing.snapshot.prop.{PropCtx, check_property}
 
-fn shrink_many_choices(ctx: PropCtx) -> bool {
+fn shrink_variable_choices(ctx: PropCtx) -> bool {
+    let count = ctx.gen_int_range(16, 128)
     let mut sum: i64 = 0
-    for _i in 0..128 {
+    for _i in 0..count {
         sum += ctx.gen_int_range(0, 200)
     }
     return sum < 10
@@ -12,22 +14,31 @@ fn shrink_many_choices(ctx: PropCtx) -> bool {
 
 @test("property shrinking frees superseded best replays across repeated runs")
 fn prop_shrink_releases_superseded_best_replays() -> void {
-    let mut total_tested: i64 = 0
-    for r in 0..16 {
-        let seed = builtin.lossy_to[u64](500 + r)
-        let res = check_property(seed, 4, 64, shrink_many_choices) catch {
-            assert(false)
-            return
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut total_tested: i64 = 0
+        let mut total_shrunk_choices: i64 = 0
+        for r in 0..32 {
+            let seed = builtin.lossy_to[u64](500 + r)
+            let res = check_property(seed, 4, 96, shrink_variable_choices) catch {
+                assert(false)
+                return
+            }
+            let Some(failure) = res else {
+                assert(false)
+                return
+            }
+            assert(failure.candidates_tested > 0)
+            assert(failure.original_choices > 16)
+            total_tested += failure.candidates_tested
+            let replay = failure.replay
+            assert(replay.len() > 0)
+            assert(replay.len() < failure.original_choices)
+            total_shrunk_choices += failure.original_choices - replay.len()
+            replay.destroy()
         }
-        let Some(failure) = res else {
-            assert(false)
-            return
-        }
-        assert(failure.candidates_tested > 0)
-        total_tested += failure.candidates_tested
-        let replay = failure.replay
-        assert(replay.len() > 0)
-        replay.destroy()
+        assert(total_tested >= 32 * 16)
+        assert(total_shrunk_choices > 0)
     }
-    assert(total_tested > 0)
 }
