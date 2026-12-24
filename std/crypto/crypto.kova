@@ -9,6 +9,7 @@ import std.encoding
 import random
 import sha1
 import sha256
+import std.hash.blake3.{blake3}
 import std.json
 import std.internal.rt
 
@@ -151,133 +152,39 @@ pub fn hmac_sha256_hex_bytes_buf(key: Bytes, msg: Bytes) -> String {
     return hmac_sha256_hex_slice(key.as_slice(), msg.as_slice())
 }
 
-struct BlakeLane {
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-}
-
-fn blake_mix(mut a: u32, mut b: u32, mut c: u32, mut d: u32, x: u32, y: u32) -> BlakeLane {
-    a = a.wrapping_add(b).wrapping_add(x)
-    d = hash_rotr(d ^ a, 16)
-    c = c.wrapping_add(d)
-    b = hash_rotr(b ^ c, 12)
-    a = a.wrapping_add(b).wrapping_add(y)
-    d = hash_rotr(d ^ a, 8)
-    c = c.wrapping_add(d)
-    b = hash_rotr(b ^ c, 7)
-    return BlakeLane { a: a, b: b, c: c, d: d }
-}
-
-fn blake_round(v: HashBlock, m: HashBlock) -> HashBlock {
-    let c0 = blake_mix(v.w0, v.w4, v.w8, v.w12, m.w0, m.w1)
-    let c1 = blake_mix(v.w1, v.w5, v.w9, v.w13, m.w2, m.w3)
-    let c2 = blake_mix(v.w2, v.w6, v.w10, v.w14, m.w4, m.w5)
-    let c3 = blake_mix(v.w3, v.w7, v.w11, v.w15, m.w6, m.w7)
-
-    let d0 = blake_mix(c0.a, c1.b, c2.c, c3.d, m.w8, m.w9)
-    let d1 = blake_mix(c1.a, c2.b, c3.c, c0.d, m.w10, m.w11)
-    let d2 = blake_mix(c2.a, c3.b, c0.c, c1.d, m.w12, m.w13)
-    let d3 = blake_mix(c3.a, c0.b, c1.c, c2.d, m.w14, m.w15)
-    return HashBlock {
-        w0: d0.a, w1: d1.a, w2: d2.a, w3: d3.a,
-        w4: d3.b, w5: d0.b, w6: d1.b, w7: d2.b,
-        w8: d2.c, w9: d3.c, w10: d0.c, w11: d1.c,
-        w12: d1.d, w13: d2.d, w14: d3.d, w15: d0.d,
-    }
-}
-
-fn blake_permute(m: HashBlock) -> HashBlock {
-    return HashBlock {
-        w0: m.w2, w1: m.w6, w2: m.w3, w3: m.w10,
-        w4: m.w7, w5: m.w0, w6: m.w4, w7: m.w13,
-        w8: m.w1, w9: m.w11, w10: m.w12, w11: m.w5,
-        w12: m.w9, w13: m.w14, w14: m.w15, w15: m.w8,
-    }
-}
-
-// Keep an output node intact until we know whether to set the ROOT flag.
-struct BlakeOutput {
-    cv: HashWords,
-    block: HashBlock,
-    counter: u64,
-    size: u32,
-    flags: u32,
-}
-
-impl BlakeOutput {
-    fn compress(self, root: bool) -> HashWords {
-        let iv = hash_iv()
-        let counter = if root { 0 } else { self.counter }
-        let flags = if root { self.flags | 8 } else { self.flags }
-        let mut v = hash_block(self.cv, HashWords {
-            a: iv.a, b: iv.b, c: iv.c, d: iv.d,
-            e: builtin.truncate[u32](counter), f: builtin.truncate[u32](counter >> 32), g: self.size, h: flags,
-        })
-        let mut m = self.block
-        let mut round = 0
-        while round < 6 {
-            v = blake_round(v, m)
-            m = blake_permute(m)
-            round += 1
+fn blake3_digest_to_hex(digest: [32]u8) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < 32 {
+        let byte = builtin.to[i64](digest[i])
+        unsafe {
+            keel_buf_push_byte(buffer, digest_hex_digit(byte >> 4))
+            keel_buf_push_byte(buffer, digest_hex_digit(byte & 15))
         }
-        v = blake_round(v, m)
-        return HashWords {
-            a: v.w0 ^ v.w8, b: v.w1 ^ v.w9, c: v.w2 ^ v.w10, d: v.w3 ^ v.w11,
-            e: v.w4 ^ v.w12, f: v.w5 ^ v.w13, g: v.w6 ^ v.w14, h: v.w7 ^ v.w15,
-        }
+        i += 1
     }
-}
-
-fn blake_chunk(input: ByteString, mut offset: i64, chunk: u64, mut size: i64) -> BlakeOutput {
-    let mut cv = hash_iv()
-    let mut flags: u32 = 1 // CHUNK_START
-    while size > 64 {
-        let block = read_hash_block(input, offset, 64, true)
-        let output = BlakeOutput { cv: cv, block: block, counter: chunk, size: 64, flags: flags }
-        cv = output.compress(false)
-        flags = 0
-        offset += 64
-        size -= 64
-    }
-
-    return BlakeOutput {
-        cv: cv, block: read_hash_block(input, offset, size, true), counter: chunk, size: builtin.truncate[u32](size),
-        flags: flags | 2, // CHUNK_END
-    }
-}
-
-fn blake_subtree(input: ByteString, offset: i64, chunk: u64, size: i64) -> BlakeOutput {
-    if size <= 1024 {
-        return blake_chunk(input, offset, chunk, size)
-    }
-    // The left subtree contains the largest power of two full chunks that
-    // leaves at least one byte on the right. Depth is logarithmic in size.
-    let mut left_size = 1024
-    while left_size <= (size - 1) / 2 {
-        left_size *= 2
-    }
-    let left = blake_subtree(input, offset, chunk, left_size)
-    let right = blake_subtree(input, offset + left_size, chunk + builtin.bitcast[u64](left_size / 1024), size - left_size)
-    let children = hash_block(left.compress(false), right.compress(false))
-    return BlakeOutput {
-        cv: hash_iv(), block: children, counter: 0, size: 64,
-        flags: 4, // PARENT
-    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
 pub fn blake3_hex(input: String) -> String {
-    return blake3_hex_bytes(ByteString.from_str(input))
+    return blake3_digest_to_hex(blake3(input.as_bytes()))
 }
 
 pub fn blake3_hex_bytes(input: ByteString) -> String {
-    let root = blake_subtree(input, 0, 0, input.len())
-    return hash_hex(root.compress(true), true)
+    match input.to_bytes() {
+        Ok(move buf) => {
+            defer buf.drop()
+            return blake3_digest_to_hex(blake3(buf.as_slice()))
+        },
+        Err(_) => {
+            return blake3_digest_to_hex(blake3("".as_bytes()))
+        },
+    }
 }
 
 pub fn blake3_hex_bytes_buf(input: Bytes) -> String {
-    return blake3_hex_bytes(ByteString.from_slice(input.as_slice()))
+    return blake3_digest_to_hex(blake3(input.as_slice()))
 }
 
 // Constant-time byte slice equality. Length is public.
