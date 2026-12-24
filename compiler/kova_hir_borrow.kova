@@ -17,6 +17,7 @@ import kova_hir_derive
 import kova_hir_check_closures
 import kova_hir_check_expr
 import kova_hir_check
+import kova_hir_perf_lint
 import stage1.hir_facts.function_snapshot.{HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 import stage1.storage.vec.{DomainVec}
@@ -71,6 +72,10 @@ struct BorrowState {
     cfg_edge_to: DomainVec[i64],
     cfg_events: DomainVec[HirLifetimeEvent],
     cfg_loans: DomainVec[HirLoan],
+    cfg_mut_loans: DomainVec[HirLoan],
+    loan_link_holder: DomainVec[LocalId],
+    loan_link_owner: DomainVec[LocalId],
+    local_init_expr: DomainVec[ExprId],
     cur_cfg_block: i64,
 }
 
@@ -80,6 +85,7 @@ impl BorrowState {
         let states = DomainVec[u8].with_capacity(count + 4)
         let ldepths = DomainVec[i64].with_capacity(count + 4)
         let unbounded_locals = DomainVec[u8].with_capacity(count + 4)
+        let init_exprs = DomainVec[ExprId].with_capacity(count + 4)
         let borrowed_params = DomainVec[u8].with_capacity(count + 4)
         let borrowed_pats = DomainVec[u8].with_capacity(count + 4)
         let mut i: i64 = 0
@@ -88,6 +94,7 @@ impl BorrowState {
             states.push(if loc.is_param { OWN_ALIVE } else { OWN_UNINIT })
             ldepths.push(0)
             unbounded_locals.push(0)
+            init_exprs.push(HIR_NONE)
             borrowed_params.push(BORROW_PARAM_NONE)
             borrowed_pats.push(0)
             i += 1
@@ -133,6 +140,7 @@ impl BorrowState {
         let edge_to = DomainVec[i64].with_capacity(64)
         let events = DomainVec[HirLifetimeEvent].with_capacity(32)
         let loans = DomainVec[HirLoan].with_capacity(8)
+        let mut_loans = DomainVec[HirLoan].with_capacity(8)
         // Entry CFG block 0
         events.push(HirLifetimeEvent {})
         return BorrowState {
@@ -159,6 +167,10 @@ impl BorrowState {
             cfg_edge_to: edge_to,
             cfg_events: events,
             cfg_loans: loans,
+            cfg_mut_loans: mut_loans,
+            loan_link_holder: DomainVec[LocalId].with_capacity(8),
+            loan_link_owner: DomainVec[LocalId].with_capacity(8),
+            local_init_expr: init_exprs,
             cur_cfg_block: 0,
         }
     }
@@ -185,6 +197,10 @@ impl BorrowState {
         self.cfg_edge_to.destroy()
         self.cfg_events.destroy()
         self.cfg_loans.destroy()
+        self.cfg_mut_loans.destroy()
+        self.loan_link_holder.destroy()
+        self.loan_link_owner.destroy()
+        self.local_init_expr.destroy()
     }
 
     fn slot(self, lid: LocalId) -> i64 {
@@ -306,18 +322,222 @@ fn build_packed_cfg(events: DomainVec[HirLifetimeEvent], edge_from: DomainVec[i6
     return (blocks, edges)
 }
 
+fn check_mut_loan_exclusivity(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
+                              events: DomainVec[HirLifetimeEvent], loans: DomainVec[HirLoan]) -> bool {
+    let n = blocks.len()
+    if n == 0 || n != events.len() || loans.len() == 0 { return false }
+    let head = DomainVec[i64].with_capacity(n)
+    let previous = DomainVec[i64].with_capacity(edges.len())
+    let source = DomainVec[i64].with_capacity(edges.len())
+    let queue = DomainVec[i64].with_capacity(n)
+    let reachable = DomainVec[bool].with_capacity(n)
+    let active = DomainVec[i64].with_capacity(n)
+    let witness = DomainVec[i64].with_capacity(n)
+    defer head.destroy()
+    defer previous.destroy()
+    defer source.destroy()
+    defer queue.destroy()
+    defer reachable.destroy()
+    defer active.destroy()
+    defer witness.destroy()
+    for i in 0..n {
+        head.push(-1)
+        reachable.push(false)
+        active.push(-1)
+        witness.push(-1)
+    }
+    let mut start: i64 = 0
+    for i in 0..n {
+        let end = blocks.index_get(i).successor_end
+        if end < start || end > edges.len() { return false }
+        for e in start..end {
+            let target = edges.index_get(e)
+            if target < 0 || target >= n { return false }
+            previous.push(head.index_get(target))
+            source.push(i)
+            let mut h = head
+            h.index_set(target, e)
+        }
+        start = end
+    }
+    if start != edges.len() { return false }
+    let mut r_mut = reachable
+    r_mut.index_set(0, true)
+    queue.push(0)
+    let mut cursor: i64 = 0
+    while cursor < queue.len() {
+        let i = queue.index_get(cursor)
+        cursor += 1
+        let begin = if i == 0 { 0 } else { blocks.index_get(i - 1).successor_end }
+        for e in begin..blocks.index_get(i).successor_end {
+            let target = edges.index_get(e)
+            if !reachable.index_get(target) {
+                r_mut.index_set(target, true)
+                queue.push(target)
+            }
+        }
+    }
+    for k in 0..loans.len() {
+        let loan = loans.index_get(k)
+        if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
+           loan.issued < 0 || loan.issued >= n { continue }
+        let event = events.index_get(loan.issued)
+        if !event.defines || event.binding != loan.holder { continue }
+        if !reachable.index_get(loan.issued) { continue }
+        queue.clear()
+        queue.push(loan.issued)
+        let mut a_mut = active
+        a_mut.index_set(loan.issued, k)
+        cursor = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            let begin = if i == 0 { 0 } else { blocks.index_get(i - 1).successor_end }
+            for e in begin..blocks.index_get(i).successor_end {
+                let target = edges.index_get(e)
+                if active.index_get(target) == k { continue }
+                let next = events.index_get(target)
+                if next.binding == loan.holder && next.defines { continue }
+                a_mut.index_set(target, k)
+                queue.push(target)
+            }
+        }
+        queue.clear()
+        let mut w_mut = witness
+        for i in 0..n {
+            let access = events.index_get(i)
+            let holder_use = access.reads || (access.invalidates && !access.defines)
+            let use_id = if access.binding == loan.holder && holder_use && active.index_get(i) == k { i } else { -1 }
+            w_mut.index_set(i, use_id)
+            if use_id >= 0 { queue.push(i) }
+        }
+        cursor = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            if i == loan.issued { continue }
+            let access = events.index_get(i)
+            if access.binding == loan.owner && (access.reads || access.invalidates) {
+                return true
+            }
+            let mut edge = head.index_get(i)
+            while edge >= 0 {
+                let pred = source.index_get(edge)
+                if active.index_get(pred) == k && witness.index_get(pred) < 0 {
+                    w_mut.index_set(pred, witness.index_get(i))
+                    queue.push(pred)
+                }
+                edge = previous.index_get(edge)
+            }
+        }
+    }
+    return false
+}
+
 fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
-    if bs.cfg_loans.len() == 0 { return }
+    if bs.cfg_loans.len() == 0 && bs.cfg_mut_loans.len() == 0 { return }
     let (packed_blocks, packed_edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
     defer packed_blocks.destroy()
     defer packed_edges.destroy()
-    let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
-    // A completed analysis has no conflict. Omitted negative defaults
-    // can read as zero across packages, which is the synthetic entry.
-    if !lt_res.complete && lt_res.conflict > 0 {
+    let mut conflict = false
+    if bs.cfg_loans.len() > 0 {
+        let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
+        // A completed analysis has no conflict. Omitted negative defaults
+        // can read as zero across packages, which is the synthetic entry.
+        if !lt_res.complete && lt_res.conflict > 0 {
+            conflict = true
+        }
+    }
+    if !conflict && bs.cfg_mut_loans.len() > 0 {
+        if check_mut_loan_exclusivity(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_mut_loans) {
+            conflict = true
+        }
+    }
+    if conflict {
         hir.diags.error("E0712", span,
             "cannot move or modify an owner while its slice is borrowed")
     }
+}
+
+fn hir_type_contains_mut_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE_MUT { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_mut_slice_depth(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_mut_slice_depth(hir, r.first, depth + 1) ||
+            hir_type_contains_mut_slice_depth(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_mut_slice_depth(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_mut_slice_depth(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() { break }
+                let vd = hir.variants.index_get(vidx)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() { break }
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                    if hir_type_contains_mut_slice_depth(hir, pty, depth + 1) {
+                        return true
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
 }
 
 fn peel_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
@@ -391,6 +611,972 @@ fn expr_loan_owner_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
         return hir.locals.index_get(hir_i64(e.data0)).loan_owner_local
     }
     return HIR_NONE
+}
+
+fn hir_type_contains_array_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_ARRAY { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_array_depth(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_array_depth(hir, r.first, depth + 1) ||
+            hir_type_contains_array_depth(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_array_depth(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if str_eq(hir.pool.sym_text(td.name_sym), "ChunksMut") {
+                return true
+            }
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_array_depth(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn hir_type_contains_mut_slice(hir: TypedHir, tid: TypeId) -> bool {
+    return hir_type_contains_mut_slice_depth(hir, tid, 0)
+}
+
+fn hir_type_is_mut_slice_view_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE_MUT { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_is_mut_slice_view_depth(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_is_mut_slice_view_depth(hir, r.first, depth + 1) ||
+            hir_type_is_mut_slice_view_depth(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_is_mut_slice_view_depth(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let sname = hir.pool.sym_text(hir.types.index_get(hir_i64(def_id)).name_sym)
+            if str_eq(sname, "ChunksMut") || str_starts_with(sname, "ChunksMut$m$") {
+                return true
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn hir_type_may_hold_borrow(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    if hir.pool.is_error_or_unknown(tid) { return true }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_PARAM ||
+       r.kind == HIR_TY_CLOSURE || r.kind == HIR_TY_DYN || r.kind == HIR_TY_FIELD_PROJ {
+        return true
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_may_hold_borrow(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_may_hold_borrow(hir, r.first, depth + 1) ||
+            hir_type_may_hold_borrow(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_may_hold_borrow(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if str_eq(hir.pool.sym_text(td.name_sym), "ChunksMut") {
+                return true
+            }
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_may_hold_borrow(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() { break }
+                let vd = hir.variants.index_get(vidx)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() { break }
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                    if hir_type_may_hold_borrow(hir, pty, depth + 1) {
+                        return true
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn push_unique_local_b(out: DomainVec[LocalId], lid: LocalId) -> void {
+    if lid == HIR_NONE { return }
+    let mut i: i64 = 0
+    while i < out.len() {
+        if out.index_get(i) == lid { return }
+        i += 1
+    }
+    out.push(lid)
+}
+
+fn hir_type_contains_any_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_any_slice_depth(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_any_slice_depth(hir, r.first, depth + 1) ||
+            hir_type_contains_any_slice_depth(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_any_slice_depth(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_any_slice_depth(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() { break }
+                let vd = hir.variants.index_get(vidx)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() { break }
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                    if hir_type_contains_any_slice_depth(hir, pty, depth + 1) {
+                        return true
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn hir_type_contains_ro_slice_depth(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE { return true }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_ro_slice_depth(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_ro_slice_depth(hir, r.first, depth + 1) ||
+            hir_type_contains_ro_slice_depth(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if hir_type_contains_ro_slice_depth(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fidx = hir_i64(td.field_start) + fi
+                if fidx >= hir.fields.len() { break }
+                let fd = hir.fields.index_get(fidx)
+                let fty = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                if hir_type_contains_ro_slice_depth(hir, fty, depth + 1) {
+                    return true
+                }
+                fi += 1
+            }
+        }
+        return false
+    }
+    if r.kind == HIR_TY_ENUM {
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vidx = hir_i64(td.variant_start) + vi
+                if vidx >= hir.variants.len() { break }
+                let vd = hir.variants.index_get(vidx)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pidx = hir_i64(vd.payload_start) + pi
+                    if pidx >= hir.extra_u32.len() { break }
+                    let raw_pty = hir.extra_u32.index_get(pidx)
+                    let pty = if targs.len() > 0 { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                    if hir_type_contains_ro_slice_depth(hir, pty, depth + 1) {
+                        return true
+                    }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+        return false
+    }
+    return false
+}
+
+fn call_arg_is_borrowable_b(hir: TypedHir, call_e: HirExpr, arg_idx: i64, arg_eid: ExprId) -> bool {
+    if arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return false }
+    if arg_idx == 0 && (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        return true
+    }
+    let ae = hir.exprs.index_get(hir_i64(arg_eid))
+    let tk = hir.pool.type_row(ae.type_id).kind
+    if arg_idx == 0 && call_e.kind == HIR_EXPR_METHOD_CALL {
+        if call_e.data2 <= 1 || hir_type_contains_mut_slice(hir, ae.type_id) ||
+           hir_type_contains_mut_slice(hir, call_e.type_id) ||
+           hir_name_is_slice_borrow(hir_resolved_callee_name(hir, call_e)) ||
+           tk == HIR_TY_SLICE || tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+           tk == HIR_TY_PARAM || tk == HIR_TY_DYN {
+            return true
+        }
+        return false
+    }
+    if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 && (arg_idx > 0 || call_e.kind != HIR_EXPR_METHOD_CALL) { return true }
+    if tk == HIR_TY_SLICE_MUT || tk == HIR_TY_REF ||
+       tk == HIR_TY_PARAM || tk == HIR_TY_DYN { return true }
+    if tk == HIR_TY_SLICE {
+        return hir_type_contains_ro_slice_depth(hir, call_e.type_id, 0)
+    }
+    if hir_type_contains_mut_slice(hir, ae.type_id) { return true }
+    if hir_type_contains_any_slice_depth(hir, ae.type_id, 0) {
+        return hir_type_contains_ro_slice_depth(hir, call_e.type_id, 0)
+    }
+    if (call_e.flags & HIR_EFLAG_BUILTIN) == 0 && call_e.kind != HIR_EXPR_INDIRECT_CALL {
+        if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(hir_i64(call_e.data3))
+                if arg_idx == 0 && tm.has_self { return true }
+                if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
+                    let pm = hir.params.index_get(hir_i64(tm.param_start) + arg_idx)
+                    if pm.is_mut || pm.is_self { return true }
+                }
+            }
+        } else if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.funcs.len() {
+            let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
+            if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(cfn.param_start) + arg_idx)
+                if pm.is_mut || pm.is_self { return true }
+            }
+        }
+    }
+    return false
+}
+
+fn expr_unwrap_borrow_root(hir: TypedHir, expr_id: ExprId, depth: i64) -> LocalId {
+    if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL { return e.data0 }
+    if e.kind == HIR_EXPR_FIELD {
+        return expr_unwrap_borrow_root(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        return expr_unwrap_borrow_root(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        return expr_unwrap_borrow_root(hir, e.data1, depth + 1)
+    }
+    if expr_is_slice_borrow_loan(hir, e) {
+        if e.kind == HIR_EXPR_FIELD_OP {
+            return expr_unwrap_borrow_root(hir, e.data1, depth + 1)
+        }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+           e.data1 != HIR_NONE && e.data2 > 0 {
+            let mut ai: i64 = 0
+            while ai < hir_i64(e.data2) {
+                let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                    let lid = expr_unwrap_borrow_root(hir, arg_eid, depth + 1)
+                    if lid != HIR_NONE { return lid }
+                }
+                ai += 1
+            }
+        }
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
+        return expr_unwrap_borrow_root(hir, e.data0, depth + 1)
+    }
+    return HIR_NONE
+}
+
+fn collect_expr_borrow_roots(hir: TypedHir, expr_id: ExprId, out: DomainVec[LocalId], depth: i64) -> void {
+    if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        push_unique_local_b(out, e.data0)
+        return
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        collect_expr_borrow_roots(hir, e.data1, out, depth + 1)
+        return
+    }
+    if expr_is_slice_borrow_loan(hir, e) {
+        if e.kind == HIR_EXPR_FIELD_OP {
+            collect_expr_borrow_roots(hir, e.data1, out, depth + 1)
+            return
+        }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+           e.data1 != HIR_NONE && e.data2 > 0 {
+            let mut ai: i64 = 0
+            while ai < hir_i64(e.data2) {
+                let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                    collect_expr_borrow_roots(hir, arg_eid, out, depth + 1)
+                }
+                ai += 1
+            }
+            return
+        }
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
+        collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            collect_expr_borrow_roots(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_IF {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            collect_expr_borrow_roots(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, out, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            collect_expr_borrow_roots(hir, e.data2, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut mi: i64 = 0
+        while mi < a_len {
+            let body_idx = a_start + mi * 3 + 2
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                collect_expr_borrow_roots(hir, hir.extra_u32.index_get(body_idx), out, depth + 1)
+            }
+            mi += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+        collect_expr_borrow_roots(hir, e.data1, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        collect_expr_borrow_roots(hir, e.data2, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        let mut ti: i64 = 0
+        while ti < hir_i64(e.data1) {
+            collect_expr_borrow_roots(hir, hir.extra_u32.index_get(hir_i64(e.data0) + ti), out, depth + 1)
+            ti += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut fi: i64 = 0
+        while fi < hir_i64(e.data2) {
+            collect_expr_borrow_roots(hir, hir.extra_u32.index_get(hir_i64(e.data1) + fi), out, depth + 1)
+            fi += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            if e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err") {
+                collect_expr_borrow_roots(hir, e.data1, out, depth + 1)
+            }
+        }
+        return
+    }
+}
+
+fn collect_local_direct_owners(hir: TypedHir, bs: BorrowState, lid: LocalId, out: DomainVec[LocalId]) -> void {
+    if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
+    let lo = hir.locals.index_get(hir_i64(lid)).loan_owner_local
+    if lo != HIR_NONE && lo != lid {
+        push_unique_local_b(out, lo)
+    }
+    let mut i: i64 = 0
+    while i < bs.loan_link_holder.len() {
+        if bs.loan_link_holder.index_get(i) == lid {
+            let ow = bs.loan_link_owner.index_get(i)
+            if ow != HIR_NONE && ow != lid {
+                push_unique_local_b(out, ow)
+            }
+        }
+        i += 1
+    }
+}
+
+fn collect_expr_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
+                            include_direct_mut_local: bool, out: DomainVec[LocalId], depth: i64) -> void {
+    if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if !hir_type_may_hold_borrow(hir, e.type_id, 0) { return }
+    if expr_is_slice_borrow_loan(hir, e) {
+        collect_expr_borrow_roots(hir, expr_id, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            let ek = hir.pool.type_row(e.type_id).kind
+            if ek == HIR_TY_SLICE || ek == HIR_TY_SLICE_MUT {
+                collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+            }
+            return
+        }
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            if include_direct_mut_local && hir_type_is_mut_slice_view_depth(hir, e.type_id, 0) {
+                collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+            }
+            collect_expr_loan_owners(hir, bs, e.data0, false, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+        if include_direct_mut_local && hir_type_is_mut_slice_view_depth(hir, e.type_id, 0) {
+            push_unique_local_b(out, e.data0)
+        }
+        collect_local_direct_owners(hir, bs, e.data0, out)
+        return
+    }
+    if e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+        if include_direct_mut_local && hir_type_is_mut_slice_view_depth(hir, e.type_id, 0) {
+            collect_expr_borrow_roots(hir, e.data0, out, depth + 1)
+        }
+        let base_e = hir.exprs.index_get(hir_i64(e.data0))
+        if hir.pool.type_row(base_e.type_id).kind == HIR_TY_TUPLE && base_e.kind == HIR_EXPR_LOCAL &&
+           base_e.data0 != HIR_NONE && hir_i64(base_e.data0) < hir.locals.len() {
+            collect_local_direct_owners(hir, bs, base_e.data0, out)
+            return
+        }
+        collect_expr_loan_owners(hir, bs, e.data0, false, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        collect_expr_loan_owners(hir, bs, e.data2, include_direct_mut_local, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        let mut ti: i64 = 0
+        while ti < hir_i64(e.data1) {
+            collect_expr_loan_owners(hir, bs, hir.extra_u32.index_get(hir_i64(e.data0) + ti),
+                include_direct_mut_local, out, depth + 1)
+            ti += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut fi: i64 = 0
+        while fi < hir_i64(e.data2) {
+            collect_expr_loan_owners(hir, bs, hir.extra_u32.index_get(hir_i64(e.data1) + fi),
+                include_direct_mut_local, out, depth + 1)
+            fi += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            if e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err") {
+                collect_expr_loan_owners(hir, bs, e.data1, include_direct_mut_local, out, depth + 1)
+            }
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
+        collect_expr_loan_owners(hir, bs, e.data0, include_direct_mut_local, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        collect_expr_loan_owners(hir, bs, e.data0, include_direct_mut_local, out, depth + 1)
+        collect_expr_loan_owners(hir, bs, e.data1, include_direct_mut_local, out, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            collect_expr_loan_owners(hir, bs, hir.blocks.index_get(hir_i64(e.data0)).tail_expr,
+                include_direct_mut_local, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_IF {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            collect_expr_loan_owners(hir, bs, hir.blocks.index_get(hir_i64(e.data1)).tail_expr,
+                include_direct_mut_local, out, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            collect_expr_loan_owners(hir, bs, e.data2, include_direct_mut_local, out, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut mi: i64 = 0
+        while mi < a_len {
+            let body_idx = a_start + mi * 3 + 2
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                collect_expr_loan_owners(hir, bs, hir.extra_u32.index_get(body_idx),
+                    include_direct_mut_local, out, depth + 1)
+            }
+            mi += 1
+        }
+    }
+}
+
+fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: LocalId) -> bool {
+    if start_lid == HIR_NONE || hir_i64(start_lid) >= hir.locals.len() { return true }
+    let queue = DomainVec[LocalId].with_capacity(8)
+    let visited = DomainVec[LocalId].with_capacity(8)
+    defer queue.destroy()
+    defer visited.destroy()
+    queue.push(start_lid)
+    visited.push(start_lid)
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.index_get(head)
+        head += 1
+        if cur == HIR_NONE || hir_i64(cur) >= hir.locals.len() { continue }
+        let parents = DomainVec[LocalId].with_capacity(4)
+        collect_local_direct_owners(hir, bs, cur, parents)
+        if parents.len() > 0 {
+            let mut pi: i64 = 0
+            while pi < parents.len() {
+                let p = parents.index_get(pi)
+                let mut seen = false
+                let mut vi: i64 = 0
+                while vi < visited.len() {
+                    if visited.index_get(vi) == p { seen = true; break }
+                    vi += 1
+                }
+                if !seen {
+                    visited.push(p)
+                    queue.push(p)
+                }
+                pi += 1
+            }
+            parents.destroy()
+            continue
+        }
+        parents.destroy()
+        let ult = hir.locals.index_get(hir_i64(cur))
+        let utk = hir.pool.type_row(ult.type_id).kind
+        if !ult.is_param {
+            let local_handle_ok = !ult.is_unique &&
+                (utk == HIR_TY_SLICE || utk == HIR_TY_SLICE_MUT ||
+                 (hir_type_contains_mut_slice(hir, ult.type_id) && !hir_type_contains_array_depth(hir, ult.type_id, 0)))
+            if local_handle_ok { continue }
+            return false
+        }
+        let is_borrowed_param = is_borrowed_param_slice_return(hir, bs.body_id, cur)
+        let is_handle_param = utk == HIR_TY_SLICE || utk == HIR_TY_SLICE_MUT || utk == HIR_TY_REF ||
+            utk == HIR_TY_PTR || utk == HIR_TY_PTR_MUT ||
+            hir_type_contains_any_slice_depth(hir, ult.type_id, 0)
+        let param_ok = is_handle_param ||
+            (is_borrowed_param && utk != HIR_TY_STRING &&
+                (ult.is_mut || ult.is_unique || utk == HIR_TY_PARAM || utk == HIR_TY_DYN ||
+                 str_eq(hir.pool.sym_text(ult.name_sym), "self")))
+        if !param_ok { return false }
+    }
+    return true
+}
+
+fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan) -> void {
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, val_e, false, owners, 0)
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let owner = owners.index_get(i)
+        if !local_borrow_can_escape_return(hir, bs, owner) {
+            hir.diags.error("E0712", span,
+                "cannot return a borrowed slice from `" +
+                hir.pool.sym_text(hir.locals.index_get(hir_i64(owner)).name_sym) + "`")
+            return
+        }
+        i += 1
+    }
+}
+
+fn local_borrows_from(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, target_owner: LocalId) -> bool {
+    if holder_lid == HIR_NONE || target_owner == HIR_NONE { return false }
+    let queue = DomainVec[LocalId].with_capacity(8)
+    let visited = DomainVec[LocalId].with_capacity(8)
+    defer queue.destroy()
+    defer visited.destroy()
+    queue.push(holder_lid)
+    visited.push(holder_lid)
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.index_get(head)
+        head += 1
+        let parents = DomainVec[LocalId].with_capacity(4)
+        collect_local_direct_owners(hir, bs, cur, parents)
+        let mut pi: i64 = 0
+        while pi < parents.len() {
+            let p = parents.index_get(pi)
+            if p == target_owner {
+                parents.destroy()
+                return true
+            }
+            let mut seen = false
+            let mut vi: i64 = 0
+            while vi < visited.len() {
+                if visited.index_get(vi) == p { seen = true; break }
+                vi += 1
+            }
+            if !seen {
+                visited.push(p)
+                queue.push(p)
+            }
+            pi += 1
+        }
+        parents.destroy()
+    }
+    return false
+}
+
+fn extract_assign_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
+    let mut cur = expr_id
+    let mut depth: i64 = 0
+    while cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() && depth < 32 {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_LOCAL { return e.data0 }
+        if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD {
+            cur = e.data0
+        } else if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+            cur = e.data1
+        } else {
+            break
+        }
+        depth += 1
+    }
+    return HIR_NONE
+}
+
+fn bs_add_loan_link(bs: BorrowState, holder_lid: LocalId, owner_lid: LocalId) -> void {
+    if holder_lid == HIR_NONE || owner_lid == HIR_NONE || holder_lid == owner_lid { return }
+    let mut i: i64 = 0
+    while i < bs.loan_link_holder.len() {
+        if bs.loan_link_holder.index_get(i) == holder_lid && bs.loan_link_owner.index_get(i) == owner_lid {
+            return
+        }
+        i += 1
+    }
+    bs.loan_link_holder.push(holder_lid)
+    bs.loan_link_owner.push(owner_lid)
+}
+
+fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: LocalId,
+                                   direct_owners: DomainVec[LocalId], def_blk: i64, is_mut_loan: bool) -> void {
+    if direct_owners.len() == 0 { return }
+    let queue = DomainVec[LocalId].with_capacity(direct_owners.len() + 4)
+    let visited = DomainVec[LocalId].with_capacity(direct_owners.len() + 4)
+    defer queue.destroy()
+    defer visited.destroy()
+    visited.push(holder_lid)
+    let mut di: i64 = 0
+    while di < direct_owners.len() {
+        let ow = direct_owners.index_get(di)
+        if ow != HIR_NONE && ow != holder_lid {
+            bs_add_loan_link(bs, holder_lid, ow)
+            let mut seen = false
+            let mut vi: i64 = 0
+            while vi < visited.len() {
+                if visited.index_get(vi) == ow { seen = true; break }
+                vi += 1
+            }
+            if !seen {
+                visited.push(ow)
+                queue.push(ow)
+            }
+        }
+        di += 1
+    }
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let anc = queue.index_get(head)
+        head += 1
+        if anc != holder_lid && bs.slot(anc) >= 0 {
+            bs.cfg_loans.push(HirLoan {
+                owner: hir_i64(anc),
+                holder: hir_i64(holder_lid),
+                issued: def_blk,
+            })
+            if is_mut_loan {
+                bs.cfg_mut_loans.push(HirLoan {
+                    owner: hir_i64(anc),
+                    holder: hir_i64(holder_lid),
+                    issued: def_blk,
+                })
+            }
+        }
+        let parents = DomainVec[LocalId].with_capacity(4)
+        collect_local_direct_owners(hir, bs, anc, parents)
+        let mut pi: i64 = 0
+        while pi < parents.len() {
+            let p = parents.index_get(pi)
+            let mut seen = false
+            let mut vi: i64 = 0
+            while vi < visited.len() {
+                if visited.index_get(vi) == p { seen = true; break }
+                vi += 1
+            }
+            if !seen {
+                visited.push(p)
+                queue.push(p)
+            }
+            pi += 1
+        }
+        parents.destroy()
+    }
+}
+
+fn collect_pat_locals_b(hir: TypedHir, pat_id: u32, out: DomainVec[LocalId], depth: i64) -> void {
+    if depth > 16 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    let pat = hir.pats.index_get(hir_i64(pat_id))
+    if pat.kind == HIR_PAT_BIND {
+        if pat.local_id != HIR_NONE { out.push(pat.local_id) }
+        return
+    }
+    if pat.kind == HIR_PAT_TUPLE || pat.kind == HIR_PAT_SLICE || pat.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(pat.data1) {
+            collect_pat_locals_b(hir, hir.extra_u32.index_get(hir_i64(pat.data0) + i), out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_VARIANT {
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            collect_pat_locals_b(hir, hir.extra_u32.index_get(hir_i64(pat.data1) + i), out, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_STRUCT {
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let pidx = hir_i64(pat.data0) + i * 2 + 1
+            if pidx >= 0 && pidx < hir.extra_u32.len() {
+                collect_pat_locals_b(hir, hir.extra_u32.index_get(pidx), out, depth + 1)
+            }
+            i += 1
+        }
+    }
+}
+
+fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32, scrut_e: ExprId) -> BorrowState {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return bs }
+    let p_lids = DomainVec[LocalId].with_capacity(2)
+    defer p_lids.destroy()
+    collect_pat_locals_b(hir, pat_id, p_lids, 0)
+    let mut pi: i64 = 0
+    while pi < p_lids.len() {
+        let p_lid = p_lids.index_get(pi)
+        let mut dup = false
+        let mut prev: i64 = 0
+        while prev < pi {
+            if p_lids.index_get(prev) == p_lid { dup = true; break }
+            prev += 1
+        }
+        if !dup {
+            let psl = bs.slot(p_lid)
+            if psl >= 0 {
+                bs.set_own(p_lid, OWN_ALIVE)
+                let mut ld = bs.decl_loop_depth
+                ld.index_set(psl, bs.loop_depth)
+                let db = bs.emit_cfg_event(HirLifetimeEvent {
+                    binding: hir_i64(p_lid),
+                    defines: true,
+                    reads: false,
+                    invalidates: false,
+                })
+                let ploc = hir.locals.index_get(hir_i64(p_lid))
+                if hir_type_may_hold_borrow(hir, ploc.type_id, 0) {
+                    let powners = DomainVec[LocalId].with_capacity(4)
+                    if ploc.loan_owner_local != HIR_NONE {
+                        push_unique_local_b(powners, ploc.loan_owner_local)
+                    }
+                    collect_expr_loan_owners(hir, bs, scrut_e, true, powners, 0)
+                    if powners.len() > 0 {
+                        bs_record_loans_for_holder_list(hir, bs, p_lid, powners, db,
+                            hir_type_is_mut_slice_view_depth(hir, ploc.type_id, 0))
+                    }
+                    powners.destroy()
+                }
+            }
+        }
+        pi += 1
+    }
+    return bs
 }
 
 fn bs_record_loop_break(bs: BorrowState) -> void {
@@ -669,36 +1855,42 @@ fn subslice_step_overlaps(hir: TypedHir, sub: PlaceStep, other: PlaceStep) -> bo
     }
     if other.kind == PROJ_INDEX_CONST {
         let idx = other.const_idx
+        if sub.has_start && sub.has_end && sub.start_idx >= sub.end_idx { return false }
         if sub.has_start && idx < sub.start_idx { return false }
         if sub.has_end && idx >= sub.end_idx { return false }
-        if sub.has_start && sub.has_end {
-            return sub.start_idx < sub.end_idx
-        }
-        if sub.has_start && is_open_end_subslice(hir, sub) {
-            return true
-        }
-        return false
+        return true
+    }
+    if other.kind == PROJ_INDEX_LOCAL || other.kind == PROJ_INDEX_DYNAMIC {
+        if sub.has_start && sub.has_end && sub.start_idx >= sub.end_idx { return false }
+        return true
     }
     if other.kind == PROJ_SUBSLICE {
-        if is_full_subslice_step(hir, other) { return true }
+        if is_full_subslice_step(hir, other) {
+            if sub.has_start && sub.has_end && sub.start_idx >= sub.end_idx { return false }
+            return true
+        }
         if sub.has_start && sub.has_end && sub.start_idx >= sub.end_idx { return false }
         if other.has_start && other.has_end && other.start_idx >= other.end_idx { return false }
         if sub.has_start && other.has_end && sub.start_idx >= other.end_idx { return false }
         if other.has_start && sub.has_end && other.start_idx >= sub.end_idx { return false }
-        let sub_known_end = sub.has_end || is_open_end_subslice(hir, sub)
-        let other_known_end = other.has_end || is_open_end_subslice(hir, other)
-        if sub.has_start && other.has_start && sub_known_end && other_known_end { return true }
         if sub.sym_or_local != HIR_NONE && other.sym_or_local != HIR_NONE &&
            hir_i64(sub.sym_or_local) < hir.exprs.len() && hir_i64(other.sym_or_local) < hir.exprs.len() {
             let ea = hir.exprs.index_get(hir_i64(sub.sym_or_local))
             let eb = hir.exprs.index_get(hir_i64(other.sym_or_local))
-            let start_eq = (ea.data1 == HIR_NONE && eb.data1 == HIR_NONE) ||
-                hir_exprs_structurally_equal(hir, ea.data1, eb.data1, 0)
-            let end_eq = (ea.data2 == HIR_NONE && eb.data2 == HIR_NONE) ||
-                (ea.data3 == eb.data3 && hir_exprs_structurally_equal(hir, ea.data2, eb.data2, 0))
-            return start_eq && end_eq
+            if ea.kind == HIR_EXPR_INDEX && (ea.flags & HIR_EFLAG_SUBSLICE) != 0 &&
+               eb.kind == HIR_EXPR_INDEX && (eb.flags & HIR_EFLAG_SUBSLICE) != 0 {
+                let incl_mask = hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))
+                if ea.data2 != HIR_NONE && eb.data1 != HIR_NONE && (ea.data3 & incl_mask) == 0 &&
+                   hir_exprs_structurally_equal(hir, ea.data2, eb.data1, 0) {
+                    return false
+                }
+                if eb.data2 != HIR_NONE && ea.data1 != HIR_NONE && (eb.data3 & incl_mask) == 0 &&
+                   hir_exprs_structurally_equal(hir, eb.data2, ea.data1, 0) {
+                    return false
+                }
+            }
         }
-        return false
+        return true
     }
     return false
 }
@@ -791,6 +1983,25 @@ fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[Place
     return HIR_NONE
 }
 
+fn subslice_steps_equal_start(hir: TypedHir, sa: PlaceStep, sb: PlaceStep) -> bool {
+    if sa.has_start && sb.has_start {
+        return sa.start_idx == sb.start_idx
+    }
+    if sa.sym_or_local != HIR_NONE && sb.sym_or_local != HIR_NONE &&
+       hir_i64(sa.sym_or_local) < hir.exprs.len() && hir_i64(sb.sym_or_local) < hir.exprs.len() {
+        let ea = hir.exprs.index_get(hir_i64(sa.sym_or_local))
+        let eb = hir.exprs.index_get(hir_i64(sb.sym_or_local))
+        if ea.kind == HIR_EXPR_INDEX && (ea.flags & HIR_EFLAG_SUBSLICE) != 0 &&
+           eb.kind == HIR_EXPR_INDEX && (eb.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            if ea.data1 == HIR_NONE && eb.data1 == HIR_NONE { return true }
+            if ea.data1 != HIR_NONE && eb.data1 != HIR_NONE {
+                return hir_exprs_structurally_equal(hir, ea.data1, eb.data1, 0)
+            }
+        }
+    }
+    return false
+}
+
 fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: DomainVec[PlaceStep]) -> bool {
     if a.root_id == HIR_NONE || b.root_id == HIR_NONE || a.root_id != b.root_id {
         return false
@@ -804,6 +2015,15 @@ fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: D
             if sa.sym_or_local != sb.sym_or_local { return false }
         } else if sa.kind == PROJ_INDEX_CONST && sb.kind == PROJ_INDEX_CONST {
             if sa.const_idx != sb.const_idx { return false }
+        } else if sa.kind == PROJ_SUBSLICE && sb.kind == PROJ_SUBSLICE {
+            if !subslice_step_overlaps(hir, sa, sb) { return false }
+            if !subslice_steps_equal_start(hir, sa, sb) { return true }
+        } else if sa.kind == PROJ_SUBSLICE {
+            if !subslice_step_overlaps(hir, sa, sb) { return false }
+            return true
+        } else if sb.kind == PROJ_SUBSLICE {
+            if !subslice_step_overlaps(hir, sb, sa) { return false }
+            return true
         } else if sa.kind == PROJ_INDEX_LOCAL && sb.kind == PROJ_INDEX_LOCAL {
             // Two runtime indices may have the same value even when their locals differ.
             // Only constant indices can prove disjointness here.
@@ -813,10 +2033,6 @@ fn loaned_places_overlap(hir: TypedHir, a: LoanedPlace, b: LoanedPlace, steps: D
         } else if sa.kind == PROJ_INDEX_LOCAL || sa.kind == PROJ_INDEX_DYNAMIC ||
                   sb.kind == PROJ_INDEX_LOCAL || sb.kind == PROJ_INDEX_DYNAMIC {
             // A runtime index may equal a constant or another runtime index.
-        } else if sa.kind == PROJ_SUBSLICE {
-            if !subslice_step_overlaps(hir, sa, sb) { return false }
-        } else if sb.kind == PROJ_SUBSLICE {
-            if !subslice_step_overlaps(hir, sb, sa) { return false }
         } else if sa.kind == PROJ_DEREF && sb.kind == PROJ_DEREF {
             // Same deref step; continue comparing inner projections.
         } else {
@@ -876,7 +2092,280 @@ fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
     }
 }
 
-fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i64) -> void {
+fn extract_slice_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[PlaceStep]) -> LocalId {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return HIR_NONE }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+       (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+       e.data1 != HIR_NONE && e.data2 > 0 {
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
+            let bname = hir.pool.sym_text(e.data3)
+            if str_eq(bname, "$prim.slice_subslice_mut") && e.data2 >= 3 {
+                let a0 = hir.extra_u32.index_get(hir_i64(e.data1))
+                let root = extract_slice_place_path(hir, a0, steps_out)
+                if root == HIR_NONE { return HIR_NONE }
+                let s_expr = hir.extra_u32.index_get(hir_i64(e.data1) + 1)
+                let e_expr = hir.extra_u32.index_get(hir_i64(e.data1) + 2)
+                let (ok_s, vs) = extract_const_int_expr(hir, s_expr)
+                let (ok_e, ve) = extract_const_int_expr(hir, e_expr)
+                steps_out.push(PlaceStep {
+                    kind: PROJ_SUBSLICE, sym_or_local: HIR_NONE, const_idx: 0,
+                    has_start: ok_s, start_idx: vs, has_end: ok_e, end_idx: ve,
+                })
+                return root
+            }
+            if e.data2 == 1 &&
+               (str_eq(bname, "$prim.arr_as_mut_slice") || str_eq(bname, "$prim.arr_as_slice") ||
+                str_eq(bname, "$prim.slice_as_slice")) {
+                let a0 = hir.extra_u32.index_get(hir_i64(e.data1))
+                return extract_slice_place_path(hir, a0, steps_out)
+            }
+            return HIR_NONE
+        }
+        return HIR_NONE
+    }
+    if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        let root = extract_slice_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        let mut has_s = false
+        let mut s_val: i64 = 0
+        if e.data1 == HIR_NONE {
+            has_s = true
+            s_val = 0
+        } else {
+            let (ok_s, vs) = extract_const_int_expr(hir, e.data1)
+            has_s = ok_s
+            s_val = vs
+        }
+        let mut has_e = false
+        let mut e_val: i64 = 0
+        if e.data2 != HIR_NONE {
+            let (ok_e, ve) = extract_const_int_expr(hir, e.data2)
+            if ok_e {
+                has_e = true
+                let is_incl = (e.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0
+                e_val = if is_incl { ve + 1 } else { ve }
+            }
+        }
+        steps_out.push(PlaceStep {
+            kind: PROJ_SUBSLICE, sym_or_local: expr_id, const_idx: 0,
+            has_start: has_s, start_idx: s_val, has_end: has_e, end_idx: e_val,
+        })
+        return root
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        let root = extract_slice_place_path(hir, e.data0, steps_out)
+        if root == HIR_NONE { return HIR_NONE }
+        steps_out.push(PlaceStep {
+            kind: PROJ_FIELD, sym_or_local: e.data1, const_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+        })
+        return root
+    }
+    return extract_place_path(hir, expr_id, steps_out)
+}
+
+fn collect_slice_place_paths(hir: TypedHir, expr_id: ExprId, arg_idx: i64, is_mut_s: bool,
+                             places: DomainVec[LoanedPlace], place_arg_idx: DomainVec[i64],
+                             is_mut_sl: DomainVec[bool], steps: DomainVec[PlaceStep], depth: i64) -> void {
+    if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    let is_subslice_builtin = (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE &&
+        str_eq(hir.pool.sym_text(e.data3), "$prim.slice_subslice_mut")
+    if !is_subslice_builtin && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+       (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+       e.data1 != HIR_NONE && e.data2 > 0 {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                collect_slice_place_paths(hir, arg_eid, arg_idx, is_mut_s,
+                    places, place_arg_idx, is_mut_sl, steps, depth + 1)
+            }
+            ai += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            collect_slice_place_paths(hir, hir.blocks.index_get(hir_i64(e.data0)).tail_expr, arg_idx, is_mut_s,
+                places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_IF {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            collect_slice_place_paths(hir, hir.blocks.index_get(hir_i64(e.data1)).tail_expr, arg_idx, is_mut_s,
+                places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        }
+        if e.data2 != HIR_NONE {
+            collect_slice_place_paths(hir, e.data2, arg_idx, is_mut_s,
+                places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut mi: i64 = 0
+        while mi < a_len {
+            let body_idx = a_start + mi * 3 + 2
+            if body_idx >= 0 && body_idx < hir.extra_u32.len() {
+                collect_slice_place_paths(hir, hir.extra_u32.index_get(body_idx), arg_idx, is_mut_s,
+                    places, place_arg_idx, is_mut_sl, steps, depth + 1)
+            }
+            mi += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        collect_slice_place_paths(hir, e.data2, arg_idx, is_mut_s,
+            places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        let mut ti: i64 = 0
+        while ti < hir_i64(e.data1) {
+            let fe_id = hir.extra_u32.index_get(hir_i64(e.data0) + ti)
+            if fe_id != HIR_NONE && hir_i64(fe_id) < hir.exprs.len() {
+                let fe = hir.exprs.index_get(hir_i64(fe_id))
+                let fmut = is_mut_s && hir_type_contains_mut_slice(hir, fe.type_id)
+                if fmut || hir_type_contains_any_slice_depth(hir, fe.type_id, 0) {
+                    collect_slice_place_paths(hir, fe_id, arg_idx, fmut,
+                        places, place_arg_idx, is_mut_sl, steps, depth + 1)
+                }
+            }
+            ti += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut fi: i64 = 0
+        while fi < hir_i64(e.data2) {
+            let fe_id = hir.extra_u32.index_get(hir_i64(e.data1) + fi)
+            if fe_id != HIR_NONE && hir_i64(fe_id) < hir.exprs.len() {
+                let fe = hir.exprs.index_get(hir_i64(fe_id))
+                let fmut = is_mut_s && hir_type_contains_mut_slice(hir, fe.type_id)
+                if fmut || hir_type_contains_any_slice_depth(hir, fe.type_id, 0) {
+                    collect_slice_place_paths(hir, fe_id, arg_idx, fmut,
+                        places, place_arg_idx, is_mut_sl, steps, depth + 1)
+                }
+            }
+            fi += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            if e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err") {
+                let fe = hir.exprs.index_get(hir_i64(e.data1))
+                let fmut = is_mut_s && hir_type_contains_mut_slice(hir, fe.type_id)
+                if fmut || hir_type_contains_any_slice_depth(hir, fe.type_id, 0) {
+                    collect_slice_place_paths(hir, e.data1, arg_idx, fmut,
+                        places, place_arg_idx, is_mut_sl, steps, depth + 1)
+                }
+            }
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
+        collect_slice_place_paths(hir, e.data0, arg_idx, is_mut_s,
+            places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        collect_slice_place_paths(hir, e.data0, arg_idx, is_mut_s,
+            places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        collect_slice_place_paths(hir, e.data1, arg_idx, is_mut_s,
+            places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        return
+    }
+    let s_start = steps.len()
+    let root = extract_slice_place_path(hir, expr_id, steps)
+    if root != HIR_NONE {
+        places.push(LoanedPlace {
+            root_id: root,
+            step_start: s_start,
+            step_len: steps.len() - s_start,
+        })
+        place_arg_idx.push(arg_idx)
+        is_mut_sl.push(is_mut_s)
+    } else {
+        while steps.len() > s_start {
+            let _ = steps.pop()
+        }
+        if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD {
+            collect_slice_place_paths(hir, e.data0, arg_idx, is_mut_s,
+                places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        } else if is_subslice_builtin && e.data1 != HIR_NONE && e.data2 > 0 {
+            let a0 = hir.extra_u32.index_get(hir_i64(e.data1))
+            collect_slice_place_paths(hir, a0, arg_idx, is_mut_s,
+                places, place_arg_idx, is_mut_sl, steps, depth + 1)
+        }
+    }
+}
+
+fn check_call_mut_slice_aliasing(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
+    if a_len < 2 { return }
+    let places = DomainVec[LoanedPlace].with_capacity(a_len + 2)
+    let place_arg_idx = DomainVec[i64].with_capacity(a_len + 2)
+    let is_mut_sl = DomainVec[bool].with_capacity(a_len + 2)
+    let steps = DomainVec[PlaceStep].with_capacity(a_len * 2)
+    defer places.destroy()
+    defer place_arg_idx.destroy()
+    defer is_mut_sl.destroy()
+    defer steps.destroy()
+
+    let mut has_mut_slice = false
+    let mut i: i64 = 0
+    while i < a_len {
+        let ae_id = hir.extra_u32.index_get(a_start + i)
+        if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(ae_id))
+            let tk = hir.pool.type_row(ae.type_id).kind
+            let mut_s = hir_type_contains_mut_slice(hir, ae.type_id)
+            let relevant = mut_s || tk == HIR_TY_SLICE || tk == HIR_TY_REF ||
+                tk == HIR_TY_PTR || tk == HIR_TY_PTR_MUT ||
+                hir_type_contains_any_slice_depth(hir, ae.type_id, 0) ||
+                ae.kind == HIR_EXPR_LOCAL || (ae.flags & HIR_EFLAG_MUT_ARG) != 0
+            if relevant {
+                let before_len = places.len()
+                collect_slice_place_paths(hir, ae_id, i, mut_s, places, place_arg_idx, is_mut_sl, steps, 0)
+                if mut_s && places.len() > before_len { has_mut_slice = true }
+            }
+        }
+        i += 1
+    }
+    if !has_mut_slice || places.len() < 2 { return }
+
+    let mut j: i64 = 0
+    while j < places.len() {
+        let pj = places.index_get(j)
+        let aj = place_arg_idx.index_get(j)
+        let mj = is_mut_sl.index_get(j)
+        let mut k: i64 = j + 1
+        while k < places.len() {
+            if place_arg_idx.index_get(k) != aj {
+                let pk = places.index_get(k)
+                let mk = is_mut_sl.index_get(k)
+                if mj || mk {
+                    if loaned_places_overlap(hir, pj, pk, steps) ||
+                       local_borrows_from(hir, bs, pj.root_id, pk.root_id) ||
+                       local_borrows_from(hir, bs, pk.root_id, pj.root_id) {
+                        hir.diags.error("E0712", e.span,
+                            "cannot move or modify an owner while its slice is borrowed")
+                        return
+                    }
+                }
+            }
+            k += 1
+        }
+        j += 1
+    }
+}
+
+fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     let loaned = DomainVec[LoanedPlace].with_capacity(4)
     defer loaned.destroy()
     let steps = DomainVec[PlaceStep].with_capacity(8)
@@ -1147,7 +2636,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
                 "cannot move or return borrowed `self`; take `move self` instead")
         } else {
             hir.diags.error("E0713", span,
-                "cannot move borrowed non-Copy parameter `" + pname + "`; mark the parameter `move " + pname + "` or `.clone()` it")
+                "cannot move borrowed non-Copy parameter `" + pname + "`; borrow a `[]T` / `[]mut T` view via `.as_slice()` or mark the parameter `move " + pname + "` to transfer ownership; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
     }
 
@@ -1426,12 +2915,23 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     if e.kind == HIR_EXPR_INDEX {
         if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
             hir.diags.error("E0713", e.span,
-                "cannot move non-Copy element out of indexed container; borrow in place or `.clone()` instead")
+                "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
         bs = borrow_check_expr(hir, bs, e.data0, false)
         if e.data1 != HIR_NONE { bs = borrow_check_expr(hir, bs, e.data1, false) }
-        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
-            bs = borrow_check_expr(hir, bs, e.data2, false)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            if e.data2 != HIR_NONE { bs = borrow_check_expr(hir, bs, e.data2, false) }
+            if hir.pool.type_row(e.type_id).kind == HIR_TY_SLICE_MUT {
+                let base_root = extract_assign_root_local(hir, e.data0)
+                if base_root != HIR_NONE && bs.slot(base_root) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(base_root),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
+            }
         }
         return bs
     }
@@ -1555,14 +3055,69 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = bs_note_arena_alloc(bs)
             }
         }
-        check_call_exclusive_loans(hir, e, a_start, a_len)
+        check_call_exclusive_loans(hir, bs, e, a_start, a_len)
+        let mut_self = call_receiver_is_mut_self(hir, e)
+        let mut builtin_mut_recv = false
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
+            let bn = hir.pool.sym_text(e.data3)
+            builtin_mut_recv = str_eq(bn, "$prim.slice_set") || str_eq(bn, "$prim.slice_swap") ||
+                str_eq(bn, "$prim.slice_fill") || str_eq(bn, "$prim.slice_copy_from_slice") ||
+                str_eq(bn, "$prim.slice_subslice_mut") || str_eq(bn, "$prim.slice_split_at_mut") ||
+                str_eq(bn, "$prim.slice_as_mut_ptr") || str_eq(bn, "$prim.arr_as_mut_slice")
+        }
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
             bs = borrow_check_expr(hir, bs, ae_id, consume)
+            let mut mutates_arg = (i == 0 && (mut_self || builtin_mut_recv))
+            if !mutates_arg && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+               hir_type_contains_mut_slice(hir, e.type_id) &&
+               call_arg_is_borrowable_b(hir, e, i, ae_id) {
+                mutates_arg = true
+            }
+            if !mutates_arg && (e.flags & HIR_EFLAG_BUILTIN) == 0 && ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+                let ae = hir.exprs.index_get(hir_i64(ae_id))
+                if hir_type_contains_mut_slice(hir, ae.type_id) {
+                    let mut p_is_ro_slice = false
+                    if hir.pool.type_row(ae.type_id).kind == HIR_TY_SLICE_MUT {
+                        if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+                            if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
+                                let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+                                if i < hir_i64(tm.param_len) && hir_i64(tm.param_start) + i < hir.params.len() {
+                                    let pty = hir.params.index_get(hir_i64(tm.param_start) + i).type_id
+                                    if pty != HIR_NONE && hir.pool.type_row(pty).kind == HIR_TY_SLICE {
+                                        p_is_ro_slice = true
+                                    }
+                                }
+                            }
+                        } else if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+                            let cfn = hir.funcs.index_get(hir_i64(e.data0))
+                            if i < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + i < hir.params.len() {
+                                let pty = hir.params.index_get(hir_i64(cfn.param_start) + i).type_id
+                                if pty != HIR_NONE && hir.pool.type_row(pty).kind == HIR_TY_SLICE {
+                                    p_is_ro_slice = true
+                                }
+                            }
+                        }
+                    }
+                    if !p_is_ro_slice { mutates_arg = true }
+                }
+            }
+            if mutates_arg {
+                let arg_root = extract_assign_root_local(hir, ae_id)
+                if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(arg_root),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
+            }
             i += 1
         }
+        check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
         return bs
     }
 
@@ -1579,14 +3134,49 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = borrow_check_expr(hir, bs, e.data0, is_once_fn_expr(hir, e.data0))
             }
         }
-        check_call_exclusive_loans(hir, e, a_start, a_len)
+        check_call_exclusive_loans(hir, bs, e, a_start, a_len)
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
             let consume = call_arg_should_consume(hir, e, i, ae_id)
             bs = borrow_check_expr(hir, bs, ae_id, consume)
+            let mut mutates_arg = (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+                hir_type_contains_mut_slice(hir, e.type_id) &&
+                call_arg_is_borrowable_b(hir, e, i, ae_id)
+            if !mutates_arg && ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+                let ae = hir.exprs.index_get(hir_i64(ae_id))
+                if hir_type_contains_mut_slice(hir, ae.type_id) {
+                    let mut p_is_ro_slice = false
+                    if hir.pool.type_row(ae.type_id).kind == HIR_TY_SLICE_MUT &&
+                       e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+                        let cty = hir.exprs.index_get(hir_i64(e.data0)).type_id
+                        if hir.pool.is_callable(cty) {
+                            let crow = hir.pool.type_row(cty)
+                            if i < hir_i64(crow.extra_len) {
+                                let pty = hir.pool.extra_at(crow.extra_start + hir_u32(i))
+                                if pty != HIR_NONE && hir.pool.type_row(pty).kind == HIR_TY_SLICE {
+                                    p_is_ro_slice = true
+                                }
+                            }
+                        }
+                    }
+                    if !p_is_ro_slice { mutates_arg = true }
+                }
+            }
+            if mutates_arg {
+                let arg_root = extract_assign_root_local(hir, ae_id)
+                if arg_root != HIR_NONE && bs.slot(arg_root) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(arg_root),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
+            }
             i += 1
         }
+        check_call_mut_slice_aliasing(hir, bs, e, a_start, a_len)
         return bs
     }
 
@@ -1651,6 +3241,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
             mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee)
         }
+        if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len() {
+            bs = bs_bind_pat_locals_from_expr(hir, bs, e.data3, e.data0)
+        }
         bs = borrow_check_block(hir, bs, e.data1)
         let then_div = bs.diverged
         let then_end = bs.cur_cfg_block
@@ -1714,6 +3307,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
                 let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
                 let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
+                if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() {
+                    bs = bs_bind_pat_locals_from_expr(hir, bs, pat_id, e.data0)
+                }
                 let pat_moves = !match_owns_scrutinee && pat_has_explicit_move_unique_bind(hir, pat_id)
                 if pat_moves && is_borrowed_root {
                     hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
@@ -1878,6 +3474,89 @@ fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span:
     }
 }
 
+fn expr_uses_only_immutable_locals(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_INT { return true }
+    if e.kind == HIR_EXPR_GLOBAL {
+        return e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() &&
+            hir.globals.index_get(hir_i64(e.data0)).is_const
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        return e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() &&
+            !hir.locals.index_get(hir_i64(e.data0)).is_mut
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return expr_uses_only_immutable_locals(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        return expr_uses_only_immutable_locals(hir, e.data1, depth + 1) &&
+            expr_uses_only_immutable_locals(hir, e.data2, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        return expr_uses_only_immutable_locals(hir, e.data0, depth + 1)
+    }
+    return false
+}
+
+fn is_disjoint_inplace_subslice_advance(hir: TypedHir, bs: BorrowState, op_tok: i64,
+                                        lhs_e: ExprId, rhs_e: ExprId) -> bool {
+    if op_tok != TOK_EQ || lhs_e == HIR_NONE || rhs_e == HIR_NONE { return false }
+    if hir_i64(lhs_e) >= hir.exprs.len() || hir_i64(rhs_e) >= hir.exprs.len() { return false }
+    let lhs = hir.exprs.index_get(hir_i64(lhs_e))
+    let rhs = hir.exprs.index_get(hir_i64(rhs_e))
+    if hir.pool.type_row(lhs.type_id).kind != HIR_TY_SLICE_MUT { return false }
+    if rhs.kind != HIR_EXPR_INDEX || (rhs.flags & HIR_EFLAG_SUBSLICE) == 0 { return false }
+    if !hir_exprs_structurally_equal(hir, lhs_e, rhs.data0, 0) { return false }
+    if !expr_uses_only_immutable_locals(hir, rhs.data1, 0) ||
+       !expr_uses_only_immutable_locals(hir, rhs.data2, 0) {
+        return false
+    }
+    let lhs_root = extract_assign_root_local(hir, lhs_e)
+    if lhs_root == HIR_NONE || bs.slot(lhs_root) < 0 { return false }
+    let steps = DomainVec[PlaceStep].with_capacity(8)
+    defer steps.destroy()
+    let rhs_s = steps.len()
+    let rhs_root = extract_slice_place_path(hir, rhs_e, steps)
+    if rhs_root != lhs_root { return false }
+    let rhs_place = LoanedPlace {
+        root_id: rhs_root,
+        step_start: rhs_s,
+        step_len: steps.len() - rhs_s,
+    }
+    let mut found_loan = false
+    let mut li: i64 = 0
+    while li < bs.cfg_loans.len() {
+        let ln = bs.cfg_loans.index_get(li)
+        if ln.owner == hir_i64(lhs_root) {
+            found_loan = true
+            let h_slot = bs.slot(hir_u32(ln.holder))
+            if h_slot < 0 || h_slot >= bs.local_init_expr.len() { return false }
+            let h_init = bs.local_init_expr.index_get(h_slot)
+            if h_init == HIR_NONE || hir_i64(h_init) >= hir.exprs.len() { return false }
+            let he = hir.exprs.index_get(hir_i64(h_init))
+            if he.kind != HIR_EXPR_INDEX || (he.flags & HIR_EFLAG_SUBSLICE) == 0 { return false }
+            if !expr_uses_only_immutable_locals(hir, he.data1, 0) ||
+               !expr_uses_only_immutable_locals(hir, he.data2, 0) {
+                return false
+            }
+            let hs = steps.len()
+            let h_root = extract_slice_place_path(hir, h_init, steps)
+            if h_root != lhs_root { return false }
+            let h_place = LoanedPlace {
+                root_id: h_root,
+                step_start: hs,
+                step_len: steps.len() - hs,
+            }
+            if loaned_places_overlap(hir, h_place, rhs_place, steps) {
+                return false
+            }
+        }
+        li += 1
+    }
+    return found_loan
+}
+
 fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> BorrowState {
     if block_id == HIR_NONE { return bs }
     let blk = hir.blocks.index_get(hir_i64(block_id))
@@ -1901,6 +3580,18 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let init_e = st.data1
             let lid = st.data2
             bs = borrow_check_expr(hir, bs, init_e, true)
+            if init_e != HIR_NONE && hir_i64(init_e) < hir.exprs.len() {
+                let init_row = hir.exprs.index_get(hir_i64(init_e))
+                if init_row.kind == HIR_EXPR_LOCAL && hir_type_contains_mut_slice(hir, init_row.type_id) &&
+                   bs.slot(init_row.data0) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(init_row.data0),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
+            }
             if st.data3 != HIR_NONE {
                 let ok_blk = bs.cur_cfg_block
                 let before_else = clone_own_states(bs.own_states)
@@ -1912,37 +3603,73 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs.cur_cfg_block = ok_blk
                 bs.diverged = prev_div
             }
-            if lid != HIR_NONE {
-                let sl = bs.slot(lid)
+            let bound_lids = DomainVec[LocalId].with_capacity(2)
+            defer bound_lids.destroy()
+            if st.data0 != HIR_NONE {
+                collect_pat_locals_b(hir, st.data0, bound_lids, 0)
+            }
+            if bound_lids.len() == 0 && lid != HIR_NONE {
+                bound_lids.push(lid)
+            }
+            let is_unbounded = hir_expr_is_unbounded_arena_call(hir, init_e)
+            let is_pair_tuple_destr = st.data0 != HIR_NONE && hir_i64(st.data0) < hir.pats.len() &&
+                init_e != HIR_NONE && hir_i64(init_e) < hir.exprs.len() &&
+                hir.pats.index_get(hir_i64(st.data0)).kind == HIR_PAT_TUPLE &&
+                hir.exprs.index_get(hir_i64(init_e)).kind == HIR_EXPR_TUPLE_LIT &&
+                hir_i64(hir.exprs.index_get(hir_i64(init_e)).data1) == bound_lids.len()
+            let mut bi: i64 = 0
+            while bi < bound_lids.len() {
+                let blid = bound_lids.index_get(bi)
+                let sl = bs.slot(blid)
                 if sl >= 0 {
-                    bs.set_own(lid, OWN_ALIVE)
+                    bs.set_own(blid, OWN_ALIVE)
                     let mut ld = bs.decl_loop_depth
                     ld.index_set(sl, bs.loop_depth)
-                    if hir_expr_is_unbounded_arena_call(hir, init_e) {
+                    if is_unbounded && bound_lids.len() == 1 {
                         let mut ul = bs.unbounded_arena_locals
                         ul.index_set(sl, 1)
                     }
-                    declared.push(lid)
-                    bs.active_locals.push(lid)
-                    let loc = hir.locals.index_get(hir_i64(lid))
+                    let src_e = if is_pair_tuple_destr {
+                        hir.extra_u32.index_get(hir_i64(hir.exprs.index_get(hir_i64(init_e)).data0) + bi)
+                    } else { init_e }
+                    let mut ie_mut = bs.local_init_expr
+                    ie_mut.index_set(sl, src_e)
+                    declared.push(blid)
+                    bs.active_locals.push(blid)
+                    let loc = hir.locals.index_get(hir_i64(blid))
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
-                        binding: hir_i64(lid),
+                        binding: hir_i64(blid),
                         defines: true,
                         reads: false,
                         invalidates: false,
                     })
-                    if loc.loan_owner_local != HIR_NONE {
-                        bs.cfg_loans.push(HirLoan {
-                            owner: hir_i64(loc.loan_owner_local),
-                            holder: hir_i64(lid),
-                            issued: def_blk,
-                        })
+                    if hir_type_may_hold_borrow(hir, loc.type_id, 0) {
+                        let owners = DomainVec[LocalId].with_capacity(4)
+                        if loc.loan_owner_local != HIR_NONE {
+                            push_unique_local_b(owners, loc.loan_owner_local)
+                        }
+                        collect_expr_loan_owners(hir, bs, src_e, true, owners, 0)
+                        if owners.len() > 0 {
+                            bs_record_loans_for_holder_list(hir, bs, blid, owners, def_blk,
+                                hir_type_is_mut_slice_view_depth(hir, loc.type_id, 0))
+                        }
+                        owners.destroy()
                     }
                 }
+                bi += 1
             }
         } else if st.kind == HIR_STMT_ASSIGN {
             let lhs_e = st.data1
             let rhs_e = st.data2
+            if is_disjoint_inplace_subslice_advance(hir, bs, hir_i64(st.data0), lhs_e, rhs_e) {
+                let rhs_sub = hir.exprs.index_get(hir_i64(rhs_e))
+                if rhs_sub.data1 != HIR_NONE { bs = borrow_check_expr(hir, bs, rhs_sub.data1, false) }
+                if rhs_sub.data2 != HIR_NONE { bs = borrow_check_expr(hir, bs, rhs_sub.data2, false) }
+                let lhs_adv = hir.exprs.index_get(hir_i64(lhs_e))
+                if lhs_adv.kind == HIR_EXPR_LOCAL {
+                    bs.set_own(lhs_adv.data0, OWN_ALIVE)
+                }
+            } else {
             bs = borrow_check_expr(hir, bs, rhs_e, true)
             let lhs = hir.exprs.index_get(hir_i64(lhs_e))
             let rhs = hir.exprs.index_get(hir_i64(rhs_e))
@@ -1952,19 +3679,34 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             if lhs.kind == HIR_EXPR_LOCAL {
                 let lid = lhs.data0
+                if rhs.kind == HIR_EXPR_LOCAL && hir_type_contains_mut_slice(hir, rhs.type_id) &&
+                   rhs.data0 != lid && bs.slot(rhs.data0) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(rhs.data0),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
                 let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
                     binding: hir_i64(lid),
                     defines: true,
                     reads: false,
                     invalidates: true,
                 })
-                let owner = expr_loan_owner_local(hir, rhs_e)
-                if owner != HIR_NONE && owner != lid {
-                    bs.cfg_loans.push(HirLoan {
-                        owner: hir_i64(owner),
-                        holder: hir_i64(lid),
-                        issued: def_blk,
-                    })
+                let lsl = bs.slot(lid)
+                if lsl >= 0 {
+                    let mut ie_mut = bs.local_init_expr
+                    ie_mut.index_set(lsl, rhs_e)
+                }
+                if hir_type_may_hold_borrow(hir, rhs.type_id, 0) {
+                    let owners = DomainVec[LocalId].with_capacity(4)
+                    collect_expr_loan_owners(hir, bs, rhs_e, true, owners, 0)
+                    if owners.len() > 0 {
+                        bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk,
+                            hir_type_is_mut_slice_view_depth(hir, rhs.type_id, 0))
+                    }
+                    owners.destroy()
                 }
                 // Plain `=` reinitializes a moved `mut` local!
                 if hir_i64(st.data0) == TOK_EQ {
@@ -1984,6 +3726,16 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     }
                 }
                 bs = borrow_check_expr(hir, bs, lhs_e, false)
+                let lhs_root = extract_assign_root_local(hir, lhs_e)
+                if lhs_root != HIR_NONE && bs.slot(lhs_root) >= 0 {
+                    let _b = bs.emit_cfg_event(HirLifetimeEvent {
+                        binding: hir_i64(lhs_root),
+                        defines: false,
+                        reads: false,
+                        invalidates: true,
+                    })
+                }
+            }
             }
         } else if st.kind == HIR_STMT_EXPR {
             bs = borrow_check_expr(hir, bs, st.data0, false)
@@ -1995,13 +3747,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if (vrow.flags & HIR_EFLAG_TLS_ADDR) != 0 {
                     hir.diags.error("E0981", st.span, "thread-local address cannot be returned from function")
                 }
-                let ret_loan_owner = expr_loan_owner_local(hir, val_e)
-                if ret_loan_owner != HIR_NONE && !is_borrowed_param_slice_return(hir, bs.body_id, ret_loan_owner) {
-                    hir.diags.error("E0712", st.span,
-                        "cannot return a borrowed slice from `" +
-                        hir.pool.sym_text(hir.locals.index_get(hir_i64(ret_loan_owner)).name_sym) + "`")
-                }
                 bs = borrow_check_expr(hir, bs, val_e, true)
+                check_return_borrow_escape(hir, bs, val_e, st.span)
             }
             emit_scope_drops_from(hir, bs, 0, st.span, false)
             bs.diverged = true
@@ -2082,21 +3829,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     })
                 }
             } else if is_while && st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len() {
-                let wp_lid = hir.pats.index_get(hir_i64(st.data2)).local_id
-                if wp_lid != HIR_NONE {
-                    let wsl = bs.slot(wp_lid)
-                    if wsl >= 0 {
-                        bs.set_own(wp_lid, OWN_ALIVE)
-                        let mut ld = bs.decl_loop_depth
-                        ld.index_set(wsl, bs.loop_depth)
-                        let _db = bs.emit_cfg_event(HirLifetimeEvent {
-                            binding: hir_i64(wp_lid),
-                            defines: true,
-                            reads: false,
-                            invalidates: false,
-                        })
-                    }
-                }
+                bs = bs_bind_pat_locals_from_expr(hir, bs, st.data2, st.data0)
             }
 
             bs.loop_stack.push(LoopContext {
@@ -2177,7 +3910,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs.arena_loop_mem_depth = saved_al_depth
             bs.arena_loop_has_alloc = saved_al_alloc
             bs.arena_loop_has_guard = saved_al_guard
-            if cur_al_depth > 0 && cur_al_alloc && !cur_al_guard && !bs.allow_arena_growth {
+            if cur_al_depth > 0 && cur_al_alloc && !cur_al_guard && !bs.allow_arena_growth &&
+                !hir.attributes.contains(hir_perf_allow_key(st.span, "W0952")) {
                 hir.diags.warn("W0952", st.span,
                     "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
             }
@@ -2194,15 +3928,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if (trow.flags & HIR_EFLAG_TLS_ADDR) != 0 && blk.scope_depth <= 1 {
                 hir.diags.error("E0981", blk.span, "thread-local address cannot escape function tail expression")
             }
-            if blk.scope_depth <= 1 {
-                let tail_loan_owner = expr_loan_owner_local(hir, blk.tail_expr)
-                if tail_loan_owner != HIR_NONE && !is_borrowed_param_slice_return(hir, bs.body_id, tail_loan_owner) {
-                    hir.diags.error("E0712", blk.span,
-                        "cannot return a borrowed slice from `" +
-                        hir.pool.sym_text(hir.locals.index_get(hir_i64(tail_loan_owner)).name_sym) + "`")
-                }
-            }
             bs = borrow_check_expr(hir, bs, blk.tail_expr, true)
+            if blk.scope_depth <= 1 {
+                check_return_borrow_escape(hir, bs, blk.tail_expr, blk.span)
+            }
         }
     }
     let mut di = block_defers.len()
@@ -2298,6 +4027,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
         let keys = src.attributes.keys()
         defer keys.destroy()
         for key in keys {
+            if starts_with(key, "$allow$") { continue }
             if let Some(value) = src.attributes.get(key) { let _ = hir.attributes.insert(key, value) }
         }
     }
@@ -2324,6 +4054,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
     }
     ctx.destroy()
     hir = hir_run_borrow_pass(hir)
+    hir = hir_run_perf_lint_pass(hir)
     return hir
 }
 

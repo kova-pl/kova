@@ -287,6 +287,7 @@ def restricted_bindings(masked):
 
 def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
+    query_files = policy.get("query_files", {})
     sources, modules = {}, {}
     forbidden = defaultdict(set)
     for symbol in policy.get("query_excluded_symbols", []):
@@ -302,7 +303,7 @@ def scan_std(root, experimental_modules=None):
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or policy.get("query_files", {}).get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
+        if not declared or query_files.get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
             continue
         if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
             experimental_packages.add(declared[1])
@@ -663,7 +664,9 @@ def recipe_index(root, rows, sdk):
                          for field, mean, weight in zip(doc, means, (4, 3, 1)))
                 idf = log((len(group) + 1) / (df[term] + 0.5))
                 score = round(100 * idf * 2.2 * tf / (1.2 + tf))
-                if number < recipe_count:
+                # Keep a bare type name ahead of its comparison recipe.
+                # Additional terms like "btree" still favor the comparison.
+                if number < recipe_count and term != key.partition("-vs-")[0]:
                     score *= 6
                 postings[term].append(f"{number}:{score}")
     directory["n:docs"] = ",".join(descriptors)
@@ -691,10 +694,10 @@ def index_bytes(rows, version):
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
-        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
+        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. -]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
             raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
         if isinstance(rows_at_key, str):
-            if not re.fullmatch(r"[A-Za-z0-9_.,:]+", rows_at_key):
+            if not re.fullmatch(r"[A-Za-z0-9_.,:-]+", rows_at_key):
                 raise ValueError(f"Invalid suggestion list for {key}")
             directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
             continue
