@@ -287,6 +287,8 @@ def restricted_bindings(masked):
 
 def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
+    # The frozen std.par facade is missing from the manifest's query_files.
+    query_files = {"std/par/par.kova": "std.par", **policy.get("query_files", {})}
     sources, modules = {}, {}
     forbidden = defaultdict(set)
     for symbol in policy.get("query_excluded_symbols", []):
@@ -302,7 +304,7 @@ def scan_std(root, experimental_modules=None):
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or policy.get("query_files", {}).get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
+        if not declared or query_files.get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
             continue
         if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
             experimental_packages.add(declared[1])
