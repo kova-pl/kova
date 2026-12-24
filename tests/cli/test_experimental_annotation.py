@@ -21,8 +21,8 @@ def sdk(tmp_path_factory):
 @pytest.fixture
 def consumer(sdk, tmp_path):
     root, binary = sdk
-    env = dict(os.environ, KEEL_INSTALLED_ROOT=str(root), KOVA_STD_DIR=str(root / "std"),
-               KEEL_NO_CACHE="1")
+    env = dict(os.environ, KOVA_INSTALLED_ROOT=str(root), KOVA_STD_DIR=str(root / "std"),
+               KOVA_NO_CACHE="1")
     library = root / "std/probe/probe.kova"
     library.write_text('package std.probe\n@experimental(reason: "changes soon")\n'
                        'pub fn unstable() -> i64 { return 1 }\npub fn steady() -> i64 { return 0 }\n')
@@ -167,8 +167,8 @@ def test_lsp_manifest_opt_in(consumer, sdk, tmp_path, module, expected):
                    "uri": path.as_uri(), "languageId": "kova", "version": 1, "text": source}})
                + lsp_frame("shutdown", request_id=2) + lsp_frame("exit"))
     result = subprocess.run([sdk[1], "lsp"], input=session, cwd=tmp_path, check=True,
-                            env=dict(os.environ, KEEL_INSTALLED_ROOT=str(sdk[0]),
-                                     KOVA_STD_DIR=str(sdk[0] / "std"), KEEL_NO_CACHE="1"),
+                            env=dict(os.environ, KOVA_INSTALLED_ROOT=str(sdk[0]),
+                                     KOVA_STD_DIR=str(sdk[0] / "std"), KOVA_NO_CACHE="1"),
                             capture_output=True, timeout=90)
     opened, = [r for r in lsp_responses(result.stdout)
                if r.get("method") == "textDocument/publishDiagnostics"]

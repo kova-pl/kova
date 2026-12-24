@@ -38,8 +38,8 @@ class MoveLivenessTests(unittest.TestCase):
             path.write_text(text)
             result = subprocess.run(
                 [COMPILER, command, path], cwd=work, capture_output=True, text=True, timeout=180,
-                env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"),
-                         KOVA_STD_DIR=str(ROOT / "std"), KEEL_FRONTEND_CACHE="0"),
+                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                         KOVA_STD_DIR=str(ROOT / "std"), KOVA_FRONTEND_CACHE="0"),
             )
             output = result.stdout + result.stderr
             if error is None:

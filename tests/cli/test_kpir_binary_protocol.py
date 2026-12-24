@@ -147,7 +147,7 @@ class KpirBinaryProtocol(unittest.TestCase):
         suffix = ".exe" if os.name == "nt" else ""
         cls.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{suffix}")).resolve(strict=True)
         cls.fixture = cls.directory / f"pir-fixture{suffix}"
-        cls.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_KPIR_FIXTURE_DIR=str(cls.directory))
+        cls.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_KPIR_FIXTURE_DIR=str(cls.directory))
         cls.env.pop("KOVA_KPIR_FIXTURE_MODE", None)
         cls.command(cls.compiler, "build", FIXTURE, "-o", cls.fixture)
         cls.command(cls.fixture)

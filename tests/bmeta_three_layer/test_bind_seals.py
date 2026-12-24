@@ -47,8 +47,8 @@ pub struct Open {
     pub amount: i64,
 }
 """)
-            env = {**os.environ, "KEEL_INSTALLED_ROOT": str(ROOT), "KEEL_SOURCE_ROOT": str(ROOT),
-                   "KEEL_FRONTEND_CACHE": "0"}
+            env = {**os.environ, "KOVA_INSTALLED_ROOT": str(ROOT), "KOVA_SOURCE_ROOT": str(ROOT),
+                   "KOVA_FRONTEND_CACHE": "0"}
             emitted = subprocess.run([bundled, "check", upstream, "--emit-bmeta"], env=env,
                                      capture_output=True, text=True)
             self.assertEqual(emitted.returncode, 0, emitted.stderr)

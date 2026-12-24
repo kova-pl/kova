@@ -40,10 +40,9 @@ class DirectArm64Dwarf(unittest.TestCase):
         self.src.write_text(SOURCE)
         self.obj = self.root / "frame.o"
         self.exe = self.root / "frame"
-        self.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                        KEEL_STD_DIR=str(ROOT / "std"), KOVA_DIRECT_TRACE="1")
+        self.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"), KOVA_DIRECT_TRACE="1")
         if runtime := resolve_rt_lib():
-            self.env["KEEL_RT_LIB"] = runtime
+            self.env["KOVA_RT_LIB"] = runtime
 
     def command(self, *args):
         result = subprocess.run(args, env=self.env, text=True, capture_output=True, timeout=240)
@@ -65,7 +64,7 @@ class DirectArm64Dwarf(unittest.TestCase):
         self.build()
         # The driver can capture successful linker diagnostics. Link the
         # retained object independently so even a single ld warning fails.
-        runtime = self.env.get("KEEL_RT_DYLIB") or Path(self.env["KEEL_RT_LIB"]).with_suffix(".dylib")
+        runtime = self.env.get("KOVA_RT_DYLIB") or Path(self.env["KOVA_RT_LIB"]).with_suffix(".dylib")
         self.command("clang", "-arch", "arm64", self.obj, runtime, "-Wl,-fatal_warnings",
                      "-o", self.root / "relinked")
         dump = llvm_tool("llvm-dwarfdump")

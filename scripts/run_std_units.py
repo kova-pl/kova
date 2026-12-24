@@ -54,7 +54,7 @@ def run_suite(job):
                 compile_cmd = [os.environ.get("CC", "cc"), "-std=c11", "-c", fixture, "-o", obj]
             subprocess.run(compile_cmd, check=True, timeout=240)
             command.append("--link-lib=" + obj)
-        env = dict(os.environ, KOVA_TEST_PYTHON=sys.executable, KEEL_NO_CACHE="1",
+        env = dict(os.environ, KOVA_TEST_PYTHON=sys.executable, KOVA_NO_CACHE="1",
                    TMPDIR=tmp, TEMP=tmp, TMP=tmp)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 env=env, encoding="utf-8", errors="replace", timeout=300)

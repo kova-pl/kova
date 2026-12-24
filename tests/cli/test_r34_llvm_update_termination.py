@@ -248,14 +248,12 @@ class LlvmUpdateTerminationTests(unittest.TestCase):
         cache = tempfile.mkdtemp(prefix="cache-", dir=case_dir)
         env = dict(
             os.environ,
-            KEEL_SOURCE_ROOT=str(ROOT),
+            KOVA_SOURCE_ROOT=str(ROOT),
             KOVA_GLOBAL_CACHE_DIR=cache,
-            KEEL_GLOBAL_CACHE_DIR=cache,
             KOVA_LOCAL_CACHE_DIR=cache,
-            KEEL_LOCAL_CACHE_DIR=cache,
-            KEEL_FRONTEND_CACHE="0",
-            KEEL_CGU_CACHE="0",
-            KEEL_CGU_COUNT="1",
+            KOVA_FRONTEND_CACHE="0",
+            KOVA_CGU_CACHE="0",
+            KOVA_CGU_COUNT="1",
         )
         result = subprocess.run(
             [str(KOVA), "build", *flags, str(src), "-o", str(exe), f"--global-cache-dir={cache}"],

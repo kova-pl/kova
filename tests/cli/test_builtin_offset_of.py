@@ -30,7 +30,7 @@ fn main() -> i64 {{ return {expression} }}
             result = subprocess.run(
                 [str(KOVA), "check", str(path)],
                 cwd=directory,
-                env={**os.environ, "KEEL_FRONTEND_CACHE": "0"},
+                env={**os.environ, "KOVA_FRONTEND_CACHE": "0"},
                 capture_output=True,
                 text=True,
                 timeout=90,
@@ -75,7 +75,7 @@ fn main() -> i64 { return builtin.offset_of[Bytes](data) }
             result = subprocess.run(
                 [str(KOVA), "check", str(path)],
                 cwd=directory,
-                env={**os.environ, "KEEL_FRONTEND_CACHE": "0"},
+                env={**os.environ, "KOVA_FRONTEND_CACHE": "0"},
                 capture_output=True,
                 text=True,
                 timeout=90,

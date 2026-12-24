@@ -13,7 +13,7 @@ extern "C" {
  *   - libzstd  (RFC 8878 Zstandard)
  *   - zlib     (RFC 1952 Gzip, RFC 1950 Zlib, RFC 1951 raw Deflate)
  *   - liblz4   (LZ4 Frame Format v1.6+, magic 0x184D2204)
- *   - Brotli is intentionally NOT linked into core libkeel_rt (~800 KiB static
+ *   - Brotli is intentionally NOT linked into core libkova_rt (~800 KiB static
  *     dictionary); it stays pure-Kova in std.compress (optional x/compress-brotli).
  *
  * Phase 2 (Drop-In Upgrades):

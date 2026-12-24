@@ -38,7 +38,7 @@ pub fn process(value: i64) -> i64 {
 
 fn produce() -> Result[i64, i64] { return Ok(1) }
 """
-        env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"}
+        env = {**os.environ, "KOVA_SOURCE_ROOT": str(ROOT), "KOVA_FRONTEND_CACHE": "0"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "demo.kova")
             before_source = Path(directory, "before.txt")

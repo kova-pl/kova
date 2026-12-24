@@ -284,7 +284,7 @@ endif()
 
 # Optional lean pure-C compression codecs (Route C Phase 1: libzstd, zlib, liblz4).
 # Brotli (~800 KiB static dictionary) is intentionally NOT detected or linked into
-# core libkeel_rt so binaries stay lean; std.compress keeps Brotli pure-Kova.
+# core libkova_rt so binaries stay lean; std.compress keeps Brotli pure-Kova.
 set(_keel_compress_defs "")
 set(_keel_compress_includes "")
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)

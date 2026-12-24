@@ -343,9 +343,8 @@ class PriorityQueueOomTests(unittest.TestCase):
             text=True,
             env=dict(
                 os.environ,
-                KEEL_SOURCE_ROOT=str(ROOT),
+                KOVA_SOURCE_ROOT=str(ROOT),
                 KOVA_STD_DIR=str(ROOT / "std"),
-                KEEL_STD_DIR=str(ROOT / "std"),
             ),
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

@@ -36,11 +36,9 @@ class VoidTailExprTests(unittest.TestCase):
         cache = tempfile.mkdtemp(prefix="cache-", dir=case_dir)
         env = dict(
             os.environ,
-            KEEL_SOURCE_ROOT=str(ROOT),
+            KOVA_SOURCE_ROOT=str(ROOT),
             KOVA_GLOBAL_CACHE_DIR=cache,
-            KEEL_GLOBAL_CACHE_DIR=cache,
             KOVA_LOCAL_CACHE_DIR=cache,
-            KEEL_LOCAL_CACHE_DIR=cache,
         )
         result = subprocess.run(
             [str(KOVA), "build", *flags, str(src), "-o", str(exe), f"--global-cache-dir={cache}"],

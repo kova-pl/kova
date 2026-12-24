@@ -45,11 +45,11 @@ class Fixture:
         self.source = root / "main.kova"
         self.env = dict(
             os.environ,
-            KEEL_GLOBAL_CACHE_DIR=str(root / "cache"),
-            KEEL_LOCAL_CACHE_DIR=str(root / "local"),
-            KEEL_CGU_CACHE="0",
-            KEEL_FRONTEND_CACHE="0",
-            KEEL_NO_CACHE="0",
+            KOVA_GLOBAL_CACHE_DIR=str(root / "cache"),
+            KOVA_LOCAL_CACHE_DIR=str(root / "local"),
+            KOVA_CGU_CACHE="0",
+            KOVA_FRONTEND_CACHE="0",
+            KOVA_NO_CACHE="0",
         )
 
     def build(self, value: int, name: str, *options: str, body: str = "") -> Build:

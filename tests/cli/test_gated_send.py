@@ -78,7 +78,7 @@ def test_unprotected_flight_storage_revokes_send(kova, tmp_path):
 fn require[T: Send]() -> i64 { return 42 }
 fn main() -> i64 { return require[SingleFlight[i64]]() }
 """)
-    config = dict(os.environ, **env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+    config = dict(os.environ, **env, KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0")
 
     def check():
         result = subprocess.run([compiler, "check", "--format=json", source], cwd=tmp_path,

@@ -89,8 +89,8 @@ class StdPackageProvenanceTests(unittest.TestCase):
             environment = {
                 **os.environ,
                 **sdk,
-                "KEEL_NO_CACHE": "1",
-                "KEEL_GLOBAL_CACHE_DIR": str(workspace / "cache"),
+                "KOVA_NO_CACHE": "1",
+                "KOVA_GLOBAL_CACHE_DIR": str(workspace / "cache"),
             }
 
             consumer = workspace / "consumer.kova"

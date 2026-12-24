@@ -32,9 +32,9 @@ def main() -> int:
                 TMPDIR=scratch,
                 TMP=scratch,
                 TEMP=scratch,
-                KEEL_CACHE_DIR=str(cache),
-                KEEL_LOCAL_CACHE_DIR=str(cache),
-                KEEL_GLOBAL_CACHE_DIR=str(cache / "global"),
+                KOVA_CACHE_DIR=str(cache),
+                KOVA_LOCAL_CACHE_DIR=str(cache),
+                KOVA_GLOBAL_CACHE_DIR=str(cache / "global"),
             )
             result = subprocess.run(
                 [str(args.compiler), "run", str(source)],

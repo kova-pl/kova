@@ -8,7 +8,7 @@ scratch=$(mktemp -d "$suite_dir/.regex-run.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
 # Keep compiler scratch files and caches inside the suite's directory.
-TMPDIR="$scratch" KEEL_CACHE_DIR="$scratch/cache" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" \
+TMPDIR="$scratch" KOVA_CACHE_DIR="$scratch/cache" KOVA_GLOBAL_CACHE_DIR="$scratch/cache" \
     "$kova_bin" test "$suite" | tee "$scratch/results"
 
 expected=$(awk '/^@test\(/ { count++ } END { print count + 0 }' "$suite")

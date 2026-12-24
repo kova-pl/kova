@@ -664,7 +664,7 @@ void* kova_sync_share_storage(void) {
     return &shares;
 }
 
-size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
+size_t kova_sync_malloc_alignment(void) { return KOVA_MALLOC_ALIGNMENT; }
 
 /* Native mutex storage (CPU pool gate and stackless admission gate) follows
  * the Kova manager in the same allocation. Preserves offsets 0, 24, 49 and

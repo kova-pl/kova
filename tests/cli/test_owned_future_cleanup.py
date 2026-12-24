@@ -47,8 +47,8 @@ def check_frames(trace, minimum):
 @pytest.mark.parametrize("level", [0, 2])
 def test_owned_caller_and_callee_cleanup(tmp_path, level):
     exe = tmp_path / ("ownership.exe" if os.name == "nt" else "ownership")
-    env = dict(os.environ, KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0",
-               KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache"))
+    env = dict(os.environ, KOVA_CGU_CACHE="0", KOVA_FRONTEND_CACHE="0",
+               KOVA_GLOBAL_CACHE_DIR=str(tmp_path / "cache"))
     build = subprocess.run([KOVA, "build", SOURCE, "--verify-llvm", "--coro-mode=stackless",
                             f"--opt={level}", "-o", exe], cwd=tmp_path,
                            env=env, capture_output=True, text=True, timeout=180)

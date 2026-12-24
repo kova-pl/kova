@@ -33,7 +33,7 @@ typedef CONDITION_VARIABLE keel_os_cond_t;
 typedef HANDLE keel_os_thread_t;
 typedef DWORD keel_os_thread_id_t;
 #elif defined(__linux__)
-/* libkeel_rt.a may be compiled against musl headers (40-byte pthread_mutex_t on
+/* libkova_rt.a may be compiled against musl headers (40-byte pthread_mutex_t on
  * aarch64) and linked against glibc (--libc=gnu, 48-byte pthread_mutex_t on
  * aarch64). Pad mutex and cond storage to 64 bytes (8-byte aligned) so either
  * libc fits safely in structs, static globals, and dynamic allocations. */

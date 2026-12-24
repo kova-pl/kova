@@ -49,8 +49,8 @@ def test_conversion_of_call_with_borrowed_scalar(tmp_path, source, opt):
     exe = tmp_path / "case"
     result = subprocess.run(
         [compiler, "build", program, f"--opt={opt}", "--verify-llvm", "-o", exe],
-        env=dict(os.environ, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
-                 KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache")),
+        env=dict(os.environ, KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0",
+                 KOVA_GLOBAL_CACHE_DIR=str(tmp_path / "cache")),
         text=True, capture_output=True, timeout=90,
     )
     assert result.returncode == 0, result.stderr + result.stdout

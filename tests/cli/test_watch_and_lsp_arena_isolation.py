@@ -65,10 +65,10 @@ class WatchAndLspArenaIsolationTests(unittest.TestCase):
         self.staging.mkdir()
         self.env = dict(
             os.environ,
-            KEEL_INSTALLED_ROOT=str(ROOT),
-            KEEL_SOURCE_ROOT=str(ROOT),
+            KOVA_INSTALLED_ROOT=str(ROOT),
+            KOVA_SOURCE_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"),
-            KEEL_FRONTEND_CACHE="0",
+            KOVA_FRONTEND_CACHE="0",
             KOVA_STAGE_MEM_TRACE="1",
         )
 

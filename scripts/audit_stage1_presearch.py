@@ -110,7 +110,7 @@ def traces_from_main(graph, bodies):
         nearby = graph[path] | {path}
         for name in sorted(set(TOKENS.findall(bodies[caller]))):
             candidates = by_name.get(name, set())
-            # Keel shares definitions across sibling files in the same
+            # Kova shares definitions across sibling files in the same
             # package. Prefer local/imported definitions where names collide.
             direct = {symbol for symbol in candidates if symbol[0] in nearby}
             for callee in sorted(direct or (candidates if len(candidates) == 1 else set())):

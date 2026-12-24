@@ -23,11 +23,11 @@ fn main() -> i64 { return invoke() - 42 }
 
 class IoContract(unittest.TestCase):
     def invoke(self, *arguments, cache=None, **overrides):
-        env = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0", **overrides}
+        env = {**os.environ, "KOVA_SOURCE_ROOT": str(ROOT), "KOVA_FRONTEND_CACHE": "0", **overrides}
         if cache is not None:
             env.update(
-                KEEL_FRONTEND_CACHE="1", KEEL_NO_CACHE="0",
-                KEEL_CACHE_DIR=str(cache), KEEL_GLOBAL_CACHE_DIR=str(cache),
+                KOVA_FRONTEND_CACHE="1", KOVA_NO_CACHE="0",
+                KOVA_CACHE_DIR=str(cache), KOVA_GLOBAL_CACHE_DIR=str(cache),
             )
         return subprocess.run([COMPILER, *arguments], env=env, text=True, capture_output=True)
 
@@ -113,11 +113,11 @@ class IoContract(unittest.TestCase):
                 "import std.math.{sqrt}\n"
                 "pub fn root(x: f64) -> f64 { return unsafe { sqrt(x) } }\n"
             )
-            distribution = {"KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std)}
+            distribution = {"KOVA_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std)}
             accepted = self.invoke("check", consumer, **distribution)
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
 
-            untrusted = self.invoke("check", consumer, KEEL_INSTALLED_ROOT="", KOVA_STD_DIR=str(std))
+            untrusted = self.invoke("check", consumer, KOVA_INSTALLED_ROOT="", KOVA_STD_DIR=str(std))
             self.assertEqual(untrusted.returncode, 1, untrusted.stdout + untrusted.stderr)
             self.assertIn("root -> sqrt", untrusted.stderr)
             self.assertIn("E0238", untrusted.stderr)

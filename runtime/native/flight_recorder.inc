@@ -33,7 +33,7 @@ typedef struct flight_writer {
 /* A lookup epoch protects the list until a publisher pins its chosen writer.
  * Serialize epoch advances so closes can drain the old lookup slot before
  * reusing it. Publication holds only the chosen writer's pin. */
-/* Pad static mutex storage to 64 bytes so a musl-compiled libkeel_rt.a
+/* Pad static mutex storage to 64 bytes so a musl-compiled libkova_rt.a
  * (40-byte pthread_mutex_t on aarch64) linked against glibc (48 bytes) never
  * overflows adjacent static storage. */
 typedef union {

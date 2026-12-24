@@ -21,10 +21,10 @@ class CompilerDomainRuntime(unittest.TestCase):
         source = FIXTURES / f"{name}.kova"
         with tempfile.TemporaryDirectory() as work:
             binary = Path(work) / ("probe.exe" if os.name == "nt" else "probe")
-            env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
-                       KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"),
-                       KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
-                       KEEL_GLOBAL_CACHE_DIR=str(Path(work) / "cache"))
+            env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_INSTALLED_ROOT=str(ROOT),
+                       KOVA_STD_DIR=str(ROOT / "std"),
+                       KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0",
+                       KOVA_GLOBAL_CACHE_DIR=str(Path(work) / "cache"))
             env.pop("KOVA_PIR_PIPELINE", None)
             build = subprocess.run(
                 [KOVA, "build", source, f"--opt={opt}", "--backend=llvm", "--verify-llvm",

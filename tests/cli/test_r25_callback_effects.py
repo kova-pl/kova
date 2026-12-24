@@ -152,9 +152,9 @@ class TestR25CallbackEffects(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="kova_r25_cb_"))
         self.env = os.environ.copy()
         self.env.update({
-            "KEEL_CGU_COUNT": "1",
-            "KEEL_FRONTEND_CACHE": "0",
-            "KEEL_CGU_CACHE": "0",
+            "KOVA_CGU_COUNT": "1",
+            "KOVA_FRONTEND_CACHE": "0",
+            "KOVA_CGU_CACHE": "0",
             "KOVA_NO_CACHE": "1",
             "KOVA_TEST_CARRIERS": "local",
         })

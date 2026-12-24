@@ -18,8 +18,8 @@ def test_growing_capture_survives_frontend_release(tmp_path, terms):
     result = subprocess.run(
         [compiler, "build", source, "--opt=0", "--backend=llvm", "--verify-llvm", "-o", exe],
         env=dict(os.environ, KOVA_PIR_PIPELINE="1", KOVA_STAGE_MEM_TRACE="1",
-                 KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
-                 KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache")),
+                 KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0",
+                 KOVA_GLOBAL_CACHE_DIR=str(tmp_path / "cache")),
         text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
     )
     trace = result.stdout

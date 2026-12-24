@@ -28,8 +28,8 @@ def run(*args, env=None):
 
 
 def check_stage(compiler, output):
-    env = dict(os.environ, KOVA=str(compiler), KEEL_FRONTEND_CACHE="0",
-               KEEL_CGU_JOBS="2")
+    env = dict(os.environ, KOVA=str(compiler), KOVA_NO_CACHE="1",
+               KOVA_CGU_JOBS="2")
     run(sys.executable, "-m", "unittest", "tests.migrated_l3.test_affine_drop", env=env)
     run(compiler, "check", "compiler/kova_s1.kova", f"--emit-cbpir={output}", env=env)
     with output.open("rb") as stream:

@@ -18,7 +18,7 @@ KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
 class Rfc05RtsActivationTests(unittest.TestCase):
     def run_kova(self, root: Path, *args: str, status: int = 0) -> dict:
         cache = root / "cache"
-        env = dict(os.environ, KOVA_CACHE_DIR=str(cache), KEEL_GLOBAL_CACHE_DIR=str(cache))
+        env = dict(os.environ, KOVA_CACHE_DIR=str(cache), KOVA_GLOBAL_CACHE_DIR=str(cache))
         result = subprocess.run(
             [str(KOVA), *args],
             cwd=root,

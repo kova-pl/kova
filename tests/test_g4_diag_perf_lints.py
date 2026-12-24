@@ -29,9 +29,9 @@ def kova_bin() -> Path:
 
 def run_kova(args: list[str], *, cwd: Path, timeout: int = 90) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
-    env["KEEL_SOURCE_ROOT"] = str(REPO_ROOT)
+    env["KOVA_SOURCE_ROOT"] = str(REPO_ROOT)
     env["KOVA_STD_DIR"] = str(REPO_ROOT / "std")
-    env["KEEL_NO_CACHE"] = "1"
+    env["KOVA_NO_CACHE"] = "1"
     env["KOVA_NO_CACHE"] = "1"
     env.pop("KOVA_ZERO_KIR", None)
     return subprocess.run(

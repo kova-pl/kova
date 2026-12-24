@@ -35,10 +35,10 @@ typedef int signal_fd_t;
 
 /* The handler may execute on any thread. Its atomic operations must compile
  * to lock-free instructions, including on the POSIX signal path. */
-_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
+_Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
                "lock-free signal references");
 #if defined(_WIN32)
-_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(signal_fd_t, ATOMIC_POINTER_LOCK_FREE),
+_Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(signal_fd_t, ATOMIC_POINTER_LOCK_FREE),
                "lock-free signal socket");
 #endif
 static _Atomic(signal_fd_t) signal_writer = SIGNAL_INVALID;

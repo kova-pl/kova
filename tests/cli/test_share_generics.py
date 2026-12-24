@@ -29,7 +29,7 @@ class ShareGenerics(unittest.TestCase):
         path.write_text(src, encoding="utf-8")
 
     def build(self, flags, expected, *, sharing=True, prune=True):
-        env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
+        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
                    KOVA_SHARE_GENERICS=str(int(sharing)), KOVA_PRUNE_REACHABLE=str(int(prune)),
                    KOVA_CGU_TIMINGS="1", KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
         result = subprocess.run(

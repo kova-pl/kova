@@ -25,7 +25,7 @@ years 1900 through 2099. The release/vX.Y.Z tag spelling is normalized to
 the semantic vX.Y.Z version and keeps release/vX.Y.Z as the manifest tag.
 Nightly manifests accept the semantic version tag, the
 dated nightly-YYYYMMDD or nightly-YYYYMMDDHHMM tag, or the rolling nightly
-tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to override the
+tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG) to override the
 exact Git tag explicitly.
 
 The four archive names and canonical Kova target identifiers are:

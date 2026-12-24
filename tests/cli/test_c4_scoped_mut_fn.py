@@ -29,9 +29,9 @@ def bundled_kova(kova, monkeypatch):
     binary = stage_distribution_compiler(kova.executable, distribution)
     for tree in ("std", "core", "runtime"):
         shutil.copytree(root / tree, distribution / tree)
-    monkeypatch.setenv("KEEL_INSTALLED_ROOT", str(distribution))
-    monkeypatch.setenv("KEEL_SOURCE_ROOT", str(distribution))
-    monkeypatch.setenv("KEEL_STD_DIR", str(distribution / "std"))
+    monkeypatch.setenv("KOVA_INSTALLED_ROOT", str(distribution))
+    monkeypatch.setenv("KOVA_SOURCE_ROOT", str(distribution))
+    monkeypatch.setenv("KOVA_STD_DIR", str(distribution / "std"))
     monkeypatch.setenv("KOVA_STD_DIR", str(distribution / "std"))
     sources = distribution / "std" / "test-fixtures"
     sources.mkdir()
