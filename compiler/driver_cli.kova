@@ -3,7 +3,7 @@ package kova_stage1
 
 import build_options.{build_pgo_profile, build_pgo_use}
 import stage1.storage.vec.{DomainVec}
-import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains}
+import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains, split}
 import dev_cache.feature_gate.{DEV_MIN_MAX_DISK_BYTES, dev_parse_mode_token}
 
 fn driver_source_file(path: String) -> bool {
@@ -69,7 +69,7 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
         "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
         "--diagnostic-page", "--explain-trace", "--compiler-dev", "--dev-cache-max-bytes", "--emit-ir-diff", "--libc", "--cpu", "--emit-cbpir",
-        "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D"] {
+        "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D", "--opt-remarks"] {
         schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Value, cmd_mask: driver_option_schema_cmd_mask(name) })
     }
     for name in ["--syntax-only", "--warn-serial-suspend", "--json", "--dump-ast", "--dump-ir", "--emit-llvm", "--emit-bmeta",
@@ -296,7 +296,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
     if name == "--probe" { return command == "run" || command == "test" }
-    if name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--sanitize" { return driver_compile_command(command) }
+    if name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--sanitize" || name == "--opt-remarks" { return driver_compile_command(command) }
     if name == "--freestanding-archive" { return command == "build" || command == "check" }
     if name == "--top-unknowns" { return command == "diff" }
     if name == "--ack-all" { return command == "check" || command == "lint" }
@@ -306,7 +306,8 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 }
 
 fn driver_option_schema_cmd_mask(name: String) -> u64 {
-    if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--sanitize" { return CMD_COMPILE }
+    if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--sanitize" ||
+        name == "--opt-remarks" { return CMD_COMPILE }
     if name == "--daemon" || name == "--prove-stats" { return CMD_COMPILE }
     if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--sim" { return CMD_TEST }
     if name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
@@ -333,6 +334,18 @@ fn driver_allowed_subcommands(mask: u64) -> String {
     return "the active command"
 }
 
+fn driver_opt_remarks_valid(value: String) -> bool {
+    if value == "" { return false }
+    let mut cursor = split(value, ",")
+    let mut count: i64 = 0
+    while let Some(part) = cursor.next() {
+        if part.value != "vec" && part.value != "all" && part.value != "none" { return false }
+        count += 1
+        cursor = part.rest
+    }
+    return count > 0
+}
+
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
     if name == "--format" {
@@ -344,6 +357,7 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
         let Some(page) = driver_unsigned(value) else { return false }
         return page > 0 && page <= 9223372036854775807
     }
+    if name == "--opt-remarks" { return driver_opt_remarks_valid(value) }
     if name == "--replay" {
         return starts_with(value, "prop-v1:") || starts_with(value, "sim-v1:")
     }

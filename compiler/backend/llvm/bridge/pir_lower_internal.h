@@ -15,6 +15,8 @@
 #include <llvm/TargetParser/Triple.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,6 +27,24 @@
 namespace keel::pir {
 
 void apply_kpgo(llvm::Module& module);
+
+inline bool vectorization_remarks_requested(const char* value) noexcept {
+    if (!value || !*value) return false;
+    std::string_view rest(value);
+    while (true) {
+        const size_t comma = rest.find(',');
+        std::string_view tok = comma == std::string_view::npos ? rest : rest.substr(0, comma);
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t' || tok.front() == '\r' ||
+                                tok.front() == '\n' || tok.front() == '\v' || tok.front() == '\f'))
+            tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r' ||
+                                tok.back() == '\n' || tok.back() == '\v' || tok.back() == '\f'))
+            tok.remove_suffix(1);
+        if (tok == "vec" || tok == "all") return true;
+        if (comma == std::string_view::npos) return false;
+        rest.remove_prefix(comma + 1);
+    }
+}
 
 struct PirLowerConfig {
     uint32_t opt_level = 0;
@@ -46,7 +66,10 @@ struct PirLowerConfig {
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
     bool entry() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY); }
-    bool line_tables() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES); }
+    bool line_tables() const noexcept {
+        return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES) ||
+               vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
+    }
     bool shared() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_SHARED); }
     bool export_only() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY); }
     bool package_object() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT); }
