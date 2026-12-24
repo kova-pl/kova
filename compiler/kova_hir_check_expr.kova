@@ -1226,12 +1226,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let is_cmp = op == TOK_EQEQ || op == TOK_NE || is_ord
         let is_log = op == TOK_ANDAND || op == TOK_OROR
         if is_shift {
-            // LLVM coerces the count to the left operand's width before shifting.
-            let int_array = hir.pool.type_row(lty).kind == HIR_TY_ARRAY &&
+            // Scalar counts need not match the left operand's width. Vector
+            // counts are lane-wise shifts, so both vectors must be compatible.
+            let lhs_vector = hir.pool.type_row(lty).kind == HIR_TY_ARRAY &&
                 hir.pool.is_int(hir.pool.type_row(lty).first)
-            if (!int_array && !hir.pool.is_int(lty) && !hir.pool.is_error_or_unknown(lty)) ||
-               (!hir.pool.is_int(rty) && !hir.pool.is_error_or_unknown(rty)) {
+            let rhs_vector = hir.pool.type_row(rty).kind == HIR_TY_ARRAY &&
+                hir.pool.is_int(hir.pool.type_row(rty).first)
+            let lhs_int = lhs_vector || hir.pool.is_int(lty) || hir.pool.is_error_or_unknown(lty)
+            let rhs_int = rhs_vector || hir.pool.is_int(rty) || hir.pool.is_error_or_unknown(rty)
+            if !lhs_int || !rhs_int {
                 hir.diags.error("E0202", node.span, "shift operands must be integers")
+            } else if lhs_vector && !hir.pool.types_compatible(lty, rty) {
+                hir.diags.error("E0202", node.span,
+                    "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
+                    "` vs `" + hir.pool.canonical_type_key(rty) + "`")
             }
         } else if !hir.pool.types_compatible(lty, rty) {
             hir.diags.error("E0202", node.span,
