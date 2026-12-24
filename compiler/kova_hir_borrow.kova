@@ -15,6 +15,7 @@ import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_derive
 import kova_hir_check_closures
+import kova_hir_check_call
 import kova_hir_check_expr
 import kova_hir_check
 import stage1.hir_facts.function_snapshot.{HirSourceBlock}
@@ -43,6 +44,7 @@ struct LoopContext {
 }
 
 struct BorrowState {
+    target: HirTargetLayout,
     body_id: BodyId,
     local_start: u32,
     local_len: u32,
@@ -75,7 +77,7 @@ struct BorrowState {
 }
 
 impl BorrowState {
-    fn new(hir: TypedHir, body: HirBody) -> BorrowState {
+    fn new(hir: TypedHir, body: HirBody, target: HirTargetLayout) -> BorrowState {
         let count = hir_i64(body.local_len)
         let states = DomainVec[u8].with_capacity(count + 4)
         let ldepths = DomainVec[i64].with_capacity(count + 4)
@@ -136,6 +138,7 @@ impl BorrowState {
         // Entry CFG block 0
         events.push(HirLifetimeEvent {})
         return BorrowState {
+            target: target,
             body_id: body.body_id,
             local_start: body.local_start,
             local_len: body.local_len,
@@ -876,9 +879,24 @@ fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
     }
 }
 
-fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i64) -> void {
+fn call_place_is_borrowed(hir: TypedHir, tid: TypeId, target: HirTargetLayout) -> bool {
+    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
+    let row = hir.pool.type_row(tid)
+    if (row.sema_flags & HIR_TSEMA_COPY) == 0 { return true }
+    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM &&
+       row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE { return false }
+    // Layout only reads the target from the resolve context.
+    let ctx = HirResolveContext { target: target }
+    let (size, _) = builtin_layout_of(hir, ctx, tid, 0)
+    return size > 16
+}
+
+fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr, a_start: i64, a_len: i64) -> void {
+    if a_len < 2 && e.kind != HIR_EXPR_INDIRECT_CALL { return }
     let loaned = DomainVec[LoanedPlace].with_capacity(4)
     defer loaned.destroy()
+    let moved = DomainVec[LoanedPlace].with_capacity(2)
+    defer moved.destroy()
     let steps = DomainVec[PlaceStep].with_capacity(8)
     defer steps.destroy()
 
@@ -889,53 +907,65 @@ fn check_call_exclusive_loans(hir: TypedHir, e: HirExpr, a_start: i64, a_len: i6
         if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
             let ae = hir.exprs.index_get(hir_i64(ae_id))
             let is_mut_loan = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
-            if is_mut_loan {
+            if is_mut_loan || (ae.flags & HIR_EFLAG_MOVE) != 0 {
                 let step_start = steps.len()
                 let root = extract_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
-                    loaned.push(LoanedPlace {
+                    let place = LoanedPlace {
                         root_id: root,
                         step_start: step_start,
                         step_len: steps.len() - step_start,
-                    })
+                    }
+                    if is_mut_loan { loaned.push(place) } else { moved.push(place) }
                 }
             }
         }
         i += 1
     }
 
-    if loaned.len() == 0 { return }
+    if loaned.len() == 0 && moved.len() == 0 { return }
+    for m in moved {
+        for loan in loaned {
+            if loaned_places_overlap(hir, loan, m, steps) {
+                hir.diags.error("E0944", e.span,
+                    "cannot move a place while it is mutably loaned in the same call")
+                break
+            }
+        }
+    }
 
-    // An explicit move of a place cannot coexist with a mutable loan of that
-    // place in the same call. This includes `touch(mut h, move h)`.
+    // Check shared arguments after collecting all writers, regardless of argument order.
     i = 0
     while i < a_len {
         let ae_id = hir.extra_u32.index_get(a_start + i)
         if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
             let ae = hir.exprs.index_get(hir_i64(ae_id))
-            if (ae.flags & HIR_EFLAG_MOVE) != 0 {
-                let move_start = steps.len()
-                let move_root = extract_place_path(hir, ae_id, steps)
-                if move_root != HIR_NONE {
-                    let moved = LoanedPlace {
-                        root_id: move_root,
-                        step_start: move_start,
-                        step_len: steps.len() - move_start,
-                    }
-                    let mut li: i64 = 0
-                    while li < loaned.len() {
-                        if loaned_places_overlap(hir, loaned.index_get(li), moved, steps) {
-                            hir.diags.error("E0944", e.span,
-                                "cannot move a place while it is mutably loaned in the same call")
+            if (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_MOVE)) == 0 && !(i == 0 && mut_self) {
+                let start = steps.len()
+                let root = extract_place_path(hir, ae_id, steps)
+                if root != HIR_NONE && call_place_is_borrowed(hir, ae.type_id, target) {
+                    let shared = LoanedPlace { root_id: root, step_start: start, step_len: steps.len() - start }
+                    let lname = if hir_i64(root) < hir.locals.len() {
+                        hir.pool.sym_text(hir.locals.index_get(hir_i64(root)).name_sym)
+                    } else { "value" }
+                    for loan in loaned {
+                        if loaned_places_overlap(hir, loan, shared, steps) {
+                            hir.diags.error("E0944", e.span, "cannot mutably borrow `" + lname + "` while it is borrowed as a place argument in the same call")
                             break
                         }
-                        li += 1
+                    }
+                    for m in moved {
+                        if loaned_places_overlap(hir, m, shared, steps) {
+                            hir.diags.error("E0944", e.span, "cannot move `" + lname + "` while it is borrowed as a place argument in the same call")
+                            break
+                        }
                     }
                 }
             }
         }
         i += 1
     }
+    if loaned.len() == 0 { return }
 
     // 1. Pairwise exclusive `mut` argument overlap check (locals, globals, field projections, known-overlapping index projections).
     let mut j: i64 = 0
@@ -1475,7 +1505,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let ci = hir.closures.index_get(hir_i64(cid))
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
-        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)))
+        let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
         let mut i: i64 = 0
         while i < hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
@@ -1552,7 +1582,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = bs_note_arena_alloc(bs)
             }
         }
-        check_call_exclusive_loans(hir, e, a_start, a_len)
+        check_call_exclusive_loans(hir, bs.target, e, a_start, a_len)
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
@@ -1576,7 +1606,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = borrow_check_expr(hir, bs, e.data0, is_once_fn_expr(hir, e.data0))
             }
         }
-        check_call_exclusive_loans(hir, e, a_start, a_len)
+        check_call_exclusive_loans(hir, bs.target, e, a_start, a_len)
         let mut i: i64 = 0
         while i < a_len {
             let ae_id = hir.extra_u32.index_get(a_start + i)
@@ -2227,12 +2257,16 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 // ── Pass 4 Entrypoint ─────────────────────────────────────────────────────────
 
 pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
+    return hir_run_borrow_pass_for_target(hir, HirTargetLayout.host_default())
+}
+
+fn hir_run_borrow_pass_for_target(hir: TypedHir, target: HirTargetLayout) -> TypedHir {
     let mut bi: i64 = 0
     while bi < hir.bodies.len() {
         let mut body = hir.bodies.index_get(bi)
         let f = hir.funcs.index_get(hir_i64(body.fn_id))
         let drop_start = hir_u32(hir.drops.len())
-        let mut bs = BorrowState.new(hir, body)
+        let mut bs = BorrowState.new(hir, body, target)
         bs.allow_arena_growth = body.allow_arena_growth
         bs.allow_unbounded_arena = body.allow_unbounded_arena
 
@@ -2320,7 +2354,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
         hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
     }
     ctx.destroy()
-    hir = hir_run_borrow_pass(hir)
+    hir = hir_run_borrow_pass_for_target(hir, target)
     return hir
 }
 
