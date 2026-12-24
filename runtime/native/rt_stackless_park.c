@@ -232,7 +232,7 @@ keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out) {
 }
 
 static inline bool sl_effective_canceled(const keel_task_ctx_t* ctx) {
-    if (ctx && ctx->cancel_shield_depth != 0) return false;
+    if (ctx && (ctx->cancel_shield_depth != 0 || ctx->cleanup_depth != 0)) return false;
     if (keel_task_is_canceled()) return true;
     if (!ctx) return false;
     if (atomic_load_explicit(&ctx->canceled, memory_order_acquire) != 0) return true;

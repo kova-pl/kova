@@ -38,7 +38,6 @@ typedef struct {
     keel_task_ctx_t ctx;
     struct keel_cancel_owner* inherited_cancel;
     struct keel_cancel_state* saved_cancel;
-    keel_cancel_shield_state_t saved_shield;
     keel_task_envelope_64b_t* saved_envelope;
     keel_exec_rec_t* bound_carrier;
     sl_wait_target_t wake_target;
@@ -96,10 +95,13 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
     ctx->shield_cancel.shielded = true;
     keel_cancel_shield_state_t sh = keel_task_shield_state();
+    keel_task_ctx_t* parent_sl = keel_sl_current_ctx();
     if (sh.depth > 0) {
         ctx->cancel_shield_depth = sh.depth;
         ctx->cancel_shield_deadline = sh.deadline_ns;
         ctx->shield_cancel.deadline_ns = sh.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)sh.deadline_ns;
+    } else if (parent_sl && parent_sl->cleanup_depth > 0) {
+        ctx->cancel_shield_depth = 1;
     }
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
@@ -215,29 +217,26 @@ void kova_sl_check_pending_destroy(void) {
 
 static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
     sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
-    keel_cancel_shield_state_t prev = keel_task_shield_state();
     if (view) {
-        view->platform->saved_shield = prev;
         view->platform->saved_cancel = ctx->ctx_frame.cancel_state;
         ctx->ctx_frame.cancel_state = NULL;
     } else if (ctx->sync_wait) {
-        ctx->sync_wait->saved_shield = prev;
         ctx->sync_wait->saved_cancel = ctx->ctx_frame.cancel_state;
         ctx->ctx_frame.cancel_state = NULL;
     }
-    (void)keel_cancel_shield_enter(UINT64_MAX);
 }
 
 void keel_sl_cleanup_enter(void) {
     keel_task_ctx_t* ctx = current_ctx();
     if (!ctx->draining_frames || ctx->cleanup_depth == UINT32_MAX)
         keel_rt_fatal_trap("invalid deferred cleanup entry");
-    if (!ctx->cleanup_depth++) {
+    if (!ctx->cleanup_depth) {
         /* Latch before shielding, for the whole LIFO sequence. A cancellation
          * while parked in cleanup cannot change this scope's exit reason. */
         ctx->cancelled_exit = keel_task_is_cancelled() ? 1 : 0;
         mask_cleanup_ctx(ctx);
     }
+    ++ctx->cleanup_depth;
 }
 
 bool keel_sl_cleanup_cancelled(void) {
@@ -251,13 +250,9 @@ void keel_sl_cleanup_leave(void) {
     if (!--ctx->cleanup_depth) {
         sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
         if (view) {
-            keel_task_restore_shield(view->platform->saved_shield);
             ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
         } else if (ctx->sync_wait) {
-            keel_task_restore_shield(ctx->sync_wait->saved_shield);
             ctx->ctx_frame.cancel_state = ctx->sync_wait->saved_cancel;
-        } else {
-            keel_cancel_shield_leave(0);
         }
     }
 }
@@ -370,7 +365,6 @@ void kova_sl_unbind_ctx(sl_task_view_t* view) {
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->cleanup_depth) {
-        keel_task_restore_shield(platform->saved_shield);
         ctx->ctx_frame.cancel_state = platform->saved_cancel;
     }
     keel_task_envelope_swap(platform->saved_envelope);

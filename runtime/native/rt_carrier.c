@@ -762,7 +762,7 @@ uint64_t keel_carrier_current_owner_id(void) { return keel_exec_owner_id(NULL); 
 keel_exec_rec_t* keel_task_interruptible_exec(void) {
     /* A stackless frame can shield a wait on an already canceled carrier. */
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
-    if (ctx && ctx->cancel_shield_depth) return NULL;
+    if (ctx && (ctx->cancel_shield_depth || ctx->cleanup_depth)) return NULL;
     keel_exec_rec_t* rec = bound_rec;
     return rec && !rec->cancel_shield_depth ? rec : NULL;
 }
@@ -774,7 +774,7 @@ bool keel_task_exec_canceled(const keel_exec_rec_t* rec) {
 bool keel_task_is_canceled(void) {
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) {
-        return !sl_ctx->cancel_shield_depth &&
+        return !sl_ctx->cancel_shield_depth && !sl_ctx->cleanup_depth &&
                atomic_load_explicit(&sl_ctx->canceled, memory_order_acquire) != 0;
     }
     return keel_task_exec_canceled(keel_task_interruptible_exec());
@@ -865,7 +865,11 @@ void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
 
 keel_cancel_state_t* keel_task_ambient_cancel(void) {
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
-    if (sl_ctx) return sl_ctx->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
+    if (sl_ctx) {
+        return (sl_ctx->cancel_shield_depth || sl_ctx->cleanup_depth)
+                   ? NULL
+                   : keel_current_frame()->cancel_state;
+    }
     return bound_rec && bound_rec->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
 }
 
@@ -875,9 +879,11 @@ uint64_t keel_task_deadline_ns(void) {
 }
 
 keel_cancel_state_t* keel_task_io_cancel(void) {
+    static keel_cancel_state_t cleanup_cancel = {.shielded = true, .deadline_ns = 0};
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) {
         if (sl_ctx->cancel_shield_depth) return &sl_ctx->shield_cancel;
+        if (sl_ctx->cleanup_depth) return &cleanup_cancel;
         keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
         return inherited ? inherited : &sl_ctx->task_cancel;
     }

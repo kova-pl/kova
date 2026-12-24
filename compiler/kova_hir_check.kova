@@ -1925,6 +1925,61 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     // ONLY by true suspend primitives & called imported `may_suspend` functions (excluding indirect
     // calls). Conservatively retain suspending callback signatures reachable through compound
     // parameter types of public functions and return types of called imported functions.
+    // Propagate generic-template ownership into nested closure bodies so generic templates
+    // and their closures never seed `imp_called` / `susp_sigs` / `any_real_def` or get stamped
+    // with `HIR_EFLAG_DYN_SYNC`.
+    let closure_in_template = DomainVec[bool].with_capacity(hir.closures.len() + 1)
+    defer closure_in_template.destroy()
+    let mut cit_i: i64 = 0
+    while cit_i < hir.closures.len() {
+        let cl_own = hir_i64(hir.closures.index_get(cit_i).owner_fn_id)
+        closure_in_template.push(hir_func_is_generic_template(hir, cl_own))
+        cit_i += 1
+    }
+    let mut gcl_i: i64 = 0
+    while gcl_i < hir.exprs.len() {
+        let gex = hir.exprs.index_get(gcl_i)
+        if gex.kind == HIR_EXPR_CLOSURE && gex.data1 != HIR_NONE {
+            let mut g_owner = expr_owner.index_get(gcl_i)
+            if !hir_func_is_generic_template(hir, g_owner) &&
+               gex.data0 != HIR_NONE && hir_i64(gex.data0) < hir.closures.len() {
+                let cl_own = hir_i64(hir.closures.index_get(hir_i64(gex.data0)).owner_fn_id)
+                if hir_func_is_generic_template(hir, cl_own) {
+                    g_owner = cl_own
+                }
+            }
+            if hir_func_is_generic_template(hir, g_owner) {
+                record_owners_from(hir, g_owner, HIR_NONE, gex.data1, expr_owner, true)
+            }
+        }
+        gcl_i += 1
+    }
+    let mut gcl_m: i64 = 0
+    while gcl_m < hir.exprs.len() {
+        let gex = hir.exprs.index_get(gcl_m)
+        if gex.kind == HIR_EXPR_CLOSURE && gex.data0 != HIR_NONE &&
+           hir_i64(gex.data0) < closure_in_template.len() &&
+           hir_func_is_generic_template(hir, expr_owner.index_get(gcl_m)) {
+            let mut cm = closure_in_template
+            cm.index_set(hir_i64(gex.data0), true)
+        }
+        gcl_m += 1
+    }
+    let lifted_in_template = DomainVec[bool].with_capacity(n + 1)
+    defer lifted_in_template.destroy()
+    let mut lit_i: i64 = 0
+    while lit_i < n { lifted_in_template.push(false); lit_i += 1 }
+    let mut cit_l: i64 = 0
+    while cit_l < hir.closures.len() {
+        if closure_in_template.index_get(cit_l) {
+            let lfid = hir_i64(hir.closures.index_get(cit_l).lifted_fn_id)
+            if lfid >= 0 && lfid < n {
+                let mut lm = lifted_in_template
+                lm.index_set(lfid, true)
+            }
+        }
+        cit_l += 1
+    }
     let is_rt_mod = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") ||
         str_starts_with(hir.module.pkg_name, "stage1.")
     let mut has_main = false
@@ -1943,6 +1998,10 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     }
     let mut fr_i: i64 = 0
     while fr_i < hir.exprs.len() {
+        if hir_func_is_generic_template(hir, expr_owner.index_get(fr_i)) {
+            fr_i += 1
+            continue
+        }
         let ex = hir.exprs.index_get(fr_i)
         if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < n {
             let mut icm = imp_called
@@ -2047,6 +2106,10 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             sig_changed = false
             let mut ci_chk: i64 = 0
             while ci_chk < hir.closures.len() {
+                if ci_chk < closure_in_template.len() && closure_in_template.index_get(ci_chk) {
+                    ci_chk += 1
+                    continue
+                }
                 let cl = hir.closures.index_get(ci_chk)
                 if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n && real_susp.index_get(hir_i64(cl.lifted_fn_id)) {
                     let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
@@ -2061,8 +2124,14 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             }
             let mut ei_chk: i64 = 0
             while ei_chk < hir.exprs.len() {
+                if hir_func_is_generic_template(hir, expr_owner.index_get(ei_chk)) {
+                    ei_chk += 1
+                    continue
+                }
                 let ex = hir.exprs.index_get(ei_chk)
-                if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < n && real_susp.index_get(hir_i64(ex.data0)) {
+                if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < n &&
+                   !hir_func_is_generic_template(hir, hir_i64(ex.data0)) &&
+                   real_susp.index_get(hir_i64(ex.data0)) {
                     let tf = hir.funcs.index_get(hir_i64(ex.data0))
                     let skey = (hir_i64(tf.param_len) << 32) | hir_i64(tf.ret_type)
                     if !susp_sigs.contains(skey) {
@@ -2090,7 +2159,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                                 c_ex.kind == HIR_EXPR_LOCAL && c_ex.data0 != HIR_NONE &&
                                 hir_i64(c_ex.data0) < hir.locals.len() &&
                                 hir.locals.index_get(hir_i64(c_ex.data0)).is_effects_of_cb
-                            if !skip_eff_template && owner_f >= 0 && owner_f < n && !real_susp.index_get(owner_f) {
+                            if !skip_eff_template && !hir_func_is_generic_template(hir, owner_f) &&
+                               owner_f >= 0 && owner_f < n && !real_susp.index_get(owner_f) {
                                 let mut rmut = real_susp
                                 rmut.index_set(owner_f, true)
                                 sig_changed = true
@@ -2125,9 +2195,12 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         while fi_cl < n {
             let mut fc = hir.funcs.index_get(fi_cl)
             if !fc.is_imported && !fc.is_extern {
+                let is_tmpl_fn = (fc.is_generic && fc.type_param_len > 0) || lifted_in_template.index_get(fi_cl)
                 let keep_s = real_susp.index_get(fi_cl)
                 if keep_s {
-                    any_real_def = true
+                    if !is_tmpl_fn {
+                        any_real_def = true
+                    }
                     fc.effect_flags = fc.effect_flags | HIR_EFF_MAY_SUSPEND
                     fc.cbpir_flags = fc.cbpir_flags | CBPIR_FN_MAY_SUSPEND
                     let mut fs = hir.funcs
@@ -2171,26 +2244,6 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             let mut cls = hir.closures
             cls.index_set(ci_cl, cl)
             ci_cl += 1
-        }
-        // Propagate generic-template ownership into nested closure bodies so we never stamp
-        // `HIR_EFLAG_DYN_SYNC` onto indirect calls inside uninstantiated generic templates.
-        let mut gcl_i: i64 = 0
-        while gcl_i < hir.exprs.len() {
-            let gex = hir.exprs.index_get(gcl_i)
-            if gex.kind == HIR_EXPR_CLOSURE && gex.data1 != HIR_NONE {
-                let mut g_owner = expr_owner.index_get(gcl_i)
-                if !hir_func_is_generic_template(hir, g_owner) &&
-                   gex.data0 != HIR_NONE && hir_i64(gex.data0) < hir.closures.len() {
-                    let cl_own = hir_i64(hir.closures.index_get(hir_i64(gex.data0)).owner_fn_id)
-                    if hir_func_is_generic_template(hir, cl_own) {
-                        g_owner = cl_own
-                    }
-                }
-                if hir_func_is_generic_template(hir, g_owner) {
-                    record_owners_from(hir, g_owner, HIR_NONE, gex.data1, expr_owner, true)
-                }
-            }
-            gcl_i += 1
         }
         let mut ex_cl: i64 = 0
         while ex_cl < hir.exprs.len() {

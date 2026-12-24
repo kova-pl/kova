@@ -31,6 +31,10 @@ Covers:
 13. R1 Finding #3: Cross-package struct field defaults (`Availability.Unsupported`)
     remain isolated from caller local (`let Availability = 99`) and imported
     (`import pkg_b.{Availability}`) shadowing across cold and warm builds.
+14. Uninstantiated generic + coroutine + concrete sync callback ABI symmetry:
+    an uninstantiated generic template calling `fn(T) -> bool` in a module with
+    `CBPIR_MOD_HAS_CORO != 0` must not force concrete sync `fn(String) -> bool`
+    callbacks into `$sl_sync_thunk` wrappers while callers invoke them with sync ABI.
 """
 
 import os
@@ -1090,6 +1094,76 @@ class UiNightlyRegressionTests(unittest.TestCase):
         self._build_and_run(local_proj, local_bin, cwd=self.root, env=env)
         (local_proj / "src" / "main.kova").write_text(local_only_main + "// warm rebuild\n", encoding="utf-8")
         self._build_and_run(local_proj, local_bin, cwd=self.root, env=env)
+
+    def test_uninstantiated_generic_coro_sync_callback_no_thunk_mismatch(self):
+        src = self.root / "reg_uninst_generic_coro_sync_cb.kova"
+        src.write_text(
+            "package reg_uninst_generic_coro_sync_cb\n"
+            "\n"
+            "pub fn generic_pred[T](x: T, pred: fn(T) -> bool) -> bool {\n"
+            "    return pred(x)\n"
+            "}\n"
+            "\n"
+            "fn susp_tick() -> i64 {\n"
+            "    return select { tick_ns(0) => 1 }\n"
+            "}\n"
+            "\n"
+            "fn my_err(s: String) -> bool {\n"
+            "    return s.len() > 0\n"
+            "}\n"
+            "\n"
+            "fn my_empty(s: String) -> bool {\n"
+            "    return s.len() == 0\n"
+            "}\n"
+            "\n"
+            "fn call_err(f: fn(String) -> bool) -> bool {\n"
+            '    return f("ok")\n'
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    assert(call_err(my_err))\n"
+            "    assert(!call_err(my_empty))\n"
+            "    assert(susp_tick() == 1)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_uninst_generic_coro_sync_cb")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+        nested_src = self.root / "reg_uninst_generic_nested_closure_coro_sync_cb.kova"
+        nested_src.write_text(
+            "package reg_uninst_generic_nested_closure_coro_sync_cb\n"
+            "\n"
+            "pub fn generic_pred_nested[T](x: T, pred: fn(T) -> bool) -> bool {\n"
+            "    let run = |v: T| -> bool {\n"
+            "        return pred(v)\n"
+            "    }\n"
+            "    return run(x)\n"
+            "}\n"
+            "\n"
+            "fn susp_tick() -> i64 {\n"
+            "    return select { tick_ns(0) => 1 }\n"
+            "}\n"
+            "\n"
+            "fn my_err(s: String) -> bool {\n"
+            "    return s.len() > 0\n"
+            "}\n"
+            "\n"
+            "fn call_err(f: fn(String) -> bool) -> bool {\n"
+            '    return f("ok")\n'
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    assert(call_err(my_err))\n"
+            "    assert(susp_tick() == 1)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        nested_bin = self.root / _exe_name("reg_uninst_generic_nested_closure_coro_sync_cb")
+        self._build_and_run(nested_src, nested_bin, cwd=self.root, env=env)
 
 
 if __name__ == "__main__":
