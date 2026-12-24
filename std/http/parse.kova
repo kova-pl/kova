@@ -16,13 +16,55 @@ struct WireHead {
     body_offset: i64,
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
+fn p_byte(address: i64, offset: i64) -> i64 {
+    return builtin.to[i64](unsafe { ptr_load[u8](address, offset) })
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_find_crlf(address: i64, start: i64, limit: i64) -> i64 {
+    let mut pos = start
+    while pos + 1 < limit {
+        let cr = scan_find(address, pos, limit - 1, 13)
+        if cr < 0 { return -1 }
+        if p_byte(address, cr + 1) == 10 { return cr }
+        pos = cr + 1
+    }
+    return -1
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_find_head_end(address: i64, limit: i64) -> i64 {
+    let mut pos: i64 = 0
+    while pos + 3 < limit {
+        let cr = scan_find(address, pos, limit - 3, 13)
+        if cr < 0 { return -1 }
+        if p_byte(address, cr + 1) == 10 && p_byte(address, cr + 2) == 13 && p_byte(address, cr + 3) == 10 {
+            return cr
+        }
+        pos = cr + 1
+    }
+    return -1
+}
+
 fn inspect_head(raw: String, head_end: i64) -> Result[WireHead, HttpErr] {
     if head_end + 4 > max_head_bytes() {
         return Err(HttpErr.MessageTooLarge)
     }
-    let Some(line_end) = find_byte_offset(raw, "\r\n", 0) else { return Err(HttpErr.Incomplete) }
-    let headers = http_slice(raw, line_end + 2, head_end)
-    let fields = inspect_headers(headers)?
+    let bytes = raw.as_bytes()
+    let address = builtin.lossy_to[i64](builtin.addr(bytes.as_ptr()))
+    let line_end = scan_find_crlf(address, 0, head_end + 2)
+    if line_end < 0 { return Err(HttpErr.Incomplete) }
+    let hdr_start = line_end + 2
+    let hdr_len = if hdr_start <= head_end { head_end - hdr_start } else { 0 }
+    let fields = inspect_headers_span(raw, address, hdr_start, hdr_len)?
+    let headers = if hdr_len > 0 { http_slice(raw, hdr_start, head_end) } else { "" }
     return Ok(WireHead {
         line: http_slice(raw, 0, line_end), headers: headers,
         fields: fields, body_offset: head_end + 4,
@@ -30,8 +72,14 @@ fn inspect_head(raw: String, head_end: i64) -> Result[WireHead, HttpErr] {
 }
 
 fn split_head(raw: String) -> Result[WireHead, HttpErr] {
-    let Some(end) = find_byte_offset(raw, "\r\n\r\n", 0) else {
-        return Err(if byte_len(raw) >= max_head_bytes() { HttpErr.MessageTooLarge } else { HttpErr.Incomplete })
+    let bytes = raw.as_bytes()
+    let size = bytes.len()
+    let cap = max_head_bytes()
+    let limit = if size < cap { size } else { cap }
+    let address = builtin.lossy_to[i64](builtin.addr(bytes.as_ptr()))
+    let end = scan_find_head_end(address, limit)
+    if end < 0 {
+        return Err(if size >= cap { HttpErr.MessageTooLarge } else { HttpErr.Incomplete })
     }
     return inspect_head(raw, end)
 }
@@ -41,17 +89,58 @@ struct RequestLine {
     target: RequestTarget,
 }
 
-fn parse_request_line(head: WireHead) -> Result[RequestLine, HttpErr] {
-    let line = head.line
-    let Some(first) = find_byte_offset(line, " ", 0) else { return Err(HttpErr.Malformed) }
-    let Some(second) = find_byte_offset(line, " ", first + 1) else { return Err(HttpErr.Malformed) }
-    let method = http_slice(line, 0, first)
-    let target = split_target(http_slice(line, first + 1, second))
-    if http_slice(line, second + 1, byte_len(line)) != "HTTP/1.1" || !is_token(method) ||
-        !valid_target(method, target.path, target.query) || !head.fields.has_host {
-        return Err(HttpErr.Malformed)
+@inline(always)
+@no_alloc
+@no_suspend
+fn is_http_1_1_version(address: i64, start: i64, end: i64) -> bool {
+    if end - start != 8 { return false }
+    return p_byte(address, start) == 72 && p_byte(address, start + 1) == 84 &&
+        p_byte(address, start + 2) == 84 && p_byte(address, start + 3) == 80 &&
+        p_byte(address, start + 4) == 47 && p_byte(address, start + 5) == 49 &&
+        p_byte(address, start + 6) == 46 && p_byte(address, start + 7) == 49
+}
+
+fn parse_request_line_span(source: String, address: i64, size: i64, has_host: bool) -> Result[RequestLine, HttpErr] {
+    if !has_host { return Err(HttpErr.Malformed) }
+    let first = scan_find(address, 0, size, 32)
+    if first <= 0 { return Err(HttpErr.Malformed) }
+    let second = scan_find(address, first + 1, size, 32)
+    if second <= first + 1 { return Err(HttpErr.Malformed) }
+    if !is_http_1_1_version(address, second + 1, size) { return Err(HttpErr.Malformed) }
+    if chunk_token(address, 0, first) != first { return Err(HttpErr.Malformed) }
+
+    let t_start = first + 1
+    let question = scan_find(address, t_start, second, 63)
+    let p_end = if question < 0 { second } else { question }
+    let q_start = if question < 0 { second } else { question + 1 }
+    let p_len = p_end - t_start
+    let q_len = second - q_start
+
+    let is_options_star = first == 7 && p_len == 1 && p_byte(address, t_start) == 42 &&
+        p_byte(address, 0) == 79 && p_byte(address, 1) == 80 && p_byte(address, 2) == 84 &&
+        p_byte(address, 3) == 73 && p_byte(address, 4) == 79 && p_byte(address, 5) == 78 &&
+        p_byte(address, 6) == 83
+    if is_options_star {
+        if q_len != 0 { return Err(HttpErr.Malformed) }
+    } else {
+        if p_len == 0 || p_byte(address, t_start) != 47 ||
+            !scan_target_component(address, t_start, p_end, false) ||
+            (q_len > 0 && !scan_target_component(address, q_start, second, true)) {
+            return Err(HttpErr.Malformed)
+        }
     }
-    return Ok(RequestLine { method: method, target: target })
+    return Ok(RequestLine {
+        method: http_slice(source, 0, first),
+        target: RequestTarget {
+            path: http_slice(source, t_start, p_end),
+            query: if q_len > 0 { http_slice(source, q_start, second) } else { "" },
+        },
+    })
+}
+
+fn parse_request_line(head: WireHead) -> Result[RequestLine, HttpErr] {
+    let bytes = head.line.as_bytes()
+    return parse_request_line_span(head.line, builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), bytes.len(), head.fields.has_host)
 }
 
 fn status_from_line(line: String) -> Result[i64, HttpErr] {
@@ -114,17 +203,37 @@ fn check_body_length(actual: i64, expected: i64) -> Result[void, HttpErr] {
 }
 
 pub fn parse_http_request(raw: String) -> Result[HttpRequest, HttpErr] {
-    let head = split_head(raw)?
-    let line = parse_request_line(head)?
-    let size = byte_len(raw)
-    let body = if head.fields.chunked {
-        decode_http_chunk_bytes(raw, head.body_offset)?
-    } else {
-        check_body_length(size - head.body_offset, request_length(head.fields))?
-        http_copy_bytes(string_base(raw) + head.body_offset, size - head.body_offset)?
+    let raw_bytes = raw.as_bytes()
+    let size = raw_bytes.len()
+    let cap = max_head_bytes()
+    let limit = if size < cap { size } else { cap }
+    let addr = builtin.lossy_to[i64](builtin.addr(raw_bytes.as_ptr()))
+    let head_end = scan_find_head_end(addr, limit)
+    if head_end < 0 {
+        return Err(if size >= cap { HttpErr.MessageTooLarge } else { HttpErr.Incomplete })
     }
+    if head_end + 4 > cap { return Err(HttpErr.MessageTooLarge) }
+    let line_end = scan_find_crlf(addr, 0, head_end + 2)
+    if line_end < 0 { return Err(HttpErr.Incomplete) }
+    let hdr_start = line_end + 2
+    let hdr_len = if hdr_start <= head_end { head_end - hdr_start } else { 0 }
+    let fields = inspect_headers_span(raw, addr, hdr_start, hdr_len)?
+    let line = parse_request_line_span(raw, addr, line_end, fields.has_host)?
+    let body_offset = head_end + 4
+    let body = if fields.chunked {
+        decode_http_chunk_bytes(raw, body_offset)?
+    } else {
+        let body_len = size - body_offset
+        check_body_length(body_len, request_length(fields))?
+        if body_len == 0 {
+            Bytes.new()
+        } else {
+            http_copy_bytes(addr + body_offset, body_len)?
+        }
+    }
+    let headers = if hdr_len > 0 { http_slice(raw, hdr_start, head_end) } else { "" }
     return Ok(HttpRequest {
-        method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: move body,
+        method: line.method, path: line.target.path, query: line.target.query, headers: headers, body: move body,
     })
 }
 
@@ -382,12 +491,14 @@ fn http_check_trailers(address: i64, start: i64, size: i64) -> Result[void, Http
 
 // Decode one complete in-memory chunked body.
 pub fn decode_http_chunk_bytes(raw: String, offset: i64) -> Result[Bytes, HttpErr] {
-    let size = byte_len(raw)
+    let raw_bytes = raw.as_bytes()
+    let size = raw_bytes.len()
     if size > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
     if offset < 0 || offset > size { return Err(HttpErr.Malformed) }
     if offset == size { return Err(HttpErr.Incomplete) }
     let mut output = Bytes.new()
-    decode_chunks_into(string_base(raw), offset, size, mut output) catch error {
+    let addr = builtin.lossy_to[i64](builtin.addr(raw_bytes.as_ptr()))
+    decode_chunks_into(addr, offset, size, mut output) catch error {
         output.drop()
         return Err(error)
     }

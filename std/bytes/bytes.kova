@@ -7,6 +7,8 @@ import std.mem.buffer
 
 @no_suspend
 extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+@no_suspend
+extern "C" fn memmove(dst: i64, src: i64, bytes: i64) -> i64
 extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 
 @repr(.c)
@@ -57,6 +59,23 @@ pub fn read_u64_be(input: []u8, offset: i64) -> Result[u64, BytesErr] {
         return Err(BytesErr.OutOfBounds)
     }
     return Ok(byte_swap_u64(bytes_read_u64_window(input, offset)))
+}
+
+/// Copy `min(dst.len(), src.len())` bytes from `src` into `dst` using a single
+/// bounds-checked bulk `memmove`, returning the number of bytes copied.
+@no_alloc
+@no_suspend
+@inline(always)
+pub fn copy_slice(dst: []mut u8, src: []u8) -> i64 {
+    let dl = dst.len()
+    let sl = src.len()
+    let n = if dl < sl { dl } else { sl }
+    if n > 0 {
+        let d_addr = unsafe { builtin.lossy_to[i64](builtin.addr(dst.as_ptr())) }
+        let s_addr = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+        unsafe { let _ = memmove(d_addr, s_addr, n) }
+    }
+    return n
 }
 
 // Reserve the bytes_t ABI descriptor in the same allocation as the payload.
@@ -126,18 +145,27 @@ impl Bytes {
 
     @no_alloc
     @no_suspend
+    @inline(always)
     pub fn len(self) -> i64 { return self.count }
 
     @no_alloc
     @no_suspend
+    @inline(always)
     pub fn capacity(self) -> i64 { return self.tagged & (CUSTOM_MEM_BIT - 1) }
 
+    @no_alloc
+    @no_suspend
+    @inline(always)
     pub fn is_empty(self) -> bool { return self.count == 0 }
+    @no_alloc
+    @no_suspend
+    @inline(always)
     pub fn is_arena_backed(self) -> bool { return self.tagged >= CUSTOM_MEM_BIT }
 
     /// Borrow the initialized prefix until the next mutation.
     @no_alloc
     @no_suspend
+    @inline(always)
     pub fn as_slice(self) -> []u8 {
         let [..bytes] = buffer_slice[u8](self.data, self.count)
         return bytes
@@ -146,6 +174,7 @@ impl Bytes {
     /// Exclusive initialized prefix. End this borrow before resizing.
     @no_alloc
     @no_suspend
+    @inline(always)
     pub fn as_mut_slice(mut self) -> []mut u8 {
         return buffer_slice[u8](self.data, self.count)
     }
@@ -289,15 +318,8 @@ impl Bytes {
         }
         let n = src_end - src_start
         if dest > self.count - n { return Err(BytesErr.OutOfBounds) }
-        let mut bytes = self.as_mut_slice()
-        if dest > src_start && dest < src_end {
-            let mut i = n
-            while i > 0 {
-                i -= 1
-                bytes[dest + i] = bytes[src_start + i]
-            }
-        } else {
-            for i in 0..n { bytes[dest + i] = bytes[src_start + i] }
+        if n > 0 && dest != src_start {
+            unsafe { let _ = memmove(self.data + dest, self.data + src_start, n) }
         }
         return Ok(void)
     }

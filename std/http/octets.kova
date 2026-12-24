@@ -2,17 +2,46 @@
 
 package std.http
 
-import std.internal.rt.{keel_str_byte_at}
-import std.text.{byte_len}
+import std.bits.{trailing_zeros_u64}
 
+const SCAN_BYTE_ONES: u64 = 0x0101010101010101
+const SCAN_BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
+const SCAN_BYTE_HIGHS: u64 = 0x8080808080808080
+
+@inline(always)
+@no_alloc
+@no_suspend
 fn max_head_bytes() -> i64 { return 32768 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_byte(address: i64, offset: i64) -> i64 {
     return builtin.to[i64](unsafe { ptr_load[u8](address, offset) })
 }
 
+// Word-at-a-time SWAR byte scan over [start, end) with 8-byte aligned loads
+// and O(1) trailing-zero bit position extraction.
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_find(address: i64, start: i64, end: i64, octet: i64) -> i64 {
     let mut pos = start
+    while pos < end && ((address + pos) & 7) != 0 {
+        if scan_byte(address, pos) == octet { return pos }
+        pos += 1
+    }
+    let rep = builtin.bitcast[u64](octet).wrapping_mul(SCAN_BYTE_ONES)
+    while pos + 8 <= end {
+        let word = unsafe { ptr_load[u64](address + pos, 0) }
+        let diff = word ^ rep
+        let lows = diff & SCAN_BYTE_LOWS
+        let marker = ~((lows + SCAN_BYTE_LOWS) | diff) & SCAN_BYTE_HIGHS
+        if marker != 0 {
+            return pos + builtin.to[i64](trailing_zeros_u64(marker) >> 3)
+        }
+        pos += 8
+    }
     while pos < end {
         if scan_byte(address, pos) == octet { return pos }
         pos += 1
@@ -20,18 +49,26 @@ fn scan_find(address: i64, start: i64, end: i64, octet: i64) -> i64 {
     return -1
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_matches(address: i64, start: i64, end: i64, lower: String) -> bool {
-    if end - start != byte_len(lower) { return false }
-    let mut pos = start
-    while pos < end {
-        let ch = scan_byte(address, pos)
+    let target = lower.as_bytes()
+    let len = target.len()
+    if end - start != len { return false }
+    let mut i: i64 = 0
+    while i < len {
+        let ch = scan_byte(address, start + i)
         let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-        if folded != unsafe { keel_str_byte_at(lower, pos - start) } { return false }
-        pos += 1
+        if folded != builtin.to[i64](target[i]) { return false }
+        i += 1
     }
     return true
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_field_value(address: i64, start: i64, end: i64) -> bool {
     let mut pos = start
     while pos < end {
@@ -42,14 +79,99 @@ fn scan_field_value(address: i64, start: i64, end: i64) -> bool {
     return true
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
+fn eq_ci_byte(address: i64, pos: i64, lower: i64) -> bool {
+    let ch = builtin.to[i64](unsafe { ptr_load[u8](address, pos) })
+    let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    return folded == lower
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_is_chunked(address: i64, start: i64, end: i64) -> bool {
+    if end - start != 7 { return false }
+    return eq_ci_byte(address, start, 99) && eq_ci_byte(address, start + 1, 104) &&
+        eq_ci_byte(address, start + 2, 117) && eq_ci_byte(address, start + 3, 110) &&
+        eq_ci_byte(address, start + 4, 107) && eq_ci_byte(address, start + 5, 101) &&
+        eq_ci_byte(address, start + 6, 100)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn scan_is_close(address: i64, start: i64, end: i64) -> bool {
+    if end - start != 5 { return false }
+    return eq_ci_byte(address, start, 99) && eq_ci_byte(address, start + 1, 108) &&
+        eq_ci_byte(address, start + 2, 111) && eq_ci_byte(address, start + 3, 115) &&
+        eq_ci_byte(address, start + 4, 101)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_field_kind(address: i64, start: i64, colon: i64, end: i64) -> i32 {
-    if colon <= start || !scan_field_value(address, colon + 1, end) { return -1 }
-    if chunk_token(address, start, colon) != colon { return -1 }
-    if scan_matches(address, start, colon, "content-length") { return 1 }
-    if scan_matches(address, start, colon, "transfer-encoding") { return 2 }
-    if scan_matches(address, start, colon, "host") { return 3 }
-    if scan_matches(address, start, colon, "content-type") { return 4 }
-    if scan_matches(address, start, colon, "connection") { return 5 }
+    if colon <= start { return -1 }
+    // Validate field value bytes inline
+    let mut vp = colon + 1
+    while vp < end {
+        let ch = builtin.to[i64](unsafe { ptr_load[u8](address, vp) })
+        if (ch < 32 && ch != 9) || ch == 127 { return -1 }
+        vp += 1
+    }
+    // Validate header name token bytes inline
+    let mut np = start
+    while np < colon {
+        if !http_token_byte(builtin.to[i64](unsafe { ptr_load[u8](address, np) })) { return -1 }
+        np += 1
+    }
+    let name_len = colon - start
+    if name_len == 4 {
+        if eq_ci_byte(address, start, 104) && eq_ci_byte(address, start + 1, 111) &&
+            eq_ci_byte(address, start + 2, 115) && eq_ci_byte(address, start + 3, 116) { return 3 }
+        return 0
+    }
+    if name_len == 10 {
+        if eq_ci_byte(address, start, 99) && eq_ci_byte(address, start + 1, 111) &&
+            eq_ci_byte(address, start + 2, 110) && eq_ci_byte(address, start + 3, 110) &&
+            eq_ci_byte(address, start + 4, 101) && eq_ci_byte(address, start + 5, 99) &&
+            eq_ci_byte(address, start + 6, 116) && eq_ci_byte(address, start + 7, 105) &&
+            eq_ci_byte(address, start + 8, 111) && eq_ci_byte(address, start + 9, 110) { return 5 }
+        return 0
+    }
+    if name_len == 12 {
+        if eq_ci_byte(address, start, 99) && eq_ci_byte(address, start + 1, 111) &&
+            eq_ci_byte(address, start + 2, 110) && eq_ci_byte(address, start + 3, 116) &&
+            eq_ci_byte(address, start + 4, 101) && eq_ci_byte(address, start + 5, 110) &&
+            eq_ci_byte(address, start + 6, 116) && eq_ci_byte(address, start + 7, 45) &&
+            eq_ci_byte(address, start + 8, 116) && eq_ci_byte(address, start + 9, 121) &&
+            eq_ci_byte(address, start + 10, 112) && eq_ci_byte(address, start + 11, 101) { return 4 }
+        return 0
+    }
+    if name_len == 14 {
+        if eq_ci_byte(address, start, 99) && eq_ci_byte(address, start + 1, 111) &&
+            eq_ci_byte(address, start + 2, 110) && eq_ci_byte(address, start + 3, 116) &&
+            eq_ci_byte(address, start + 4, 101) && eq_ci_byte(address, start + 5, 110) &&
+            eq_ci_byte(address, start + 6, 116) && eq_ci_byte(address, start + 7, 45) &&
+            eq_ci_byte(address, start + 8, 108) && eq_ci_byte(address, start + 9, 101) &&
+            eq_ci_byte(address, start + 10, 110) && eq_ci_byte(address, start + 11, 103) &&
+            eq_ci_byte(address, start + 12, 116) && eq_ci_byte(address, start + 13, 104) { return 1 }
+        return 0
+    }
+    if name_len == 17 {
+        if eq_ci_byte(address, start, 116) && eq_ci_byte(address, start + 1, 114) &&
+            eq_ci_byte(address, start + 2, 97) && eq_ci_byte(address, start + 3, 110) &&
+            eq_ci_byte(address, start + 4, 115) && eq_ci_byte(address, start + 5, 102) &&
+            eq_ci_byte(address, start + 6, 101) && eq_ci_byte(address, start + 7, 114) &&
+            eq_ci_byte(address, start + 8, 45) && eq_ci_byte(address, start + 9, 101) &&
+            eq_ci_byte(address, start + 10, 110) && eq_ci_byte(address, start + 11, 99) &&
+            eq_ci_byte(address, start + 12, 111) && eq_ci_byte(address, start + 13, 100) &&
+            eq_ci_byte(address, start + 14, 105) && eq_ci_byte(address, start + 15, 110) &&
+            eq_ci_byte(address, start + 16, 103) { return 2 }
+        return 0
+    }
     return 0
 }
 
@@ -73,26 +195,74 @@ fn scan_line(address: i64, start: i64, searched: i64, size: i64) -> i64 {
     return lf - 1
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn scan_payload(address: i64, end: i64) -> bool {
     return scan_byte(address, end) == 13 && scan_byte(address, end + 1) == 10
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn http_token_byte(ch: i64) -> bool {
     return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
         ch == 33 || (ch >= 35 && ch <= 39) || ch == 42 || ch == 43 || ch == 45 || ch == 46 ||
         ch == 94 || ch == 95 || ch == 96 || ch == 124 || ch == 126
 }
 
+// RFC 3986 pchar / '/' / '%' (and '?' when query == true):
+// ALPHA / DIGIT / "-" / "." / "_" / "~" / "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "=" / ":" / "@" / "/" / "%"
+@inline(always)
+@no_alloc
+@no_suspend
+fn http_target_byte(ch: i64, query: bool) -> bool {
+    if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) { return true }
+    if ch == 45 || ch == 46 || ch == 47 || ch == 95 || ch == 126 { return true }
+    if ch == 33 || ch == 36 || ch == 37 || (ch >= 38 && ch <= 44) || ch == 58 || ch == 59 || ch == 61 || ch == 64 { return true }
+    return query && ch == 63
+}
+
+// RFC 3986 reg-name characters (host without IPv6 brackets):
+// ALPHA / DIGIT / "-" / "." / "_" / "~" / "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / ";" / "=" / "%"
+@inline(always)
+@no_alloc
+@no_suspend
+fn http_reg_name_byte(ch: i64) -> bool {
+    if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) { return true }
+    return ch == 45 || ch == 46 || ch == 95 || ch == 126 ||
+        ch == 33 || ch == 36 || ch == 37 || (ch >= 38 && ch <= 43) || ch == 59 || ch == 61
+}
+
+// RFC 3986 IPvFuture suffix: unreserved / sub-delims / ":"
+@inline(always)
+@no_alloc
+@no_suspend
+fn http_ipv_future_byte(ch: i64) -> bool {
+    if (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) { return true }
+    return ch == 45 || ch == 46 || ch == 95 || ch == 126 ||
+        ch == 33 || ch == 36 || (ch >= 38 && ch <= 44) || ch == 58 || ch == 59 || ch == 61
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
 fn http_ows(ch: i64) -> bool {
     return ch == 32 || ch == 9
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn chunk_ows(address: i64, start: i64, end: i64) -> i64 {
     let mut pos = start
     while pos < end && http_ows(scan_byte(address, pos)) { pos += 1 }
     return pos
 }
 
+@inline(always)
+@no_alloc
+@no_suspend
 fn chunk_token(address: i64, start: i64, end: i64) -> i64 {
     let mut pos = start
     while pos < end && http_token_byte(scan_byte(address, pos)) { pos += 1 }
