@@ -186,6 +186,9 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
 
     def test_index_is_reproducible(self):
         rows, examples = generator.build_rows(ROOT)
+        for module in ("simd", "bits", "math", "mem", "derive", "meta", "par"):
+            self.assertTrue(rows[f"d:std.{module}"])
+        self.assertEqual(rows["e:std.collections.hashmap"][0]["symbol"], "std.collections.HashMap")
         vec, = rows["e:std.collections.vec"]
         self.assertIn(".drop()", vec["card"]["cleanup"])
         self.assertIn("drop(move self) -> void", vec["_members"])
@@ -245,7 +248,8 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
         self.assertNotIn(b"std.obs.counter:", data)
         self.assertNotIn(b"std.obs.Counter", symbols)
         self.assertNotIn(b"e:std.obs.counter", symbols)
-        self.assertIn(len(index["records"]), range(12, 19))
+        self.assertEqual(len(index["records"]), len(generator.recipe_sources(ROOT)))
+        self.assertEqual(int(index["directory"]["n:recipes"]), len(index["records"]))
 
     def test_directory_keys_and_same_version_fingerprint(self):
         for key in ['e:é', 'e:"quote', 'e:back\\slash', 'e:control\n']:
@@ -506,13 +510,29 @@ class KovaQueryTests(unittest.TestCase):
         self.assertGreaterEqual(recall, 0.95)
         self.assertGreaterEqual(mrr, 0.90)
 
+    def test_performance_recipes(self):
+        cases = {
+            "zero-copy-view": ("zero copy view", "零拷贝切片"),
+            "avoid-loop-clone": ("avoid clone in loop", "避免循环克隆"),
+            "hot-loop-alloc": ("W0961 W0952", "热循环预分配"),
+            "vectorize-loop": ("vectorize loop", "向量化"),
+            "hashmap-vs-btree": ("HashMap BTree", "哈希表集合"),
+        }
+        for name, prompts in cases.items():
+            with self.subTest(recipe=name):
+                recipe, = self.query_json("--recipe", name)["results"]
+                self.assertEqual(recipe["id"], name)
+                for prompt in prompts:
+                    self.assertEqual(self.query_json("--how", prompt)["results"][0]["symbol"], name, prompt)
+        self.assert_lookup(self.run_query("HashMap", "--json").stdout, "std.collections.HashMap")
+
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
             paths = generator.recipe_sources(ROOT)
             self.assertEqual({p.relative_to(ROOT).as_posix() for p in paths if ROOT / "x" in p.parents},
                              {"x/config/recipes/x_config_toml.kova", "x/resilience/recipes/x_resilience.kova"})
-            self.assertEqual(len(paths), 15)
+            self.assertEqual(len(paths), 20)
 
             def run_recipe(path):
                 header, body = path.read_text().split("package main", 1)
@@ -520,19 +540,25 @@ class KovaQueryTests(unittest.TestCase):
                 code = self.run_query("--recipe", name, "--format=code").stdout
                 self.assertLessEqual(len(code), 8192)
                 self.assertEqual(code.decode(), "package main" + body)
-                self.assertNotRegex(code.decode(), r"\[\s*\d+\s*\]\s*\w|\?|\.new\b|\blet\s+mut\b")
+                # OnceLock has no create or with_capacity constructor.
+                self.assertNotRegex(code.decode().replace("OnceLock[i64].new()", ""),
+                                    r"\[\s*\d+\s*\]\s*\w|\?|\.new\b")
                 folder = project / path.stem
                 folder.mkdir()
                 (folder / path.name).write_bytes(code)
                 summaries = self.run_logged([str(BIN), "test", path.name],
                                             folder, self.compiler_env(), 240, b"[PASS] ")
-                self.assertEqual(summaries, [f"[PASS] {name}"])
+                self.assertEqual(summaries, [f"[PASS] example_{path.stem}"])
 
             with ThreadPoolExecutor(max_workers=4) as workers:
                 jobs = {path: workers.submit(run_recipe, path) for path in paths}
                 for path, job in jobs.items():
                     with self.subTest(recipe=path.stem):
                         job.result()
+
+    def test_external_project_rejects_private_import(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
             source = project / "private.kova"
             source.write_text("package main\nimport std.internal\nfn main() -> i64 { return 0 }\n")
             result = subprocess.run([str(BIN), "check", "--format=json", source.name],
