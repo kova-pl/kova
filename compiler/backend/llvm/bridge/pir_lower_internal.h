@@ -71,6 +71,7 @@ struct PirStructFieldInfo {
     uint32_t field_align = 1;
     bool custom_layout = false;
     unsigned phys_index = 0;
+    bool omitted_zst = false;
 };
 
 struct PirStructLayoutInfo {
