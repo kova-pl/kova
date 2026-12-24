@@ -843,7 +843,7 @@ fn call_receiver_is_mut_self(hir: TypedHir, e: HirExpr) -> bool {
         let cfn = hir.funcs.index_get(hir_i64(e.data0))
         if cfn.param_len > 0 && hir_i64(cfn.param_start) < hir.params.len() {
             let p0 = hir.params.index_get(hir_i64(cfn.param_start))
-            return p0.is_self && p0.is_mut
+            return p0.is_self && p0.is_mut && !p0.is_move
         }
     }
     return false
@@ -879,16 +879,388 @@ fn check_closure_against_loaned_places(hir: TypedHir, span: AstSpan, cid: u32,
     }
 }
 
+fn check_closure_against_shared_places(hir: TypedHir, span: AstSpan, cid: u32,
+                                       shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
+                                       skip_arg_idx: i64) -> void {
+    if cid == HIR_NONE { return }
+    let mut si: i64 = 0
+    while si < shared.len() {
+        if shared_args.index_get(si) == skip_arg_idx {
+            si += 1
+            continue
+        }
+        let shared_lid = shared.index_get(si).root_id
+        let mut seen = false
+        let mut prev: i64 = 0
+        while prev < si {
+            if shared_args.index_get(prev) != skip_arg_idx && shared.index_get(prev).root_id == shared_lid {
+                seen = true
+                break
+            }
+            prev += 1
+        }
+        if !seen && hir_i64(shared_lid) < hir.locals.len() {
+            let (captured, by_mut, by_move) = closure_captures_local(hir, cid, shared_lid)
+            if captured && (by_mut || by_move) {
+                let lname = hir.pool.sym_text(hir.locals.index_get(hir_i64(shared_lid)).name_sym)
+                hir.diags.error("E0944", span,
+                    "`CALLBACK_ARGUMENT_LOAN` violation: callback cannot mutably capture or move `" + lname +
+                    "` while it is borrowed as a place argument in the same call")
+            }
+        }
+        si += 1
+    }
+}
+
+fn call_arg_param_type(hir: TypedHir, call_e: HirExpr, arg_idx: i64) -> TypeId {
+    if call_e.kind == HIR_EXPR_CALL || call_e.kind == HIR_EXPR_METHOD_CALL {
+        if (call_e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            return HIR_NONE
+        } else if (call_e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            if call_e.data3 != HIR_NONE && hir_i64(call_e.data3) < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(hir_i64(call_e.data3))
+                if arg_idx < hir_i64(tm.param_len) && hir_i64(tm.param_start) + arg_idx < hir.params.len() {
+                    return hir.params.index_get(hir_i64(tm.param_start) + arg_idx).type_id
+                }
+            }
+        } else if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.funcs.len() {
+            let cfn = hir.funcs.index_get(hir_i64(call_e.data0))
+            if arg_idx < hir_i64(cfn.param_len) && hir_i64(cfn.param_start) + arg_idx < hir.params.len() {
+                return hir.params.index_get(hir_i64(cfn.param_start) + arg_idx).type_id
+            }
+        }
+    } else if call_e.kind == HIR_EXPR_INDIRECT_CALL {
+        if call_e.data0 != HIR_NONE && hir_i64(call_e.data0) < hir.exprs.len() {
+            let cty = hir.exprs.index_get(hir_i64(call_e.data0)).type_id
+            if hir.pool.is_callable(cty) {
+                let crow = hir.pool.type_row(cty)
+                if arg_idx < hir_i64(crow.extra_len) {
+                    return hir.pool.extra_at(crow.extra_start + hir_u32(arg_idx))
+                }
+            }
+        }
+    }
+    return HIR_NONE
+}
+
+fn call_arg_is_mut_slice(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae: HirExpr) -> bool {
+    if ae.type_id == HIR_NONE || hir.pool.is_error_or_unknown(ae.type_id) { return false }
+    if hir.pool.type_row(ae.type_id).kind != HIR_TY_SLICE_MUT { return false }
+    if (call_e.kind == HIR_EXPR_CALL || call_e.kind == HIR_EXPR_METHOD_CALL) &&
+       (call_e.flags & HIR_EFLAG_BUILTIN) != 0 && call_e.data3 != HIR_NONE {
+        let bname = hir.pool.sym_text(call_e.data3)
+        if str_eq(bname, "$prim.len") || str_eq(bname, "$prim.is_empty") || str_eq(bname, "$prim.slice_as_ptr") {
+            return false
+        }
+    }
+    let param_ty = call_arg_param_type(hir, call_e, arg_idx)
+    if param_ty != HIR_NONE && !hir.pool.is_error_or_unknown(param_ty) {
+        if hir.pool.type_row(param_ty).kind == HIR_TY_SLICE {
+            return false
+        }
+    }
+    return true
+}
+
 fn call_place_is_borrowed(hir: TypedHir, tid: TypeId, target: HirTargetLayout) -> bool {
     if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
+    if hir.pool.is_unique(tid) { return true }
     let row = hir.pool.type_row(tid)
-    if (row.sema_flags & HIR_TSEMA_COPY) == 0 { return true }
     if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM &&
-       row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE { return false }
+       row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE &&
+       row.kind != HIR_TY_MAYBE_UNINIT { return false }
     // Layout only reads the target from the resolve context.
     let ctx = HirResolveContext { target: target }
-    let (size, _) = builtin_layout_of(hir, ctx, tid, 0)
+    let (size, align) = builtin_layout_of(hir, ctx, tid, 0)
+    if size == 0 && align == 0 { return true }
     return size > 16
+}
+
+fn check_place_conflict_with_shared(hir: TypedHir, span: AstSpan, place_expr_id: ExprId,
+                                    is_move: bool, skip_arg_idx: i64,
+                                    shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
+                                    steps: DomainVec[PlaceStep]) -> void {
+    let step_start = steps.len()
+    let root = extract_place_path(hir, place_expr_id, steps)
+    if root != HIR_NONE {
+        let probe = LoanedPlace {
+            root_id: root,
+            step_start: step_start,
+            step_len: steps.len() - step_start,
+        }
+        let mut si: i64 = 0
+        while si < shared.len() {
+            if shared_args.index_get(si) != skip_arg_idx {
+                let sp = shared.index_get(si)
+                if loaned_places_overlap(hir, probe, sp, steps) {
+                    let lname = if hir_i64(sp.root_id) < hir.locals.len() {
+                        hir.pool.sym_text(hir.locals.index_get(hir_i64(sp.root_id)).name_sym)
+                    } else { "value" }
+                    let op = if is_move { "move" } else { "mutably borrow" }
+                    hir.diags.error("E0944", span,
+                        "cannot " + op + " `" + lname + "` while it is borrowed as a place argument in the same call")
+                    break
+                }
+            }
+            si += 1
+        }
+    }
+    while steps.len() > step_start {
+        let _ = steps.pop()
+    }
+}
+
+fn scan_sibling_arg_block(hir: TypedHir, call_span: AstSpan, block_id: u32, consume_tail: bool,
+                          skip_arg_idx: i64, shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
+                          steps: DomainVec[PlaceStep], depth: i64) -> void {
+    if depth > 64 || block_id == HIR_NONE || hir_i64(block_id) >= hir.blocks.len() { return }
+    let blk = hir.blocks.index_get(hir_i64(block_id))
+    let s_start = hir_i64(blk.stmt_start)
+    let s_len = hir_i64(blk.stmt_len)
+    let mut i: i64 = 0
+    while i < s_len {
+        let sid = hir.extra_u32.index_get(s_start + i)
+        if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+            let st = hir.stmts.index_get(hir_i64(sid))
+            if st.kind == HIR_STMT_LET {
+                scan_sibling_arg_expr(hir, call_span, st.data1, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                if st.data3 != HIR_NONE {
+                    scan_sibling_arg_block(hir, call_span, st.data3, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                }
+            } else if st.kind == HIR_STMT_ASSIGN {
+                check_place_conflict_with_shared(hir, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps)
+                scan_sibling_arg_expr(hir, call_span, st.data1, false, true, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                scan_sibling_arg_expr(hir, call_span, st.data2, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+                scan_sibling_arg_expr(hir, call_span, st.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            } else if st.kind == HIR_STMT_RETURN {
+                scan_sibling_arg_expr(hir, call_span, st.data0, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            } else if st.kind == HIR_STMT_WHILE {
+                scan_sibling_arg_expr(hir, call_span, st.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                scan_sibling_arg_block(hir, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            } else if st.kind == HIR_STMT_FOR {
+                scan_sibling_arg_expr(hir, call_span, st.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                if st.data2 != HIR_NONE {
+                    scan_sibling_arg_expr(hir, call_span, st.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                }
+                scan_sibling_arg_block(hir, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            }
+        }
+        i += 1
+    }
+    if blk.tail_expr != HIR_NONE {
+        scan_sibling_arg_expr(hir, call_span, blk.tail_expr, consume_tail, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+    }
+}
+
+fn scan_sibling_arg_expr(hir: TypedHir, call_span: AstSpan, expr_id: ExprId, consume_value: bool,
+                         skip_self_flags: bool, skip_arg_idx: i64,
+                         shared: DomainVec[LoanedPlace], shared_args: DomainVec[i64],
+                         steps: DomainVec[PlaceStep], depth: i64) -> void {
+    if depth > 64 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+
+    if !skip_self_flags {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            check_place_conflict_with_shared(hir, call_span, expr_id, false, skip_arg_idx, shared, shared_args, steps)
+        } else if (e.flags & HIR_EFLAG_MOVE) != 0 || (consume_value && hir.pool.is_unique(e.type_id)) {
+            check_place_conflict_with_shared(hir, call_span, expr_id, true, skip_arg_idx, shared, shared_args, steps)
+        }
+    }
+
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+        let na_start = hir_i64(e.data1)
+        let na_len = hir_i64(e.data2)
+        let nested_mut_self = call_receiver_is_mut_self(hir, e)
+        let ncids = DomainVec[u32].with_capacity(2)
+        defer ncids.destroy()
+        if e.kind == HIR_EXPR_INDIRECT_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            collect_closure_ids_for_expr_b(hir, e.data0, ncids, 0)
+            scan_sibling_arg_expr(hir, call_span, e.data0, is_once_fn_expr(hir, e.data0), false,
+                                  skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        let mut k: i64 = 0
+        while k < na_len {
+            let nae_id = hir.extra_u32.index_get(na_start + k)
+            if nae_id != HIR_NONE && hir_i64(nae_id) < hir.exprs.len() {
+                let nae = hir.exprs.index_get(hir_i64(nae_id))
+                let is_explicit_mut = (nae.flags & HIR_EFLAG_MUT_ARG) != 0 || (k == 0 && nested_mut_self)
+                let consumes_arg = !is_explicit_mut && call_arg_should_consume(hir, e, k, nae_id)
+                let is_move_arg = consumes_arg && ((nae.flags & HIR_EFLAG_MOVE) != 0 ||
+                    hir.pool.is_unique(nae.type_id) || is_once_fn_expr(hir, nae_id))
+                let is_mut_loan = is_explicit_mut || (!consumes_arg && call_arg_is_mut_slice(hir, e, k, nae))
+                if is_mut_loan {
+                    check_place_conflict_with_shared(hir, call_span, nae_id, false, skip_arg_idx, shared, shared_args, steps)
+                } else if is_move_arg {
+                    check_place_conflict_with_shared(hir, call_span, nae_id, true, skip_arg_idx, shared, shared_args, steps)
+                }
+                collect_closure_ids_for_expr_b(hir, nae_id, ncids, 0)
+                scan_sibling_arg_expr(hir, call_span, nae_id, false, true, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            }
+            k += 1
+        }
+        let mut nci: i64 = 0
+        while nci < ncids.len() {
+            check_closure_against_shared_places(hir, call_span, ncids.index_get(nci), shared, shared_args, skip_arg_idx)
+            nci += 1
+        }
+        return
+    }
+
+    if e.kind == HIR_EXPR_UNARY {
+        scan_sibling_arg_expr(hir, call_span, e.data1, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        scan_sibling_arg_expr(hir, call_span, e.data1, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        scan_sibling_arg_expr(hir, call_span, e.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        scan_sibling_arg_expr(hir, call_span, e.data0, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        if e.data1 != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, e.data1, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+        scan_sibling_arg_expr(hir, call_span, e.data0, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        scan_sibling_arg_expr(hir, call_span, e.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        scan_sibling_arg_expr(hir, call_span, e.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        if e.data1 != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, e.data1, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, e.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        scan_sibling_arg_expr(hir, call_span, e.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    let field_list = e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1)
+    if field_list || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        let start = if field_list { hir_i64(e.data1) } else { hir_i64(e.data0) }
+        let len = if field_list { hir_i64(e.data2) } else { hir_i64(e.data1) }
+        let sub_consume = e.kind != HIR_EXPR_TEMPLATE
+        let mut i: i64 = 0
+        while i < len {
+            let sub = hir.extra_u32.index_get(start + i)
+            if sub != HIR_NONE {
+                scan_sibling_arg_expr(hir, call_span, sub, sub_consume, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            }
+            i += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            if e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err") {
+                scan_sibling_arg_expr(hir, call_span, e.data1, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            }
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        scan_sibling_arg_block(hir, call_span, e.data0, consume_value, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_WITH {
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, e.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        scan_sibling_arg_block(hir, call_span, e.data0, consume_value, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_IF {
+        let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
+        let cond_consume = is_let_form && pat_has_explicit_move_unique_bind(hir, e.data3)
+        scan_sibling_arg_expr(hir, call_span, e.data0, cond_consume, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        scan_sibling_arg_block(hir, call_span, e.data1, consume_value, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        if e.data2 != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, e.data2, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        scan_sibling_arg_expr(hir, call_span, e.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        let a_start = hir_i64(e.data1)
+        let a_len = hir_i64(e.data2)
+        let mut i: i64 = 0
+        while i < a_len {
+            let pat_id = hir.extra_u32.index_get(a_start + i * 3)
+            let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
+            let body_e = hir.extra_u32.index_get(a_start + i * 3 + 2)
+            if pat_has_explicit_move_unique_bind(hir, pat_id) {
+                check_place_conflict_with_shared(hir, call_span, e.data0, true, skip_arg_idx, shared, shared_args, steps)
+            }
+            if guard_e != HIR_NONE {
+                scan_sibling_arg_expr(hir, call_span, guard_e, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            }
+            scan_sibling_arg_expr(hir, call_span, body_e, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_FIELD_COMPOSE {
+        scan_sibling_arg_expr(hir, call_span, e.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        scan_sibling_arg_expr(hir, call_span, e.data1, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        return
+    }
+    if e.kind == HIR_EXPR_FIELD_OP {
+        let fop = e.data3
+        let root_e = e.data1
+        let arg_e = e.data2
+        let is_mut_op = fop == HIR_FOP_SET || fop == HIR_FOP_WRITE || fop == HIR_FOP_BORROW_MUT
+        if is_mut_op {
+            check_place_conflict_with_shared(hir, call_span, root_e, false, skip_arg_idx, shared, shared_args, steps)
+        }
+        if (fop == HIR_FOP_READ || fop == HIR_FOP_WRITE) && arg_e != HIR_NONE {
+            let fcids = DomainVec[u32].with_capacity(2)
+            defer fcids.destroy()
+            collect_closure_ids_for_expr_b(hir, arg_e, fcids, 0)
+            let mut fci: i64 = 0
+            while fci < fcids.len() {
+                check_closure_against_shared_places(hir, call_span, fcids.index_get(fci), shared, shared_args, skip_arg_idx)
+                fci += 1
+            }
+        }
+        scan_sibling_arg_expr(hir, call_span, root_e, false, true, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        if arg_e != HIR_NONE {
+            scan_sibling_arg_expr(hir, call_span, arg_e, fop == HIR_FOP_SET, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        }
+        return
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        if !skip_self_flags && e.data0 != HIR_NONE {
+            let cid = e.data0
+            let mut si: i64 = 0
+            while si < shared.len() {
+                if shared_args.index_get(si) != skip_arg_idx {
+                    let shared_lid = shared.index_get(si).root_id
+                    if hir_i64(shared_lid) < hir.locals.len() {
+                        let (captured, _bm, by_move) = closure_captures_local(hir, cid, shared_lid)
+                        if captured && by_move {
+                            let lname = hir.pool.sym_text(hir.locals.index_get(hir_i64(shared_lid)).name_sym)
+                            hir.diags.error("E0944", call_span,
+                                "cannot move `" + lname + "` while it is borrowed as a place argument in the same call")
+                            break
+                        }
+                    }
+                }
+                si += 1
+            }
+        }
+        return
+    }
 }
 
 fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr, a_start: i64, a_len: i64) -> void {
@@ -897,6 +1269,10 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
     defer loaned.destroy()
     let moved = DomainVec[LoanedPlace].with_capacity(2)
     defer moved.destroy()
+    let shared = DomainVec[LoanedPlace].with_capacity(4)
+    defer shared.destroy()
+    let shared_args = DomainVec[i64].with_capacity(4)
+    defer shared_args.destroy()
     let steps = DomainVec[PlaceStep].with_capacity(8)
     defer steps.destroy()
 
@@ -906,8 +1282,12 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
         let ae_id = hir.extra_u32.index_get(a_start + i)
         if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
             let ae = hir.exprs.index_get(hir_i64(ae_id))
-            let is_mut_loan = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
-            if is_mut_loan || (ae.flags & HIR_EFLAG_MOVE) != 0 {
+            let is_explicit_mut = (ae.flags & HIR_EFLAG_MUT_ARG) != 0 || (i == 0 && mut_self)
+            let consumes_arg = !is_explicit_mut && call_arg_should_consume(hir, e, i, ae_id)
+            let is_move_arg = consumes_arg && ((ae.flags & HIR_EFLAG_MOVE) != 0 ||
+                hir.pool.is_unique(ae.type_id) || is_once_fn_expr(hir, ae_id))
+            let is_mut_loan = is_explicit_mut || (!consumes_arg && call_arg_is_mut_slice(hir, e, i, ae))
+            if is_mut_loan || is_move_arg {
                 let step_start = steps.len()
                 let root = extract_place_path(hir, ae_id, steps)
                 if root != HIR_NONE {
@@ -918,12 +1298,24 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
                     }
                     if is_mut_loan { loaned.push(place) } else { moved.push(place) }
                 }
+            } else if !consumes_arg {
+                let step_start = steps.len()
+                let root = extract_place_path(hir, ae_id, steps)
+                if root != HIR_NONE && call_place_is_borrowed(hir, ae.type_id, target) {
+                    shared.push(LoanedPlace {
+                        root_id: root,
+                        step_start: step_start,
+                        step_len: steps.len() - step_start,
+                    })
+                    shared_args.push(i)
+                }
             }
         }
         i += 1
     }
 
-    if loaned.len() == 0 && moved.len() == 0 { return }
+    if loaned.len() == 0 && moved.len() == 0 && shared.len() == 0 { return }
+
     for m in moved {
         for loan in loaned {
             if loaned_places_overlap(hir, loan, m, steps) {
@@ -935,37 +1327,40 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
     }
 
     // Check shared arguments after collecting all writers, regardless of argument order.
-    i = 0
-    while i < a_len {
-        let ae_id = hir.extra_u32.index_get(a_start + i)
-        if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
-            let ae = hir.exprs.index_get(hir_i64(ae_id))
-            if (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_MOVE)) == 0 && !(i == 0 && mut_self) {
-                let start = steps.len()
-                let root = extract_place_path(hir, ae_id, steps)
-                if root != HIR_NONE && call_place_is_borrowed(hir, ae.type_id, target) {
-                    let shared = LoanedPlace { root_id: root, step_start: start, step_len: steps.len() - start }
-                    let lname = if hir_i64(root) < hir.locals.len() {
-                        hir.pool.sym_text(hir.locals.index_get(hir_i64(root)).name_sym)
-                    } else { "value" }
-                    for loan in loaned {
-                        if loaned_places_overlap(hir, loan, shared, steps) {
-                            hir.diags.error("E0944", e.span, "cannot mutably borrow `" + lname + "` while it is borrowed as a place argument in the same call")
-                            break
-                        }
-                    }
-                    for m in moved {
-                        if loaned_places_overlap(hir, m, shared, steps) {
-                            hir.diags.error("E0944", e.span, "cannot move `" + lname + "` while it is borrowed as a place argument in the same call")
-                            break
-                        }
-                    }
+    if shared.len() > 0 {
+        let mut si: i64 = 0
+        while si < shared.len() {
+            let sp = shared.index_get(si)
+            let lname = if hir_i64(sp.root_id) < hir.locals.len() {
+                hir.pool.sym_text(hir.locals.index_get(hir_i64(sp.root_id)).name_sym)
+            } else { "value" }
+            for loan in loaned {
+                if loaned_places_overlap(hir, loan, sp, steps) {
+                    hir.diags.error("E0944", e.span, "cannot mutably borrow `" + lname + "` while it is borrowed as a place argument in the same call")
+                    break
                 }
             }
+            for m in moved {
+                if loaned_places_overlap(hir, m, sp, steps) {
+                    hir.diags.error("E0944", e.span, "cannot move `" + lname + "` while it is borrowed as a place argument in the same call")
+                    break
+                }
+            }
+            si += 1
         }
-        i += 1
+        // Reject sibling argument subexpressions that mutate or move an overlapping shared borrowed place.
+        i = 0
+        while i < a_len {
+            let ae_id = hir.extra_u32.index_get(a_start + i)
+            if ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() {
+                scan_sibling_arg_expr(hir, e.span, ae_id, false, true, i, shared, shared_args, steps, 0)
+            }
+            i += 1
+        }
+        if e.kind == HIR_EXPR_INDIRECT_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            scan_sibling_arg_expr(hir, e.span, e.data0, false, true, -1, shared, shared_args, steps, 0)
+        }
     }
-    if loaned.len() == 0 { return }
 
     // 1. Pairwise exclusive `mut` argument overlap check (locals, globals, field projections, known-overlapping index projections).
     let mut j: i64 = 0
@@ -987,7 +1382,9 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
         j += 1
     }
 
-    // 2. Check every closure argument (including wrapped block/branch/match closures) against loaned root locals.
+    if loaned.len() == 0 && shared.len() == 0 { return }
+
+    // 2. Check every closure argument (including wrapped block/branch/match closures) against loaned and shared root locals.
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
     i = 0
@@ -997,14 +1394,20 @@ fn check_call_exclusive_loans(hir: TypedHir, target: HirTargetLayout, e: HirExpr
         i += 1
     }
 
-    // 3. For indirect calls, also check if the invoked closure expression captures a `mut` loaned root local.
+    // 3. For indirect calls, also check if the invoked closure expression captures a loaned or shared root local.
     if e.kind == HIR_EXPR_INDIRECT_CALL {
         collect_closure_ids_for_expr_b(hir, e.data0, cids, 0)
     }
 
     let mut ci_idx: i64 = 0
     while ci_idx < cids.len() {
-        check_closure_against_loaned_places(hir, e.span, cids.index_get(ci_idx), loaned)
+        let cid = cids.index_get(ci_idx)
+        if loaned.len() > 0 {
+            check_closure_against_loaned_places(hir, e.span, cid, loaned)
+        }
+        if shared.len() > 0 {
+            check_closure_against_shared_places(hir, e.span, cid, shared, shared_args, -1)
+        }
         ci_idx += 1
     }
 }
@@ -1018,7 +1421,9 @@ fn closure_captures_local(hir: TypedHir, closure_id: u32, target_lid: LocalId) -
     while i < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + i < hir.captures.len() {
         let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
         if cap.local_id == target_lid {
-            return (true, cap.by_mut, cap.by_move || cap.is_consumed)
+            let cap_mut = cap.by_mut || (cap.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(cap.type_id) &&
+                hir.pool.type_row(cap.type_id).kind == HIR_TY_SLICE_MUT)
+            return (true, cap_mut, cap.by_move || cap.is_consumed)
         }
         i += 1
     }

@@ -117,8 +117,9 @@ bool PirLowerer::coerce_val(FnCtx& fctx, const PirVal& in, uint32_t dst_type_id,
         out = {in.v, dst_type_id, in.likelihood};
         return true;
     }
-    // Implicit ref<T> -> T load coercion
-    if (src_t && src_t->kind == CBPIR_TY_REF && src_t->first == dst_type_id && in.v->getType()->isPointerTy()) {
+    // Implicit ref<T> / raw *T -> T load coercion (conservative align 1 for raw pointers)
+    if (src_t && (src_t->kind == CBPIR_TY_REF || src_t->kind == CBPIR_TY_PTR || src_t->kind == CBPIR_TY_PTR_MUT) &&
+        src_t->first == dst_type_id && in.v->getType()->isPointerTy()) {
         auto* ld = builder_.CreateAlignedLoad(dst_ty, in.v, llvm::Align(1));
         out = {ld, dst_type_id, 0};
         return true;
@@ -1388,21 +1389,34 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             if (eval_place(fctx, arg_id, pl, err)) {
                 if (is_block_terminated()) { out = {}; return true; }
                 const auto* pt = types_.raw_type(pl.type_id);
-                if (pl.type_id != expected && is_pointer_param(pt) && pt->first == expected) {
-                    call_args.push_back(builder_.CreateAlignedLoad(types_.ptr_type(), pl.ptr, llvm::Align(pl.align)));
+                if (pl.type_id != expected && pt && pt->kind == CBPIR_TY_REF && pt->first == expected) {
+                    call_args.push_back(builder_.CreateAlignedLoad(
+                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))));
                     continue;
                 }
-                PirTypeLayout layout{};
-                if (!types_.get_layout(expected, layout, err)) return false;
-                if (pl.type_id == expected && pl.align >= layout.align) {
-                    call_args.push_back(pl.ptr);
-                    continue;
+                if (pl.type_id != expected && pt && (pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT) &&
+                    pt->first == expected) {
+                    auto* raw_ptr = builder_.CreateAlignedLoad(
+                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align)));
+                    auto* ty = types_.get_type(expected, err);
+                    if (!ty) return false;
+                    av = {builder_.CreateAlignedLoad(ty, raw_ptr, llvm::Align(1)), expected, 0};
+                    have_value = true;
                 }
-                // Packed or coercible place. Do not evaluate its index twice.
-                auto* ty = types_.get_type(pl.type_id, err);
-                if (!ty) return false;
-                av = {builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align)), pl.type_id, 0};
-                have_value = true;
+                if (!have_value) {
+                    PirTypeLayout layout{};
+                    if (!types_.get_layout(expected, layout, err)) return false;
+                    if (pl.type_id == expected && pl.align >= layout.align) {
+                        call_args.push_back(pl.ptr);
+                        continue;
+                    }
+                    // Packed or coercible place. Do not evaluate its index twice.
+                    auto* ty = types_.get_type(pl.type_id, err);
+                    if (!ty) return false;
+                    av = {builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))),
+                          pl.type_id, 0};
+                    have_value = true;
+                }
             } else {
                 err.clear();
             }

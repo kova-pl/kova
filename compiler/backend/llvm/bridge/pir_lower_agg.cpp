@@ -160,6 +160,12 @@ llvm::Align field_access_align(const llvm::DataLayout& dl, llvm::Value* ptr,
         const auto guaranteed = llvm::commonAlignment(slot->getAlign(), offset.getZExtValue());
         return std::min(guaranteed, dl.getABITypeAlign(field));
     }
+    if (const auto* arg = llvm::dyn_cast<llvm::Argument>(base)) {
+        if (auto param_align = arg->getParamAlign()) {
+            const auto guaranteed = llvm::commonAlignment(*param_align, offset.getZExtValue());
+            return std::min(guaranteed, dl.getABITypeAlign(field));
+        }
+    }
     return llvm::Align(std::max<uint64_t>(1, declared));
 }
 struct CheckedIndex {
@@ -624,7 +630,13 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             if (!eval_val(fctx, ins.op0, bv, err)) return false; if (is_block_terminated()) { out = {nullptr, CBPIR_NONE, 0}; return true; }
             const auto* bt = types_.raw_type(bv.type_id);
             if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
-                base = {bv.v, bt->first, 1u};
+                uint64_t balign = 1u;
+                if (bt->kind == CBPIR_TY_REF) {
+                    PirTypeLayout bl{};
+                    if (types_.get_layout(bt->first, bl, err)) balign = std::max<uint64_t>(1u, bl.align);
+                    else err.clear();
+                }
+                base = {bv.v, bt->first, balign};
             } else {
                 base = alloc_local(fctx, bv.type_id, err, "fld.tmp");
                 if (!base.ptr) return false;
@@ -634,10 +646,18 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             out = {nullptr, CBPIR_NONE, 0}; return true;
         } else if (const auto* bt = types_.raw_type(base.type_id);
                    bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
-            auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
-            base = {ptr_val, bt->first, 1u};
+            auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr,
+                                                       llvm::Align(std::max<uint64_t>(1u, base.align)));
+            uint64_t balign = 1u;
+            if (bt->kind == CBPIR_TY_REF) {
+                PirTypeLayout bl{};
+                if (types_.get_layout(bt->first, bl, err)) balign = std::max<uint64_t>(1u, bl.align);
+                else err.clear();
+            }
+            base = {ptr_val, bt->first, balign};
         }
-        if (const auto* base_type = types_.raw_type(base.type_id); !base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
+        const auto* base_type = types_.raw_type(base.type_id);
+        if (!base_type || base_type->kind != CBPIR_TY_STRUCT) { err = "cbpir: FIELD base is not a struct"; return false; }
         const auto* sinfo = types_.get_struct_fields(base.type_id, err);
         if (!sinfo) return false;
         const PirStructFieldInfo* fld = nullptr;
@@ -661,7 +681,17 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (fld->custom_layout) gep_idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
         gep_idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
         auto* fptr = builder_.CreateInBoundsGEP(struct_ty, base.ptr, gep_idx);
-        out = {fptr, fld->type_id, fld->field_align};
+        uint64_t falign = fld->field_align > 0u ? fld->field_align : 1u;
+        if ((base_type->flags & CBPIR_TYF_PACKED) == 0u) {
+            PirTypeLayout fl{};
+            if (types_.get_layout(fld->type_id, fl, err)) {
+                falign = std::max<uint64_t>(falign, fl.align);
+            } else {
+                err.clear();
+            }
+        }
+        const uint64_t palign = std::max<uint64_t>(1u, std::min<uint64_t>(base.align, falign));
+        out = {fptr, fld->type_id, palign};
         return true;
     }
     if (ins.opcode == CBPIR_OP_SLICE_INDEX) {
@@ -734,8 +764,11 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             arr_ty, base.ptr, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
         PirTypeLayout el{};
         uint64_t ealign = 1u;
-        if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
-        else err.clear();
+        if (types_.get_layout(elem_tid, el, err)) {
+            ealign = std::max<uint64_t>(1u, std::min<uint64_t>(base.align, el.align));
+        } else {
+            err.clear();
+        }
         out = {gep, elem_tid, ealign};
         return true;
     }

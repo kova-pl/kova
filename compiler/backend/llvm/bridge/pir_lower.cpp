@@ -655,7 +655,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
                         CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
             f.pod_index < view_.pod_count;
-        bool has_mut = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
         if (allow_borrow) {
             // Raw SSA parameters are values, with no named local to bind.
             const auto& pod = view_.pods[f.pod_index];
@@ -692,7 +691,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_mut_param =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                has_mut |= is_mut_param;
                 if (allow_borrow && !is_mut_param && p.name_sym != CBPIR_NONE &&
                     (p.flags & (CBPIR_FIELDF_BORROW_REF | CBPIR_FIELDF_BORROW_LARGE))) {
                     PirTypeLayout layout{};
@@ -825,10 +823,17 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                const bool byref = is_borrow_byref_param(i, pi);
-                if (byref) fn->addParamAttr(llvm_arg, llvm::Attribute::ReadOnly);
-                if (byref || (is_borrow_mut && !may_suspend && !is_sl_entry)) {
-                    if (byref ? !has_mut : exclusive) {
+                if (is_borrow_byref_param(i, pi)) {
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::ReadOnly);
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
+                    PirTypeLayout pl{};
+                    if (!types_.get_layout(p.type_id, pl, err)) return false;
+                    if (pl.align > 1u) {
+                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
+                    }
+                } else if (is_borrow_mut && !may_suspend && !is_sl_entry) {
+                    if (exclusive) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
                     }
                     fn->addParamAttr(llvm_arg, llvm::Attribute::getWithCaptureInfo(
