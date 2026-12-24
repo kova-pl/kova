@@ -665,7 +665,9 @@ def recipe_index(root, rows, sdk):
                          for field, mean, weight in zip(doc, means, (4, 3, 1)))
                 idf = log((len(group) + 1) / (df[term] + 0.5))
                 score = round(100 * idf * 2.2 * tf / (1.2 + tf))
-                if number < recipe_count:
+                # Keep a bare type name ahead of its comparison recipe.
+                # Additional terms like "btree" still favor the comparison.
+                if number < recipe_count and term != key.partition("-vs-")[0]:
                     score *= 6
                 postings[term].append(f"{number}:{score}")
     directory["n:docs"] = ",".join(descriptors)
