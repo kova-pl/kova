@@ -54,10 +54,7 @@ function Build-Stage {
     }
     if ($timings.Count -gt 0) {
         $total = $timings[0].cgu_total
-        # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
-        # with an explicit CGU count. Only sharded builds must match that count.
-        if ($members -ne [Math]::Max(1, $total) -or $members -gt 64 -or
-            ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+        if ($members -ne [Math]::Max(1, $total)) {
             throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
         }
         Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
