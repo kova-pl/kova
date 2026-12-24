@@ -707,9 +707,14 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
         auto* len = b.CreateExtractValue(x, 1);
         auto* offset = b.CreateSExtOrTrunc(y, b.getInt64Ty());
         len = b.CreateZExtOrTrunc(len, b.getInt64Ty());
-        auto* outside = b.CreateOr(b.CreateICmpSLT(offset, b.getInt64(0)), b.CreateICmpUGT(offset, len));
-        auto* short_window = b.CreateICmpULT(b.CreateSub(len, offset), b.getInt64(n));
-        emit_trap_if(fctx, b.CreateOr(outside, short_window), 0, "slice index out of bounds");
+        // Equivalent to (offset < 0 || offset > len || len - offset < n) for all i64:
+        // when len >=s n (so 0 <= len - n < 2^63), unsigned offset > (len - n) catches
+        // both negative offsets (>= 2^63 unsigned) and offset + n > len while letting LICM
+        // hoist both (len <s n) and (len - n) out of hot SIMD loops.
+        auto* short_slice = b.CreateICmpSLT(len, b.getInt64(n));
+        auto* max_offset = b.CreateSub(len, b.getInt64(n));
+        auto* oob_offset = b.CreateICmpUGT(offset, max_offset);
+        emit_trap_if(fctx, b.CreateOr(short_slice, oob_offset), 0, "slice index out of bounds");
         auto* ptr = b.CreateGEP(elem, b.CreateExtractValue(x, 0), offset);
         if (op == CBPIR_SIMD_LOAD) return vec_to_arr(b, b.CreateAlignedLoad(vt, ptr, Align(1)));
         return z ? b.CreateAlignedStore(arr_to_vec(b, z), ptr, Align(1)) : nullptr;
