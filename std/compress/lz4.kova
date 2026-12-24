@@ -857,6 +857,210 @@ pub fn lz4_block_decompress_fixed(
     return Ok(dst)
 }
 
+// ============================================================================
+// Backend-Agnostic Idiomatic LZ4 One-Shot & Slice APIs
+// ============================================================================
+
+pub const LZ4_DEFAULT_LEVEL: i32 = 0
+pub const LZ4_MIN_LEVEL: i32 = 0
+pub const LZ4_MAX_LEVEL: i32 = 12
+
+@no_alloc
+@no_suspend
+@pure
+fn lz4_level_is_valid(level: i32) -> bool {
+    return level >= LZ4_MIN_LEVEL && level <= LZ4_MAX_LEVEL
+}
+
+@no_suspend
+pub fn lz4_compress_bound(src_len: usize) -> usize {
+    return unsafe { kova_compress_lz4_bound(src_len) }
+}
+
+@no_suspend
+pub fn lz4_block_compress_bound(src_len: usize) -> usize {
+    return unsafe { kova_compress_lz4_block_bound(src_len) }
+}
+
+pub fn lz4_compress(src: []u8, level: i32) -> Result[Bytes, CompressErr] {
+    if !lz4_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_lz4_alloc(src.as_ptr(), builtin.lossy_to[usize](src.len()), level, p_out, n_out)
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let mut out = buf_new_cap(src.len() / 2 + 32) catch err { return Err(kova_compress_map_pure_err(err)) }
+    lz4_compress_pure_into(mut out, src, 0, src.len()) catch err {
+        out.drop()
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(out)
+}
+
+pub fn lz4_decompress(src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_lz4_alloc(src.as_ptr(), builtin.lossy_to[usize](src.len()), max_output_bytes, p_out, n_out)
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let limits = kova_compress_max_output_limits(max_output_bytes)
+    let mut out = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+    lz4_decompress_pure_into(mut out, src, 0, src.len(), limits) catch err {
+        out.drop()
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(out)
+}
+
+pub fn lz4_compress_slice(src: []u8, level: i32, dst: []mut u8) -> Result[usize, CompressErr] {
+    if !lz4_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_lz4_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                level,
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let mut tmp = buf_new_cap(src.len() / 2 + 32) catch err { return Err(kova_compress_map_pure_err(err)) }
+    defer tmp.drop()
+    lz4_compress_pure_into(mut tmp, src, 0, src.len()) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+pub fn lz4_decompress_slice(src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_lz4_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let limits = kova_compress_max_output_limits(builtin.lossy_to[usize](dst.len()))
+    let mut tmp = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+    defer tmp.drop()
+    lz4_decompress_pure_into(mut tmp, src, 0, src.len(), limits) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+pub fn lz4_block_compress_with_level(src: []u8, level: i32, dst: []mut u8) -> Result[usize, CompressErr] {
+    if !lz4_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_lz4_block_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                level,
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let written = lz4_block_compress_slice(src, dst) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(builtin.lossy_to[usize](written))
+}
+
+// Decompresses a raw LZ4 block into `dst`.
+// Note: raw LZ4 blocks carry no header length, so an undersized `dst` may report
+// either `CompressErr.CorruptData` (native decoder) or `CompressErr.OutputTooLarge`.
+pub fn lz4_block_decompress_bounded(src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_LZ4) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_lz4_block_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let limits = kova_compress_max_output_limits(builtin.lossy_to[usize](dst.len()))
+    let written = lz4_block_decompress_slice(src, dst, limits) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(builtin.lossy_to[usize](written))
+}
+
 // Pre-validates all concatenated LZ4 standard data frames and skippable frames
 // in `[start, end)` before invoking native liblz4 so frame count, window,
 // dictionary, cumulative known content-size quotas, and framing boundaries

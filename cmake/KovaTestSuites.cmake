@@ -302,6 +302,11 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     target_link_options(kova_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
     target_link_libraries(kova_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} kova_crypto_rt)
     kova_strip_sanitizer_musl_options(kova_rt_native_sanitizers)
+    if(COMMAND kova_attach_native_compress_sanitizer_target)
+        kova_attach_native_compress_sanitizer_target(kova_rt_native_sanitizers kova_compress_native_san
+            STRIP_MUSL
+            SANITIZER_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
+    endif()
 
     function(kova_link_sanitizer_runtime target)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

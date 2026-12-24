@@ -248,7 +248,7 @@ pub fn zstd_decompress_into(
     if start < 0 || end <= start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
-    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+    if (native_compress_caps() & COMPRESS_CAP_ZSTD) != 0 {
         zstd_validate_native_frames(input, start, end, limits)?
         return native_decompress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, limits)
     }
@@ -346,7 +346,7 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
-    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+    if (native_compress_caps() & COMPRESS_CAP_ZSTD) != 0 {
         return native_compress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, 3)
     }
     return zstd_compress_pure_into(mut out, input, start, end)
@@ -461,6 +461,338 @@ impl Decompressor for ZstdDecompressor {
 
     pub fn reset(mut self) -> void {
         self.done = false
+    }
+}
+
+// ============================================================================
+// Backend-Agnostic Idiomatic Zstd One-Shot & Reusable Context APIs
+// ============================================================================
+
+pub const ZSTD_DEFAULT_LEVEL: i32 = 3
+pub const ZSTD_MIN_LEVEL: i32 = -7
+pub const ZSTD_MAX_LEVEL: i32 = 22
+
+@no_alloc
+@no_suspend
+@pure
+fn zstd_level_is_valid(level: i32) -> bool {
+    return level >= ZSTD_MIN_LEVEL && level <= ZSTD_MAX_LEVEL
+}
+
+@no_suspend
+pub fn zstd_compress_bound(src_len: usize) -> usize {
+    return unsafe { kova_compress_zstd_bound(src_len) }
+}
+
+pub fn zstd_compress(src: []u8, level: i32) -> Result[Bytes, CompressErr] {
+    if !zstd_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_zstd_alloc(src.as_ptr(), builtin.lossy_to[usize](src.len()), level, p_out, n_out)
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let mut out = buf_new_cap(src.len() / 2 + 24) catch err { return Err(kova_compress_map_pure_err(err)) }
+    zstd_compress_pure_into(mut out, src, 0, src.len()) catch err {
+        out.drop()
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(out)
+}
+
+pub fn zstd_decompress(src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_zstd_alloc(src.as_ptr(), builtin.lossy_to[usize](src.len()), max_output_bytes, p_out, n_out)
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let limits = kova_compress_max_output_limits(max_output_bytes)
+    let mut out = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+    zstd_decompress_pure_into(mut out, src, 0, src.len(), limits) catch err {
+        out.drop()
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(out)
+}
+
+pub fn zstd_compress_slice(src: []u8, level: i32, dst: []mut u8) -> Result[usize, CompressErr] {
+    if !zstd_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_zstd_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                level,
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let mut tmp = buf_new_cap(src.len() / 2 + 24) catch err { return Err(kova_compress_map_pure_err(err)) }
+    defer tmp.drop()
+    zstd_compress_pure_into(mut tmp, src, 0, src.len()) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+pub fn zstd_decompress_slice(src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_zstd_into(
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let limits = kova_compress_max_output_limits(builtin.lossy_to[usize](dst.len()))
+    let mut tmp = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+    defer tmp.drop()
+    zstd_decompress_pure_into(mut tmp, src, 0, src.len(), limits) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+@unique
+pub struct ZstdEncoder {
+    handle: *mut u8,
+    level: i32,
+}
+
+impl ZstdEncoder {
+    pub fn new(level: i32) -> Result[ZstdEncoder, CompressErr] {
+        if !zstd_level_is_valid(level) {
+            return Err(CompressErr.InvalidLevel)
+        }
+        if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut err_slot: [1]i32 = [0; 1]
+            let err_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(err_slot[0..1].as_ptr())) }
+            let h = unsafe { kova_zstd_encoder_new(level, err_ptr) }
+            if builtin.addr(h) != 0 {
+                return Ok(ZstdEncoder { handle: h, level: level })
+            }
+            if err_slot[0] != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(err_slot[0]))
+            }
+        }
+        return Ok(ZstdEncoder { handle: kova_null_handle(), level: level })
+    }
+
+    pub fn with_default_level() -> Result[ZstdEncoder, CompressErr] {
+        return ZstdEncoder.new(ZSTD_DEFAULT_LEVEL)
+    }
+
+    pub fn set_level(mut self, level: i32) -> Result[void, CompressErr] {
+        if !zstd_level_is_valid(level) {
+            return Err(CompressErr.InvalidLevel)
+        }
+        if builtin.addr(self.handle) != 0 {
+            let rc = unsafe { kova_zstd_encoder_set_level(self.handle, level) }
+            if rc != KOVA_COMPRESS_RC_OK && rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        self.level = level
+        return Ok(void)
+    }
+
+    pub fn reset(mut self) -> void {
+        if builtin.addr(self.handle) != 0 {
+            unsafe { kova_zstd_encoder_reset(self.handle) }
+        }
+    }
+
+    pub fn compress(mut self, src: []u8) -> Result[Bytes, CompressErr] {
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+            let mut n_slot: [1]usize = [0; 1]
+            let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_zstd_encoder_compress_alloc(self.handle, src.as_ptr(), builtin.lossy_to[usize](src.len()), p_out, n_out)
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return kova_compress_take_alloc(p_slot[0], n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return zstd_compress(src, self.level)
+    }
+
+    pub fn compress_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut n_slot: [1]usize = [0; 1]
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_zstd_encoder_compress_into(
+                    self.handle,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    dst.as_mut_ptr(),
+                    builtin.lossy_to[usize](dst.len()),
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return Ok(n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return zstd_compress_slice(src, self.level, dst)
+    }
+}
+
+impl Drop for ZstdEncoder {
+    fn drop(move self) -> void {
+        if builtin.addr(self.handle) != 0 {
+            unsafe { kova_zstd_encoder_free(self.handle) }
+        }
+    }
+}
+
+@unique
+pub struct ZstdDecoder {
+    handle: *mut u8,
+}
+
+impl ZstdDecoder {
+    pub fn new() -> Result[ZstdDecoder, CompressErr] {
+        if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut err_slot: [1]i32 = [0; 1]
+            let err_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(err_slot[0..1].as_ptr())) }
+            let h = unsafe { kova_zstd_decoder_new(err_ptr) }
+            if builtin.addr(h) != 0 {
+                return Ok(ZstdDecoder { handle: h })
+            }
+            if err_slot[0] != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(err_slot[0]))
+            }
+        }
+        return Ok(ZstdDecoder { handle: kova_null_handle() })
+    }
+
+    pub fn reset(mut self) -> void {
+        if builtin.addr(self.handle) != 0 {
+            unsafe { kova_zstd_decoder_reset(self.handle) }
+        }
+    }
+
+    pub fn decompress(mut self, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+        if src.len() == 0 {
+            return Err(CompressErr.CorruptData)
+        }
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+            let mut n_slot: [1]usize = [0; 1]
+            let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_zstd_decoder_decompress_alloc(
+                    self.handle,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    max_output_bytes,
+                    p_out,
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return kova_compress_take_alloc(p_slot[0], n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return zstd_decompress(src, max_output_bytes)
+    }
+
+    pub fn decompress_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        if src.len() == 0 {
+            return Err(CompressErr.CorruptData)
+        }
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_ZSTD) != 0 {
+            let mut n_slot: [1]usize = [0; 1]
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_zstd_decoder_decompress_into(
+                    self.handle,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    dst.as_mut_ptr(),
+                    builtin.lossy_to[usize](dst.len()),
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return Ok(n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return zstd_decompress_slice(src, dst)
+    }
+}
+
+impl Drop for ZstdDecoder {
+    fn drop(move self) -> void {
+        if builtin.addr(self.handle) != 0 {
+            unsafe { kova_zstd_decoder_free(self.handle) }
+        }
     }
 }
 

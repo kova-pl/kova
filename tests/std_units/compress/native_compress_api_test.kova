@@ -1,0 +1,653 @@
+//! Comprehensive verification for backend-agnostic `std.compress` APIs:
+//! - One-shot `compress` / `decompress` / `compress_slice` / `decompress_slice`
+//!   across `zstd`, `lz4` (frame + block), `deflate`, `gzip`, and `zlib`.
+//! - Reusable `@unique` RAII contexts (`ZstdEncoder`, `ZstdDecoder`, `DeflateCodec`).
+//! - Decompression-bomb guards (`CompressErr.OutputTooLarge`), corrupt/truncated input
+//!   (`CompressErr.CorruptData`), and invalid level (`CompressErr.InvalidLevel`).
+//! - Bidirectional Native <-> Pure-Kova wire interoperability.
+
+package tests.std_units.compress.native_compress_api_test
+
+import std.bytes.{Bytes}
+import std.compress.{
+    CompressErr,
+    DEFLATE_DEFAULT_LEVEL,
+    DeflateCodec,
+    LZ4_DEFAULT_LEVEL,
+    ZSTD_DEFAULT_LEVEL,
+    ZstdDecoder,
+    ZstdEncoder,
+    deflate_compress,
+    deflate_compress_bound,
+    deflate_compress_slice,
+    deflate_decompress,
+    deflate_decompress_slice,
+    gzip_compress,
+    gzip_compress_bound,
+    gzip_compress_slice,
+    gzip_decompress,
+    gzip_decompress_slice,
+    lz4_block_compress_bound,
+    lz4_block_compress_with_level,
+    lz4_block_decompress_bounded,
+    lz4_compress,
+    lz4_compress_bound,
+    lz4_compress_slice,
+    lz4_decompress,
+    lz4_decompress_slice,
+    zlib_compress,
+    zlib_compress_bound,
+    zlib_compress_slice,
+    zlib_decompress,
+    zlib_decompress_slice,
+    zstd_compress,
+    zstd_compress_bound,
+    zstd_compress_slice,
+    zstd_decompress,
+    zstd_decompress_slice,
+}
+
+@no_suspend
+extern "C" fn kova_compress_caps() -> u32
+@no_suspend
+extern "C" fn kova_compress_set_native_disabled(disabled: i32) -> void
+
+fn set_native_enabled(enabled: bool) -> void {
+    unsafe(ffi) { kova_compress_set_native_disabled(if enabled { 0 } else { 1 }) }
+}
+
+fn fail_bytes() -> Bytes {
+    assert(false)
+    return Bytes.new()
+}
+
+fn is_output_too_large[T](move res: Result[T, CompressErr]) -> bool {
+    return match move res {
+        Ok(_) => false,
+        Err(CompressErr.OutputTooLarge) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_corrupt_or_checksum[T](move res: Result[T, CompressErr]) -> bool {
+    return match move res {
+        Ok(_) => false,
+        Err(CompressErr.CorruptData) => true,
+        Err(CompressErr.ChecksumMismatch) => true,
+        Err(_) => false,
+    }
+}
+
+fn is_checksum_mismatch[T](move res: Result[T, CompressErr]) -> bool {
+    return match move res {
+        Ok(_) => false,
+        Err(CompressErr.ChecksumMismatch) => true,
+        Err(_) => false,
+    }
+}
+
+fn slices_eq(a: []u8, b: []u8) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_invalid_level[T](move res: Result[T, CompressErr]) -> bool {
+    return match move res {
+        Ok(_) => false,
+        Err(CompressErr.InvalidLevel) => true,
+        Err(_) => false,
+    }
+}
+
+fn make_payload(kind: i64) -> Bytes {
+    if kind == 0 {
+        return Bytes.new()
+    }
+    if kind == 1 {
+        return Bytes.from_str("hello backend-agnostic kova compression!") catch { fail_bytes() }
+    }
+    if kind == 2 {
+        let mut b = Bytes.with_capacity(65536)
+        let line = "{\"event\":\"compress_roundtrip\",\"seq\":123456,\"ok\":true,\"pad\":\"aaaaaaaaaaaa\"}\n"
+        while b.len() < 65536 {
+            b.append_str(line) catch { assert(false) }
+        }
+        return b
+    }
+    let mut bin = Bytes.with_capacity(8192)
+    let mut i = 0
+    while i < 8192 {
+        let v = if i < 256 {
+            i
+        } else if (i & 15) < 4 {
+            0
+        } else {
+            ((i * 73) ^ (i >> 2)) & 255
+        }
+        bin.push_byte(builtin.lossy_to[u8](v)) catch { assert(false) }
+        i += 1
+    }
+    return bin
+}
+
+@test("one-shot compress and decompress roundtrip across zstd, lz4, deflate, gzip, zlib")
+fn test_oneshot_roundtrip_all_codecs() -> void {
+    set_native_enabled(true)
+    let caps = unsafe(ffi) { kova_compress_caps() }
+    assert(caps == 0 || (caps & 7) == 7)
+    let mut kind = 0
+    while kind <= 3 {
+        let payload = make_payload(kind)
+        defer payload.drop()
+        let src = payload.as_slice()
+        let limit: usize = builtin.lossy_to[usize](src.len() + 64)
+
+        let zc = zstd_compress(src, ZSTD_DEFAULT_LEVEL) catch { fail_bytes() }
+        defer zc.drop()
+        let zd = zstd_decompress(zc.as_slice(), limit) catch { fail_bytes() }
+        defer zd.drop()
+        assert(zd.eq(src))
+
+        let lc = lz4_compress(src, LZ4_DEFAULT_LEVEL) catch { fail_bytes() }
+        defer lc.drop()
+        let ld = lz4_decompress(lc.as_slice(), limit) catch { fail_bytes() }
+        defer ld.drop()
+        assert(ld.eq(src))
+
+        let lc_hc = lz4_compress(src, 9) catch { fail_bytes() }
+        defer lc_hc.drop()
+        let ld_hc = lz4_decompress(lc_hc.as_slice(), limit) catch { fail_bytes() }
+        defer ld_hc.drop()
+        assert(ld_hc.eq(src))
+
+        let dc = deflate_compress(src, DEFLATE_DEFAULT_LEVEL) catch { fail_bytes() }
+        defer dc.drop()
+        let dd = deflate_decompress(dc.as_slice(), limit) catch { fail_bytes() }
+        defer dd.drop()
+        assert(dd.eq(src))
+
+        let gc = gzip_compress(src, DEFLATE_DEFAULT_LEVEL) catch { fail_bytes() }
+        defer gc.drop()
+        let gd = gzip_decompress(gc.as_slice(), limit) catch { fail_bytes() }
+        defer gd.drop()
+        assert(gd.eq(src))
+
+        let zlc = zlib_compress(src, DEFLATE_DEFAULT_LEVEL) catch { fail_bytes() }
+        defer zlc.drop()
+        let zld = zlib_decompress(zlc.as_slice(), limit) catch { fail_bytes() }
+        defer zld.drop()
+        assert(zld.eq(src))
+
+        kind += 1
+    }
+}
+
+@test("zero-copy slice compress_slice and decompress_slice roundtrip and undersized dst")
+fn test_slice_into_apis() -> void {
+    set_native_enabled(true)
+    let payload = make_payload(2)
+    defer payload.drop()
+    let src = payload.as_slice()
+    let src_len = builtin.lossy_to[usize](src.len())
+
+    let max_bound = zstd_compress_bound(src_len)
+        + lz4_compress_bound(src_len)
+        + deflate_compress_bound(src_len)
+        + gzip_compress_bound(src_len)
+        + zlib_compress_bound(src_len)
+        + lz4_block_compress_bound(src_len)
+    assert(max_bound > src_len)
+
+    let mut comp_buf = Bytes.with_capacity(src.len() + 4096)
+    defer comp_buf.drop()
+    comp_buf.set_len(src.len() + 4096)
+    let mut dec_buf = Bytes.with_capacity(src.len())
+    defer dec_buf.drop()
+    dec_buf.set_len(src.len())
+
+    // Zstd slice roundtrip
+    let zn = zstd_compress_slice(src, 3, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(zn > 0 && zn < src_len)
+    let zdn = zstd_decompress_slice(comp_buf.as_slice()[0..builtin.lossy_to[i64](zn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(zdn, src_len)
+    assert(dec_buf.eq(src))
+
+    // LZ4 frame slice roundtrip
+    let ln = lz4_compress_slice(src, 0, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(ln > 0 && ln < src_len)
+    let ldn = lz4_decompress_slice(comp_buf.as_slice()[0..builtin.lossy_to[i64](ln)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(ldn, src_len)
+    assert(dec_buf.eq(src))
+
+    // LZ4 block slice roundtrip
+    let lbn = lz4_block_compress_with_level(src, 0, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(lbn > 0 && lbn < src_len)
+    let lbdn = lz4_block_decompress_bounded(comp_buf.as_slice()[0..builtin.lossy_to[i64](lbn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(lbdn, src_len)
+    assert(dec_buf.eq(src))
+
+    // Deflate slice roundtrip
+    let dn = deflate_compress_slice(src, 6, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(dn > 0 && dn < src_len)
+    let ddn = deflate_decompress_slice(comp_buf.as_slice()[0..builtin.lossy_to[i64](dn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(ddn, src_len)
+    assert(dec_buf.eq(src))
+
+    // Gzip slice roundtrip
+    let gn = gzip_compress_slice(src, 6, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(gn > 0 && gn < src_len)
+    let gdn = gzip_decompress_slice(comp_buf.as_slice()[0..builtin.lossy_to[i64](gn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(gdn, src_len)
+    assert(dec_buf.eq(src))
+
+    // Zlib slice roundtrip
+    let zln = zlib_compress_slice(src, 6, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert(zln > 0 && zln < src_len)
+    let zldn = zlib_decompress_slice(comp_buf.as_slice()[0..builtin.lossy_to[i64](zln)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+    assert_eq(zldn, src_len)
+    assert(dec_buf.eq(src))
+
+    // Undersized output buffer on compress_slice must fail cleanly with OutputTooLarge
+    let tiny: []mut u8 = [0, 0, 0, 0]
+    assert(is_output_too_large(zstd_compress_slice(src, 3, tiny)))
+    assert(is_output_too_large(lz4_compress_slice(src, 0, tiny)))
+    assert(is_output_too_large(deflate_compress_slice(src, 6, tiny)))
+    assert(is_output_too_large(gzip_compress_slice(src, 6, tiny)))
+    assert(is_output_too_large(zlib_compress_slice(src, 6, tiny)))
+}
+
+@test("reusable unique ZstdEncoder, ZstdDecoder, and DeflateCodec with RAII Drop")
+fn test_reusable_raii_contexts() -> void {
+    set_native_enabled(true)
+    let mut enc = ZstdEncoder.new(1) catch { assert(false); return }
+    let mut dec = ZstdDecoder.new() catch { assert(false); return }
+    let mut codec = DeflateCodec.with_default_level() catch { assert(false); return }
+    let mut codec_stored = DeflateCodec.new(0) catch { assert(false); return }
+    let mut codec_max = DeflateCodec.new(12) catch { assert(false); return }
+
+    let mut comp_buf = Bytes.with_capacity(81920)
+    defer comp_buf.drop()
+    comp_buf.set_len(81920)
+    let mut dec_buf = Bytes.with_capacity(81920)
+    defer dec_buf.drop()
+    dec_buf.set_len(81920)
+
+    let mut round = 0
+    while round <= 3 {
+        let payload = make_payload(round)
+        defer payload.drop()
+        let src = payload.as_slice()
+        let src_len = builtin.lossy_to[usize](src.len())
+        let limit = src_len + 64
+
+        // ZstdEncoder / ZstdDecoder reuse + set_level + reset
+        if round == 2 {
+            enc.set_level(5) catch { assert(false) }
+        }
+        let zc = enc.compress(src) catch { fail_bytes() }
+        defer zc.drop()
+        let zd = dec.decompress(zc.as_slice(), limit) catch { fail_bytes() }
+        defer zd.drop()
+        assert(zd.eq(src))
+
+        let zn = enc.compress_into(src, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+        let zdn = dec.decompress_into(comp_buf.as_slice()[0..builtin.lossy_to[i64](zn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+        assert_eq(zdn, src_len)
+        assert(slices_eq(dec_buf.as_slice()[0..src.len()], src))
+        enc.reset()
+        dec.reset()
+
+        // DeflateCodec across raw deflate, gzip, and zlib (alloc + into)
+        let dc = codec.compress_deflate(src) catch { fail_bytes() }
+        defer dc.drop()
+        let dd = codec.decompress_deflate(dc.as_slice(), limit) catch { fail_bytes() }
+        defer dd.drop()
+        assert(dd.eq(src))
+
+        let gc = codec.compress_gzip(src) catch { fail_bytes() }
+        defer gc.drop()
+        let gd = codec.decompress_gzip(gc.as_slice(), limit) catch { fail_bytes() }
+        defer gd.drop()
+        assert(gd.eq(src))
+
+        let zlc = codec.compress_zlib(src) catch { fail_bytes() }
+        defer zlc.drop()
+        let zld = codec.decompress_zlib(zlc.as_slice(), limit) catch { fail_bytes() }
+        defer zld.drop()
+        assert(zld.eq(src))
+
+        let gn = codec.compress_gzip_into(src, comp_buf.as_mut_slice()) catch { assert(false); 0 }
+        let gdn = codec.decompress_gzip_into(comp_buf.as_slice()[0..builtin.lossy_to[i64](gn)], dec_buf.as_mut_slice()) catch { assert(false); 0 }
+        assert_eq(gdn, src_len)
+        assert(slices_eq(dec_buf.as_slice()[0..src.len()], src))
+
+        // Level 0 (stored) and level 12 (max) roundtrip
+        let sc = codec_stored.compress_deflate(src) catch { fail_bytes() }
+        defer sc.drop()
+        let sd = codec.decompress_deflate(sc.as_slice(), limit) catch { fail_bytes() }
+        defer sd.drop()
+        assert(sd.eq(src))
+
+        let mc = codec_max.compress_zlib(src) catch { fail_bytes() }
+        defer mc.drop()
+        let md = codec.decompress_zlib(mc.as_slice(), limit) catch { fail_bytes() }
+        defer md.drop()
+        assert(md.eq(src))
+
+        round += 1
+    }
+    // Automatic RAII Drop runs for enc, dec, codec, codec_stored, codec_max here.
+}
+
+@test("decompression bomb guard, exact output boundary, invalid level, and corrupt inputs")
+fn test_error_contracts_and_bomb_defense() -> void {
+    set_native_enabled(true)
+
+    // 1. Invalid compression levels -> CompressErr.InvalidLevel
+    let sample = "invalid-level-probe".as_bytes()
+    assert(is_invalid_level(zstd_compress(sample, -8)))
+    assert(is_invalid_level(zstd_compress(sample, 23)))
+    assert(is_invalid_level(ZstdEncoder.new(-8)))
+    assert(is_invalid_level(ZstdEncoder.new(23)))
+    assert(is_invalid_level(lz4_compress(sample, -1)))
+    assert(is_invalid_level(lz4_compress(sample, 13)))
+    assert(is_invalid_level(deflate_compress(sample, -1)))
+    assert(is_invalid_level(deflate_compress(sample, 13)))
+    assert(is_invalid_level(gzip_compress(sample, -1)))
+    assert(is_invalid_level(gzip_compress(sample, 13)))
+    assert(is_invalid_level(zlib_compress(sample, -1)))
+    assert(is_invalid_level(zlib_compress(sample, 13)))
+    assert(is_invalid_level(DeflateCodec.new(-1)))
+    assert(is_invalid_level(DeflateCodec.new(13)))
+
+    // 2. Corrupt / empty compressed inputs -> CorruptData
+    let empty: []u8 = []
+    let garbage: []u8 = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
+    assert(is_corrupt_or_checksum(zstd_decompress(empty, 1024)))
+    assert(is_corrupt_or_checksum(zstd_decompress(garbage, 1024)))
+    assert(is_corrupt_or_checksum(lz4_decompress(empty, 1024)))
+    assert(is_corrupt_or_checksum(lz4_decompress(garbage, 1024)))
+    assert(is_corrupt_or_checksum(deflate_decompress(empty, 1024)))
+    assert(is_corrupt_or_checksum(deflate_decompress(garbage, 1024)))
+    assert(is_corrupt_or_checksum(gzip_decompress(empty, 1024)))
+    assert(is_corrupt_or_checksum(gzip_decompress(garbage, 1024)))
+    assert(is_corrupt_or_checksum(zlib_decompress(empty, 1024)))
+    assert(is_corrupt_or_checksum(zlib_decompress(garbage, 1024)))
+
+    // 3. 1 MiB zero bomb -> strictly rejected at 4096 bytes with OutputTooLarge
+    let one_mib = 1048576
+    let mut zeros = Bytes.with_capacity(one_mib)
+    defer zeros.drop()
+    let mut i = 0
+    while i < one_mib {
+        zeros.push_byte(0) catch { assert(false) }
+        i += 1
+    }
+    let z_bomb = zstd_compress(zeros.as_slice(), 3) catch { fail_bytes() }
+    defer z_bomb.drop()
+    let l_bomb = lz4_compress(zeros.as_slice(), 0) catch { fail_bytes() }
+    defer l_bomb.drop()
+    let d_bomb = deflate_compress(zeros.as_slice(), 6) catch { fail_bytes() }
+    defer d_bomb.drop()
+    let g_bomb = gzip_compress(zeros.as_slice(), 6) catch { fail_bytes() }
+    defer g_bomb.drop()
+    let zl_bomb = zlib_compress(zeros.as_slice(), 6) catch { fail_bytes() }
+    defer zl_bomb.drop()
+
+    assert(is_output_too_large(zstd_decompress(z_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(lz4_decompress(l_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(deflate_decompress(d_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(gzip_decompress(g_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(zlib_decompress(zl_bomb.as_slice(), 4096)))
+
+    let mut dec = ZstdDecoder.new() catch { assert(false); return }
+    assert(is_output_too_large(dec.decompress(z_bomb.as_slice(), 4096)))
+    let mut codec = DeflateCodec.with_default_level() catch { assert(false); return }
+    assert(is_output_too_large(codec.decompress_deflate(d_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(codec.decompress_gzip(g_bomb.as_slice(), 4096)))
+    assert(is_output_too_large(codec.decompress_zlib(zl_bomb.as_slice(), 4096)))
+
+    // 4. Exact boundary on 4096-byte payload: 4096 succeeds, 4095 fails with OutputTooLarge
+    let exact4k = zeros.as_slice()[0..4096]
+    let z4k = zstd_compress(exact4k, 3) catch { fail_bytes() }
+    defer z4k.drop()
+    let l4k = lz4_compress(exact4k, 0) catch { fail_bytes() }
+    defer l4k.drop()
+    let d4k = deflate_compress(exact4k, 6) catch { fail_bytes() }
+    defer d4k.drop()
+    let g4k = gzip_compress(exact4k, 6) catch { fail_bytes() }
+    defer g4k.drop()
+    let zl4k = zlib_compress(exact4k, 6) catch { fail_bytes() }
+    defer zl4k.drop()
+
+    let ok_z = zstd_decompress(z4k.as_slice(), 4096) catch { fail_bytes() }
+    defer ok_z.drop()
+    assert_eq(ok_z.len(), 4096)
+    assert(is_output_too_large(zstd_decompress(z4k.as_slice(), 4095)))
+
+    let ok_l = lz4_decompress(l4k.as_slice(), 4096) catch { fail_bytes() }
+    defer ok_l.drop()
+    assert_eq(ok_l.len(), 4096)
+    assert(is_output_too_large(lz4_decompress(l4k.as_slice(), 4095)))
+
+    let ok_d = deflate_decompress(d4k.as_slice(), 4096) catch { fail_bytes() }
+    defer ok_d.drop()
+    assert_eq(ok_d.len(), 4096)
+    assert(is_output_too_large(deflate_decompress(d4k.as_slice(), 4095)))
+
+    let ok_g = gzip_decompress(g4k.as_slice(), 4096) catch { fail_bytes() }
+    defer ok_g.drop()
+    assert_eq(ok_g.len(), 4096)
+    assert(is_output_too_large(gzip_decompress(g4k.as_slice(), 4095)))
+
+    let ok_zl = zlib_decompress(zl4k.as_slice(), 4096) catch { fail_bytes() }
+    defer ok_zl.drop()
+    assert_eq(ok_zl.len(), 4096)
+    assert(is_output_too_large(zlib_decompress(zl4k.as_slice(), 4095)))
+}
+
+@test("bidirectional native and pure-Kova cross-interop and fallback parity")
+fn test_native_pure_cross_interop() -> void {
+    defer set_native_enabled(true)
+    let payload = make_payload(2)
+    defer payload.drop()
+    let src = payload.as_slice()
+    let limit: usize = builtin.lossy_to[usize](src.len() + 64)
+
+    // Compress with native backend (or pure-Kova if built with KOVA_NATIVE_COMPRESS=OFF)
+    set_native_enabled(true)
+    let had_native = (unsafe(ffi) { kova_compress_caps() } & 7) == 7
+    let z_nat = zstd_compress(src, 3) catch { fail_bytes() }
+    defer z_nat.drop()
+    let l_nat = lz4_compress(src, 0) catch { fail_bytes() }
+    defer l_nat.drop()
+    let d_nat = deflate_compress(src, 6) catch { fail_bytes() }
+    defer d_nat.drop()
+    let g_nat = gzip_compress(src, 6) catch { fail_bytes() }
+    defer g_nat.drop()
+    let zl_nat = zlib_compress(src, 6) catch { fail_bytes() }
+    defer zl_nat.drop()
+
+    // Switch to pure-Kova fallback: decompress native outputs & compress pure outputs
+    set_native_enabled(false)
+    assert_eq(unsafe(ffi) { kova_compress_caps() }, 0)
+    let z_n2p = zstd_decompress(z_nat.as_slice(), limit) catch { fail_bytes() }
+    defer z_n2p.drop()
+    assert(z_n2p.eq(src))
+    let l_n2p = lz4_decompress(l_nat.as_slice(), limit) catch { fail_bytes() }
+    defer l_n2p.drop()
+    assert(l_n2p.eq(src))
+    let d_n2p = deflate_decompress(d_nat.as_slice(), limit) catch { fail_bytes() }
+    defer d_n2p.drop()
+    assert(d_n2p.eq(src))
+    let g_n2p = gzip_decompress(g_nat.as_slice(), limit) catch { fail_bytes() }
+    defer g_n2p.drop()
+    assert(g_n2p.eq(src))
+    let zl_n2p = zlib_decompress(zl_nat.as_slice(), limit) catch { fail_bytes() }
+    defer zl_n2p.drop()
+    assert(zl_n2p.eq(src))
+
+    // Also verify reusable contexts created in pure-Kova fallback mode work identically
+    let mut enc_pure = ZstdEncoder.with_default_level() catch { assert(false); return }
+    let mut dec_pure = ZstdDecoder.new() catch { assert(false); return }
+    let mut codec_pure = DeflateCodec.with_default_level() catch { assert(false); return }
+    let z_pure = enc_pure.compress(src) catch { fail_bytes() }
+    defer z_pure.drop()
+    let z_p2p = dec_pure.decompress(z_pure.as_slice(), limit) catch { fail_bytes() }
+    defer z_p2p.drop()
+    assert(z_p2p.eq(src))
+
+    let l_pure = lz4_compress(src, 0) catch { fail_bytes() }
+    defer l_pure.drop()
+    let d_pure = codec_pure.compress_deflate(src) catch { fail_bytes() }
+    defer d_pure.drop()
+    let g_pure = codec_pure.compress_gzip(src) catch { fail_bytes() }
+    defer g_pure.drop()
+    let zl_pure = codec_pure.compress_zlib(src) catch { fail_bytes() }
+    defer zl_pure.drop()
+
+    // Bomb guard parity in pure-Kova mode
+    assert(is_output_too_large(zstd_decompress(z_nat.as_slice(), 128)))
+    assert(is_output_too_large(lz4_decompress(l_nat.as_slice(), 128)))
+    assert(is_output_too_large(deflate_decompress(d_nat.as_slice(), 128)))
+    assert(is_output_too_large(gzip_decompress(g_nat.as_slice(), 128)))
+    assert(is_output_too_large(zlib_decompress(zl_nat.as_slice(), 128)))
+
+    // Switch back to native: decompress pure-Kova outputs
+    set_native_enabled(true)
+    if had_native {
+        assert_eq(unsafe(ffi) { kova_compress_caps() } & 7, 7)
+    }
+    let z_p2n = zstd_decompress(z_pure.as_slice(), limit) catch { fail_bytes() }
+    defer z_p2n.drop()
+    assert(z_p2n.eq(src))
+    let l_p2n = lz4_decompress(l_pure.as_slice(), limit) catch { fail_bytes() }
+    defer l_p2n.drop()
+    assert(l_p2n.eq(src))
+    let d_p2n = deflate_decompress(d_pure.as_slice(), limit) catch { fail_bytes() }
+    defer d_p2n.drop()
+    assert(d_p2n.eq(src))
+    let g_p2n = gzip_decompress(g_pure.as_slice(), limit) catch { fail_bytes() }
+    defer g_p2n.drop()
+    assert(g_p2n.eq(src))
+    let zl_p2n = zlib_decompress(zl_pure.as_slice(), limit) catch { fail_bytes() }
+    defer zl_p2n.drop()
+    assert(zl_p2n.eq(src))
+}
+
+@test("R1 hardening: Zstd header bombs, Gzip member-limit, set_level after error, LZ4 checksum, pure stored fallback")
+fn test_r1_security_and_parity_hardening() -> void {
+    defer set_native_enabled(true)
+    set_native_enabled(true)
+
+    // 1. 13-byte Zstd frame declaring Single_Segment=1, FCS=100 MiB must reject immediately
+    // with OutputTooLarge without growing ZSTD_DCtx.
+    let zstd_fcs_bomb: []u8 = [
+        0x28, 0xb5, 0x2f, 0xfd, // magic
+        0xa0,                   // FHD: FCS_Field_Size=2 (4 bytes), Single_Segment=1
+        0x00, 0x00, 0x40, 0x06, // FCS = 0x06400000 = 104,857,600 (100 MiB)
+        0x01, 0x00, 0x00, 0x00, // truncated block header
+    ]
+    assert(is_output_too_large(zstd_decompress(zstd_fcs_bomb, 4096)))
+    let mut zdec = ZstdDecoder.new() catch { assert(false); return }
+    assert(is_output_too_large(zdec.decompress(zstd_fcs_bomb, 4096)))
+
+    // 2. 10-byte Zstd streaming frame declaring Single_Segment=0, Window_Descriptor=0x88 (128 MiB)
+    // must reject cleanly without allocating 128 MiB.
+    let zstd_win_bomb: []u8 = [
+        0x28, 0xb5, 0x2f, 0xfd, // magic
+        0x00,                   // FHD: Single_Segment=0, FCS absent
+        0x88,                   // Window_Descriptor = 128 MiB
+        0x01, 0x00, 0x00, 0x00, // truncated/invalid block
+    ]
+    assert(is_corrupt_or_checksum(zstd_decompress(zstd_win_bomb, 4096)))
+    assert(is_corrupt_or_checksum(zdec.decompress(zstd_win_bomb, 4096)))
+
+    // 3. ZstdEncoder.set_level must succeed immediately after a failed undersized compress_into
+    let mut zenc = ZstdEncoder.new(3) catch { assert(false); return }
+    let payload = make_payload(2)
+    defer payload.drop()
+    let tiny: []mut u8 = [0, 0, 0, 0]
+    assert(is_output_too_large(zenc.compress_into(payload.as_slice(), tiny)))
+    zenc.set_level(5) catch { assert(false) }
+    let z_after = zenc.compress(payload.as_slice()) catch { fail_bytes() }
+    defer z_after.drop()
+    let z_after_dec = zdec.decompress(z_after.as_slice(), builtin.lossy_to[usize](payload.len() + 64)) catch { fail_bytes() }
+    defer z_after_dec.drop()
+    assert(z_after_dec.eq(payload.as_slice()))
+
+    // 4. 4,097 empty gzip members must fail fast with OutputTooLarge (member limit 4096)
+    let empty: []u8 = []
+    let empty_gz = gzip_compress(empty, 6) catch { fail_bytes() }
+    defer empty_gz.drop()
+    let mut many_gz = Bytes.with_capacity(empty_gz.len() * 4097)
+    defer many_gz.drop()
+    let mut m = 0
+    while m < 4097 {
+        many_gz.append_slice(empty_gz.as_slice()) catch { assert(false) }
+        m += 1
+    }
+    assert(is_output_too_large(gzip_decompress(many_gz.as_slice(), 67108864)))
+
+    // 5. Corrupted LZ4 frame content checksum -> ChecksumMismatch in both native and pure-Kova
+    let lz4_ok = lz4_compress("checksum-verification-payload".as_bytes(), 0) catch { fail_bytes() }
+    defer lz4_ok.drop()
+    let mut lz4_bad = Bytes.from_slice(lz4_ok.as_slice())
+    defer lz4_bad.drop()
+    let last_idx = lz4_bad.len() - 1
+    lz4_bad.as_mut_slice()[last_idx] = lz4_bad.as_slice()[last_idx] ^ 0xff
+    assert(is_checksum_mismatch(lz4_decompress(lz4_bad.as_slice(), 4096)))
+    set_native_enabled(false)
+    assert(is_checksum_mismatch(lz4_decompress(lz4_bad.as_slice(), 4096)))
+
+    // 6. Pure-Kova deflate/gzip/zlib stored-block fallback on incompressible 0x90..0xFF bytes
+    // must fit strictly inside *_compress_bound(n)
+    let mut hi_bytes = Bytes.with_capacity(1024)
+    defer hi_bytes.drop()
+    let mut k = 0
+    while k < 1024 {
+        let b = 0x90 + ((k * 37 + (k >> 3) * 13) % 112)
+        hi_bytes.push_byte(builtin.lossy_to[u8](b)) catch { assert(false) }
+        k += 1
+    }
+    let hi = hi_bytes.as_slice()
+    let hi_len = builtin.lossy_to[usize](hi.len())
+    let d_bound = deflate_compress_bound(hi_len)
+    let g_bound = gzip_compress_bound(hi_len)
+    let z_bound = zlib_compress_bound(hi_len)
+    let mut d_out = Bytes.with_capacity(builtin.lossy_to[i64](d_bound))
+    defer d_out.drop()
+    d_out.set_len(builtin.lossy_to[i64](d_bound))
+    let mut g_out = Bytes.with_capacity(builtin.lossy_to[i64](g_bound))
+    defer g_out.drop()
+    g_out.set_len(builtin.lossy_to[i64](g_bound))
+    let mut z_out = Bytes.with_capacity(builtin.lossy_to[i64](z_bound))
+    defer z_out.drop()
+    z_out.set_len(builtin.lossy_to[i64](z_bound))
+
+    let dn = deflate_compress_slice(hi, 6, d_out.as_mut_slice()) catch { assert(false); 0 }
+    let gn = gzip_compress_slice(hi, 6, g_out.as_mut_slice()) catch { assert(false); 0 }
+    let zn = zlib_compress_slice(hi, 6, z_out.as_mut_slice()) catch { assert(false); 0 }
+    assert(dn <= d_bound && gn <= g_bound && zn <= z_bound)
+
+    // Verify native backend decompresses the pure-Kova stored-fallback outputs identically
+    set_native_enabled(true)
+    let dd = deflate_decompress(d_out.as_slice()[0..builtin.lossy_to[i64](dn)], hi_len) catch { fail_bytes() }
+    defer dd.drop()
+    assert(dd.eq(hi))
+    let gd = gzip_decompress(g_out.as_slice()[0..builtin.lossy_to[i64](gn)], hi_len) catch { fail_bytes() }
+    defer gd.drop()
+    assert(gd.eq(hi))
+    let zd = zlib_decompress(z_out.as_slice()[0..builtin.lossy_to[i64](zn)], hi_len) catch { fail_bytes() }
+    defer zd.drop()
+    assert(zd.eq(hi))
+}

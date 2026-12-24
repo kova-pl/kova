@@ -476,6 +476,9 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
         ${_keel_rt_system_libraries}
         kova_crypto_rt
     )
+    if(TARGET kova_rt_compress_codecs)
+        target_link_libraries(kova_rt_shared PRIVATE kova_rt_compress_codecs)
+    endif()
     add_dependencies(kova_rt_shared kova_rt_core)
     # The force_load linker flag orders the build but does not track archive changes.
     set_property(TARGET kova_rt_shared APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:kova_rt_core>")
