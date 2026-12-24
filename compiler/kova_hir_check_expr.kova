@@ -157,10 +157,11 @@ fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprI
     return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
 }
 
-fn hir_synthesize_default_field_expr(hir: TypedHir, ty: TypeId, raw: String, span: AstSpan, depth: i64) -> ExprId {
+fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
+                                       ty: TypeId, raw: String, span: AstSpan, depth: i64) -> (ExprId, FnCheckState) {
     if ty == HIR_TID_STRING || ty == HIR_TID_BOOL || hir.pool.is_int(ty) || hir.pool.is_float(ty) ||
        (raw == "None" && hir.pool.type_row(ty).kind == HIR_TY_OPT) {
-        return meta_literal(hir, ty, raw, span)
+        return (meta_literal(hir, ty, raw, span), st)
     }
     if raw == "{}" && depth < 16 {
         let nested_def = hir_base_type_def_id(hir, ty)
@@ -178,24 +179,31 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ty: TypeId, raw: String, spa
                 let nlen = hir_i64(ntd.field_len)
                 let nvals = DomainVec[u32].with_capacity(nlen)
                 defer nvals.destroy()
+                let mut cur_st = st
                 for k in 0..nlen {
                     let nf = hir.fields.index_get(hir_i64(ntd.field_start) + k)
                     let mut nfe: ExprId = HIR_NONE
                     if nf.has_default {
                         let nkey = hir_attr_prefix(hir, ntd, hir.pool.sym_text(nf.name_sym))
+                        let nfty = hir_subst_type_list(hir, nf.type_id, ntargs)
                         if let Some(nraw) = hir.attributes.get(nkey + "=default") {
-                            let nfty = hir_subst_type_list(hir, nf.type_id, ntargs)
-                            nfe = hir_synthesize_default_field_expr(hir, nfty, nraw, span, depth + 1)
+                            let (ne, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, nfty, nraw, span, depth + 1)
+                            cur_st = next_st
+                            nfe = ne
+                        } else if let Some(nraw) = hir.attributes.get(nkey + "=expr") {
+                            let (ne, next_st) = check_field_expr_default(hir, ctx, cur_st, ntd, nfty, nraw, span)
+                            cur_st = next_st
+                            nfe = ne
                         }
                     }
                     nvals.push(nfe)
                 }
                 let nfv_start = hir.push_extra_vec(nvals)
-                return hir.alloc_expr(HIR_EXPR_STRUCT_LIT, HIR_EFLAG_NONE, ty, span, nested_def, nfv_start, hir_u32(nvals.len()), 0)
+                return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, HIR_EFLAG_NONE, ty, span, nested_def, nfv_start, hir_u32(nvals.len()), 0), cur_st)
             }
         }
     }
-    return HIR_NONE
+    return (HIR_NONE, st)
 }
 
 fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
@@ -1861,7 +1869,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let key = hir_attr_prefix(hir, td, hir.pool.sym_text(f.name_sym))
                 let ty = hir_subst_type_list(hir, f.type_id, st_targs)
                 if let Some(raw) = hir.attributes.get(key + "=default") {
-                    let synth = hir_synthesize_default_field_expr(hir, ty, raw, node.span, 0)
+                    let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, ty, raw, node.span, 0)
+                    cur_st = next_st
                     if synth != HIR_NONE {
                         let mut values = field_vals
                         values.index_set(j, synth)
@@ -2207,7 +2216,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     let mut init = HIR_NONE
                     if !f.is_pub && f.has_default {
                         if let Some(raw) = hir.attributes.get(key + "=default") {
-                            init = meta_literal(hir, f.type_id, raw, node.span)
+                            let (synth, next_st) = hir_synthesize_default_field_expr(hir, ctx, cur_st, f.type_id, raw, node.span, 0)
+                            cur_st = next_st
+                            if synth != HIR_NONE { init = synth }
                         } else if let Some(raw) = hir.attributes.get(key + "=expr") {
                             let (def_e, next_st) = check_field_expr_default(hir, ctx, cur_st, td, f.type_id, raw, node.span)
                             cur_st = next_st
