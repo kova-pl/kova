@@ -48,25 +48,27 @@ pub type Property = fn(PropCtx) -> bool
 
 impl PropCtx {
     fn choose(self, upper: u64) -> u64 {
-        let mut slot = self.state
-        let index = slot[0].output.len()
+        let index = self.state[0].output.len()
         if index == CHOICE_LIMIT {
+            let mut slot = self.state
             slot[0].overflow = true
             return 0
         }
 
         let mut value: u64 = 0
+        let mut invalid = false
         match self.input {
             Some(tape) => {
                 if index < tape.len() {
                     let decision = tape[index]
                     if decision.value <= upper { value = decision.value }
                     if decision.subject != upper || decision.value > upper {
-                        slot[0].invalid_replay = true
+                        invalid = true
                     }
-                } else { slot[0].invalid_replay = true }
+                } else { invalid = true }
             },
             None => {
+                let mut slot = self.state
                 let span = upper.wrapping_add(1)
                 value = slot[0].rng.next_u64()
                 if span != 0 {
@@ -80,6 +82,8 @@ impl PropCtx {
             },
         }
 
+        let mut slot = self.state
+        if invalid { slot[0].invalid_replay = true }
         slot[0].output.push(Choice { subject: upper, value: value })
         return value
     }
@@ -259,6 +263,14 @@ pub fn replay_property(replay: PropReplay, property: Property) -> Result[bool, P
     return Ok(passed)
 }
 
+fn run_edited_case(seed: u64, edited: Vec[Choice], property: Property) -> Result[PropRun, PropError] {
+    return run_case(seed, Some(edited.as_slice()), false, property)
+}
+
+fn is_smaller_replay(candidate: PropReplay, current: PropReplay) -> bool {
+    return smaller_tape(candidate.log.as_slice(), current.log.as_slice())
+}
+
 // Owns the minimized replay. case_index is zero-based.
 pub struct PropFailure {
     pub case_index: i64,
@@ -298,13 +310,13 @@ impl ShrinkState {
         replacement: Option[u64],
     ) -> bool {
         if self.tested >= self.budget { return false }
-        let best = self.best.log.as_slice()
-        let mut edited = Vec[Choice].with_capacity(best.len())
+        let mut edited = Vec[Choice].with_capacity(self.best.len())
         defer edited.drop()
         let mut changed = false
         let mut index = 0
-        while index < best.len() {
-            let decision = best[index]
+        let best_len = self.best.len()
+        while index < best_len {
+            let decision = self.best.log.index_get(index)
             let in_block = index >= start && index < start + count
             if !in_block || replacement != None {
                 let value = if in_block { replacement ?? 0 } else { decision.value }
@@ -318,12 +330,12 @@ impl ShrinkState {
         if !changed { return false }
 
         self.tested += 1
-        let trial = run_case(self.best.seed, Some(edited.as_slice()), false, property) catch {
+        let trial = run_edited_case(self.best.seed, edited, property) catch {
             return false
         }
         let passed = trial.passed
         let replay = trial.replay
-        if passed || !smaller_tape(replay.log.as_slice(), best) {
+        if passed || !is_smaller_replay(replay, self.best) {
             replay.destroy()
             return false
         }
@@ -354,7 +366,7 @@ impl ShrinkState {
         let length = self.best.len()
         let mut index = 0
         while index < length && self.tested < self.budget {
-            let choice = self.best.log.as_slice()[index]
+            let choice = self.best.log.index_get(index)
             if choice.value > 0 && !self.attempt(property, index, 1, Some(0)) {
                 let mut low: u64 = 0
                 let mut high = choice.value
@@ -388,10 +400,10 @@ impl ShrinkState {
     // to skip values already tested on that tape. Try each gap in ascending
     // order, since a passing value can have smaller failing neighbors.
     fn probe_skipped_values(mut self, property: Property) -> bool {
-        let tape = self.best.log.as_slice()
+        let tape_len = self.best.len()
         let mut index = 0
-        while index < tape.len() && self.tested < self.budget {
-            let choice = tape[index]
+        while index < tape_len && self.tested < self.budget {
+            let choice = self.best.log.index_get(index)
             let high = choice.value
             if high > 2 {
                 let mut probed = 1 + (high - 1) / 2

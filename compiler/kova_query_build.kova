@@ -2844,6 +2844,16 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
 pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, progress: ReplayProgress) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
+    let prior_opt_remarks = unsafe { keel_env_get("KOVA_OPT_REMARKS") }
+    let opt_remarks_arg = driver_option(plan, "--opt-remarks") ?? { "" }
+    if opt_remarks_arg != "" {
+        unsafe { keel_rt_set_env("KOVA_OPT_REMARKS", opt_remarks_arg) }
+    }
+    defer {
+        if opt_remarks_arg != "" {
+            unsafe { keel_rt_set_env("KOVA_OPT_REMARKS", prior_opt_remarks) }
+        }
+    }
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     let timings_enabled = driver_has_option(plan, "--timings") || driver_has_option(plan, "--time-report") ||
@@ -3191,7 +3201,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // codegen_mode feeds object, link and early no-op keys. Older bridges
     // cannot identify native features, so bypass reuse in that case.
     let cpu_profile = if resolved_cpu == "native" { lil_host_cpu_profile() } else { "" }
-    let no_cache = unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || (resolved_cpu == "native" && cpu_profile == "")
+    let opt_remarks_val = driver_option(plan, "--opt-remarks") ?? { unsafe { keel_env_get("KOVA_OPT_REMARKS") } }
+    let opt_remarks_active = opt_remarks_val != "" && opt_remarks_val != "none"
+    let no_cache = unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || (resolved_cpu == "native" && cpu_profile == "") || opt_remarks_active
 
     let libraries_buf = buf_new()
     defer { unsafe { keel_buf_free(libraries_buf) } }
@@ -3543,7 +3555,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     if driver_has_option(plan, "--emit-sema-json") {
         qbuild_sema_json(db, graph, input)
-    } else if check_json { qbuild_check_json(db, rep, input) }
+    } else if check_json {
+        qbuild_check_json(db, rep, input)
+    } else if plan.command == "check" {
+        let mut wi: i64 = 0
+        while wi < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(wi) + "\n"); wi += 1 }
+    }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0
         while fi < rep.pkgs.len() {

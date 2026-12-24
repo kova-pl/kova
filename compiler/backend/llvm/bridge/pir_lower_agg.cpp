@@ -753,7 +753,9 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
                                   llvm::ConstantInt::get(i64_ty, arr_len), checked, err)) {
             return false;
         }
-        emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        if ((ins.flags & CBPIR_FLAG_INBOUNDS) == 0u) {
+            emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        }
         llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         auto* gep = builder_.CreateInBoundsGEP(
             arr_ty, base.ptr, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
@@ -1432,7 +1434,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                                   checked, err)) {
             return false;
         }
-        emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        if ((ins.flags & CBPIR_FLAG_INBOUNDS) == 0u) {
+            emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        }
         llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         auto* ep = builder_.CreateInBoundsGEP(arr_ty, slot.ptr,
                                               {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});

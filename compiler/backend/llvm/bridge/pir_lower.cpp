@@ -392,12 +392,38 @@ static bool requires_raw_ssa(const CbpirInst& ins) {
            ins.opcode == CBPIR_OP_PARAM || ins.opcode == CBPIR_OP_BLOCK;
 }
 
+bool PirLowerer::is_mut_slice_type(uint32_t type_id) const noexcept {
+    const auto* t = types_.raw_type(type_id);
+    return t && t->kind == CBPIR_TY_SLICE_MUT;
+}
+
+bool PirLowerer::is_exclusive_fn(const CbpirFuncDecl& f) const noexcept {
+    std::string_view link_name = view_.sym_str(f.link_sym);
+    if (link_name.empty()) link_name = view_.sym_str(f.name_sym);
+    if (link_name.find(".$mut") == std::string_view::npos) return true;
+    for (uint32_t pi = 0; pi < f.params_len; ++pi) {
+        const auto& p = view_.fields[f.params_start + pi];
+        uint32_t ptid = p.type_id;
+        if ((p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u) {
+            const auto* rt = types_.raw_type(ptid);
+            if (rt && rt->first != CBPIR_NONE) ptid = rt->first;
+        }
+        if (!types_.is_integer(ptid) && !types_.is_float(ptid)) return false;
+    }
+    return true;
+}
+
+bool PirLowerer::expands_mut_slice_params(uint32_t fn_id) const noexcept {
+    return fn_id < fn_expands_mut_slice_.size() && fn_expands_mut_slice_[fn_id];
+}
+
 bool PirLowerer::predeclare_functions(std::string& err) {
     funcs_.assign(view_.func_count, nullptr);
     fn_is_defined_.assign(view_.func_count, false);
     fn_borrow_byref_.assign(view_.func_count, {});
     fn_is_dps_sret_.assign(view_.func_count, false);
     fn_is_compact_res_.assign(view_.func_count, false);
+    fn_expands_mut_slice_.assign(view_.func_count, false);
 
     if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) {
         has_coro_ = true;
@@ -437,13 +463,17 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
+    std::vector<bool> fn_in_vtable(view_.func_count, false);
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
         const auto& g = view_.globals[gi];
         if (g.kind == CBPIR_GLOBAL_VTABLE &&
             static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count) {
             for (uint32_t mi = 0; mi < g.extra_len; ++mi) {
                 uint32_t mfn = view_.extra_u32[g.extra_start + mi];
-                if (mfn < view_.func_count) fn_addr_taken[mfn] = true;
+                if (mfn < view_.func_count) {
+                    fn_addr_taken[mfn] = true;
+                    fn_in_vtable[mfn] = true;
+                }
             }
         }
     }
@@ -641,6 +671,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         fn_is_defined_[i] = defined;
 
         const bool is_sl_entry = (f.flags & CBPIR_FN_SL_ENTRY) != 0u;
+        const bool was_may_suspend =
+            (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || parent_to_sl.count(i) > 0u;
+        const bool exclusive = is_exclusive_fn(f);
+        const bool expand_mut_slice =
+            !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_in_vtable[i];
+        fn_expands_mut_slice_[i] = expand_mut_slice;
         const bool compact_res = !fn_addr_taken[i] && !is_sl_entry && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
         const bool dps_sret = !fn_addr_taken[i] && !is_sl_entry && !compact_res && types_.is_dps_sret_eligible(i, err);
@@ -703,6 +739,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 }
                 if (is_mut_param || is_borrow_byref_param(i, pi)) {
                     param_tys.push_back(types_.ptr_type());
+                } else if (expand_mut_slice && is_mut_slice_type(p.type_id)) {
+                    param_tys.push_back(types_.ptr_type());
+                    param_tys.push_back(types_.word_type());
                 } else {
                     llvm::Type* pty = types_.get_type(p.type_id, err);
                     if (!pty) return false;
@@ -799,26 +838,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 }
                 arg_idx = 1u;
             }
-            const bool is_mut_fn = (link_name.find(".$mut") != std::string_view::npos);
-            bool all_scalar = true;
-            if (is_mut_fn) {
-                for (uint32_t pi = 0; pi < f.params_len; ++pi) {
-                    const auto& p = view_.fields[f.params_start + pi];
-                    uint32_t ptid = p.type_id;
-                    if ((p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u) {
-                        const auto* rt = types_.raw_type(ptid);
-                        if (rt && rt->first != CBPIR_NONE) ptid = rt->first;
-                    }
-                    if (!types_.is_integer(ptid) && !types_.is_float(ptid)) {
-                        all_scalar = false;
-                        break;
-                    }
-                }
-            }
-            const bool exclusive = !is_mut_fn || all_scalar;
+            unsigned llvm_arg = arg_idx;
             for (uint32_t pi = 0; pi < f.params_len; ++pi) {
                 const auto& p = view_.fields[f.params_start + pi];
-                unsigned llvm_arg = arg_idx + pi;
                 if (llvm_arg >= fn->arg_size()) break;
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
@@ -832,6 +854,14 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     if (pl.align > 1u) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
                     }
+                } else if (!is_borrow_mut && expand_mut_slice && is_mut_slice_type(p.type_id)) {
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
+                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
+                    if (llvm_arg + 1u < fn->arg_size()) {
+                        fn->addParamAttr(llvm_arg + 1u, llvm::Attribute::NoUndef);
+                    }
+                    llvm_arg += 2u;
+                    continue;
                 } else if (is_borrow_mut && !may_suspend && !is_sl_entry) {
                     if (exclusive) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
@@ -849,6 +879,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                     }
                 }
+                llvm_arg += 1u;
             }
             if (!may_suspend && !dps_sret && !compact_res && is_non_poison_scalar_type(f.ret_type)) {
                 llvm::Type* rty = fn->getReturnType();
@@ -1269,6 +1300,8 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
         arg_idx = 1u;
     }
 
+    const bool expand_mut_slice = expands_mut_slice_params(fn_id);
+    const bool borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
     llvm::SmallVector<llvm::Value*, 8> call_args;
     for (uint32_t pi = 0; pi < fd.params_len; ++pi) {
         const auto& p = view_.fields[fd.params_start + pi];
@@ -1276,22 +1309,23 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
         llvm::Type* orig_ty = types_.get_type(p.type_id, err);
         if (!orig_ty) return false;
 
+        llvm::Value* unpacked = nullptr;
         if (pa.is_text) {
             PirVal tv{};
             if (!emit_from_cstr(wctx, wrapper->getArg(arg_idx++), p.type_id, tv, err)) return false;
-            call_args.push_back(tv.v);
+            unpacked = tv.v;
         } else if (pa.enum_tag_ty) {
             llvm::Value* z = llvm::Constant::getNullValue(orig_ty);
             llvm::Value* tag = wrapper->getArg(arg_idx++);
             if (tag->getType() != pa.enum_tag_ty) tag = builder_.CreateIntCast(tag, pa.enum_tag_ty, false);
-            call_args.push_back(builder_.CreateInsertValue(z, tag, {0u}));
+            unpacked = builder_.CreateInsertValue(z, tag, {0u});
         } else if (pa.mode != CAbiPass::Direct) {
             llvm::Value* ptr = wrapper->getArg(arg_idx++);
-            call_args.push_back(builder_.CreateAlignedLoad(orig_ty, ptr, llvm::Align(pa.layout.align)));
+            unpacked = builder_.CreateAlignedLoad(orig_ty, ptr, llvm::Align(pa.layout.align));
         } else if (pa.pieces.empty()) {
-            call_args.push_back(llvm::Constant::getNullValue(orig_ty->isVoidTy() ? i8_ty : orig_ty));
+            unpacked = llvm::Constant::getNullValue(orig_ty->isVoidTy() ? i8_ty : orig_ty);
         } else if (pa.pieces.size() == 1u && pa.pieces[0].llvm_ty == orig_ty) {
-            call_args.push_back(wrapper->getArg(arg_idx++));
+            unpacked = wrapper->getArg(arg_idx++);
         } else {
             uint64_t buf_sz = pa.layout.size;
             for (const auto& pc : pa.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
@@ -1303,7 +1337,14 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
                                          : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc.offset));
                 builder_.CreateAlignedStore(wrapper->getArg(arg_idx++), paddr, llvm::Align(1));
             }
-            call_args.push_back(builder_.CreateAlignedLoad(orig_ty, slot, llvm::Align(pa.layout.align)));
+            unpacked = builder_.CreateAlignedLoad(orig_ty, slot, llvm::Align(pa.layout.align));
+        }
+        const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
+        if (!is_mut_param && expand_mut_slice && is_mut_slice_type(p.type_id)) {
+            call_args.push_back(builder_.CreateExtractValue(unpacked, {0u}));
+            call_args.push_back(builder_.CreateExtractValue(unpacked, {1u}));
+        } else {
+            call_args.push_back(unpacked);
         }
     }
 
@@ -1685,32 +1726,51 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     dwarf_.set_location(builder_, fctx.sp, fctx.fn_file_id, fn_line, 1u, fctx.fn_file_id);
 
     // Bind parameters
-    unsigned arg_offset = 0u;
+    unsigned llvm_arg = 0u;
     if (fctx.is_dps_sret) {
         fctx.dps_out_ptr = fn->getArg(0);
         fctx.dps_out_ptr->setName("__dps.out");
-        arg_offset = 1u;
+        llvm_arg = 1u;
     }
     const bool borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
+    const bool expand_mut_slice = expands_mut_slice_params(fn_id);
     fctx.param_vals.reserve(fd.params_len);
     fctx.param_types.reserve(fd.params_len);
     for (uint32_t pi = 0; pi < fd.params_len; ++pi) {
         const auto& p = view_.fields[fd.params_start + pi];
-        llvm::Argument* arg = fn->getArg(arg_offset + pi);
+        const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
+        const bool is_byref_param = is_borrow_byref_param(fn_id, pi);
         std::string_view pname = view_.sym_str(p.name_sym);
-        if (!pname.empty()) {
-            arg->setName(std::string(pname) + "." + std::to_string(pi));
+        llvm::Value* param_val = nullptr;
+        if (!is_mut_param && !is_byref_param && expand_mut_slice && is_mut_slice_type(p.type_id)) {
+            llvm::Argument* ptr_arg = fn->getArg(llvm_arg++);
+            llvm::Argument* len_arg = fn->getArg(llvm_arg++);
+            if (!pname.empty()) {
+                ptr_arg->setName(std::string(pname) + "." + std::to_string(pi) + ".ptr");
+                len_arg->setName(std::string(pname) + "." + std::to_string(pi) + ".len");
+            }
+            llvm::Type* slice_ty = types_.get_type(p.type_id, err);
+            if (!slice_ty) return false;
+            llvm::Value* sl = llvm::PoisonValue::get(slice_ty);
+            sl = builder_.CreateInsertValue(sl, ptr_arg, {0u});
+            sl = builder_.CreateInsertValue(sl, len_arg, {1u});
+            param_val = sl;
+        } else {
+            llvm::Argument* arg = fn->getArg(llvm_arg++);
+            if (!pname.empty()) {
+                arg->setName(std::string(pname) + "." + std::to_string(pi));
+            }
+            param_val = arg;
         }
-        fctx.param_vals.push_back(arg);
+        fctx.param_vals.push_back(param_val);
         fctx.param_types.push_back(p.type_id);
         if (!fctx.is_raw_ssa && p.name_sym != CBPIR_NONE) {
-            const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-            if (is_mut_param || is_borrow_byref_param(fn_id, pi)) {
+            if (is_mut_param || is_byref_param) {
                 PirTypeLayout pl{};
                 if (!types_.get_layout(p.type_id, pl, err)) return false;
-                fctx.locals.push_back({p.name_sym, p.type_id, arg, std::max<uint64_t>(1u, pl.align)});
+                fctx.locals.push_back({p.name_sym, p.type_id, param_val, std::max<uint64_t>(1u, pl.align)});
             } else {
-                if (!bind_local(fctx, p.name_sym, p.type_id, {arg, p.type_id, 0}, err)) return false;
+                if (!bind_local(fctx, p.name_sym, p.type_id, {param_val, p.type_id, 0}, err)) return false;
             }
         }
     }

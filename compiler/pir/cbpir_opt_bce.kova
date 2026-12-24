@@ -1,0 +1,2695 @@
+//! Loop induction & dominating-guard bounds-check elimination for CBPIR.
+package stage1.pir.cbpir_opt_bce
+
+import stage1.pir.cbpir_format.{
+    CbpirBlock, CbpirInst, CbpirInternPool, CbpirPod,
+    CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
+    CBPIR_FIELDF_BORROW_MUT_SELF, CBPIR_FIELDF_SCOPED_MUT,
+    CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW,
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_RUNTIME,
+    CBPIR_GLOBAL_TLS,
+    CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
+    CBPIR_INTOP_CTZ, CBPIR_INTOP_WRAPPING_ADD,
+    CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA,
+    CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SET,
+    CBPIR_OP_ARRAY_SUB, CBPIR_OP_ARRAY_WITH, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
+    CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_STORE,
+    CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BITCAST,
+    CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
+    CBPIR_OP_CHANNEL_OP, CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE,
+    CBPIR_OP_COPY, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DIV, CBPIR_OP_DYN_CALL,
+    CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT,
+    CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT,
+    CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP,
+    CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR,
+    CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MEM_OP,
+    CBPIR_OP_MUL, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOT,
+    CBPIR_OP_ORELSE, CBPIR_OP_PHI, CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
+    CBPIR_OP_SIMD, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT,
+    CBPIR_OP_SLICE_SUB, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STR_CONCAT,
+    CBPIR_OP_STRING_SUB, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_TYPED_ALLOC,
+    CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_OP_WIDEN,
+    CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP,
+    CBPIR_TY_ARRAY, CBPIR_TY_I64, CBPIR_TY_ISIZE, CBPIR_TY_REF, CBPIR_TY_U8, CBPIR_TY_U16,
+    CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_USIZE,
+    CBPIR_UPD_ADD,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{starts_with}
+
+const OB_TERM_NONE: u8 = 0
+const OB_TERM_SYM: u8 = 1
+const OB_TERM_SLICE_LEN: u8 = 2
+const OB_TERM_CONST: u8 = 3
+
+const OB_MAX_OFFSET: i64 = 1048576
+const OB_MAX_DELTA: i64 = 1000000000
+const OB_MAX_FACTS: i64 = 256
+const OB_I64_MAX_U64: u64 = 9223372036854775807
+
+struct ObTerm {
+    kind: u8,
+    id: u32,
+    cval: i64,
+}
+
+struct ObAff {
+    term: ObTerm,
+    offset: i64,
+    tid: u32,
+    valid: bool,
+}
+
+struct ObFact {
+    lhs: ObTerm,
+    rhs: ObTerm,
+    delta: i64, // mathematically: lhs + delta <= rhs (delta >= 0)
+    active: bool,
+}
+
+struct ObEnv {
+    facts: DomainVec[ObFact],
+    undo_deact: DomainVec[i64],
+    escaped: DomainMap[u32, bool],
+    marked_insts: DomainMap[i64, bool],
+}
+
+struct ObEnvMark {
+    facts_len: i64,
+    undo_len: i64,
+}
+
+struct ObEffects {
+    has_impure: bool,
+    mutated: DomainMap[u32, bool],
+}
+
+struct ObForInfo {
+    start_id: u32,
+    end_id: u32,
+    inclusive: bool,
+    iv_sym: u32,
+    iv_tid: u32,
+    body_blk: u32,
+}
+
+struct ObWhileIv {
+    valid: bool,
+    iv_sym: u32,
+    iv_tid: u32,
+    strict_upper: bool,
+}
+
+struct ObIvUpdateScan {
+    step1_count: i64,
+    bad_writes: i64,
+    first_stmt_idx: i64,
+    first_update_gi: i64,
+    first_is_add_op: bool,
+}
+
+fn ob_i64(v: u32) -> i64 { return builtin.to[i64](v) }
+
+fn ob_term_none() -> ObTerm { return ObTerm { kind: OB_TERM_NONE, id: CBPIR_NONE, cval: 0 } }
+fn ob_term_sym(sym: u32) -> ObTerm { return ObTerm { kind: OB_TERM_SYM, id: sym, cval: 0 } }
+fn ob_term_len(sym: u32) -> ObTerm { return ObTerm { kind: OB_TERM_SLICE_LEN, id: sym, cval: 0 } }
+fn ob_term_const(v: i64) -> ObTerm { return ObTerm { kind: OB_TERM_CONST, id: CBPIR_NONE, cval: v } }
+
+fn ob_term_eq(a: ObTerm, b: ObTerm) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == OB_TERM_CONST { return a.cval == b.cval }
+    return a.id == b.id
+}
+
+fn ob_term_mentions_sym(t: ObTerm, sym: u32) -> bool {
+    return (t.kind == OB_TERM_SYM || t.kind == OB_TERM_SLICE_LEN) && t.id == sym
+}
+
+fn ob_add_clamped(a: i64, b: i64) -> i64 {
+    if a >= OB_MAX_DELTA || b >= OB_MAX_DELTA { return OB_MAX_DELTA }
+    let s = a + b
+    return if s > OB_MAX_DELTA { OB_MAX_DELTA } else { s }
+}
+
+fn ob_inst_index(pool: CbpirInternPool, pod: CbpirPod) -> (DomainMap[u32, i64], bool) {
+    let index = DomainMap[u32, i64].with_capacity(ob_i64(pod.insts_len) + 4)
+    let start = ob_i64(pod.insts_start)
+    let end = start + ob_i64(pod.insts_len)
+    let mut has_ssa_ctrl = false
+    let mut i = start
+    while i < end {
+        let ins = pool.insts.index_get(i)
+        if ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP || ins.opcode == CBPIR_OP_SWITCH {
+            has_ssa_ctrl = true
+        }
+        if ins.result_id != CBPIR_NONE {
+            if index.contains(ins.result_id) {
+                let _ = index.insert(ins.result_id, -1)
+            } else {
+                let _ = index.insert(ins.result_id, i)
+            }
+        }
+        i += 1
+    }
+    return (index, has_ssa_ctrl)
+}
+
+fn ob_inst_at(pod: CbpirPod, index: DomainMap[u32, i64], result_id: u32) -> i64 {
+    if result_id == CBPIR_NONE { return -1 }
+    if let Some(found) = index.get(result_id) { return found }
+    if ob_i64(result_id) < ob_i64(pod.insts_len) {
+        return ob_i64(pod.insts_start) + ob_i64(result_id)
+    }
+    return -1
+}
+
+fn ob_extra(pool: CbpirInternPool, start: u32, pos: i64) -> u32 {
+    let at = ob_i64(start) + pos
+    if at < 0 || at >= pool.extra_u32.len() { return CBPIR_NONE }
+    return pool.extra_u32.index_get(at)
+}
+
+fn ob_block_at(pool: CbpirInternPool, pod: CbpirPod, block_id: u32) -> Option[CbpirBlock] {
+    if block_id == CBPIR_NONE || ob_i64(block_id) >= ob_i64(pod.blocks_len) { return None }
+    return Some(pool.blocks.index_get(ob_i64(pod.blocks_start) + ob_i64(block_id)))
+}
+
+fn ob_block_len(body: CbpirBlock) -> i64 {
+    return ob_i64(body.insts_len) + if body.tail_inst == CBPIR_NONE { 0 } else { 1 }
+}
+
+fn ob_block_inst_local(pool: CbpirInternPool, body: CbpirBlock, i: i64) -> u32 {
+    let blen = ob_i64(body.insts_len)
+    if i < 0 { return CBPIR_NONE }
+    if i < blen { return ob_extra(pool, body.insts_start, i) }
+    if i == blen { return body.tail_inst }
+    return CBPIR_NONE
+}
+
+fn ob_tagged_stride(tag: u32) -> i64 {
+    return if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+}
+
+fn ob_update_target_pos(pool: CbpirInternPool, ins: CbpirInst) -> i64 {
+    let elen = ob_i64(ins.op1)
+    if elen < 6 || ob_extra(pool, ins.op0, 0) != CBPIR_XTAG_SYM { return 0 }
+    let mut pos: i64 = 0
+    let mut count: i64 = 0
+    while pos < elen && count < 3 {
+        let tag = ob_extra(pool, ins.op0, pos)
+        let stride = ob_tagged_stride(tag)
+        if pos + stride > elen { break }
+        count += 1
+        pos += stride
+    }
+    return if count >= 3 { 2 } else { 0 }
+}
+
+fn ob_type_kind(pool: CbpirInternPool, tid: u32) -> u8 {
+    if tid == CBPIR_NONE || ob_i64(tid) >= pool.types.len() { return 0 }
+    return pool.types.index_get(ob_i64(tid)).kind
+}
+
+fn ob_is_unsigned_word(pool: CbpirInternPool, tid: u32) -> bool {
+    let k = ob_type_kind(pool, tid)
+    return k == CBPIR_TY_U64 || k == CBPIR_TY_USIZE
+}
+
+fn ob_is_signed_word(pool: CbpirInternPool, tid: u32) -> bool {
+    let k = ob_type_kind(pool, tid)
+    return k == CBPIR_TY_I64 || k == CBPIR_TY_ISIZE
+}
+
+fn ob_is_word_int(pool: CbpirInternPool, tid: u32) -> bool {
+    return ob_is_signed_word(pool, tid) || ob_is_unsigned_word(pool, tid)
+}
+
+fn ob_is_small_unsigned(pool: CbpirInternPool, tid: u32) -> bool {
+    let k = ob_type_kind(pool, tid)
+    return k == CBPIR_TY_U8 || k == CBPIR_TY_U16 || k == CBPIR_TY_U32
+}
+
+fn ob_is_any_unsigned(pool: CbpirInternPool, tid: u32) -> bool {
+    return ob_is_unsigned_word(pool, tid) || ob_is_small_unsigned(pool, tid)
+}
+
+fn ob_array_len(pool: CbpirInternPool, tid: u32) -> i64 {
+    if tid == CBPIR_NONE || ob_i64(tid) >= pool.types.len() { return -1 }
+    let mut ty = pool.types.index_get(ob_i64(tid))
+    if ty.kind == CBPIR_TY_REF && ty.first != CBPIR_NONE && ob_i64(ty.first) < pool.types.len() {
+        ty = pool.types.index_get(ob_i64(ty.first))
+    }
+    if ty.kind != CBPIR_TY_ARRAY || ty.second == CBPIR_NONE || ob_i64(ty.second) >= pool.consts.len() {
+        return -1
+    }
+    let c = pool.consts.index_get(ob_i64(ty.second))
+    if c.bits_or_off > OB_I64_MAX_U64 { return -1 }
+    return builtin.to[i64](c.bits_or_off)
+}
+
+fn ob_const_nonneg(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> Option[i64] {
+    let ii = ob_inst_at(pod, index, value_id)
+    if ii < 0 { return None }
+    let ins = pool.insts.index_get(ii)
+    if ins.opcode == CBPIR_OP_COPY || ins.opcode == CBPIR_OP_BRANCH_HINT {
+        return ob_const_nonneg(pool, pod, index, ins.op0)
+    }
+    if ins.opcode != CBPIR_OP_CONST || ins.op0 == CBPIR_NONE || ob_i64(ins.op0) >= pool.consts.len() {
+        return None
+    }
+    let c = pool.consts.index_get(ob_i64(ins.op0))
+    if c.type_id == CBPIR_NONE || c.len_or_hi != CBPIR_CONST_INT || c.len_or_hi == CBPIR_CONST_UNDEF {
+        return None
+    }
+    if c.bits_or_off > OB_I64_MAX_U64 { return None }
+    return Some(builtin.to[i64](c.bits_or_off))
+}
+
+fn ob_unwrap_val(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> u32 {
+    let mut cur = value_id
+    let mut depth: i64 = 0
+    while cur != CBPIR_NONE && depth < 16 {
+        let ii = ob_inst_at(pod, index, cur)
+        if ii < 0 { break }
+        let ins = pool.insts.index_get(ii)
+        if ins.opcode == CBPIR_OP_COPY || ins.opcode == CBPIR_OP_BRANCH_HINT {
+            cur = ins.op0
+            depth += 1
+            continue
+        }
+        if ins.opcode == CBPIR_OP_CAST || ins.opcode == CBPIR_OP_WIDEN {
+            let si = ob_inst_at(pod, index, ins.op0)
+            if si < 0 { break }
+            let src = pool.insts.index_get(si)
+            let dst_tid = ins.type_id
+            let src_tid = src.type_id
+            let dst_k = ob_type_kind(pool, dst_tid)
+            let src_k = ob_type_kind(pool, src_tid)
+            // Only unwrap identical kinds or strictly widening casts valid on both 64-bit and wasm32.
+            let same_kind = src_k != 0 && src_k == dst_k
+            let widen_word = (src_k == CBPIR_TY_ISIZE && dst_k == CBPIR_TY_I64) ||
+                             (src_k == CBPIR_TY_USIZE && dst_k == CBPIR_TY_U64)
+            let widen_small_u = ((src_k == CBPIR_TY_U8 || src_k == CBPIR_TY_U16) && ob_is_word_int(pool, dst_tid)) ||
+                                (src_k == CBPIR_TY_U32 && (dst_k == CBPIR_TY_I64 || dst_k == CBPIR_TY_U64 || dst_k == CBPIR_TY_USIZE))
+            let nonneg_to_u = ((src_k == CBPIR_TY_I64 && dst_k == CBPIR_TY_U64) ||
+                               (src_k == CBPIR_TY_ISIZE && (dst_k == CBPIR_TY_USIZE || dst_k == CBPIR_TY_U64))) &&
+                              (src.opcode == CBPIR_OP_SLICE_LEN || ob_const_nonneg(pool, pod, index, ins.op0) != None)
+            if same_kind || widen_word || widen_small_u || nonneg_to_u {
+                cur = ins.op0
+                depth += 1
+                continue
+            }
+        }
+        break
+    }
+    return cur
+}
+
+fn ob_var_sym(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> u32 {
+    let mut cur = value_id
+    let mut depth: i64 = 0
+    while cur != CBPIR_NONE && depth < 16 {
+        let ii = ob_inst_at(pod, index, cur)
+        if ii < 0 { return CBPIR_NONE }
+        let ins = pool.insts.index_get(ii)
+        if ins.opcode == CBPIR_OP_VAR { return ins.op0 }
+        if ins.opcode == CBPIR_OP_COPY || ins.opcode == CBPIR_OP_BRANCH_HINT {
+            cur = ins.op0
+            depth += 1
+            continue
+        }
+        return CBPIR_NONE
+    }
+    return CBPIR_NONE
+}
+
+fn ob_root_local_sym(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> u32 {
+    let mut cur = value_id
+    let mut depth: i64 = 0
+    while cur != CBPIR_NONE && depth < 16 {
+        let ii = ob_inst_at(pod, index, cur)
+        if ii < 0 { return CBPIR_NONE }
+        let ins = pool.insts.index_get(ii)
+        if ins.opcode == CBPIR_OP_VAR { return ins.op0 }
+        if ins.opcode == CBPIR_OP_COPY || ins.opcode == CBPIR_OP_FIELD {
+            cur = ins.op0
+            depth += 1
+            continue
+        }
+        return CBPIR_NONE
+    }
+    return CBPIR_NONE
+}
+
+fn ob_is_element_place(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> bool {
+    let mut cur = value_id
+    let mut depth: i64 = 0
+    while cur != CBPIR_NONE && depth < 16 {
+        let ii = ob_inst_at(pod, index, cur)
+        if ii < 0 { return false }
+        let ins = pool.insts.index_get(ii)
+        if ins.opcode == CBPIR_OP_SLICE_INDEX || ins.opcode == CBPIR_OP_ARRAY_GET { return true }
+        if ins.opcode == CBPIR_OP_FIELD || ins.opcode == CBPIR_OP_COPY {
+            cur = ins.op0
+            depth += 1
+            continue
+        }
+        return false
+    }
+    return false
+}
+
+fn ob_affine_depth(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                   value_id: u32, allow_wrapping: bool, depth: i64) -> ObAff {
+    let bad = ObAff { term: ob_term_none(), offset: 0, tid: CBPIR_NONE, valid: false }
+    if value_id == CBPIR_NONE || depth > 12 { return bad }
+    let u = ob_unwrap_val(pool, pod, index, value_id)
+    let ii = ob_inst_at(pod, index, u)
+    if ii < 0 { return bad }
+    let ins = pool.insts.index_get(ii)
+    let tid = ins.type_id
+    if ins.opcode == CBPIR_OP_CONST {
+        let Some(c) = ob_const_nonneg(pool, pod, index, u) else { return bad }
+        return ObAff { term: ob_term_const(c), offset: 0, tid: tid, valid: true }
+    }
+    if ins.opcode == CBPIR_OP_VAR {
+        return ObAff { term: ob_term_sym(ins.op0), offset: 0, tid: tid, valid: true }
+    }
+    if ins.opcode == CBPIR_OP_SLICE_LEN {
+        if ins.op1 < 2 || ob_extra(pool, ins.op0, 0) != CBPIR_XTAG_VALUE { return bad }
+        let base_id = ob_extra(pool, ins.op0, 1)
+        let bi = ob_inst_at(pod, index, base_id)
+        if bi >= 0 {
+            let alen = ob_array_len(pool, pool.insts.index_get(bi).type_id)
+            if alen >= 0 { return ObAff { term: ob_term_const(alen), offset: 0, tid: tid, valid: true } }
+        }
+        let bsym = ob_var_sym(pool, pod, index, base_id)
+        if bsym == CBPIR_NONE { return bad }
+        return ObAff { term: ob_term_len(bsym), offset: 0, tid: tid, valid: true }
+    }
+    if (ins.opcode == CBPIR_OP_ADD && (ins.flags & CBPIR_IF_FP) == 0) ||
+       (allow_wrapping && ins.opcode == CBPIR_OP_INTOP && ins.op2 == CBPIR_INTOP_WRAPPING_ADD) {
+        if let Some(rc) = ob_const_nonneg(pool, pod, index, ins.op1) {
+            if rc <= OB_MAX_OFFSET {
+                let sub = ob_affine_depth(pool, pod, index, ins.op0, allow_wrapping, depth + 1)
+                if sub.valid && sub.term.kind != OB_TERM_CONST &&
+                   sub.offset + rc >= -OB_MAX_OFFSET && sub.offset + rc <= OB_MAX_OFFSET {
+                    return ObAff { term: sub.term, offset: sub.offset + rc, tid: tid, valid: true }
+                }
+            }
+        }
+        if let Some(lc) = ob_const_nonneg(pool, pod, index, ins.op0) {
+            if lc <= OB_MAX_OFFSET {
+                let sub = ob_affine_depth(pool, pod, index, ins.op1, allow_wrapping, depth + 1)
+                if sub.valid && sub.term.kind != OB_TERM_CONST &&
+                   sub.offset + lc >= -OB_MAX_OFFSET && sub.offset + lc <= OB_MAX_OFFSET {
+                    return ObAff { term: sub.term, offset: sub.offset + lc, tid: tid, valid: true }
+                }
+            }
+        }
+        return bad
+    }
+    if ins.opcode == CBPIR_OP_SUB && (ins.flags & CBPIR_IF_FP) == 0 {
+        if let Some(rc) = ob_const_nonneg(pool, pod, index, ins.op1) {
+            if rc <= OB_MAX_OFFSET {
+                let sub = ob_affine_depth(pool, pod, index, ins.op0, allow_wrapping, depth + 1)
+                if sub.valid && sub.term.kind != OB_TERM_CONST &&
+                   sub.offset - rc >= -OB_MAX_OFFSET && sub.offset - rc <= OB_MAX_OFFSET {
+                    return ObAff { term: sub.term, offset: sub.offset - rc, tid: tid, valid: true }
+                }
+            }
+        }
+        return bad
+    }
+    return bad
+}
+
+fn ob_affine(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], value_id: u32) -> ObAff {
+    return ob_affine_depth(pool, pod, index, value_id, false, 0)
+}
+
+fn ob_env_save(env: ObEnv) -> ObEnvMark {
+    return ObEnvMark { facts_len: env.facts.len(), undo_len: env.undo_deact.len() }
+}
+
+fn ob_env_restore(env: ObEnv, mark: ObEnvMark) {
+    while env.facts.len() > mark.facts_len {
+        let _ = env.facts.pop()
+    }
+    while env.undo_deact.len() > mark.undo_len {
+        let Some(idx) = env.undo_deact.pop() else { break }
+        if idx >= 0 && idx < env.facts.len() {
+            let mut f = env.facts.index_get(idx)
+            f.active = true
+            let _ = env.facts.set(idx, f)
+        }
+    }
+}
+
+fn ob_env_invalidate_sym(env: ObEnv, sym: u32) {
+    if sym == CBPIR_NONE { return }
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let mut f = env.facts.index_get(i)
+        if f.active && (ob_term_mentions_sym(f.lhs, sym) || ob_term_mentions_sym(f.rhs, sym)) {
+            f.active = false
+            let _ = env.facts.set(i, f)
+            env.undo_deact.push(i)
+        }
+        i += 1
+    }
+}
+
+fn ob_env_invalidate_rhs_sym(env: ObEnv, sym: u32) {
+    if sym == CBPIR_NONE { return }
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let mut f = env.facts.index_get(i)
+        if f.active && ob_term_mentions_sym(f.rhs, sym) {
+            f.active = false
+            let _ = env.facts.set(i, f)
+            env.undo_deact.push(i)
+        }
+        i += 1
+    }
+}
+
+fn ob_env_invalidate_all(env: ObEnv) {
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let mut f = env.facts.index_get(i)
+        if f.active {
+            f.active = false
+            let _ = env.facts.set(i, f)
+            env.undo_deact.push(i)
+        }
+        i += 1
+    }
+}
+
+fn ob_env_invalidate_map(env: ObEnv, syms: DomainMap[u32, bool]) {
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let mut f = env.facts.index_get(i)
+        if f.active {
+            let hit_l = (f.lhs.kind == OB_TERM_SYM || f.lhs.kind == OB_TERM_SLICE_LEN) && syms.contains(f.lhs.id)
+            let hit_r = (f.rhs.kind == OB_TERM_SYM || f.rhs.kind == OB_TERM_SLICE_LEN) && syms.contains(f.rhs.id)
+            if hit_l || hit_r {
+                f.active = false
+                let _ = env.facts.set(i, f)
+                env.undo_deact.push(i)
+            }
+        }
+        i += 1
+    }
+}
+
+fn ob_term_is_escaped(env: ObEnv, t: ObTerm) -> bool {
+    return (t.kind == OB_TERM_SYM || t.kind == OB_TERM_SLICE_LEN) && env.escaped.contains(t.id)
+}
+
+fn ob_env_add_fact(env: ObEnv, lhs: ObTerm, rhs: ObTerm, delta: i64) {
+    if lhs.kind == OB_TERM_NONE || rhs.kind == OB_TERM_NONE || delta < 0 { return }
+    if ob_term_is_escaped(env, lhs) || ob_term_is_escaped(env, rhs) { return }
+    if ob_term_eq(lhs, rhs) { return }
+    let d = if delta > OB_MAX_DELTA { OB_MAX_DELTA } else { delta }
+    let n = env.facts.len()
+    let mut active_cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let f = env.facts.index_get(i)
+        if f.active {
+            active_cnt += 1
+            if ob_term_eq(f.lhs, lhs) && ob_term_eq(f.rhs, rhs) && f.delta >= d { return }
+        }
+        i += 1
+    }
+    if active_cnt >= OB_MAX_FACTS { return }
+    env.facts.push(ObFact { lhs: lhs, rhs: rhs, delta: d, active: true })
+}
+
+fn ob_prove_slack_depth(env: ObEnv, cur: ObTerm, target: ObTerm, depth: i64) -> i64 {
+    if cur.kind == OB_TERM_NONE || target.kind == OB_TERM_NONE { return -1 }
+    if ob_term_eq(cur, target) { return 0 }
+    if cur.kind == OB_TERM_CONST && target.kind == OB_TERM_CONST {
+        if cur.cval >= 0 && cur.cval <= target.cval {
+            return target.cval - cur.cval
+        }
+        return -1
+    }
+    if cur.kind == OB_TERM_CONST && cur.cval == 0 && target.kind == OB_TERM_SLICE_LEN {
+        return 0
+    }
+    if depth >= 4 { return -1 }
+    let mut best: i64 = -1
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let f = env.facts.index_get(i)
+        if f.active {
+            if ob_term_eq(f.lhs, cur) {
+                let sub = ob_prove_slack_depth(env, f.rhs, target, depth + 1)
+                if sub >= 0 {
+                    let tot = ob_add_clamped(f.delta, sub)
+                    if tot > best { best = tot }
+                }
+            } else if cur.kind == OB_TERM_CONST && cur.cval >= 0 &&
+                      f.lhs.kind == OB_TERM_CONST && f.lhs.cval > cur.cval {
+                let sub = ob_prove_slack_depth(env, f.rhs, target, depth + 1)
+                if sub >= 0 {
+                    let gap = f.lhs.cval - cur.cval
+                    let tot = ob_add_clamped(ob_add_clamped(gap, f.delta), sub)
+                    if tot > best { best = tot }
+                }
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+fn ob_prove_slack(env: ObEnv, lhs: ObTerm, rhs: ObTerm) -> i64 {
+    return ob_prove_slack_depth(env, lhs, rhs, 0)
+}
+
+fn ob_term_is_nonneg(env: ObEnv, pool: CbpirInternPool, term: ObTerm, tid: u32) -> bool {
+    if term.kind == OB_TERM_CONST { return term.cval >= 0 }
+    if term.kind == OB_TERM_SLICE_LEN { return true }
+    if term.kind == OB_TERM_SYM {
+        if ob_is_any_unsigned(pool, tid) { return true }
+        return ob_prove_slack(env, ob_term_const(0), term) >= 0
+    }
+    return false
+}
+
+fn ob_is_trap_name(name: String) -> bool {
+    return starts_with(name, "keel_trap") || starts_with(name, "keel_panic") ||
+           starts_with(name, "kova_trap") || name == "keel_abort" ||
+           starts_with(name, "std.todo") || starts_with(name, "std.unreachable")
+}
+
+fn ob_is_assume_name(name: String) -> bool {
+    return name == "builtin.assume" || name == "std.hint.assume" ||
+           name == "llvm.assume" || name == "keel_assume" || name == "kova_assume"
+}
+
+fn ob_is_assume_call(pool: CbpirInternPool, ins: CbpirInst) -> bool {
+    if ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED { return false }
+    if ins.op1 < 1 { return false }
+    if ins.opcode == CBPIR_OP_CALL && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        return ob_is_assume_name(pool.sym_str(ins.op2))
+    }
+    if ins.op2 != CBPIR_NONE && ob_i64(ins.op2) < pool.funcs.len() {
+        let fd = pool.funcs.index_get(ob_i64(ins.op2))
+        if fd.pod_index != CBPIR_NONE { return false }
+        if (fd.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_EXTERN)) == 0 { return false }
+        return ob_is_assume_name(pool.sym_str(fd.name_sym)) ||
+               ob_is_assume_name(pool.sym_str(fd.link_sym))
+    }
+    return false
+}
+
+fn ob_is_std_min_name(name: String, link: String) -> bool {
+    if name == "std.math.min" || name == "core.cmp.min" ||
+       name == "std.math.min_i64" || name == "std.math.min_u64" ||
+       name == "std.math.min_usize" || name == "std.math.min_isize" {
+        return true
+    }
+    if link == "std.math.min" || link == "std.math.min_i64" || link == "std.math.min_u64" ||
+       link == "std.math.min_usize" || link == "std.math.min_isize" ||
+       link == "std_math_min" || link == "std_math_min_i64" || link == "std_math_min_u64" ||
+       link == "std_math_min_usize" || link == "std_math_min_isize" ||
+       link == "keel_fn_std_math_min" || link == "keel_fn_std_math_min_i64" ||
+       link == "keel_fn_std_math_min_u64" || link == "keel_fn_std_math_min_usize" ||
+       link == "keel_fn_std_math_min_isize" {
+        return true
+    }
+    return false
+}
+
+fn ob_block_tail_val(pool: CbpirInternPool, pod: CbpirPod, blk_id: u32) -> u32 {
+    let Some(blk) = ob_block_at(pool, pod, blk_id) else { return CBPIR_NONE }
+    if blk.insts_len != 0 { return CBPIR_NONE }
+    return blk.tail_inst
+}
+
+fn ob_block_single_return_val(pool: CbpirInternPool, pod: CbpirPod, blk_id: u32) -> u32 {
+    let Some(blk) = ob_block_at(pool, pod, blk_id) else { return CBPIR_NONE }
+    if blk.insts_len == 0 && blk.tail_inst != CBPIR_NONE { return blk.tail_inst }
+    if blk.insts_len == 1 && blk.tail_inst == CBPIR_NONE {
+        let lid = ob_extra(pool, blk.insts_start, 0)
+        if lid != CBPIR_NONE && ob_i64(lid) < ob_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(ob_i64(pod.insts_start) + ob_i64(lid))
+            if ins.opcode == CBPIR_OP_RETURN { return ins.op0 }
+        }
+    }
+    return CBPIR_NONE
+}
+
+fn ob_same_val_or_var(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64], a: u32, b: u32) -> bool {
+    if a == CBPIR_NONE || b == CBPIR_NONE { return false }
+    let ua = ob_unwrap_val(pool, pod, index, a)
+    let ub = ob_unwrap_val(pool, pod, index, b)
+    if ua == ub { return true }
+    let aa = ob_affine(pool, pod, index, ua)
+    let ab = ob_affine(pool, pod, index, ub)
+    return aa.valid && ab.valid && aa.offset == ab.offset && ob_term_eq(aa.term, ab.term)
+}
+
+fn ob_verify_min_cond_pair(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                           cond_id: u32, then_v: u32, else_v: u32) -> bool {
+    if cond_id == CBPIR_NONE || then_v == CBPIR_NONE || else_v == CBPIR_NONE { return false }
+    let cu = ob_unwrap_val(pool, pod, index, cond_id)
+    let ci = ob_inst_at(pod, index, cu)
+    if ci < 0 { return false }
+    let cmp = pool.insts.index_get(ci)
+    if (cmp.flags & CBPIR_IF_FP) != 0 { return false }
+    if cmp.opcode == CBPIR_OP_LT || cmp.opcode == CBPIR_OP_LE {
+        return ob_same_val_or_var(pool, pod, index, cmp.op0, then_v) &&
+               ob_same_val_or_var(pool, pod, index, cmp.op1, else_v)
+    }
+    if cmp.opcode == CBPIR_OP_GT || cmp.opcode == CBPIR_OP_GE {
+        return ob_same_val_or_var(pool, pod, index, cmp.op0, else_v) &&
+               ob_same_val_or_var(pool, pod, index, cmp.op1, then_v)
+    }
+    return false
+}
+
+fn ob_local_pod_is_min(pool: CbpirInternPool, fn_id: u32) -> bool {
+    if fn_id == CBPIR_NONE || ob_i64(fn_id) >= pool.funcs.len() { return false }
+    let fd = pool.funcs.index_get(ob_i64(fn_id))
+    if fd.params_len != 2 || fd.pod_index == CBPIR_NONE || ob_i64(fd.pod_index) >= pool.pods.len() {
+        return false
+    }
+    if (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 { return false }
+    if ob_i64(fd.params_start) + 1 >= pool.fields.len() { return false }
+    let pf0 = pool.fields.index_get(ob_i64(fd.params_start))
+    let pf1 = pool.fields.index_get(ob_i64(fd.params_start) + 1)
+    if (pf0.flags & (CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0 ||
+       (pf1.flags & (CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0 {
+        return false
+    }
+    if !ob_is_word_int(pool, pf0.type_id) ||
+       ob_type_kind(pool, pf0.type_id) != ob_type_kind(pool, pf1.type_id) ||
+       ob_type_kind(pool, pf0.type_id) != ob_type_kind(pool, fd.ret_type) {
+        return false
+    }
+    let p0 = pf0.name_sym
+    let p1 = pf1.name_sym
+    let pod = pool.pods.index_get(ob_i64(fd.pod_index))
+    let (idx, has_ssa) = ob_inst_index(pool, pod)
+    defer idx.drop()
+    if has_ssa { return false }
+    let Some(eblk) = ob_block_at(pool, pod, pod.entry_block) else { return false }
+    let total = ob_block_len(eblk)
+    if total != 1 { return false }
+    let lid = ob_block_inst_local(pool, eblk, 0)
+    let gi = ob_inst_at(pod, idx, lid)
+    if gi < 0 { return false }
+    let mut ins = pool.insts.index_get(gi)
+    if ins.opcode == CBPIR_OP_EXPR_STMT && ins.op1 >= 2 && ob_extra(pool, ins.op0, 0) == CBPIR_XTAG_VALUE {
+        let inner_gi = ob_inst_at(pod, idx, ob_extra(pool, ins.op0, 1))
+        if inner_gi >= 0 { ins = pool.insts.index_get(inner_gi) }
+    }
+    let mut cond_id = CBPIR_NONE
+    let mut tv = CBPIR_NONE
+    let mut ev = CBPIR_NONE
+    if ins.opcode == CBPIR_OP_BRANCH {
+        cond_id = ins.op0
+        tv = ob_block_single_return_val(pool, pod, ins.op1)
+        ev = ob_block_single_return_val(pool, pod, ins.op2)
+    } else if ins.opcode == CBPIR_OP_RETURN {
+        let ri = ob_inst_at(pod, idx, ins.op0)
+        if ri >= 0 {
+            let rv = pool.insts.index_get(ri)
+            if rv.opcode == CBPIR_OP_IF_EXPR {
+                cond_id = rv.op0
+                tv = if (rv.flags & CBPIR_IF_AUX_A) != 0 { rv.op1 } else { ob_block_tail_val(pool, pod, rv.op1) }
+                ev = if (rv.flags & CBPIR_IF_SCOPED) != 0 { rv.op2 } else { ob_block_tail_val(pool, pod, rv.op2) }
+            }
+        }
+    } else if ins.opcode == CBPIR_OP_IF_EXPR {
+        cond_id = ins.op0
+        tv = if (ins.flags & CBPIR_IF_AUX_A) != 0 { ins.op1 } else { ob_block_tail_val(pool, pod, ins.op1) }
+        ev = if (ins.flags & CBPIR_IF_SCOPED) != 0 { ins.op2 } else { ob_block_tail_val(pool, pod, ins.op2) }
+    }
+    if cond_id == CBPIR_NONE || tv == CBPIR_NONE || ev == CBPIR_NONE { return false }
+    let ts = ob_var_sym(pool, pod, idx, tv)
+    let es = ob_var_sym(pool, pod, idx, ev)
+    if !((ts == p0 && es == p1) || (ts == p1 && es == p0)) { return false }
+    return ob_verify_min_cond_pair(pool, pod, idx, cond_id, tv, ev)
+}
+
+fn ob_call_is_verified_min(pool: CbpirInternPool, ins: CbpirInst) -> bool {
+    if (ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED) ||
+       ins.op1 != 2 || !ob_is_word_int(pool, ins.type_id) {
+        return false
+    }
+    if ins.opcode == CBPIR_OP_CALL && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        return ob_is_std_min_name(pool.sym_str(ins.op2), "")
+    }
+    if ins.op2 != CBPIR_NONE && ob_i64(ins.op2) < pool.funcs.len() {
+        let fd = pool.funcs.index_get(ob_i64(ins.op2))
+        if fd.params_len != 2 || (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 { return false }
+        if ob_i64(fd.params_start) + 1 < pool.fields.len() {
+            let pf0 = pool.fields.index_get(ob_i64(fd.params_start))
+            let pf1 = pool.fields.index_get(ob_i64(fd.params_start) + 1)
+            if (pf0.flags & (CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0 ||
+               (pf1.flags & (CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0 {
+                return false
+            }
+        }
+        // Always structurally verify local pods; never trust unqualified/local names blindly.
+        if fd.pod_index != CBPIR_NONE {
+            return ob_local_pod_is_min(pool, ins.op2)
+        }
+        if (fd.flags & CBPIR_FN_IMPORTED) != 0 {
+            return ob_is_std_min_name(pool.sym_str(fd.name_sym), pool.sym_str(fd.link_sym))
+        }
+    }
+    return false
+}
+
+fn ob_match_min_expr(pool: CbpirInternPool, pod: CbpirPod,
+                     index: DomainMap[u32, i64], value_id: u32) -> (bool, u32, u32) {
+    let u = ob_unwrap_val(pool, pod, index, value_id)
+    let ii = ob_inst_at(pod, index, u)
+    if ii < 0 { return (false, CBPIR_NONE, CBPIR_NONE) }
+    let ins = pool.insts.index_get(ii)
+    if ins.opcode == CBPIR_OP_IF_EXPR {
+        let tv = if (ins.flags & CBPIR_IF_AUX_A) != 0 { ins.op1 } else { ob_block_tail_val(pool, pod, ins.op1) }
+        let ev = if (ins.flags & CBPIR_IF_SCOPED) != 0 { ins.op2 } else { ob_block_tail_val(pool, pod, ins.op2) }
+        if ob_verify_min_cond_pair(pool, pod, index, ins.op0, tv, ev) {
+            return (true, tv, ev)
+        }
+        return (false, CBPIR_NONE, CBPIR_NONE)
+    }
+    if ob_call_is_verified_min(pool, ins) {
+        let a = ob_extra(pool, ins.op0, 0)
+        let b = ob_extra(pool, ins.op0, 1)
+        return (true, a, b)
+    }
+    return (false, CBPIR_NONE, CBPIR_NONE)
+}
+
+fn ob_inst_always_exits(pool: CbpirInternPool, pod: CbpirPod,
+                        index: DomainMap[u32, i64], ins: CbpirInst, depth: i64) -> bool {
+    if depth > 24 { return false }
+    if ins.opcode == CBPIR_OP_RETURN || ins.opcode == CBPIR_OP_UNREACHABLE ||
+       ins.opcode == CBPIR_OP_BREAK || ins.opcode == CBPIR_OP_CONTINUE {
+        return true
+    }
+    if ins.opcode == CBPIR_OP_BRANCH {
+        return ins.op1 != CBPIR_NONE && ins.op2 != CBPIR_NONE &&
+               ob_block_always_exits(pool, pod, index, ins.op1, depth + 1) &&
+               ob_block_always_exits(pool, pod, index, ins.op2, depth + 1)
+    }
+    if ins.opcode == CBPIR_OP_EXPR_STMT && ins.op1 >= 2 && ob_extra(pool, ins.op0, 0) == CBPIR_XTAG_VALUE {
+        let inner_gi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, 1))
+        if inner_gi >= 0 {
+            return ob_inst_always_exits(pool, pod, index, pool.insts.index_get(inner_gi), depth + 1)
+        }
+    }
+    if ins.opcode == CBPIR_OP_CALL && (ins.flags & CBPIR_IF_AUX_A) != 0 &&
+       ob_is_trap_name(pool.sym_str(ins.op2)) { return true }
+    if (ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED) &&
+       ins.op2 != CBPIR_NONE && ob_i64(ins.op2) < pool.funcs.len() {
+        let fd = pool.funcs.index_get(ob_i64(ins.op2))
+        if fd.pod_index == CBPIR_NONE &&
+           (fd.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_EXTERN)) != 0 &&
+           (ob_is_trap_name(pool.sym_str(fd.name_sym)) ||
+            ob_is_trap_name(pool.sym_str(fd.link_sym))) {
+            return true
+        }
+    }
+    return false
+}
+
+fn ob_block_always_exits(pool: CbpirInternPool, pod: CbpirPod,
+                         index: DomainMap[u32, i64], block_id: u32, depth: i64) -> bool {
+    if block_id == CBPIR_NONE || depth > 24 { return false }
+    let Some(blk) = ob_block_at(pool, pod, block_id) else { return false }
+    let total = ob_block_len(blk)
+    let mut i: i64 = 0
+    while i < total {
+        let lid = ob_block_inst_local(pool, blk, i)
+        let gi = ob_inst_at(pod, index, lid)
+        if gi < 0 { return false }
+        if ob_inst_always_exits(pool, pod, index, pool.insts.index_get(gi), depth + 1) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Effect & Mutation Scanner (walks statements, operand DAGs, and nested blocks)
+// ---------------------------------------------------------------------------
+
+fn ob_inst_is_impure_op(op: u16) -> bool {
+    return op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED ||
+           op == CBPIR_OP_MUST_TAIL_CALL || op == CBPIR_OP_DYN_CALL ||
+           op == CBPIR_OP_INVOKE || op == CBPIR_OP_SPAWN_CLOSURE ||
+           op == CBPIR_OP_CLOSURE || op == CBPIR_OP_MAKE_DYN ||
+           op == CBPIR_OP_BOX_OP || op == CBPIR_OP_CHANNEL_OP || op == CBPIR_OP_MEM_OP ||
+           op == CBPIR_OP_STORE || op == CBPIR_OP_PTR_STORE || op == CBPIR_OP_SIMD ||
+           op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW ||
+           op == CBPIR_OP_ATOMIC_CMPXCHG || op == CBPIR_OP_ATOMIC_FENCE ||
+           op == CBPIR_OP_ADDR_LOCAL || op == CBPIR_OP_ADDRESS_OF ||
+           op == CBPIR_OP_SELECT_WAIT || op == CBPIR_OP_DEFER ||
+           op == CBPIR_OP_NEW || op == CBPIR_OP_TYPED_ALLOC ||
+           op == CBPIR_OP_CATCH || op == CBPIR_OP_ARRAY_WITH ||
+           (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK)
+}
+
+fn ob_inst_uses_tagged_args(op: u16) -> bool {
+    return op == CBPIR_OP_EXPR_STMT || op == CBPIR_OP_ASSERT ||
+           op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_SLICE_LEN ||
+           op == CBPIR_OP_SLICE_SUB || op == CBPIR_OP_ARRAY_GET ||
+           op == CBPIR_OP_ARRAY_SET || op == CBPIR_OP_ARRAY_WITH ||
+           op == CBPIR_OP_ARRAY_SUB || op == CBPIR_OP_ARRAY_LIT ||
+           op == CBPIR_OP_ARRAY_REPEAT || op == CBPIR_OP_SLICE_LIT ||
+           op == CBPIR_OP_STRING_SUB || op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE ||
+           op == CBPIR_OP_WHILE || op == CBPIR_OP_FOR || op == CBPIR_OP_WITH_MEM ||
+           op == CBPIR_OP_WITH_CTX || op == CBPIR_OP_WITH_EXPR ||
+           op == CBPIR_OP_TRY || op == CBPIR_OP_ORELSE || op == CBPIR_OP_CATCH ||
+           op == CBPIR_OP_ENUM_CTOR || op == CBPIR_OP_STRUCT_SPREAD ||
+           op == CBPIR_OP_NEW || op == CBPIR_OP_TYPED_ALLOC ||
+           op == CBPIR_OP_MUST_TAIL_CALL || op == CBPIR_OP_SIMD || op == CBPIR_OP_FMT_SPEC ||
+           op == CBPIR_OP_PTR_LOAD || op == CBPIR_OP_PTR_STORE ||
+           op == CBPIR_OP_BOX_OP || op == CBPIR_OP_CHANNEL_OP ||
+           op == CBPIR_OP_SELECT_WAIT || op == CBPIR_OP_MEM_OP ||
+           op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_SPAWN_CLOSURE
+}
+
+fn ob_record_match_arm_bindings(pool: CbpirInternPool, arm: CbpirInst, mutated: DomainMap[u32, bool]) {
+    if arm.op2 == CBPIR_NONE || ob_i64(arm.op2) + 4 > pool.extra_u32.len() { return }
+    let bind_cnt = ob_i64(ob_extra(pool, arm.op2, 3))
+    let mut cur = ob_i64(arm.op2) + 4
+    let mut bi: i64 = 0
+    while bi < bind_cnt && cur + 1 < pool.extra_u32.len() {
+        let tag = pool.extra_u32.index_get(cur)
+        if tag == CBPIR_XTAG_BINDING && cur + 2 < pool.extra_u32.len() {
+            let bsym = pool.extra_u32.index_get(cur + 1)
+            if bsym != CBPIR_NONE { let _ = mutated.insert(bsym, true) }
+            cur += 3
+        } else {
+            cur += 2
+        }
+        bi += 1
+    }
+}
+
+fn ob_invalidate_match_arm_bindings(env: ObEnv, pool: CbpirInternPool, arm: CbpirInst) {
+    if arm.op2 == CBPIR_NONE || ob_i64(arm.op2) + 4 > pool.extra_u32.len() { return }
+    let bind_cnt = ob_i64(ob_extra(pool, arm.op2, 3))
+    let mut cur = ob_i64(arm.op2) + 4
+    let mut bi: i64 = 0
+    while bi < bind_cnt && cur + 1 < pool.extra_u32.len() {
+        let tag = pool.extra_u32.index_get(cur)
+        if tag == CBPIR_XTAG_BINDING && cur + 2 < pool.extra_u32.len() {
+            ob_env_invalidate_sym(env, pool.extra_u32.index_get(cur + 1))
+            cur += 3
+        } else {
+            cur += 2
+        }
+        bi += 1
+    }
+}
+
+fn ob_match_arm_binds_sym(pool: CbpirInternPool, arm: CbpirInst, sym: u32) -> bool {
+    if sym == CBPIR_NONE || arm.op2 == CBPIR_NONE || ob_i64(arm.op2) + 4 > pool.extra_u32.len() { return false }
+    let bind_cnt = ob_i64(ob_extra(pool, arm.op2, 3))
+    let mut cur = ob_i64(arm.op2) + 4
+    let mut bi: i64 = 0
+    while bi < bind_cnt && cur + 1 < pool.extra_u32.len() {
+        let tag = pool.extra_u32.index_get(cur)
+        if tag == CBPIR_XTAG_BINDING && cur + 2 < pool.extra_u32.len() {
+            if pool.extra_u32.index_get(cur + 1) == sym { return true }
+            cur += 3
+        } else {
+            cur += 2
+        }
+        bi += 1
+    }
+    return false
+}
+
+fn ob_record_call_mut_args(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                           ins: CbpirInst, mutated: DomainMap[u32, bool]) {
+    if (ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED) { return }
+    if ins.opcode == CBPIR_OP_CALL && (ins.flags & CBPIR_IF_AUX_A) != 0 { return }
+    if ins.op2 == CBPIR_NONE || ob_i64(ins.op2) >= pool.funcs.len() { return }
+    let fd = pool.funcs.index_get(ob_i64(ins.op2))
+    let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+    let mut k: i64 = 0
+    while k < ob_i64(ins.op1) {
+        let mut is_mut = k == 0 && borrowed
+        if !is_mut && k < ob_i64(fd.params_len) && ob_i64(fd.params_start) + k < pool.fields.len() {
+            let pf = pool.fields.index_get(ob_i64(fd.params_start) + k)
+            is_mut = (pf.flags & (CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0
+        }
+        if is_mut {
+            let arg_id = ob_extra(pool, ins.op0, k)
+            let rsym = ob_root_local_sym(pool, pod, index, arg_id)
+            if rsym != CBPIR_NONE { let _ = mutated.insert(rsym, true) }
+        }
+        k += 1
+    }
+}
+
+fn ob_scan_inst_effects(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                        gi: i64, mut eff: ObEffects,
+                        visited_inst: DomainMap[i64, bool],
+                        visited_blk: DomainMap[u32, bool],
+                        allow_pure_min: bool, depth: i64) -> ObEffects {
+    if gi < 0 || gi >= pool.insts.len() || depth > 96 {
+        eff.has_impure = true
+        return eff
+    }
+    if visited_inst.contains(gi) { return eff }
+    let _ = visited_inst.insert(gi, true)
+    let ins = pool.insts.index_get(gi)
+    let op = ins.opcode
+
+    if allow_pure_min && ob_call_is_verified_min(pool, ins) {
+        let ai = ob_inst_at(pod, index, ob_extra(pool, ins.op0, 0))
+        if ai >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ai, eff, visited_inst, visited_blk, true, depth + 1) }
+        let bi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, 1))
+        if bi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, bi, eff, visited_inst, visited_blk, true, depth + 1) }
+        return eff
+    }
+
+    if ob_inst_is_impure_op(op) {
+        eff.has_impure = true
+    }
+
+    if op == CBPIR_OP_LET {
+        if ins.op0 != CBPIR_NONE { let _ = eff.mutated.insert(ins.op0, true) }
+        let vi = ob_inst_at(pod, index, ins.op1)
+        if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        return eff
+    }
+
+    if op == CBPIR_OP_STORE {
+        // STORE(ptr, val) writes through pointer `ptr` (impure memory store).
+        eff.has_impure = true
+        let a_i = ob_inst_at(pod, index, ins.op0)
+        if a_i >= 0 { eff = ob_scan_inst_effects(pool, pod, index, a_i, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        let v_i = ob_inst_at(pod, index, ins.op1)
+        if v_i >= 0 { eff = ob_scan_inst_effects(pool, pod, index, v_i, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        return eff
+    }
+
+    if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE {
+        let target_pos = if op == CBPIR_OP_UPDATE { ob_update_target_pos(pool, ins) } else { 0 }
+        let tag = ob_extra(pool, ins.op0, target_pos)
+        let pay = ob_extra(pool, ins.op0, target_pos + 1)
+        if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING {
+            if pay != CBPIR_NONE { let _ = eff.mutated.insert(pay, true) }
+        } else if tag == CBPIR_XTAG_VALUE {
+            if !ob_is_element_place(pool, pod, index, pay) {
+                let rsym = ob_root_local_sym(pool, pod, index, pay)
+                if rsym != CBPIR_NONE { let _ = eff.mutated.insert(rsym, true) }
+                else { eff.has_impure = true }
+            }
+        } else {
+            eff.has_impure = true
+        }
+    }
+
+    if op == CBPIR_OP_BRANCH {
+        let ci = ob_inst_at(pod, index, ins.op0)
+        if ci >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ci, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        if ins.op1 != CBPIR_NONE {
+            eff = ob_scan_block_effects(pool, pod, index, ins.op1, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+        }
+        if ins.op2 != CBPIR_NONE {
+            eff = ob_scan_block_effects(pool, pod, index, ins.op2, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_IF_EXPR {
+        let ci = ob_inst_at(pod, index, ins.op0)
+        if ci >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ci, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        if ins.op1 != CBPIR_NONE {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                let ti = ob_inst_at(pod, index, ins.op1)
+                if ti >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ti, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            } else {
+                eff = ob_scan_block_effects(pool, pod, index, ins.op1, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+            }
+        }
+        if ins.op2 != CBPIR_NONE {
+            if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                let ei = ob_inst_at(pod, index, ins.op2)
+                if ei >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ei, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            } else {
+                eff = ob_scan_block_effects(pool, pod, index, ins.op2, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+            }
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_MATCH {
+        let si = ob_inst_at(pod, index, ins.op0)
+        if si >= 0 { eff = ob_scan_inst_effects(pool, pod, index, si, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        let mut ai: i64 = 0
+        while ai < ob_i64(ins.op2) {
+            let arm_lid = ob_extra(pool, ins.op1, ai)
+            let arm_gi = ob_inst_at(pod, index, arm_lid)
+            if arm_gi >= 0 {
+                eff = ob_scan_inst_effects(pool, pod, index, arm_gi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+            } else {
+                eff.has_impure = true
+            }
+            ai += 1
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_MATCH_ARM {
+        ob_record_match_arm_bindings(pool, ins, eff.mutated)
+        if ins.op0 != CBPIR_NONE {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                let vi = ob_inst_at(pod, index, ins.op0)
+                if vi >= 0 {
+                    eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+                } else {
+                    eff.has_impure = true
+                }
+            } else {
+                eff = ob_scan_block_effects(pool, pod, index, ins.op0, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+            }
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_DEFER {
+        if ins.op0 != CBPIR_NONE {
+            eff = ob_scan_block_effects(pool, pod, index, ins.op0, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+        }
+        return eff
+    }
+
+    if ob_inst_uses_tagged_args(op) {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                let vi = ob_inst_at(pod, index, pay)
+                if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            } else if tag == CBPIR_XTAG_BLOCK {
+                eff = ob_scan_block_effects(pool, pod, index, pay, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+            } else if tag == CBPIR_XTAG_BINDING && (op == CBPIR_OP_FOR || op == CBPIR_OP_CATCH) {
+                if pay != CBPIR_NONE { let _ = eff.mutated.insert(pay, true) }
+            }
+            pos += stride
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_AGGREGATE {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            let mut pos: i64 = 0
+            let elen = ob_i64(ins.op1)
+            while pos < elen {
+                let tag = ob_extra(pool, ins.op0, pos)
+                let stride = ob_tagged_stride(tag)
+                if pos + stride > elen { break }
+                if tag == CBPIR_XTAG_VALUE {
+                    let vi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, pos + 1))
+                    if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+                }
+                pos += stride
+            }
+        } else {
+            let mut k: i64 = 0
+            while k < ob_i64(ins.op1) {
+                let vi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, k))
+                if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+                k += 1
+            }
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED ||
+       (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) {
+        ob_record_call_mut_args(pool, pod, index, ins, eff.mutated)
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            let vi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, k))
+            if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            k += 1
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_INVOKE {
+        let ci = ob_inst_at(pod, index, ins.op2)
+        if ci >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ci, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            let vi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, k))
+            if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            k += 1
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_CLOSURE {
+        if ins.op1 != CBPIR_NONE {
+            let ei = ob_inst_at(pod, index, ins.op1)
+            if ei >= 0 { eff = ob_scan_inst_effects(pool, pod, index, ei, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_ATOMIC_CMPXCHG {
+        let mut k: i64 = 0
+        while k < 4 {
+            let vi = ob_inst_at(pod, index, ob_extra(pool, ins.op0, k))
+            if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+            k += 1
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_ALLOCA {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 && ins.op0 != CBPIR_NONE {
+            let vi = ob_inst_at(pod, index, ins.op0)
+            if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        }
+        return eff
+    }
+
+    if op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD || op == CBPIR_OP_CAST ||
+       op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN || op == CBPIR_OP_NEG ||
+       op == CBPIR_OP_NOT || op == CBPIR_OP_BIT_NOT || op == CBPIR_OP_DEREF ||
+       op == CBPIR_OP_EXTRACT || op == CBPIR_OP_FIELD || op == CBPIR_OP_BRANCH_HINT ||
+       op == CBPIR_OP_ATOMIC_LOAD || op == CBPIR_OP_RETURN || op == CBPIR_OP_MAKE_DYN {
+        let vi = ob_inst_at(pod, index, ins.op0)
+        if vi >= 0 { eff = ob_scan_inst_effects(pool, pod, index, vi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        return eff
+    }
+
+    if op == CBPIR_OP_WRAP {
+        let v0 = ob_inst_at(pod, index, ins.op0)
+        if v0 >= 0 { eff = ob_scan_inst_effects(pool, pod, index, v0, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        let v2 = ob_inst_at(pod, index, ins.op2)
+        if v2 >= 0 { eff = ob_scan_inst_effects(pool, pod, index, v2, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        return eff
+    }
+
+    if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL || op == CBPIR_OP_DIV ||
+       op == CBPIR_OP_REM || op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+       op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE || op == CBPIR_OP_BIT_AND ||
+       op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR || op == CBPIR_OP_SHL || op == CBPIR_OP_SHR ||
+       op == CBPIR_OP_LOG_AND || op == CBPIR_OP_LOG_OR || op == CBPIR_OP_STR_CONCAT ||
+       op == CBPIR_OP_INTOP || op == CBPIR_OP_INSERT ||
+       op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW {
+        let v0 = ob_inst_at(pod, index, ins.op0)
+        if v0 >= 0 { eff = ob_scan_inst_effects(pool, pod, index, v0, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        if !(op == CBPIR_OP_INTOP && ins.op2 == CBPIR_INTOP_CTZ) {
+            let v1 = ob_inst_at(pod, index, ins.op1)
+            if v1 >= 0 { eff = ob_scan_inst_effects(pool, pod, index, v1, eff, visited_inst, visited_blk, allow_pure_min, depth + 1) }
+        }
+        return eff
+    }
+
+    return eff
+}
+
+fn ob_scan_block_effects(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                         blk_id: u32, mut eff: ObEffects,
+                         visited_inst: DomainMap[i64, bool],
+                         visited_blk: DomainMap[u32, bool],
+                         allow_pure_min: bool, depth: i64) -> ObEffects {
+    if blk_id == CBPIR_NONE || depth > 96 {
+        eff.has_impure = true
+        return eff
+    }
+    if visited_blk.contains(blk_id) { return eff }
+    let _ = visited_blk.insert(blk_id, true)
+    let Some(blk) = ob_block_at(pool, pod, blk_id) else {
+        eff.has_impure = true
+        return eff
+    }
+    let total = ob_block_len(blk)
+    let mut i: i64 = 0
+    while i < total {
+        let lid = ob_block_inst_local(pool, blk, i)
+        let gi = ob_inst_at(pod, index, lid)
+        if gi < 0 {
+            eff.has_impure = true
+            return eff
+        }
+        eff = ob_scan_inst_effects(pool, pod, index, gi, eff, visited_inst, visited_blk, allow_pure_min, depth + 1)
+        i += 1
+    }
+    return eff
+}
+
+fn ob_collect_block_effects(pool: CbpirInternPool, pod: CbpirPod,
+                            index: DomainMap[u32, i64], blk_id: u32) -> ObEffects {
+    let eff = ObEffects { has_impure: false, mutated: DomainMap[u32, bool].with_capacity(16) }
+    let vi = DomainMap[i64, bool].with_capacity(32)
+    defer vi.drop()
+    let vb = DomainMap[u32, bool].with_capacity(8)
+    defer vb.drop()
+    return ob_scan_block_effects(pool, pod, index, blk_id, eff, vi, vb, false, 0)
+}
+
+fn ob_expr_has_impure(pool: CbpirInternPool, pod: CbpirPod,
+                      index: DomainMap[u32, i64], val_id: u32, allow_pure_min: bool) -> bool {
+    let gi = ob_inst_at(pod, index, val_id)
+    if gi < 0 { return false }
+    let mut eff = ObEffects { has_impure: false, mutated: DomainMap[u32, bool].with_capacity(4) }
+    defer eff.mutated.drop()
+    let vi = DomainMap[i64, bool].with_capacity(16)
+    defer vi.drop()
+    let vb = DomainMap[u32, bool].with_capacity(4)
+    defer vb.drop()
+    eff = ob_scan_inst_effects(pool, pod, index, gi, eff, vi, vb, allow_pure_min, 0)
+    return eff.has_impure || !eff.mutated.is_empty()
+}
+
+fn ob_apply_inst_effects(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                         index: DomainMap[u32, i64], gi: i64, allow_pure_min: bool) {
+    if gi < 0 { return }
+    let mut eff = ObEffects { has_impure: false, mutated: DomainMap[u32, bool].with_capacity(8) }
+    defer eff.mutated.drop()
+    let vi = DomainMap[i64, bool].with_capacity(16)
+    defer vi.drop()
+    let vb = DomainMap[u32, bool].with_capacity(4)
+    defer vb.drop()
+    eff = ob_scan_inst_effects(pool, pod, index, gi, eff, vi, vb, allow_pure_min, 0)
+    if eff.has_impure {
+        ob_env_invalidate_all(env)
+    } else if !eff.mutated.is_empty() {
+        ob_env_invalidate_map(env, eff.mutated)
+    }
+}
+
+fn ob_expr_writes_sym(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                      val_id: u32, sym: u32) -> bool {
+    if val_id == CBPIR_NONE { return false }
+    let gi = ob_inst_at(pod, index, val_id)
+    if gi < 0 { return true }
+    let mut eff = ObEffects { has_impure: false, mutated: DomainMap[u32, bool].with_capacity(4) }
+    defer eff.mutated.drop()
+    let vi = DomainMap[i64, bool].with_capacity(16)
+    defer vi.drop()
+    let vb = DomainMap[u32, bool].with_capacity(4)
+    defer vb.drop()
+    eff = ob_scan_inst_effects(pool, pod, index, gi, eff, vi, vb, false, 0)
+    return eff.has_impure || eff.mutated.contains(sym)
+}
+
+fn ob_prescan_pod_escapes(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                          escaped: DomainMap[u32, bool]) {
+    let mut gi: i64 = 0
+    while gi < pool.globals.len() {
+        let g = pool.globals.index_get(gi)
+        if g.kind == CBPIR_GLOBAL_TLS && g.name_sym != CBPIR_NONE {
+            let _ = escaped.insert(g.name_sym, true)
+        }
+        gi += 1
+    }
+    let start = ob_i64(pod.insts_start)
+    let end = start + ob_i64(pod.insts_len)
+    let mut i = start
+    while i < end {
+        let ins = pool.insts.index_get(i)
+        let op = ins.opcode
+        if op == CBPIR_OP_ADDR_LOCAL {
+            if ins.op1 == 0 && ins.op0 != CBPIR_NONE {
+                let _ = escaped.insert(ins.op0, true)
+            }
+            let rsym = ob_root_local_sym(pool, pod, index, ins.op0)
+            if rsym != CBPIR_NONE { let _ = escaped.insert(rsym, true) }
+        } else if op == CBPIR_OP_ADDRESS_OF {
+            if ins.op0 != CBPIR_NONE { let _ = escaped.insert(ins.op0, true) }
+        } else if op == CBPIR_OP_CLOSURE {
+            if ins.op1 != CBPIR_NONE {
+                let rsym = ob_root_local_sym(pool, pod, index, ins.op1)
+                if rsym != CBPIR_NONE { let _ = escaped.insert(rsym, true) }
+            }
+        } else if op == CBPIR_OP_SPAWN_CLOSURE {
+            let mut pos: i64 = 0
+            let elen = ob_i64(ins.op1)
+            while pos < elen {
+                let tag = ob_extra(pool, ins.op0, pos)
+                let stride = ob_tagged_stride(tag)
+                if pos + stride > elen { break }
+                if tag == CBPIR_XTAG_VALUE {
+                    let rsym = ob_root_local_sym(pool, pod, index, ob_extra(pool, ins.op0, pos + 1))
+                    if rsym != CBPIR_NONE { let _ = escaped.insert(rsym, true) }
+                }
+                pos += stride
+            }
+        } else if op == CBPIR_OP_MAKE_DYN {
+            let rsym = ob_root_local_sym(pool, pod, index, ins.op0)
+            if rsym != CBPIR_NONE { let _ = escaped.insert(rsym, true) }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fact Extraction from Conditions, Lets, and Loop Headers
+// ---------------------------------------------------------------------------
+
+fn ob_add_expr_upper_facts(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                           index: DomainMap[u32, i64], lhs: ObTerm,
+                           base_delta: i64, expr_id: u32,
+                           forbidden: Option[DomainMap[u32, bool]], depth: i64) {
+    if expr_id == CBPIR_NONE || depth > 8 || base_delta < 0 { return }
+    let (is_min, ma, mb) = ob_match_min_expr(pool, pod, index, expr_id)
+    if is_min {
+        ob_add_expr_upper_facts(env, pool, pod, index, lhs, base_delta, ma, forbidden, depth + 1)
+        ob_add_expr_upper_facts(env, pool, pod, index, lhs, base_delta, mb, forbidden, depth + 1)
+        return
+    }
+    let aff = ob_affine(pool, pod, index, expr_id)
+    if !aff.valid { return }
+    if let Some(forb) = forbidden {
+        if (aff.term.kind == OB_TERM_SYM || aff.term.kind == OB_TERM_SLICE_LEN) && forb.contains(aff.term.id) {
+            return
+        }
+    }
+    // lhs + base_delta <= aff.term + aff.offset  =>  lhs + (base_delta - aff.offset) <= aff.term
+    let d = base_delta - aff.offset
+    if d >= 0 {
+        ob_env_add_fact(env, lhs, aff.term, d)
+    }
+}
+
+fn ob_expr_is_nonneg(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                     index: DomainMap[u32, i64], val_id: u32, depth: i64) -> bool {
+    if val_id == CBPIR_NONE || depth > 8 { return false }
+    let (is_min, ma, mb) = ob_match_min_expr(pool, pod, index, val_id)
+    if is_min {
+        return ob_expr_is_nonneg(env, pool, pod, index, ma, depth + 1) &&
+               ob_expr_is_nonneg(env, pool, pod, index, mb, depth + 1)
+    }
+    let aff = ob_affine(pool, pod, index, val_id)
+    if aff.valid && aff.offset >= 0 && ob_term_is_nonneg(env, pool, aff.term, aff.tid) {
+        return true
+    }
+    let ii = ob_inst_at(pod, index, val_id)
+    if ii >= 0 {
+        let tid = pool.insts.index_get(ii).type_id
+        if ob_is_any_unsigned(pool, tid) { return true }
+    }
+    return false
+}
+
+fn ob_add_cmp_facts(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                    index: DomainMap[u32, i64], op: u16,
+                    left_id: u32, right_id: u32,
+                    forbidden: Option[DomainMap[u32, bool]]) {
+    let mut norm_op = op
+    let mut l_id = left_id
+    let mut r_id = right_id
+    if norm_op == CBPIR_OP_GT { norm_op = CBPIR_OP_LT; l_id = right_id; r_id = left_id }
+    else if norm_op == CBPIR_OP_GE { norm_op = CBPIR_OP_LE; l_id = right_id; r_id = left_id }
+
+    if norm_op == CBPIR_OP_EQ {
+        let la = ob_affine(pool, pod, index, l_id)
+        let ra = ob_affine(pool, pod, index, r_id)
+        if la.valid && ra.valid {
+            let fl = if let Some(f) = forbidden { (la.term.kind == OB_TERM_SYM || la.term.kind == OB_TERM_SLICE_LEN) && f.contains(la.term.id) } else { false }
+            let fr = if let Some(f) = forbidden { (ra.term.kind == OB_TERM_SYM || ra.term.kind == OB_TERM_SLICE_LEN) && f.contains(ra.term.id) } else { false }
+            if !fl && !fr {
+                if la.offset - ra.offset >= 0 { ob_env_add_fact(env, la.term, ra.term, la.offset - ra.offset) }
+                if ra.offset - la.offset >= 0 { ob_env_add_fact(env, ra.term, la.term, ra.offset - la.offset) }
+            }
+        }
+        return
+    }
+
+    if norm_op != CBPIR_OP_LT && norm_op != CBPIR_OP_LE { return }
+    let strict: i64 = if norm_op == CBPIR_OP_LT { 1 } else { 0 }
+    let la = ob_affine(pool, pod, index, l_id)
+    if !la.valid { return }
+    if let Some(f) = forbidden {
+        if (la.term.kind == OB_TERM_SYM || la.term.kind == OB_TERM_SLICE_LEN) && f.contains(la.term.id) {
+            return
+        }
+    }
+    let d = la.offset + strict
+    if d >= 0 {
+        ob_add_expr_upper_facts(env, pool, pod, index, la.term, d, r_id, forbidden, 0)
+    } else {
+        let ra = ob_affine(pool, pod, index, r_id)
+        if ra.valid {
+            let net = la.offset - ra.offset + strict
+            if net >= 0 {
+                let fr = if let Some(f) = forbidden { (ra.term.kind == OB_TERM_SYM || ra.term.kind == OB_TERM_SLICE_LEN) && f.contains(ra.term.id) } else { false }
+                if !fr { ob_env_add_fact(env, la.term, ra.term, net) }
+            }
+        }
+    }
+}
+
+fn ob_add_cond_facts(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                     index: DomainMap[u32, i64], cond_id: u32, truth: bool,
+                     forbidden: Option[DomainMap[u32, bool]], depth: i64) {
+    if cond_id == CBPIR_NONE || depth > 16 { return }
+    let u = ob_unwrap_val(pool, pod, index, cond_id)
+    let ii = ob_inst_at(pod, index, u)
+    if ii < 0 { return }
+    let ins = pool.insts.index_get(ii)
+    let op = ins.opcode
+    if op == CBPIR_OP_NOT {
+        ob_add_cond_facts(env, pool, pod, index, ins.op0, !truth, forbidden, depth + 1)
+        return
+    }
+    if op == CBPIR_OP_LOG_AND && truth {
+        ob_add_cond_facts(env, pool, pod, index, ins.op0, true, forbidden, depth + 1)
+        ob_add_cond_facts(env, pool, pod, index, ins.op1, true, forbidden, depth + 1)
+        return
+    }
+    if op == CBPIR_OP_LOG_OR && !truth {
+        ob_add_cond_facts(env, pool, pod, index, ins.op0, false, forbidden, depth + 1)
+        ob_add_cond_facts(env, pool, pod, index, ins.op1, false, forbidden, depth + 1)
+        return
+    }
+    if (ins.flags & CBPIR_IF_FP) != 0 { return }
+    if op == CBPIR_OP_LT || op == CBPIR_OP_LE || op == CBPIR_OP_GT ||
+       op == CBPIR_OP_GE || op == CBPIR_OP_EQ || op == CBPIR_OP_NE {
+        let eff_op: u16 = if truth { op }
+            else if op == CBPIR_OP_LT { CBPIR_OP_GE }
+            else if op == CBPIR_OP_LE { CBPIR_OP_GT }
+            else if op == CBPIR_OP_GT { CBPIR_OP_LE }
+            else if op == CBPIR_OP_GE { CBPIR_OP_LT }
+            else if op == CBPIR_OP_EQ { CBPIR_OP_NE }
+            else { CBPIR_OP_EQ }
+        ob_add_cmp_facts(env, pool, pod, index, eff_op, ins.op0, ins.op1, forbidden)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FOR & WHILE Parsing and IV Validation
+// ---------------------------------------------------------------------------
+
+fn ob_parse_inclusive_arg(pool: CbpirInternPool, tag: u32, pay: u32) -> (bool, bool) {
+    if tag == CBPIR_XTAG_CONST {
+        if pay == CBPIR_NONE || ob_i64(pay) >= pool.consts.len() { return (false, true) }
+        return (true, pool.consts.index_get(ob_i64(pay)).bits_or_off != 0)
+    }
+    if tag == CBPIR_XTAG_SYM {
+        let s = pool.sym_str(pay)
+        return (true, s == "1" || s == "true")
+    }
+    return (false, true)
+}
+
+fn ob_parse_for(pool: CbpirInternPool, ins: CbpirInst) -> Option[ObForInfo] {
+    let elen = ob_i64(ins.op1)
+    if elen < 7 { return None }
+    let t0 = ob_extra(pool, ins.op0, 0)
+    // 5-arg standard: [VALUE(start), VALUE(end), CONST|SYM(incl), BINDING(sym,tid), BLOCK(body)] -> 11 u32s
+    if t0 == CBPIR_XTAG_VALUE && elen >= 11 &&
+       ob_extra(pool, ins.op0, 2) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 6) == CBPIR_XTAG_BINDING &&
+       ob_extra(pool, ins.op0, 9) == CBPIR_XTAG_BLOCK {
+        let (ok, incl) = ob_parse_inclusive_arg(pool, ob_extra(pool, ins.op0, 4), ob_extra(pool, ins.op0, 5))
+        if !ok { return None }
+        return Some(ObForInfo {
+            start_id: ob_extra(pool, ins.op0, 1),
+            end_id: ob_extra(pool, ins.op0, 3),
+            inclusive: incl,
+            iv_sym: ob_extra(pool, ins.op0, 7),
+            iv_tid: ob_extra(pool, ins.op0, 8),
+            body_blk: ob_extra(pool, ins.op0, 10),
+        })
+    }
+    if t0 != CBPIR_XTAG_BINDING { return None }
+    let bsym = ob_extra(pool, ins.op0, 1)
+    let btid = ob_extra(pool, ins.op0, 2)
+    // 5-arg alt: [BINDING(sym,tid), VALUE(start), VALUE(end), CONST|SYM(incl), BLOCK(body)] -> 11 u32s
+    if elen >= 11 && ob_extra(pool, ins.op0, 3) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 5) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 9) == CBPIR_XTAG_BLOCK {
+        let (ok, incl) = ob_parse_inclusive_arg(pool, ob_extra(pool, ins.op0, 7), ob_extra(pool, ins.op0, 8))
+        if !ok { return None }
+        return Some(ObForInfo {
+            start_id: ob_extra(pool, ins.op0, 4),
+            end_id: ob_extra(pool, ins.op0, 6),
+            inclusive: incl,
+            iv_sym: bsym,
+            iv_tid: btid,
+            body_blk: ob_extra(pool, ins.op0, 10),
+        })
+    }
+    // 4-arg: [BINDING(sym,tid), VALUE(start), VALUE(end), BLOCK(body)] -> 9 u32s
+    if elen >= 9 && ob_extra(pool, ins.op0, 3) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 5) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 7) == CBPIR_XTAG_BLOCK {
+        return Some(ObForInfo {
+            start_id: ob_extra(pool, ins.op0, 4),
+            end_id: ob_extra(pool, ins.op0, 6),
+            inclusive: false,
+            iv_sym: bsym,
+            iv_tid: btid,
+            body_blk: ob_extra(pool, ins.op0, 8),
+        })
+    }
+    // 3-arg: [BINDING(sym,tid), VALUE(end), BLOCK(body)] -> 7 u32s (start defaults to 0)
+    if elen >= 7 && ob_extra(pool, ins.op0, 3) == CBPIR_XTAG_VALUE &&
+       ob_extra(pool, ins.op0, 5) == CBPIR_XTAG_BLOCK {
+        return Some(ObForInfo {
+            start_id: CBPIR_NONE,
+            end_id: ob_extra(pool, ins.op0, 4),
+            inclusive: false,
+            iv_sym: bsym,
+            iv_tid: btid,
+            body_blk: ob_extra(pool, ins.op0, 6),
+        })
+    }
+    return None
+}
+
+fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                    cond_id: u32, depth: i64) -> ObWhileIv {
+    let none_iv = ObWhileIv { valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false }
+    if cond_id == CBPIR_NONE || depth > 12 { return none_iv }
+    let u = ob_unwrap_val(pool, pod, index, cond_id)
+    let ii = ob_inst_at(pod, index, u)
+    if ii < 0 { return none_iv }
+    let ins = pool.insts.index_get(ii)
+    if ins.opcode == CBPIR_OP_LOG_AND {
+        let left = ob_find_while_iv(env, pool, pod, index, ins.op0, depth + 1)
+        let right = ob_find_while_iv(env, pool, pod, index, ins.op1, depth + 1)
+        if left.valid && right.valid && left.iv_sym == right.iv_sym {
+            return ObWhileIv {
+                valid: true, iv_sym: left.iv_sym, iv_tid: left.iv_tid,
+                strict_upper: left.strict_upper || right.strict_upper,
+            }
+        }
+        if left.valid { return left }
+        return right
+    }
+    if (ins.flags & CBPIR_IF_FP) != 0 { return none_iv }
+    let mut op = ins.opcode
+    let mut l_id = ins.op0
+    let mut r_id = ins.op1
+    if op == CBPIR_OP_GT { op = CBPIR_OP_LT; l_id = ins.op1; r_id = ins.op0 }
+    else if op == CBPIR_OP_GE { op = CBPIR_OP_LE; l_id = ins.op1; r_id = ins.op0 }
+    if op != CBPIR_OP_LT && op != CBPIR_OP_LE { return none_iv }
+    let la = ob_affine(pool, pod, index, l_id)
+    if !la.valid || la.term.kind != OB_TERM_SYM || la.offset < 0 { return none_iv }
+    if !ob_is_word_int(pool, la.tid) { return none_iv }
+    let li = ob_inst_at(pod, index, l_id)
+    if li < 0 || ob_type_kind(pool, pool.insts.index_get(li).type_id) != ob_type_kind(pool, la.tid) {
+        return none_iv
+    }
+    if env.escaped.contains(la.term.id) { return none_iv }
+    if !ob_term_is_nonneg(env, pool, la.term, la.tid) { return none_iv }
+    let ra = ob_affine(pool, pod, index, r_id)
+    let strict = (op == CBPIR_OP_LT) || la.offset > 0 || (ra.valid && ra.offset < 0)
+    return ObWhileIv { valid: true, iv_sym: la.term.id, iv_tid: la.tid, strict_upper: strict }
+}
+
+fn ob_is_step1_write(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                     ins: CbpirInst, iv_sym: u32, allow_wrapping: bool) -> (bool, bool) {
+    if ins.opcode == CBPIR_OP_UPDATE {
+        let tpos = ob_update_target_pos(pool, ins)
+        let tag = ob_extra(pool, ins.op0, tpos)
+        let pay = ob_extra(pool, ins.op0, tpos + 1)
+        if (tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING) || pay != iv_sym { return (false, false) }
+        if ins.op2 != CBPIR_UPD_ADD { return (false, false) }
+        let rpos = tpos + ob_tagged_stride(tag)
+        if ob_extra(pool, ins.op0, rpos) != CBPIR_XTAG_VALUE { return (false, false) }
+        let rhs = ob_extra(pool, ins.op0, rpos + 1)
+        return (ob_const_nonneg(pool, pod, index, rhs) == Some(1), true)
+    }
+    if ins.opcode == CBPIR_OP_SET {
+        let tag = ob_extra(pool, ins.op0, 0)
+        let pay = ob_extra(pool, ins.op0, 1)
+        if (tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING) || pay != iv_sym { return (false, false) }
+        let rpos = ob_tagged_stride(tag)
+        if ob_extra(pool, ins.op0, rpos) != CBPIR_XTAG_VALUE { return (false, false) }
+        let rhs = ob_extra(pool, ins.op0, rpos + 1)
+        let aff = ob_affine_depth(pool, pod, index, rhs, allow_wrapping, 0)
+        if aff.valid && aff.term.kind == OB_TERM_SYM && aff.term.id == iv_sym && aff.offset == 1 {
+            let ri = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, rhs))
+            let is_add = ri >= 0 && pool.insts.index_get(ri).opcode == CBPIR_OP_ADD
+            return (true, is_add)
+        }
+    }
+    return (false, false)
+}
+
+fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                           gi: i64, iv_sym: u32, allow_wrapping: bool,
+                           mut scan: ObIvUpdateScan, depth: i64) -> ObIvUpdateScan {
+    if gi < 0 || gi >= pool.insts.len() || depth > 32 {
+        scan.bad_writes += 1
+        return scan
+    }
+    let ins = pool.insts.index_get(gi)
+    if ins.opcode == CBPIR_OP_EXPR_STMT {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                let inner_gi = ob_inst_at(pod, index, pay)
+                if inner_gi >= 0 {
+                    scan = ob_scan_iv_updates_inst(pool, pod, index, inner_gi, iv_sym, allow_wrapping, scan, depth)
+                } else {
+                    scan.bad_writes += 1
+                }
+            } else if tag == CBPIR_XTAG_BLOCK {
+                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, allow_wrapping, scan, depth + 1)
+            }
+            pos += stride
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_LET {
+        if ins.op0 == iv_sym || ob_expr_writes_sym(pool, pod, index, ins.op1, iv_sym) {
+            scan.bad_writes += 1
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_SET || ins.opcode == CBPIR_OP_UPDATE {
+        let tpos = if ins.opcode == CBPIR_OP_UPDATE { ob_update_target_pos(pool, ins) } else { 0 }
+        // Inspect every value operand (place and RHS) for nested writes to iv_sym.
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            if tag == CBPIR_XTAG_VALUE {
+                if ob_expr_writes_sym(pool, pod, index, ob_extra(pool, ins.op0, pos + 1), iv_sym) {
+                    scan.bad_writes += 1
+                }
+            } else if tag == CBPIR_XTAG_BLOCK {
+                scan.bad_writes += 1
+            }
+            pos += stride
+        }
+        let tag = ob_extra(pool, ins.op0, tpos)
+        let pay = ob_extra(pool, ins.op0, tpos + 1)
+        if (tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING) && pay == iv_sym {
+            let (ok, is_add) = ob_is_step1_write(pool, pod, index, ins, iv_sym, allow_wrapping)
+            if ok {
+                scan.step1_count += 1
+                if depth == 0 && scan.first_update_gi < 0 {
+                    scan.first_update_gi = gi
+                    scan.first_is_add_op = is_add
+                }
+            } else {
+                scan.bad_writes += 1
+            }
+        } else if tag == CBPIR_XTAG_VALUE {
+            if !ob_is_element_place(pool, pod, index, pay) {
+                let rsym = ob_root_local_sym(pool, pod, index, pay)
+                if rsym == iv_sym || rsym == CBPIR_NONE {
+                    scan.bad_writes += 1
+                }
+            }
+        } else if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING {
+            scan.bad_writes += 1
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_BRANCH {
+        if ob_expr_writes_sym(pool, pod, index, ins.op0, iv_sym) {
+            scan.bad_writes += 1
+        }
+        if ins.op1 != CBPIR_NONE {
+            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, allow_wrapping, scan, depth + 1)
+        }
+        if ins.op2 != CBPIR_NONE {
+            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, allow_wrapping, scan, depth + 1)
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_IF_EXPR {
+        if ob_expr_writes_sym(pool, pod, index, ins.op0, iv_sym) {
+            scan.bad_writes += 1
+        }
+        if ins.op1 != CBPIR_NONE {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                if ob_expr_writes_sym(pool, pod, index, ins.op1, iv_sym) { scan.bad_writes += 1 }
+            } else {
+                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, allow_wrapping, scan, depth + 1)
+            }
+        }
+        if ins.op2 != CBPIR_NONE {
+            if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                if ob_expr_writes_sym(pool, pod, index, ins.op2, iv_sym) { scan.bad_writes += 1 }
+            } else {
+                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, allow_wrapping, scan, depth + 1)
+            }
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_WITH_EXPR || ins.opcode == CBPIR_OP_WITH_MEM ||
+       ins.opcode == CBPIR_OP_WITH_CTX {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                if ob_expr_writes_sym(pool, pod, index, pay, iv_sym) { scan.bad_writes += 1 }
+            } else if tag == CBPIR_XTAG_BLOCK {
+                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, allow_wrapping, scan, depth + 1)
+            }
+            pos += stride
+        }
+        return scan
+    }
+    if ins.opcode == CBPIR_OP_MATCH {
+        if ob_expr_writes_sym(pool, pod, index, ins.op0, iv_sym) {
+            scan.bad_writes += 1
+        }
+        let mut ai: i64 = 0
+        while ai < ob_i64(ins.op2) {
+            let arm_lid = ob_extra(pool, ins.op1, ai)
+            let arm_gi = ob_inst_at(pod, index, arm_lid)
+            if arm_gi < 0 {
+                scan.bad_writes += 1
+            } else {
+                let arm = pool.insts.index_get(arm_gi)
+                if arm.opcode == CBPIR_OP_MATCH_ARM {
+                    if ob_match_arm_binds_sym(pool, arm, iv_sym) { scan.bad_writes += 1 }
+                    if arm.op0 != CBPIR_NONE {
+                        if (arm.flags & CBPIR_IF_AUX_A) != 0 {
+                            if ob_expr_writes_sym(pool, pod, index, arm.op0, iv_sym) { scan.bad_writes += 1 }
+                        } else {
+                            scan = ob_scan_iv_updates_blk(pool, pod, index, arm.op0, iv_sym, allow_wrapping, scan, depth + 1)
+                        }
+                    }
+                }
+            }
+            ai += 1
+        }
+        return scan
+    }
+    // Catch-all for FOR, WHILE, STORE, CALL, RETURN, ASSERT, ORELSE, CATCH, and any other inst:
+    // reject any write to iv_sym or impure effect inside its operand DAG / nested blocks.
+    let mut eff = ObEffects { has_impure: false, mutated: DomainMap[u32, bool].with_capacity(4) }
+    defer eff.mutated.drop()
+    let vi = DomainMap[i64, bool].with_capacity(16)
+    defer vi.drop()
+    let vb = DomainMap[u32, bool].with_capacity(4)
+    defer vb.drop()
+    eff = ob_scan_inst_effects(pool, pod, index, gi, eff, vi, vb, false, 0)
+    if eff.has_impure || eff.mutated.contains(iv_sym) {
+        scan.bad_writes += 1
+    }
+    return scan
+}
+
+fn ob_scan_iv_updates_blk(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
+                          blk_id: u32, iv_sym: u32, allow_wrapping: bool,
+                          mut scan: ObIvUpdateScan, depth: i64) -> ObIvUpdateScan {
+    if blk_id == CBPIR_NONE || depth > 32 {
+        scan.bad_writes += 1
+        return scan
+    }
+    let Some(blk) = ob_block_at(pool, pod, blk_id) else {
+        scan.bad_writes += 1
+        return scan
+    }
+    let total = ob_block_len(blk)
+    let mut i: i64 = 0
+    while i < total {
+        let lid = ob_block_inst_local(pool, blk, i)
+        let gi = ob_inst_at(pod, index, lid)
+        if gi < 0 {
+            scan.bad_writes += 1
+            return scan
+        }
+        let prev_cnt = scan.step1_count + scan.bad_writes
+        scan = ob_scan_iv_updates_inst(pool, pod, index, gi, iv_sym, allow_wrapping, scan, depth)
+        if depth == 0 && scan.first_stmt_idx < 0 && (scan.step1_count + scan.bad_writes) > prev_cnt {
+            scan.first_stmt_idx = i
+        }
+        i += 1
+    }
+    return scan
+}
+
+// ---------------------------------------------------------------------------
+// Stamping In-Bounds Accesses & Walking Structured Blocks
+// ---------------------------------------------------------------------------
+
+fn ob_mark_flag(pool: CbpirInternPool, gi: i64, flag: u16) {
+    if gi < 0 || gi >= pool.insts.len() { return }
+    let mut iref = pool.insts
+    let mut ins = iref.index_get(gi)
+    ins.flags = ins.flags | flag
+    let _ = iref.set(gi, ins)
+}
+
+fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                       index: DomainMap[u32, i64], gi: i64) {
+    if gi < 0 || gi >= pool.insts.len() { return }
+    let ins = pool.insts.index_get(gi)
+    let op = ins.opcode
+    if op != CBPIR_OP_SLICE_INDEX && op != CBPIR_OP_ARRAY_GET && op != CBPIR_OP_ARRAY_SET { return }
+    if (ins.flags & CBPIR_FLAG_INBOUNDS) != 0 { return }
+    if ins.op1 < 4 { return }
+    if ob_extra(pool, ins.op0, 0) != CBPIR_XTAG_VALUE || ob_extra(pool, ins.op0, 2) != CBPIR_XTAG_VALUE {
+        return
+    }
+    let base_id = ob_extra(pool, ins.op0, 1)
+    let idx_id = ob_extra(pool, ins.op0, 3)
+
+    // Resolve target length term: constant N for fixed arrays, SliceLen(base_sym) for slices/strings.
+    let mut target_len = ob_term_none()
+    let bi = ob_inst_at(pod, index, base_id)
+    if bi >= 0 {
+        let base_ins = pool.insts.index_get(bi)
+        let alen = ob_array_len(pool, base_ins.type_id)
+        if alen >= 0 {
+            target_len = ob_term_const(alen)
+        }
+    }
+    if target_len.kind == OB_TERM_NONE {
+        if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET { return }
+        let bsym = ob_var_sym(pool, pod, index, base_id)
+        if bsym == CBPIR_NONE || env.escaped.contains(bsym) { return }
+        target_len = ob_term_len(bsym)
+    }
+
+    // Decompose index into non-negative base_term + k (k >= 0).
+    let iaff = ob_affine_depth(pool, pod, index, idx_id, true, 0)
+    if !iaff.valid || iaff.offset < 0 { return }
+    if ob_term_is_escaped(env, iaff.term) { return }
+    if iaff.term.kind == OB_TERM_SYM && !ob_is_word_int(pool, iaff.tid) && !ob_is_small_unsigned(pool, iaff.tid) {
+        return
+    }
+    if !ob_term_is_nonneg(env, pool, iaff.term, iaff.tid) { return }
+
+    let slack = ob_prove_slack(env, iaff.term, target_len)
+    if slack >= iaff.offset + 1 {
+        ob_mark_flag(pool, gi, CBPIR_FLAG_INBOUNDS)
+        let _ = env.marked_insts.insert(gi, true)
+        if iaff.offset > 0 {
+            let ii = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, idx_id))
+            if ii >= 0 {
+                let idx_ins = pool.insts.index_get(ii)
+                if idx_ins.opcode == CBPIR_OP_ADD && (idx_ins.flags & CBPIR_IF_FP) == 0 &&
+                   ob_is_word_int(pool, idx_ins.type_id) {
+                    ob_mark_flag(pool, ii, CBPIR_FLAG_NO_OVERFLOW)
+                }
+            }
+        }
+    }
+}
+
+fn ob_walk_expr_gi(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                   index: DomainMap[u32, i64], gi: i64,
+                   visited: DomainMap[i64, bool], depth: i64) {
+    if gi < 0 || gi >= pool.insts.len() || depth > 64 || visited.contains(gi) { return }
+    let _ = visited.insert(gi, true)
+    let ins = pool.insts.index_get(gi)
+    let op = ins.opcode
+
+    if op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE || op == CBPIR_OP_ASSERT ||
+       op == CBPIR_OP_BRANCH || op == CBPIR_OP_LET || op == CBPIR_OP_SET ||
+       op == CBPIR_OP_UPDATE || op == CBPIR_OP_STORE || op == CBPIR_OP_EXPR_STMT ||
+       op == CBPIR_OP_RETURN {
+        ob_walk_stmt(env, pool, pod, index, gi, visited, depth + 1)
+        return
+    }
+
+    if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET {
+        // Walk base/index/value operands FIRST so any mutation/impure subexpr invalidates env before stamping.
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            if tag == CBPIR_XTAG_VALUE {
+                ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, pos + 1), visited, depth + 1)
+            }
+            pos += stride
+        }
+        ob_try_stamp_access(env, pool, pod, index, gi)
+        return
+    }
+
+    if op == CBPIR_OP_IF_EXPR {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        let cond_pure = !ob_expr_has_impure(pool, pod, index, ins.op0, true)
+        if ins.op1 != CBPIR_NONE {
+            let m = ob_env_save(env)
+            if cond_pure { ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0) }
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+            } else {
+                ob_walk_block(env, pool, pod, index, ins.op1, depth + 1)
+            }
+            ob_env_restore(env, m)
+        }
+        if ins.op2 != CBPIR_NONE {
+            let m = ob_env_save(env)
+            if cond_pure { ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0) }
+            if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                ob_walk_expr(env, pool, pod, index, ins.op2, visited, depth + 1)
+            } else {
+                ob_walk_block(env, pool, pod, index, ins.op2, depth + 1)
+            }
+            ob_env_restore(env, m)
+        }
+        ob_apply_inst_effects(env, pool, pod, index, gi, true)
+        return
+    }
+
+    if op == CBPIR_OP_MATCH {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        let mut ai: i64 = 0
+        while ai < ob_i64(ins.op2) {
+            let arm_lid = ob_extra(pool, ins.op1, ai)
+            let arm_gi = ob_inst_at(pod, index, arm_lid)
+            if arm_gi >= 0 {
+                let arm = pool.insts.index_get(arm_gi)
+                if arm.opcode == CBPIR_OP_MATCH_ARM && arm.op0 != CBPIR_NONE {
+                    let m = ob_env_save(env)
+                    ob_invalidate_match_arm_bindings(env, pool, arm)
+                    if (arm.flags & CBPIR_IF_AUX_A) != 0 {
+                        ob_walk_expr(env, pool, pod, index, arm.op0, visited, depth + 1)
+                    } else {
+                        ob_walk_block(env, pool, pod, index, arm.op0, depth + 1)
+                    }
+                    ob_env_restore(env, m)
+                }
+            }
+            ai += 1
+        }
+        ob_apply_inst_effects(env, pool, pod, index, gi, true)
+        return
+    }
+
+    if op == CBPIR_OP_TRY || op == CBPIR_OP_ORELSE || op == CBPIR_OP_CATCH {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        let mut arg_idx: i64 = 0
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if arg_idx == 0 && tag == CBPIR_XTAG_VALUE {
+                ob_walk_expr(env, pool, pod, index, pay, visited, depth + 1)
+            } else if tag == CBPIR_XTAG_VALUE {
+                let m = ob_env_save(env)
+                ob_walk_expr(env, pool, pod, index, pay, visited, depth + 1)
+                ob_env_restore(env, m)
+            } else if tag == CBPIR_XTAG_BLOCK {
+                let m = ob_env_save(env)
+                ob_walk_block(env, pool, pod, index, pay, depth + 1)
+                ob_env_restore(env, m)
+            }
+            arg_idx += 1
+            pos += stride
+        }
+        ob_apply_inst_effects(env, pool, pod, index, gi, true)
+        return
+    }
+
+    if op == CBPIR_OP_WITH_EXPR || op == CBPIR_OP_WITH_MEM || op == CBPIR_OP_WITH_CTX {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                ob_walk_expr(env, pool, pod, index, pay, visited, depth + 1)
+            } else if tag == CBPIR_XTAG_BLOCK {
+                ob_walk_block(env, pool, pod, index, pay, depth + 1)
+            }
+            pos += stride
+        }
+        return
+    }
+
+    if ob_inst_uses_tagged_args(op) {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            let pay = ob_extra(pool, ins.op0, pos + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                ob_walk_expr(env, pool, pod, index, pay, visited, depth + 1)
+            } else if tag == CBPIR_XTAG_BLOCK {
+                let m = ob_env_save(env)
+                ob_walk_block(env, pool, pod, index, pay, depth + 1)
+                ob_env_restore(env, m)
+            }
+            pos += stride
+        }
+        if ob_inst_is_impure_op(op) {
+            ob_env_invalidate_all(env)
+        }
+        return
+    }
+
+    if op == CBPIR_OP_AGGREGATE {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            let mut pos: i64 = 0
+            let elen = ob_i64(ins.op1)
+            while pos < elen {
+                let tag = ob_extra(pool, ins.op0, pos)
+                let stride = ob_tagged_stride(tag)
+                if pos + stride > elen { break }
+                if tag == CBPIR_XTAG_VALUE {
+                    ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, pos + 1), visited, depth + 1)
+                }
+                pos += stride
+            }
+        } else {
+            let mut k: i64 = 0
+            while k < ob_i64(ins.op1) {
+                ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+                k += 1
+            }
+        }
+        return
+    }
+
+    if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+            k += 1
+        }
+        if !ob_call_is_verified_min(pool, ins) {
+            ob_env_invalidate_all(env)
+        }
+        return
+    }
+
+    if op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK {
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+            k += 1
+        }
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_INVOKE {
+        ob_walk_expr(env, pool, pod, index, ins.op2, visited, depth + 1)
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+            k += 1
+        }
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_CLOSURE {
+        if ins.op1 != CBPIR_NONE {
+            ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        }
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_MAKE_DYN {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_ATOMIC_CMPXCHG {
+        let mut k: i64 = 0
+        while k < 4 {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+            k += 1
+        }
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        ob_env_invalidate_all(env)
+        return
+    }
+
+    if op == CBPIR_OP_ALLOCA {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 && ins.op0 != CBPIR_NONE {
+            ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        }
+        return
+    }
+
+    if op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD || op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST ||
+       op == CBPIR_OP_WIDEN || op == CBPIR_OP_NEG || op == CBPIR_OP_NOT || op == CBPIR_OP_BIT_NOT ||
+       op == CBPIR_OP_DEREF || op == CBPIR_OP_EXTRACT || op == CBPIR_OP_FIELD ||
+       op == CBPIR_OP_BRANCH_HINT || op == CBPIR_OP_ATOMIC_LOAD {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        return
+    }
+
+    if op == CBPIR_OP_WRAP {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        ob_walk_expr(env, pool, pod, index, ins.op2, visited, depth + 1)
+        return
+    }
+
+    if op == CBPIR_OP_LOG_AND {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        let lhs_pure = !ob_expr_has_impure(pool, pod, index, ins.op0, true)
+        let m = ob_env_save(env)
+        if lhs_pure {
+            ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0)
+        }
+        ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        ob_env_restore(env, m)
+        ob_apply_inst_effects(env, pool, pod, index, ob_inst_at(pod, index, ins.op1), true)
+        return
+    }
+
+    if op == CBPIR_OP_LOG_OR {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        let lhs_pure = !ob_expr_has_impure(pool, pod, index, ins.op0, true)
+        let m = ob_env_save(env)
+        if lhs_pure {
+            ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0)
+        }
+        ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        ob_env_restore(env, m)
+        ob_apply_inst_effects(env, pool, pod, index, ob_inst_at(pod, index, ins.op1), true)
+        return
+    }
+
+    if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL || op == CBPIR_OP_DIV ||
+       op == CBPIR_OP_REM || op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT ||
+       op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE || op == CBPIR_OP_BIT_AND ||
+       op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR || op == CBPIR_OP_SHL || op == CBPIR_OP_SHR ||
+       op == CBPIR_OP_STR_CONCAT || op == CBPIR_OP_INTOP || op == CBPIR_OP_INSERT {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        if !(op == CBPIR_OP_INTOP && ins.op2 == CBPIR_INTOP_CTZ) {
+            ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        }
+        return
+    }
+
+    if ob_inst_is_impure_op(op) {
+        ob_env_invalidate_all(env)
+    }
+}
+
+fn ob_walk_expr(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                index: DomainMap[u32, i64], val_id: u32,
+                visited: DomainMap[i64, bool], depth: i64) {
+    if val_id == CBPIR_NONE || depth > 64 { return }
+    let gi = ob_inst_at(pod, index, val_id)
+    if gi < 0 { return }
+    ob_walk_expr_gi(env, pool, pod, index, gi, visited, depth)
+}
+
+fn ob_try_min_clamp_branch(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                           index: DomainMap[u32, i64], ins: CbpirInst) -> bool {
+    if ins.op1 == CBPIR_NONE || ins.op2 != CBPIR_NONE { return false }
+    let Some(tblk) = ob_block_at(pool, pod, ins.op1) else { return false }
+    if tblk.insts_len != 1 || tblk.tail_inst != CBPIR_NONE { return false }
+    let lid = ob_extra(pool, tblk.insts_start, 0)
+    let sgi = ob_inst_at(pod, index, lid)
+    if sgi < 0 { return false }
+    let mut s = pool.insts.index_get(sgi)
+    if s.opcode == CBPIR_OP_EXPR_STMT && s.op1 >= 2 && ob_extra(pool, s.op0, 0) == CBPIR_XTAG_VALUE {
+        let igi = ob_inst_at(pod, index, ob_extra(pool, s.op0, 1))
+        if igi >= 0 { s = pool.insts.index_get(igi) }
+    }
+    if s.opcode != CBPIR_OP_SET || s.op1 < 4 { return false }
+    let tag = ob_extra(pool, s.op0, 0)
+    if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING { return false }
+    let n_sym = ob_extra(pool, s.op0, 1)
+    let rpos = ob_tagged_stride(tag)
+    if ob_extra(pool, s.op0, rpos) != CBPIR_XTAG_VALUE { return false }
+    let val_id = ob_extra(pool, s.op0, rpos + 1)
+    if env.escaped.contains(n_sym) { return false }
+    if ob_expr_has_impure(pool, pod, index, val_id, false) { return false }
+    let vaff = ob_affine(pool, pod, index, val_id)
+    if !vaff.valid || ob_term_mentions_sym(vaff.term, n_sym) || ob_term_is_escaped(env, vaff.term) {
+        return false
+    }
+    let cu = ob_unwrap_val(pool, pod, index, ins.op0)
+    let ci = ob_inst_at(pod, index, cu)
+    if ci < 0 { return false }
+    let cmp = pool.insts.index_get(ci)
+    if (cmp.flags & CBPIR_IF_FP) != 0 { return false }
+    let mut matches = false
+    if cmp.opcode == CBPIR_OP_LT || cmp.opcode == CBPIR_OP_LE {
+        matches = ob_same_val_or_var(pool, pod, index, cmp.op0, val_id) && ob_var_sym(pool, pod, index, cmp.op1) == n_sym
+    } else if cmp.opcode == CBPIR_OP_GT || cmp.opcode == CBPIR_OP_GE {
+        matches = ob_var_sym(pool, pod, index, cmp.op0) == n_sym && ob_same_val_or_var(pool, pod, index, cmp.op1, val_id)
+    }
+    if !matches { return false }
+    // `if val < n { n = val }` preserves all prior upper bounds `n <= T` and adds `n <= val`.
+    let was_nonneg = ob_prove_slack(env, ob_term_const(0), ob_term_sym(n_sym)) >= 0
+    ob_env_invalidate_rhs_sym(env, n_sym)
+    if vaff.offset <= 0 {
+        ob_env_add_fact(env, ob_term_sym(n_sym), vaff.term, -vaff.offset)
+    }
+    if was_nonneg && ob_expr_is_nonneg(env, pool, pod, index, val_id, 0) {
+        ob_env_add_fact(env, ob_term_const(0), ob_term_sym(n_sym), 0)
+    }
+    return true
+}
+
+fn ob_record_let_facts(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                       index: DomainMap[u32, i64], sym: u32, init_id: u32) {
+    if sym == CBPIR_NONE || env.escaped.contains(sym) { return }
+    if ob_expr_has_impure(pool, pod, index, init_id, true) { return }
+    let (is_min, ma, mb) = ob_match_min_expr(pool, pod, index, init_id)
+    if is_min {
+        ob_add_expr_upper_facts(env, pool, pod, index, ob_term_sym(sym), 0, ma, None, 0)
+        ob_add_expr_upper_facts(env, pool, pod, index, ob_term_sym(sym), 0, mb, None, 0)
+        if ob_expr_is_nonneg(env, pool, pod, index, ma, 0) &&
+           ob_expr_is_nonneg(env, pool, pod, index, mb, 0) {
+            ob_env_add_fact(env, ob_term_const(0), ob_term_sym(sym), 0)
+        }
+        return
+    }
+    let aff = ob_affine(pool, pod, index, init_id)
+    if !aff.valid { return }
+    if ob_term_mentions_sym(aff.term, sym) || ob_term_is_escaped(env, aff.term) { return }
+    if aff.offset == 0 {
+        ob_env_add_fact(env, ob_term_sym(sym), aff.term, 0)
+        ob_env_add_fact(env, aff.term, ob_term_sym(sym), 0)
+    } else if aff.offset < 0 {
+        ob_env_add_fact(env, ob_term_sym(sym), aff.term, -aff.offset)
+    } else {
+        ob_env_add_fact(env, aff.term, ob_term_sym(sym), aff.offset)
+    }
+    if aff.offset >= 0 && ob_term_is_nonneg(env, pool, aff.term, aff.tid) {
+        ob_env_add_fact(env, ob_term_const(0), ob_term_sym(sym), 0)
+    }
+}
+
+fn ob_handle_for_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                      index: DomainMap[u32, i64], ins: CbpirInst,
+                      visited: DomainMap[i64, bool], depth: i64) {
+    let Some(info) = ob_parse_for(pool, ins) else { return }
+    // Walk start & end expressions in the outer (pre-loop) environment.
+    if info.start_id != CBPIR_NONE {
+        ob_walk_expr(env, pool, pod, index, info.start_id, visited, depth + 1)
+    }
+    ob_walk_expr(env, pool, pod, index, info.end_id, visited, depth + 1)
+
+    let start_pure = info.start_id == CBPIR_NONE || !ob_expr_has_impure(pool, pod, index, info.start_id, true)
+    let end_pure = !ob_expr_has_impure(pool, pod, index, info.end_id, true)
+
+    let eff = ob_collect_block_effects(pool, pod, index, info.body_blk)
+    defer eff.mutated.drop()
+
+    // Check strict soundness preconditions for loop induction BCE.
+    let mut can_prove = start_pure && end_pure && !eff.has_impure && info.iv_sym != CBPIR_NONE &&
+                        !eff.mutated.contains(info.iv_sym) && !env.escaped.contains(info.iv_sym)
+    let mut iv_tid = info.iv_tid
+    if iv_tid == CBPIR_NONE && info.start_id != CBPIR_NONE {
+        let si = ob_inst_at(pod, index, info.start_id)
+        if si >= 0 { iv_tid = pool.insts.index_get(si).type_id }
+    }
+    if can_prove && !ob_is_word_int(pool, iv_tid) { can_prove = false }
+
+    // Check start >= 0 and signedness compatibility of end with iv_tid.
+    let start_nonneg = if info.start_id == CBPIR_NONE { true }
+        else { ob_expr_is_nonneg(env, pool, pod, index, info.start_id, 0) }
+    if !start_nonneg { can_prove = false }
+
+    if can_prove && ob_is_unsigned_word(pool, iv_tid) {
+        if !ob_expr_is_nonneg(env, pool, pod, index, info.end_id, 0) { can_prove = false }
+    } else if can_prove && ob_is_signed_word(pool, iv_tid) {
+        let ei = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, info.end_id))
+        if ei >= 0 {
+            let end_tid = pool.insts.index_get(ei).type_id
+            if !ob_is_signed_word(pool, end_tid) && !ob_is_small_unsigned(pool, end_tid) &&
+               ob_const_nonneg(pool, pod, index, info.end_id) == None {
+                can_prove = false
+            }
+        }
+    }
+
+    let mark = ob_env_save(env)
+    if eff.has_impure {
+        ob_env_invalidate_all(env)
+    } else {
+        ob_env_invalidate_map(env, eff.mutated)
+    }
+    ob_env_invalidate_sym(env, info.iv_sym)
+
+    if can_prove {
+        ob_env_add_fact(env, ob_term_const(0), ob_term_sym(info.iv_sym), 0)
+        let loop_d: i64 = if info.inclusive { 0 } else { 1 }
+        ob_add_expr_upper_facts(env, pool, pod, index, ob_term_sym(info.iv_sym), loop_d,
+                                info.end_id, Some(eff.mutated), 0)
+    }
+    ob_walk_block(env, pool, pod, index, info.body_blk, depth + 1)
+    ob_env_restore(env, mark)
+
+    if eff.has_impure { ob_env_invalidate_all(env) }
+    else { ob_env_invalidate_map(env, eff.mutated) }
+}
+
+fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                        index: DomainMap[u32, i64], ins: CbpirInst,
+                        visited: DomainMap[i64, bool], depth: i64) {
+    if ins.op1 < 4 || ob_extra(pool, ins.op0, 0) != CBPIR_XTAG_VALUE ||
+       ob_extra(pool, ins.op0, 2) != CBPIR_XTAG_BLOCK {
+        return
+    }
+    let cond_id = ob_extra(pool, ins.op0, 1)
+    let body_blk = ob_extra(pool, ins.op0, 3)
+
+    let eff = ob_collect_block_effects(pool, pod, index, body_blk)
+    defer eff.mutated.drop()
+    let cond_impure = ob_expr_has_impure(pool, pod, index, cond_id, false)
+
+    let iv = if !eff.has_impure && !cond_impure {
+        ob_find_while_iv(env, pool, pod, index, cond_id, 0)
+    } else {
+        ObWhileIv { valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false }
+    }
+
+    let mut scan = ObIvUpdateScan {
+        step1_count: 0, bad_writes: 0, first_stmt_idx: -1,
+        first_update_gi: -1, first_is_add_op: false,
+    }
+    if iv.valid {
+        scan = ob_scan_iv_updates_blk(pool, pod, index, body_blk, iv.iv_sym, iv.strict_upper, scan, 0)
+    }
+    let iv_ok = iv.valid && scan.bad_writes == 0 && scan.step1_count == 1
+
+    let mark = ob_env_save(env)
+    if eff.has_impure || cond_impure {
+        ob_env_invalidate_all(env)
+    } else {
+        ob_env_invalidate_map(env, eff.mutated)
+    }
+    // Walk cond in the loop-header invariant environment (before assuming cond == true).
+    if iv_ok {
+        ob_env_add_fact(env, ob_term_const(0), ob_term_sym(iv.iv_sym), 0)
+    }
+    ob_walk_expr(env, pool, pod, index, cond_id, visited, depth + 1)
+
+    // Build forbidden map for cond facts: every mutated sym EXCEPT iv_sym itself.
+    let forb = DomainMap[u32, bool].with_capacity(eff.mutated.len() + 2)
+    defer forb.drop()
+    let mkeys = eff.mutated.keys()
+    defer mkeys.drop()
+    let mut ki: i64 = 0
+    while ki < mkeys.len() {
+        let k = mkeys.index_get(ki)
+        if !iv_ok || k != iv.iv_sym { let _ = forb.insert(k, true) }
+        ki += 1
+    }
+
+    if iv_ok {
+        ob_add_cond_facts(env, pool, pod, index, cond_id, true, Some(forb), 0)
+    }
+
+    // Walk body statements in order; invalidate iv upper bounds at the first statement updating iv.
+    if let Some(blk) = ob_block_at(pool, pod, body_blk) {
+        let total = ob_block_len(blk)
+        let stop_at = if iv_ok && scan.first_stmt_idx >= 0 { scan.first_stmt_idx } else { total }
+        let mut si: i64 = 0
+        while si < total {
+            if iv_ok && si == stop_at {
+                // Mark step +1 as NO_OVERFLOW when strict upper bound guarantees iv < TYPE_MAX.
+                if iv.strict_upper && scan.first_update_gi >= 0 && scan.first_is_add_op {
+                    let uins = pool.insts.index_get(scan.first_update_gi)
+                    if uins.opcode == CBPIR_OP_UPDATE {
+                        ob_mark_flag(pool, scan.first_update_gi, CBPIR_FLAG_NO_OVERFLOW)
+                    } else if uins.opcode == CBPIR_OP_SET {
+                        let rpos = ob_tagged_stride(ob_extra(pool, uins.op0, 0))
+                        let rhs_gi = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, ob_extra(pool, uins.op0, rpos + 1)))
+                        if rhs_gi >= 0 && pool.insts.index_get(rhs_gi).opcode == CBPIR_OP_ADD {
+                            ob_mark_flag(pool, rhs_gi, CBPIR_FLAG_NO_OVERFLOW)
+                        }
+                    }
+                }
+                ob_env_invalidate_sym(env, iv.iv_sym)
+                ob_env_add_fact(env, ob_term_const(0), ob_term_sym(iv.iv_sym), 0)
+            }
+            let lid = ob_block_inst_local(pool, blk, si)
+            let gi = ob_inst_at(pod, index, lid)
+            if gi >= 0 {
+                ob_walk_stmt(env, pool, pod, index, gi, visited, depth + 1)
+            }
+            si += 1
+        }
+    }
+
+    ob_env_restore(env, mark)
+    if eff.has_impure || cond_impure { ob_env_invalidate_all(env) }
+    else { ob_env_invalidate_map(env, eff.mutated) }
+}
+
+fn ob_walk_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                index: DomainMap[u32, i64], gi: i64,
+                visited: DomainMap[i64, bool], depth: i64) {
+    if gi < 0 || gi >= pool.insts.len() || depth > 64 { return }
+    let ins = pool.insts.index_get(gi)
+    let op = ins.opcode
+
+    if op == CBPIR_OP_FOR {
+        ob_handle_for_stmt(env, pool, pod, index, ins, visited, depth)
+        return
+    }
+    if op == CBPIR_OP_WHILE {
+        ob_handle_while_stmt(env, pool, pod, index, ins, visited, depth)
+        return
+    }
+    if op == CBPIR_OP_ASSERT {
+        if ins.op1 >= 2 && ob_extra(pool, ins.op0, 0) == CBPIR_XTAG_VALUE {
+            let cond_id = ob_extra(pool, ins.op0, 1)
+            ob_walk_expr(env, pool, pod, index, cond_id, visited, depth + 1)
+            if !ob_expr_has_impure(pool, pod, index, cond_id, true) {
+                ob_add_cond_facts(env, pool, pod, index, cond_id, true, None, 0)
+            }
+        }
+        return
+    }
+    if op == CBPIR_OP_BRANCH {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        let cond_pure = !ob_expr_has_impure(pool, pod, index, ins.op0, true)
+        if ins.op1 != CBPIR_NONE {
+            let m = ob_env_save(env)
+            if cond_pure { ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0) }
+            ob_walk_block(env, pool, pod, index, ins.op1, depth + 1)
+            ob_env_restore(env, m)
+        }
+        if ins.op2 != CBPIR_NONE {
+            let m = ob_env_save(env)
+            if cond_pure { ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0) }
+            ob_walk_block(env, pool, pod, index, ins.op2, depth + 1)
+            ob_env_restore(env, m)
+        }
+        // Check `if b < n { n = b }` min-clamp pattern before generic invalidation.
+        if cond_pure && ob_try_min_clamp_branch(env, pool, pod, index, ins) {
+            return
+        }
+        let then_exits = ins.op1 != CBPIR_NONE && ob_block_always_exits(pool, pod, index, ins.op1, 0)
+        let else_exits = ins.op2 != CBPIR_NONE && ob_block_always_exits(pool, pod, index, ins.op2, 0)
+        if ins.op1 != CBPIR_NONE && !then_exits {
+            let teff = ob_collect_block_effects(pool, pod, index, ins.op1)
+            if teff.has_impure { ob_env_invalidate_all(env) } else { ob_env_invalidate_map(env, teff.mutated) }
+            teff.mutated.drop()
+        }
+        if ins.op2 != CBPIR_NONE && !else_exits {
+            let eeff = ob_collect_block_effects(pool, pod, index, ins.op2)
+            if eeff.has_impure { ob_env_invalidate_all(env) } else { ob_env_invalidate_map(env, eeff.mutated) }
+            eeff.mutated.drop()
+        }
+        if cond_pure {
+            if then_exits && !else_exits {
+                ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0)
+            } else if else_exits && !then_exits {
+                ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0)
+            }
+        }
+        return
+    }
+    if op == CBPIR_OP_LET {
+        ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        ob_env_invalidate_sym(env, ins.op0)
+        ob_record_let_facts(env, pool, pod, index, ins.op0, ins.op1)
+        return
+    }
+    if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE {
+        let tpos = if op == CBPIR_OP_UPDATE { ob_update_target_pos(pool, ins) } else { 0 }
+        let tag = ob_extra(pool, ins.op0, tpos)
+        let pay = ob_extra(pool, ins.op0, tpos + 1)
+        let rpos = tpos + ob_tagged_stride(tag)
+        if tag == CBPIR_XTAG_VALUE {
+            ob_walk_expr(env, pool, pod, index, pay, visited, depth + 1)
+        }
+        if rpos + 1 < ob_i64(ins.op1) && ob_extra(pool, ins.op0, rpos) == CBPIR_XTAG_VALUE {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, rpos + 1), visited, depth + 1)
+        }
+        if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING {
+            ob_env_invalidate_sym(env, pay)
+            if op == CBPIR_OP_SET && rpos + 1 < ob_i64(ins.op1) && ob_extra(pool, ins.op0, rpos) == CBPIR_XTAG_VALUE {
+                let rhs = ob_extra(pool, ins.op0, rpos + 1)
+                ob_record_let_facts(env, pool, pod, index, pay, rhs)
+            }
+        } else if tag == CBPIR_XTAG_VALUE {
+            if !ob_is_element_place(pool, pod, index, pay) {
+                let rsym = ob_root_local_sym(pool, pod, index, pay)
+                if rsym != CBPIR_NONE { ob_env_invalidate_sym(env, rsym) }
+                else { ob_env_invalidate_all(env) }
+            }
+        } else {
+            ob_env_invalidate_all(env)
+        }
+        return
+    }
+    if op == CBPIR_OP_STORE {
+        ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1)
+        ob_walk_expr(env, pool, pod, index, ins.op1, visited, depth + 1)
+        ob_env_invalidate_all(env)
+        return
+    }
+    if op == CBPIR_OP_EXPR_STMT {
+        let mut pos: i64 = 0
+        let elen = ob_i64(ins.op1)
+        while pos < elen {
+            let tag = ob_extra(pool, ins.op0, pos)
+            let stride = ob_tagged_stride(tag)
+            if pos + stride > elen { break }
+            if tag == CBPIR_XTAG_VALUE {
+                let vid = ob_extra(pool, ins.op0, pos + 1)
+                let vi = ob_inst_at(pod, index, vid)
+                if vi >= 0 {
+                    let vins = pool.insts.index_get(vi)
+                    let vop = vins.opcode
+                    if vop == CBPIR_OP_BRANCH || vop == CBPIR_OP_ASSERT || vop == CBPIR_OP_FOR ||
+                       vop == CBPIR_OP_WHILE || vop == CBPIR_OP_SET || vop == CBPIR_OP_UPDATE ||
+                       vop == CBPIR_OP_STORE || vop == CBPIR_OP_LET || vop == CBPIR_OP_CALL ||
+                       vop == CBPIR_OP_CALL_RESOLVED || vop == CBPIR_OP_ARRAY_SET {
+                        ob_walk_stmt(env, pool, pod, index, vi, visited, depth + 1)
+                    } else {
+                        ob_walk_expr_gi(env, pool, pod, index, vi, visited, depth + 1)
+                    }
+                }
+            } else if tag == CBPIR_XTAG_BLOCK {
+                ob_walk_block(env, pool, pod, index, ob_extra(pool, ins.op0, pos + 1), depth + 1)
+            }
+            pos += stride
+        }
+        return
+    }
+    if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+        let mut k: i64 = 0
+        while k < ob_i64(ins.op1) {
+            ob_walk_expr(env, pool, pod, index, ob_extra(pool, ins.op0, k), visited, depth + 1)
+            k += 1
+        }
+        if ob_is_assume_call(pool, ins) {
+            let cond_id = ob_extra(pool, ins.op0, 0)
+            if !ob_expr_has_impure(pool, pod, index, cond_id, true) {
+                ob_add_cond_facts(env, pool, pod, index, cond_id, true, None, 0)
+            }
+        } else if !ob_call_is_verified_min(pool, ins) {
+            ob_env_invalidate_all(env)
+        }
+        return
+    }
+    if op == CBPIR_OP_RETURN {
+        if ins.op0 != CBPIR_NONE { ob_walk_expr(env, pool, pod, index, ins.op0, visited, depth + 1) }
+        return
+    }
+    ob_walk_expr_gi(env, pool, pod, index, gi, visited, depth + 1)
+}
+
+fn ob_walk_block(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
+                 index: DomainMap[u32, i64], blk_id: u32, depth: i64) {
+    if blk_id == CBPIR_NONE || depth > 64 { return }
+    let Some(blk) = ob_block_at(pool, pod, blk_id) else { return }
+    let visited = DomainMap[i64, bool].with_capacity(32)
+    defer visited.drop()
+    let total = ob_block_len(blk)
+    let mut i: i64 = 0
+    while i < total {
+        let lid = ob_block_inst_local(pool, blk, i)
+        let gi = ob_inst_at(pod, index, lid)
+        if gi >= 0 {
+            if i == ob_i64(blk.insts_len) && blk.tail_inst != CBPIR_NONE {
+                ob_walk_expr_gi(env, pool, pod, index, gi, visited, depth + 1)
+            } else {
+                ob_walk_stmt(env, pool, pod, index, gi, visited, depth + 1)
+            }
+        }
+        i += 1
+    }
+}
+
+fn ob_pass_pod(pool: CbpirInternPool, pod: CbpirPod) {
+    if pod.insts_len == 0 || pod.blocks_len == 0 || pod.entry_block == CBPIR_NONE { return }
+    let (index, has_ssa_ctrl) = ob_inst_index(pool, pod)
+    defer index.drop()
+    if has_ssa_ctrl { return }
+
+    let env = ObEnv {
+        facts: DomainVec[ObFact].with_capacity(32),
+        undo_deact: DomainVec[i64].with_capacity(32),
+        escaped: DomainMap[u32, bool].with_capacity(16),
+        marked_insts: DomainMap[i64, bool].with_capacity(16),
+    }
+    defer {
+        env.facts.drop()
+        env.undo_deact.drop()
+        env.escaped.drop()
+        env.marked_insts.drop()
+    }
+    ob_prescan_pod_escapes(pool, pod, index, env.escaped)
+    ob_walk_block(env, pool, pod, index, pod.entry_block, 0)
+}
+
+pub fn cbpir_opt_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
+    let mut fi: i64 = 0
+    while fi < pool.pods.len() {
+        let pod = pool.pods.index_get(fi)
+        ob_pass_pod(pool, pod)
+        fi += 1
+    }
+    return Ok(void)
+}

@@ -1,3 +1,4 @@
+// verify_cmd: cmake --build build/local-dev --target libkova_llvm_bridge.dylib && python3 -B scripts/check_cpp_loc_guard.py && git diff --check
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
@@ -411,6 +412,109 @@ void capture_llvm_error(const llvm::DiagnosticInfo* info, void* data) {
         info->print(printer);
     }
 }
+
+class VectorizationRemarkHandler final : public llvm::DiagnosticHandler {
+public:
+    explicit VectorizationRemarkHandler(std::string& error) : error_(error) {}
+
+    bool handleDiagnostics(const llvm::DiagnosticInfo& info) override {
+        if (info.getSeverity() == llvm::DS_Error && error_.empty()) {
+            llvm::raw_string_ostream stream(error_);
+            llvm::DiagnosticPrinterRawOStream printer(stream);
+            info.print(printer);
+        }
+        if (const auto* remark = llvm::dyn_cast<llvm::DiagnosticInfoOptimizationBase>(&info))
+            handle_remark(*remark);
+        return true;
+    }
+
+    using llvm::DiagnosticHandler::isAnyRemarkEnabled;
+    bool isAnyRemarkEnabled() const override { return true; }
+    bool isPassedOptRemarkEnabled(llvm::StringRef pass) const override { return is_vec_pass(pass); }
+    bool isMissedOptRemarkEnabled(llvm::StringRef pass) const override { return is_vec_pass(pass); }
+    bool isAnalysisRemarkEnabled(llvm::StringRef pass) const override { return pass == "loop-vectorize"; }
+
+private:
+    struct AnalysisScope {
+        const llvm::Function* fn = nullptr;
+        const llvm::BasicBlock* region = nullptr;
+        std::string path;
+        unsigned line = 0;
+
+        bool matches(const AnalysisScope& other) const {
+            if (!fn || fn != other.fn) return false;
+            if (region && region == other.region) return true;
+            return line != 0 && line == other.line && path == other.path;
+        }
+    };
+
+    static AnalysisScope scope_of(const llvm::DiagnosticInfoOptimizationBase& remark) {
+        AnalysisScope scope{&remark.getFunction(), nullptr, {}, 0};
+        if (const auto* ir_remark = llvm::dyn_cast<llvm::DiagnosticInfoIROptimization>(&remark))
+            scope.region = ir_remark->getCodeRegion();
+        if (const auto loc = remark.getLocation(); loc.isValid()) {
+            scope.path = loc.getAbsolutePath();
+            scope.line = loc.getLine();
+        }
+        return scope;
+    }
+
+    static bool is_vec_pass(llvm::StringRef pass) { return pass == "loop-vectorize" || pass == "slp-vectorize"; }
+
+    void handle_remark(const llvm::DiagnosticInfoOptimizationBase& remark) {
+        const auto pass = remark.getPassName();
+        if (!is_vec_pass(pass)) return;
+        const auto kind = remark.getKind();
+        const auto scope = scope_of(remark);
+        if (kind == llvm::DK_OptimizationRemarkAnalysis || kind == llvm::DK_OptimizationRemarkAnalysisFPCommute ||
+            kind == llvm::DK_OptimizationRemarkAnalysisAliasing) {
+            if (pass == "loop-vectorize") {
+                last_analysis_ = remark.getMsg();
+                last_analysis_scope_ = scope;
+            }
+            return;
+        }
+        if (kind != llvm::DK_OptimizationRemark && kind != llvm::DK_OptimizationRemarkMissed) return;
+        const auto loc = remark.getLocation();
+        if (loc.isValid()) llvm::errs() << loc.getAbsolutePath() << ':' << loc.getLine();
+        else llvm::errs() << remark.getFunction().getName();
+        llvm::errs() << ": vec-remark: ";
+        if (kind == llvm::DK_OptimizationRemark) {
+            if (pass == "loop-vectorize") {
+                last_analysis_.clear();
+                last_analysis_scope_ = {};
+            }
+            llvm::errs() << "vectorized: " << remark.getMsg() << '\n';
+            return;
+        }
+        std::string msg = remark.getMsg();
+        if (pass == "loop-vectorize" && msg == "loop not vectorized" &&
+            !last_analysis_.empty() && last_analysis_scope_.matches(scope))
+            msg = last_analysis_;
+        if (pass == "loop-vectorize") {
+            last_analysis_.clear();
+            last_analysis_scope_ = {};
+        }
+        llvm::errs() << "missed: " << missed_guidance(msg) << '\n';
+    }
+
+    static std::string missed_guidance(llvm::StringRef msg) {
+        if (msg.contains_insensitive("keel_trap") || msg.contains_insensitive("overflow") ||
+            msg.contains_insensitive("nsw") || msg.contains_insensitive("nuw") || msg.contains_insensitive("trap"))
+            return "overflow check -> use wrapping_add or std.simd";
+        if (msg.contains_insensitive("bounds") || msg.contains_insensitive("slice") ||
+            msg.contains_insensitive("out of bounds"))
+            return "bounds check -> prove bound <= slice.len()";
+        std::string reason = msg.trim().str();
+        if (const auto end = reason.find('\n'); end != std::string::npos) reason.resize(end);
+        if (reason.size() > 240) { reason.resize(240); reason += "..."; }
+        return reason;
+    }
+
+    std::string& error_;
+    std::string last_analysis_;
+    AnalysisScope last_analysis_scope_;
+};
 
 // raw_fd_ostream treats unhandled write failures as fatal in its destructor.
 class ObjectOutput : public llvm::raw_fd_ostream {
@@ -874,7 +978,17 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         pipeline.addPass(llvm::ModuleThreadSanitizerPass());
         pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
     }
+    const bool remarks = level != llvm::OptimizationLevel::O0 &&
+        keel::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
+    if (!remarks) {
+        run_pipeline(*cgu.module, builder, pipeline);
+        return;
+    }
+    auto prior = cgu.context.getDiagnosticHandler();
+    cgu.context.setDiagnosticHandler(
+        std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
     run_pipeline(*cgu.module, builder, pipeline);
+    cgu.context.setDiagnosticHandler(std::move(prior));
 }
 
 template <typename Write>
