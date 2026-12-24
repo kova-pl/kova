@@ -6,6 +6,7 @@
 // verify_cmd: KOVA=./build/kova python3 -B tests/cli/test_vec_inference.py
 package kova_stage1
 
+import stage1.abi_flags.{CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG}
 import runtime_abi
 import stage1.abi_flags.{
     cbpir_simd_builtin, CBPIR_SIMD_SPLAT, CBPIR_SIMD_LOAD, CBPIR_SIMD_STORE,
@@ -133,32 +134,89 @@ fn builtin_layout_of(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: 
         if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() {
             return (0, if row.align > 0 { builtin.to[i64](row.align) } else { 1 })
         }
-        let td = hir.types.index_get(hir_i64(def_id))
-        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
-        let mut ai: i64 = 0
-        while ai < hir_i64(row.extra_len) {
-            args.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
-            ai += 1
-        }
-        let packed = (row.cbpir_flags & 1) != 0
-        let mut size: i64 = 0
-        let mut max_align: i64 = if row.align > 0 { builtin.to[i64](row.align) } else { 1 }
-        let mut fi: i64 = 0
-        while fi < hir_i64(td.field_len) {
-            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
-            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
-            let (fs, fa0) = builtin_layout_of(hir, ctx, fty, depth + 1)
-            if fa0 <= 0 { args.destroy(); return (0, 0) }
-            let mut fa = if packed { 1 } else { fa0 }
-            if fd.align > 0 && builtin.to[i64](fd.align) > fa { fa = builtin.to[i64](fd.align) }
-            size = builtin_align_up(size, fa) + fs
-            if fa > max_align { max_align = fa }
-            fi += 1
-        }
-        args.destroy()
-        return (builtin_align_up(size, max_align), max_align)
+        let layout = builtin_struct_layout(hir, ctx, tid, hir.types.index_get(hir_i64(def_id)), depth, -1)
+        return (layout.0, layout.1)
     }
     return (0, 0)
+}
+
+struct BuiltinFieldLayout {
+    index: i64,
+    tid: TypeId,
+    size: i64,
+    align: i64,
+}
+
+// Keep declaration indices intact for field lookup and generic substitution.
+fn builtin_struct_layout(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, td: HirTypeDef,
+                         depth: i64, wanted: i64) -> (i64, i64, i64, TypeId) {
+    let row = hir.pool.type_row(tid)
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.destroy()
+    for i in 0..hir_i64(row.extra_len) {
+        args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+    }
+    let packed = (row.cbpir_flags & CBPIR_TYF_PACKED) != 0
+    let transparent = (row.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0
+    let reorder = td.field_len > 1 && (row.cbpir_flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C |
+        CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) == 0
+    let mut fields = DomainVec[BuiltinFieldLayout].with_capacity(hir_i64(td.field_len))
+    defer fields.destroy()
+    let mut max_align: i64 = if !transparent && row.align > 0 { hir_i64(row.align) } else { 1 }
+    for i in 0..hir_i64(td.field_len) {
+        let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+        let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+        let (fs, natural) = builtin_layout_of(hir, ctx, fty, depth + 1)
+        if natural <= 0 { return (0, 0, 0, HIR_NONE) }
+        let mut fa = if packed && !transparent { 1 } else { natural }
+        if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }
+        if transparent && fs == 0 { fa = 1 }
+        if fa > max_align { max_align = fa }
+        let field = BuiltinFieldLayout { index: i, tid: fty, size: fs, align: fa }
+        fields.push(field)
+        let mut j = i
+        while reorder && j > 0 && fields.index_get(j - 1).align < fa {
+            fields.index_set(j, fields.index_get(j - 1))
+            j -= 1
+        }
+        if j != i { fields.index_set(j, field) }
+    }
+    let mut size: i64 = 0
+    let mut offset: i64 = 0
+    let mut selected = HIR_NONE
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        size = builtin_align_up(size, field.align)
+        if field.index == wanted {
+            offset = if transparent && field.size == 0 { 0 } else { size }
+            selected = field.tid
+        }
+        size += field.size
+    }
+    return (builtin_align_up(size, max_align), max_align, offset, selected)
+}
+
+pub fn validate_transparent_structs(hir: TypedHir, ctx: HirResolveContext) -> void {
+    for i in 0..hir.types.len() {
+        let td = hir.types.index_get(i)
+        if td.is_imported || td.kind != HIR_TY_STRUCT || (td.cbpir_flags & CBPIR_TYF_TRANSPARENT) == 0 { continue }
+        if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED)) != 0 {
+            hir.diags.error("E0225", td.span, "transparent representation cannot be combined with C or packed")
+            continue
+        }
+        let mut count: i64 = 0
+        for j in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + j)
+            if fd.align > 0 {
+                hir.diags.error("E0225", td.span, "transparent fields cannot have explicit alignment")
+            }
+            let (size, alignment) = builtin_layout_of(hir, ctx, fd.type_id, 0)
+            if size > 0 || alignment == 0 { count += 1 }
+        }
+        if count != 1 {
+            hir.diags.error("E0225", td.span, "transparent representation requires exactly one non-zero-sized field")
+        }
+    }
 }
 
 fn builtin_collect_offset_path(arena: AstArena, ast_id: u32, out: DomainVec[String]) -> bool {
@@ -217,34 +275,13 @@ fn builtin_offset_of_value(arena: AstArena, hir: TypedHir, ctx: HirResolveContex
                 }
                 fi += 1
             }
-            let args = DomainVec[u32].with_capacity(hir_i64(cur_row.extra_len))
-            let mut ai: i64 = 0
-            while ai < hir_i64(cur_row.extra_len) {
-                args.push(hir.pool.extra_at(cur_row.extra_start + hir_u32(ai)))
-                ai += 1
+            let layout = builtin_struct_layout(hir, ctx, cur_tid, td, 0, field_index)
+            if layout.1 <= 0 || layout.3 == HIR_NONE {
+                hir.diags.error("E0204", node.span, "builtin.offset_of cannot compute the layout of a field type")
+                return None
             }
-            let mut selected_tid = field.type_id
-            fi = 0
-            while fi <= field_index {
-                let scan_field = hir.fields.index_get(hir_i64(td.field_start) + fi)
-                let scan_tid = if args.len() > 0 { hir_subst_type_list(hir, scan_field.type_id, args) } else { scan_field.type_id }
-                let (scan_size, scan_align0) = builtin_layout_of(hir, ctx, scan_tid, 0)
-                if scan_align0 <= 0 {
-                    hir.diags.error("E0204", node.span, "builtin.offset_of cannot compute the layout of a field type")
-                    return None
-                }
-                let mut scan_align = if (cur_row.cbpir_flags & 1) != 0 { 1 } else { scan_align0 }
-                if scan_field.align > 0 && builtin.to[i64](scan_field.align) > scan_align { scan_align = builtin.to[i64](scan_field.align) }
-                offset = builtin_align_up(offset, scan_align)
-                if fi == field_index {
-                    selected_tid = scan_tid
-                } else {
-                    offset += scan_size
-                }
-                fi += 1
-            }
-            args.destroy()
-            cur_tid = selected_tid
+            offset += layout.2
+            cur_tid = layout.3
             if pi + 1 < path.len() && hir.pool.type_row(cur_tid).kind != HIR_TY_STRUCT {
                 hir.diags.error("E0204", node.span, "builtin.offset_of nested path requires every intermediate field to be a struct")
                 return None
@@ -358,7 +395,10 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "builtin.offset_of")
     let is_typed_alloc = str_eq(bname, "keel_typed_alloc_raw")
     let is_ptr_mem = is_typed_alloc || str_eq(bname, "ptr_load") || str_eq(bname, "ptr_store")
-    let is_builtin_ns = str_eq(bname, "builtin.to") || str_eq(bname, "builtin.lossy_to") ||
+    let hint = str_eq(bname, "builtin.likely") || str_eq(bname, "builtin.unlikely")
+    let bool_intrinsic = hint || str_eq(bname, "builtin.assume")
+    let prefetch = str_eq(bname, "builtin.prefetch_read") || str_eq(bname, "builtin.prefetch_write")
+    let is_builtin_ns = bool_intrinsic || prefetch || str_eq(bname, "builtin.to") || str_eq(bname, "builtin.lossy_to") ||
         str_eq(bname, "builtin.try_to") || str_eq(bname, "builtin.narrow") || str_eq(bname, "builtin.assert") ||
         str_eq(bname, "builtin.assert_msg") || str_eq(bname, "builtin.assert_eq") ||
         str_eq(bname, "builtin.bitcast") || str_eq(bname, "builtin.truncate") || str_eq(bname, "builtin.addr") ||
@@ -436,7 +476,7 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
             assert_eq_lhs_ast = arg_ast
         }
         let mut aexp: TypeId = HIR_NONE
-        if (str_eq(bname, "assert") || str_eq(bname, "assert_msg") ||
+        if (bool_intrinsic || str_eq(bname, "assert") || str_eq(bname, "assert_msg") ||
             str_eq(bname, "builtin.assert") || str_eq(bname, "builtin.assert_msg")) && ai == 0 {
             aexp = HIR_TID_BOOL
         }
@@ -515,7 +555,24 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     if str_eq(bname, "builtin.uninit") && (targs.len() != 1 || a_len != 0) {
         hir.diags.error("E0202", node.span, "builtin.uninit requires one type argument and zero value arguments")
     }
-    if is_size || is_typed_alloc {
+    if bool_intrinsic {
+        if has_targ || a_len != 1 || hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id != HIR_TID_BOOL {
+            hir.diags.error("E0202", node.span, bname + " requires one bool argument")
+        }
+        if hint { ret_ty = HIR_TID_BOOL }
+    } else if prefetch {
+        if has_targ || a_len != 2 {
+            hir.diags.error("E0202", node.span, bname + " requires an address and locality")
+        } else {
+            let kind = hir.pool.type_row(hir.exprs.index_get(hir_i64(args_out.index_get(0))).type_id).kind
+            if kind != HIR_TY_PTR && kind != HIR_TY_PTR_MUT && kind != HIR_TY_USIZE {
+                hir.diags.error("E0202", node.span, "prefetch address must be a pointer or usize")
+            }
+            if !hir.pool.is_int(hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id) {
+                hir.diags.error("E0202", node.span, "prefetch locality must be an integer")
+            }
+        }
+    } else if is_size || is_typed_alloc {
         ret_ty = HIR_TID_I64
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr_load") {
@@ -1101,7 +1158,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_arg_exp = HIR_TID_STRING
             }
         } else if rrow.kind == HIR_TY_SLICE || rrow.kind == HIR_TY_SLICE_MUT {
-            if str_eq(mname, "len") && a_len == 0 {
+            if str_eq(mname, "prefetch_read") || str_eq(mname, "prefetch_write") {
+                if a_len != 1 || meth_targs_ast != AST_NONE {
+                    hir.diags.error("E0202", node.span, "slice prefetch requires one i64 index")
+                }
+                prim_bname = if str_eq(mname, "prefetch_read") { "$prim.slice_prefetch_read" } else { "$prim.slice_prefetch_write" }
+                prim_arg_exp = HIR_TID_I64
+                prim_ret = HIR_TID_VOID
+            } else if str_eq(mname, "len") && a_len == 0 {
                 prim_bname = "$prim.len"
                 prim_ret = HIR_TID_I64
             } else if str_eq(mname, "is_empty") && a_len == 0 {
@@ -1209,6 +1273,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             ai += 1
         }
         if !str_eq(prim_bname, "") {
+            if starts_with(prim_bname, "$prim.slice_prefetch_") && a_len == 1 &&
+                hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id != HIR_TID_I64 {
+                hir.diags.error("E0202", node.span, "slice prefetch index must be i64")
+            }
             if str_eq(prim_bname, "$prim.maybe_uninit_write") && args_out.len() >= 2 {
                 let val_ty = hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id
                 if !hir.pool.types_compatible(rrow.first, val_ty) {

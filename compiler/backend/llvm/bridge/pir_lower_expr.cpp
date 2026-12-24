@@ -404,6 +404,7 @@ bool PirLowerer::emit_equal(FnCtx& fctx, const PirVal& a, const PirVal& b,
         if (!sinfo) return false;
         llvm::Value* acc = llvm::ConstantInt::getTrue(ctx_);
         for (const auto& f : sinfo->fields) {
+            if (f.omitted_zst) continue;
             llvm::SmallVector<unsigned, 2> idx;
             if (f.custom_layout) idx.push_back(0u);
             idx.push_back(f.phys_index);
@@ -1169,6 +1170,7 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
                         llvm::Value* agg = v;
                         for (size_t fi = 0; fi < sinfo->fields.size(); ++fi) {
                             const auto& fd = sinfo->fields[fi];
+                            if (fd.omitted_zst) continue;
                             llvm::Value* fv = builder_.CreateExtractValue(agg, {fd.phys_index});
                             llvm::Value* efv = fv;
                             if (!evac_val(fv, fd.type_id, efv)) return false;
