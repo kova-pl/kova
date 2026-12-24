@@ -408,3 +408,107 @@ fn test_arena_rotation_does_not_shallow_copy_unowned_engine() {
     lsp_server_destroy(next_server)
     next_arena.destroy()
 }
+
+@test("7. LSP params: null accepted for shutdown and exit while invalid params remain rejected")
+fn test_params_null_shutdown_and_exit() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        let init = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", test_query)
+        assert_msg(test_raw(init, "result.capabilities.textDocumentSync") == "1", "initialize ok")
+
+        // Ordinary query method with "params": null must still fail with -32602 Invalid params
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":null}", test_query), -32602)
+        // Non-object/array/null primitive params must still fail with -32600 Invalid Request
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
+
+        // Standard LSP clients (VS Code, Neovim, Helix, Emacs) send "params": null for shutdown & exit
+        let shut = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\",\"params\":null}", test_query)
+        assert_msg(test_raw(shut, "result") == "null", "shutdown with params:null returns result:null")
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/symbol\"}", test_query), -32600)
+
+        let exit_out = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}", test_query)
+        assert_msg(exit_out == "", "exit notification produces no reply")
+        assert_msg(lsp_exited(server), "server must exit after exit with params:null")
+        assert_eq(lsp_exit_status(server), 0)
+
+        // Transport loop with "params": null shutdown + exit must terminate cleanly with exit code 0
+        let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") +
+            test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}") +
+            test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+        let chunks = DomainVec[String].new(); defer chunks.drop()
+        let replies = DomainVec[String].new(); defer replies.drop()
+        chunks.push(stream)
+        let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
+            |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
+        assert_eq(status, 0)
+        assert_eq(replies.len(), 2)
+    }
+}
+
+@test("8. Cross-package definition and hover exact owner_name match for associated and free functions")
+fn test_cross_pkg_exact_owner_name_resolution() {
+    let arena = ArenaMgr.create(ByteSize.b(33554432)); defer arena.destroy()
+    with (mem: arena) {
+        let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+        server.use_semantic_cache = true
+        let _init = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+
+        let dep_uri = "file:///__lsp_owner_match__/dep.kova"
+        let main_uri = "file:///__lsp_owner_match__/main.kova"
+        let dep_src = "package dep_owner\n" +
+            "pub struct Foo { pub x: i64 }\n" +
+            "impl Foo {\n" +
+            "    pub fn new() -> Foo { return Foo { x: 1 } }\n" +
+            "    pub fn helper() -> i64 { return 10 }\n" +
+            "}\n" +
+            "pub struct Bar { pub y: i64 }\n" +
+            "impl Bar {\n" +
+            "    pub fn new() -> Bar { return Bar { y: 2 } }\n" +
+            "}\n" +
+            "pub fn helper() -> i64 { return 20 }\n"
+        let main_src = "package main_owner\n" +
+            "import dep_owner\n" +
+            "pub fn run() -> i64 {\n" +
+            "    let b = Bar.new()\n" +
+            "    return b.y + helper()\n" +
+            "}\n"
+
+        let _od = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(dep_uri) + ",\"version\":1,\"text\":" + test_quote(dep_src) + "}}}")
+        let _om = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" +
+            test_quote(main_uri) + ",\"version\":1,\"text\":" + test_quote(main_src) + "}}}")
+
+        // Bar.new() must resolve to Bar.new (line 8 in dep_src, returning Bar), NOT Foo.new (line 3)
+        let bar_call_off = (find_byte_offset(main_src, "Bar.new()", 0) ?? { -1 }) + 5
+        assert_msg(bar_call_off > 0, "find Bar.new()")
+        let bar_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, bar_call_off)) + "}"
+        let bar_def = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":" + bar_params + "}")
+        assert_eq(test_str(bar_def, "result.uri"), dep_uri)
+        assert_eq(test_int(bar_def, "result.range.start.line"), 8)
+        let bar_hover = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":" + bar_params + "}")
+        assert_msg(contains(test_str(bar_hover, "result.contents.value"), "-> Bar"), "Bar.new hover must return Bar: " + bar_hover)
+
+        // helper() must resolve to top-level helper (line 10 in dep_src), NOT Foo.helper (line 4)
+        let helper_call_off = (find_byte_offset(main_src, "helper()", 0) ?? { -1 }) + 2
+        assert_msg(helper_call_off > 0, "find helper()")
+        let helper_params = "{\"textDocument\":{\"uri\":" + test_quote(main_uri) + "},\"position\":" +
+            lsp_position_json(lsp_position(main_src, helper_call_off)) + "}"
+        let helper_def = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/definition\",\"params\":" + helper_params + "}")
+        assert_eq(test_str(helper_def, "result.uri"), dep_uri)
+        assert_eq(test_int(helper_def, "result.range.start.line"), 10)
+        let helper_hover = lsp_dispatch_default(mut server,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":" + helper_params + "}")
+        assert_msg(contains(test_str(helper_hover, "result.contents.value"), "fn helper() -> i64"), "helper hover: " + helper_hover)
+
+        let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}")
+        let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+        assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown after cross-pkg nav")
+    }
+}

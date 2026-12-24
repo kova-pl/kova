@@ -176,8 +176,71 @@ fn obs_test_scope(test: fn() -> void) {
     defer arena.destroy()
     with (mem: arena) { test() }
 }
+fn obs_test_slice_edges_and_scale() {
+    // (a) Equal-timestamp stability + (c) self-exclusion, equal-timestamp neighbor, and u64 < 1_000_000 non-underflow
+    let mut ev1 = obs_empty_evidence("b")
+    ev1.start = 0; ev1.end = 10000000
+    // Isolated single tagged event at time=10 (< 1_000_000) must NOT correlate with itself (i == j excluded)
+    ev1.events.push(ObsEvent { time: 10, entity: 101, tag: 7, generation: 1, site: 1, worker: 0, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0 })
+    let s_iso = obs_slice(mut ev1, OBS_OK, 1, 7, 0, "")
+    assert_eq(s_iso.correlated.len(), 0)
+
+    // Two equal-timestamp events at time=500 (< 1_000_000): capture order (entity 201 then 202) must be preserved
+    let mut ev2 = obs_empty_evidence("b")
+    ev2.start = 0; ev2.end = 10000000
+    ev2.events.push(ObsEvent { time: 500, entity: 201, tag: 7, generation: 1, site: 1, worker: 0, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0 })
+    ev2.events.push(ObsEvent { time: 500, entity: 202, tag: 99, generation: 1, site: 1, worker: 1, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0 })
+    ev2.events.push(ObsEvent { time: 500, entity: 203, tag: 7, generation: 1, site: 1, worker: 2, kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0 })
+    let s_eq = obs_slice(mut ev2, OBS_OK, 1, 7, 0, "")
+    assert_eq(s_eq.correlated.len(), 3)
+    assert_msg(contains(s_eq.correlated.index_get(0), "\"entity_id\":201"), "equal-timestamp stability index 0")
+    assert_msg(contains(s_eq.correlated.index_get(1), "\"entity_id\":202"), "equal-timestamp stability index 1")
+    assert_msg(contains(s_eq.correlated.index_get(2), "\"entity_id\":203"), "equal-timestamp stability index 2")
+
+    // (b) Duplicate IO 262/263 endpoints must be rejected as ambiguous; unique pair still emitted in (peer, peer_generation) order
+    let mut ev3 = obs_empty_evidence("b")
+    ev3.start = 0; ev3.end = 10000000
+    // Ambiguous token 10 (two 262 starts, one 263 end) -> dropped
+    ev3.events.push(ObsEvent { time: 100, entity: 1, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: 10, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 110, entity: 2, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: 10, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 120, entity: 3, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: 10, peer_generation: 1, interval: 0 })
+    // Ambiguous token 20 (one 262 start, two 263 ends) -> dropped
+    ev3.events.push(ObsEvent { time: 200, entity: 4, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: 20, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 210, entity: 5, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: 20, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 220, entity: 6, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: 20, peer_generation: 1, interval: 0 })
+    // Valid unique tokens 30 and 5 (pushed out of order -> must emit token 5 then token 30)
+    ev3.events.push(ObsEvent { time: 300, entity: 7, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: 30, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 350, entity: 8, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: 30, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 400, entity: 9, tag: 7, generation: 1, site: 1, worker: 0, kind: 262, flags: 0, peer: 5, peer_generation: 1, interval: 0 })
+    ev3.events.push(ObsEvent { time: 450, entity: 10, tag: 7, generation: 1, site: 1, worker: 0, kind: 263, flags: 0, peer: 5, peer_generation: 1, interval: 0 })
+    let s_io = obs_slice(mut ev3, OBS_OK, 1, 7, 0, "")
+    assert_eq(s_io.edges.len(), 2)
+    assert_msg(contains(s_io.edges.index_get(0), "\"token_id\":5,"), "io_token_match ordered by peer asc (5 first)")
+    assert_msg(contains(s_io.edges.index_get(1), "\"token_id\":30,"), "io_token_match ordered by peer asc (30 second)")
+
+    // (d) Scale verification: E = 4096 reverse-ordered multi-worker events + 512 IO pairs + unproved correlation scan
+    let mut ev4 = obs_empty_evidence("b")
+    ev4.start = 0; ev4.end = 100000000000
+    for p in 0..512 {
+        let base_t = builtin.lossy_to[u64]((4096 - p) * 2000000)
+        let tok = builtin.lossy_to[u64](1000 + p)
+        ev4.events.push(ObsEvent { time: base_t + 500, entity: builtin.lossy_to[u64](200 + (p % 16)), tag: 42, generation: 1, site: 10, worker: builtin.lossy_to[u64](p % 8), kind: 263, flags: 0, peer: tok, peer_generation: 1, interval: 0 })
+        ev4.events.push(ObsEvent { time: base_t, entity: builtin.lossy_to[u64](100 + (p % 16)), tag: 42, generation: 1, site: 9, worker: builtin.lossy_to[u64]((p + 1) % 8), kind: 262, flags: 0, peer: tok, peer_generation: 1, interval: 0 })
+    }
+    let rem: i64 = 4096 - 1024
+    for i in 0..rem {
+        let idx = rem - 1 - i
+        let t = builtin.lossy_to[u64](1000000 + idx * 500000)
+        let tg: u64 = if (idx % 4) == 0 { 42 } else { 99 }
+        ev4.events.push(ObsEvent { time: t, entity: builtin.lossy_to[u64](5000 + idx), tag: tg, generation: 1, site: 20, worker: builtin.lossy_to[u64](idx % 8), kind: 10, flags: 0, peer: 0, peer_generation: 0, interval: 0 })
+    }
+    let s_scale = obs_slice(mut ev4, OBS_OK, 1, 42, 0, "")
+    assert_eq(s_scale.edges.len(), 512)
+    assert_eq(s_scale.correlated.len(), 2303)
+}
 fn main() -> i64 {
     obs_test_scope(obs_test_exchange)
     obs_test_scope(obs_test_wire); obs_test_scope(obs_test_agent); obs_test_scope(obs_test_pages); obs_test_scope(obs_test_backpressure)
+    obs_test_scope(obs_test_slice_edges_and_scale)
     return 0
 }

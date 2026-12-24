@@ -22,6 +22,7 @@ Assertion map:
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -454,6 +455,24 @@ class DocToolTests(unittest.TestCase):
                 for entry in search),
             "search-index.json does not cover cross-module types",
         )
+        search_js_path = site / "search.js"
+        search_js = search_js_path.read_text(encoding="utf-8")
+        self.assertTrue(
+            search_js.startswith("(() => {\n") and search_js.endswith("})();\n"),
+            "search.js must be wrapped in a syntactically valid IIFE",
+        )
+        node_bin = shutil.which("node")
+        if node_bin:
+            syntax = subprocess.run(
+                [node_bin, "--check", str(search_js_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                syntax.returncode,
+                0,
+                f"search.js failed node --check: {syntax.stderr}",
+            )
 
     def test_doctests(self):
         result = self.run_doctest(self.package)

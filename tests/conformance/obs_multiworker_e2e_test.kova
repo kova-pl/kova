@@ -836,3 +836,42 @@ fn test_worker_ipc_ingestion_uses_reopened_generation() -> void {
     free_native_plan(plan_addr)
     println("[PASS] Test 9: worker IPC ingestion propagates reopened session generation")
 }
+
+@io
+@test("Hindsight single-shard 5000 writes coalesce into 1 DroppedRange with exact evicted_total")
+fn test_hindsight_single_shard_dropped_range_coalescing() -> void {
+    let mut hr = HindsightFlightRecorder.new(16384)
+    let mut i: i64 = 0
+    while i < 5000 {
+        hr.record_event(0, 5000, 100000 + i * 100, "tr-coal", "sp-coal", "sp-root", "ev", 256, i, 0)
+        i += 1
+    }
+    check(hr.used_bytes <= 16384, "Hindsight used_bytes must stay within 16KB")
+    check(hr.evicted_total > 0, "5000 records must trigger ring evictions")
+    check(hr.dropped_ranges.len() == 1, "single-shard contiguous evictions must coalesce into 1 DroppedRange")
+    check(hr.dropped_ranges.index_get(0).dropped_count == hr.evicted_total, "coalesced dropped_count must equal evicted_total")
+    hr.destroy()
+}
+
+@io
+@test("Hindsight rotating worker_id 5000 writes stay bounded <= 64 ranges with exact total and bounded snapshot")
+fn test_hindsight_rotating_workers_dropped_ranges_bounded() -> void {
+    let mut hr = HindsightFlightRecorder.new(16384)
+    let mut i: i64 = 0
+    while i < 5000 {
+        hr.record_event(i % 8, 6000 + (i % 8), 200000 + i * 100, "tr-rot", "sp-rot", "sp-root", "ev", 256, i, 0)
+        i += 1
+    }
+    check(hr.used_bytes <= 16384, "Hindsight used_bytes must stay within 16KB")
+    check(hr.dropped_ranges.len() <= 64, "dropped_ranges must be hard-capped at 64")
+    let mut total_dropped: i64 = 0
+    let mut di: i64 = 0
+    while di < hr.dropped_ranges.len() {
+        total_dropped += hr.dropped_ranges.index_get(di).dropped_count
+        di += 1
+    }
+    check(total_dropped == hr.evicted_total, "sum of dropped_count across bounded ranges must strictly equal evicted_total")
+    let snap = hr.trigger_snapshot("bounded_check", 100000000000)
+    check(byte_len(snap.snapshot_json) < 65536, "snapshot_json must remain strictly bounded (< 65536 bytes)")
+    hr.destroy()
+}
