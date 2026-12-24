@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import platform
+import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -34,6 +36,18 @@ def _resolve_kova_bin() -> Path:
 
 
 KOVA = _resolve_kova_bin()
+
+
+def _find_objdump() -> str | None:
+    for candidate in (
+        shutil.which("llvm-objdump"),
+        "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+        "/usr/local/opt/llvm/bin/llvm-objdump",
+        shutil.which("objdump"),
+    ):
+        if candidate and Path(candidate).exists():
+            return str(candidate)
+    return None
 
 
 WRAPPING_ALL_WIDTHS_SOURCE = """\
@@ -388,18 +402,27 @@ fn main() -> i64 {
 """
 
 WIN64_NICHE_ZERO_BYTES_ARRAY_SOURCE = """\
+struct OptArrayHolder {
+    lead: u8,
+    arr: [16]Option[bool],
+}
+
 fn check_opt_bool_array() -> i64 {
     let sentinel: u64 = 0x1122334455667788
-    let arr: [16]Option[bool] = [
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-    ]
+    let holder = OptArrayHolder {
+        lead: 7,
+        arr: [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ],
+    }
     let sentinel2: u64 = 0x1122334455667788
     if sentinel != 0x1122334455667788 { return 1 }
     if sentinel2 != 0x1122334455667788 { return 2 }
+    if holder.lead != 7 { return 3 }
     let mut i: i64 = 0
     while i < 16 {
-        if arr[i].is_some() { return 3 + i }
+        if holder.arr[i].is_some() { return 4 + i }
         i += 1
     }
     return 0
@@ -416,8 +439,7 @@ fn main() -> i64 {
 
 class R35Win64NicheZeroBytesCrossTests(unittest.TestCase):
     def test_narrow_option_bool_zeroing_uses_byte_store_not_qword(self) -> None:
-        import shutil
-        objdump = shutil.which("objdump")
+        objdump = _find_objdump()
         for label, source in [
             ("packed16", WIN64_NICHE_ZERO_BYTES_STRUCT_SOURCE),
             ("array16", WIN64_NICHE_ZERO_BYTES_ARRAY_SOURCE),
@@ -458,13 +480,18 @@ class R35Win64NicheZeroBytesCrossTests(unittest.TestCase):
                         )
                         self.assertEqual(dis.returncode, 0, dis.stderr)
                         # Narrow 1-byte Option[bool] field/elements must zero with BYTE PTR, never unaligned QWORD PTR.
-                        self.assertIn("BYTE PTR [rsp+", dis.stdout)
-                        if label == "packed16":
-                            # No unaligned qword store at offset % 8 != 0 (such as +0xf for field `opt`).
-                            import re
-                            for m in re.finditer(r"mov\s+QWORD PTR \[rsp\+0x([0-9a-fA-F]+)\],rax", dis.stdout):
-                                off = int(m.group(1), 16)
-                                self.assertEqual(off % 8, 0, f"unaligned qword zero store at rsp+0x{off:x}")
+                        self.assertRegex(
+                            dis.stdout,
+                            re.compile(r"\bbyte\s+ptr\s+\[rsp\s*\+", re.IGNORECASE),
+                        )
+                        # No unaligned qword store at offset % 8 != 0 (such as +0xf for `opt` or +1..+7 for `arr`).
+                        for m in re.finditer(
+                            r"\bmov\s+qword\s+ptr\s+\[rsp\s*\+\s*(0x[0-9a-fA-F]+|[0-9]+)\]\s*,\s*rax\b",
+                            dis.stdout,
+                            re.IGNORECASE,
+                        ):
+                            off = int(m.group(1), 0)
+                            self.assertEqual(off % 8, 0, f"unaligned qword zero store at rsp+0x{off:x}")
 
 
 if __name__ == "__main__":
