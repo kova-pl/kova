@@ -192,6 +192,7 @@ int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size);
 keel_llvm_bridge_status keel_llvm_bridge_wasm_symbols(
     const char *path, const char *output_path, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t cap);
+keel_llvm_bridge_status keel_llvm_bridge_host_cpu_profile(char *buf, size_t cap);
 int32_t keel_llvm_bridge_is_host_target(const char *triple);
 keel_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(
     const char *triple, char *buf, size_t cap);
@@ -293,6 +294,11 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char 
         buf[0] = '\0';
     }
     return KEEL_LLVM_BRIDGE_UNAVAILABLE;
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_host_cpu_profile(char *buf, size_t cap)
+{
+    return keel_llvm_bridge_default_host_triple(buf, cap);
 }
 
 static inline int32_t keel_llvm_bridge_is_host_target(const char *triple)

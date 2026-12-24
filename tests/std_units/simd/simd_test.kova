@@ -2,7 +2,12 @@ package tests.std_units.simd
 
 import std.simd.{splat_u8x16, splat_u16x8, splat_u32x4, splat_u16x16, splat_u32x8,
     load_u8x16, load_u16x8, load_u32x4, load_u16x16, load_u32x8,
-    eq_u8x16, bitmask_u8x16, ctz_u16}
+    eq_u8x16, bitmask_u8x16, movemask_u8x16, ctz_u16, lt_mask_u16x8, eq_mask_u16x16,
+    splat_f32x4, load_f32x4, store_f32x4, add_f32x4, sub_f32x4, mul_f32x4, fma_f32x4, reduce_sum_f32x4,
+    splat_f32x8, fma_f32x8, reduce_sum_f32x8, splat_f64x4, fma_f64x4, reduce_sum_f64x4,
+    xor_u32x4, rotr_u32x4, rotl_u32x4, shl_u32x4, lshr_u32x4, reduce_sum_u32x4,
+    xor_u32x8, rotr_u32x8, shl_u32x8, lshr_u32x8, eq_mask_u32x8, movemask_u32x4,
+    splat_u64x4, rotl_u64x4, reduce_sum_u64x4, splat_i32x4, lt_mask_i32x4, splat_i32x8, reduce_sum_i32x8}
 
 @test
 fn simd_splats_and_masks() {
@@ -38,4 +43,91 @@ fn simd_load_bounds_are_checked() {
     assert(load_u16x16(words16[..], 9223372036854775807) == None)
     assert(load_u32x8(words32[..], 0).is_some())
     assert(load_u32x8(words32[..], 9223372036854775807) == None)
+}
+
+@test
+fn simd_mask_uses_sign_bits_in_lane_order() {
+    let ones = splat_u8x16(1)
+    let high = splat_u8x16(0x80)
+    assert_eq(bitmask_u8x16(ones), 0)
+    assert_eq(movemask_u8x16(ones), 0)
+    assert_eq(bitmask_u8x16(high), 0xffff)
+    assert_eq(movemask_u8x16(high), 0xffff)
+    let same = eq_u8x16(ones, ones)
+    assert_eq(same[8], 255)
+    assert_eq(movemask_u8x16(same), 0xffff)
+    assert_eq(eq_u8x16(ones, high)[0], 0)
+    let mixed: u8x16 = [128, 127, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 129]
+    assert_eq(movemask_u8x16(mixed), 0x8005)
+    assert_eq(bitmask_u8x16(mixed), 0x8005)
+    assert_eq(lt_mask_u16x8(splat_u16x8(1), splat_u16x8(65535)), 255)
+    assert_eq(eq_mask_u16x16(splat_u16x16(2), splat_u16x16(2)), 0xffff)
+}
+
+@test
+fn simd_float_arithmetic_and_reductions() {
+    let a = splat_f32x4(2.0)
+    let b = splat_f32x4(3.0)
+    let c = fma_f32x4(a, b, b)
+    assert(reduce_sum_f32x4(c) == 36.0)
+    assert(reduce_sum_f32x4(sub_f32x4(mul_f32x4(a, b), add_f32x4(a, b))) == 4.0)
+    assert(reduce_sum_f32x4((a + b) * a - b) == 28.0)
+    let d = splat_f32x8(1.5)
+    assert(reduce_sum_f32x8(fma_f32x8(d, d, d)) == 30.0)
+    assert(reduce_sum_f32x8(d * d + d - d) == 18.0)
+    let e = splat_f64x4(0.5)
+    assert(reduce_sum_f64x4(fma_f64x4(e, e, e)) == 3.0)
+    assert(reduce_sum_f64x4(e + e * e - e) == 1.0)
+    assert_eq(builtin.lt_mask_f32x4(a, b), 15)
+    assert_eq(builtin.movemask_f32x4(builtin.gt_f32x4(b, a)), 15)
+}
+
+@test
+fn simd_store_checks_the_entire_window() {
+    let data: []mut f32 = [7.0, 1.0, 2.0, 3.0, 4.0, 9.0]
+    let Some(v) = load_f32x4(data, 1) else { assert(false); return }
+    assert(reduce_sum_f32x4(v) == 10.0)
+    assert(!store_f32x4(data, -1, v))
+    assert(!store_f32x4(data, 3, v))
+    assert(!store_f32x4(data, 9223372036854775807, v))
+    assert(data[3] == 3.0)
+    assert(store_f32x4(data, 1, v + v))
+    assert(data[0] == 7.0 && data[1] == 2.0 && data[4] == 8.0 && data[5] == 9.0)
+}
+
+@test
+fn simd_word_shifts_rotations_and_operators() {
+    let negative = splat_i32x4(-2)
+    assert_eq((negative >> 1)[0], -1)
+    assert_eq((splat_i32x8(-4) >> 1)[7], -2)
+    assert_eq(builtin.lshr_i32x4(negative, 1)[1], 2147483647)
+    let x = xor_u32x4(splat_u32x4(0x80000000), splat_u32x4(1))
+    assert_eq(rotr_u32x4(x, 1)[3], 0xc0000000)
+    assert_eq(rotl_u32x4(x, 33)[1], 3)
+    assert_eq(shl_u32x4(x, 1)[2], 2)
+    assert_eq(lshr_u32x4(x, 31)[0], 1)
+    assert_eq(movemask_u32x4(x), 15)
+    let one = splat_u32x4(1)
+    assert_eq(reduce_sum_u32x4(((x ^ one) | one) & one), 4)
+    assert_eq((x >> 31)[1], 1)
+    assert_eq((x << one)[0], 2)
+    assert_eq(((one + one) * one - one)[3], 1)
+    let y = xor_u32x8(splat_u32x8(0x12345670), splat_u32x8(8))
+    assert_eq(rotr_u32x8(y, 8)[7], 0x78123456)
+    assert_eq(shl_u32x8(y, 4)[5], 0x23456780)
+    assert_eq(lshr_u32x8(y, 8)[6], 0x00123456)
+    assert_eq(eq_mask_u32x8(y ^ y, splat_u32x8(0)), 255)
+    assert_eq(((y + y) - y)[4], 0x12345678)
+}
+
+@test
+fn simd_signed_wide_and_shuffle() {
+    assert_eq(lt_mask_i32x4(splat_i32x4(-1), splat_i32x4(0)), 15)
+    assert_eq(reduce_sum_i32x8(splat_i32x8(-2)), -16)
+    assert_eq(reduce_sum_u64x4(rotl_u64x4(splat_u64x4(1), 40)), 4398046511104)
+    let lanes: u32x4 = [10, 20, 30, 40]
+    let shuffled = builtin.shuffle_u32x4(lanes, [3, 0, 2, 1])
+    assert_eq(shuffled[0], 40)
+    assert_eq(shuffled[3], 20)
+    assert_eq(builtin.simd_add_u32x4(lanes, lanes)[2], 60)
 }
