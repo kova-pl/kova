@@ -88,6 +88,15 @@ pub const CORO_SLOT_CHILD_OUT: u32 = 4
 pub const CORO_SLOT_LOOP_END: u32 = 5
 pub const CORO_SLOT_TEMP: u32 = 6
 
+fn cf_resolve_result_inst(result_to_inst: DomainVec[u32], insts_len: i64, val_ref: u32) -> i64 {
+    let vi = cf_i64(val_ref)
+    if vi >= 0 && vi < result_to_inst.len() {
+        let local = result_to_inst.index_get(vi)
+        if local != CBPIR_NONE && cf_i64(local) < insts_len { return cf_i64(local) }
+    }
+    return -1
+}
+
 pub fn cf_u32(v: i64) -> u32 {
     return builtin.truncate[u32](builtin.bitcast[u64](v))
 }
@@ -663,14 +672,8 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             if lname != "_" {
                 let mut ltid = ins.op2
                 if ltid == CBPIR_NONE && ins.op1 != CBPIR_NONE {
-                    if cf_i64(ins.op1) < insts_len && pool.insts.index_get(insts_start + cf_i64(ins.op1)).result_id == ins.op1 {
-                        ltid = pool.insts.index_get(insts_start + cf_i64(ins.op1)).type_id
-                    } else {
-                        for ri in 0..insts_len {
-                            let r_ins = pool.insts.index_get(insts_start + ri)
-                            if r_ins.result_id == ins.op1 { ltid = r_ins.type_id; break }
-                        }
-                    }
+                    let ri = cf_resolve_result_inst(result_to_inst, insts_len, ins.op1)
+                    if ri >= 0 { ltid = pool.insts.index_get(insts_start + ri).type_id }
                 }
                 if !is_void_type(pool, ltid) {
                     let is_destr = lname.len() >= 7 && lname[0] == 36 && lname[1] == 100 && lname[2] == 101 && lname[3] == 115 && lname[4] == 116 && lname[5] == 114 && lname[6] == 95
@@ -779,10 +782,10 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             while k + 1 < elen {
                 let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
                 k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
-                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < result_to_inst.len() {
-                    let local = result_to_inst.index_get(cf_i64(pay))
-                    if local != CBPIR_NONE && cf_i64(local) < insts_len {
-                        let sub_t = pool.insts.index_get(insts_start + cf_i64(local)).type_id
+                if tag == CBPIR_XTAG_VALUE {
+                    let local = cf_resolve_result_inst(result_to_inst, insts_len, pay)
+                    if local >= 0 {
+                        let sub_t = pool.insts.index_get(insts_start + local).type_id
                         if !is_void_type(pool, sub_t) { vtid = sub_t }
                     }
                 }
@@ -810,10 +813,13 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             while k + 1 < elen {
                 let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
                 k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
-                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
-                    let sub = pool.insts.index_get(insts_start + cf_i64(pay))
-                    if sub.opcode == CBPIR_OP_MEM_OP && sub.op2 == CBPIR_MEM_PUSH {
-                        has_mem_push = true
+                if tag == CBPIR_XTAG_VALUE {
+                    let local = cf_resolve_result_inst(result_to_inst, insts_len, pay)
+                    if local >= 0 {
+                        let sub = pool.insts.index_get(insts_start + local)
+                        if sub.opcode == CBPIR_OP_MEM_OP && sub.op2 == CBPIR_MEM_PUSH {
+                            has_mem_push = true
+                        }
                     }
                 }
             }
@@ -829,9 +835,12 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             while k + 1 < elen {
                 let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
                 k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
-                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
-                    let sub_t = pool.insts.index_get(insts_start + cf_i64(pay)).type_id
-                    if !is_void_type(pool, sub_t) { vtid = sub_t }
+                if tag == CBPIR_XTAG_VALUE {
+                    let local = cf_resolve_result_inst(result_to_inst, insts_len, pay)
+                    if local >= 0 {
+                        let sub_t = pool.insts.index_get(insts_start + local).type_id
+                        if !is_void_type(pool, sub_t) { vtid = sub_t }
+                    }
                 }
             }
             let hdr_f = add_payload_slot(
@@ -870,8 +879,8 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                 let es = cf_i64(ins.op0); let elen = cf_i64(ins.op1); let mut k: i64 = 0
                 let mut err_tid: u32 = abi.t_i64
                 if elen >= 2 && pool.extra_u32.index_get(es) == CBPIR_XTAG_VALUE {
-                    let vid = cf_i64(pool.extra_u32.index_get(es + 1))
-                    if vid >= 0 && vid < insts_len {
+                    let vid = cf_resolve_result_inst(result_to_inst, insts_len, pool.extra_u32.index_get(es + 1))
+                    if vid >= 0 {
                         let vt_id = pool.insts.index_get(insts_start + vid).type_id
                         if vt_id != CBPIR_NONE && cf_i64(vt_id) < pool.types.len() {
                             let vt = pool.types.index_get(cf_i64(vt_id))
@@ -1028,6 +1037,7 @@ pub struct CoroRtFns {
     pub fn_ctx_pop: u32,
     pub fn_coro_step: u32,
     pub fn_coro_destroy: u32,
+    pub fn_trap_with_kind: u32,
     pub rt_init_by_name: DomainMap[String, u32],
 }
 
@@ -1089,13 +1099,17 @@ pub fn coro_declare_rt_fns(pool: CbpirInternPool, abi: CoroAbiTypes) -> Result[C
     p2.push(abi.t_ptr_void); p2.push(abi.t_ptr_void)
     let fn_ctx_pop = coro_declare_extern(pool, "keel_evidence_ctx_pop_if_armed", p2, abi.t_void)?
     let fn_block_on = coro_declare_extern(pool, "keel_sl_block_on_frame", p2, abi.t_void)?
+    let p_trap = DomainVec[u32].with_capacity(2)
+    defer p_trap.drop()
+    p_trap.push(abi.t_i32); p_trap.push(abi.t_ptr_void)
+    let fn_trap_with_kind = coro_declare_extern(pool, "keel_trap_with_kind", p_trap, abi.t_void)?
     return Ok(CoroRtFns {
         fn_frame_alloc: fn_frame_alloc, fn_frame_free: fn_frame_free,
         fn_ctx_create: fn_ctx_create, fn_ctx_free: fn_ctx_free, fn_block_on: fn_block_on,
         fn_cleanup_claim: fn_cleanup_claim, fn_cleanup_finish: fn_cleanup_finish,
         fn_cleanup_enter: fn_cleanup_enter, fn_cleanup_leave: fn_cleanup_leave,
         fn_mem_pop: fn_mem_pop, fn_ctx_pop: fn_ctx_pop, fn_coro_step: fn_coro_step,
-        fn_coro_destroy: fn_coro_destroy,
+        fn_coro_destroy: fn_coro_destroy, fn_trap_with_kind: fn_trap_with_kind,
         rt_init_by_name: DomainMap[String, u32].with_capacity(16),
     })
 }

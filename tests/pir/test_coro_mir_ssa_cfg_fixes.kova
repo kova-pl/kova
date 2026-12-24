@@ -1,0 +1,316 @@
+//! Regression tests for stackless coroutine lowering and frame planning:
+//! - FINDING-2: lower_place_addr bounds check for SLICE_INDEX and ARRAY_GET (respecting CBPIR_FLAG_INBOUNDS)
+//! - FINDING-3: lower_for_in_resume inclusive range upper-bound wraparound guard (cur == end -> exit_bb)
+//! - FINDING-6: pir_coro_frame sparse result_id resolution for WITH_EXPR, MEM_CTX_PUSH, and CATCH
+
+package pir_coro_mir_ssa_cfg_fixes_tests
+
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FLAG_INBOUNDS, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_IF_UNSIGNED, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_PUSH, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_ARRAY_GET, CBPIR_OP_CALL, CBPIR_OP_CATCH, CBPIR_OP_CONST,
+    CBPIR_OP_EQ, CBPIR_OP_FOR, CBPIR_OP_LT, CBPIR_OP_MEM_OP, CBPIR_OP_RETURN,
+    CBPIR_OP_SET, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_UNREACHABLE,
+    CBPIR_OP_VAR, CBPIR_OP_WITH_EXPR,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_RES,
+    CBPIR_TY_SLICE, CBPIR_TY_U8, CBPIR_TY_VOID,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+    cbpir_read_func, cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.pir_coro_frame.{
+    CORO_CLEANUP_MEM_POP, cf_i64, coro_build_plan, coro_intern_abi_types,
+}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn find_fn_by_name(blob: DomainBytes, want: String) -> i64 {
+    let fdir = cbpir_read_section_dir(blob, 6) catch { return -1 }
+    let n = builtin.bitcast[i64](fdir.count)
+    for i in 0..n {
+        let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch { continue }
+        let nm = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+        if nm == want { return i }
+    }
+    return -1
+}
+
+fn inspect_resume_bounds_ops(blob: DomainBytes, fn_name: String) -> Result[(i64, i64, i64), String] {
+    let trap_fid = find_fn_by_name(blob, "keel_trap_with_kind")
+    let res_fid = find_fn_by_name(blob, fn_name + "$sl_resume")
+    if res_fid < 0 { return Err("missing $sl_resume for " + fn_name) }
+    let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](res_fid)))?
+    let pod = cbpir_read_pod(blob, fd.pod_index)?
+    let mut ult_cnt: i64 = 0
+    let mut trap_cnt: i64 = 0
+    let mut unreach_cnt: i64 = 0
+    let start = cf_i64(pod.insts_start)
+    let len = cf_i64(pod.insts_len)
+    for k in 0..len {
+        let ins = cbpir_read_inst(blob, builtin.truncate[u32](builtin.bitcast[u64](start + k)))?
+        if ins.opcode == CBPIR_OP_LT && (ins.flags & CBPIR_IF_UNSIGNED) != 0 {
+            ult_cnt += 1
+        }
+        if ins.opcode == CBPIR_OP_CALL && trap_fid >= 0 &&
+           cf_i64(ins.op2) == trap_fid {
+            trap_cnt += 1
+        }
+        if ins.opcode == CBPIR_OP_UNREACHABLE {
+            unreach_cnt += 1
+        }
+    }
+    return Ok((ult_cnt, trap_cnt, unreach_cnt))
+}
+
+fn run_place_addr_bounds_test(is_slice: bool, mark_inbounds: bool) -> Result[(i64, i64, i64), String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let c_len3 = pool.intern_const_scalar(3, CBPIR_CONST_INT, t_i64)?
+    let t_slice = pool.intern_type("[]i64", CbpirType {
+        kind: CBPIR_TY_SLICE, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })?
+    let t_arr3 = pool.intern_type("[3]i64", CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: c_len3, extra_start: 0, extra_len: 0,
+    })?
+
+    let s_fn = pool.intern_sym("coro_write_idx")?
+    let s_base = pool.intern_sym("base")?
+    let s_idx = pool.intern_sym("idx")?
+
+    let pstart = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_base, type_id: if is_slice { t_slice } else { t_arr3 }, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_idx, type_id: t_i64, align: 8, flags: 0 })
+
+    let c99 = pool.intern_const_scalar(99, CBPIR_CONST_INT, t_i64)?
+
+    let idx_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(0)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(1)
+
+    let set_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(2)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(3)
+
+    let idx_op = if is_slice { CBPIR_OP_SLICE_INDEX } else { CBPIR_OP_ARRAY_GET }
+    let idx_flags: u16 = if mark_inbounds { CBPIR_FLAG_INBOUNDS } else { 0 }
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: if is_slice { t_slice } else { t_arr3 }, op0: s_base, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_i64, op0: s_idx, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: idx_op, flags: idx_flags, result_id: 2, type_id: t_i64, op0: idx_es, op1: 4, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 3, type_id: t_i64, op0: c99, op1: CBPIR_CONST_INT, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: set_es, op1: 4, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(4); pool.extra_u32.push(5); pool.extra_u32.push(6)
+    pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: pstart, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+    cbpir_verify(split)?
+    return inspect_resume_bounds_ops(split, "coro_write_idx")
+}
+
+@test("FINDING-2: coro lower_place_addr emits unsigned bounds check for SLICE_INDEX and respects CBPIR_FLAG_INBOUNDS")
+fn test_coro_place_addr_slice_bounds_check() -> Result[void, String] {
+    let (ult_u, trap_u, unr_u) = run_place_addr_bounds_test(true, false)?
+    assert(ult_u >= 1, "unchecked slice place write must emit unsigned LT bounds check")
+    assert(trap_u >= 1, "unchecked slice place write must call keel_trap_with_kind")
+    assert(unr_u >= 1, "unchecked slice place write must terminate trap_bb with UNREACHABLE")
+
+    let (_, trap_c, _) = run_place_addr_bounds_test(true, true)?
+    assert_eq(trap_c, 0)
+    return Ok(void)
+}
+
+@test("FINDING-2: coro lower_place_addr emits unsigned bounds check for ARRAY_GET and respects CBPIR_FLAG_INBOUNDS")
+fn test_coro_place_addr_array_bounds_check() -> Result[void, String] {
+    let (ult_u, trap_u, unr_u) = run_place_addr_bounds_test(false, false)?
+    assert(ult_u >= 1, "unchecked array place write must emit unsigned LT bounds check")
+    assert(trap_u >= 1, "unchecked array place write must call keel_trap_with_kind")
+    assert(unr_u >= 1, "unchecked array place write must terminate trap_bb with UNREACHABLE")
+
+    let (_, trap_c, _) = run_place_addr_bounds_test(false, true)?
+    assert_eq(trap_c, 0)
+    return Ok(void)
+}
+
+@test("FINDING-3: coro inclusive for loop guards cur == end before increment in step_bb")
+fn test_coro_inclusive_for_checks_cur_eq_end_before_inc() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim_ty(CBPIR_TY_U8))?
+    let t_bool = pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))?
+
+    let s_fn = pool.intern_sym("coro_inc_u8")?
+    let s_i = pool.intern_sym("i")?
+
+    let c250 = pool.intern_const_scalar(250, CBPIR_CONST_INT, t_u8)?
+    let c255 = pool.intern_const_scalar(255, CBPIR_CONST_INT, t_u8)?
+    let c_true = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_bool)?
+
+    let for_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(0)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(1)
+    pool.extra_u32.push(CBPIR_XTAG_CONST); pool.extra_u32.push(c_true)
+    pool.extra_u32.push(CBPIR_XTAG_BINDING); pool.extra_u32.push(s_i); pool.extra_u32.push(t_u8)
+    pool.extra_u32.push(CBPIR_XTAG_BLOCK); pool.extra_u32.push(1)
+    let for_elen = builtin.truncate[u32](pool.extra_u32.len()) - for_es
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_u8, op0: c250, op1: CBPIR_CONST_INT, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_u8, op0: c255, op1: CBPIR_CONST_INT, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_FOR, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: for_es, op1: for_elen, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(2); pool.extra_u32.push(4)
+    let b1_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(3)
+    pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1_es, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 5,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+    cbpir_verify(split)?
+
+    let res_fid = find_fn_by_name(split, "coro_inc_u8$sl_resume")
+    assert(res_fid >= 0)
+    let fd = cbpir_read_func(split, builtin.truncate[u32](builtin.bitcast[u64](res_fid)))?
+    let pod = cbpir_read_pod(split, fd.pod_index)?
+    let mut saw_eq_before_add = false
+    let mut eq_idx: i64 = -1
+    let mut add_idx: i64 = -1
+    let start = cf_i64(pod.insts_start)
+    let len = cf_i64(pod.insts_len)
+    for k in 0..len {
+        let ins = cbpir_read_inst(split, builtin.truncate[u32](builtin.bitcast[u64](start + k)))?
+        if ins.opcode == CBPIR_OP_EQ && eq_idx < 0 { eq_idx = k }
+        if ins.opcode == CBPIR_OP_ADD && ins.type_id == t_u8 && add_idx < 0 { add_idx = k }
+    }
+    if eq_idx >= 0 && add_idx >= 0 && eq_idx < add_idx { saw_eq_before_add = true }
+    assert(saw_eq_before_add, "inclusive coro for loop must check cur == end before cur + 1")
+    return Ok(void)
+}
+
+@test("FINDING-6: pir_coro_frame resolves sparse result_ids in WITH_EXPR, MEM_CTX_PUSH, and CATCH")
+fn test_coro_frame_sparse_result_ids() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let abi = coro_intern_abi_types(pool)?
+    let t_void = abi.t_void
+    let t_i32 = abi.t_i32
+    let t_i64 = abi.t_i64
+    let t_res_i64_i32 = pool.intern_type("Result[i64,i32]", CbpirType {
+        kind: CBPIR_TY_RES, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: t_i32, extra_start: 0, extra_len: 0,
+    })?
+
+    let s_fn = pool.intern_sym("sparse_res_fn")?
+    let s_err = pool.intern_sym("e")?
+    let c42 = pool.intern_const_scalar(42, CBPIR_CONST_INT, t_i32)?
+
+    let we_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(100)
+
+    let ctx_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(114)
+
+    let catch_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE); pool.extra_u32.push(128)
+    pool.extra_u32.push(CBPIR_XTAG_SYM); pool.extra_u32.push(s_err)
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_MEM_OP, flags: 0, result_id: 100, type_id: t_void, op0: 0, op1: 0, op2: CBPIR_MEM_PUSH, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_WITH_EXPR, flags: 0, result_id: 107, type_id: t_void, op0: we_es, op1: 2, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 114, type_id: t_i32, op0: c42, op1: CBPIR_CONST_INT, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_MEM_OP, flags: 0, result_id: 121, type_id: t_void, op0: ctx_es, op1: 2, op2: CBPIR_MEM_CTX_PUSH, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 128, type_id: t_res_i64_i32, op0: c42, op1: CBPIR_CONST_INT, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CATCH, flags: 0, result_id: 135, type_id: t_i64, op0: catch_es, op1: 4, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0_es = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(107); pool.extra_u32.push(121); pool.extra_u32.push(135)
+    pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 6,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+
+    let may_susp = DomainVec[bool].with_capacity(2)
+    defer may_susp.drop()
+    may_susp.push(true)
+
+    let plan = coro_build_plan(pool, abi, 0, 0, may_susp)?
+    defer plan.destroy()
+
+    let mut found_mem_pop = false
+    for ci in 0..plan.cleanups.len() {
+        if plan.cleanups.index_get(ci).kind == CORO_CLEANUP_MEM_POP {
+            found_mem_pop = true
+        }
+    }
+    assert(found_mem_pop, "WITH_EXPR with sparse result_id must register CORO_CLEANUP_MEM_POP")
+
+    let ctx_val_f = plan.inst_loop_end_slot.index_get(3)
+    assert(ctx_val_f != CBPIR_NONE, "MEM_CTX_PUSH must allocate $ctx_val slot")
+    assert_eq(plan.slot_at(ctx_val_f).type_id, t_i32)
+
+    let err_slot_opt = plan.local_slot_by_sym.get(s_err)
+    let mut err_slot_tid: u32 = CBPIR_NONE
+    if let Some(ef) = err_slot_opt {
+        err_slot_tid = plan.slot_at(ef).type_id
+    }
+    assert_eq(err_slot_tid, t_i32)
+
+    return Ok(void)
+}
