@@ -19,19 +19,33 @@ import stage1.rts.sidecars.{
     SidecarError,
     TAINT_NONE,
     TestReceiptV1,
+    decode_rts_v1,
     decode_test_receipt_v1,
     digest_to_hex,
+    encode_rts_v1,
     encode_test_receipt_v1,
     rts_blake3_slice,
+    rts_blake3_str,
     rts_digest_eq,
     rts_empty_digest,
     rts_str_lt,
     taint_reason,
 }
 import std.bytes.{ByteString, Bytes}
+import stage1.storage.vec.{DomainVec}
 import std.collections.{HashMap, HashSet, Vec}
+import std.encoding.{hex_decode, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_slice}
+import std.text.{byte_slice, contains, ends_with, find_byte_offset, parse_i64, starts_with}
+import stage1.runtime_abi.{host_path_dirname, host_path_join}
+
+pub extern "C" fn keel_fs_os_open(root: String) -> i64
+pub extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i64
+pub extern "C" fn keel_fs_os_read_string(fs: i64, path: String, limit: i64) -> String
+pub extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+pub extern "C" fn keel_fs_os_last_err() -> i64
+pub extern "C" fn keel_fs_os_destroy(fs: i64)
 
 pub const SHADOW_GATE_GRADUATION_SKIPS: i64 = 10000
 
@@ -52,7 +66,7 @@ pub struct AffectedTestPlan {
     pub selected_runs: Vec[String],
     pub predicted_skips: Vec[String],
     pub uncacheable_forced: Vec[String],
-    pub decisions: Vec[TestDecision],
+    pub decisions: DomainVec[TestDecision],
 }
 
 pub struct IoManifestDigestEntry {
@@ -63,6 +77,91 @@ pub struct IoManifestDigestEntry {
 pub struct ShadowTestOutcome {
     pub test_symbol: String,
     pub actual_passed: bool,
+}
+
+fn tc_match_test_symbol(raw_symbol: String, nodes: []RtsNodeDigest) -> String {
+    let mut suffix_match = ""
+    let mut suffix_count = 0
+    let suffix = "::" + raw_symbol
+    for node in nodes {
+        if !node.is_test { continue }
+        if node.symbol == raw_symbol { return node.symbol + "" }
+        if ends_with(node.symbol, suffix) {
+            suffix_match = node.symbol + ""
+            suffix_count += 1
+        }
+    }
+    if suffix_count == 1 { return suffix_match }
+    return ""
+}
+
+/// Parses per-test PASS/FAIL lines or simple JSON test records.
+/// Exit status is used only when the runner emitted no recognizable records.
+pub fn parse_shadow_test_outcomes(
+    output: String,
+    nodes: []RtsNodeDigest,
+    execution_status: i64,
+) -> Vec[ShadowTestOutcome] {
+    let mut outcomes = Vec[ShadowTestOutcome].new()
+    let mut offset: i64 = 0
+    while offset < output.len() {
+        let line_end = find_byte_offset(output, "\n", offset) ?? { output.len() }
+        let mut start = offset
+        while start < line_end && (output.as_bytes()[start] == 32 || output.as_bytes()[start] == 9) { start += 1 }
+        let mut end = line_end
+        while end > start && (output.as_bytes()[end - 1] == 13 || output.as_bytes()[end - 1] == 32 || output.as_bytes()[end - 1] == 9) { end -= 1 }
+        let line = byte_slice(output, start, end)
+        let mut raw_symbol = ""
+        let mut passed = false
+        let mut found = false
+        if starts_with(line, "[PASS] ") {
+            raw_symbol = byte_slice(line, 7, line.len())
+            passed = true
+            found = true
+        } else if starts_with(line, "[FAIL] ") {
+            raw_symbol = byte_slice(line, 7, line.len())
+            found = true
+        } else if starts_with(line, "PASS ") {
+            raw_symbol = byte_slice(line, 5, line.len())
+            passed = true
+            found = true
+        } else if starts_with(line, "FAIL ") {
+            raw_symbol = byte_slice(line, 5, line.len())
+            found = true
+        } else {
+            let marker = find_byte_offset(line, "\"test\":\"", 0) ?? { -1 }
+            if marker >= 0 {
+                let value_start = marker + 8
+                let rest = byte_slice(line, value_start, line.len())
+                let quote = find_byte_offset(rest, "\"", 0) ?? { -1 }
+                if quote >= 0 {
+                    raw_symbol = byte_slice(rest, 0, quote)
+                    passed = contains(line, "\"passed\":true") ||
+                        contains(line, "\"status\":\"PASS\"") ||
+                        contains(line, "\"outcome\":\"PASS\"")
+                    found = contains(line, "\"passed\":") ||
+                        contains(line, "\"status\":\"") ||
+                        contains(line, "\"outcome\":\"")
+                }
+            }
+        }
+        if found {
+            let symbol = tc_match_test_symbol(raw_symbol, nodes)
+            if symbol != "" {
+                outcomes.push(ShadowTestOutcome { test_symbol: symbol, actual_passed: passed })
+            }
+        }
+        offset = if line_end < output.len() { line_end + 1 } else { output.len() }
+    }
+    if outcomes.len() == 0 {
+        let fallback = execution_status == 0
+        for node in nodes {
+            if node.is_test {
+                outcomes.push(ShadowTestOutcome { test_symbol: node.symbol + "", actual_passed: fallback })
+            }
+        }
+    }
+    return outcomes
 }
 
 pub struct ShadowGateReport {
@@ -85,11 +184,163 @@ pub struct ShadowGateReport {
 
 pub struct TestCasStore {
     receipts: HashMap[String, ByteString],
+    cache_dir: String,
+    package_name: String,
+    cumulative_verified_skips: i64,
+    cumulative_false_negatives: i64,
+}
+
+pub struct ShadowCounters {
+    pub cumulative_verified_skips: i64,
+    pub cumulative_false_negatives: i64,
+    pub change_groups_verified: i64,
+}
+
+fn tc_receipt_path(test_symbol: String) -> String {
+    let digest = rts_blake3_str(test_symbol) catch { return "" }
+    return host_path_join("receipts", digest_to_hex(digest) + ".hex")
+}
+
+fn tc_receipt_key(package_name: String, test_symbol: String) -> String {
+    if contains(test_symbol, "::") || package_name == "" { return test_symbol }
+    return package_name + "::" + test_symbol
+}
+
+fn tc_write_text(cache_dir: String, relative_path: String, text: String) -> bool {
+    if cache_dir == "" { return false }
+    let fs = unsafe { keel_fs_os_open(cache_dir) }
+    if fs == 0 { return false }
+    let parent = host_path_dirname(relative_path)
+    if parent != "" && unsafe { keel_fs_os_mkdir_all(fs, parent) } != 0 {
+        unsafe { keel_fs_os_destroy(fs) }
+        return false
+    }
+    let status = unsafe { keel_fs_os_write_atomic(fs, relative_path, text) }
+    unsafe { keel_fs_os_destroy(fs) }
+    return status == 0
+}
+
+fn tc_read_text(cache_dir: String, relative_path: String) -> Option[String] {
+    if cache_dir == "" { return None }
+    let fs = unsafe { keel_fs_os_open(cache_dir) }
+    if fs == 0 { return None }
+    if unsafe { keel_fs_os_is_file(fs, relative_path) } == 0 {
+        unsafe { keel_fs_os_destroy(fs) }
+        return None
+    }
+    let text = unsafe { keel_fs_os_read_string(fs, relative_path, 268435456) }
+    let failed = unsafe { keel_fs_os_last_err() } != 0
+    unsafe { keel_fs_os_destroy(fs) }
+    if failed { return None }
+    return Some(text)
+}
+
+pub fn persist_package_rts(cache_dir: String, stem: String, sidecar: RtsSidecarV1) -> bool {
+    let raw = encode_rts_v1(sidecar) catch { return false }
+    defer raw.drop()
+    let text = hex_encode_bytes(ByteString.from_slice(raw.as_slice()))
+    return tc_write_text(cache_dir, host_path_join("pkg-nodes", stem + ".hex"), text)
+}
+
+pub fn load_package_rts(cache_dir: String, stem: String, pkg_name: String) -> Option[RtsSidecarV1] {
+    let path = host_path_join("pkg-nodes", stem + ".hex")
+    let text = tc_read_text(cache_dir, path) ?? { return None }
+    let encoded = hex_decode(text) catch { return None }
+    let raw = encoded.to_bytes() catch { return None }
+    defer raw.drop()
+    let sidecar = decode_rts_v1(raw.as_slice()) catch { return None }
+    if sidecar.module_name != pkg_name {
+        sidecar.nodes.drop()
+        sidecar.edges.destroy()
+        return None
+    }
+    return Some(sidecar)
+}
+
+fn tc_counter_at(text: String, index: i64) -> i64 {
+    let mut start = 0
+    let mut current = 0
+    while current < index {
+        let next = find_byte_offset(text, "\n", start) ?? { return 0 }
+        start = next + 1
+        current += 1
+    }
+    let end = find_byte_offset(text, "\n", start) ?? { text.len() }
+    return parse_i64(byte_slice(text, start, end)) ?? { 0 }
+}
+
+pub fn load_shadow_counters(cache_dir: String) -> ShadowCounters {
+    let text = tc_read_text(cache_dir, "shadow-counters.v1") ?? { "" }
+    return ShadowCounters {
+        cumulative_verified_skips: tc_counter_at(text, 0),
+        cumulative_false_negatives: tc_counter_at(text, 1),
+        change_groups_verified: tc_counter_at(text, 2),
+    }
+}
+
+pub fn persist_shadow_counters(cache_dir: String, counters: ShadowCounters) -> bool {
+    let text = fmt_i64(counters.cumulative_verified_skips) + "\n" +
+        fmt_i64(counters.cumulative_false_negatives) + "\n" +
+        fmt_i64(counters.change_groups_verified) + "\n"
+    return tc_write_text(cache_dir, "shadow-counters.v1", text)
 }
 
 impl TestCasStore {
     pub fn new() -> TestCasStore {
-        return TestCasStore { receipts: HashMap[String, ByteString].new() }
+        return TestCasStore.with_persistence("", "")
+    }
+
+    pub fn with_persistence(package_name: String, cache_dir: String) -> TestCasStore {
+        return TestCasStore {
+            receipts: HashMap[String, ByteString].new(),
+            cache_dir: cache_dir,
+            package_name: package_name,
+            cumulative_verified_skips: 0,
+            cumulative_false_negatives: 0,
+        }
+    }
+
+    pub fn load_receipts(mut self, test_symbols: []String) -> void {
+        if self.cache_dir == "" { return }
+        let mut i = 0
+        while i < test_symbols.len() {
+            let symbol = test_symbols[i]
+            let key = tc_receipt_key(self.package_name, symbol)
+            let path = tc_receipt_path(key)
+            let encoded_text = tc_read_text(self.cache_dir, path) ?? {
+                i += 1
+                continue
+            }
+            let encoded = hex_decode(encoded_text) catch {
+                i += 1
+                continue
+            }
+            let raw = encoded.to_bytes() catch {
+                i += 1
+                continue
+            }
+            let receipt = decode_test_receipt_v1(raw.as_slice()) catch {
+                raw.drop()
+                i += 1
+                continue
+            }
+            raw.drop()
+            let key = tc_receipt_key(self.package_name, receipt.test_symbol)
+            let _ = self.receipts.insert(key, encoded)
+            i += 1
+        }
+    }
+
+    pub fn cache_dir(self) -> String {
+        return self.cache_dir
+    }
+
+    pub fn cumulative_verified_skips(self) -> i64 {
+        return self.cumulative_verified_skips
+    }
+
+    pub fn cumulative_false_negatives(self) -> i64 {
+        return self.cumulative_false_negatives
     }
 
     pub fn len(self) -> i64 {
@@ -103,10 +354,15 @@ impl TestCasStore {
         if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
             return Err(SidecarError.UncacheableFailure)
         }
-        let key = receipt.test_symbol + ""
+        let key = tc_receipt_key(self.package_name, receipt.test_symbol)
         let encoded = encode_test_receipt_v1(receipt)?
+        let disk_text = hex_encode_bytes(ByteString.from_slice(encoded.as_slice()))
         let bs = ByteString.from_bytes(move encoded)
         let _ = self.receipts.insert(key, bs)
+        let path = tc_receipt_path(key)
+        if self.cache_dir != "" && (path == "" || !tc_write_text(self.cache_dir, path, disk_text)) {
+            return Err(SidecarError.InvalidRecord)
+        }
         return Ok(void)
     }
 
@@ -120,7 +376,8 @@ impl TestCasStore {
         io_manifest_digest: RtsDigest,
         toolchain_digest: RtsDigest,
     ) -> Result[bool, SidecarError] {
-        let Some(encoded_view) = self.receipts.get(test_symbol) else { return Ok(false) }
+        let key = tc_receipt_key(self.package_name, test_symbol)
+        let Some(encoded_view) = self.receipts.get(key) else { return Ok(false) }
         let bs = encoded_view[0]
         let raw = bs.to_bytes() catch { return Err(SidecarError.OutOfMemory) }
         defer raw.drop()
@@ -136,7 +393,8 @@ impl TestCasStore {
 
     /// Returns whether any receipt (possibly stale) exists for `test_symbol`.
     pub fn has_any_receipt(self, test_symbol: String) -> bool {
-        return self.receipts.get(test_symbol).is_some()
+        let key = tc_receipt_key(self.package_name, test_symbol)
+        return self.receipts.get(key).is_some()
     }
 
     /// Computes the deterministic RTS/TIA affected test selection plan.
@@ -163,7 +421,7 @@ impl TestCasStore {
         let mut selected_runs = Vec[String].new()
         let mut predicted_skips = Vec[String].new()
         let mut uncacheable_forced = Vec[String].new()
-        let mut decisions = Vec[TestDecision].new()
+        let mut decisions = DomainVec[TestDecision].new()
 
         let mut ti = 0
         while ti < test_nodes.len() {
@@ -293,7 +551,7 @@ pub fn plan_affected_tests(
     let mut selected_runs = Vec[String].new()
     let mut predicted_skips = Vec[String].new()
     let mut uncacheable_forced = Vec[String].new()
-    let mut decisions = Vec[TestDecision].new()
+    let mut decisions = DomainVec[TestDecision].new()
 
     let mut ti = 0
     while ti < test_nodes.len() {

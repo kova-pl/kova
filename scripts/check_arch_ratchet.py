@@ -115,6 +115,7 @@ BASELINE_RAW_LAYOUT_CONSTANTS = frozenset({
     "runtime/obs/native_wire.kova::HEADER_BYTES",
     "runtime/obs/ring_core.kova::RECORD_BYTES",
     "runtime/obs/ring_core.kova::HEADER_BYTES",
+    "runtime/obs/ring_core.kova::MAX_TOTAL_BYTES",
     "runtime/obs/wire.kova::NATIVE_HEADER_BYTES",
     "runtime/obs/wire.kova::BOOT_CONTRACT_HEADER_BYTES",
     "runtime/sched/core.kova::PARKED_TOTAL_OFFSET",
