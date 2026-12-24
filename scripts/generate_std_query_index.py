@@ -691,10 +691,10 @@ def index_bytes(rows, version):
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
-        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
+        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. -]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
             raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
         if isinstance(rows_at_key, str):
-            if not re.fullmatch(r"[A-Za-z0-9_.,:]+", rows_at_key):
+            if not re.fullmatch(r"[A-Za-z0-9_.,:-]+", rows_at_key):
                 raise ValueError(f"Invalid suggestion list for {key}")
             directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
             continue
