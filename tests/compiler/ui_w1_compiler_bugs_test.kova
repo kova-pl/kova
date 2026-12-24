@@ -1,0 +1,130 @@
+package ui_w1_compiler_bugs_test
+
+// Regression tests for compiler bugs discovered in kova-pl/ui Wave 1 (#583-#586):
+// - Negative float & integer struct field default initializers (`= -1.0`, `= -1`)
+// - Nested struct default field initializers (`Outer { inner: Inner = Inner {} }`)
+// - Untyped float literals in `f32` enum variant payloads (`Dim.Px(40.0)` and `.Px(40.0)`)
+// - `@repr(.c)` structs with max field alignment 4 preserving `align_of == 4`
+
+struct NegDefaults {
+    pub pos_i64: i64 = 1,
+    pub neg_f64: f64 = -1.0,
+    pub neg_i32: i32 = -1,
+    pub neg_f32: f32 = -2.5,
+    pub pos_f64: f64 = 3.25,
+    pub neg_i64: i64 = -42,
+}
+
+struct InnerDefaults {
+    pub col_span: i64 = 1,
+    pub row_span: i64 = 1,
+    pub limit: f64 = -1.0,
+}
+
+struct MidDefaults {
+    pub inner: InnerDefaults = InnerDefaults {},
+    pub gap: i32 = -1,
+}
+
+struct OuterDefaults {
+    pub mid: MidDefaults = MidDefaults {},
+    pub weight: f64 = 1.0,
+}
+
+enum Dim {
+    Auto,
+    Px(f32),
+    Pair(f32, f32),
+}
+
+@repr(.c)
+struct LayoutDimC {
+    pub kind: u8 = 0,
+    pub _p0: u8 = 0,
+    pub _p1: u8 = 0,
+    pub _p2: u8 = 0,
+    pub value: f32 = 0.0,
+}
+
+@repr(.c)
+struct ThreeI32AndByteC {
+    pub a: i32 = 0,
+    pub b: i32 = 0,
+    pub c: i32 = 0,
+    pub tag: u8 = 0,
+}
+
+@repr(.c)
+struct ExplicitAlignC {
+    pub x: u8 = 0,
+}
+
+@repr(C, align(16))
+struct OverAlignedC {
+    pub value: f32 = 0.0,
+}
+
+fn accept_dim(d: Dim) -> f32 {
+    match d {
+        .Auto => { return 0.0 },
+        .Px(v) => { return v },
+        .Pair(a, b) => { return a + b },
+    }
+}
+
+@test
+fn test_negative_struct_field_defaults() {
+    let s = NegDefaults {}
+    assert_eq(s.pos_i64, 1)
+    assert(s.neg_f64 == -1.0)
+    assert_eq(s.neg_i32, -1)
+    assert(s.neg_f32 == -2.5)
+    assert(s.pos_f64 == 3.25)
+    assert_eq(s.neg_i64, -42)
+
+    // Partial override must preserve untouched negative defaults.
+    let s2 = NegDefaults { pos_i64: 99 }
+    assert_eq(s2.pos_i64, 99)
+    assert(s2.neg_f64 == -1.0)
+    assert_eq(s2.neg_i32, -1)
+    assert(s2.neg_f32 == -2.5)
+}
+
+@test
+fn test_nested_struct_default_initializers() {
+    let o = OuterDefaults {}
+    assert_eq(o.mid.inner.col_span, 1)
+    assert_eq(o.mid.inner.row_span, 1)
+    assert(o.mid.inner.limit == -1.0)
+    assert_eq(o.mid.gap, -1)
+    assert(o.weight == 1.0)
+
+    let o2 = OuterDefaults { weight: 2.5 }
+    assert_eq(o2.mid.inner.col_span, 1)
+    assert(o2.mid.inner.limit == -1.0)
+    assert(o2.weight == 2.5)
+}
+
+@test
+fn test_untyped_float_literal_in_f32_enum_payload() {
+    let d1 = Dim.Px(40.0)
+    let x: f32 = 40.0
+    let d2 = Dim.Px(x)
+    assert(accept_dim(d1) == 40.0)
+    assert(accept_dim(d2) == 40.0)
+    assert(accept_dim(.Px(12.5)) == 12.5)
+    assert(accept_dim(Dim.Pair(1.5, 2.5)) == 4.0)
+    assert(accept_dim(.Pair(3.0, 4.5)) == 7.5)
+}
+
+@test
+fn test_repr_c_natural_alignment() {
+    assert_eq(builtin.size_of[LayoutDimC](), 8)
+    assert_eq(builtin.align_of[LayoutDimC](), 4)
+    assert_eq(builtin.size_of[ThreeI32AndByteC](), 16)
+    assert_eq(builtin.align_of[ThreeI32AndByteC](), 4)
+    assert_eq(builtin.size_of[ExplicitAlignC](), 1)
+    assert_eq(builtin.align_of[ExplicitAlignC](), 1)
+    assert_eq(builtin.size_of[OverAlignedC](), 16)
+    assert_eq(builtin.align_of[OverAlignedC](), 16)
+}

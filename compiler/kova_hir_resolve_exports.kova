@@ -92,6 +92,22 @@ impl HirResolveContext {
         return self.import_aliases.get(key)
     }
 
+    pub fn lookup_global(self, file_id: u16, raw_name: String) -> Option[u32] {
+        let aliased = self.resolve_import_alias(file_id, raw_name)
+        if let Some(gid) = self.global_by_name.get(aliased) {
+            return Some(gid)
+        }
+        return self.global_by_name.get(raw_name)
+    }
+
+    pub fn lookup_const_int(self, file_id: u16, raw_name: String) -> Option[HirConstInt] {
+        let aliased = self.resolve_import_alias(file_id, raw_name)
+        if let Some(cv) = self.const_ints.get(aliased) {
+            return Some(cv)
+        }
+        return self.const_ints.get(raw_name)
+    }
+
     pub fn resolve_import_alias(self, file_id: u16, raw_name: String) -> String {
         if let Some(mapped) = self.lookup_import_alias(file_id, raw_name) {
             return mapped
@@ -1027,7 +1043,7 @@ fn hir_const_operand_hint(arena: AstArena, ctx: HirResolveContext, root: u32, fa
         if node.kind == AST_EXPR_INT && node.data1 != 0 {
             return hir_int_suffix_type(arena.str_at(node.data1 - 1))
         } else if node.kind == AST_EXPR_IDENT {
-            if let Some(c) = ctx.const_ints.get(arena.str_at(node.data0)) {
+            if let Some(c) = ctx.lookup_const_int(arena.file_id, arena.str_at(node.data0)) {
                 if c.tid >= HIR_TID_I8 && c.tid <= HIR_TID_USIZE { return c.tid }
             }
         } else if node.kind == AST_EXPR_GROUP || node.kind == AST_EXPR_COMPTIME {
@@ -1097,7 +1113,7 @@ pub fn hir_eval_const_int_expected(arena: AstArena, ctx: HirResolveContext, node
             }
             if node.kind == AST_EXPR_IDENT {
                 let name = arena.str_at(node.data0)
-                if let Some(v) = ctx.const_ints.get(name) {
+                if let Some(v) = ctx.lookup_const_int(arena.file_id, name) {
                     values.push(v)
                     continue
                 }
@@ -1641,6 +1657,8 @@ pub fn hir_resolve_const_expr(arena: AstArena, hir: TypedHir, ctx: HirResolveCon
     if an.kind == AST_EXPR_IDENT {
         let name = arena.str_at(an.data0)
         if let Some(tp) = tparams.get(name) { return tp }
+        let lookup = ctx.resolve_import_alias(arena.file_id, name)
+        if let Some(cv) = ctx.const_ints.get(lookup) { return hir_named_const_arg(hir, ctx, an.span, lookup, cv) }
         if let Some(cv) = ctx.const_ints.get(name) { return hir_named_const_arg(hir, ctx, an.span, name, cv) }
     }
     let op = if an.kind == AST_EXPR_UNARY || an.kind == AST_EXPR_BINARY { const_op(an) } else { "" }
@@ -1695,11 +1713,11 @@ fn hir_resolve_generic_type_arg(arena: AstArena, stream_opt: Option[SyntaxTokenS
                       ctx.alias_by_name.contains(short) ||
                       ctx.type_by_name.contains(short)
         if !is_type {
-            if let Some(cv) = ctx.const_ints.get(cname) {
-                return hir_named_const_arg(hir, ctx, an.span, cname, cv)
-            }
             if let Some(cv2) = ctx.const_ints.get(lookup) {
                 return hir_named_const_arg(hir, ctx, an.span, lookup, cv2)
+            }
+            if let Some(cv) = ctx.const_ints.get(cname) {
+                return hir_named_const_arg(hir, ctx, an.span, cname, cv)
             }
             if let Some(cv3) = ctx.const_ints.get(short) {
                 return hir_named_const_arg(hir, ctx, an.span, short, cv3)
@@ -2113,12 +2131,21 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             }
             let ps = hir.push_extra_vec(payloads)
             payloads.destroy()
+            if ev.is_struct_payload {
+                k = 0
+                while k < hir_i64(ev.payload_len) {
+                    let pname = imports.str_pool.index_get(hir_i64(ev.payload_start) + hir_i64(ev.payload_len) + k)
+                    let pkey = hir_attr_prefix(hir, td, ev.name) + "=payload." + hir_fmt_i64(k)
+                    let _ = hir.attributes.insert(pkey, pname)
+                    k += 1
+                }
+            }
             hir.variants.push(HirVariantDef {
                 name_sym: hir.pool.intern_sym(ev.name),
                 tag: ev.tag,
                 payload_start: ps,
                 payload_len: ev.payload_len,
-                is_struct_payload: false,
+                is_struct_payload: ev.is_struct_payload,
                 span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
             })
             j += 1
@@ -2295,17 +2322,36 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             init_expr: HIR_NONE,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
-        let _old = ctx.global_by_name.insert(ec.name, def_id)
+        let has_pkg = !str_eq(ec.pkg_name, "")
+        let qname = if has_pkg { ec.pkg_name + "." + ec.name } else { "" }
+        let short_pkg = if has_pkg { hir_last_dot_segment(ec.pkg_name) } else { "" }
+        let has_short = has_pkg && !str_eq(short_pkg, ec.pkg_name)
+        let sname = if has_short { short_pkg + "." + ec.name } else { "" }
+        if has_pkg {
+            let _oldq = ctx.global_by_name.insert(qname, def_id)
+            if has_short { let _olds = ctx.global_by_name.insert(sname, def_id) }
+        }
+        if !ctx.global_by_name.contains(ec.name) {
+            let _old = ctx.global_by_name.insert(ec.name, def_id)
+        }
         if ec.wide_mag != 0 {
-            let _oldc = ctx.const_ints.insert(ec.name, HirConstInt {
-                tid: cty, mag: ec.wide_mag, neg: ec.wide_neg,
-            })
+            let cval = HirConstInt { tid: cty, mag: ec.wide_mag, neg: ec.wide_neg }
+            if has_pkg {
+                let _oldcq = ctx.const_ints.insert(qname, cval)
+                if has_short { let _oldcs = ctx.const_ints.insert(sname, cval) }
+            }
+            if !ctx.const_ints.contains(ec.name) { let _oldc = ctx.const_ints.insert(ec.name, cval) }
         } else if ec.has_int_val {
-            let _oldc = ctx.const_ints.insert(ec.name, HirConstInt {
+            let cval = HirConstInt {
                 tid: cty,
                 mag: if ec.is_unsigned_hi { builtin.to[u128](builtin.bitcast[u64](ec.int_val)) } else { hir_const_val_signed(ec.int_val).mag },
                 neg: ec.int_val < 0 && !ec.is_unsigned_hi,
-            })
+            }
+            if has_pkg {
+                let _oldcq = ctx.const_ints.insert(qname, cval)
+                if has_short { let _oldcs = ctx.const_ints.insert(sname, cval) }
+            }
+            if !ctx.const_ints.contains(ec.name) { let _oldc = ctx.const_ints.insert(ec.name, cval) }
         }
         i += 1
     }

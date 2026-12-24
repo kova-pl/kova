@@ -669,6 +669,21 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
 
 // Single payloads use data1 directly. For multiple fields data1 points to
 // an ordered list of expression IDs in extra_u32 and data2 holds its length.
+fn hir_enum_payload_expected(hir: TypedHir, enum_tid: TypeId, vd: HirVariantDef, idx: i64) -> TypeId {
+    if idx < 0 || idx >= hir_i64(vd.payload_len) { return HIR_NONE }
+    let raw_pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + idx)
+    let erow = hir.pool.type_row(enum_tid)
+    if erow.extra_len > 0 {
+        let targs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len))
+        defer targs.destroy()
+        for ti in 0..hir_i64(erow.extra_len) {
+            targs.push(hir.pool.extra_at(erow.extra_start + hir_u32(ti)))
+        }
+        return hir_subst_type_list(hir, raw_pty, targs)
+    }
+    return raw_pty
+}
+
 fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                          ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
                          owner: TypeId, variant: SymId) -> (ExprId, FnCheckState) {
@@ -684,7 +699,7 @@ fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
             defer args.destroy()
             for i in 0..count {
                 let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1 + hir_u32(i)))
-                let ty = hir.extra_u32.index_get(hir_i64(v.payload_start) + i)
+                let ty = hir_enum_payload_expected(hir, owner, v, i)
                 let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, ty)
                 st = next
                 let actual = hir.exprs.index_get(hir_i64(value)).type_id
@@ -802,8 +817,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         }
         let mut payload = HIR_NONE
         if a_len == 1 {
+            let mut pay_exp: TypeId = HIR_NONE
+            if owner_def != HIR_NONE && hir_i64(owner_def) < hir.types.len() {
+                if let Some(vd) = hir_find_variant_on_def(hir, owner_def, vname) {
+                    pay_exp = hir_enum_payload_expected(hir, expected, vd, 0)
+                }
+            }
             let (arg, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
-            let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, HIR_NONE)
+            let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, pay_exp)
             payload = value
             st = next
         } else if a_len > 1 {
@@ -953,8 +974,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
                 let mut pay_e: ExprId = HIR_NONE
                 if a_len == 1 {
+                    let mut pay_exp: TypeId = HIR_NONE
+                    if let Some(vd) = hir_find_variant_on_def(hir, owner_def_id, mname) {
+                        pay_exp = hir_enum_payload_expected(hir, static_inst_tid, vd, 0)
+                    }
                     let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
-                    let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, HIR_NONE)
+                    let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, pay_exp)
                     pay_e = e0
                     cur_st = st1
                 }
