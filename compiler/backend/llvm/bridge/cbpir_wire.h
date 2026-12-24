@@ -111,6 +111,9 @@ inline constexpr uint8_t CBPIR_TYF_EXPLICIT_TAG  = 1u << 6;
 inline constexpr uint32_t CBPIR_FIELDF_SCOPED_MUT      = 1u << 0;
 inline constexpr uint32_t CBPIR_FIELDF_BORROW_MUT_SELF = 1u << 1;
 inline constexpr uint32_t CBPIR_FIELDF_RUNTIME         = 1u << 2;
+// Function parameters only. Trait signatures use bit 3 for no_suspend.
+inline constexpr uint32_t CBPIR_FIELDF_BORROW_REF      = 1u << 3;
+inline constexpr uint32_t CBPIR_FIELDF_BORROW_LARGE      = 1u << 4;
 
 // ---------------------------------------------------------------------------
 // Global Kinds & Flags (CbpirGlobal::kind, CbpirGlobal::flags)
