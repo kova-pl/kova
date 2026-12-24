@@ -22,6 +22,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
 #ifdef _WIN32
@@ -949,6 +950,294 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
+static bool serialize_llvm_constant(
+    const llvm::DataLayout& dl,
+    const llvm::Constant* c,
+    uint64_t offset,
+    std::vector<uint8_t>& image,
+    std::vector<uint8_t>& written) {
+    if (!c) return false;
+    llvm::Type* ty = c->getType();
+    if (!ty->isSized()) return false;
+    const uint64_t sz = dl.getTypeStoreSize(ty).getFixedValue();
+    if (offset > image.size() || sz > image.size() - offset) return false;
+    if (llvm::isa<llvm::ConstantAggregateZero>(c)) {
+        std::memset(image.data() + offset, 0, sz);
+        std::memset(written.data() + offset, 1, sz);
+        return true;
+    }
+    if (llvm::isa<llvm::UndefValue>(c)) {
+        std::memset(image.data() + offset, 0, sz);
+        std::memset(written.data() + offset, 1, sz);
+        return true;
+    }
+    if (auto* ci = llvm::dyn_cast<llvm::ConstantInt>(c)) {
+        const llvm::APInt& ap = ci->getValue();
+        const unsigned bytes = static_cast<unsigned>(sz);
+        for (unsigned i = 0; i < bytes; ++i) {
+            const unsigned bit_idx = dl.isLittleEndian() ? (i * 8u) : ((bytes - 1u - i) * 8u);
+            uint8_t b = 0;
+            if (bit_idx < ap.getBitWidth()) {
+                b = static_cast<uint8_t>(ap.extractBitsAsZExtValue(std::min(8u, ap.getBitWidth() - bit_idx), bit_idx));
+            }
+            image[offset + i] = b;
+            written[offset + i] = 1;
+        }
+        return true;
+    }
+    if (auto* cfp = llvm::dyn_cast<llvm::ConstantFP>(c)) {
+        const llvm::APInt ap = cfp->getValueAPF().bitcastToAPInt();
+        const unsigned bytes = static_cast<unsigned>(sz);
+        for (unsigned i = 0; i < bytes; ++i) {
+            const unsigned bit_idx = dl.isLittleEndian() ? (i * 8u) : ((bytes - 1u - i) * 8u);
+            uint8_t b = 0;
+            if (bit_idx < ap.getBitWidth()) {
+                b = static_cast<uint8_t>(ap.extractBitsAsZExtValue(std::min(8u, ap.getBitWidth() - bit_idx), bit_idx));
+            }
+            image[offset + i] = b;
+            written[offset + i] = 1;
+        }
+        return true;
+    }
+    if (auto* cds = llvm::dyn_cast<llvm::ConstantDataSequential>(c)) {
+        const uint64_t elem_sz = dl.getTypeAllocSize(cds->getElementType()).getFixedValue();
+        for (unsigned i = 0; i < cds->getNumElements(); ++i) {
+            if (!serialize_llvm_constant(dl, cds->getElementAsConstant(i), offset + i * elem_sz, image, written)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (auto* ca = llvm::dyn_cast<llvm::ConstantArray>(c)) {
+        const uint64_t elem_sz = dl.getTypeAllocSize(ca->getType()->getElementType()).getFixedValue();
+        for (unsigned i = 0; i < ca->getNumOperands(); ++i) {
+            if (!serialize_llvm_constant(dl, ca->getOperand(i), offset + i * elem_sz, image, written)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (auto* cv = llvm::dyn_cast<llvm::ConstantVector>(c)) {
+        const uint64_t elem_sz = dl.getTypeAllocSize(cv->getType()->getElementType()).getFixedValue();
+        for (unsigned i = 0; i < cv->getNumOperands(); ++i) {
+            if (!serialize_llvm_constant(dl, cv->getOperand(i), offset + i * elem_sz, image, written)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (auto* cs = llvm::dyn_cast<llvm::ConstantStruct>(c)) {
+        const auto* sl = dl.getStructLayout(cs->getType());
+        for (unsigned i = 0; i < cs->getNumOperands(); ++i) {
+            if (!serialize_llvm_constant(dl, cs->getOperand(i), offset + sl->getElementOffset(i), image, written)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool is_const_sret_getter(const llvm::Function& fn) {
+    if (fn.isDeclaration() || fn.arg_size() != 1 || !fn.getReturnType()->isVoidTy()) return false;
+    if (!fn.getArg(0)->hasStructRetAttr()) return false;
+    return fn.getName().contains("____kova_const_");
+}
+
+static bool is_readonly_alloca_for_init(
+    llvm::AllocaInst* alloca,
+    llvm::Instruction* init_inst,
+    llvm::SmallVectorImpl<llvm::Instruction*>& lifetimes) {
+    llvm::SmallVector<llvm::Value*, 16> worklist;
+    llvm::SmallPtrSet<llvm::Value*, 16> visited;
+    worklist.push_back(alloca);
+    visited.insert(alloca);
+    while (!worklist.empty()) {
+        llvm::Value* v = worklist.pop_back_val();
+        for (llvm::Use& u : v->uses()) {
+            llvm::User* usr = u.getUser();
+            if (usr == init_inst) continue;
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+                if (ld->isVolatile() || ld->isAtomic()) return false;
+                continue;
+            }
+            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
+                if (mc->isVolatile() || u.getOperandNo() != 1) return false;
+                continue;
+            }
+            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(usr)) {
+                if (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                    ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
+                    lifetimes.push_back(ii);
+                    continue;
+                }
+                return false;
+            }
+            if (llvm::isa<llvm::GetElementPtrInst>(usr) ||
+                llvm::isa<llvm::BitCastInst>(usr) ||
+                llvm::isa<llvm::AddrSpaceCastInst>(usr)) {
+                if (visited.insert(usr).second) worklist.push_back(usr);
+                continue;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool promote_const_sret_getters(llvm::Module& mod) {
+    const auto& dl = mod.getDataLayout();
+    bool promoted_any = false;
+    for (llvm::Function& fn : mod) {
+        if (!is_const_sret_getter(fn) || fn.size() != 1) continue;
+        llvm::Type* sret_ty = fn.getParamStructRetType(0);
+        if (!sret_ty || !sret_ty->isSized()) continue;
+        const uint64_t sret_size = dl.getTypeAllocSize(sret_ty).getFixedValue();
+        if (sret_size == 0 || sret_size > 65536) continue;
+
+        std::vector<uint8_t> image(sret_size, 0);
+        std::vector<uint8_t> written(sret_size, 0);
+        llvm::Argument* sret_arg = fn.getArg(0);
+        bool ok = true;
+
+        for (llvm::Instruction& inst : fn.getEntryBlock()) {
+            if (llvm::isa<llvm::ReturnInst>(inst) ||
+                llvm::isa<llvm::GetElementPtrInst>(inst) ||
+                llvm::isa<llvm::BitCastInst>(inst) ||
+                llvm::isa<llvm::DbgInfoIntrinsic>(inst)) {
+                continue;
+            }
+            if (auto* ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
+                if (ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                    ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
+                    continue;
+                }
+            }
+            if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                if (st->isVolatile() || st->isAtomic()) { ok = false; break; }
+                auto* cv = llvm::dyn_cast<llvm::Constant>(st->getValueOperand());
+                if (!cv) { ok = false; break; }
+                llvm::APInt off(dl.getIndexSizeInBits(st->getPointerAddressSpace()), 0);
+                llvm::Value* base = st->getPointerOperand()->stripAndAccumulateConstantOffsets(dl, off, true);
+                if (base != sret_arg || off.isNegative()) { ok = false; break; }
+                if (!serialize_llvm_constant(dl, cv, off.getZExtValue(), image, written)) { ok = false; break; }
+                continue;
+            }
+            if (auto* ms = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
+                if (ms->isVolatile()) { ok = false; break; }
+                auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getLength());
+                auto* val_ci = llvm::dyn_cast<llvm::ConstantInt>(ms->getValue());
+                if (!len_ci || !val_ci) { ok = false; break; }
+                llvm::APInt off(dl.getIndexSizeInBits(ms->getDestAddressSpace()), 0);
+                llvm::Value* base = ms->getRawDest()->stripAndAccumulateConstantOffsets(dl, off, true);
+                if (base != sret_arg || off.isNegative()) { ok = false; break; }
+                const uint64_t o = off.getZExtValue();
+                const uint64_t n = len_ci->getZExtValue();
+                if (o > sret_size || n > sret_size - o) { ok = false; break; }
+                std::memset(image.data() + o, static_cast<uint8_t>(val_ci->getZExtValue()), n);
+                std::memset(written.data() + o, 1, n);
+                continue;
+            }
+            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(&inst)) {
+                if (mc->isVolatile()) { ok = false; break; }
+                auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength());
+                if (!len_ci) { ok = false; break; }
+                llvm::APInt dst_off(dl.getIndexSizeInBits(mc->getDestAddressSpace()), 0);
+                llvm::Value* dst_base = mc->getRawDest()->stripAndAccumulateConstantOffsets(dl, dst_off, true);
+                llvm::APInt src_off(dl.getIndexSizeInBits(mc->getSourceAddressSpace()), 0);
+                llvm::Value* src_base = mc->getRawSource()->stripAndAccumulateConstantOffsets(dl, src_off, true);
+                auto* src_gv = llvm::dyn_cast<llvm::GlobalVariable>(src_base);
+                if (dst_base != sret_arg || dst_off.isNegative() || !src_gv || !src_gv->isConstant() ||
+                    !src_gv->hasDefinitiveInitializer() || src_off.isNegative()) {
+                    ok = false; break;
+                }
+                const uint64_t src_total = dl.getTypeAllocSize(src_gv->getValueType()).getFixedValue();
+                std::vector<uint8_t> tmp_img(src_total, 0), tmp_wr(src_total, 0);
+                if (!serialize_llvm_constant(dl, src_gv->getInitializer(), 0, tmp_img, tmp_wr)) { ok = false; break; }
+                const uint64_t so = src_off.getZExtValue();
+                const uint64_t doff = dst_off.getZExtValue();
+                const uint64_t n = len_ci->getZExtValue();
+                if (so > src_total || n > src_total - so || doff > sret_size || n > sret_size - doff) { ok = false; break; }
+                std::memcpy(image.data() + doff, tmp_img.data() + so, n);
+                std::memset(written.data() + doff, 1, n);
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (!ok) continue;
+        bool all_written = true;
+        for (uint8_t w : written) {
+            if (!w) { all_written = false; break; }
+        }
+        if (!all_written) continue;
+
+        auto* init = llvm::ConstantDataArray::get(mod.getContext(), llvm::ArrayRef<uint8_t>(image));
+        auto* gv = new llvm::GlobalVariable(
+            mod, init->getType(), /*isConstant=*/true,
+            llvm::GlobalValue::PrivateLinkage, init,
+            (".kova.rodata." + fn.getName()).str());
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        const llvm::Align align = std::max(dl.getABITypeAlign(sret_ty), fn.getParamAlign(0).valueOrOne());
+        gv->setAlignment(align);
+
+        // Rewrite getter body to a single memcpy from .rodata for any mutable callers.
+        fn.deleteBody();
+        auto* bb = llvm::BasicBlock::Create(mod.getContext(), "entry", &fn);
+        llvm::IRBuilder<> irb(bb);
+        irb.CreateMemCpy(fn.getArg(0), align, gv, align, sret_size);
+        irb.CreateRetVoid();
+
+        // Replace read-only alloca call sites directly with the .rodata global.
+        llvm::SmallVector<llvm::CallInst*, 8> calls;
+        for (llvm::User* usr : fn.users()) {
+            if (auto* ci = llvm::dyn_cast<llvm::CallInst>(usr)) {
+                if (ci->getCalledFunction() == &fn && ci->arg_size() == 1) {
+                    calls.push_back(ci);
+                }
+            }
+        }
+        for (llvm::CallInst* cb : calls) {
+            auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(cb->getArgOperand(0));
+            if (!alloca || alloca->isArrayAllocation() || alloca->getAddressSpace() != gv->getAddressSpace()) continue;
+            const auto alloca_sz = alloca->getAllocationSize(dl);
+            if (!alloca_sz || !alloca_sz->isFixed() || alloca_sz->getFixedValue() != sret_size) continue;
+            llvm::SmallVector<llvm::Instruction*, 4> lifetimes;
+            if (!is_readonly_alloca_for_init(alloca, cb, lifetimes)) continue;
+            for (llvm::Instruction* lt : lifetimes) lt->eraseFromParent();
+            cb->eraseFromParent();
+            alloca->replaceAllUsesWith(gv);
+            alloca->eraseFromParent();
+            promoted_any = true;
+        }
+        // Also fold any read-only stack copies `memcpy(dst_alloca, gv, sret_size)` into direct `.rodata` reads.
+        llvm::SmallVector<llvm::MemCpyInst*, 8> copies;
+        for (llvm::User* usr : gv->users()) {
+            if (auto* mc = llvm::dyn_cast<llvm::MemCpyInst>(usr)) {
+                if (!mc->isVolatile() && mc->getRawSource() == gv) {
+                    if (auto* len_ci = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength())) {
+                        if (len_ci->getZExtValue() == sret_size) copies.push_back(mc);
+                    }
+                }
+            }
+        }
+        for (llvm::MemCpyInst* mc : copies) {
+            auto* dst_alloca = llvm::dyn_cast<llvm::AllocaInst>(mc->getRawDest());
+            if (!dst_alloca || dst_alloca->isArrayAllocation() || dst_alloca->getAddressSpace() != gv->getAddressSpace()) continue;
+            const auto dst_sz = dst_alloca->getAllocationSize(dl);
+            if (!dst_sz || !dst_sz->isFixed() || dst_sz->getFixedValue() != sret_size) continue;
+            llvm::SmallVector<llvm::Instruction*, 4> lifetimes;
+            if (!is_readonly_alloca_for_init(dst_alloca, mc, lifetimes)) continue;
+            for (llvm::Instruction* lt : lifetimes) lt->eraseFromParent();
+            mc->eraseFromParent();
+            dst_alloca->replaceAllUsesWith(gv);
+            dst_alloca->eraseFromParent();
+            promoted_any = true;
+        }
+    }
+    return promoted_any;
+}
+
 void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer) {
     // LLVM 23 represents Os/Oz as O2 with size attributes, including on ABI wrappers.
     const auto level = opt >= 4 ? llvm::OptimizationLevel::O2 : static_cast<llvm::OptimizationLevel>(opt);
@@ -962,6 +1251,15 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
             if (sanitizer && !fn.hasFnAttribute(llvm::Attribute::DisableSanitizerInstrumentation))
                 fn.addFnAttr(sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS
                     ? llvm::Attribute::SanitizeAddress : llvm::Attribute::SanitizeThread);
+        }
+    }
+    llvm::SmallVector<llvm::WeakVH, 8> const_sret_fns;
+    if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE) {
+        for (auto& fn : *cgu.module) {
+            if (is_const_sret_getter(fn) && !fn.hasFnAttribute(llvm::Attribute::NoInline)) {
+                fn.addFnAttr(llvm::Attribute::NoInline);
+                const_sret_fns.emplace_back(&fn);
+            }
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
@@ -980,14 +1278,30 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     }
     const bool remarks = level != llvm::OptimizationLevel::O0 &&
         kova::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
-    if (!remarks) {
+    auto run_with_const_promotion = [&]() {
         run_pipeline(*cgu.module, builder, pipeline);
+        if (!const_sret_fns.empty()) {
+            for (llvm::WeakVH& vh : const_sret_fns) {
+                if (auto* fn = llvm::dyn_cast_or_null<llvm::Function>(static_cast<llvm::Value*>(vh))) {
+                    fn->removeFnAttr(llvm::Attribute::NoInline);
+                }
+            }
+            if (promote_const_sret_getters(*cgu.module)) {
+                llvm::ModulePassManager cleanup;
+                cleanup.addPass(llvm::createModuleToFunctionPassAdaptor(
+                    builder.buildFunctionSimplificationPipeline(level, llvm::ThinOrFullLTOPhase::None)));
+                run_pipeline(*cgu.module, builder, cleanup);
+            }
+        }
+    };
+    if (!remarks) {
+        run_with_const_promotion();
         return;
     }
     auto prior = cgu.context.getDiagnosticHandler();
     cgu.context.setDiagnosticHandler(
         std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
-    run_pipeline(*cgu.module, builder, pipeline);
+    run_with_const_promotion();
     cgu.context.setDiagnosticHandler(std::move(prior));
 }
 

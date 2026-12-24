@@ -1,0 +1,83 @@
+package tests.conformance.const_array_rodata_and_crc_bytes
+
+import std.hash.{
+    Crc32IeeeState,
+    Crc32cState,
+    crc32_ieee,
+    crc32_ieee_bytes,
+    crc32c,
+    crc32c_bytes,
+}
+import std.encoding.{ByteString}
+
+comptime fn build_test_table() -> [256]u32 {
+    let mut table: [256]u32 = [0; 256]
+    let mut i: u32 = 0
+    let mut slot: i64 = 0
+    while i < 256 {
+        table[slot] = (i.wrapping_mul(2654435761)) ^ 0x5a5a5a5a
+        i += 1
+        slot += 1
+    }
+    return table
+}
+
+const TEST_LUT: [256]u32 = comptime build_test_table()
+
+@no_alloc
+@no_suspend
+pub fn sum_lut(indices: []u8) -> u32 {
+    let mut acc: u32 = 0
+    let mut i: i64 = 0
+    while i < indices.len() {
+        acc = acc.wrapping_add(TEST_LUT[builtin.to[i64](indices[i])])
+        i = i.wrapping_add(1)
+    }
+    return acc
+}
+
+@test("const sret rodata readonly and mutable copy soundness")
+fn const_sret_rodata_readonly_and_mutable_copy_soundness() -> void {
+    let sample: [4]u8 = [0, 1, 127, 255]
+    let expected = TEST_LUT[0]
+        .wrapping_add(TEST_LUT[1])
+        .wrapping_add(TEST_LUT[127])
+        .wrapping_add(TEST_LUT[255])
+    assert_eq(sum_lut(sample[0..4]), expected)
+
+    // Mutating a local copy must not alias or mutate the .rodata constant.
+    let mut local_copy = TEST_LUT
+    local_copy[0] = 0xdeadbeef
+    assert_eq(local_copy[0], 0xdeadbeef)
+    assert_eq(TEST_LUT[0], 0x5a5a5a5a)
+}
+
+@test("crc32 slice api vectors and streaming parity")
+fn crc32_slice_api_vectors_and_streaming_parity() -> void {
+    let empty: [0]u8 = []
+    assert_eq(crc32_ieee_bytes(empty[0..0]), 0)
+    assert_eq(crc32c_bytes(empty[0..0]), 0)
+
+    let digits: [9]u8 = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert_eq(crc32_ieee_bytes(digits[0..9]), 0xcbf43926)
+    assert_eq(crc32c_bytes(digits[0..9]), 0xe3069283)
+
+    assert_eq(crc32_ieee_bytes(digits[0..9]), crc32_ieee(ByteString.from_str("123456789")))
+    assert_eq(crc32c_bytes(digits[0..9]), crc32c(ByteString.from_str("123456789")))
+
+    let mut ieee_state = Crc32IeeeState.new()
+    ieee_state.update_bytes(digits[0..4])
+    ieee_state.update_bytes(digits[4..9])
+    assert_eq(ieee_state.digest(), 0xcbf43926)
+
+    let mut crc32c_state = Crc32cState.new()
+    crc32c_state.update_bytes(digits[0..5])
+    crc32c_state.update_bytes(digits[5..9])
+    assert_eq(crc32c_state.digest(), 0xe3069283)
+}
+
+fn main() -> void {
+    const_sret_rodata_readonly_and_mutable_copy_soundness()
+    crc32_slice_api_vectors_and_streaming_parity()
+    println("const_array_rodata_and_crc_bytes PASS")
+}
