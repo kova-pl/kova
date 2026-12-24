@@ -488,3 +488,156 @@ fn page_pool_hash_churn_zero_len_and_bounds() {
         _ => { assert_msg(false, "expected PoolExhausted when MemLedger budget exceeded") },
     }
 }
+
+// --- ISSUE-1 regression: RwLock concurrent read/write + async poison Release-Acquire ---
+@test
+fn rwlock_concurrent_rw_and_async_poison() {
+    let lock = RwLock[i64].new(0)
+    defer lock.destroy()
+    let ops_before_poison = SyncAtomicU32.new(0)
+    defer ops_before_poison.drop()
+    let poison_marker = SyncAtomicU32.new(0)
+    defer poison_marker.drop()
+    let poisoned_hits = SyncAtomicU32.new(0)
+    defer poisoned_hits.drop()
+
+    let mgr = TaskMgr.isolated(4, 8)
+    defer mgr.destroy()
+    let scope = TaskScope.new(mgr, Deadline.none())
+    defer scope.destroy()
+
+    // 2 concurrent writers racing with lock-free is_poisoned_atomic reads
+    for _ in 0..2 {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..200 {
+                match lock.write() {
+                    Ok(move g) => {
+                        let v = g.get()
+                        g.set(v + 1)
+                        g.drop()
+                        let _ = ops_ref.fetch_add(1, .Relaxed)
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock write error during poison stress")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // 3 concurrent readers
+    for _ in 0..3 {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..300 {
+                if lock.is_poisoned() {
+                    assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                    let _ = hits_ref.fetch_add(1, .Relaxed)
+                    break
+                }
+                match lock.read() {
+                    Ok(move g) => {
+                        let _ = g.get()
+                        g.drop()
+                        let _ = ops_ref.fetch_add(1, .Relaxed)
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock read error during poison stress")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // 1 upgrader racing read->upgrade with poison
+    {
+        let marker_ref = poison_marker.retain()
+        let hits_ref = poisoned_hits.retain()
+        assert(scope.spawn(move || {
+            defer marker_ref.drop()
+            defer hits_ref.drop()
+            for _ in 0..100 {
+                match lock.upgradable_read() {
+                    Ok(move ug) => {
+                        match ug.upgrade() {
+                            Ok(move wg) => {
+                                wg.set(wg.get() + 1)
+                                wg.drop()
+                            },
+                            Err(RwLockErr.Poisoned) => {
+                                assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                                let _ = hits_ref.fetch_add(1, .Relaxed)
+                                break
+                            },
+                            Err(_) => {
+                                assert_msg(false, "unexpected RwLock upgrade error")
+                            },
+                        }
+                    },
+                    Err(RwLockErr.Poisoned) => {
+                        assert_eq(marker_ref.load(.Relaxed) catch { 0 }, 1)
+                        let _ = hits_ref.fetch_add(1, .Relaxed)
+                        break
+                    },
+                    Err(_) => {
+                        assert_msg(false, "unexpected RwLock upgradable_read error")
+                    },
+                }
+            }
+        }).is_ok())
+    }
+
+    // Async poisoner triggers once concurrent traffic is underway
+    {
+        let ops_ref = ops_before_poison.retain()
+        let marker_ref = poison_marker.retain()
+        assert(scope.spawn(move || {
+            defer ops_ref.drop()
+            defer marker_ref.drop()
+            let mut spins: i64 = 0
+            while (ops_ref.load(.Relaxed) catch { 0 }) < 10 && spins < 100000 {
+                spins += 1
+            }
+            let _ = marker_ref.store(1, .Relaxed)
+            lock.poison()
+        }).is_ok())
+    }
+
+    assert(scope.join().is_ok())
+    assert(lock.is_poisoned())
+    let snap = lock.snapshot()
+    assert(snap.poisoned)
+    assert(!snap.writer && !snap.upgrader && snap.readers == 0 && snap.waiting == 0)
+    assert(lock.try_read().is_none())
+    assert(lock.try_write().is_none())
+    assert(lock.try_upgradable_read().is_none())
+    match lock.read() {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "read after poison must fail with Poisoned") },
+    }
+    match lock.write() {
+        Err(RwLockErr.Poisoned) => {},
+        _ => { assert_msg(false, "write after poison must fail with Poisoned") },
+    }
+}
