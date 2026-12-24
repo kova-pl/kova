@@ -1,0 +1,199 @@
+// Regression tests for Auto-BCE on SIMD hot loops with wrapping_add induction variables
+// (KOVA-BUG-3): `while pos + 16 <= n` paired with `pos = pos.wrapping_add(16)`.
+
+package main
+
+import stage1.pir.cbpir_format.{
+    CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool,
+    CbpirPod, CbpirType,
+    CBPIR_CONST_INT, CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW,
+    CBPIR_INTOP_WRAPPING_ADD, CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_CONST, CBPIR_OP_EXPR_STMT, CBPIR_OP_INTOP, CBPIR_OP_LE,
+    CBPIR_OP_LET, CBPIR_OP_VAR, CBPIR_OP_SET, CBPIR_OP_SIMD,
+    CBPIR_OP_SLICE_LEN, CBPIR_OP_WHILE,
+    CBPIR_SIMD_LOAD,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_SLICE, CBPIR_TY_U8, CBPIR_TY_VOID,
+    CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
+}
+import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
+
+fn mk_type(kind: u8, first: u32, second: u32) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: first, second: second, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn mk_inst(opcode: u16, result_id: u32, type_id: u32, op0: u32, op1: u32, op2: u32) -> CbpirInst {
+    return CbpirInst {
+        opcode: opcode, flags: 0, result_id: result_id, type_id: type_id,
+        op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    }
+}
+
+// Build a minimal CBPIR function:
+//   fn scan(buf: []u8) {
+//       let n = buf.len()
+//       let mut pos: i64 = 0
+//       while pos + head_offset <= n {
+//           let _v = simd.load[16](buf, pos)
+//           pos = pos.wrapping_add(step)
+//       }
+//   }
+// Returns (simd_load_flags, cond_add_flags) after running cbpir_opt_bce_pool.
+fn run_simd_while_bce(head_offset: u64, step: u64) -> (u16, u16) {
+    let pool = match CbpirInternPool.create() {
+        Ok(p) => p,
+        Err(_) => { assert(false); return (0, 0) },
+    }
+    defer pool.destroy()
+
+    let fn_sym = match pool.intern_sym("scan") { Ok(s) => s, Err(_) => { assert(false); return (0, 0) } }
+    let buf_sym = match pool.intern_sym("buf") { Ok(s) => s, Err(_) => { assert(false); return (0, 0) } }
+    let n_sym = match pool.intern_sym("n") { Ok(s) => s, Err(_) => { assert(false); return (0, 0) } }
+    let pos_sym = match pool.intern_sym("pos") { Ok(s) => s, Err(_) => { assert(false); return (0, 0) } }
+
+    // Types: 0=void, 1=bool, 2=u8, 3=i64, 4=[]u8, 5=[16]u8
+    pool.types.push(mk_type(CBPIR_TY_VOID, 0, 0))
+    pool.types.push(mk_type(CBPIR_TY_BOOL, 0, 0))
+    pool.types.push(mk_type(CBPIR_TY_U8, 0, 0))
+    pool.types.push(mk_type(CBPIR_TY_I64, 0, 0))
+    pool.types.push(mk_type(CBPIR_TY_SLICE, 2, 0))
+    pool.types.push(mk_type(CBPIR_TY_ARRAY, 2, 3))
+    let tid_void: u32 = 0
+    let tid_bool: u32 = 1
+    let tid_i64: u32 = 3
+    let tid_slice: u32 = 4
+    let tid_vec16: u32 = 5
+
+    // Constants: 0=0, 1=head_offset, 2=step
+    pool.consts.push(CbpirConst { bits_or_off: 0, len_or_hi: 0, type_id: tid_i64 })
+    pool.consts.push(CbpirConst { bits_or_off: head_offset, len_or_hi: 0, type_id: tid_i64 })
+    pool.consts.push(CbpirConst { bits_or_off: step, len_or_hi: 0, type_id: tid_i64 })
+    pool.consts.push(CbpirConst { bits_or_off: 16, len_or_hi: 0, type_id: tid_i64 })
+
+    // Func param field: buf: []u8
+    let params_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: buf_sym, type_id: tid_slice, align: 0, flags: 0 })
+
+    // Extra slices:
+    // 1) slice_len(buf_param=0)
+    let len_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(0)
+
+    // 2) simd.load[16](buf_local=10, pos_local=11)
+    let simd_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(10)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(11)
+
+    // 3) expr_stmt(simd_load=12)
+    let expr_stmt_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(12)
+
+    // 4) set(pos_sym, wrapping_add=16)
+    let set_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_SYM)
+    pool.extra_u32.push(pos_sym)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(16)
+
+    // 5) while(cond=9, body_blk=1)
+    let while_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(9)
+    pool.extra_u32.push(CBPIR_XTAG_BLOCK)
+    pool.extra_u32.push(1)
+
+    // Block 0 (entry) insts: let n = buf.len(); let mut pos = 0; while(...)
+    let b0_start = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(2)  // let n
+    pool.extra_u32.push(4)  // let pos
+    pool.extra_u32.push(18) // while
+
+    // Block 1 (while body) insts: expr_stmt(simd.load); set(pos, wrapping_add)
+    let b1_start = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(13) // expr_stmt(simd.load)
+    pool.extra_u32.push(17) // set pos
+
+    // Instructions (local result_id = 0..18)
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 0, tid_slice, buf_sym, 0, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_SLICE_LEN, 1, tid_i64, len_extra, 2, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_LET, 2, tid_void, n_sym, 1, CBPIR_NONE))
+    pool.insts.push(mk_inst(CBPIR_OP_CONST, 3, tid_i64, 0, CBPIR_CONST_INT, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_LET, 4, tid_void, pos_sym, 3, CBPIR_NONE))
+    // While cond: pos + head_offset <= n
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 5, tid_i64, pos_sym, 0, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_CONST, 6, tid_i64, 1, CBPIR_CONST_INT, 0))
+    let cond_add_gi: i64 = pool.insts.len()
+    pool.insts.push(mk_inst(CBPIR_OP_ADD, 7, tid_i64, 5, 6, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 8, tid_i64, n_sym, 0, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_LE, 9, tid_bool, 7, 8, 0))
+    // While body: simd.load[16](buf, pos); pos = pos.wrapping_add(step)
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 10, tid_slice, buf_sym, 0, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 11, tid_i64, pos_sym, 0, 0))
+    let simd_load_gi: i64 = pool.insts.len()
+    pool.insts.push(mk_inst(CBPIR_OP_SIMD, 12, tid_vec16, simd_extra, 4, CBPIR_SIMD_LOAD))
+    pool.insts.push(mk_inst(CBPIR_OP_EXPR_STMT, 13, tid_void, expr_stmt_extra, 2, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_VAR, 14, tid_i64, pos_sym, 0, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_CONST, 15, tid_i64, 2, CBPIR_CONST_INT, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_INTOP, 16, tid_i64, 14, 15, CBPIR_INTOP_WRAPPING_ADD))
+    pool.insts.push(mk_inst(CBPIR_OP_SET, 17, tid_void, set_extra, 4, 0))
+    pool.insts.push(mk_inst(CBPIR_OP_WHILE, 18, tid_void, while_extra, 4, 0))
+
+    pool.blocks.push(CbpirBlock {
+        insts_start: b0_start, insts_len: 3, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+    pool.blocks.push(CbpirBlock {
+        insts_start: b1_start, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: 0,
+    })
+
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2,
+        insts_start: 0, insts_len: builtin.truncate[u32](pool.insts.len()),
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: fn_sym, link_sym: fn_sym, export_sym: CBPIR_NONE,
+        ret_type: tid_void, params_start: params_start, params_len: 1,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: 0, pod_index: 0, effect_mask: 0,
+    })
+
+    let res = cbpir_opt_bce_pool(pool)
+    assert(res.is_ok())
+
+    let simd_flags = pool.insts.index_get(simd_load_gi).flags
+    let add_flags = pool.insts.index_get(cond_add_gi).flags
+    return (simd_flags, add_flags)
+}
+
+@test
+fn test_simd_while_wrapping_add_16_proves_inbounds_and_no_overflow() {
+    let (simd_flags, add_flags) = run_simd_while_bce(16, 16)
+    assert(simd_flags == CBPIR_FLAG_INBOUNDS, f"case1 simd={simd_flags} add={add_flags}")
+    assert(add_flags == CBPIR_FLAG_NO_OVERFLOW, f"case1 add={add_flags}")
+}
+
+@test
+fn test_simd_while_wrapping_add_step_exceeding_slack_is_rejected() {
+    // step=32 > head_slack=16 could wrap past slice length on extreme bounds
+    let (simd_flags, add_flags) = run_simd_while_bce(16, 32)
+    assert((simd_flags & CBPIR_FLAG_INBOUNDS) == 0)
+    assert((add_flags & CBPIR_FLAG_NO_OVERFLOW) == 0)
+}
+
+@test
+fn test_simd_while_insufficient_head_slack_does_not_stamp_inbounds() {
+    // head_offset=8 < 16 lanes required by simd.load[16]
+    let (simd_flags, add_flags) = run_simd_while_bce(8, 8)
+    assert((simd_flags & CBPIR_FLAG_INBOUNDS) == 0)
+    // Condition `pos + 8 <= n` itself still cannot overflow when pos <= n
+    assert((add_flags & CBPIR_FLAG_NO_OVERFLOW) != 0)
+}

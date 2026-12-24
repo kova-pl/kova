@@ -1,0 +1,74 @@
+package main
+
+import std.json.{JsonBuilder, json_valid}
+
+@test("json_valid accepts valid primitives, nested objects, and sibling repeated keys")
+fn json_valid_accepts_valid_inputs() -> void {
+    assert_eq(json_valid("null"), true)
+    assert_eq(json_valid("true"), true)
+    assert_eq(json_valid("false"), true)
+    assert_eq(json_valid("0"), true)
+    assert_eq(json_valid("-123.45e+6"), true)
+    assert_eq(json_valid("\"hello\\n\\u0041\\uD83D\\uDE00\""), true)
+    assert_eq(json_valid("[{\"a\":1,\"b\":[true,false,null]},{\"a\":2,\"b\":[]}]"), true)
+}
+
+@test("json_valid rejects syntax errors, trailing garbage, and duplicate keys")
+fn json_valid_rejects_invalid_and_duplicate_keys() -> void {
+    assert_eq(json_valid(""), false)
+    assert_eq(json_valid("{]"), false)
+    assert_eq(json_valid("01"), false)
+    assert_eq(json_valid("{\"a\":1} trailing"), false)
+    assert_eq(json_valid("{\"a\":1,\"a\":2}"), false)
+    assert_eq(json_valid("{\"a\":1,\"\\u0061\":2}"), false)
+    assert_eq(json_valid("\"\\uD800\""), false)
+
+    // Large object (> 16 keys) triggers hash-table duplicate-key detection.
+    let mut b_dup = JsonBuilder.new()
+    defer b_dup.close()
+    b_dup.begin_object()
+    for i in 0..32 {
+        b_dup.field_i64(f"k{i}", i)
+    }
+    b_dup.field_i64("k7", 99)
+    b_dup.end_object()
+    let large_dup = b_dup.finish()
+    assert_eq(json_valid(large_dup), false)
+
+    // Large object with escaped-equivalent duplicate key ("\u006b7" == "k7").
+    let mut b_esc = JsonBuilder.new()
+    defer b_esc.close()
+    b_esc.begin_object()
+    for i in 0..24 {
+        b_esc.field_i64(f"k{i}", i)
+    }
+    b_esc.end_object()
+    let base = b_esc.finish()
+    // Replace trailing '}' with escaped duplicate key "\u006b7":99}
+    let esc_dup = base[0..base.len() - 1] + ",\"\\u006b7\":99}"
+    assert_eq(json_valid(esc_dup), false)
+}
+
+@test("json_valid validates ~2 MiB JSON without exhausting default MemManager budget")
+fn json_valid_large_streaming_document() -> void {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_array("items")
+    for i in 0..20000 {
+        b.begin_object()
+        b.field_i64("id", i)
+        b.field_str("name", "item_payload_streaming_validator_check")
+        b.field_bool("active", (i & 1) == 0)
+        b.begin_field_array("tags")
+        b.elem_str("alpha")
+        b.elem_str("beta")
+        b.end_array()
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    let doc = b.finish()
+    assert_eq(doc.len() > 1600000, true)
+    assert_eq(json_valid(doc), true)
+}

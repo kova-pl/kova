@@ -1112,6 +1112,33 @@ static uint32_t cb_extra(cbpir_builder *b, uint32_t w)
     return id;
 }
 
+static uint32_t cb_variant(cbpir_builder *b, uint32_t name_sym, uint32_t params_start,
+                           uint32_t params_len, uint32_t tag)
+{
+    CHECK(b->variant_count < TB_CAP);
+    uint32_t id = b->variant_count++;
+    b->variants[id].name_sym = name_sym;
+    b->variants[id].params_start = params_start;
+    b->variants[id].params_len = params_len;
+    b->variants[id].tag = tag;
+    return id;
+}
+
+static uint32_t cb_const_str(cbpir_builder *b, const char *s, uint32_t type_id)
+{
+    uint32_t len = (uint32_t)strlen(s);
+    uint32_t off = b->strtab_len;
+    CHECK(off + len + 1 < sizeof(b->strtab));
+    memcpy(b->strtab + off, s, len + 1);
+    b->strtab_len += len + 1;
+    CHECK(b->const_count < TB_CAP);
+    uint32_t id = b->const_count++;
+    b->consts[id].bits_or_off = off;
+    b->consts[id].len_or_hi = len;
+    b->consts[id].type_id = type_id;
+    return id;
+}
+
 static uint32_t cb_const_int(cbpir_builder *b, uint64_t val, uint32_t type_id)
 {
     CHECK(b->const_count < TB_CAP);
@@ -2338,6 +2365,138 @@ static void test_pir_opt_attributes(const char *directory)
     free(blob);
 }
 
+
+static void test_pir_fmt_unit_enum(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "fmt_unit_enum");
+    uint32_t t_str = cb_type(&b, 18 /*STRING*/, 0, 0, 8, cb_sym(&b, "String"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t v0 = cb_variant(&b, cb_sym(&b, "NotFound"), 0, 0, 0);
+    cb_variant(&b, cb_sym(&b, "Denied"), 0, 0, 1);
+    uint32_t t_err = cb_type(&b, 24 /*ENUM*/, 0, 8, 1, cb_sym(&b, "MyErr"), TB_NONE, TB_NONE, v0, 2);
+
+    uint32_t c_pre = cb_const_str(&b, "err=", t_str);
+    uint32_t c_post = cb_const_str(&b, "", t_str);
+    uint32_t s_spec = cb_sym(&b, "-");
+
+    uint32_t pe = cb_field(&b, cb_sym(&b, "e"), t_err, 1, 0);
+    uint32_t fn_fmt = cb_func(&b, "fmt_err", "keel_fn_fmt_err", t_str, pe, 1, 0, TB_NONE);
+
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 2 /*PARAM*/, 0, 0, t_err, 0, 0, 0, TB_NONE);
+    uint32_t fe = cb_extra(&b, 5 /*XTAG_CONST*/);
+    cb_extra(&b, c_pre);
+    cb_extra(&b, 4 /*XTAG_SYM*/);
+    cb_extra(&b, s_spec);
+    cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 0);
+    cb_extra(&b, 5 /*XTAG_CONST*/);
+    cb_extra(&b, c_post);
+    cb_inst(&b, 102 /*FMT_SPEC*/, 0, 1, t_str, fe, 8, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t st0 = cb_extra(&b, 1);
+    cb_extra(&b, 2);
+    cb_block(&b, st0, 2, 1);
+    b.funcs[fn_fmt].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_fmt, b0, 1, i0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_pir_options pir_opts = {
+        2, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "fmt_unit_enum.pir"
+    };
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char ir_path[4096];
+    make_path(ir_path, sizeof(ir_path), directory, "pir_fmt_unit_enum.ll");
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
+    CHECK(file_contains(ir_path, "NotFound", strlen("NotFound")));
+    CHECK(file_contains(ir_path, "Denied", strlen("Denied")));
+    CHECK(file_contains(ir_path, "switch i", strlen("switch i")));
+    CHECK(!file_contains(ir_path, "sext %enum.", strlen("sext %enum.")));
+    kova_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
+}
+
+static void run_pir_simd_case(const char *directory, const char *name, uint16_t load_flags)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, name);
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_u8 = cb_type(&b, 8 /*U8*/, 0, 0, 1, cb_sym(&b, "u8"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_slice = cb_type(&b, 29 /*SLICE*/, 0, 0, 8, cb_sym(&b, "slice_u8"), t_u8, TB_NONE, 0, 0);
+    uint32_t c_16 = cb_const_int(&b, 16, t_i64);
+    uint32_t t_vec16 = cb_type(&b, 28 /*ARRAY*/, 0, 0, 1, cb_sym(&b, "vec16_u8"), t_u8, c_16, 0, 0);
+    uint32_t c_quote = cb_const_int(&b, 34, t_u8);
+
+    uint32_t p0 = cb_field(&b, cb_sym(&b, "buf"), t_slice, 8, 0);
+    cb_field(&b, cb_sym(&b, "pos"), t_i64, 8, 0);
+    uint32_t fn_id = cb_func(&b, name, name, t_i64, p0, 2, 0, TB_NONE);
+
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 2 /*PARAM*/, 0, 0, t_slice, 0, 0, 0, TB_NONE);
+    cb_inst(&b, 2 /*PARAM*/, 0, 1, t_i64, 1, 0, 0, TB_NONE);
+    uint32_t load_e = cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 0);
+    cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 1);
+    cb_inst(&b, 117 /*SIMD*/, load_flags, 2, t_vec16, load_e, 4, 2 /*SIMD_LOAD*/, TB_NONE);
+    cb_inst(&b, 3 /*CONST*/, 0, 3, t_u8, c_quote, 0, 0, TB_NONE);
+    uint32_t splat_e = cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 3);
+    cb_inst(&b, 117 /*SIMD*/, 0, 4, t_vec16, splat_e, 2, 1 /*SIMD_SPLAT*/, TB_NONE);
+    uint32_t eq_e = cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 2);
+    cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 4);
+    cb_inst(&b, 117 /*SIMD*/, 0, 5, t_i64, eq_e, 4, 21 /*SIMD_EQ_MASK*/, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 5, 0, 0, TB_NONE);
+    uint32_t st0 = cb_extra(&b, 2);
+    cb_extra(&b, 3);
+    cb_extra(&b, 4);
+    cb_extra(&b, 5);
+    cb_extra(&b, 6);
+    cb_block(&b, st0, 5, 1);
+    b.funcs[fn_id].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_id, b0, 1, i0, 7, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+
+    kova_llvm_bridge_cgu_options cgu_opts = native_options();
+    kova_llvm_bridge_pir_options pir_opts = {
+        2, 0, KOVA_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "simd_case.pir"
+    };
+    kova_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char ir_path[4096], fname[128];
+    snprintf(fname, sizeof(fname), "pir_%s.ll", name);
+    make_path(ir_path, sizeof(ir_path), directory, fname);
+    STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KOVA_LLVM_BRIDGE_OK);
+    STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
+    /* Whole-value alloca bitcast replaces 16x per-lane extractvalue/insertelement scalarization */
+    CHECK(file_contains(ir_path, "simd.v2a", strlen("simd.v2a")));
+    CHECK(file_contains(ir_path, "simd.a2v", strlen("simd.a2v")));
+    CHECK(!file_contains(ir_path, "extractvalue [16 x i8]", strlen("extractvalue [16 x i8]")));
+    /* CBPIR_FLAG_INBOUNDS skips the 3 SIMD slice bounds checks */
+    if ((load_flags & (1u << 10)) != 0u) {
+        CHECK(!file_contains(ir_path, "slice index out of bounds", strlen("slice index out of bounds")));
+    } else {
+        CHECK(file_contains(ir_path, "slice index out of bounds", strlen("slice index out of bounds")));
+    }
+    kova_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
+}
+
+static void test_pir_simd_alloca_cast_and_inbounds(const char *directory)
+{
+    run_pir_simd_case(directory, "simd_checked", 0);
+    run_pir_simd_case(directory, "simd_inbounds", (uint16_t)(1u << 10));
+}
+
 int main(int argc, char **argv)
 {
     const kova_llvm_bridge_target split_targets[] = {
@@ -2459,5 +2618,9 @@ int main(int argc, char **argv)
     test_pir_const_strtab_bounds(directory);
     phase("test_pir_opt_attributes");
     test_pir_opt_attributes(directory);
+    phase("test_pir_fmt_unit_enum");
+    test_pir_fmt_unit_enum(directory);
+    phase("test_pir_simd_alloca_cast_and_inbounds");
+    test_pir_simd_alloca_cast_and_inbounds(directory);
     return 0;
 }
