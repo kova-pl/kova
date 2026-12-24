@@ -131,10 +131,10 @@ void keel_tcp_close(int64_t fd) { (void)fd; }
 
 #if !defined(_WIN32)
 #include <pthread.h>
-bool keel_os_mutex_init(keel_os_mutex_t* m) { return pthread_mutex_init(m, NULL) == 0; }
-void keel_os_mutex_destroy(keel_os_mutex_t* m) { (void)pthread_mutex_destroy(m); }
-void keel_os_mutex_lock(keel_os_mutex_t* m) { (void)pthread_mutex_lock(m); }
-void keel_os_mutex_unlock(keel_os_mutex_t* m) { (void)pthread_mutex_unlock(m); }
+bool keel_os_mutex_init(keel_os_mutex_t* m) { return pthread_mutex_init(keel_os_mutex_native(m), NULL) == 0; }
+void keel_os_mutex_destroy(keel_os_mutex_t* m) { (void)pthread_mutex_destroy(keel_os_mutex_native(m)); }
+void keel_os_mutex_lock(keel_os_mutex_t* m) { (void)pthread_mutex_lock(keel_os_mutex_native(m)); }
+void keel_os_mutex_unlock(keel_os_mutex_t* m) { (void)pthread_mutex_unlock(keel_os_mutex_native(m)); }
 #endif
 
 static int mock_privileged = 0;

@@ -62,11 +62,9 @@ uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
 #include <stdbool.h>
 #include <pthread.h>
 #include <sys/time.h>
+#include "kova/runtime/rt_internal.h"
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
-#endif
-#if defined(__linux__)
-#include "kova/runtime/rt_core.h"
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -399,7 +397,7 @@ struct hp_subscription {
 };
 static _Atomic(struct hp_subscription *) hp_callbacks;
 static keel_dev_ctx_t hp_auto;
-static pthread_mutex_t hp_data_lock = PTHREAD_MUTEX_INITIALIZER;
+static keel_os_mutex_t hp_data_lock = KEEL_OS_MUTEX_INITIALIZER;
 #define HP_DATA_LIMIT (1u << 20)
 struct hp_buffer {
     char *data;
@@ -457,13 +455,13 @@ static char *hp_extend(struct hp_buffer *b, size_t n) {
 }
 void kova_hp_watch(const char *pattern, size_t len) {
     if (!len || len >= HP_DATA_LIMIT || memchr(pattern, 0, len)) return;
-    pthread_mutex_lock(&hp_data_lock);
+    pthread_mutex_lock(keel_os_mutex_native(&hp_data_lock));
     char *p = hp_extend(&hp_globs, len + 1);
     if (p) {
         memcpy(p, pattern, len);
         p[len] = 0;
     }
-    pthread_mutex_unlock(&hp_data_lock);
+    pthread_mutex_unlock(keel_os_mutex_native(&hp_data_lock));
 }
 bool kova_hp_state_put(void *event, const char *key, size_t len, const void *data, size_t bytes) {
     struct hp_event *e = event;
@@ -486,15 +484,15 @@ static bool hp_restore(void *buf, size_t n) {
         if (!sizes[0] || sizes[0] > n - pos || sizes[1] > n - pos - sizes[0]) return false;
         pos += sizes[0] + sizes[1];
     }
-    pthread_mutex_lock(&hp_data_lock);
+    pthread_mutex_lock(keel_os_mutex_native(&hp_data_lock));
     free(hp_restored.data);
     hp_restored = (struct hp_buffer){buf, n};
-    pthread_mutex_unlock(&hp_data_lock);
+    pthread_mutex_unlock(keel_os_mutex_native(&hp_data_lock));
     return true;
 }
 /* A NULL destination queries the size. Only a successful copy consumes it. */
 int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capacity) {
-    pthread_mutex_lock(&hp_data_lock);
+    pthread_mutex_lock(keel_os_mutex_native(&hp_data_lock));
     int64_t result = -1;
     for (size_t i = 0; i < hp_restored.len;) {
         uint32_t sizes[2];
@@ -512,7 +510,7 @@ int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capac
         }
         i += record;
     }
-    pthread_mutex_unlock(&hp_data_lock);
+    pthread_mutex_unlock(keel_os_mutex_native(&hp_data_lock));
     return result;
 }
 
@@ -520,14 +518,14 @@ int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capac
  * code or let a timed-out writer access the socket or its next response. */
 static atomic_bool hp_preparing;
 struct hp_job {
-    pthread_mutex_t lock;
-    pthread_cond_t done;
+    keel_os_mutex_t lock;
+    keel_os_cond_t done;
     bool finished, abandoned;
     struct hp_event event;
 };
 static void hp_job_free(struct hp_job *j) {
-    pthread_mutex_destroy(&j->lock);
-    pthread_cond_destroy(&j->done);
+    pthread_mutex_destroy(keel_os_mutex_native(&j->lock));
+    pthread_cond_destroy(keel_os_cond_native(&j->done));
     free(j->event.state.data);
     free(j);
     atomic_store(&hp_preparing, false);
@@ -535,11 +533,11 @@ static void hp_job_free(struct hp_job *j) {
 static void *hp_prepare_worker(void *arg) {
     struct hp_job *j = arg;
     hp_dispatch(KEEL_HP_OP_PREPARE_RESTART, &j->event);
-    pthread_mutex_lock(&j->lock);
+    pthread_mutex_lock(keel_os_mutex_native(&j->lock));
     j->finished = true;
     bool abandoned = j->abandoned;
-    pthread_cond_signal(&j->done);
-    pthread_mutex_unlock(&j->lock);
+    pthread_cond_signal(keel_os_cond_native(&j->done));
+    pthread_mutex_unlock(keel_os_mutex_native(&j->lock));
     if (abandoned) hp_job_free(j);
     return NULL;
 }
@@ -557,20 +555,21 @@ static int hp_prepare(void **out, uint32_t *len) {
         atomic_store(&hp_preparing, false);
         return KEEL_HP_INVALID;
     }
-    pthread_mutex_init(&j->lock, NULL);
-    pthread_cond_init(&j->done, NULL);
+    pthread_mutex_init(keel_os_mutex_native(&j->lock), NULL);
+    pthread_cond_init(keel_os_cond_native(&j->done), NULL);
     pthread_t t;
     if (pthread_create(&t, NULL, hp_prepare_worker, j)) {
         hp_job_free(j);
         return KEEL_HP_INVALID;
     }
     pthread_detach(t);
-    pthread_mutex_lock(&j->lock);
-    while (!j->finished && !pthread_cond_timedwait(&j->done, &j->lock, &until)) {
+    pthread_mutex_lock(keel_os_mutex_native(&j->lock));
+    while (!j->finished && !pthread_cond_timedwait(keel_os_cond_native(&j->done),
+                                                   keel_os_mutex_native(&j->lock), &until)) {
     }
     bool finished = j->finished;
     j->abandoned = !finished;
-    pthread_mutex_unlock(&j->lock);
+    pthread_mutex_unlock(keel_os_mutex_native(&j->lock));
     if (!finished) return KEEL_HP_TIMEOUT;
     *len = j->event.state.len;
     *out = j->event.state.data;
@@ -732,14 +731,14 @@ static int hp_v2(keel_dev_ctx_t *ctx, keel_hp_msg_hdr_t hdr) {
         break;
     case KEEL_HP_OP_WATCH_ASSETS:
         if (n) break;
-        pthread_mutex_lock(&hp_data_lock);
+        pthread_mutex_lock(keel_os_mutex_native(&hp_data_lock));
         if (!hp_globs.len || (owned = malloc(hp_globs.len))) {
             if (owned) memcpy(owned, hp_globs.data, hp_globs.len);
             r.payload_len = hp_globs.len;
             out = owned;
             r.status = 0;
         }
-        pthread_mutex_unlock(&hp_data_lock);
+        pthread_mutex_unlock(keel_os_mutex_native(&hp_data_lock));
         break;
     case KEEL_HP_OP_PREPARE_RESTART:
         if (!n) {

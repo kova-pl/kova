@@ -32,11 +32,55 @@ typedef CRITICAL_SECTION keel_os_mutex_t;
 typedef CONDITION_VARIABLE keel_os_cond_t;
 typedef HANDLE keel_os_thread_t;
 typedef DWORD keel_os_thread_id_t;
+#elif defined(__linux__)
+/* libkeel_rt.a may be compiled against musl headers (40-byte pthread_mutex_t on
+ * aarch64) and linked against glibc (--libc=gnu, 48-byte pthread_mutex_t on
+ * aarch64). Pad mutex and cond storage to 64 bytes (8-byte aligned) so either
+ * libc fits safely in structs, static globals, and dynamic allocations. */
+typedef union {
+    pthread_mutex_t native;
+    uint64_t _abi_pad[8];
+} keel_os_mutex_t;
+typedef union {
+    pthread_cond_t native;
+    uint64_t _abi_pad[8];
+} keel_os_cond_t;
+typedef pthread_t keel_os_thread_t;
+typedef pthread_t keel_os_thread_id_t;
+#if defined(__cplusplus)
+#define KEEL_OS_MUTEX_INITIALIZER { PTHREAD_MUTEX_INITIALIZER }
+#define KEEL_OS_COND_INITIALIZER { PTHREAD_COND_INITIALIZER }
+static_assert(sizeof(keel_os_mutex_t) >= 48,
+              "keel_os_mutex_t must fit both musl and glibc pthread_mutex_t on Linux");
+static_assert(sizeof(keel_os_cond_t) >= 48,
+              "keel_os_cond_t must fit both musl and glibc pthread_cond_t on Linux");
+#else
+#define KEEL_OS_MUTEX_INITIALIZER { .native = PTHREAD_MUTEX_INITIALIZER }
+#define KEEL_OS_COND_INITIALIZER { .native = PTHREAD_COND_INITIALIZER }
+_Static_assert(sizeof(keel_os_mutex_t) >= 48,
+               "keel_os_mutex_t must fit both musl and glibc pthread_mutex_t on Linux");
+_Static_assert(sizeof(keel_os_cond_t) >= 48,
+               "keel_os_cond_t must fit both musl and glibc pthread_cond_t on Linux");
+#endif
+static inline pthread_mutex_t* keel_os_mutex_native(keel_os_mutex_t* mutex) {
+    return &mutex->native;
+}
+static inline pthread_cond_t* keel_os_cond_native(keel_os_cond_t* cond) {
+    return &cond->native;
+}
 #else
 typedef pthread_mutex_t keel_os_mutex_t;
 typedef pthread_cond_t keel_os_cond_t;
 typedef pthread_t keel_os_thread_t;
 typedef pthread_t keel_os_thread_id_t;
+#define KEEL_OS_MUTEX_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define KEEL_OS_COND_INITIALIZER PTHREAD_COND_INITIALIZER
+static inline pthread_mutex_t* keel_os_mutex_native(keel_os_mutex_t* mutex) {
+    return mutex;
+}
+static inline pthread_cond_t* keel_os_cond_native(keel_os_cond_t* cond) {
+    return cond;
+}
 #endif
 
 /* Wait-operation gates are held only for short, non-blocking state changes.

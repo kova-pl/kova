@@ -59,9 +59,9 @@ void kova_pal_signal_unlock(void) { ReleaseSRWLockExclusive(&signal_gate); }
 static void signal_close_raw(signal_fd_t fd) { closesocket(fd); }
 
 #else
-static pthread_mutex_t signal_gate = PTHREAD_MUTEX_INITIALIZER;
-void kova_pal_signal_lock(void) { pthread_mutex_lock(&signal_gate); }
-void kova_pal_signal_unlock(void) { pthread_mutex_unlock(&signal_gate); }
+static keel_os_mutex_t signal_gate = KEEL_OS_MUTEX_INITIALIZER;
+void kova_pal_signal_lock(void) { pthread_mutex_lock(keel_os_mutex_native(&signal_gate)); }
+void kova_pal_signal_unlock(void) { pthread_mutex_unlock(keel_os_mutex_native(&signal_gate)); }
 
 static void signal_close_raw(signal_fd_t fd) { close(fd); }
 #endif
