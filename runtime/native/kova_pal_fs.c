@@ -101,6 +101,41 @@ int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mo
     return fd < 0 ? -keel_pal_fs_errno() : fd;
 }
 #endif
+#if defined(__linux__)
+// Frozen Linux UAPI struct statx layout (since 4.11; stx_mnt_id since 5.8).
+// Using stx_mnt_id for confinement prevents false PermissionDenied on overlayfs,
+// where directories have an anonymous overlay st_dev while regular files report
+// their underlying upper/lower filesystem st_dev.
+struct kova_statx_ts { int64_t tv_sec; uint32_t tv_nsec; int32_t pad; };
+struct kova_statx {
+    uint32_t stx_mask, stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink, stx_uid, stx_gid;
+    uint16_t stx_mode, pad0;
+    uint64_t stx_ino, stx_size, stx_blocks, stx_attributes_mask;
+    struct kova_statx_ts stx_atime, stx_btime, stx_ctime, stx_mtime;
+    uint32_t stx_rdev_major, stx_rdev_minor, stx_dev_major, stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align, stx_dio_offset_align;
+    uint64_t spare[12];
+};
+static uint64_t kova_linux_mount_or_dev(int64_t fd, const char *name, uint64_t fallback_dev) {
+#if defined(SYS_statx)
+    struct kova_statx stx;
+    memset(&stx, 0, sizeof(stx));
+    int dirfd = !name ? (int)fd : (fd < 0 ? AT_FDCWD : (int)fd);
+    const char *path = !name ? "" : name;
+    int fl = AT_SYMLINK_NOFOLLOW | (!name ? 0x1000 /* AT_EMPTY_PATH */ : 0);
+    if (syscall(SYS_statx, dirfd, path, fl, 0x1000U /* STATX_MNT_ID */, &stx) == 0 &&
+        (stx.stx_mask & 0x1000U) != 0) {
+        return stx.stx_mnt_id;
+    }
+#else
+    (void)fd; (void)name;
+#endif
+    return fallback_dev;
+}
+#endif
 int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
     struct stat s;
     int status = !name ? fstat((int)fd, &s) : fd < 0 ? lstat(name, &s) :
@@ -108,10 +143,15 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out) {
     if (status) return keel_pal_fs_errno();
 #if defined(__APPLE__)
     struct timespec mtime = s.st_mtimespec, ctime = s.st_ctimespec;
+    uint64_t dev_id = (uint64_t)s.st_dev;
+#elif defined(__linux__)
+    struct timespec mtime = s.st_mtim, ctime = s.st_ctim;
+    uint64_t dev_id = kova_linux_mount_or_dev(fd, name, (uint64_t)s.st_dev);
 #else
     struct timespec mtime = s.st_mtim, ctime = s.st_ctim;
+    uint64_t dev_id = (uint64_t)s.st_dev;
 #endif
-    *out = (keel_pal_fs_info){s.st_dev, s.st_ino, (uint64_t)s.st_size,
+    *out = (keel_pal_fs_info){dev_id, s.st_ino, (uint64_t)s.st_size,
         (int64_t)((uint64_t)mtime.tv_sec * 1000000000 + mtime.tv_nsec),
         (int64_t)((uint64_t)ctime.tv_sec * 1000000000 + ctime.tv_nsec), s.st_mode,
         S_ISREG(s.st_mode) ? 1 : S_ISDIR(s.st_mode) ? 2 : S_ISLNK(s.st_mode) ? 3 : 0};

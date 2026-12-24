@@ -1373,6 +1373,25 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({builder_.CreateAlignedLoad(aty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
             return true;
         }
+        std::vector<PirVal> evals;
+        evals.reserve(targs.size() > 1u ? targs.size() - 1u : 0u);
+        bool all_const = true;
+        for (size_t i = 1u; i < targs.size() && evals.size() < aty->getNumElements(); ++i) {
+            PirVal ev{};
+            if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
+            if (!ev.v || !llvm::isa<llvm::Constant>(ev.v)) all_const = false;
+            evals.push_back(ev);
+        }
+        if (all_const && !evals.empty()) {
+            std::vector<llvm::Constant*> celems;
+            celems.reserve(aty->getNumElements());
+            for (const auto& ev : evals) celems.push_back(llvm::cast<llvm::Constant>(ev.v));
+            while (celems.size() < aty->getNumElements()) {
+                celems.push_back(llvm::Constant::getNullValue(aty->getElementType()));
+            }
+            record_ssa({llvm::ConstantArray::get(aty, celems), ins.type_id, 0});
+            return true;
+        }
         if (is_large_agg_type(aty)) {
             PirPlace slot = alloc_local(fctx, ins.type_id, err, "arr.lit");
             if (!slot.ptr) return false;
@@ -1381,10 +1400,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             const uint64_t elem_align = std::max<uint64_t>(1u, dl.getABITypeAlign(aty->getElementType()).value());
             builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
             auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
-            unsigned idx = 0u;
-            for (size_t i = 1u; i < targs.size() && idx < aty->getNumElements(); ++i, ++idx) {
-                PirVal ev{};
-                if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
+            for (unsigned idx = 0u; idx < evals.size(); ++idx) {
+                const PirVal& ev = evals[idx];
                 if (!ev.v) continue;
                 if (auto* c = llvm::dyn_cast<llvm::Constant>(ev.v); c && c->isNullValue()) continue;
                 auto* ep = builder_.CreateInBoundsGEP(
@@ -1395,11 +1412,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             return true;
         }
         llvm::Value* acc = llvm::Constant::getNullValue(aty);
-        unsigned idx = 0u;
-        for (size_t i = 1u; i < targs.size() && idx < aty->getNumElements(); ++i, ++idx) {
-            PirVal ev{};
-            if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
-            acc = builder_.CreateInsertValue(acc, ev.v, {idx});
+        for (unsigned idx = 0u; idx < evals.size(); ++idx) {
+            acc = builder_.CreateInsertValue(acc, evals[idx].v, {idx});
         }
         record_ssa({acc, ins.type_id, 0});
         return true;
@@ -1416,9 +1430,23 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             err.clear();
             PirVal bv{};
             if (!eval_val(fctx, targs[0].payload, bv, err)) return false;
-            slot = alloc_local(fctx, bv.type_id, err, "arr.tmp");
-            if (!slot.ptr) return false;
-            emit_store_val(fctx, bv.v, slot.ptr, slot.align);
+            if (ins.opcode == CBPIR_OP_ARRAY_GET) {
+                if (auto* cv = llvm::dyn_cast_or_null<llvm::Constant>(bv.v)) {
+                    const auto& dl = mod_.getDataLayout();
+                    const uint64_t align = std::max<uint64_t>(1u, dl.getABITypeAlign(cv->getType()).value());
+                    auto* gv = new llvm::GlobalVariable(
+                        mod_, cv->getType(), /*isConstant=*/true,
+                        llvm::GlobalValue::PrivateLinkage, cv, ".pir.const.arr");
+                    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                    gv->setAlignment(llvm::Align(align));
+                    slot = {gv, bv.type_id, align};
+                }
+            }
+            if (!slot.ptr) {
+                slot = alloc_local(fctx, bv.type_id, err, "arr.tmp");
+                if (!slot.ptr) return false;
+                emit_store_val(fctx, bv.v, slot.ptr, slot.align);
+            }
         }
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
