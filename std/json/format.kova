@@ -2,10 +2,13 @@
 
 package std.json
 
+import std.collections.{Vec}
 import std.internal.rt
 import builder
 import cursor
 import document
+
+const JSON_VALID_HASH_THRESHOLD: i64 = 16
 
 fn json_write_compact(buffer: i64, source: String, data: JsonData) -> void {
     if data.kind == JsonKind.Object || data.kind == JsonKind.Array {
@@ -80,8 +83,97 @@ fn json_write_pretty_value(buffer: i64, source: String, data: JsonData, depth: i
     unsafe { keel_buf_push_byte(buffer, if object { 125 } else { 93 }) }
 }
 
+fn json_valid_rehash_keys(input: JsonInput, keys: Vec[JsonSpan], new_cap: i64) -> Vec[i64] {
+    let mut table = Vec[i64].with_capacity(new_cap)
+    for _i in 0..new_cap {
+        table.push(0)
+    }
+    let mask = builtin.bitcast[u64](new_cap - 1)
+    for ki in 0..keys.len() {
+        let key = keys.index_get(ki)
+        let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, 0) & mask)
+        while table.index_get(slot) != 0 {
+            slot = (slot + 1) & (new_cap - 1)
+        }
+        let _ = table.set(slot, ki + 1)
+    }
+    return move table
+}
+
+fn json_valid_object(input: JsonInput, cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    cursor.expect_object_start()?
+    let mut keys = Vec[JsonSpan].new()
+    let mut buckets = Vec[i64].new()
+    let mut next = cursor.next_member(true)
+    while next > 0 {
+        let key_start = cursor.state[0].pos
+        let key_end = json_skip_string(input, key_start)
+        if key_end < 0 { return Err(json_cursor_error(key_end)) }
+        let key = JsonSpan { start: key_start, end: key_end }
+        if buckets.len() == 0 && keys.len() >= JSON_VALID_HASH_THRESHOLD {
+            buckets = json_valid_rehash_keys(input, keys, 64)
+        }
+        if buckets.len() > 0 {
+            if (keys.len() + 1) * 4 >= buckets.len() * 3 {
+                buckets = json_valid_rehash_keys(input, keys, buckets.len() * 2)
+            }
+            let cap = buckets.len()
+            let mask = builtin.bitcast[u64](cap - 1)
+            let mut slot = builtin.bitcast[i64](json_hash_quoted_key(input, key, 0) & mask)
+            while true {
+                let entry = buckets.index_get(slot)
+                if entry == 0 {
+                    let _ = buckets.set(slot, keys.len() + 1)
+                    break
+                }
+                if json_key_matches(input, keys.index_get(entry - 1), input, key, true) {
+                    return Err(JsonDecodeErr.InvalidSyntax)
+                }
+                slot = (slot + 1) & (cap - 1)
+            }
+        } else {
+            for ki in 0..keys.len() {
+                if json_key_matches(input, keys.index_get(ki), input, key, true) {
+                    return Err(JsonDecodeErr.InvalidSyntax)
+                }
+            }
+        }
+        keys.push(key)
+        let colon = cursor.consume_key_colon(key_end)
+        if colon < 0 { return Err(json_cursor_error(colon)) }
+        json_valid_value(input, cursor)?
+        next = cursor.next_member(true)
+    }
+    if next < 0 { return Err(json_cursor_error(next)) }
+    return Ok(void)
+}
+
+fn json_valid_value(input: JsonInput, cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    let start = cursor.value_start_offset()
+    if start < 0 { return Err(json_cursor_error(start)) }
+    let ch = cursor.peek_byte()
+    if ch == 123 {
+        return json_valid_object(input, cursor)
+    }
+    if ch == 91 {
+        cursor.expect_array_start()?
+        while cursor.next_array_elem()? {
+            json_valid_value(input, cursor)?
+        }
+        return Ok(void)
+    }
+    return cursor.skip_value()
+}
+
 pub fn json_valid(text: String) -> bool {
-    return match json_document(text) {
+    let cursor = JsonCursor.new(text)
+    let input = cursor.state[0].input
+    let ok = match json_valid_value(input, cursor) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    if !ok { return false }
+    return match cursor.expect_eof() {
         Ok(_) => true,
         Err(_) => false,
     }

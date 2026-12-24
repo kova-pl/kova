@@ -1449,6 +1449,60 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 }
                 builder_.SetInsertPoint(done_bb);
                 if (spec == "?") create_coerced_call(buf_byte, {buf, llvm::ConstantInt::get(i64_ty, 39)});
+            } else if (it_raw && it_raw->kind == CBPIR_TY_ENUM) {
+                llvm::Value* tag = item.v->getType()->isStructTy()
+                                       ? builder_.CreateExtractValue(item.v, {0u})
+                                       : item.v;
+                if (!tag || !tag->getType()->isIntegerTy()) {
+                    err = "cbpir: enum format operand has non-integer tag";
+                    return false;
+                }
+                const bool has_variants =
+                    it_raw->extra_len > 0u &&
+                    static_cast<size_t>(it_raw->extra_start) + static_cast<size_t>(it_raw->extra_len) <=
+                        view_.variant_count;
+                if (has_variants && spec != "x" && spec != "X") {
+                    auto* tag_int_ty = llvm::cast<llvm::IntegerType>(tag->getType());
+                    auto* done_bb = llvm::BasicBlock::Create(
+                        ctx_, "fmt.enum.done." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                    auto* def_bb = llvm::BasicBlock::Create(
+                        ctx_, "fmt.enum.def." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                    auto* sw = builder_.CreateSwitch(tag, def_bb, it_raw->extra_len);
+                    auto* ptr_phi = llvm::PHINode::Create(ptr_ty, it_raw->extra_len + 1u, "fmt.enum.ptr", done_bb);
+                    auto* len_phi = llvm::PHINode::Create(word_ty, it_raw->extra_len + 1u, "fmt.enum.len", done_bb);
+                    std::unordered_set<uint64_t> seen_tags;
+                    for (uint32_t vi = 0; vi < it_raw->extra_len; ++vi) {
+                        const auto& v = view_.variants[it_raw->extra_start + vi];
+                        if (!seen_tags.insert(static_cast<uint64_t>(v.tag)).second) continue;
+                        std::string_view vname = view_.sym_str(v.name_sym);
+                        if (vname.empty()) vname = "?";
+                        auto* case_bb = llvm::BasicBlock::Create(
+                            ctx_, "fmt.enum.case." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                        sw->addCase(llvm::ConstantInt::get(tag_int_ty, v.tag), case_bb);
+                        builder_.SetInsertPoint(case_bb);
+                        auto* gv = get_c_string_global(vname);
+                        builder_.CreateBr(done_bb);
+                        ptr_phi->addIncoming(gv, case_bb);
+                        len_phi->addIncoming(llvm::ConstantInt::get(word_ty, vname.size()), case_bb);
+                    }
+                    builder_.SetInsertPoint(def_bb);
+                    auto* unk = get_c_string_global("?");
+                    builder_.CreateBr(done_bb);
+                    ptr_phi->addIncoming(unk, def_bb);
+                    len_phi->addIncoming(llvm::ConstantInt::get(word_ty, 1u), def_bb);
+                    builder_.SetInsertPoint(done_bb);
+                    create_coerced_call(buf_span, {buf, ptr_phi, len_phi});
+                } else {
+                    llvm::Value* arg = tag;
+                    if (arg->getType() != i64_ty) arg = builder_.CreateZExtOrTrunc(arg, i64_ty);
+                    auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
+                    const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
+                    auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
+                    const char* fmt = (spec == "x") ? "%llx" : (spec == "X") ? "%llX" : "%llu";
+                    builder_.CreateCall(snp->getFunctionType(), snp,
+                                        {temp, llvm::ConstantInt::get(word_ty, 384), get_c_string_global(fmt), arg});
+                    push_cstr(temp);
+                }
             } else {
                 const bool is_fp = types_.is_float(item.type_id) || item.v->getType()->isFloatingPointTy();
                 const bool is_signed = !is_fp && !types_.is_unsigned(item.type_id) && spec != "x" && spec != "X";
@@ -1457,9 +1511,12 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                     if (arg->getType() != f64_ty) arg = builder_.CreateFPExt(arg, f64_ty);
                 } else if (arg->getType()->isPointerTy()) {
                     arg = builder_.CreatePtrToInt(arg, i64_ty);
-                } else if (arg->getType() != i64_ty) {
+                } else if (arg->getType()->isIntegerTy() && arg->getType() != i64_ty) {
                     arg = is_signed ? builder_.CreateSExtOrTrunc(arg, i64_ty)
                                     : builder_.CreateZExtOrTrunc(arg, i64_ty);
+                } else if (!arg->getType()->isIntegerTy()) {
+                    err = "cbpir: unsupported non-scalar operand in format specifier";
+                    return false;
                 }
                 if (config_.is_wasm && !is_fp && is_signed) {
                     auto* push_i64 = get_runtime_fn("keel_buf_push_i64", void_ty, {i64_ty, i64_ty});

@@ -28,7 +28,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_MUL, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOT,
     CBPIR_OP_ORELSE, CBPIR_OP_PHI, CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM,
     CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
-    CBPIR_OP_SIMD, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT,
+    CBPIR_OP_SIMD, CBPIR_OP_SLICE_INDEX, CBPIR_SIMD_LOAD, CBPIR_SIMD_STORE, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT,
     CBPIR_OP_SLICE_SUB, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_STRING_SUB, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
@@ -105,6 +105,10 @@ struct ObWhileIv {
     iv_sym: u32,
     iv_tid: u32,
     strict_upper: bool,
+    head_slack: i64,
+    cond_add_gi: i64,
+    rhs_term: ObTerm,
+    rhs_is_slice_len: bool,
 }
 
 struct ObIvUpdateScan {
@@ -864,7 +868,7 @@ fn ob_inst_is_impure_op(op: u16) -> bool {
            op == CBPIR_OP_INVOKE || op == CBPIR_OP_SPAWN_CLOSURE ||
            op == CBPIR_OP_CLOSURE || op == CBPIR_OP_MAKE_DYN ||
            op == CBPIR_OP_BOX_OP || op == CBPIR_OP_CHANNEL_OP || op == CBPIR_OP_MEM_OP ||
-           op == CBPIR_OP_STORE || op == CBPIR_OP_PTR_STORE || op == CBPIR_OP_SIMD ||
+           op == CBPIR_OP_STORE || op == CBPIR_OP_PTR_STORE ||
            op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW ||
            op == CBPIR_OP_ATOMIC_CMPXCHG || op == CBPIR_OP_ATOMIC_FENCE ||
            op == CBPIR_OP_ADDR_LOCAL || op == CBPIR_OP_ADDRESS_OF ||
@@ -1590,9 +1594,31 @@ fn ob_parse_for(pool: CbpirInternPool, ins: CbpirInst) -> Option[ObForInfo] {
     return None
 }
 
+fn ob_term_slice_len_bound(env: ObEnv, term: ObTerm) -> ObTerm {
+    if term.kind == OB_TERM_SLICE_LEN { return term }
+    if term.kind != OB_TERM_SYM { return ob_term_none() }
+    let n = env.facts.len()
+    let mut i: i64 = 0
+    while i < n {
+        let f = env.facts.index_get(i)
+        if f.active && ob_term_eq(f.lhs, term) && f.rhs.kind == OB_TERM_SLICE_LEN && f.delta >= 0 {
+            return f.rhs
+        }
+        i += 1
+    }
+    return ob_term_none()
+}
+
+fn ob_none_while_iv() -> ObWhileIv {
+    return ObWhileIv {
+        valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false,
+        head_slack: 0, cond_add_gi: -1, rhs_term: ob_term_none(), rhs_is_slice_len: false,
+    }
+}
+
 fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
                     cond_id: u32, depth: i64) -> ObWhileIv {
-    let none_iv = ObWhileIv { valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false }
+    let none_iv = ob_none_while_iv()
     if cond_id == CBPIR_NONE || depth > 12 { return none_iv }
     let u = ob_unwrap_val(pool, pod, index, cond_id)
     let ii = ob_inst_at(pod, index, u)
@@ -1602,9 +1628,15 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
         let left = ob_find_while_iv(env, pool, pod, index, ins.op0, depth + 1)
         let right = ob_find_while_iv(env, pool, pod, index, ins.op1, depth + 1)
         if left.valid && right.valid && left.iv_sym == right.iv_sym {
+            let best_slack = if left.head_slack >= right.head_slack { left.head_slack } else { right.head_slack }
+            let use_left = left.cond_add_gi >= 0 && left.rhs_is_slice_len
             return ObWhileIv {
                 valid: true, iv_sym: left.iv_sym, iv_tid: left.iv_tid,
                 strict_upper: left.strict_upper || right.strict_upper,
+                head_slack: best_slack,
+                cond_add_gi: if use_left { left.cond_add_gi } else { right.cond_add_gi },
+                rhs_term: if use_left { left.rhs_term } else { right.rhs_term },
+                rhs_is_slice_len: if use_left { left.rhs_is_slice_len } else { right.rhs_is_slice_len },
             }
         }
         if left.valid { return left }
@@ -1620,19 +1652,42 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
     let la = ob_affine(pool, pod, index, l_id)
     if !la.valid || la.term.kind != OB_TERM_SYM || la.offset < 0 { return none_iv }
     if !ob_is_word_int(pool, la.tid) { return none_iv }
-    let li = ob_inst_at(pod, index, l_id)
+    let li = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, l_id))
     if li < 0 || ob_type_kind(pool, pool.insts.index_get(li).type_id) != ob_type_kind(pool, la.tid) {
         return none_iv
     }
     if env.escaped.contains(la.term.id) { return none_iv }
     if !ob_term_is_nonneg(env, pool, la.term, la.tid) { return none_iv }
     let ra = ob_affine(pool, pod, index, r_id)
-    let strict = (op == CBPIR_OP_LT) || la.offset > 0 || (ra.valid && ra.offset < 0)
-    return ObWhileIv { valid: true, iv_sym: la.term.id, iv_tid: la.tid, strict_upper: strict }
+    let extra_strict: i64 = if op == CBPIR_OP_LT { 1 } else { 0 }
+    let rhs_slack: i64 = if ra.valid && ra.offset < 0 { -ra.offset } else { 0 }
+    let head_slack: i64 = la.offset + extra_strict + rhs_slack
+    let strict = head_slack >= 1
+    let mut cond_add_gi: i64 = -1
+    let mut rhs_term = ob_term_none()
+    let mut rhs_is_slice_len = false
+    if la.offset > 0 && la.offset <= 1024 && ra.valid && ra.offset == 0 {
+        let lins = pool.insts.index_get(li)
+        if lins.opcode == CBPIR_OP_ADD && (lins.flags & CBPIR_IF_FP) == 0 && ob_is_word_int(pool, lins.type_id) {
+            let bound = ob_term_slice_len_bound(env, ra.term)
+            if bound.kind == OB_TERM_SLICE_LEN {
+                cond_add_gi = li
+                rhs_term = bound
+                rhs_is_slice_len = true
+            }
+        }
+    }
+    return ObWhileIv {
+        valid: true, iv_sym: la.term.id, iv_tid: la.tid, strict_upper: strict,
+        head_slack: head_slack, cond_add_gi: cond_add_gi,
+        rhs_term: rhs_term, rhs_is_slice_len: rhs_is_slice_len,
+    }
 }
 
 fn ob_is_step1_write(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
-                     ins: CbpirInst, iv_sym: u32, allow_wrapping: bool) -> (bool, bool) {
+                     ins: CbpirInst, iv_sym: u32, max_step: i64) -> (bool, bool) {
+    let allow_wrapping = max_step >= 1
+    let limit: i64 = if max_step >= 1 { max_step } else { 1 }
     if ins.opcode == CBPIR_OP_UPDATE {
         let tpos = ob_update_target_pos(pool, ins)
         let tag = ob_extra(pool, ins.op0, tpos)
@@ -1642,7 +1697,12 @@ fn ob_is_step1_write(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32,
         let rpos = tpos + ob_tagged_stride(tag)
         if ob_extra(pool, ins.op0, rpos) != CBPIR_XTAG_VALUE { return (false, false) }
         let rhs = ob_extra(pool, ins.op0, rpos + 1)
-        return (ob_const_nonneg(pool, pod, index, rhs) == Some(1), true)
+        if let Some(step) = ob_const_nonneg(pool, pod, index, rhs) {
+            if step >= 1 && step <= limit {
+                return (true, true)
+            }
+        }
+        return (false, false)
     }
     if ins.opcode == CBPIR_OP_SET {
         let tag = ob_extra(pool, ins.op0, 0)
@@ -1652,7 +1712,8 @@ fn ob_is_step1_write(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32,
         if ob_extra(pool, ins.op0, rpos) != CBPIR_XTAG_VALUE { return (false, false) }
         let rhs = ob_extra(pool, ins.op0, rpos + 1)
         let aff = ob_affine_depth(pool, pod, index, rhs, allow_wrapping, 0)
-        if aff.valid && aff.term.kind == OB_TERM_SYM && aff.term.id == iv_sym && aff.offset == 1 {
+        if aff.valid && aff.term.kind == OB_TERM_SYM && aff.term.id == iv_sym &&
+           aff.offset >= 1 && aff.offset <= limit {
             let ri = ob_inst_at(pod, index, ob_unwrap_val(pool, pod, index, rhs))
             let is_add = ri >= 0 && pool.insts.index_get(ri).opcode == CBPIR_OP_ADD
             return (true, is_add)
@@ -1662,7 +1723,7 @@ fn ob_is_step1_write(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32,
 }
 
 fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
-                           gi: i64, iv_sym: u32, allow_wrapping: bool,
+                           gi: i64, iv_sym: u32, max_step: i64,
                            mut scan: ObIvUpdateScan, depth: i64) -> ObIvUpdateScan {
     if gi < 0 || gi >= pool.insts.len() || depth > 32 {
         scan.bad_writes += 1
@@ -1680,12 +1741,12 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
             if tag == CBPIR_XTAG_VALUE {
                 let inner_gi = ob_inst_at(pod, index, pay)
                 if inner_gi >= 0 {
-                    scan = ob_scan_iv_updates_inst(pool, pod, index, inner_gi, iv_sym, allow_wrapping, scan, depth)
+                    scan = ob_scan_iv_updates_inst(pool, pod, index, inner_gi, iv_sym, max_step, scan, depth)
                 } else {
                     scan.bad_writes += 1
                 }
             } else if tag == CBPIR_XTAG_BLOCK {
-                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, allow_wrapping, scan, depth + 1)
+                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, max_step, scan, depth + 1)
             }
             pos += stride
         }
@@ -1718,7 +1779,7 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
         let tag = ob_extra(pool, ins.op0, tpos)
         let pay = ob_extra(pool, ins.op0, tpos + 1)
         if (tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING) && pay == iv_sym {
-            let (ok, is_add) = ob_is_step1_write(pool, pod, index, ins, iv_sym, allow_wrapping)
+            let (ok, is_add) = ob_is_step1_write(pool, pod, index, ins, iv_sym, max_step)
             if ok {
                 scan.step1_count += 1
                 if depth == 0 && scan.first_update_gi < 0 {
@@ -1745,10 +1806,10 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
             scan.bad_writes += 1
         }
         if ins.op1 != CBPIR_NONE {
-            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, allow_wrapping, scan, depth + 1)
+            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, max_step, scan, depth + 1)
         }
         if ins.op2 != CBPIR_NONE {
-            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, allow_wrapping, scan, depth + 1)
+            scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, max_step, scan, depth + 1)
         }
         return scan
     }
@@ -1760,14 +1821,14 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
             if (ins.flags & CBPIR_IF_AUX_A) != 0 {
                 if ob_expr_writes_sym(pool, pod, index, ins.op1, iv_sym) { scan.bad_writes += 1 }
             } else {
-                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, allow_wrapping, scan, depth + 1)
+                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op1, iv_sym, max_step, scan, depth + 1)
             }
         }
         if ins.op2 != CBPIR_NONE {
             if (ins.flags & CBPIR_IF_SCOPED) != 0 {
                 if ob_expr_writes_sym(pool, pod, index, ins.op2, iv_sym) { scan.bad_writes += 1 }
             } else {
-                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, allow_wrapping, scan, depth + 1)
+                scan = ob_scan_iv_updates_blk(pool, pod, index, ins.op2, iv_sym, max_step, scan, depth + 1)
             }
         }
         return scan
@@ -1784,7 +1845,7 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
             if tag == CBPIR_XTAG_VALUE {
                 if ob_expr_writes_sym(pool, pod, index, pay, iv_sym) { scan.bad_writes += 1 }
             } else if tag == CBPIR_XTAG_BLOCK {
-                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, allow_wrapping, scan, depth + 1)
+                scan = ob_scan_iv_updates_blk(pool, pod, index, pay, iv_sym, max_step, scan, depth + 1)
             }
             pos += stride
         }
@@ -1808,7 +1869,7 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
                         if (arm.flags & CBPIR_IF_AUX_A) != 0 {
                             if ob_expr_writes_sym(pool, pod, index, arm.op0, iv_sym) { scan.bad_writes += 1 }
                         } else {
-                            scan = ob_scan_iv_updates_blk(pool, pod, index, arm.op0, iv_sym, allow_wrapping, scan, depth + 1)
+                            scan = ob_scan_iv_updates_blk(pool, pod, index, arm.op0, iv_sym, max_step, scan, depth + 1)
                         }
                     }
                 }
@@ -1833,7 +1894,7 @@ fn ob_scan_iv_updates_inst(pool: CbpirInternPool, pod: CbpirPod, index: DomainMa
 }
 
 fn ob_scan_iv_updates_blk(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
-                          blk_id: u32, iv_sym: u32, allow_wrapping: bool,
+                          blk_id: u32, iv_sym: u32, max_step: i64,
                           mut scan: ObIvUpdateScan, depth: i64) -> ObIvUpdateScan {
     if blk_id == CBPIR_NONE || depth > 32 {
         scan.bad_writes += 1
@@ -1853,7 +1914,7 @@ fn ob_scan_iv_updates_blk(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap
             return scan
         }
         let prev_cnt = scan.step1_count + scan.bad_writes
-        scan = ob_scan_iv_updates_inst(pool, pod, index, gi, iv_sym, allow_wrapping, scan, depth)
+        scan = ob_scan_iv_updates_inst(pool, pod, index, gi, iv_sym, max_step, scan, depth)
         if depth == 0 && scan.first_stmt_idx < 0 && (scan.step1_count + scan.bad_writes) > prev_cnt {
             scan.first_stmt_idx = i
         }
@@ -1879,11 +1940,25 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     if gi < 0 || gi >= pool.insts.len() { return }
     let ins = pool.insts.index_get(gi)
     let op = ins.opcode
-    if op != CBPIR_OP_SLICE_INDEX && op != CBPIR_OP_ARRAY_GET && op != CBPIR_OP_ARRAY_SET { return }
+    let is_simd_mem = op == CBPIR_OP_SIMD && (ins.op2 == CBPIR_SIMD_LOAD || ins.op2 == CBPIR_SIMD_STORE)
+    if op != CBPIR_OP_SLICE_INDEX && op != CBPIR_OP_ARRAY_GET && op != CBPIR_OP_ARRAY_SET && !is_simd_mem { return }
     if (ins.flags & CBPIR_FLAG_INBOUNDS) != 0 { return }
     if ins.op1 < 4 { return }
     if ob_extra(pool, ins.op0, 0) != CBPIR_XTAG_VALUE || ob_extra(pool, ins.op0, 2) != CBPIR_XTAG_VALUE {
         return
+    }
+    let mut required_lanes: i64 = 1
+    if is_simd_mem {
+        if ins.op2 == CBPIR_SIMD_LOAD {
+            required_lanes = ob_array_len(pool, ins.type_id)
+        } else {
+            if ins.op1 < 6 || ob_extra(pool, ins.op0, 4) != CBPIR_XTAG_VALUE { return }
+            let val_id = ob_extra(pool, ins.op0, 5)
+            let vi = ob_inst_at(pod, index, val_id)
+            if vi < 0 { return }
+            required_lanes = ob_array_len(pool, pool.insts.index_get(vi).type_id)
+        }
+        if required_lanes <= 0 { return }
     }
     let base_id = ob_extra(pool, ins.op0, 1)
     let idx_id = ob_extra(pool, ins.op0, 3)
@@ -1915,7 +1990,7 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     if !ob_term_is_nonneg(env, pool, iaff.term, iaff.tid) { return }
 
     let slack = ob_prove_slack(env, iaff.term, target_len)
-    if slack >= iaff.offset + 1 {
+    if slack >= iaff.offset + required_lanes {
         ob_mark_flag(pool, gi, CBPIR_FLAG_INBOUNDS)
         let _ = env.marked_insts.insert(gi, true)
         if iaff.offset > 0 {
@@ -1947,7 +2022,7 @@ fn ob_walk_expr_gi(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         return
     }
 
-    if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET {
+    if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET || (op == CBPIR_OP_SIMD && (ins.op2 == CBPIR_SIMD_LOAD || ins.op2 == CBPIR_SIMD_STORE)) {
         // Walk base/index/value operands FIRST so any mutation/impure subexpr invalidates env before stamping.
         let mut pos: i64 = 0
         let elen = ob_i64(ins.op1)
@@ -2406,7 +2481,7 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     let iv = if !eff.has_impure && !cond_impure {
         ob_find_while_iv(env, pool, pod, index, cond_id, 0)
     } else {
-        ObWhileIv { valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false }
+        ob_none_while_iv()
     }
 
     let mut scan = ObIvUpdateScan {
@@ -2414,9 +2489,14 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         first_update_gi: -1, first_is_add_op: false,
     }
     if iv.valid {
-        scan = ob_scan_iv_updates_blk(pool, pod, index, body_blk, iv.iv_sym, iv.strict_upper, scan, 0)
+        scan = ob_scan_iv_updates_blk(pool, pod, index, body_blk, iv.iv_sym, iv.head_slack, scan, 0)
     }
     let iv_ok = iv.valid && scan.bad_writes == 0 && scan.step1_count == 1
+    if iv_ok && iv.cond_add_gi >= 0 && iv.rhs_is_slice_len {
+        if ob_prove_slack(env, ob_term_sym(iv.iv_sym), iv.rhs_term) >= 0 {
+            ob_mark_flag(pool, iv.cond_add_gi, CBPIR_FLAG_NO_OVERFLOW)
+        }
+    }
 
     let mark = ob_env_save(env)
     if eff.has_impure || cond_impure {
