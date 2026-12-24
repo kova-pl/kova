@@ -1,0 +1,182 @@
+package compiler_opt_driver_c_bindgen_layout
+
+import stage1.driver_c_bindgen.{
+    CHeaderExport, CHeaderField, CHeaderRecord, driver_emit_c_header,
+}
+import stage1.storage.vec.{DomainVec}
+import std.process.{Cmd}
+import std.text.{contains}
+import std.time.{Duration}
+
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_remove_dir(path: String) -> i64
+extern "C" fn keel_fs_os_open(path: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+
+fn destroy_records(records: DomainVec[CHeaderRecord]) {
+    for r in records {
+        let f = r.fields
+        f.drop()
+    }
+    records.drop()
+}
+
+fn destroy_exports(exports: DomainVec[CHeaderExport]) {
+    for e in exports {
+        let p = e.params
+        p.drop()
+    }
+    exports.drop()
+}
+
+fn run_c11_syntax_check(header: String) -> Result[i64, String] {
+    let dir = unsafe { keel_make_temp_dir("kova-c-bindgen-layout.") }
+    if dir == "" { return Err("failed to create temp dir") }
+    defer { let _ = unsafe { keel_remove_dir(dir) } }
+    let fs = unsafe { keel_fs_os_open(dir) }
+    if fs == 0 { return Err("failed to open temp dir") }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+
+    let rc1 = unsafe { keel_fs_os_write_atomic(fs, "test.h", header) }
+    let rc2 = unsafe { keel_fs_os_write_atomic(fs, "check.c", "#include \"test.h\"\nint ok = 0;\n") }
+    defer {
+        let _ = unsafe { keel_fs_os_remove(fs, "check.c") }
+        let _ = unsafe { keel_fs_os_remove(fs, "test.h") }
+    }
+    if rc1 != 0 || rc2 != 0 { return Err("failed to write C11 check files") }
+
+    let mut args = Vec[String].new()
+    defer args.drop()
+    args.push("-std=c11")
+    args.push("-fsyntax-only")
+    args.push(dir + "/check.c")
+
+    let res = (Cmd.new("cc") catch { return Err("cc not available") })
+        .args(args)
+        .max_output_bytes(65536)
+        .timeout(Duration.from_ms(15000))
+        .output() catch { return Err("cc execution failed") }
+    let code = res.exit_code
+    res.drop()
+    return Ok(code)
+}
+
+@test("driver_emit_c_header rejects layout_asserts without target size or field offsets")
+fn test_layout_asserts_missing_size_or_offset() -> Result[void, String] {
+    let exports = DomainVec[CHeaderExport].new()
+    defer destroy_exports(exports)
+
+    // Empty records with layout_asserts == true remains Ok (CLI parity compatibility).
+    let empty_records = DomainVec[CHeaderRecord].new()
+    defer destroy_records(empty_records)
+    let _empty_h = driver_emit_c_header(empty_records, exports, true)?
+
+    // Missing record.size (defaults to 0).
+    let recs1 = DomainVec[CHeaderRecord].new()
+    defer destroy_records(recs1)
+    let f1 = DomainVec[CHeaderField].new()
+    f1.push(CHeaderField { name: "x", type_name: "u32", offset: 0 })
+    recs1.push(CHeaderRecord { name: "NoSize", fields: f1, repr_c: true })
+    match driver_emit_c_header(recs1, exports, true) {
+        Ok(_) => { return Err("expected Err when record.size is missing") },
+        Err(msg) => {
+            assert_msg(contains(msg, "layout assertions require target size and field offsets for NoSize"), msg)
+        },
+    }
+
+    // Missing field.offset (defaults to -1).
+    let recs2 = DomainVec[CHeaderRecord].new()
+    defer destroy_records(recs2)
+    let f2 = DomainVec[CHeaderField].new()
+    f2.push(CHeaderField { name: "x", type_name: "u32" })
+    recs2.push(CHeaderRecord { name: "NoOffset", fields: f2, repr_c: true, size: 4 })
+    match driver_emit_c_header(recs2, exports, true) {
+        Ok(_) => { return Err("expected Err when field.offset is missing") },
+        Err(msg) => {
+            assert_msg(contains(msg, "layout assertions require target size and field offsets for NoOffset"), msg)
+        },
+    }
+    return Ok(void)
+}
+
+@test("driver_emit_c_header rejects invalid struct alignment and packed+aligned combinations")
+fn test_record_alignment_and_packed_validation() -> Result[void, String] {
+    let exports = DomainVec[CHeaderExport].new()
+    defer destroy_exports(exports)
+
+    // Non-power-of-two alignment.
+    let recs1 = DomainVec[CHeaderRecord].new()
+    defer destroy_records(recs1)
+    let f1 = DomainVec[CHeaderField].new()
+    f1.push(CHeaderField { name: "x", type_name: "u32" })
+    recs1.push(CHeaderRecord { name: "BadAlign", fields: f1, repr_c: true, alignment: 3 })
+    assert_msg(driver_emit_c_header(recs1, exports, false).is_err(), "non-pow2 alignment must fail")
+
+    // Negative alignment.
+    let recs2 = DomainVec[CHeaderRecord].new()
+    defer destroy_records(recs2)
+    let f2 = DomainVec[CHeaderField].new()
+    f2.push(CHeaderField { name: "x", type_name: "u32" })
+    recs2.push(CHeaderRecord { name: "NegAlign", fields: f2, repr_c: true, alignment: -4 })
+    assert_msg(driver_emit_c_header(recs2, exports, false).is_err(), "negative alignment must fail")
+
+    // Unsupported packed && alignment > 1 combination.
+    let recs3 = DomainVec[CHeaderRecord].new()
+    defer destroy_records(recs3)
+    let f3 = DomainVec[CHeaderField].new()
+    f3.push(CHeaderField { name: "x", type_name: "u32" })
+    recs3.push(CHeaderRecord { name: "PackedAligned", fields: f3, repr_c: true, packed: true, alignment: 8 })
+    assert_msg(driver_emit_c_header(recs3, exports, false).is_err(), "packed + alignment > 1 must fail")
+    return Ok(void)
+}
+
+@test("driver_emit_c_header emits numeric _Static_assert and packed/aligned attrs verified by C11 compiler")
+fn test_numeric_layout_asserts_and_c11_compiler_check() -> Result[void, String] {
+    let exports = DomainVec[CHeaderExport].new()
+    defer destroy_exports(exports)
+
+    // Valid packed + aligned records with exact C11 layout.
+    let records = DomainVec[CHeaderRecord].new()
+    defer destroy_records(records)
+
+    let pf = DomainVec[CHeaderField].new()
+    pf.push(CHeaderField { name: "tag", type_name: "u8", offset: 0 })
+    pf.push(CHeaderField { name: "val", type_name: "u32", offset: 1 })
+    records.push(CHeaderRecord { name: "PackedPacket", fields: pf, repr_c: true, size: 5, alignment: 1, packed: true })
+
+    let af = DomainVec[CHeaderField].new()
+    af.push(CHeaderField { name: "a", type_name: "u32", offset: 0 })
+    af.push(CHeaderField { name: "b", type_name: "u64", offset: 8 })
+    records.push(CHeaderRecord { name: "AlignedHeader", fields: af, repr_c: true, size: 16, alignment: 16 })
+
+    let header = driver_emit_c_header(records, exports, true)?
+    assert_msg(contains(header, "} __attribute__((packed));"), "packed struct attribute")
+    assert_msg(contains(header, "} __attribute__((aligned(16)));"), "aligned struct attribute")
+    assert_msg(contains(header, "_Static_assert(sizeof(PackedPacket) == 5, \"PackedPacket size\");"), "packed size assert")
+    assert_msg(contains(header, "_Static_assert(_Alignof(PackedPacket) == 1, \"PackedPacket alignment\");"), "packed align assert")
+    assert_msg(contains(header, "_Static_assert(offsetof(PackedPacket, tag) == 0, \"PackedPacket.tag offset\");"), "packed tag offset")
+    assert_msg(contains(header, "_Static_assert(offsetof(PackedPacket, val) == 1, \"PackedPacket.val offset\");"), "packed val offset")
+    assert_msg(contains(header, "_Static_assert(sizeof(AlignedHeader) == 16, \"AlignedHeader size\");"), "aligned size assert")
+    assert_msg(contains(header, "_Static_assert(_Alignof(AlignedHeader) == 16, \"AlignedHeader alignment\");"), "aligned align assert")
+    assert_msg(contains(header, "_Static_assert(offsetof(AlignedHeader, b) == 8, \"AlignedHeader.b offset\");"), "aligned b offset")
+    assert_msg(!contains(header, "sizeof(PackedPacket) == sizeof(struct PackedPacket)"), "no tautological assert")
+
+    // Real C11 compiler must accept valid layout.
+    let ok_code = run_c11_syntax_check(header)?
+    assert_eq(ok_code, 0)
+
+    // Tamper val offset by +1 byte (1 -> 2): real C11 compiler MUST fail _Static_assert.
+    let bad_records = DomainVec[CHeaderRecord].new()
+    defer destroy_records(bad_records)
+    let bpf = DomainVec[CHeaderField].new()
+    bpf.push(CHeaderField { name: "tag", type_name: "u8", offset: 0 })
+    bpf.push(CHeaderField { name: "val", type_name: "u32", offset: 2 })
+    bad_records.push(CHeaderRecord { name: "PackedPacket", fields: bpf, repr_c: true, size: 5, alignment: 1, packed: true })
+
+    let bad_header = driver_emit_c_header(bad_records, exports, true)?
+    let bad_code = run_c11_syntax_check(bad_header)?
+    assert_msg(bad_code != 0, "tampered offset must fail C11 _Static_assert")
+    return Ok(void)
+}

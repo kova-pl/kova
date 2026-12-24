@@ -109,6 +109,35 @@ fn parity_header_errors() {
     records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
     fields.clear(); assert_msg(driver_emit_c_header(records, exports, false).is_err(), "empty C99 record")
 }
+fn parity_header_layout_asserts() {
+    let exports = parity_vec[CHeaderExport](); defer parity_exports_destroy(exports)
+    let empty_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(empty_records)
+    assert_msg(driver_emit_c_header(empty_records, exports, true).is_ok(), "empty layout_asserts remains ok")
+
+    let missing_fields = parity_vec[CHeaderField]()
+    missing_fields.push(CHeaderField { name: "data", type_name: "u32" })
+    let missing_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(missing_records)
+    missing_records.push(CHeaderRecord { name: "MissingLayout", fields: missing_fields, repr_c: true })
+    assert_msg(driver_emit_c_header(missing_records, exports, true).is_err(), "layout_asserts requires size and offsets")
+
+    let packed_fields = parity_vec[CHeaderField]()
+    packed_fields.push(CHeaderField { name: "tag", type_name: "u8", offset: 0 })
+    packed_fields.push(CHeaderField { name: "value", type_name: "u32", offset: 1 })
+    let packed_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(packed_records)
+    packed_records.push(CHeaderRecord { name: "PackedHeader", fields: packed_fields, repr_c: true, size: 5, alignment: 1, packed: true })
+    let header = parity_ok(driver_emit_c_header(packed_records, exports, true))
+    assert_msg(contains(header, "} __attribute__((packed));"), "packed attribute emitted")
+    assert_msg(contains(header, "_Static_assert(sizeof(PackedHeader) == 5, \"PackedHeader size\");"), "numeric sizeof assert")
+    assert_msg(contains(header, "_Static_assert(_Alignof(PackedHeader) == 1, \"PackedHeader alignment\");"), "numeric alignof assert")
+    assert_msg(contains(header, "_Static_assert(offsetof(PackedHeader, value) == 1, \"PackedHeader.value offset\");"), "numeric offsetof assert")
+    assert_msg(!contains(header, "sizeof(PackedHeader) == sizeof(struct PackedHeader)"), "no tautological static_assert")
+
+    let bad_fields = parity_vec[CHeaderField]()
+    bad_fields.push(CHeaderField { name: "x", type_name: "u32", offset: 0 })
+    let bad_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(bad_records)
+    bad_records.push(CHeaderRecord { name: "BadCombo", fields: bad_fields, repr_c: true, size: 4, alignment: 8, packed: true })
+    assert_msg(driver_emit_c_header(bad_records, exports, false).is_err(), "packed with alignment > 1 rejected")
+}
 fn parity_graph() {
     let snapshot = "{\"files\":[" +
         "{\"path\":\"a\",\"package\":\"app\",\"import_decls\":[{\"resolved_path\":\"b\"},{\"resolved_path\":\"b\"},{\"resolved_path\":\"\"},{\"resolved_path\":\"lazy\"}]}," +
@@ -244,7 +273,7 @@ fn main() -> i64 {
     with (mem: arena) {
         let arguments = args(); defer arguments.drop(); let header = parity_header()
         if arguments.len() > 1 && arguments.index_get(1) == "--header" { println(header); return 0 }
-        parity_header_errors(); parity_graph(); parity_diagnostics()
+        parity_header_errors(); parity_header_layout_asserts(); parity_graph(); parity_diagnostics()
         let root = unsafe { keel_make_temp_dir("keel-check-bindgen-parity.") }; assert_msg(root != "", "fixture directory")
         defer { let _removed = unsafe { keel_remove_dir(root) } }
         let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem")

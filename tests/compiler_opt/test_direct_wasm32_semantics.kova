@@ -7,14 +7,16 @@ package compiler_opt_direct_wasm32_semantics
 import stage1.direct_wasm32.{direct_wasm32_object_from_cbpir}
 import stage1.opt.wasm32_direct_emitter.{WasmInstruction, write_wasm_instruction}
 import stage1.pir.cbpir_format.{
-    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED,
-    CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A, CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_OVERFLOWING_ADD,
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FLAG_NO_OVERFLOW, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
+    CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
+    CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_OVERFLOWING_ADD,
     CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR, CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_WRAPPING_ADD,
     CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_MOD_CORO_SPLIT_DONE,
     CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST,
     CBPIR_OP_CALL, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_FN_ADDR,
     CBPIR_OP_GE, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MUL,
-    CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SHR, CBPIR_OP_STORE, CBPIR_TY_BOOL, CBPIR_TY_CHAR,
+    CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_STORE, CBPIR_OP_SUB,
+    CBPIR_TY_BOOL, CBPIR_TY_CHAR,
     CBPIR_TY_CLOSURE, CBPIR_TY_F64, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_PTR_MUT,
     CBPIR_TY_STRUCT, CBPIR_TY_U32, CBPIR_TY_VOID, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst,
     CbpirInternPool, CbpirPod, CbpirType,
@@ -288,7 +290,8 @@ fn parse_and_validate_wasm(wasm: DomainBytes) -> Result[WasmModule, String] {
                 let mut total_locals: i64 = 0
                 for _ in 0..lcnt {
                     let (gcnt, gp) = read_uleb(wasm, lp)?
-                    if (wasm.at(gp) ?? 0) != 0x7f { return Err("wasm validator: non-i32 local group") }
+                    let ltype = wasm.at(gp) ?? 0
+                    if ltype != 0x7f && ltype != 0x7e { return Err("wasm validator: unsupported local group type") }
                     total_locals += gcnt
                     lp = gp + 1
                 }
@@ -328,8 +331,11 @@ fn parse_and_validate_wasm(wasm: DomainBytes) -> Result[WasmModule, String] {
                     } else if vop == 0x00 || vop == 0x01 || vop == 0x0e || vop == 0x0f || vop == 0x10 || vop == 0x11 ||
                               vop == 0x28 || vop == 0x2d || vop == 0x36 || vop == 0x3a || vop == 0x41 ||
                               vop == 0x45 || vop == 0x46 || vop == 0x48 || vop == 0x49 || vop == 0x4e || vop == 0x4f ||
+                              vop == 0x51 ||
                               vop == 0x6a || vop == 0x6b || vop == 0x6c ||
-                              vop == 0x71 || vop == 0x72 || vop == 0x73 || vop == 0x74 || vop == 0x75 || vop == 0x76 {
+                              vop == 0x71 || vop == 0x72 || vop == 0x73 || vop == 0x74 || vop == 0x75 || vop == 0x76 ||
+                              vop == 0x7c || vop == 0x7d || vop == 0x7e ||
+                              vop == 0xa7 || vop == 0xac || vop == 0xad {
                         v_pc = skip_wasm_inst(wasm, v_pc, bend - 1)?
                     } else {
                         return Err("wasm validator: unknown opcode in function body")
@@ -362,9 +368,18 @@ fn find_export_fn(wasm: DomainBytes, m: WasmModule, name: String) -> Result[i64,
     return Err("wasm vm: export not found: " + name)
 }
 
-fn pop_i32(mut stack: Vec[i32]) -> Result[i32, String] {
+fn pop_i64(mut stack: Vec[i64]) -> Result[i64, String] {
     let Some(v) = stack.pop() else { return Err("wasm vm: stack underflow") }
     return Ok(v)
+}
+
+fn pop_i32(mut stack: Vec[i64]) -> Result[i32, String] {
+    let v = pop_i64(mut stack)?
+    return Ok(builtin.truncate[i32](v))
+}
+
+fn push_i32(mut stack: Vec[i64], v: i32) {
+    stack.push(builtin.to[i64](v))
 }
 
 fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, depth: i64) -> Result[i32, String] {
@@ -374,12 +389,12 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
     if args.len() != sig.params { return Err("wasm vm: argument count mismatch") }
     let body = m.bodies.index_get(fn_idx)
 
-    let mut locals = Vec[i32].new()
+    let mut locals = Vec[i64].new()
     defer locals.drop()
-    for i in 0..sig.params { locals.push(args[i]) }
+    for i in 0..sig.params { locals.push(builtin.to[i64](args[i])) }
     for _ in 0..body.extra_locals { locals.push(0) }
 
-    let mut stack = Vec[i32].new()
+    let mut stack = Vec[i64].new()
     defer stack.drop()
     let mut ctl = Vec[WasmLabel].new()
     defer ctl.drop()
@@ -458,7 +473,7 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
                 ai -= 1
             }
             let res = exec_wasm_fn(wasm, mut m, callee_fn, cargs.as_slice(), depth + 1)?
-            if csig.results == 1 { stack.push(res) }
+            if csig.results == 1 { push_i32(mut stack, res) }
         } else if op == 0x11 {
             let (type_idx, tp) = read_uleb(wasm, pc + 1)?
             let tbl_idx = wasm.at(tp) ?? 255
@@ -485,7 +500,7 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
                 ai -= 1
             }
             let res = exec_wasm_fn(wasm, mut m, target_fn, cargs.as_slice(), depth + 1)?
-            if csig.results == 1 { stack.push(res) }
+            if csig.results == 1 { push_i32(mut stack, res) }
         } else if op == 0x20 {
             let (lidx, np) = read_uleb(wasm, pc + 1)?
             pc = np
@@ -493,11 +508,11 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
         } else if op == 0x21 {
             let (lidx, np) = read_uleb(wasm, pc + 1)?
             pc = np
-            locals.index_set(lidx, pop_i32(mut stack)?)
+            locals.index_set(lidx, pop_i64(mut stack)?)
         } else if op == 0x22 {
             let (lidx, np) = read_uleb(wasm, pc + 1)?
             pc = np
-            let v = pop_i32(mut stack)?
+            let v = pop_i64(mut stack)?
             locals.index_set(lidx, v)
             stack.push(v)
         } else if op == 0x28 {
@@ -510,7 +525,7 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
             let b1 = builtin.to[u32](m.mem.index_get(base + 1)) << 8
             let b2 = builtin.to[u32](m.mem.index_get(base + 2)) << 16
             let b3 = builtin.to[u32](m.mem.index_get(base + 3)) << 24
-            stack.push(builtin.bitcast[i32](b0 | b1 | b2 | b3))
+            push_i32(mut stack, builtin.bitcast[i32](b0 | b1 | b2 | b3))
         } else if op == 0x2d {
             let (align, p1) = read_uleb(wasm, pc + 1)?
             let (moff, np) = read_uleb(wasm, p1)?
@@ -519,7 +534,7 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
             let base = builtin.to[i64](builtin.bitcast[u32](pop_i32(mut stack)?)) + moff
             if base < 0 || base + 1 > m.mem.len() { return Err("wasm trap: load8_u OOB") }
             let b0 = builtin.to[u32](m.mem.index_get(base))
-            stack.push(builtin.bitcast[i32](b0))
+            push_i32(mut stack, builtin.bitcast[i32](b0))
         } else if op == 0x36 {
             let (_, p1) = read_uleb(wasm, pc + 1)?
             let (moff, np) = read_uleb(wasm, p1)?
@@ -543,75 +558,106 @@ fn exec_wasm_fn(wasm: DomainBytes, mut m: WasmModule, fn_idx: i64, args: []i32, 
         } else if op == 0x41 {
             let (cv, np) = read_sleb32(wasm, pc + 1)?
             pc = np
-            stack.push(cv)
+            push_i32(mut stack, cv)
         } else if op == 0x45 {
             pc += 1
             let a = pop_i32(mut stack)?
-            stack.push(if a == 0 { 1 } else { 0 })
+            push_i32(mut stack, if a == 0 { 1 } else { 0 })
         } else if op == 0x46 {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(if a == b { 1 } else { 0 })
+            push_i32(mut stack, if a == b { 1 } else { 0 })
         } else if op == 0x48 {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(if a < b { 1 } else { 0 })
+            push_i32(mut stack, if a < b { 1 } else { 0 })
         } else if op == 0x49 {
             pc += 1
             let b = builtin.bitcast[u32](pop_i32(mut stack)?)
             let a = builtin.bitcast[u32](pop_i32(mut stack)?)
-            stack.push(if a < b { 1 } else { 0 })
+            push_i32(mut stack, if a < b { 1 } else { 0 })
         } else if op == 0x4e {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(if a >= b { 1 } else { 0 })
+            push_i32(mut stack, if a >= b { 1 } else { 0 })
         } else if op == 0x4f {
             pc += 1
             let b = builtin.bitcast[u32](pop_i32(mut stack)?)
             let a = builtin.bitcast[u32](pop_i32(mut stack)?)
-            stack.push(if a >= b { 1 } else { 0 })
+            push_i32(mut stack, if a >= b { 1 } else { 0 })
+        } else if op == 0x51 {
+            pc += 1
+            let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?
+            push_i32(mut stack, if a == b { 1 } else { 0 })
         } else if op == 0x6a {
             pc += 1
             let b = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
             let a = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
-            stack.push(builtin.bitcast[i32](builtin.truncate[u32](a + b)))
+            push_i32(mut stack, builtin.bitcast[i32](builtin.truncate[u32](a + b)))
         } else if op == 0x6b {
             pc += 1
             let b = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
             let a = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
-            stack.push(builtin.bitcast[i32](builtin.truncate[u32]((a + 4294967296) - b)))
+            push_i32(mut stack, builtin.bitcast[i32](builtin.truncate[u32]((a + 4294967296) - b)))
         } else if op == 0x6c {
             pc += 1
             let b = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
             let a = builtin.to[u64](builtin.bitcast[u32](pop_i32(mut stack)?))
-            stack.push(builtin.bitcast[i32](builtin.truncate[u32](a * b)))
+            push_i32(mut stack, builtin.bitcast[i32](builtin.truncate[u32](a * b)))
         } else if op == 0x71 {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(a & b)
+            push_i32(mut stack, a & b)
         } else if op == 0x72 {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(a | b)
+            push_i32(mut stack, a | b)
         } else if op == 0x73 {
             pc += 1
             let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?
-            stack.push(a ^ b)
+            push_i32(mut stack, a ^ b)
         } else if op == 0x74 {
             pc += 1
             let b = builtin.bitcast[u32](pop_i32(mut stack)?) & 31
             let a = builtin.bitcast[u32](pop_i32(mut stack)?)
-            stack.push(builtin.bitcast[i32](a << b))
+            push_i32(mut stack, builtin.bitcast[i32](a << b))
         } else if op == 0x75 {
             pc += 1
             let b = builtin.bitcast[i32](builtin.bitcast[u32](pop_i32(mut stack)?) & 31)
             let a = pop_i32(mut stack)?
-            stack.push(a >> b)
+            push_i32(mut stack, a >> b)
         } else if op == 0x76 {
             pc += 1
             let b = builtin.bitcast[u32](pop_i32(mut stack)?) & 31
             let a = builtin.bitcast[u32](pop_i32(mut stack)?)
-            stack.push(builtin.bitcast[i32](a >> b))
+            push_i32(mut stack, builtin.bitcast[i32](a >> b))
+        } else if op == 0x7c {
+            pc += 1
+            let b = builtin.bitcast[u64](pop_i64(mut stack)?)
+            let a = builtin.bitcast[u64](pop_i64(mut stack)?)
+            stack.push(builtin.bitcast[i64](a.wrapping_add(b)))
+        } else if op == 0x7d {
+            pc += 1
+            let b = builtin.bitcast[u64](pop_i64(mut stack)?)
+            let a = builtin.bitcast[u64](pop_i64(mut stack)?)
+            stack.push(builtin.bitcast[i64](a.wrapping_sub(b)))
+        } else if op == 0x7e {
+            pc += 1
+            let b = builtin.bitcast[u64](pop_i64(mut stack)?)
+            let a = builtin.bitcast[u64](pop_i64(mut stack)?)
+            stack.push(builtin.bitcast[i64](a.wrapping_mul(b)))
+        } else if op == 0xa7 {
+            pc += 1
+            let a = pop_i64(mut stack)?
+            push_i32(mut stack, builtin.truncate[i32](a))
+        } else if op == 0xac {
+            pc += 1
+            let a = pop_i32(mut stack)?
+            stack.push(builtin.to[i64](a))
+        } else if op == 0xad {
+            pc += 1
+            let a = pop_i32(mut stack)?
+            stack.push(builtin.bitcast[i64](builtin.to[u64](builtin.bitcast[u32](a))))
         } else {
             return Err("wasm vm: unsupported opcode")
         }
@@ -1443,5 +1489,155 @@ fn test_direct_wasm32_char_cast_unicode_scalar_validation() -> Result[void, Stri
     assert_eq(exec_1(wasm, mut m, f_copy, 0x110000)?, 0x110000)
     assert_eq(exec_1(wasm, mut m, f_bitcast, 0xdfff)?, 0xdfff)
     assert_eq(exec_1(wasm, mut m, f_bitcast, u32_max)?, u32_max)
+    return Ok(void)
+}
+
+fn body_contains_unreachable(wasm: DomainBytes, m: WasmModule, fn_idx: i64) -> Result[bool, String] {
+    let body = m.bodies.index_get(fn_idx)
+    let mut pc = body.code_off
+    while pc < body.code_end - 1 {
+        let op = wasm.at(pc) ?? 0
+        if op == 0x00 { return Ok(true) }
+        pc = skip_wasm_inst(wasm, pc, body.code_end - 1)?
+    }
+    return Ok(false)
+}
+
+@test("wasm32_direct_emitter encodes I64Eq, I32WrapI64, I64ExtendI32S, and I64ExtendI32U")
+fn test_wasm_emitter_checked_arith_opcodes() -> Result[void, String] {
+    let mut out = Bytes.new()
+    defer out.drop()
+    write_wasm_instruction(mut out, WasmInstruction.I64Eq) catch { return Err("encode I64Eq failed") }
+    write_wasm_instruction(mut out, WasmInstruction.I32WrapI64) catch { return Err("encode I32WrapI64 failed") }
+    write_wasm_instruction(mut out, WasmInstruction.I64ExtendI32S) catch { return Err("encode I64ExtendI32S failed") }
+    write_wasm_instruction(mut out, WasmInstruction.I64ExtendI32U) catch { return Err("encode I64ExtendI32U failed") }
+    assert_eq(out.len(), 4)
+    assert_eq(out.at(0) ?? 0, 0x51)
+    assert_eq(out.at(1) ?? 0, 0xa7)
+    assert_eq(out.at(2) ?? 0, 0xac)
+    assert_eq(out.at(3) ?? 0, 0xad)
+    return Ok(void)
+}
+
+@test("direct_wasm32 traps on checked i32/u32 arithmetic overflow and shift >= 32, and elides checks for NO_OVERFLOW/NSW/NUW")
+fn test_direct_wasm32_checked_arith_and_shift_traps() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i32 = pool.intern_type("i32", prim_ty(CBPIR_TY_I32))?
+    let t_u32 = pool.intern_type("u32", prim_ty(CBPIR_TY_U32))?
+
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+
+    let fn_names: [12]String = [
+        "chk_add_i32", "chk_sub_i32", "chk_mul_i32",
+        "chk_add_u32", "chk_sub_u32", "chk_shl_i32", "chk_shr_u32",
+        "noov_add_i32", "nsw_add_i32", "nuw_add_u32",
+        "nuw_on_i32_still_checks", "nsw_on_u32_still_checks",
+    ]
+    let fn_ops: [12]u16 = [
+        CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_OP_MUL,
+        CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_OP_SHL, CBPIR_OP_SHR,
+        CBPIR_OP_ADD, CBPIR_OP_ADD, CBPIR_OP_ADD,
+        CBPIR_OP_ADD, CBPIR_OP_ADD,
+    ]
+    let fn_tys: [12]u32 = [
+        t_i32, t_i32, t_i32,
+        t_u32, t_u32, t_i32, t_u32,
+        t_i32, t_i32, t_u32,
+        t_i32, t_u32,
+    ]
+    let fn_flags: [12]u16 = [
+        0, 0, 0,
+        0, 0, 0, 0,
+        CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_NSW, CBPIR_IF_NUW,
+        CBPIR_IF_NUW, CBPIR_IF_NSW,
+    ]
+
+    for fi in 0..12 {
+        let s_fn = pool.intern_sym(fn_names[fi])?
+        let ty = fn_tys[fi]
+        let pstart = u32_of(pool.fields.len())
+        pool.fields.push(CbpirField { name_sym: s_a, type_id: ty, align: 4, flags: 0 })
+        pool.fields.push(CbpirField { name_sym: s_b, type_id: ty, align: 4, flags: 0 })
+
+        let is = u32_of(pool.insts.len())
+        let bs = u32_of(pool.blocks.len())
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 0, type_id: ty, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_PARAM, flags: 0, result_id: 1, type_id: ty, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: fn_ops[fi], flags: fn_flags[fi], result_id: 2, type_id: ty, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+        pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+        let bes = pool.push_extra(0)?; let _ = pool.push_extra(1)?; let _ = pool.push_extra(2)?; let _ = pool.push_extra(3)?
+        pool.blocks.push(CbpirBlock { insts_start: bes, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+        pool.funcs.push(CbpirFuncDecl {
+            name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: ty,
+            params_start: pstart, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: 0, pod_index: u32_of(fi), effect_mask: 0,
+        })
+        pool.pods.push(CbpirPod {
+            fn_id: u32_of(fi), blocks_start: bs, blocks_len: 1, insts_start: is, insts_len: 4,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+            entry_block: 0, reserved: 0,
+        })
+    }
+
+    let blob = pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let wasm = direct_wasm32_object_from_cbpir(blob)?
+    defer wasm.drop()
+
+    let mut m = parse_and_validate_wasm(wasm)?
+    defer m.destroy()
+
+    let f_add_i32 = find_export_fn(wasm, m, "chk_add_i32")?
+    let f_sub_i32 = find_export_fn(wasm, m, "chk_sub_i32")?
+    let f_mul_i32 = find_export_fn(wasm, m, "chk_mul_i32")?
+    let f_add_u32 = find_export_fn(wasm, m, "chk_add_u32")?
+    let f_sub_u32 = find_export_fn(wasm, m, "chk_sub_u32")?
+    let f_shl_i32 = find_export_fn(wasm, m, "chk_shl_i32")?
+    let f_shr_u32 = find_export_fn(wasm, m, "chk_shr_u32")?
+    let f_noov = find_export_fn(wasm, m, "noov_add_i32")?
+    let f_nsw = find_export_fn(wasm, m, "nsw_add_i32")?
+    let f_nuw = find_export_fn(wasm, m, "nuw_add_u32")?
+    let f_nuw_i32 = find_export_fn(wasm, m, "nuw_on_i32_still_checks")?
+    let f_nsw_u32 = find_export_fn(wasm, m, "nsw_on_u32_still_checks")?
+
+    let i32_max: i32 = 2147483647
+    let i32_min: i32 = builtin.bitcast[i32](builtin.truncate[u32](0x80000000))
+    let u32_max: i32 = builtin.bitcast[i32](builtin.truncate[u32](0xffffffff))
+
+    // Normal in-range values succeed.
+    assert_eq(exec_2(wasm, mut m, f_add_i32, 100, 23)?, 123)
+    assert_eq(exec_2(wasm, mut m, f_sub_i32, 100, 123)?, -23)
+    assert_eq(exec_2(wasm, mut m, f_mul_i32, 1000, -2000)?, -2000000)
+    assert_eq(exec_2(wasm, mut m, f_add_u32, 10, 20)?, 30)
+    assert_eq(exec_2(wasm, mut m, f_sub_u32, 20, 10)?, 10)
+    assert_eq(exec_2(wasm, mut m, f_shl_i32, 1, 31)?, i32_min)
+    assert_eq(exec_2(wasm, mut m, f_shr_u32, u32_max, 31)?, 1)
+
+    // Overflow & shift-out-of-range cases MUST trap.
+    assert_wasm_trap(exec_2(wasm, mut m, f_add_i32, i32_max, 1), "i32::MAX + 1 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_sub_i32, i32_min, 1), "i32::MIN - 1 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_mul_i32, 65536, 65536), "65536 * 65536 i32 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_sub_u32, 0, 1), "0_u32 - 1_u32 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_add_u32, u32_max, 1), "u32::MAX + 1 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_shl_i32, 1, 32), "1_i32 << 32 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_shr_u32, 1, 32), "1_u32 >> 32 must trap")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_shl_i32, 1, -1), "1_i32 << -1 must trap")?
+
+    // Matching NO_OVERFLOW / NSW / NUW fast path succeeds and emits NO unreachable (0x00).
+    assert_eq(exec_2(wasm, mut m, f_noov, 10, 20)?, 30)
+    assert_eq(exec_2(wasm, mut m, f_nsw, 10, 20)?, 30)
+    assert_eq(exec_2(wasm, mut m, f_nuw, 10, 20)?, 30)
+    assert_msg(!body_contains_unreachable(wasm, m, f_noov)?, "NO_OVERFLOW must not emit unreachable")
+    assert_msg(!body_contains_unreachable(wasm, m, f_nsw)?, "NSW on signed i32 must not emit unreachable")
+    assert_msg(!body_contains_unreachable(wasm, m, f_nuw)?, "NUW on unsigned u32 must not emit unreachable")
+
+    // Mismatched signedness flags must NOT bypass overflow checks (matches pir_lower_expr.cpp).
+    assert_wasm_trap(exec_2(wasm, mut m, f_nuw_i32, i32_max, 1), "NUW on signed i32 must still check overflow")?
+    assert_wasm_trap(exec_2(wasm, mut m, f_nsw_u32, u32_max, 1), "NSW on unsigned u32 must still check overflow")?
     return Ok(void)
 }
