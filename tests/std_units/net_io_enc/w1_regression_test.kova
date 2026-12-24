@@ -8,8 +8,11 @@ import std.io.{BufWriter, IoErr, Writer}
 import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, tcp_connect_loopback, tcp_listen_loopback, udp_bind_loopback}
 import std.tls.sansio.{
     PlaintextReadInto,
+    PlaintextWrite,
     SansIoTlsClientConfig,
     SansIoTlsErr,
+    SansIoTlsServerConfig,
+    SansIoTlsSession,
     SansIoTlsVersion,
     backend_available,
     encode_alpn_list,
@@ -240,6 +243,53 @@ fn test_finding4_bases_all_variants_and_error_priority() -> void {
         Err(EncodingErr.InsufficientCapacity) => true,
         _ => false,
     })
+
+    // Destination-intact invariant: decode_into must not clobber any byte of dst on error
+    assert_decode_dst_intact(Base.Base64Padded, "AAAA!!!!", 16, EncodingErr.InvalidCharacter)
+    assert_decode_dst_intact(Base.Base64Padded, "AA==AA==", 16, EncodingErr.InvalidPadding)
+    assert_decode_dst_intact(Base.Base64Padded, "AA=AAAAA", 16, EncodingErr.InvalidPadding)
+    assert_decode_dst_intact(Base.Base64Unpadded, "Zg==", 16, EncodingErr.InvalidPadding)
+    assert_decode_dst_intact(Base.Base16Lower, "4142!!", 16, EncodingErr.InvalidCharacter)
+    assert_decode_dst_intact(Base.Base16Upper, "4142!!", 16, EncodingErr.InvalidCharacter)
+    assert_decode_dst_intact(Base.Base32Padded, "AAAAAAAA!!!!!!!!", 16, EncodingErr.InvalidCharacter)
+    assert_decode_dst_intact(Base.Base32Padded, "AA======AAAAAAAA", 16, EncodingErr.InvalidPadding)
+    assert_decode_dst_intact(Base.Base32Unpadded, "MY======", 16, EncodingErr.InvalidPadding)
+}
+
+fn assert_decode_dst_intact(base: Base, input: String, dst_len: i64, expected_err: EncodingErr) -> void {
+    let mut dst = Bytes.with_capacity(dst_len)
+    defer dst.drop()
+    let mut i = 0
+    while i < dst_len {
+        dst.push_byte(builtin.truncate[u8](77)) catch { assert_msg(false, "push_byte"); return }
+        i += 1
+    }
+    let res = decode_into(base, input.as_bytes(), dst.as_mut_slice())
+    assert(match res {
+        Err(err) => err == expected_err,
+        Ok(_) => false,
+    })
+    let s = dst.as_slice()
+    let mut j = 0
+    while j < dst_len {
+        assert_eq(s[j], builtin.truncate[u8](77))
+        j += 1
+    }
+}
+
+fn ref_crc32_bytes(data: []u8) -> u64 {
+    let mut crc: u32 = 0xffffffff
+    let mut i = 0
+    while i < data.len() {
+        crc = crc ^ builtin.to[u32](data[i])
+        let mut bit = 0
+        while bit < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xedb88320 } else { crc >> 1 }
+            bit += 1
+        }
+        i += 1
+    }
+    return builtin.to[u64](~crc)
 }
 
 @test
@@ -247,8 +297,75 @@ fn test_finding4_crc32_str_vectors() -> void {
     assert_eq(crc32_str(""), 0)
     assert_eq(crc32_str("123456789"), 0xcbf43926)
     assert_eq(crc32_str("hello"), 907060870)
-    // Exercise slicing-by-8 main loop + tail bytes
+    // Short-path (< 64B) and slicing-by-8 (>= 64B) boundary coverage: 0..16, 63, 64, 65, 128
     assert_eq(crc32_str("The quick brown fox jumps over the lazy dog"), 0x414fa339)
+    let mut buf = Bytes.with_capacity(128)
+    defer buf.drop()
+    let mut k = 0
+    while k <= 128 {
+        if k <= 16 || k == 63 || k == 64 || k == 65 || k == 128 {
+            let s = buf.to_str() catch { assert_msg(false, "to_str"); return }
+            let expected = ref_crc32_bytes(buf.as_slice())
+            assert_eq(crc32_str(s), expected)
+        }
+        if k < 128 {
+            // Printable ASCII range [33..126] so to_str() is always valid UTF-8
+            let ch = builtin.truncate[u8](33 + ((k * 17 + 5) % 94))
+            buf.push_byte(ch) catch { assert_msg(false, "push_byte"); return }
+        }
+        k += 1
+    }
+}
+
+fn w1_test_ca_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBfTCCASKgAwIBAgIUJyNkvVgW76sAOr0GKYRLYWHbH/AwCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowGzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTBZMBMG\n" +
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABASkbNeJX0gaZDsWMZpQu3cRBbQWKRY7BpA6\n" +
+        "TEt3nP10s5Nmd/h54I6BJm5UM6hXLN/m0AtXbqJEMeNm730QpJGjQjBAMB0GA1Ud\n" +
+        "DgQWBBRtOwEylR6Gh8yiVAd5Srt0tzIpAzAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud\n" +
+        "DwEB/wQEAwIBBjAKBggqhkjOPQQDAgNJADBGAiEAkjd80FvEPcAyfabJ/CXX2+Ka\n" +
+        "/qYGjnqPGX7tIoBCVpICIQCKVbos0/Z2cG5uJtpl3qHazDh49toV+l5FrEwBYpOH\n" +
+        "yg==\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn w1_test_server_cert_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBkDCCATagAwIBAgIUDV58U5G+5ihFuF4fL9Y+MKutAO0wCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowFjEUMBIGA1UEAwwLc2Fuc2lvLnRlc3QwWTATBgcqhkjO\n" +
+        "PQIBBggqhkjOPQMBBwNCAAS7Awo4BOfmczxijxKKeDyVsViZJkTun87WZwH7sge6\n" +
+        "P7CBQJ386AXaHkaCaji0iOaqDM3Yp82Kf/anqiF0zLzio1swWTAJBgNVHRMEAjAA\n" +
+        "MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAnBgNVHREEIDAe\n" +
+        "ggtzYW5zaW8udGVzdIIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUC\n" +
+        "IBNDO5ZcB4jeY6TGeOUdo0kiRB3ttx3f/e7cDDiwqMUCAiEAjD9eilIcVR37nUC/\n" +
+        "uFRr4qpXemcYgxM1uTQs5bXtswE=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn w1_test_server_key_pem() -> String {
+    return "-----BEGIN EC PRIVATE KEY-----\n" +
+        "MHcCAQEEIMnc+R2EmmkS2U2x8NxLlYmftlAKoNz1BC2iLl6ycqWuoAoGCCqGSM49\n" +
+        "AwEHoUQDQgAEuwMKOATn5nM8Yo8Sing8lbFYmSZE7p/O1mcB+7IHuj+wgUCd/OgF\n" +
+        "2h5Ggmo4tIjmqgzN2KfNin/2p6ohdMy84g==\n" +
+        "-----END EC PRIVATE KEY-----\n"
+}
+
+fn w1_pump_into(mut from: SansIoTlsSession, mut to: SansIoTlsSession) -> Result[i64, SansIoTlsErr] {
+    let mut total: i64 = 0
+    let mut buf = Bytes.try_with_capacity(4096) catch { return Err(SansIoTlsErr.OutOfMemory) }
+    defer buf.drop()
+    buf.set_len(4096)
+    while true {
+        let n = from.drain_ciphertext_into(buf.as_mut_slice())?
+        if n == 0 { break }
+        let s = buf.as_slice()
+        let _ = to.feed_ciphertext(s[0..n])?
+        total += n
+    }
+    return Ok(total)
 }
 
 @test
@@ -266,15 +383,110 @@ fn test_finding5_sansio_stack_slot_and_error_contract() -> void {
         wire.as_slice(),
         true,
     )
-    if backend_available() {
-        assert(match res {
-            Err(SansIoTlsErr.BadConfig) => true,
-            _ => false,
-        })
-    } else {
+    if !backend_available() {
         assert(match res {
             Err(SansIoTlsErr.BackendUnavailable) => true,
             _ => false,
         })
+        return
     }
+    assert(match res {
+        Err(SansIoTlsErr.BadConfig) => true,
+        _ => false,
+    })
+
+    // End-to-end in-memory TLS 1.3 handshake + drain_ciphertext_into + read_plaintext_into
+    let ca_pem = w1_test_ca_pem()
+    let srv_cert = w1_test_server_cert_pem()
+    let srv_key = w1_test_server_key_pem()
+    let empty_alpn = Bytes.new()
+    defer empty_alpn.drop()
+
+    let server_cfg = SansIoTlsServerConfig.from_pem(
+        srv_cert.as_bytes(), srv_key.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice(),
+    ) catch { assert_msg(false, "server_cfg"); return }
+    let client_cfg = SansIoTlsClientConfig.from_pem(
+        ca_pem.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice(), true,
+    ) catch { assert_msg(false, "client_cfg"); return }
+
+    let mut server = server_cfg.create_session() catch { assert_msg(false, "server session"); return }
+    let mut client = client_cfg.create_session("sansio.test") catch { assert_msg(false, "client session"); return }
+
+    // drain_ciphertext_into with empty dst must return Ok(0) and leave pending BIO intact
+    let _ = client.step_handshake() catch { assert_msg(false, "step1"); return }
+    let pending0 = client.pending_ciphertext() catch { assert_msg(false, "pending0"); return }
+    assert(pending0 > 0)
+    let mut empty_dst = Bytes.new()
+    defer empty_dst.drop()
+    let z = client.drain_ciphertext_into(empty_dst.as_mut_slice()) catch { assert_msg(false, "drain empty"); return }
+    assert_eq(z, 0)
+    let pending1 = client.pending_ciphertext() catch { assert_msg(false, "pending1"); return }
+    assert_eq(pending1, pending0)
+
+    let mut rounds = 0
+    while rounds < 32 && (!client.is_handshake_complete() || !server.is_handshake_complete()) {
+        if !client.is_handshake_complete() {
+            let _ = client.step_handshake() catch { assert_msg(false, "client step"); return }
+        }
+        let _ = w1_pump_into(mut client, mut server) catch { assert_msg(false, "pump c->s"); return }
+        if !server.is_handshake_complete() {
+            let _ = server.step_handshake() catch { assert_msg(false, "server step"); return }
+        }
+        let _ = w1_pump_into(mut server, mut client) catch { assert_msg(false, "pump s->c"); return }
+        rounds += 1
+    }
+    assert(client.is_handshake_complete())
+    assert(server.is_handshake_complete())
+
+    // read_plaintext_into: WantRead when no plaintext arrived
+    let mut rx = Bytes.with_capacity(256)
+    defer rx.drop()
+    rx.set_len(256)
+    assert(match server.read_plaintext_into(rx.as_mut_slice()) {
+        Ok(PlaintextReadInto.WantRead) => true,
+        _ => false,
+    })
+
+    // Write plaintext, verify Read(0) on empty dst, then Read(n)
+    let payload = "w1-sansio-caller-buffer-test"
+    assert(match client.write_plaintext(payload.as_bytes()) {
+        Ok(PlaintextWrite.Written(n)) => n == payload.len(),
+        _ => false,
+    })
+    let _ = w1_pump_into(mut client, mut server) catch { assert_msg(false, "pump data"); return }
+    assert(match server.read_plaintext_into(empty_dst.as_mut_slice()) {
+        Ok(PlaintextReadInto.Read(0)) => true,
+        _ => false,
+    })
+    let mut acc = Bytes.with_capacity(payload.len())
+    defer acc.drop()
+    let mut iters = 0
+    while acc.len() < payload.len() && iters < 32 {
+        let _ = w1_pump_into(mut client, mut server) catch { assert_msg(false, "pump loop"); return }
+        match server.read_plaintext_into(rx.as_mut_slice()) {
+            Ok(PlaintextReadInto.Read(n)) => {
+                if n > 0 {
+                    let rs = rx.as_slice()
+                    acc.append_bytes(rs[0..n]) catch { assert_msg(false, "append"); return }
+                }
+            },
+            Ok(PlaintextReadInto.WantRead) => {},
+            Ok(PlaintextReadInto.WantWrite) => {
+                let _ = w1_pump_into(mut server, mut client) catch { assert_msg(false, "pump back"); return }
+            },
+            _ => { assert_msg(false, "unexpected read_plaintext_into"); return },
+        }
+        iters += 1
+    }
+    assert(acc.eq(payload.as_bytes()))
+
+    // Shutdown -> Eof
+    let _ = client.shutdown() catch { assert_msg(false, "shutdown"); return }
+    let _ = w1_pump_into(mut client, mut server) catch { assert_msg(false, "pump shutdown"); return }
+    assert(match server.read_plaintext_into(rx.as_mut_slice()) {
+        Ok(PlaintextReadInto.Eof) => true,
+        _ => false,
+    })
 }
