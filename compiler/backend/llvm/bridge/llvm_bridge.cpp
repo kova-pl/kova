@@ -1,3 +1,4 @@
+// verify_cmd: cmake --build build/local-dev --target libkova_llvm_bridge.dylib && python3 -B scripts/check_cpp_loc_guard.py && git diff --check
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
@@ -445,6 +446,7 @@ public:
     explicit VectorizationRemarkHandler(std::string& error) : error_(error) {}
 
     bool handleDiagnostics(const llvm::DiagnosticInfo& info) override {
+        llvm::errs() << "VECDBG kind=" << info.getKind() << " sev=" << info.getSeverity() << "\n";
         if (info.getSeverity() == llvm::DS_Error && error_.empty()) {
             llvm::raw_string_ostream stream(error_);
             llvm::DiagnosticPrinterRawOStream printer(stream);
@@ -1045,7 +1047,11 @@ Status keel_llvm_bridge_cgu_create_with_cpu(const keel_llvm_bridge_cgu_options* 
             cgu->machine->setGlobalISel(false);
         cgu->triple = cgu->machine->getTargetTriple().str();
         cgu->data_layout = cgu->machine->createDataLayout().getStringRepresentation();
-        cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
+        if (std::getenv("KOVA_OPT_REMARKS"))
+            cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error,
+                                                       /*RespectFilters=*/true);
+        else
+            cgu->context.setDiagnosticHandlerCallBack(capture_llvm_error, &cgu->llvm_error);
         *out_cgu = cgu.release();
         return KEEL_LLVM_BRIDGE_OK;
     });
