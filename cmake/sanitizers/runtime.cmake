@@ -58,6 +58,10 @@ function(kova_add_sanitizer_runtime)
     target_compile_options(kova_rt_sanitizer PRIVATE -fno-sanitize-recover=all)
     target_link_options(kova_rt_sanitizer INTERFACE "-fsanitize=${KEEL_RUNTIME_SANITIZER}")
     target_link_libraries(kova_rt_sanitizer PUBLIC ${_keel_rt_system_libraries})
+    if(COMMAND kova_attach_native_compress_sanitizer_target)
+        kova_attach_native_compress_sanitizer_target(kova_rt_sanitizer kova_compress_rt_san
+            SANITIZER_FLAGS "-fsanitize=${KEEL_RUNTIME_SANITIZER}" -fno-omit-frame-pointer -g -fno-sanitize-recover=all)
+    endif()
 
     add_executable(kova_runtime_sanitizer_smoke "${CMAKE_SOURCE_DIR}/tests/dwu/027/runtime_smoke.c")
     target_compile_definitions(kova_runtime_sanitizer_smoke PRIVATE ${expect_sanitizer})

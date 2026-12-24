@@ -1,4 +1,7 @@
 #include "rt_compress_native.h"
+#if !defined(__wasm__) && defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS
+#include "kova_compress_abi.h"
+#endif
 
 #if defined(__wasm__)
 
@@ -76,6 +79,7 @@ int32_t keel_rt_lz4_decompress(const uint8_t* in, size_t in_len, size_t max_out,
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(KOVA_HAS_NATIVE_COMPRESS) || !KOVA_HAS_NATIVE_COMPRESS
 #if defined(_WIN32)
 #include <windows.h>
 typedef HMODULE keel_dyn_lib_t;
@@ -100,8 +104,30 @@ typedef pthread_once_t keel_once_t;
 #if KEEL_HAS_LZ4
 #include <lz4frame.h>
 #endif
+#endif /* !KOVA_HAS_NATIVE_COMPRESS */
 
-#if KEEL_HAS_LIBZSTD || KEEL_HAS_ZLIB || KEEL_HAS_LZ4
+#if KEEL_HAS_LIBZSTD || KEEL_HAS_ZLIB || KEEL_HAS_LZ4 || (defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS)
+static bool keel_native_disabled(void) {
+    const char* v = getenv("KEEL_COMPRESS_DISABLE_NATIVE");
+    if (v && v[0] == '1' && v[1] == '\0') return true;
+    const char* kv = getenv("KOVA_COMPRESS_DISABLE_NATIVE");
+    return kv && kv[0] == '1' && kv[1] == '\0';
+}
+#endif
+
+#if defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS
+static int32_t keel_map_kova_compress_rc(int32_t rc) {
+    switch (rc) {
+        case KOVA_COMPRESS_OK:               return KEEL_COMPRESS_OK;
+        case KOVA_COMPRESS_OUTPUT_TOO_LARGE: return KEEL_COMPRESS_LIMIT_EXCEEDED;
+        case KOVA_COMPRESS_UNAVAILABLE:      return KEEL_COMPRESS_UNAVAILABLE;
+        case KOVA_COMPRESS_SYSTEM:           return KEEL_COMPRESS_SYSTEM;
+        default:                             return KEEL_COMPRESS_INVALID;
+    }
+}
+#endif
+
+#if !defined(KOVA_HAS_NATIVE_COMPRESS) && (KEEL_HAS_LIBZSTD || KEEL_HAS_ZLIB || KEEL_HAS_LZ4)
 enum {
     KEEL_COMPRESS_SCRATCH_BYTES = 16384u,
     KEEL_ZLIB_MAX_CHUNK         = 0x40000000u, /* 1 GiB safe uInt chunk */
@@ -176,11 +202,6 @@ static int32_t keel_cbuf_finish(keel_cbuf_t* buf, uint8_t** out_ptr, size_t* out
     return KEEL_COMPRESS_OK;
 }
 
-static bool keel_native_disabled(void) {
-    const char* v = getenv("KEEL_COMPRESS_DISABLE_NATIVE");
-    return v && v[0] == '1' && v[1] == '\0';
-}
-
 static size_t keel_min_sz(size_t a, size_t b) { return a < b ? a : b; }
 #endif
 
@@ -201,6 +222,122 @@ void keel_rt_compress_copy_to_offset(
     if (len == 0 || !dst || !src) return;
     memcpy(dst + dst_offset, src, len);
 }
+
+#if defined(KOVA_HAS_NATIVE_COMPRESS) && KOVA_HAS_NATIVE_COMPRESS
+/* Static C99 native compression backend (zstd, libdeflate, lz4) via kova_compress_abi. */
+
+int32_t keel_rt_zstd_compress(
+    const uint8_t* in, size_t in_len, int32_t level,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(kova_compress_zstd_alloc(in, in_len, level, out_ptr, out_len));
+}
+
+int32_t keel_rt_zstd_decompress(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(kova_decompress_zstd_alloc(in, in_len, max_output_bytes, out_ptr, out_len));
+}
+
+static int32_t keel_deflate_legacy_level(int32_t level) {
+    if (level <= 0) return 6;
+    return (level > 12) ? 12 : level;
+}
+
+int32_t keel_rt_gzip_compress(
+    const uint8_t* in, size_t in_len, int32_t level,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_compress_deflate_alloc(KOVA_DEFLATE_FMT_GZIP, in, in_len, keel_deflate_legacy_level(level), out_ptr, out_len));
+}
+
+int32_t keel_rt_gzip_decompress(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_decompress_deflate_alloc(KOVA_DEFLATE_FMT_GZIP, in, in_len, max_output_bytes, 0u, out_ptr, out_len));
+}
+
+int32_t keel_rt_gzip_decompress_limited(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    size_t max_members, uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_decompress_deflate_alloc(KOVA_DEFLATE_FMT_GZIP, in, in_len, max_output_bytes, max_members, out_ptr, out_len));
+}
+
+int32_t keel_rt_zlib_compress(
+    const uint8_t* in, size_t in_len, int32_t level,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_compress_deflate_alloc(KOVA_DEFLATE_FMT_ZLIB, in, in_len, keel_deflate_legacy_level(level), out_ptr, out_len));
+}
+
+int32_t keel_rt_zlib_decompress(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_decompress_deflate_alloc(KOVA_DEFLATE_FMT_ZLIB, in, in_len, max_output_bytes, 0u, out_ptr, out_len));
+}
+
+int32_t keel_rt_deflate_compress(
+    const uint8_t* in, size_t in_len, int32_t level,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_compress_deflate_alloc(KOVA_DEFLATE_FMT_RAW, in, in_len, keel_deflate_legacy_level(level), out_ptr, out_len));
+}
+
+int32_t keel_rt_deflate_decompress(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(
+        kova_decompress_deflate_alloc(KOVA_DEFLATE_FMT_RAW, in, in_len, max_output_bytes, 0u, out_ptr, out_len));
+}
+
+int32_t keel_rt_lz4_compress(
+    const uint8_t* in, size_t in_len, int32_t level,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    int32_t eff = (level < 0) ? 0 : (level > 12 ? 12 : level);
+    return keel_map_kova_compress_rc(kova_compress_lz4_alloc(in, in_len, eff, out_ptr, out_len));
+}
+
+int32_t keel_rt_lz4_decompress(
+    const uint8_t* in, size_t in_len, size_t max_output_bytes,
+    uint8_t** out_ptr, size_t* out_len) {
+    if (!keel_check_args(in, in_len, out_ptr, out_len)) return KEEL_COMPRESS_INVALID;
+    if (keel_native_disabled()) return KEEL_COMPRESS_UNAVAILABLE;
+    return keel_map_kova_compress_rc(kova_decompress_lz4_alloc(in, in_len, max_output_bytes, out_ptr, out_len));
+}
+
+uint32_t keel_rt_compress_caps(void) {
+    if (keel_native_disabled()) return 0u;
+    uint32_t kcaps = kova_compress_caps();
+    uint32_t caps = 0u;
+    if (kcaps & KOVA_COMPRESS_CAP_ZSTD)    caps |= KEEL_COMPRESS_CAP_ZSTD;
+    if (kcaps & KOVA_COMPRESS_CAP_DEFLATE) caps |= KEEL_COMPRESS_CAP_ZLIB;
+    if (kcaps & KOVA_COMPRESS_CAP_LZ4)     caps |= KEEL_COMPRESS_CAP_LZ4;
+    return caps;
+}
+
+#else /* Legacy dynamic-loader fallback when KOVA_NATIVE_COMPRESS=OFF */
 
 /* ========================================================================== */
 /* Dynamic Library Loader Helpers (zero extra linker flags on user binaries)  */
@@ -1066,5 +1203,7 @@ uint32_t keel_rt_compress_caps(void) {
     /* KEEL_COMPRESS_CAP_BROTLI (8) is intentionally NOT set in lean core. */
     return caps;
 }
+
+#endif /* KOVA_HAS_NATIVE_COMPRESS */
 
 #endif /* __wasm__ */

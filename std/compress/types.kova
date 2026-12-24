@@ -15,6 +15,9 @@ pub enum CompressErr {
     QuotaExceeded,
     UnsafePath,
     InvalidText,
+    OutputTooLarge,
+    CorruptData,
+    InvalidLevel,
 }
 
 // Localized scalar conversion helpers keep integer width transitions in one place
@@ -1327,4 +1330,261 @@ fn native_gzip_decompress_try_into(
         return Ok(NATIVE_GZIP_UNAVAILABLE)
     }
     return Ok(NATIVE_GZIP_INVALID)
+}
+
+// ============================================================================
+// Backend-Agnostic Native Compression ABI Bridge (Dual Native / Pure-Kova)
+// ============================================================================
+
+const KOVA_COMPRESS_RC_OK: i32 = 0
+const KOVA_COMPRESS_RC_CORRUPT: i32 = -1
+const KOVA_COMPRESS_RC_SYSTEM: i32 = -2
+const KOVA_COMPRESS_RC_UNAVAILABLE: i32 = -3
+const KOVA_COMPRESS_RC_OUTPUT_TOO_LARGE: i32 = -4
+const KOVA_COMPRESS_RC_INVALID_LEVEL: i32 = -5
+const KOVA_COMPRESS_RC_CHECKSUM_MISMATCH: i32 = -6
+
+const KOVA_COMPRESS_CAP_ZSTD: u32 = 1
+const KOVA_COMPRESS_CAP_DEFLATE: u32 = 2
+const KOVA_COMPRESS_CAP_LZ4: u32 = 4
+
+const KOVA_DEFLATE_FMT_RAW: i32 = 0
+const KOVA_DEFLATE_FMT_GZIP: i32 = 1
+const KOVA_DEFLATE_FMT_ZLIB: i32 = 2
+
+@no_suspend
+extern "C" fn kova_compress_caps() -> u32
+@no_suspend
+extern "C" fn kova_compress_free(ptr: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_compress_copy_to_offset(dst: *mut u8, dst_offset: usize, src: *const u8, len: usize) -> void
+
+@no_suspend
+extern "C" fn kova_compress_zstd_bound(in_len: usize) -> usize
+@no_suspend
+extern "C" fn kova_compress_lz4_bound(in_len: usize) -> usize
+@no_suspend
+extern "C" fn kova_compress_lz4_block_bound(in_len: usize) -> usize
+@no_suspend
+extern "C" fn kova_compress_deflate_bound(in_len: usize) -> usize
+@no_suspend
+extern "C" fn kova_compress_gzip_bound(in_len: usize) -> usize
+@no_suspend
+extern "C" fn kova_compress_zlib_bound(in_len: usize) -> usize
+
+@no_suspend
+extern "C" fn kova_compress_zstd_into(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_zstd_into(
+    in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_compress_zstd_alloc(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_zstd_alloc(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_compress_lz4_into(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_lz4_into(
+    in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_compress_lz4_block_into(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_lz4_block_into(
+    in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_compress_lz4_alloc(
+    in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_lz4_alloc(
+    in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_compress_deflate_into(
+    format: i32, in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_deflate_into(
+    format: i32, in_ptr: *const u8, in_len: usize, max_members: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_compress_deflate_alloc(
+    format: i32, in_ptr: *const u8, in_len: usize, level: i32,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_decompress_deflate_alloc(
+    format: i32, in_ptr: *const u8, in_len: usize,
+    max_output_bytes: usize, max_members: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_zstd_encoder_new(level: i32, err_out: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_zstd_encoder_free(handle: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_zstd_encoder_set_level(handle: *mut u8, level: i32) -> i32
+@no_suspend
+extern "C" fn kova_zstd_encoder_reset(handle: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_zstd_encoder_compress_into(
+    handle: *mut u8, in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_zstd_encoder_compress_alloc(
+    handle: *mut u8, in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_zstd_decoder_new(err_out: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_zstd_decoder_free(handle: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_zstd_decoder_reset(handle: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_zstd_decoder_decompress_into(
+    handle: *mut u8, in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_zstd_decoder_decompress_alloc(
+    handle: *mut u8, in_ptr: *const u8, in_len: usize, max_output_bytes: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_deflate_codec_new(level: i32, err_out: *mut i32) -> *mut u8
+@no_suspend
+extern "C" fn kova_deflate_codec_free(handle: *mut u8) -> void
+@no_suspend
+extern "C" fn kova_deflate_codec_compress_into(
+    handle: *mut u8, format: i32, in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_deflate_codec_compress_alloc(
+    handle: *mut u8, format: i32, in_ptr: *const u8, in_len: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_deflate_codec_decompress_into(
+    handle: *mut u8, format: i32, in_ptr: *const u8, in_len: usize, max_members: usize,
+    out_ptr: *mut u8, out_cap: usize, out_len: *mut usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_deflate_codec_decompress_alloc(
+    handle: *mut u8, format: i32, in_ptr: *const u8, in_len: usize,
+    max_output_bytes: usize, max_members: usize,
+    out_ptr: *mut *mut u8, out_len: *mut usize,
+) -> i32
+
+@no_suspend
+fn kova_compress_native_caps() -> u32 {
+    return unsafe { kova_compress_caps() }
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn kova_compress_map_rc(rc: i32) -> CompressErr {
+    return match rc {
+        -4 => CompressErr.OutputTooLarge,
+        -5 => CompressErr.InvalidLevel,
+        -6 => CompressErr.ChecksumMismatch,
+        -2 => CompressErr.QuotaExceeded,
+        _ => CompressErr.CorruptData,
+    }
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn kova_compress_map_pure_err(err: CompressErr) -> CompressErr {
+    return match err {
+        CompressErr.QuotaExceeded => CompressErr.OutputTooLarge,
+        CompressErr.Malformed => CompressErr.CorruptData,
+        _ => err,
+    }
+}
+
+@no_alloc
+@no_suspend
+@pure
+fn kova_compress_max_output_limits(max_output_bytes: usize) -> DecompressLimits {
+    let limit_i64 = builtin.try_to[i64](max_output_bytes) ?? 9223372036854775807
+    return DecompressLimits {
+        max_output_bytes: limit_i64,
+        max_expansion_ratio: 0,
+        max_window_bytes: 134217728,
+        max_entries: 4096,
+    }
+}
+
+fn kova_compress_take_alloc(raw_ptr: *mut u8, raw_len: usize) -> Result[Bytes, CompressErr] {
+    defer {
+        unsafe { kova_compress_free(raw_ptr) }
+    }
+    if raw_len == 0 {
+        return Ok(Bytes.new())
+    }
+    let Some(len_i64) = builtin.try_to[i64](raw_len) else {
+        return Err(CompressErr.OutputTooLarge)
+    }
+    let mut out = Bytes.try_with_capacity(len_i64) catch {
+        return Err(CompressErr.QuotaExceeded)
+    }
+    unsafe {
+        kova_compress_copy_to_offset(out.as_mut_ptr(), 0, raw_ptr, raw_len)
+    }
+    out.set_len(len_i64)
+    return Ok(out)
+}
+
+fn kova_copy_bytes_to_mut_slice(src: Bytes, dst: []mut u8) -> Result[usize, CompressErr] {
+    let len = src.len()
+    if len > dst.len() {
+        return Err(CompressErr.OutputTooLarge)
+    }
+    let s = src.as_slice()
+    let mut i = 0
+    while i < len {
+        dst[i] = s[i]
+        i += 1
+    }
+    return Ok(builtin.lossy_to[usize](len))
+}
+
+@no_suspend
+fn kova_null_handle() -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](0) }
 }

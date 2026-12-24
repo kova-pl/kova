@@ -150,10 +150,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             kova_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c runtime/core/cpu_features.c
                         ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                        runtime/native/rt_compress_native.c ${_keel_http_sources}
+                        runtime/native/rt_compress_native.c runtime/native/kova_compress_abi.c ${_keel_http_sources}
                         ${_kova_hash_kdf_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
-                              runtime/native/rt_compress_native.h ${_keel_http_headers}
+                              runtime/native/rt_compress_native.h runtime/native/kova_compress_abi.h ${_keel_http_headers}
                               ${_kova_hash_kdf_headers})
             kova_add_wasm_archive(wasip2 ${objects})
             continue()
@@ -234,16 +234,16 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         endforeach()
         set(math_sources runtime/native/rt_wasm_math.c
             ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-            runtime/native/rt_compress_native.c ${_keel_http_sources}
+            runtime/native/rt_compress_native.c runtime/native/kova_compress_abi.c ${_keel_http_sources}
             ${_kova_hash_kdf_sources})
         kova_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers}
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h runtime/native/kova_compress_abi.h ${_keel_http_headers}
                           ${_kova_hash_kdf_headers})
         kova_add_wasm_archive("math_${arch}" ${math_objects})
         kova_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers}
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h runtime/native/kova_compress_abi.h ${_keel_http_headers}
                           ${_kova_hash_kdf_headers})
         kova_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
@@ -316,6 +316,7 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
     runtime/native/rt_compress_native.c
+    runtime/native/kova_compress_abi.c
     ${_kova_hash_kdf_sources}
     runtime/native/blake3/blake3.c
     runtime/native/blake3/blake3_dispatch.c
@@ -323,6 +324,8 @@ add_library(kova_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+include(cmake/KovaNativeCompress.cmake)
+kova_setup_native_compress()
 set(_kova_blake3_core_sources
     runtime/native/rt_blake3.c
     runtime/native/blake3/blake3.c
@@ -479,6 +482,7 @@ add_library(kova_rt STATIC
     $<TARGET_OBJECTS:kova_rt_sys_objects>
 )
 set_target_properties(kova_rt PROPERTIES POSITION_INDEPENDENT_CODE ON)
+kova_attach_native_compress_runtime()
 if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
     # Merge the COFF builtins into the runtime shipped with the compiler.

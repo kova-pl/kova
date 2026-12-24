@@ -390,7 +390,7 @@ fn deflate_decompress_pure_bytes(input: []u8, limits: DecompressLimits) -> Resul
 
 pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     limits.check_window(ByteSize.b(32768))?
-    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+    if (native_compress_caps() & COMPRESS_CAP_ZLIB) != 0 {
         let mut out = buf_new_cap(64)?
         native_decompress_into(COMPRESS_CODEC_DEFLATE, mut out, input, 0, input.len(), limits) catch err {
             out.drop()
@@ -507,13 +507,19 @@ fn deflate_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64)
         return Ok(void)
     }
 
+    let stored_blocks = (total + 65534) / 65535
+    let stored_size = total + stored_blocks * 5
+
     let mut head = vec_i64_zeros(16384)?
     defer head.drop()
     let mut prev = vec_i64_zeros(32768)?
     defer prev.drop()
 
+    let mut scratch = buf_new_cap(stored_size + 16)?
+    defer scratch.drop()
+
     let mut writer = DeflateBitWriter.create()
-    writer = writer.put_bits(mut out, 3, 3)? // BFINAL=1, BTYPE=01 (Fixed Huffman)
+    writer = writer.put_bits(mut scratch, 3, 3)? // BFINAL=1, BTYPE=01 (Fixed Huffman)
 
     let mut pos = start
     while pos < end {
@@ -553,7 +559,7 @@ fn deflate_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64)
             }
         }
         if best_len >= 3 {
-            writer = writer.emit_fixed_match(mut out, best_len, best_dist)?
+            writer = writer.emit_fixed_match(mut scratch, best_len, best_dist)?
             let match_end = pos + best_len
             pos += 1
             while pos < match_end {
@@ -567,12 +573,31 @@ fn deflate_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64)
             }
         } else {
             let lit = u8_to_i64(input[pos])
-            writer = writer.emit_fixed_symbol(mut out, lit)?
+            writer = writer.emit_fixed_symbol(mut scratch, lit)?
             pos += 1
         }
     }
-    writer = writer.emit_fixed_symbol(mut out, 256)?
-    let _flushed = writer.align_flush(mut out)?
+    writer = writer.emit_fixed_symbol(mut scratch, 256)?
+    let _flushed = writer.align_flush(mut scratch)?
+
+    // Stored-block fallback: guarantee pure-Kova output never exceeds deflate_compress_bound
+    // even on incompressible high-byte payloads (0x90..0xFF, 9-bit Fixed Huffman codes).
+    if scratch.len() <= stored_size {
+        buf_append_range(mut out, scratch.as_slice(), 0, scratch.len())?
+        return Ok(void)
+    }
+
+    let mut in_pos = start
+    while in_pos < end {
+        let rem = end - in_pos
+        let chunk = if rem > 65535 { 65535 } else { rem }
+        let is_last = in_pos + chunk == end
+        buf_push_i64(mut out, if is_last { 1 } else { 0 })?
+        buf_put_le(mut out, to_u64(chunk), 2)?
+        buf_put_le(mut out, to_u64(65535 - chunk), 2)?
+        buf_append_range(mut out, input, in_pos, chunk)?
+        in_pos += chunk
+    }
     return Ok(void)
 }
 
@@ -580,7 +605,7 @@ pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) 
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
-    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+    if (native_compress_caps() & COMPRESS_CAP_ZLIB) != 0 {
         return native_compress_into(COMPRESS_CODEC_DEFLATE, mut out, input, start, end, 0)
     }
     return deflate_compress_pure_into(mut out, input, start, end)
@@ -767,5 +792,390 @@ impl Decompressor for DeflateDecompressor {
 
     pub fn reset(mut self) -> void {
         self.done = false
+    }
+}
+
+// ============================================================================
+// Backend-Agnostic Idiomatic Deflate/Gzip/Zlib One-Shot & Reusable DeflateCodec
+// ============================================================================
+
+pub const DEFLATE_DEFAULT_LEVEL: i32 = 6
+pub const DEFLATE_MIN_LEVEL: i32 = 0
+pub const DEFLATE_MAX_LEVEL: i32 = 12
+
+@no_alloc
+@no_suspend
+@pure
+fn deflate_level_is_valid(level: i32) -> bool {
+    return level >= DEFLATE_MIN_LEVEL && level <= DEFLATE_MAX_LEVEL
+}
+
+@no_suspend
+pub fn deflate_compress_bound(src_len: usize) -> usize {
+    return unsafe { kova_compress_deflate_bound(src_len) }
+}
+
+fn deflate_format_compress_pure(format: i32, src: []u8) -> Result[Bytes, CompressErr] {
+    let mut out = buf_new_cap(src.len() / 2 + 32) catch err { return Err(kova_compress_map_pure_err(err)) }
+    if format == KOVA_DEFLATE_FMT_GZIP {
+        gzip_compress_pure_into(mut out, src, 0, src.len()) catch err {
+            out.drop()
+            return Err(kova_compress_map_pure_err(err))
+        }
+    } else if format == KOVA_DEFLATE_FMT_ZLIB {
+        zlib_compress_pure_into(mut out, src, 0, src.len()) catch err {
+            out.drop()
+            return Err(kova_compress_map_pure_err(err))
+        }
+    } else {
+        deflate_compress_pure_into(mut out, src, 0, src.len()) catch err {
+            out.drop()
+            return Err(kova_compress_map_pure_err(err))
+        }
+    }
+    return Ok(out)
+}
+
+fn deflate_format_decompress_pure(format: i32, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+    let limits = kova_compress_max_output_limits(max_output_bytes)
+    if format == KOVA_DEFLATE_FMT_GZIP {
+        let mut out = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+        gzip_decompress_pure_into(mut out, src, 0, src.len(), limits) catch err {
+            out.drop()
+            return Err(kova_compress_map_pure_err(err))
+        }
+        return Ok(out)
+    }
+    if format == KOVA_DEFLATE_FMT_ZLIB {
+        let mut out = buf_new_cap(64) catch err { return Err(kova_compress_map_pure_err(err)) }
+        zlib_decompress_pure_into(mut out, src, 0, src.len(), limits) catch err {
+            out.drop()
+            return Err(kova_compress_map_pure_err(err))
+        }
+        return Ok(out)
+    }
+    let out = deflate_decompress_pure_bytes(src, limits) catch err {
+        return Err(kova_compress_map_pure_err(err))
+    }
+    return Ok(out)
+}
+
+fn deflate_format_compress(format: i32, src: []u8, level: i32) -> Result[Bytes, CompressErr] {
+    if !deflate_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_deflate_alloc(format, src.as_ptr(), builtin.lossy_to[usize](src.len()), level, p_out, n_out)
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    return deflate_format_compress_pure(format, src)
+}
+
+fn deflate_format_decompress(format: i32, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+        let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+        let mut n_slot: [1]usize = [0; 1]
+        let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_deflate_alloc(
+                format,
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                max_output_bytes,
+                4096,
+                p_out,
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return kova_compress_take_alloc(p_slot[0], n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    return deflate_format_decompress_pure(format, src, max_output_bytes)
+}
+
+fn deflate_format_compress_slice(format: i32, src: []u8, level: i32, dst: []mut u8) -> Result[usize, CompressErr] {
+    if !deflate_level_is_valid(level) {
+        return Err(CompressErr.InvalidLevel)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_compress_deflate_into(
+                format,
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                level,
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let tmp = deflate_format_compress_pure(format, src)?
+    defer tmp.drop()
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+fn deflate_format_decompress_slice(format: i32, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+    if src.len() == 0 {
+        return Err(CompressErr.CorruptData)
+    }
+    if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+        let mut n_slot: [1]usize = [0; 1]
+        let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+        let rc = unsafe {
+            kova_decompress_deflate_into(
+                format,
+                src.as_ptr(),
+                builtin.lossy_to[usize](src.len()),
+                4096,
+                dst.as_mut_ptr(),
+                builtin.lossy_to[usize](dst.len()),
+                n_out,
+            )
+        }
+        if rc == KOVA_COMPRESS_RC_OK {
+            return Ok(n_slot[0])
+        }
+        if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+            return Err(kova_compress_map_rc(rc))
+        }
+    }
+    let tmp = deflate_format_decompress_pure(format, src, builtin.lossy_to[usize](dst.len()))?
+    defer tmp.drop()
+    return kova_copy_bytes_to_mut_slice(tmp, dst)
+}
+
+pub fn deflate_compress(src: []u8, level: i32) -> Result[Bytes, CompressErr] {
+    return deflate_format_compress(KOVA_DEFLATE_FMT_RAW, src, level)
+}
+
+pub fn deflate_decompress(src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+    return deflate_format_decompress(KOVA_DEFLATE_FMT_RAW, src, max_output_bytes)
+}
+
+pub fn deflate_compress_slice(src: []u8, level: i32, dst: []mut u8) -> Result[usize, CompressErr] {
+    return deflate_format_compress_slice(KOVA_DEFLATE_FMT_RAW, src, level, dst)
+}
+
+pub fn deflate_decompress_slice(src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+    return deflate_format_decompress_slice(KOVA_DEFLATE_FMT_RAW, src, dst)
+}
+
+@unique
+pub struct DeflateCodec {
+    handle: *mut u8,
+    level: i32,
+}
+
+impl DeflateCodec {
+    pub fn new(level: i32) -> Result[DeflateCodec, CompressErr] {
+        if !deflate_level_is_valid(level) {
+            return Err(CompressErr.InvalidLevel)
+        }
+        if (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+            let mut err_slot: [1]i32 = [0; 1]
+            let err_ptr = unsafe { ptr.from_addr[*mut i32](builtin.addr(err_slot[0..1].as_ptr())) }
+            let h = unsafe { kova_deflate_codec_new(level, err_ptr) }
+            if builtin.addr(h) != 0 {
+                return Ok(DeflateCodec { handle: h, level: level })
+            }
+            if err_slot[0] != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(err_slot[0]))
+            }
+        }
+        return Ok(DeflateCodec { handle: kova_null_handle(), level: level })
+    }
+
+    pub fn with_default_level() -> Result[DeflateCodec, CompressErr] {
+        return DeflateCodec.new(DEFLATE_DEFAULT_LEVEL)
+    }
+
+    fn compress_fmt(mut self, format: i32, src: []u8) -> Result[Bytes, CompressErr] {
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+            let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+            let mut n_slot: [1]usize = [0; 1]
+            let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_deflate_codec_compress_alloc(
+                    self.handle, format, src.as_ptr(), builtin.lossy_to[usize](src.len()), p_out, n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return kova_compress_take_alloc(p_slot[0], n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return deflate_format_compress(format, src, self.level)
+    }
+
+    fn compress_fmt_into(mut self, format: i32, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+            let mut n_slot: [1]usize = [0; 1]
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_deflate_codec_compress_into(
+                    self.handle,
+                    format,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    dst.as_mut_ptr(),
+                    builtin.lossy_to[usize](dst.len()),
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return Ok(n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return deflate_format_compress_slice(format, src, self.level, dst)
+    }
+
+    fn decompress_fmt(mut self, format: i32, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+        if src.len() == 0 {
+            return Err(CompressErr.CorruptData)
+        }
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+            let mut p_slot: [1]*mut u8 = [kova_null_handle()]
+            let mut n_slot: [1]usize = [0; 1]
+            let p_out = unsafe { ptr.from_addr[*mut *mut u8](builtin.addr(p_slot[0..1].as_ptr())) }
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_deflate_codec_decompress_alloc(
+                    self.handle,
+                    format,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    max_output_bytes,
+                    4096,
+                    p_out,
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return kova_compress_take_alloc(p_slot[0], n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return deflate_format_decompress(format, src, max_output_bytes)
+    }
+
+    fn decompress_fmt_into(mut self, format: i32, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        if src.len() == 0 {
+            return Err(CompressErr.CorruptData)
+        }
+        if builtin.addr(self.handle) != 0 && (kova_compress_native_caps() & KOVA_COMPRESS_CAP_DEFLATE) != 0 {
+            let mut n_slot: [1]usize = [0; 1]
+            let n_out = unsafe { ptr.from_addr[*mut usize](builtin.addr(n_slot[0..1].as_ptr())) }
+            let rc = unsafe {
+                kova_deflate_codec_decompress_into(
+                    self.handle,
+                    format,
+                    src.as_ptr(),
+                    builtin.lossy_to[usize](src.len()),
+                    4096,
+                    dst.as_mut_ptr(),
+                    builtin.lossy_to[usize](dst.len()),
+                    n_out,
+                )
+            }
+            if rc == KOVA_COMPRESS_RC_OK {
+                return Ok(n_slot[0])
+            }
+            if rc != KOVA_COMPRESS_RC_UNAVAILABLE {
+                return Err(kova_compress_map_rc(rc))
+            }
+        }
+        return deflate_format_decompress_slice(format, src, dst)
+    }
+
+    pub fn compress_deflate(mut self, src: []u8) -> Result[Bytes, CompressErr] {
+        return self.compress_fmt(KOVA_DEFLATE_FMT_RAW, src)
+    }
+
+    pub fn compress_deflate_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.compress_fmt_into(KOVA_DEFLATE_FMT_RAW, src, dst)
+    }
+
+    pub fn decompress_deflate(mut self, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+        return self.decompress_fmt(KOVA_DEFLATE_FMT_RAW, src, max_output_bytes)
+    }
+
+    pub fn decompress_deflate_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.decompress_fmt_into(KOVA_DEFLATE_FMT_RAW, src, dst)
+    }
+
+    pub fn compress_gzip(mut self, src: []u8) -> Result[Bytes, CompressErr] {
+        return self.compress_fmt(KOVA_DEFLATE_FMT_GZIP, src)
+    }
+
+    pub fn compress_gzip_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.compress_fmt_into(KOVA_DEFLATE_FMT_GZIP, src, dst)
+    }
+
+    pub fn decompress_gzip(mut self, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+        return self.decompress_fmt(KOVA_DEFLATE_FMT_GZIP, src, max_output_bytes)
+    }
+
+    pub fn decompress_gzip_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.decompress_fmt_into(KOVA_DEFLATE_FMT_GZIP, src, dst)
+    }
+
+    pub fn compress_zlib(mut self, src: []u8) -> Result[Bytes, CompressErr] {
+        return self.compress_fmt(KOVA_DEFLATE_FMT_ZLIB, src)
+    }
+
+    pub fn compress_zlib_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.compress_fmt_into(KOVA_DEFLATE_FMT_ZLIB, src, dst)
+    }
+
+    pub fn decompress_zlib(mut self, src: []u8, max_output_bytes: usize) -> Result[Bytes, CompressErr] {
+        return self.decompress_fmt(KOVA_DEFLATE_FMT_ZLIB, src, max_output_bytes)
+    }
+
+    pub fn decompress_zlib_into(mut self, src: []u8, dst: []mut u8) -> Result[usize, CompressErr] {
+        return self.decompress_fmt_into(KOVA_DEFLATE_FMT_ZLIB, src, dst)
+    }
+}
+
+impl Drop for DeflateCodec {
+    fn drop(move self) -> void {
+        if builtin.addr(self.handle) != 0 {
+            unsafe { kova_deflate_codec_free(self.handle) }
+        }
     }
 }
