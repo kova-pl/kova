@@ -15,6 +15,8 @@
 #include <llvm/TargetParser/Triple.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -46,7 +48,11 @@ struct PirLowerConfig {
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
     bool entry() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY); }
-    bool line_tables() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES); }
+    bool line_tables() const noexcept {
+        if (flag(KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES)) return true;
+        const char* remarks = std::getenv("KOVA_OPT_REMARKS");
+        return remarks && *remarks && std::strcmp(remarks, "none") != 0;
+    }
     bool shared() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_SHARED); }
     bool export_only() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY); }
     bool package_object() const noexcept { return flag(KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT); }
