@@ -30,6 +30,24 @@ class W2HirCheckBorrowMonoTests(unittest.TestCase):
                 timeout=120,
             )
 
+    def run_check_files(self, files: dict[str, str], entry: str = "main.kova"):
+        with tempfile.TemporaryDirectory(prefix="w2-hir-multi-") as tmp:
+            root = Path(tmp)
+            for rel, content in files.items():
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(content, encoding="utf-8")
+            env = dict(os.environ)
+            env["KEEL_NO_CACHE"] = "1"
+            return subprocess.run(
+                [str(compiler_bin()), "check", str(root / entry)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
     # ── FINDING-2: @derive(Clone) / @derive(Copy) must reject @unique ──
 
     def test_f2_derive_clone_direct_unique_rejected(self):
@@ -435,6 +453,286 @@ fn main() -> i64 {
 """
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+    # ── Stage 4 R1 review regression tests (ISSUE-1..ISSUE-5) ──
+
+    def test_issue1_unannotated_closure_does_not_inherit_outer_ret_type(self):
+        res = self.run_check(
+            """\
+fn main() -> i64 {
+    let f = |o: Option[i64]| {
+        let v = o?
+        return Some(v + 1)
+    }
+    match f(Some(41)) {
+        Some(n) => return n,
+        None => return 0,
+    }
+}
+"""
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_issue1_explicit_void_closure_non_void_tail_rejected(self):
+        res_bad = self.run_check(
+            """\
+fn main() -> void {
+    let f = |x: i64| -> void { x + 1 }
+    f(1)
+}
+"""
+        )
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0202", res_bad.stdout + res_bad.stderr)
+
+        res_ok = self.run_check(
+            """\
+fn main() -> void {
+    let f = |x: i64| -> void { let _ = x + 1 }
+    f(1)
+}
+"""
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_issue2_value_position_if_else_and_match_void_mix_rejected(self):
+        cases = [
+            """\
+fn noop() -> void {}
+fn f(c: bool) -> i64 {
+    let x = if c { 1 } else { noop() }
+    return x
+}
+fn main() -> void {}
+""",
+            """\
+fn noop() -> void {}
+fn main() -> void {
+    let x = if true { noop() } else { 1 }
+    let _ = x
+}
+""",
+            """\
+fn noop() -> void {}
+fn f(n: i64) -> i64 {
+    let x = match n {
+        0 => 1,
+        _ => noop(),
+    }
+    return x
+}
+fn main() -> void {}
+""",
+            """\
+fn noop() -> void {}
+fn main() -> void {
+    let n: i64 = 0
+    let x = match n {
+        0 => noop(),
+        _ => 1,
+    }
+    let _ = x
+}
+""",
+        ]
+        for idx, src in enumerate(cases):
+            with self.subTest(case=idx):
+                res = self.run_check(src)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0202", res.stdout + res.stderr)
+
+    def test_issue3_untyped_int_literal_coerces_res_ty_in_if_and_match(self):
+        res = self.run_check(
+            """\
+fn takes_u32(v: u32) -> u32 { return v }
+
+fn test_if(c: bool, y: u32) -> u32 {
+    let x = if c { 0 } else { y }
+    return takes_u32(x)
+}
+
+fn test_match(n: i64, y: u32) -> u32 {
+    let x = match n {
+        0 => 0,
+        _ => y,
+    }
+    return takes_u32(x)
+}
+
+fn main() -> void {
+    let y: u32 = 7
+    let _ = test_if(true, y)
+    let _ = test_match(1, y)
+}
+"""
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_issue4_cross_module_conditional_marker_bound_enforced(self):
+        lib_src = """\
+package lib
+
+pub trait Req {}
+pub trait Marker {}
+pub struct Boxed[T] { pub v: T }
+impl[T: Req] Marker for Boxed[T] {}
+pub fn require_marker[T: Marker](x: T) -> void {}
+"""
+        res_bad = self.run_check_files(
+            {
+                "lib.kova": lib_src,
+                "main.kova": """\
+package main
+import lib.{Boxed, require_marker}
+
+struct Bad { x: i64 }
+
+fn main() -> void {
+    require_marker(Boxed { v: Bad { x: 1 } })
+}
+""",
+            }
+        )
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0210", res_bad.stdout + res_bad.stderr)
+
+        res_ok = self.run_check_files(
+            {
+                "lib.kova": lib_src,
+                "main.kova": """\
+package main
+import lib.{Boxed, Req, require_marker}
+
+struct Good { x: i64 }
+impl Req for Good {}
+
+fn main() -> void {
+    require_marker(Boxed { v: Good { x: 1 } })
+}
+""",
+            }
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_issue4_builtin_generic_and_blanket_marker_impl(self):
+        res_opt_ok = self.run_check(
+            """\
+trait Copyable {}
+trait MyMarker {}
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] MyMarker for Option[T] {}
+fn need[T: MyMarker](x: T) -> void {}
+
+fn main() -> void {
+    let o: Option[YesCopy] = Some(YesCopy { x: 1 })
+    need(o)
+}
+"""
+        )
+        self.assertEqual(res_opt_ok.returncode, 0, res_opt_ok.stdout + res_opt_ok.stderr)
+
+        res_opt_bad = self.run_check(
+            """\
+trait Copyable {}
+trait MyMarker {}
+struct NoCopy { x: i64 }
+impl[T: Copyable] MyMarker for Option[T] {}
+fn need[T: MyMarker](x: T) -> void {}
+
+fn main() -> void {
+    let o: Option[NoCopy] = Some(NoCopy { x: 1 })
+    need(o)
+}
+"""
+        )
+        self.assertNotEqual(res_opt_bad.returncode, 0, res_opt_bad.stdout + res_opt_bad.stderr)
+        self.assertIn("E0210", res_opt_bad.stdout + res_opt_bad.stderr)
+
+        res_blanket_ok = self.run_check(
+            """\
+trait Copyable {}
+trait MyMarker {}
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] MyMarker for T {}
+fn need[T: MyMarker](x: T) -> void {}
+
+fn main() -> void {
+    need(YesCopy { x: 1 })
+}
+"""
+        )
+        self.assertEqual(res_blanket_ok.returncode, 0, res_blanket_ok.stdout + res_blanket_ok.stderr)
+
+        res_blanket_bad = self.run_check(
+            """\
+trait Copyable {}
+trait MyMarker {}
+struct NoCopy { x: i64 }
+impl[T: Copyable] MyMarker for T {}
+fn need[T: MyMarker](x: T) -> void {}
+
+fn main() -> void {
+    need(NoCopy { x: 1 })
+}
+"""
+        )
+        self.assertNotEqual(res_blanket_bad.returncode, 0, res_blanket_bad.stdout + res_blanket_bad.stderr)
+        self.assertIn("E0210", res_blanket_bad.stdout + res_blanket_bad.stderr)
+
+    def test_issue5_wrapped_mut_slice_loan_via_mut_arg_and_inherent_mut_self(self):
+        res_mut_arg = self.run_check(
+            """\
+struct Holder { s: []mut i64 }
+
+fn wrap(mut a: [3]i64) -> Holder {
+    return Holder { s: a.as_mut_slice() }
+}
+
+fn touch(mut h1: Holder, mut h2: Holder) -> void {
+    h1.s[0] = 1
+    h2.s[0] = 2
+}
+
+fn main() -> void {
+    let mut arr: [3]i64 = [1, 2, 3]
+    let mut h1 = wrap(mut arr)
+    let mut h2 = wrap(mut arr)
+    touch(mut h1, mut h2)
+}
+"""
+        )
+        self.assertNotEqual(res_mut_arg.returncode, 0, res_mut_arg.stdout + res_mut_arg.stderr)
+        self.assertIn("E0712", res_mut_arg.stdout + res_mut_arg.stderr)
+
+        res_mut_self = self.run_check(
+            """\
+struct Holder { s: []mut i64 }
+struct Buf { data: [3]i64 }
+
+impl Buf {
+    fn view(mut self) -> Holder {
+        return Holder { s: self.data.as_mut_slice() }
+    }
+}
+
+fn touch(mut h1: Holder, mut h2: Holder) -> void {
+    h1.s[0] = 1
+    h2.s[0] = 2
+}
+
+fn main() -> void {
+    let mut buf = Buf { data: [1, 2, 3] }
+    let mut h1 = buf.view()
+    let mut h2 = buf.view()
+    touch(mut h1, mut h2)
+}
+"""
+        )
+        self.assertNotEqual(res_mut_self.returncode, 0, res_mut_self.stdout + res_mut_self.stderr)
+        self.assertIn("E0712", res_mut_self.stdout + res_mut_self.stderr)
 
 
 if __name__ == "__main__":

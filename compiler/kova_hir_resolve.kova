@@ -1055,8 +1055,9 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         let mut existing_impl_i: i64 = 0
         while existing_impl_i < hir.impls.len() {
             let existing_impl = hir.impls.index_get(existing_impl_i)
-            if (existing_impl.target_type_id == target_tid ||
-                hir.pool.canonical_type_key(existing_impl.target_type_id) == target_key) &&
+            let existing_head = hir.impl_head_types.get(hir_i64(existing_impl.def_id)) ?? existing_impl.target_type_id
+            if (existing_head == target_tid ||
+                hir.pool.canonical_type_key(existing_head) == target_key) &&
                str_eq(hir.pool.sym_text(existing_impl.trait_sym), eim.trait_name) {
                 impl_id = existing_impl.def_id
                 break
@@ -1139,6 +1140,37 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
         if tr_id != HIR_NONE {
             let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), tr_id)
+        }
+        if eim.type_param_count > 0 && hir.impl_type_param_lens.get(hir_i64(impl_id)).is_none() {
+            let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), eim.type_param_count)
+            let mut bound_i: i64 = 0
+            while bound_i < hir_i64(eim.bound_len) {
+                let bound_raw = imports.str_pool.index_get(hir_i64(eim.bound_start) + bound_i)
+                let sep = hir_find_top_level_char(bound_raw, 124)
+                if sep > 0 {
+                    let param_raw = str_slice(bound_raw, 0, sep)
+                    let trait_raw = str_slice(bound_raw, sep + 1, str_len(bound_raw))
+                    let param_idx = if let Some(v) = hir_parse_int_literal(param_raw) {
+                        if v >= 0 { hir_u32(v) } else { 0 }
+                    } else { 0 }
+                    let mut lookup = trait_raw
+                    if let Some(mapped) = ctx.import_aliases.get(trait_raw) { lookup = mapped }
+                    let mut b_trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                    if b_trait_id == HIR_NONE && !str_eq(eim.pkg_name, "") {
+                        b_trait_id = ctx.trait_by_name.get(eim.pkg_name + "." + trait_raw) ?? HIR_NONE
+                    }
+                    if b_trait_id == HIR_NONE {
+                        b_trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                    }
+                    hir.impl_type_param_bounds.push(HirTypeParamBound {
+                        owner_fn_id: impl_id,
+                        param_idx: param_idx,
+                        trait_id: b_trait_id,
+                        trait_sym: hir.pool.intern_sym(trait_raw),
+                    })
+                }
+                bound_i += 1
+            }
         }
         method_ids.destroy()
         i += 1
@@ -2310,8 +2342,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
 
     // Imported impl heads can bind provider names to downstream private traits
     // after all local trait and function declarations are available.
-    hir_rebind_imported_private_bounds(hir)
     hir_hydrate_imported_impls(hir, ctx, imports, true)
+    hir_rebind_imported_private_bounds(hir)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
@@ -2665,11 +2697,26 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         }
         if target_is_pub {
             let exp_target_tid = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+            let itp_count = hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0
+            let bound_start = hir_u32(exp.str_pool.len())
+            let mut bound_len: u32 = 0
+            let mut bound_i: i64 = 0
+            while bound_i < hir.impl_type_param_bounds.len() {
+                let bound = hir.impl_type_param_bounds.index_get(bound_i)
+                if bound.owner_fn_id == im.def_id {
+                    exp.str_pool.push(hir_fmt_u32(bound.param_idx) + "|" + hir.pool.sym_text(bound.trait_sym))
+                    bound_len += 1
+                }
+                bound_i += 1
+            }
             exp.impls.push(ExportedImpl {
                 pkg_name: hir.module.pkg_name,
                 trait_name: exp_trait_name,
                 target_name: hir.pool.canonical_type_key(exp_target_tid),
                 is_no_suspend: im.is_no_suspend,
+                type_param_count: itp_count,
+                bound_start: bound_start,
+                bound_len: bound_len,
             })
         }
         i += 1
