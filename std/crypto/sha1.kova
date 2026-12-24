@@ -1,0 +1,280 @@
+//! FIPS 180-4 SHA-1 one-shot and incremental hashing.
+//! Uses the hardware-accelerated native crypto provider (BoringSSL/AWS-LC) when
+//! available and automatically falls back to a pure-Kova implementation.
+package std.crypto
+
+import std.bytes.{Bytes}
+import std.internal.rt
+import random
+import sha256
+
+extern "C" fn keel_rt_crypto_sha1(input: *const u8, len: usize, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_sha1_init(state: *mut u64) -> i32
+extern "C" fn keel_rt_crypto_sha1_update(state: *mut u64, input: *const u8, len: usize) -> i32
+extern "C" fn keel_rt_crypto_sha1_final(state: *const u64, output: *mut u8) -> i32
+
+struct Sha1Words {
+    h0: u32,
+    h1: u32,
+    h2: u32,
+    h3: u32,
+    h4: u32,
+}
+
+fn sha1_iv() -> Sha1Words {
+    return Sha1Words {
+        h0: 0x67452301,
+        h1: 0xefcdab89,
+        h2: 0x98badcfe,
+        h3: 0x10325476,
+        h4: 0xc3d2e1f0,
+    }
+}
+
+fn sha1_rotl(x: u32, bits: u32) -> u32 {
+    return (x << bits) | (x >> (builtin.truncate[u32](32) - bits))
+}
+
+fn sha1_compress(state: Sha1Words, block: HashBlock) -> Sha1Words {
+    let mut w: [80]u32 = [0; 80]
+    for i in 0..16 {
+        w[i] = block.word(i)
+    }
+    let mut t = 16
+    while t < 80 {
+        w[t] = sha1_rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1)
+        t += 1
+    }
+
+    let mut a = state.h0
+    let mut b = state.h1
+    let mut c = state.h2
+    let mut d = state.h3
+    let mut e = state.h4
+
+    let mut round = 0
+    while round < 80 {
+        let mut f: u32 = 0
+        let mut k: u32 = 0
+        if round < 20 {
+            f = (b & c) | (~b & d)
+            k = 0x5a827999
+        } else if round < 40 {
+            f = b ^ c ^ d
+            k = 0x6ed9eba1
+        } else if round < 60 {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8f1bbcdc
+        } else {
+            f = b ^ c ^ d
+            k = 0xca62c1d6
+        }
+        let temp = sha1_rotl(a, 5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(w[round])
+        e = d
+        d = c
+        c = sha1_rotl(b, 30)
+        b = a
+        a = temp
+        round += 1
+    }
+
+    return Sha1Words {
+        h0: state.h0.wrapping_add(a),
+        h1: state.h1.wrapping_add(b),
+        h2: state.h2.wrapping_add(c),
+        h3: state.h3.wrapping_add(d),
+        h4: state.h4.wrapping_add(e),
+    }
+}
+
+fn sha1_pad(mut state: Sha1Words, mut final_block: HashBlock, total: u64) -> Sha1Words {
+    let Some(bit_length) = total.checked_mul(8) else {
+        assert_eq(0, 1)
+        return state
+    }
+    let remaining = builtin.bitcast[i64](total & 63)
+    let slot = remaining / 4
+    let shift = builtin.truncate[u32]((3 - remaining % 4) * 8)
+    final_block = final_block.replace(slot, final_block.word(slot) | (builtin.truncate[u32](128) << shift))
+    if remaining >= 56 {
+        state = sha1_compress(state, final_block)
+        final_block = zero_hash_block()
+    }
+    final_block.w14 = builtin.truncate[u32](bit_length >> 32)
+    final_block.w15 = builtin.truncate[u32](bit_length)
+    return sha1_compress(state, final_block)
+}
+
+fn sha1_words_to_array(words: Sha1Words) -> [20]u8 {
+    let mut out: [20]u8 = [0; 20]
+    let w: [5]u32 = [words.h0, words.h1, words.h2, words.h3, words.h4]
+    for i in 0..20 {
+        let shift = builtin.truncate[u32]((3 - i % 4) * 8)
+        out[i] = builtin.truncate[u8](w[i / 4] >> shift)
+    }
+    return out
+}
+
+fn sha1_digest_to_hex(digest: [20]u8) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    for i in 0..20 {
+        let byte = builtin.to[i64](digest[i])
+        unsafe {
+            keel_buf_push_byte(buffer, digest_hex_digit(byte >> 4))
+            keel_buf_push_byte(buffer, digest_hex_digit(byte & 15))
+        }
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn sha1_pure_slice(input: []u8) -> [20]u8 {
+    let mut state = sha1_iv()
+    let mut block = zero_hash_block()
+    let mut used: i64 = 0
+    for i in 0..input.len() {
+        let slot = used / 4
+        let shift = builtin.truncate[u32]((3 - used % 4) * 8)
+        let word = block.word(slot) | (builtin.to[u32](input[i]) << shift)
+        block = block.replace(slot, word)
+        used += 1
+        if used == 64 {
+            state = sha1_compress(state, block)
+            block = zero_hash_block()
+            used = 0
+        }
+    }
+    return sha1_words_to_array(sha1_pad(state, block, builtin.bitcast[u64](input.len())))
+}
+
+/// Compute the 20-byte SHA-1 digest of a byte slice.
+pub fn sha1_slice(input: []u8) -> [20]u8 {
+    let mut out: [20]u8 = [0; 20]
+    let status = unsafe {
+        keel_rt_crypto_sha1(
+            input.as_ptr(),
+            builtin.lossy_to[usize](input.len()),
+            builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return sha1_pure_slice(input)
+}
+
+/// Compute the lowercase hex-encoded SHA-1 digest of a byte slice.
+pub fn sha1_hex_slice(input: []u8) -> String {
+    return sha1_digest_to_hex(sha1_slice(input))
+}
+
+/// Compute the lowercase hex-encoded SHA-1 digest of a String.
+pub fn sha1_hex(input: String) -> String {
+    return sha1_hex_slice(input.as_bytes())
+}
+
+/// Compute the 20-byte SHA-1 digest of a byte slice into an owned `Bytes` buffer.
+pub fn sha1_bytes(input: []u8) -> Result[Bytes, CryptoErr] {
+    let digest = sha1_slice(input)
+    let mut out = crypto_buffer(20)?
+    for i in 0..20 {
+        out.push_byte(digest[i]) catch {
+            out.drop()
+            return Err(CryptoErr.System)
+        }
+    }
+    return Ok(out)
+}
+
+/// Incremental SHA-1. Finalization takes a snapshot, so further updates
+/// continue the original message. The message must be shorter than 2^64 bits.
+pub struct Sha1Hasher {
+    native_ctx: [16]u64,
+    native_active: bool,
+    state: Sha1Words,
+    block: HashBlock,
+    total: u64,
+}
+
+impl Sha1Hasher {
+    pub fn new() -> Sha1Hasher {
+        let mut ctx: [16]u64 = [0; 16]
+        let status = unsafe {
+            keel_rt_crypto_sha1_init(builtin.ptr_cast[*mut u64](builtin.stack_addr(ctx)))
+        }
+        if status == 0 {
+            return Sha1Hasher {
+                native_ctx: ctx,
+                native_active: true,
+                state: sha1_iv(),
+                block: zero_hash_block(),
+                total: 0,
+            }
+        }
+        return Sha1Hasher {
+            native_ctx: ctx,
+            native_active: false,
+            state: sha1_iv(),
+            block: zero_hash_block(),
+            total: 0,
+        }
+    }
+
+    /// Consume the chunk without retaining a reference to its storage.
+    pub fn update(mut self, chunk: []u8) -> void {
+        if chunk.len() == 0 { return }
+        if self.native_active {
+            let mut ctx = self.native_ctx
+            let status = unsafe {
+                keel_rt_crypto_sha1_update(
+                    builtin.ptr_cast[*mut u64](builtin.stack_addr(ctx)),
+                    chunk.as_ptr(),
+                    builtin.lossy_to[usize](chunk.len()),
+                )
+            }
+            assert_eq(status, 0)
+            self.native_ctx = ctx
+            return
+        }
+        let mut used = builtin.bitcast[i64](self.total & 63)
+        self.total += builtin.bitcast[u64](chunk.len())
+        for i in 0..chunk.len() {
+            let slot = used / 4
+            let shift = builtin.truncate[u32]((3 - used % 4) * 8)
+            let word = self.block.word(slot) | (builtin.to[u32](chunk[i]) << shift)
+            self.block = self.block.replace(slot, word)
+            used += 1
+            if used == 64 {
+                self.state = sha1_compress(self.state, self.block)
+                self.block = zero_hash_block()
+                used = 0
+            }
+        }
+    }
+
+    /// Return the 20-byte digest without altering the hasher state.
+    pub fn finalize(self) -> [20]u8 {
+        if self.native_active {
+            let ctx = self.native_ctx
+            let mut out: [20]u8 = [0; 20]
+            let status = unsafe {
+                keel_rt_crypto_sha1_final(
+                    builtin.ptr_cast[*const u64](builtin.stack_addr(ctx)),
+                    builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+                )
+            }
+            assert_eq(status, 0)
+            return out
+        }
+        return sha1_words_to_array(sha1_pad(self.state, self.block, self.total))
+    }
+
+    /// Return the lowercase 40-character hex digest without altering the hasher state.
+    pub fn finalize_hex(self) -> String {
+        return sha1_digest_to_hex(self.finalize())
+    }
+}

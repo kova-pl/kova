@@ -48,7 +48,25 @@ int32_t keel_rt_crypto_p256_verify(const uint8_t public_key[65],
 /* Frozen backend-agnostic native crypto provider ABI (M27-A).
  * Returns 0 on success (or 1/0 for predicate ops) and KEEL_PROVIDER_UNAVAILABLE
  * when no static native crypto backend is linked. */
+/* Fixed opaque storage for streaming SHA-1 and SHA-256 contexts.
+ * 16 * uint64_t (128 bytes, 8-byte aligned) fits BoringSSL/AWS-LC and OpenSSL
+ * SHA_CTX (96-100 bytes) and SHA256_CTX (112 bytes) across Linux x86_64/arm64,
+ * macOS arm64, and Windows x64 with zero heap allocation. */
+enum { KEEL_CRYPTO_SHA_CTX_WORDS = 16 };
+
+int32_t keel_rt_crypto_sha1(const uint8_t* input, size_t len, uint8_t output[20]);
+int32_t keel_rt_crypto_sha1_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]);
+int32_t keel_rt_crypto_sha1_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len);
+int32_t keel_rt_crypto_sha1_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[20]);
+
 int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]);
+int32_t keel_rt_crypto_sha256_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]);
+int32_t keel_rt_crypto_sha256_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len);
+int32_t keel_rt_crypto_sha256_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[32]);
 int32_t keel_rt_crypto_hmac_sha256(const uint8_t* key, size_t key_len,
     const uint8_t* msg, size_t msg_len, uint8_t output[32]);
 int32_t keel_rt_crypto_ed25519_public(const uint8_t seed[32], uint8_t public_key[32]);
