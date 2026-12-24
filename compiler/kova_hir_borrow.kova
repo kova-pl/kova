@@ -17,6 +17,7 @@ import kova_hir_derive
 import kova_hir_check_closures
 import kova_hir_check_expr
 import kova_hir_check
+import kova_hir_perf_lint
 import stage1.hir_facts.function_snapshot.{HirSourceBlock}
 import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 import stage1.storage.vec.{DomainVec}
@@ -1147,7 +1148,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
                 "cannot move or return borrowed `self`; take `move self` instead")
         } else {
             hir.diags.error("E0713", span,
-                "cannot move borrowed non-Copy parameter `" + pname + "`; mark the parameter `move " + pname + "` or `.clone()` it")
+                "cannot move borrowed non-Copy parameter `" + pname + "`; borrow a `[]T` / `[]mut T` view via `.as_slice()` or mark the parameter `move " + pname + "` to transfer ownership; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
     }
 
@@ -1426,7 +1427,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     if e.kind == HIR_EXPR_INDEX {
         if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
             hir.diags.error("E0713", e.span,
-                "cannot move non-Copy element out of indexed container; borrow in place or `.clone()` instead")
+                "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
         bs = borrow_check_expr(hir, bs, e.data0, false)
         if e.data1 != HIR_NONE { bs = borrow_check_expr(hir, bs, e.data1, false) }
@@ -2174,7 +2175,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs.arena_loop_mem_depth = saved_al_depth
             bs.arena_loop_has_alloc = saved_al_alloc
             bs.arena_loop_has_guard = saved_al_guard
-            if cur_al_depth > 0 && cur_al_alloc && !cur_al_guard && !bs.allow_arena_growth {
+            if cur_al_depth > 0 && cur_al_alloc && !cur_al_guard && !bs.allow_arena_growth &&
+                !hir.attributes.contains(hir_perf_allow_key(st.span, "W0952")) {
                 hir.diags.warn("W0952", st.span,
                     "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
             }
@@ -2295,6 +2297,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
         let keys = src.attributes.keys()
         defer keys.destroy()
         for key in keys {
+            if starts_with(key, "$allow$") { continue }
             if let Some(value) = src.attributes.get(key) { let _ = hir.attributes.insert(key, value) }
         }
     }
@@ -2321,6 +2324,7 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
     }
     ctx.destroy()
     hir = hir_run_borrow_pass(hir)
+    hir = hir_run_perf_lint_pass(hir)
     return hir
 }
 
