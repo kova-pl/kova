@@ -117,13 +117,18 @@ function(_kova_compress_resolve_source name version archive_name url sha256 out_
 endfunction()
 
 function(_kova_compress_patch_libdeflate_visibility src_dir out_dir)
-    # libdeflate/lib/lib_common.h unconditionally defines LIBDEFLATE_EXPORT_SYM
-    # as __attribute__((visibility("default"))). Stage a build-tree copy with
-    # hidden visibility so zero libdeflate_* symbols leak from shared libraries.
+    # Stage a build-tree copy of libdeflate with two minimal compatibility patches:
+    # 1. Replace visibility("default") with visibility("hidden") in lib/lib_common.h so
+    #    zero libdeflate_* symbols leak from shared libraries.
+    # 2. Guard EVEX512/NO_EVEX512 target attributes in lib/x86/cpu_features.h against
+    #    Clang 22+, which removed the x86 `evex512` target feature string and drops the
+    #    entire target(...) attribute when `,evex512` / `,no-evex512` is present.
     set(_staged "${CMAKE_CURRENT_BINARY_DIR}/_kova_compress_src/libdeflate-hidden")
     set(_src_common "${src_dir}/lib/lib_common.h")
     set(_dst_common "${_staged}/lib/lib_common.h")
-    if(NOT EXISTS "${_dst_common}" OR "${_src_common}" IS_NEWER_THAN "${_dst_common}")
+    set(_dst_x86_cpu "${_staged}/lib/x86/cpu_features.h")
+    set(_stamp "${_staged}/.kova_patched_v2")
+    if(NOT EXISTS "${_stamp}" OR NOT EXISTS "${_dst_common}" OR "${_src_common}" IS_NEWER_THAN "${_dst_common}")
         file(REMOVE_RECURSE "${_staged}")
         file(COPY "${src_dir}/" DESTINATION "${_staged}")
         file(READ "${_dst_common}" _common_text)
@@ -132,6 +137,15 @@ function(_kova_compress_patch_libdeflate_visibility src_dir out_dir)
             "__attribute__((visibility(\"hidden\")))"
             _common_text "${_common_text}")
         file(WRITE "${_dst_common}" "${_common_text}")
+        if(EXISTS "${_dst_x86_cpu}")
+            file(READ "${_dst_x86_cpu}" _x86_text)
+            string(REPLACE
+                "#if (GCC_PREREQ(14, 0) || CLANG_PREREQ(18, 0, 18000000))"
+                "#if (GCC_PREREQ(14, 0) || (CLANG_PREREQ(18, 0, 18000000) && !CLANG_PREREQ(22, 0, 22000000)))"
+                _x86_text "${_x86_text}")
+            file(WRITE "${_dst_x86_cpu}" "${_x86_text}")
+        endif()
+        file(WRITE "${_stamp}" "v2\n")
     endif()
     set(${out_dir} "${_staged}" PARENT_SCOPE)
 endfunction()

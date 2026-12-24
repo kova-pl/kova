@@ -270,15 +270,21 @@ static bool kova_compress_native_disabled(void) {
     return atomic_load_explicit(&g_kova_compress_env_disabled, memory_order_acquire) != 0;
 }
 
+#if !defined(KOVA_HAS_NATIVE_ZSTD) || !KOVA_HAS_NATIVE_ZSTD || \
+    !defined(KOVA_HAS_NATIVE_LZ4) || !KOVA_HAS_NATIVE_LZ4 || \
+    !defined(KOVA_HAS_NATIVE_LIBDEFLATE) || !KOVA_HAS_NATIVE_LIBDEFLATE
 static bool kova_add_sz_overflow(size_t a, size_t b, size_t* out) {
     if (a > SIZE_MAX - b) return true;
     *out = a + b;
     return false;
 }
+#endif
 
+#if defined(KOVA_HAS_NATIVE_LZ4) && KOVA_HAS_NATIVE_LZ4
 static size_t kova_compress_min_sz(size_t a, size_t b) {
     return a < b ? a : b;
 }
+#endif
 
 static bool kova_check_into_args(
     const uint8_t* in, size_t in_len,
@@ -310,6 +316,7 @@ void kova_compress_copy_to_offset(
     memcpy(dst + dst_offset, src, len);
 }
 
+#if defined(KOVA_HAS_NATIVE_LZ4) && KOVA_HAS_NATIVE_LZ4
 typedef struct {
     uint8_t* data;
     size_t   len;
@@ -374,6 +381,7 @@ static int32_t kova_cbuf_finish(kova_cbuf_t* buf, uint8_t** out_ptr, size_t* out
     buf->cap = 0;
     return KOVA_COMPRESS_OK;
 }
+#endif
 
 /* ========================================================================== */
 /* Zstandard Backend                                                          */
@@ -383,11 +391,11 @@ static bool kova_zstd_level_valid(int32_t level) {
     return level >= KOVA_ZSTD_MIN_LEVEL && level <= KOVA_ZSTD_MAX_LEVEL;
 }
 
+#if defined(KOVA_HAS_NATIVE_ZSTD) && KOVA_HAS_NATIVE_ZSTD
+
 static int kova_zstd_effective_level(int32_t level) {
     return (level == 0) ? KOVA_ZSTD_DEFAULT_LEVEL : (int)level;
 }
-
-#if defined(KOVA_HAS_NATIVE_ZSTD) && KOVA_HAS_NATIVE_ZSTD
 
 typedef struct {
     ZSTD_CCtx* cctx;
