@@ -2,6 +2,7 @@
 
 package std.json
 
+import std.bits.{trailing_zeros_u64}
 import std.internal.rt
 import builder
 import document
@@ -216,11 +217,21 @@ fn json_value_delimiter(ch: i64) -> bool {
 
 @no_alloc
 @no_suspend
+@inline(always)
 fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
     let mut pos = start
+    if @likely(pos < input.size) {
+        let first = unsafe { ptr_load[u8](input.address, pos) }
+        if @likely(first > 32 || (first != 32 && first != 9 && first != 13 && first != 10)) {
+            return pos
+        }
+        pos += 1
+    } else {
+        return pos
+    }
     while pos < input.size && ((input.address + pos) & 7) != 0 {
         let ch = unsafe { ptr_load[u8](input.address, pos) }
-        if ch != 32 && ch != 9 && ch != 13 && ch != 10 { return pos }
+        if ch > 32 || (ch != 32 && ch != 9 && ch != 13 && ch != 10) { return pos }
         pos += 1
     }
     let spaces = json_repeated_byte(32)
@@ -233,7 +244,10 @@ fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
             json_marker_for_rep(tabs, word) |
             json_marker_for_rep(returns, word) |
             json_marker_for_rep(newlines, word)
-        if whitespace != JSON_BYTE_HIGHS { break }
+        let non_ws = ~whitespace & JSON_BYTE_HIGHS
+        if non_ws != 0 {
+            return pos + builtin.to[i64](trailing_zeros_u64(non_ws) >> 3)
+        }
         pos += 8
     }
     while pos < input.size {
@@ -314,7 +328,7 @@ fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
             pos += 8
             continue
         }
-        let mut j = 0
+        let mut j = builtin.to[i64](trailing_zeros_u64(stop) >> 3)
         let mut scalar_end = -1
         while j < 8 {
             let hit = pos + j

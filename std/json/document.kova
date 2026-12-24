@@ -489,39 +489,55 @@ struct JsonNumber {
 }
 
 @no_suspend
+@no_alloc
+@no_suspend
+@inline(always)
 fn json_scan_number(source: JsonInput, start: i64) -> JsonNumber {
+    let size = source.size
+    let addr = source.address
     let mut pos = start
-    if source.byte(pos) == 45 { pos += 1 }
-    if !is_digit(source.byte(pos)) {
+    if pos < size && unsafe { ptr_load[u8](addr, pos) } == 45 { pos += 1 }
+    if @unlikely(pos >= size) {
         return JsonNumber { end: pos, integer: false, error: "expected digit" }
     }
-    if source.byte(pos) == 48 {
+    let first = unsafe { ptr_load[u8](addr, pos) }
+    if @unlikely(first.wrapping_sub(48) > 9) {
+        return JsonNumber { end: pos, integer: false, error: "expected digit" }
+    }
+    if first == 48 {
         pos += 1
-        if is_digit(source.byte(pos)) {
+        if pos < size && unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) <= 9 {
             return JsonNumber { end: pos, integer: false, error: "leading zero in number" }
         }
     } else {
-        while is_digit(source.byte(pos)) { pos += 1 }
+        pos += 1
+        while pos < size && unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) <= 9 { pos += 1 }
     }
     let mut integer = true
-    if source.byte(pos) == 46 {
+    if pos < size && unsafe { ptr_load[u8](addr, pos) } == 46 {
         integer = false
         pos += 1
-        if !is_digit(source.byte(pos)) {
+        if @unlikely(pos >= size || unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) > 9) {
             return JsonNumber { end: pos, integer: false, error: "expected fractional digit" }
         }
-        while is_digit(source.byte(pos)) { pos += 1 }
-    }
-    let ch = source.byte(pos)
-    if ch == 101 || ch == 69 {
-        integer = false
         pos += 1
-        let sign = source.byte(pos)
-        if sign == 43 || sign == 45 { pos += 1 }
-        if !is_digit(source.byte(pos)) {
-            return JsonNumber { end: pos, integer: false, error: "expected exponent digit" }
+        while pos < size && unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) <= 9 { pos += 1 }
+    }
+    if pos < size {
+        let ch = unsafe { ptr_load[u8](addr, pos) }
+        if ch == 101 || ch == 69 {
+            integer = false
+            pos += 1
+            if pos < size {
+                let sign = unsafe { ptr_load[u8](addr, pos) }
+                if sign == 43 || sign == 45 { pos += 1 }
+            }
+            if @unlikely(pos >= size || unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) > 9) {
+                return JsonNumber { end: pos, integer: false, error: "expected exponent digit" }
+            }
+            pos += 1
+            while pos < size && unsafe { ptr_load[u8](addr, pos) }.wrapping_sub(48) <= 9 { pos += 1 }
         }
-        while is_digit(source.byte(pos)) { pos += 1 }
     }
     return JsonNumber { end: pos, integer: integer, error: "" }
 }
