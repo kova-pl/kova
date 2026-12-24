@@ -1064,7 +1064,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         uint32_t struct_tid = CBPIR_NONE;
         // Prefer in-place GEP+load when base is an addressable place so large structs
         // (e.g., 8 KiB entities behind $scoped_mut.*) are never loaded by value.
-        uint64_t base_align = 1u;
+        bool base_is_indirect = false;
         PirPlace base_pl{};
         if (eval_place(fctx, ins.op0, base_pl, err)) { if (is_block_terminated()) { record_ssa({nullptr, CBPIR_NONE, 0}); return true; }
             const auto* bt = types_.raw_type(base_pl.type_id);
@@ -1072,11 +1072,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 base_ptr = builder_.CreateAlignedLoad(types_.ptr_type(), base_pl.ptr,
                                                       llvm::Align(std::max<uint64_t>(1u, base_pl.align)));
                 struct_tid = bt->first;
-                base_align = 1u;
+                base_is_indirect = true;
             } else {
                 base_ptr = base_pl.ptr;
                 struct_tid = base_pl.type_id;
-                base_align = std::max<uint64_t>(1u, base_pl.align);
             }
         } else {
             err.clear(); if (!eval_val(fctx, ins.op0, base, err)) return false;
@@ -1086,6 +1085,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (is_ref) {
                 base_ptr = base.v;
                 struct_tid = bt->first;
+                base_is_indirect = true;
             } else {
                 struct_tid = base.type_id;
             }
@@ -1125,9 +1125,9 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             if (fld->custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
             idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
             auto* gep = builder_.CreateInBoundsGEP(struct_ty, base_ptr, idx);
-            const auto align = std::min(
-                field_access_align(mod_.getDataLayout(), gep, field_ty, fld->field_align),
-                llvm::Align(base_align));
+            const auto align = base_is_indirect
+                ? llvm::Align(1)
+                : field_access_align(mod_.getDataLayout(), gep, field_ty, fld->field_align);
             res = builder_.CreateAlignedLoad(field_ty, gep, align);
         } else {
             llvm::SmallVector<unsigned, 2> idx;

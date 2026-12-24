@@ -217,6 +217,69 @@ fn bad(h: Holder) -> i64 {
     })
 }
 """, "mutably borrow"),
+    # R3 Blocker 2: projected field loan-owner assignment + pattern-binding propagation
+    ("""
+struct Holder { buf: []mut Large, p1: i64, p2: i64 }
+fn read_and_grow(item: Large, mut v: Vec[Large]) -> i64 {
+    v.push(Large { a: 99, b: 0, c: 0 })
+    return item.a
+}
+fn bad(mut v1: Vec[Large], mut v2: Vec[Large]) -> i64 {
+    let mut h = Holder { buf: v2.as_mut_slice(), p1: 0, p2: 0 }
+    h.buf = v1.as_mut_slice()
+    return read_and_grow(h.buf[0], mut v1)
+}
+""", "mutably borrow"),
+    ("""
+fn read_and_grow(item: Large, mut v: Vec[Large]) -> i64 {
+    v.push(Large { a: 99, b: 0, c: 0 })
+    return item.a
+}
+fn bad(mut v: Vec[Large]) -> i64 {
+    let opt = Some(v.as_slice())
+    return match opt {
+        Some(sl) => read_and_grow(sl[0], mut v),
+        None => 0,
+    }
+}
+""", "mutably borrow"),
+    ("""
+fn read_and_grow(item: Large, mut v: Vec[Large]) -> i64 {
+    v.push(Large { a: 99, b: 0, c: 0 })
+    return item.a
+}
+fn bad(mut v: Vec[Large]) -> i64 {
+    if let Some(sl) = Some(v.as_slice()) {
+        return read_and_grow(sl[0], mut v)
+    }
+    return 0
+}
+""", "mutably borrow"),
+    ("""
+fn read_and_grow(item: Large, mut v: Vec[Large]) -> i64 {
+    v.push(Large { a: 99, b: 0, c: 0 })
+    return item.a
+}
+fn bad(mut v: Vec[Large]) -> i64 {
+    let opt = Some(v.as_slice())
+    while let Some(sl) = opt {
+        return read_and_grow(sl[0], mut v)
+    }
+    return 0
+}
+""", "mutably borrow"),
+    ("""
+fn read_and_grow(item: Large, mut v: Vec[Large]) -> i64 {
+    v.push(Large { a: 99, b: 0, c: 0 })
+    return item.a
+}
+fn bad(mut v: Vec[Large]) -> i64 {
+    for item in v.as_slice() {
+        return read_and_grow(item, mut v)
+    }
+    return 0
+}
+""", "mutably borrow"),
 ])
 def test_overlapping_place(kova, program, operation):
     errors = kova.diagnostics(kova.source("conflict.kova", TYPES + program))
@@ -367,6 +430,33 @@ fn bad(h: Holder) -> i64 {
     return apply_ro(h.buf[0], || { write_holder(h) })
 }
 """,
+    # R3 Blocker 2: if let / while let unwrap of closure local
+    """
+fn apply(item: Item, mut cb: mut fn()) -> i64 {
+    cb()
+    return item.n
+}
+fn bad(mut cols: Vec[Item]) -> i64 {
+    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    if let Some(mut cb) = opt {
+        return apply(cols[0], mut cb)
+    }
+    return 0
+}
+""",
+    """
+fn apply(item: Item, mut cb: mut fn()) -> i64 {
+    cb()
+    return item.n
+}
+fn bad(mut cols: Vec[Item]) -> i64 {
+    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    while let Some(mut cb) = opt {
+        return apply(cols[0], mut cb)
+    }
+    return 0
+}
+""",
 ])
 def test_closure_and_indirect_call_overlap(kova, program):
     errors = kova.diagnostics(kova.source("closure_conflict.kova", TYPES + program))
@@ -466,6 +556,7 @@ fn main() -> i64 {
 def test_readonly_closure_and_disjoint_siblings_allowed(kova):
     run_program(kova, """
 struct Split { a: i64, b: Item }
+struct Holder { buf: []mut Large, p1: i64, p2: i64 }
 fn inc(mut a: i64) -> i64 { a += 1; return a }
 fn use_pair(item: Item, n: i64) -> i64 { return item.n + n }
 fn apply(item: Item, cb: fn() -> i64) -> i64 { return item.n + cb() }
@@ -505,6 +596,12 @@ fn main() -> i64 {
     vec_large.push(Large { a: 10, b: 11, c: 12 })
     let vsl = vec_large.as_mut_slice()
     assert_eq(read_and_write(vsl[2], vsl[0..2]), 109)
+    let mut count: i64 = 10
+    let (mut tag, ro_sl) = (count, vec_large.as_slice())
+    assert_eq(read_with_len(ro_sl[0], inc(mut tag)), 110)
+    let mut h = Holder { buf: vec_large.as_mut_slice(), p1: 0, p2: 0 }
+    h.p1 = count
+    assert_eq(read_with_len(h.buf[0], inc(mut count)), 110)
     return 0
 }
 """)

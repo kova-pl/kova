@@ -640,22 +640,23 @@ fn push_unique_u32_b(out: DomainVec[u32], val: u32) -> void {
     out.push(val)
 }
 
-fn type_contains_mut_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+fn type_contains_borrow_inner(hir: TypedHir, tid: TypeId, mut_slice_only: bool, depth: i64) -> bool {
     if depth > 16 || tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_SLICE_MUT { return true }
+    if !mut_slice_only && (row.kind == HIR_TY_REF || row.kind == HIR_TY_SLICE) { return true }
     if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT ||
        row.kind == HIR_TY_MAYBE_UNINIT || row.kind == HIR_TY_REF {
-        return type_contains_mut_slice(hir, row.first, depth + 1)
+        return type_contains_borrow_inner(hir, row.first, mut_slice_only, depth + 1)
     }
     if row.kind == HIR_TY_RES {
-        return type_contains_mut_slice(hir, row.first, depth + 1) ||
-               type_contains_mut_slice(hir, row.second, depth + 1)
+        return type_contains_borrow_inner(hir, row.first, mut_slice_only, depth + 1) ||
+               type_contains_borrow_inner(hir, row.second, mut_slice_only, depth + 1)
     }
     if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION {
         let mut i: i64 = 0
         while i < hir_i64(row.extra_len) {
-            if type_contains_mut_slice(hir, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1) {
+            if type_contains_borrow_inner(hir, hir.pool.extra_at(row.extra_start + hir_u32(i)), mut_slice_only, depth + 1) {
                 return true
             }
             i += 1
@@ -677,7 +678,7 @@ fn type_contains_mut_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
         while fi < hir_i64(td.field_len) {
             let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
             let fty = if args.len() > 0 { hir_subst_type_list(hir, f.type_id, args) } else { f.type_id }
-            if type_contains_mut_slice(hir, fty, depth + 1) { return true }
+            if type_contains_borrow_inner(hir, fty, mut_slice_only, depth + 1) { return true }
             fi += 1
         }
         return false
@@ -700,7 +701,7 @@ fn type_contains_mut_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             while pi < hir_i64(vd.payload_len) {
                 let raw_pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
                 let pty = if args.len() > 0 { hir_subst_type_list(hir, raw_pty, args) } else { raw_pty }
-                if type_contains_mut_slice(hir, pty, depth + 1) { return true }
+                if type_contains_borrow_inner(hir, pty, mut_slice_only, depth + 1) { return true }
                 pi += 1
             }
             vi += 1
@@ -710,11 +711,12 @@ fn type_contains_mut_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     return false
 }
 
-fn type_is_borrow_or_mut_slice(hir: TypedHir, tid: TypeId) -> bool {
-    if tid == HIR_NONE || hir.pool.is_error_or_unknown(tid) { return false }
-    let kind = hir.pool.type_row(tid).kind
-    if kind == HIR_TY_REF || kind == HIR_TY_SLICE || kind == HIR_TY_SLICE_MUT { return true }
-    return type_contains_mut_slice(hir, tid, 0)
+fn type_contains_mut_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    return type_contains_borrow_inner(hir, tid, true, depth)
+}
+
+fn type_contains_borrow(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    return type_contains_borrow_inner(hir, tid, false, depth)
 }
 
 fn type_may_hold_callable(hir: TypedHir, tid: TypeId) -> bool {
@@ -878,7 +880,7 @@ fn collect_expr_borrow_owners(hir: TypedHir, expr_id: ExprId, out: DomainVec[u32
     if include_aggregates {
         if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
             if e.data2 != HIR_NONE && hir_i64(e.data2) < hir.exprs.len() &&
-               type_contains_mut_slice(hir, hir.exprs.index_get(hir_i64(e.data2)).type_id, 0) {
+               type_contains_borrow(hir, hir.exprs.index_get(hir_i64(e.data2)).type_id, 0) {
                 collect_expr_borrow_owners(hir, e.data2, out, true, follow_branches, depth + 1)
             }
             return
@@ -891,7 +893,7 @@ fn collect_expr_borrow_owners(hir: TypedHir, expr_id: ExprId, out: DomainVec[u32
             while i < len {
                 let sub = hir.extra_u32.index_get(start + i)
                 if sub != HIR_NONE && hir_i64(sub) < hir.exprs.len() &&
-                   type_contains_mut_slice(hir, hir.exprs.index_get(hir_i64(sub)).type_id, 0) {
+                   type_contains_borrow(hir, hir.exprs.index_get(hir_i64(sub)).type_id, 0) {
                     collect_expr_borrow_owners(hir, sub, out, true, follow_branches, depth + 1)
                 }
                 i += 1
@@ -902,7 +904,7 @@ fn collect_expr_borrow_owners(hir: TypedHir, expr_id: ExprId, out: DomainVec[u32
             if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
                 let tag_str = hir.pool.sym_text(e.data0)
                 if (e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")) &&
-                   type_contains_mut_slice(hir, hir.exprs.index_get(hir_i64(e.data1)).type_id, 0) {
+                   type_contains_borrow(hir, hir.exprs.index_get(hir_i64(e.data1)).type_id, 0) {
                     collect_expr_borrow_owners(hir, e.data1, out, true, follow_branches, depth + 1)
                 }
             }
@@ -1403,11 +1405,30 @@ fn scan_sibling_arg_block(hir: TypedHir, bs: BorrowState, call_span: AstSpan, bl
             let st = hir.stmts.index_get(hir_i64(sid))
             if st.kind == HIR_STMT_LET {
                 scan_sibling_arg_expr(hir, bs, call_span, st.data1, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                if st.data2 != HIR_NONE {
+                    bs_record_local_closures_from_expr(hir, bs, st.data2, st.data1)
+                    bs_record_local_loans_from_expr(hir, bs, st.data2, st.data1)
+                } else if st.data0 != HIR_NONE {
+                    bs_record_pat_bindings_from_expr(hir, bs, st.data0, st.data1, 0)
+                }
                 if st.data3 != HIR_NONE {
                     scan_sibling_arg_block(hir, bs, call_span, st.data3, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
                 }
             } else if st.kind == HIR_STMT_ASSIGN {
                 check_place_conflict_with_shared(hir, bs, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps)
+                let lhs_root = peel_place_root_local(hir, st.data1)
+                if lhs_root != HIR_NONE && st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
+                   st.data2 != HIR_NONE && hir_i64(st.data2) < hir.exprs.len() {
+                    let lhs_r = hir.exprs.index_get(hir_i64(st.data1))
+                    let rhs_r = hir.exprs.index_get(hir_i64(st.data2))
+                    bs_record_local_closures_from_expr(hir, bs, lhs_root, st.data2)
+                    if lhs_r.kind == HIR_EXPR_LOCAL ||
+                       type_contains_borrow(hir, lhs_r.type_id, 0) ||
+                       type_contains_borrow(hir, rhs_r.type_id, 0) ||
+                       (rhs_r.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
+                        bs_record_local_loans_from_expr(hir, bs, lhs_root, st.data2)
+                    }
+                }
                 scan_sibling_arg_expr(hir, bs, call_span, st.data1, false, true, skip_arg_idx, shared, shared_args, steps, depth + 1)
                 scan_sibling_arg_expr(hir, bs, call_span, st.data2, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
             } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
@@ -1416,11 +1437,17 @@ fn scan_sibling_arg_block(hir: TypedHir, bs: BorrowState, call_span: AstSpan, bl
                 scan_sibling_arg_expr(hir, bs, call_span, st.data0, true, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
             } else if st.kind == HIR_STMT_WHILE {
                 scan_sibling_arg_expr(hir, bs, call_span, st.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                if st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len() {
+                    bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)
+                }
                 scan_sibling_arg_block(hir, bs, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
             } else if st.kind == HIR_STMT_FOR {
                 scan_sibling_arg_expr(hir, bs, call_span, st.data0, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
                 if st.data2 != HIR_NONE {
                     scan_sibling_arg_expr(hir, bs, call_span, st.data2, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+                } else if st.data3 != HIR_NONE {
+                    bs_record_local_closures_from_expr(hir, bs, st.data3, st.data0)
+                    bs_record_local_loans_from_expr(hir, bs, st.data3, st.data0)
                 }
                 scan_sibling_arg_block(hir, bs, call_span, st.data1, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
             }
@@ -1565,6 +1592,9 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
         let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len()
         let cond_consume = is_let_form && pat_has_explicit_move_unique_bind(hir, e.data3)
         scan_sibling_arg_expr(hir, bs, call_span, e.data0, cond_consume, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
+        if is_let_form {
+            bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
+        }
         scan_sibling_arg_block(hir, bs, call_span, e.data1, consume_value, skip_arg_idx, shared, shared_args, steps, depth + 1)
         if e.data2 != HIR_NONE {
             scan_sibling_arg_expr(hir, bs, call_span, e.data2, consume_value, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
@@ -1583,6 +1613,7 @@ fn scan_sibling_arg_expr(hir: TypedHir, bs: BorrowState, call_span: AstSpan, exp
             if pat_has_explicit_move_unique_bind(hir, pat_id) {
                 check_place_conflict_with_shared(hir, bs, call_span, e.data0, true, skip_arg_idx, shared, shared_args, steps)
             }
+            bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
             if guard_e != HIR_NONE {
                 scan_sibling_arg_expr(hir, bs, call_span, guard_e, false, false, skip_arg_idx, shared, shared_args, steps, depth + 1)
             }
@@ -2503,6 +2534,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
             }
             mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee)
+            bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
         }
         bs = borrow_check_block(hir, bs, e.data1)
         let then_div = bs.diverged
@@ -2572,6 +2604,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
                         "cannot move payload out of borrowed match scrutinee")
                 }
+                bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
                 if guard_e != HIR_NONE {
                     // A failed guard must leave the payload available for later arms.
                     mark_match_pat_bindings(hir, bs, pat_id, true)
@@ -2721,11 +2754,11 @@ fn bs_record_local_loans_from_expr(hir: TypedHir, bs: BorrowState, lid: LocalId,
     }
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let init_row = hir.exprs.index_get(hir_i64(expr_id))
-    let tracks_mut_slice = type_contains_mut_slice(hir, loc.type_id, 0)
-    if type_is_borrow_or_mut_slice(hir, loc.type_id) || (init_row.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
+    let tracks_borrow = type_contains_borrow(hir, loc.type_id, 0) || type_contains_borrow(hir, init_row.type_id, 0)
+    if tracks_borrow || (init_row.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
         let owners = DomainVec[u32].with_capacity(2)
         defer owners.destroy()
-        collect_expr_borrow_owners(hir, expr_id, owners, tracks_mut_slice, true, 0)
+        collect_expr_borrow_owners(hir, expr_id, owners, tracks_borrow, true, 0)
         let mut oi: i64 = 0
         while oi < owners.len() {
             let ow = owners.index_get(oi)
@@ -2744,7 +2777,10 @@ fn bs_record_pat_bindings_from_expr(hir: TypedHir, bs: BorrowState, pat_id: PatI
         if type_may_hold_callable(hir, p.type_id) {
             bs_record_local_closures_from_expr(hir, bs, p.local_id, expr_id)
         }
-        bs_record_local_loans_from_expr(hir, bs, p.local_id, expr_id)
+        if p.type_id == HIR_NONE || hir.pool.is_error_or_unknown(p.type_id) ||
+           type_contains_borrow(hir, p.type_id, 0) || call_place_is_borrowed(hir, p.type_id, bs.target) {
+            bs_record_local_loans_from_expr(hir, bs, p.local_id, expr_id)
+        }
         return
     }
     if p.kind == HIR_PAT_VARIANT {
@@ -2911,6 +2947,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             let lhs_root = peel_place_root_local(hir, lhs_e)
             if lhs_root != HIR_NONE {
                 bs_record_local_closures_from_expr(hir, bs, lhs_root, rhs_e)
+                if lhs.kind == HIR_EXPR_LOCAL ||
+                   type_contains_borrow(hir, lhs.type_id, 0) ||
+                   type_contains_borrow(hir, rhs.type_id, 0) ||
+                   (rhs.flags & HIR_EFLAG_BORROW_LOAN) != 0 {
+                    bs_record_local_loans_from_expr(hir, bs, lhs_root, rhs_e)
+                }
             }
             if lhs.kind == HIR_EXPR_LOCAL {
                 let lid = lhs.data0
@@ -2928,7 +2970,6 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         issued: def_blk,
                     })
                 }
-                bs_record_local_loans_from_expr(hir, bs, lid, rhs_e)
                 // Plain `=` reinitializes a moved `mut` local!
                 if hir_i64(st.data0) == TOK_EQ {
                     bs.set_own(lid, OWN_ALIVE)
@@ -3043,6 +3084,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         reads: false,
                         invalidates: false,
                     })
+                    if st.data2 == HIR_NONE {
+                        bs_record_local_closures_from_expr(hir, bs, st.data3, st.data0)
+                        bs_record_local_loans_from_expr(hir, bs, st.data3, st.data0)
+                    }
                 }
             } else if is_while && st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len() {
                 let wp_lid = hir.pats.index_get(hir_i64(st.data2)).local_id
@@ -3060,6 +3105,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                         })
                     }
                 }
+                bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)
             }
 
             bs.loop_stack.push(LoopContext {
