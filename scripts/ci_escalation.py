@@ -18,7 +18,14 @@ PLATFORM_WIRING_FILES = frozenset({
 })
 MACOS_EXTENSIONS = (".m", ".mm")
 WINDOWS_EXTENSIONS = (".ps1", ".bat", ".cmd", ".def", ".rc")
+NATIVE_SOURCE_SUFFIXES = (
+    ".c", ".cc", ".cpp", ".cxx",
+    ".h", ".hh", ".hpp", ".hxx", ".inc",
+    ".m", ".mm",
+    ".s", ".asm",
+)
 MACOS_MARKERS = ("macos", "darwin", "metal", "apple", "macho", "cocoa")
+MERGE_GROUP_MACOS_ONLY_MARKERS = ("arm64", "aarch64", "dylib", "codesign")
 WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
 HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "compiler/target_abi.kova",
@@ -49,6 +56,23 @@ LIGHTWEIGHT_FILES = frozenset({
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
     "tests/tooling/test_std_core_boundaries.py", "tests/tooling/test_stage1_boundaries.py",
 })
+MERGE_GROUP_MACOS_SKIP_ROOT_FILES = frozenset({
+    "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "TRADEMARK.md",
+})
+MERGE_GROUP_MACOS_SKIP_DIRS = (
+    "docs/", "tests/", "benchmarks/", "examples/", "editors/",
+)
+MACOS_GATED_BENCHMARK_FILES = frozenset({
+    "benchmarks/benchmark_discipline.py",
+    "benchmarks/test_benchmark_discipline.py",
+})
+MACOS_GATED_BENCHMARK_DIRS = (
+    "benchmarks/b7_json_string_cow/",
+    "benchmarks/b8_c10k_io/",
+    "benchmarks/b11_wasm_runtime/",
+    "benchmarks/b12_err_obs_overhead/",
+)
+PURE_KOVA_STD_SUFFIXES = (".kova", ".md")
 
 
 class MissingBase(ValueError):
@@ -92,7 +116,42 @@ def platform_paths(paths):
     return macos, windows
 
 
+def is_merge_group_macos_skippable(path):
+    if not path or "\\" in path or "\n" in path or "\r" in path or ".." in path.split("/"):
+        return False
+    lowered = path.lower()
+    _, _, name = lowered.rpartition("/")
+    if path in HIGH_RISK_FILES or path.startswith(HIGH_RISK_DIRECTORIES):
+        return False
+    macos, _ = platform_paths([path])
+    if macos or any(marker in lowered for marker in MERGE_GROUP_MACOS_ONLY_MARKERS):
+        return False
+    if path in MACOS_GATED_BENCHMARK_FILES or path.startswith(MACOS_GATED_BENCHMARK_DIRS):
+        return False
+    if lowered.endswith(NATIVE_SOURCE_SUFFIXES):
+        return False
+    if name.startswith("cmakelists") or lowered.endswith(".cmake") or name == "cmakepresets.json":
+        return False
+    if path in MERGE_GROUP_MACOS_SKIP_ROOT_FILES or (path.startswith("LICENSE") and "/" not in path):
+        return True
+    if path.startswith(MERGE_GROUP_MACOS_SKIP_DIRS):
+        return True
+    if path.startswith("std/") and lowered.endswith(PURE_KOVA_STD_SUFFIXES):
+        return True
+    return False
+
+
+def merge_group_skips_macos(paths, diff_available):
+    return (
+        diff_available
+        and bool(paths)
+        and all(is_merge_group_macos_skippable(path) for path in paths)
+    )
+
+
 def select_lane(event_name, paths, matched, diff_available):
+    if event_name == "merge_group":
+        return "targeted" if merge_group_skips_macos(paths, diff_available) else "full"
     if event_name != "pull_request":
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
@@ -187,11 +246,15 @@ def main(argv=None):
     decision = {"cold_seed": cold_seed, "matched_paths": matched}
     if args.event_name is not None:
         lane = select_lane(args.event_name, paths, matched, reason is None)
-        macos, windows = platform_paths(paths)
-        if args.event_name != "pull_request":
+        if args.event_name == "merge_group":
+            macos = lane == "full"
+            windows = True
+        elif args.event_name != "pull_request":
             macos = windows = True
-        if lane == "lightweight":
+        elif lane == "lightweight":
             macos = windows = False
+        else:
+            macos, windows = platform_paths(paths)
         decision.update(
             lane=lane,
             run_linux=lane != "lightweight",
