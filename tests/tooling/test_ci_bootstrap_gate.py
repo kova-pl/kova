@@ -4,6 +4,7 @@ import ast
 import json
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -74,6 +75,91 @@ class BootstrapGateTests(unittest.TestCase):
             result = json.loads(subprocess.check_output(
                 ["ctest", "--test-dir", str(root), "-LE", "release_bootstrap", "--show-only=json-v1"], text=True))
             self.assertEqual([t["name"] for t in result["tests"]], ["fast"])
+
+
+class VerifyBootstrapScriptParityTests(unittest.TestCase):
+    def test_verify_bootstrap_ps1_matches_sh_cgu_member_check(self):
+        sh_text = (ROOT / "scripts/verify_bootstrap.sh").read_text(encoding="utf-8")
+        ps1_text = (ROOT / "scripts/verify_bootstrap.ps1").read_text(encoding="utf-8")
+
+        self.assertIn("if members != max(1, total):", sh_text)
+        self.assertIn("if ($members -ne [Math]::Max(1, $total)) {", ps1_text)
+        self.assertNotIn("-gt 64", ps1_text)
+        self.assertNotIn("-ne [int]$cguCount", ps1_text)
+
+    def test_verify_bootstrap_ps1_parses_and_validates_multipackage_cgus(self):
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh not installed")
+        script = ROOT / "scripts/verify_bootstrap.ps1"
+        harness = r"""
+$ErrorActionPreference = 'Stop'
+$scriptPath = $args[0]
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
+if ($errors.Count -gt 0) {
+    throw "Parse errors in $scriptPath`: $($errors | Out-String)"
+}
+$fnAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Build-Stage' }, $true)
+if (-not $fnAst) {
+    throw 'Build-Stage function not found'
+}
+Invoke-Expression $fnAst.Extent.Text
+
+$compilerSource = 'compiler/kova_s1.kova'
+$linkOutput = 'kova.exe'
+$linkArchive = 'stage3.lib'
+$optFlag = '--release'
+$archiver = 'fake-lib'
+$archiveListArgs = @('/nologo', '/list', $linkArchive)
+$cguCount = '4'
+
+function Invoke-CheckedNative {
+    param([string] $Executable, [string[]] $ArgumentList)
+    if ($Executable -eq $archiver) {
+        return $script:mockMembers
+    }
+    return @($script:mockReport)
+}
+
+# Multi-package build: cgu_total > requested cguCount and > 64 must pass.
+$script:mockReport = '{"cgu_total":72,"cgu_hits":0}'
+$script:mockMembers = 1..72 | ForEach-Object { "cgu_$_.obj" }
+Build-Stage 'fake-kova' 'stage2.cbpir'
+
+# Single-object build: cgu_total=0 expects 1 member.
+$script:mockReport = '{"cgu_total":0,"cgu_hits":0}'
+$script:mockMembers = @('single.obj')
+Build-Stage 'fake-kova' 'stage2.cbpir'
+
+# Mismatch between members and max(1, cgu_total) must throw.
+$script:mockReport = '{"cgu_total":20,"cgu_hits":0}'
+$script:mockMembers = 1..19 | ForEach-Object { "cgu_$_.obj" }
+$threw = $false
+try {
+    Build-Stage 'fake-kova' 'stage2.cbpir'
+} catch {
+    if ($_.Exception.Message -ne 'Requested 4 CGUs, emitted 19 archive members (cgu_total=20).') {
+        throw "Unexpected error message: $($_.Exception.Message)"
+    }
+    $threw = $true
+}
+if (-not $threw) {
+    throw 'Expected Build-Stage to throw on archive member mismatch'
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness_path = Path(tmp) / "test_build_stage.ps1"
+            harness_path.write_text(harness, encoding="utf-8")
+            result = subprocess.run(
+                [pwsh, "-NoProfile", "-File", str(harness_path), str(script)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
 
 
 if __name__ == "__main__":
