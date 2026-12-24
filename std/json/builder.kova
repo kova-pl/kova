@@ -145,21 +145,44 @@ extern "C" fn keel_buf_push_text_slice(h: i64, text: String, start: i64, end: i6
 @no_suspend
 extern "C" fn keel_json_push_integer(h: i64, bits: u64, negative: bool) -> void
 
-fn json_push_f64(buffer: i64, value: f64) -> void {
-    let finite = value - value
-    json_builder_require(finite == 0.0, "JSON cannot encode a non-finite number")
+const JSON_DIGIT_PAIRS: [200]u8 = [
+    48,48, 48,49, 48,50, 48,51, 48,52, 48,53, 48,54, 48,55, 48,56, 48,57,
+    49,48, 49,49, 49,50, 49,51, 49,52, 49,53, 49,54, 49,55, 49,56, 49,57,
+    50,48, 50,49, 50,50, 50,51, 50,52, 50,53, 50,54, 50,55, 50,56, 50,57,
+    51,48, 51,49, 51,50, 51,51, 51,52, 51,53, 51,54, 51,55, 51,56, 51,57,
+    52,48, 52,49, 52,50, 52,51, 52,52, 52,53, 52,54, 52,55, 52,56, 52,57,
+    53,48, 53,49, 53,50, 53,51, 53,52, 53,53, 53,54, 53,55, 53,56, 53,57,
+    54,48, 54,49, 54,50, 54,51, 54,52, 54,53, 54,54, 54,55, 54,56, 54,57,
+    55,48, 55,49, 55,50, 55,51, 55,52, 55,53, 55,54, 55,55, 55,56, 55,57,
+    56,48, 56,49, 56,50, 56,51, 56,52, 56,53, 56,54, 56,55, 56,56, 56,57,
+    57,48, 57,49, 57,50, 57,51, 57,52, 57,53, 57,54, 57,55, 57,56, 57,57,
+]
+
+@cold
+fn json_push_f64_fallback(buffer: i64, value: f64) -> void {
     let decimal = json_decimal_point()
     let decimal_size = unsafe { keel_str_byte_len(decimal) }
-    let scratch = unsafe { keel_buf_new() }
-    json_builder_require(scratch != 0 && decimal_size > 0, "cannot allocate JSON number scratch space")
-    defer { unsafe { keel_buf_free(scratch) } }
-    // 17 significant digits are sufficient to round-trip binary64. Reserve
-    // a writable C buffer for gcvt, including the locale's decimal separator.
-    unsafe {
-        keel_buf_push_str(scratch, decimal)
-        keel_buf_push_str(scratch, "                                ")
+    json_builder_require(decimal_size > 0, "cannot read JSON decimal point")
+    // Use a stack scratch buffer when the locale decimal separator fits,
+    // avoiding a heap allocation on every formatted float.
+    let mut stack_buf: [64]u8 = [0; 64]
+    let mut heap_scratch: i64 = 0
+    let address = if decimal_size <= 16 {
+        unsafe { builtin.lossy_to[i64](builtin.addr(stack_buf[0..64].as_mut_ptr())) }
+    } else {
+        heap_scratch = unsafe { keel_buf_new() }
+        json_builder_require(heap_scratch != 0, "cannot allocate JSON number scratch space")
+        unsafe {
+            keel_buf_push_str(heap_scratch, decimal)
+            keel_buf_push_str(heap_scratch, "                                ")
+            keel_buf_data_address(heap_scratch)
+        }
     }
-    let address = unsafe { keel_buf_data_address(scratch) }
+    defer {
+        if heap_scratch != 0 {
+            unsafe { keel_buf_free(heap_scratch) }
+        }
+    }
     let input = JsonInput.open(unsafe { keel_json_format_f64(value, address) })
     let mut pos = 0
     while pos < input.size {
@@ -172,6 +195,77 @@ fn json_push_f64(buffer: i64, value: f64) -> void {
             if is_digit(input.byte(pos)) { unsafe { keel_buf_push_byte(buffer, 46) } }
         }
     }
+}
+
+fn json_push_f64(buffer: i64, value: f64) -> void {
+    let finite = value - value
+    json_builder_require(finite == 0.0, "JSON cannot encode a non-finite number")
+    if value == 0.0 {
+        let bits = builtin.bitcast[u64](value)
+        if (bits >> 63) != 0 {
+            unsafe { keel_buf_push_byte(buffer, 45) }
+        }
+        unsafe { keel_buf_push_byte(buffer, 48) }
+        return
+    }
+    let negative = value < 0.0
+    let abs_v = if negative { -value } else { value }
+    // Fast pure-Kova decimal path for moderate finite values [1e-4, 1e9)
+    // verified against exact binary64 round-trip; falls back to gcvt otherwise.
+    if @likely(abs_v >= 0.0001 && abs_v < 1000000000.0) {
+        let int_part: u64 = builtin.lossy_to[u64](abs_v)
+        let frac = abs_v - builtin.lossy_to[f64](int_part)
+        if frac == 0.0 {
+            unsafe {
+                if negative { keel_buf_push_byte(buffer, 45) }
+                keel_json_push_integer(buffer, int_part, false)
+            }
+            return
+        }
+        let scaled_f = frac * 1e13 + 0.5
+        let mut frac_u: u64 = builtin.lossy_to[u64](scaled_f)
+        let mut ip = int_part
+        if frac_u >= 10000000000000 {
+            frac_u -= 10000000000000
+            ip += 1
+        }
+        let total = ip.wrapping_mul(10000000000000).wrapping_add(frac_u)
+        if @likely(total <= 9007199254740992) {
+            let recon = builtin.lossy_to[f64](total) / 1e13
+            if @likely(recon == abs_v) {
+                unsafe {
+                    if negative { keel_buf_push_byte(buffer, 45) }
+                    keel_json_push_integer(buffer, ip, false)
+                    keel_buf_push_byte(buffer, 46)
+                }
+                let mut fbuf: [14]u8 = [48; 14]
+                let mut rem = frac_u
+                let mut idx: i64 = 13
+                while idx >= 2 {
+                    let q = rem / 100
+                    let r = builtin.lossy_to[i64]((rem - q * 100) * 2)
+                    idx -= 2
+                    fbuf[idx] = JSON_DIGIT_PAIRS[r]
+                    fbuf[idx + 1] = JSON_DIGIT_PAIRS[r + 1]
+                    rem = q
+                }
+                if idx == 1 {
+                    fbuf[0] = builtin.truncate[u8](48 + rem)
+                }
+                let mut flen: i64 = 13
+                while flen > 1 && fbuf[flen - 1] == 48 {
+                    flen -= 1
+                }
+                let mut k: i64 = 0
+                while k < flen {
+                    unsafe { keel_buf_push_byte(buffer, builtin.to[i64](fbuf[k])) }
+                    k += 1
+                }
+                return
+            }
+        }
+    }
+    json_push_f64_fallback(buffer, value)
 }
 
 // A create() builder owns a buffer and takes exactly one root value. It drops
