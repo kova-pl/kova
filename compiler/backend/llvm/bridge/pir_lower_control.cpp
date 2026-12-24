@@ -1040,8 +1040,8 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         PirVal val{};
         if (!eval_val(fctx, targs[0].payload, val, err)) return false;
         if (is_block_terminated()) { out = {}; return true; }
-        const bool is_opt = (ins.opcode == CBPIR_OP_ORELSE);
         const auto* vt = types_.raw_type(val.type_id);
+        const bool is_opt = (ins.opcode == CBPIR_OP_ORELSE) || (vt && vt->kind == CBPIR_TY_OPT);
         uint32_t ok_tid = vt ? vt->first : ins.type_id;
         uint32_t err_tid = (vt && !is_opt) ? vt->second : CBPIR_NONE;
 
@@ -1088,10 +1088,16 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
                 PirVal hook{};
                 if (!eval_val(fctx, targs[1].payload, hook, err)) return false;
             }
-            PirVal err_val{builder_.CreateExtractValue(val.v, {2u}), err_tid, 0};
             PirVal wrapped{};
-            if (!emit_wrap(fctx, CBPIR_WRAP_ERR, view_.funcs[fctx.fn_id].ret_type, err_val, wrapped, err)) {
-                return false;
+            if (is_opt) {
+                if (!emit_wrap(fctx, CBPIR_WRAP_NONE, view_.funcs[fctx.fn_id].ret_type, PirVal{}, wrapped, err)) {
+                    return false;
+                }
+            } else {
+                PirVal err_val{builder_.CreateExtractValue(val.v, {2u}), err_tid, 0};
+                if (!emit_wrap(fctx, CBPIR_WRAP_ERR, view_.funcs[fctx.fn_id].ret_type, err_val, wrapped, err)) {
+                    return false;
+                }
             }
             if (!emit_return(fctx, wrapped, true, err)) return false;
         } else {

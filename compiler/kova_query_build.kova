@@ -27,6 +27,7 @@ import driver_cli
 import driver_stdio
 import driver_sysroot
 import host_platform
+import kova_emit_analysis
 import kova_hir_borrow
 import kova_hir_model
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
@@ -941,7 +942,30 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
                 ri += 1
             }
-            if !resolved {
+            if !resolved && starts_with(imp, "x.") && !str_eq(cur_dir, "") {
+                let rel_x = scan_dots_to_slashes(imp)
+                let x_file = scan_path_join(cur_dir, rel_x + ".kova")
+                if scan_file_exists(x_file) {
+                    resolved_files.push(scan_normalize_path(x_file))
+                } else {
+                    let x_dir = scan_path_join(cur_dir, rel_x)
+                    if scan_dir_exists(x_dir) {
+                        let x_names = DomainVec[String].new()
+                        defer x_names.destroy()
+                        if scan_list_dir_names(x_dir, x_names) {
+                            let mut xni: i64 = 0
+                            while xni < x_names.len() {
+                                let xn = x_names.index_get(xni)
+                                xni += 1
+                                if ends_with(xn, ".kova") && (include_tests || !ends_with(xn, "_test.kova")) {
+                                    resolved_files.push(scan_normalize_path(scan_path_join(x_dir, xn)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !resolved && resolved_files.len() == 0 {
                 let header = scan_path_join(cur_dir, imp + ".bmeta")
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
@@ -2895,7 +2919,12 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
             if !first { buf_push_str(out, ",") }
             first = false
             let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+            let dfid = builtin.to[i64](d.span.file_id)
+            let dfile = if dfid >= 0 && dfid < db.files.len() {
+                db.files.index_get(dfid).path
+            } else { input }
             buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
+                ",\"file\":" + bmeta_quote(dfile) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
                 ",\"message\":" + bmeta_quote(d.msg) + "}")
         }
@@ -3173,11 +3202,29 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     roots.destroy()
     lock_check catch error { return qbuild_err(error) }
     let prove_stats = driver_has_option(plan, "--prove-stats")
+    let emit_analysis_raw = driver_option(plan, "--emit-analysis") ?? { "" }
+    let emit_analysis_path = if emit_analysis_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_analysis_raw) {
+        scan_path_join(plan.session.cwd, emit_analysis_raw)
+    } else { emit_analysis_raw }
+    let analysis_filter = driver_option(plan, "--analysis-filter") ?? { "" }
     let emit_cbpir_raw = driver_option(plan, "--emit-cbpir") ?? { "" }
     let emit_cbpir_path = if emit_cbpir_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_cbpir_raw) {
         scan_path_join(plan.session.cwd, emit_cbpir_raw)
     } else { emit_cbpir_raw }
-    let target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
+    let raw_target_triple = driver_option(plan, "--target") ?? { plan.session.target_triple }
+    let mut resolved_analysis_triple = raw_target_triple
+    let mut resolved_ptr_bytes: i64 = if starts_with(raw_target_triple, "wasm32") { 4 } else { 8 }
+    if emit_analysis_path != "" {
+        let (norm_triple, ptr_b) = analysis_resolve_target(raw_target_triple) catch terr {
+            let _ = stage1_stderr("kova: error: " + terr + "\n")
+            return DRIVER_USAGE
+        }
+        resolved_analysis_triple = norm_triple
+        resolved_ptr_bytes = ptr_b
+    }
+    let target_triple = if raw_target_triple == "" || raw_target_triple == "native" {
+        ""
+    } else if emit_analysis_path != "" { resolved_analysis_triple } else { raw_target_triple }
     let resolved_cpu = session_resolve_cpu(plan, project_root, target_triple) catch err { return qbuild_err(err) }
     let mut backend_env = plan.session.opts
     backend_env.cpu = resolved_cpu
@@ -3304,6 +3351,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
     let cache_single_output = link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
+       str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
@@ -3343,7 +3391,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
 
-    let db = QueryDb.new(); defer db.destroy()
+    let mut qdb_cfg = QueryDbConfig.default_config()
+    qdb_cfg.target = HirTargetLayout {
+        triple: resolved_analysis_triple,
+        ptr_size: qdb_u32(resolved_ptr_bytes),
+        ptr_align: qdb_u32(resolved_ptr_bytes),
+        max_copy_bytes: 64,
+    }
+    if !str_eq(emit_analysis_path, "") {
+        qdb_cfg.max_ast_entries = 0
+        qdb_cfg.max_hir_entries = 0
+        qdb_cfg.max_memory_bytes = 0
+    }
+    let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
 
@@ -3371,7 +3431,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let qdb_cache_dir = if cas_root != "" { host_path_join(cas_root, qdb_namespace) } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
-    if !str_eq(qdb_cache_dir, "") {
+    if !str_eq(qdb_cache_dir, "") && str_eq(emit_analysis_path, "") {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
 
@@ -3446,7 +3506,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
-    exec_opts.cache_dir = if inspect || metadata || ends_with(input, ".bmeta") { "" } else { qdb_cache_dir }
+    exec_opts.cache_dir = if !str_eq(emit_analysis_path, "") || inspect || metadata || ends_with(input, ".bmeta") { "" } else { qdb_cache_dir }
     // Any artifact-producing build needs verified BPIR blobs. Eagerly hydrate
     // and validate cache hits on DAG workers so corrupt .bpir files fall back
     // to cold recompilation instead of failing late during object collection,
@@ -3612,6 +3672,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 package_index += 1
             }
         }
+    }
+    if !str_eq(emit_analysis_path, "") {
+        kova_emit_analysis_json(
+            db,
+            graph.entry_file,
+            graph.project_root,
+            graph.user_pkg_ids,
+            resolved_analysis_triple,
+            resolved_ptr_bytes,
+            emit_analysis_path,
+            analysis_filter,
+        ) catch aerr { return qbuild_err(aerr) }
     }
     if (plan.command == "check" && !check_bundle) || llvm_only {
         if inspect || metadata {

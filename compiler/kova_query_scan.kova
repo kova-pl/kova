@@ -1606,6 +1606,52 @@ pub fn scan_resolve_same_package_import(imp: String, cur_dir: String, pkg_name: 
     return false
 }
 
+fn scan_collect_top_level_types(path: String, out: DomainVec[String]) -> void {
+    let source = unsafe { keel_read_file(path) }
+    let n = str_len(source)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(source, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(source, n, i) }
+        if ch == 34 || ch == 39 { i = scan_skip_quoted(source, n, i, ch); continue }
+        if ch == 123 { depth += 1; i += 1; continue }
+        if ch == 125 { if depth > 0 { depth -= 1 }; i += 1; continue }
+        if depth > 0 { i += 1; continue }
+        if scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(source, n, i) }) { i += 1 }
+            let kw = str_slice(source, start, i)
+            if str_eq(kw, "struct") || str_eq(kw, "enum") {
+                let ns = scan_skip_ws_and_comments(source, n, i)
+                if ns < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(source, n, ns) }) {
+                    let mut ne = ns + 1
+                    while ne < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(source, n, ne) }) { ne += 1 }
+                    let tname = str_slice(source, ns, ne)
+                    if !vec_contains_str(out, tname) { out.push(tname) }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+}
+
+fn scan_has_conflicting_type(primary_types: DomainVec[String], spath: String) -> bool {
+    if primary_types.len() == 0 { return false }
+    let stypes = DomainVec[String].with_capacity(4)
+    defer stypes.destroy()
+    scan_collect_top_level_types(spath, stypes)
+    let mut i: i64 = 0
+    while i < stypes.len() {
+        if vec_contains_str(primary_types, stypes.index_get(i)) { return true }
+        i += 1
+    }
+    return false
+}
+
 pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_tests: bool,
                                  out_files: DomainVec[String]) -> void {
     if str_eq(pkg_name, "") { return }
@@ -1614,6 +1660,9 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
     let names = DomainVec[String].with_capacity(8)
     defer names.destroy()
     if !scan_list_dir_names(dir, names) { return }
+    let primary_types = DomainVec[String].with_capacity(4)
+    defer primary_types.destroy()
+    let mut primary_scanned = false
     let mut i: i64 = 0
     while i < names.len() {
         let nm = names.index_get(i)
@@ -1625,6 +1674,11 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
         if !scan_file_exists(spath) { continue }
         if scan_file_defines_top_level_main(spath) { continue }
         if scan_implicit_package_file(dir, pkg_name, spath) {
+            if !primary_scanned {
+                scan_collect_top_level_types(file_path, primary_types)
+                primary_scanned = true
+            }
+            if scan_has_conflicting_type(primary_types, spath) { continue }
             out_files.push(spath)
         }
     }

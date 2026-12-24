@@ -134,6 +134,20 @@ pub const HIR_TSEMA_SYNC_LOCK_GUARD: u32 = 64
 pub const HIR_TSEMA_USES_TPARAM: u32 = 128
 pub const HIR_TSEMA_ANNOTATION: u32 = 256
 
+// Custom `@annotation(targets: [...])` target bitmask packed into `sema_flags` (bits 16..26)
+pub const HIR_ANN_TGT_FN: u32 = 65536
+pub const HIR_ANN_TGT_STRUCT: u32 = 131072
+pub const HIR_ANN_TGT_ENUM: u32 = 262144
+pub const HIR_ANN_TGT_FIELD: u32 = 524288
+pub const HIR_ANN_TGT_VARIANT: u32 = 1048576
+pub const HIR_ANN_TGT_TRAIT: u32 = 2097152
+pub const HIR_ANN_TGT_IMPL: u32 = 4194304
+pub const HIR_ANN_TGT_STMT: u32 = 8388608
+pub const HIR_ANN_TGT_PACKAGE: u32 = 16777216
+pub const HIR_ANN_TGT_CONST: u32 = 33554432
+pub const HIR_ANN_TGT_TYPE: u32 = 67108864
+pub const HIR_ANN_TGT_MASK: u32 = 134152192
+
 // Function / Closure kind flags packed in `HirTypeRow.tag_bits`
 pub const HIR_FN_KIND_FN: u16 = 0
 pub const HIR_FN_KIND_MUT_FN: u16 = 1
@@ -141,6 +155,8 @@ pub const HIR_FN_KIND_ONCE_FN: u16 = 2
 pub const HIR_FN_KIND_EXTERN: u16 = 4
 pub const HIR_FN_KIND_NO_SUSPEND: u16 = 8
 pub const HIR_FN_KIND_EXTERN_C: u16 = 16
+pub const HIR_FN_KIND_PURE: u16 = 32
+pub const HIR_FN_KIND_NO_ALLOC: u16 = 64
 
 // Reference modifier flags packed in `HirTypeRow.tag_bits` for `HIR_TY_REF`
 pub const HIR_REF_SHARED: u16 = 0
@@ -1228,6 +1244,8 @@ impl HirInternPool {
             let act_mut = (ar.tag_bits & HIR_FN_KIND_MUT_FN) != 0
             if act_once && !exp_once { return false }
             if act_mut && !exp_mut && !exp_once { return false }
+            if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return false }
             return true
         }
         // `fn` and `fn` with compatible params/ret
@@ -1247,6 +1265,8 @@ impl HirInternPool {
             let act_mut = (ar.tag_bits & HIR_FN_KIND_MUT_FN) != 0
             if act_once && !exp_once { return false }
             if act_mut && !exp_mut && !exp_once { return false }
+            if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return false }
+            if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return false }
             return true
         }
         // Field[Root, Leaf] structural match (invariant in both Root and Leaf)
@@ -1336,6 +1356,95 @@ impl HirInternPool {
         return false
     }
 
+    pub fn is_callable_effect_mismatch(self, expected: TypeId, actual: TypeId) -> bool {
+        if expected == actual { return false }
+        if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return false }
+        let er = self.type_row(expected)
+        let ar = self.type_row(actual)
+        if er.kind == HIR_TY_PARAM || ar.kind == HIR_TY_PARAM { return false }
+        if er.kind == HIR_TY_FNPTR && (ar.kind == HIR_TY_FNPTR || ar.kind == HIR_TY_CLOSURE) {
+            if er.extra_len != ar.extra_len { return false }
+            if !self.types_compatible(er.first, ar.first) { return false }
+            let mut i: i64 = 0
+            while i < hir_i64(er.extra_len) {
+                let ep = self.extra_at(er.extra_start + hir_u32(i))
+                let ap = self.extra_at(ar.extra_start + hir_u32(i))
+                if !self.types_invariant_compatible(ep, ap) { return false }
+                i += 1
+            }
+            let exp_once = (er.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+            let act_once = (ar.tag_bits & HIR_FN_KIND_ONCE_FN) != 0
+            let exp_mut = (er.tag_bits & HIR_FN_KIND_MUT_FN) != 0
+            let act_mut = (ar.tag_bits & HIR_FN_KIND_MUT_FN) != 0
+            if act_once && !exp_once { return false }
+            if act_mut && !exp_mut && !exp_once { return false }
+            if (er.tag_bits & HIR_FN_KIND_PURE) != 0 && (ar.tag_bits & HIR_FN_KIND_PURE) == 0 { return true }
+            if (er.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && (ar.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { return true }
+            return false
+        }
+        if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
+            return self.is_callable_effect_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+            let ok_m = self.is_callable_effect_mismatch(er.first, ar.first)
+            let err_m = self.is_callable_effect_mismatch(er.second, ar.second)
+            let ok_ok = self.types_compatible(er.first, ar.first) || ok_m
+            let err_ok = self.types_compatible(er.second, ar.second) || err_m
+            return ok_ok && err_ok && (ok_m || err_m)
+        }
+        if er.kind == HIR_TY_TUPLE && ar.kind == HIR_TY_TUPLE && er.extra_len == ar.extra_len {
+            let mut any_m = false
+            let mut ti: i64 = 0
+            while ti < hir_i64(er.extra_len) {
+                let et = self.extra_at(er.extra_start + hir_u32(ti))
+                let at = self.extra_at(ar.extra_start + hir_u32(ti))
+                let m = self.is_callable_effect_mismatch(et, at)
+                if m { any_m = true }
+                else if !self.types_compatible(et, at) { return false }
+                ti += 1
+            }
+            return any_m
+        }
+        if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+           (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
+            if er.kind == HIR_TY_SLICE_MUT && ar.kind == HIR_TY_SLICE { return false }
+            return self.is_callable_effect_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 ||
+               (er.second & 0x80000000) != 0 || (ar.second & 0x80000000) != 0 {
+                return self.is_callable_effect_mismatch(er.first, ar.first)
+            }
+            return false
+        }
+        if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            if er.kind == HIR_TY_PTR_MUT && ar.kind == HIR_TY_PTR { return false }
+            return self.is_callable_effect_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            let exp_mut = er.tag_bits == HIR_REF_MUT || er.tag_bits == HIR_REF_SCOPED_MUT
+            let act_mut = ar.tag_bits == HIR_REF_MUT || ar.tag_bits == HIR_REF_SCOPED_MUT
+            if exp_mut && !act_mut { return false }
+            if er.tag_bits == HIR_REF_FROZEN && ar.tag_bits == HIR_REF_SHARED { return false }
+            return self.is_callable_effect_mismatch(er.first, ar.first)
+        }
+        if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind &&
+           er.def_id != HIR_NONE && er.def_id == ar.def_id && er.extra_len > 0 && er.extra_len == ar.extra_len {
+            let mut any_m = false
+            let mut gi: i64 = 0
+            while gi < hir_i64(er.extra_len) {
+                let ea = self.extra_at(er.extra_start + hir_u32(gi))
+                let aa = self.extra_at(ar.extra_start + hir_u32(gi))
+                let m = self.is_callable_effect_mismatch(ea, aa)
+                if m { any_m = true }
+                else if !self.types_invariant_compatible(ea, aa) { return false }
+                gi += 1
+            }
+            return any_m
+        }
+        return false
+    }
+
     pub fn canonical_type_key(self, tid: TypeId) -> String {
         if tid == HIR_NONE { return "void" }
         let r = self.type_row(tid)
@@ -1383,6 +1492,8 @@ impl HirInternPool {
         if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
             let mut pfx = ""
             if (r.tag_bits & HIR_FN_KIND_EXTERN_C) != 0 { pfx = pfx + "extern \"C\" " }
+            if (r.tag_bits & HIR_FN_KIND_PURE) != 0 { pfx = pfx + "@pure " }
+            if (r.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 { pfx = pfx + "@no_alloc " }
             if (r.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 { pfx = pfx + "@no_suspend " }
             if (r.tag_bits & HIR_FN_KIND_ONCE_FN) != 0 { pfx = pfx + "once " }
             else if (r.tag_bits & HIR_FN_KIND_MUT_FN) != 0 { pfx = pfx + "mut " }

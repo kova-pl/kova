@@ -1,4 +1,6 @@
-//! Storage shared by contiguous owners. No allocation consults the active scope.
+//! Storage shared by contiguous owners. Explicit managers stay bound to their
+//! owner; `scoped_arena_header` lets fallible constructors opt into an active
+//! `with (mem: ...)` scope.
 package std.mem.buffer
 
 import std.mem.{ArenaMgr, QuotaArenaMgr, BudgetArenaMgr, PoolMgr, GenPool64Mgr, MemManager, __arena_handle, __buffer_copy, __buffer_slice}
@@ -6,12 +8,16 @@ import std.internal.allocation.{malloc, free}
 
 @no_suspend
 extern "C" fn keel_mem_scoped_alloc(arena: usize, size: usize, alignment: usize) -> usize
+@no_suspend
+extern "C" fn keel_mem_has_scoped_arena() -> bool
+@no_suspend
+extern "C" fn keel_mem_current() -> usize
 
 pub const CUSTOM_MEM_BIT: i64 = 4611686018427387904
 
 // Only trusted providers with non-suspending allocation may back an owner.
-// Store the provider by value in its own domain. In particular, never keep
-// a transient evidence handle from a with (mem: ...) frame.
+// Store explicit providers by value in their own domain; scoped_arena_header()
+// is reserved for fallible constructors that opt into an active with (mem: ...) frame.
 @internal
 pub trait BufferManager {
     fn buffer_header(self) -> i64
@@ -63,6 +69,17 @@ impl BufferManager for PoolMgr {
 
 impl BufferManager for GenPool64Mgr {
     fn buffer_header(self) -> i64 { return store_header(KovaMemHeader.GenPool(self)) }
+}
+
+/// Bind to the active `with (mem: ...)` arena when present, returning 0 outside
+/// a scoped arena or -1 if the arena cannot allocate the manager header.
+@no_suspend
+@internal
+pub fn scoped_arena_header() -> i64 {
+    if !unsafe { keel_mem_has_scoped_arena() } { return 0 }
+    let handle = unsafe { keel_mem_current() }
+    if handle == 0 { return 0 }
+    return store_header(KovaMemHeader.Arena(builtin.lossy_to[i64](handle)))
 }
 
 // Empty custom owners keep the manager in the unused data word. After the
