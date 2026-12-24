@@ -42,6 +42,7 @@ def _run_kova(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) ->
     env.pop("KOVA_GLOBAL_CACHE", None)
     env.pop("KEEL_GLOBAL_CACHE", None)
     env.pop("KOVA_CACHE_DIR", None)
+    env.pop("KOVA_GLOBAL_CACHE_DIR", None)
     env.pop("KEEL_CACHE_DIR", None)
     env.pop("KEEL_GLOBAL_CACHE_DIR", None)
     if env_extra:
@@ -221,12 +222,12 @@ def test_workspace_earlier_member_vs_transitive_dep_links_native_rejected(tmp_pa
     assert "native pre-link conflict" in (res.stdout + res.stderr)
 
 
-@pytest.mark.parametrize("env_var", ["KOVA_GLOBAL_CACHE", "KEEL_GLOBAL_CACHE"])
-def test_global_cache_env_and_cas_layout_hit_without_reclone(tmp_path: Path, env_var: str):
-    repo = tmp_path / f"repo_{env_var}"
+@pytest.mark.parametrize("root_var", ["KOVA_GLOBAL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"])
+def test_explicit_cas_root_dir_and_cas_layout_hit_without_reclone(tmp_path: Path, root_var: str):
+    repo = tmp_path / f"repo_{root_var}"
     rev = _create_git_pkg(repo, "cached_lib", 77)
 
-    app = tmp_path / f"app_{env_var}"
+    app = tmp_path / f"app_{root_var}"
     app.mkdir()
     (app / "mod.kova").write_text(
         f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
@@ -238,8 +239,8 @@ def test_global_cache_env_and_cas_layout_hit_without_reclone(tmp_path: Path, env
         encoding="utf-8",
     )
 
-    cas_dir = tmp_path / f"cas_{env_var}"
-    env_cas = {env_var: "1", "KEEL_GLOBAL_CACHE_DIR": str(cas_dir)}
+    cas_dir = tmp_path / f"cas_{root_var}"
+    env_cas = {root_var: str(cas_dir)}
 
     fetched = _run_kova(app, "fetch", env_extra=env_cas)
     assert fetched.returncode == 0, fetched.stdout + fetched.stderr
@@ -254,6 +255,7 @@ def test_global_cache_env_and_cas_layout_hit_without_reclone(tmp_path: Path, env
     pkg_dir = cas_dir / "p" / hex_digest[:2] / hex_digest
     assert (pkg_dir / "mod.kova").is_file(), f"missing CAS package at {pkg_dir}"
     assert not (cas_dir / "p" / hex_digest[:2] / h).exists()
+    assert not (app / ".kova-cache").exists()
 
     # Delete remote source completely to guarantee 100% cache hit and zero re-clone
     shutil.rmtree(repo)
@@ -265,3 +267,94 @@ def test_global_cache_env_and_cas_layout_hit_without_reclone(tmp_path: Path, env
     assert built.returncode == 0, built.stdout + built.stderr
     run = subprocess.run([str(app / "bin_out")], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0
+
+
+@pytest.mark.parametrize("env_var", ["KOVA_GLOBAL_CACHE", "KEEL_GLOBAL_CACHE"])
+def test_global_cache_env_fallback_without_explicit_root(tmp_path: Path, env_var: str):
+    """Verify KOVA_GLOBAL_CACHE=1 and KEEL_GLOBAL_CACHE=1 enable the default global CAS
+    without any BUILD_CAS_ROOT_VARIABLES set (no short-circuit from explicit root vars)."""
+    repo = tmp_path / f"repo_default_{env_var}"
+    rev = _create_git_pkg(repo, "cached_lib", 77)
+
+    app = tmp_path / f"app_default_{env_var}"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
+        f'    cached_lib: {{ git: "{repo.as_posix()}", rev: "{rev}" }}\n  }}\n}}\n',
+        encoding="utf-8",
+    )
+    (app / "main.kova").write_text(
+        "package main\nimport cached_lib\npub fn main() -> i64 { return cached_lib.val() - 77 }\n",
+        encoding="utf-8",
+    )
+
+    isolated_home = tmp_path / f"home_{env_var}"
+    isolated_home.mkdir()
+    default_cas_dir = isolated_home / ".cache" / "kova"
+    env_global = {
+        env_var: "1",
+        "HOME": str(isolated_home),
+        "USERPROFILE": str(isolated_home),
+        "XDG_CACHE_HOME": str(isolated_home / ".cache"),
+        "LOCALAPPDATA": str(isolated_home / "AppData" / "Local"),
+    }
+
+    fetched = _run_kova(app, "fetch", env_extra=env_global)
+    assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+
+    lock_data = json.loads((app / "kova.lock").read_text(encoding="utf-8"))
+    assert len(lock_data["packages"]) == 1
+    h = lock_data["packages"][0]["hash"]
+    assert h.startswith("blake3-")
+    hex_digest = h.removeprefix("blake3-")
+
+    # Must write to default global cache p/<xx>/<hex> and NOT create project-local .kova-cache
+    pkg_dir = default_cas_dir / "p" / hex_digest[:2] / hex_digest
+    assert (pkg_dir / "mod.kova").is_file(), f"missing default global CAS package at {pkg_dir}"
+    assert not (default_cas_dir / "p" / hex_digest[:2] / h).exists()
+    assert not (app / ".kova-cache").exists()
+
+    # Delete remote source completely to guarantee 100% offline cache hit
+    shutil.rmtree(repo)
+
+    offline = _run_kova(app, "fetch", "--offline", env_extra=env_global)
+    assert offline.returncode == 0, offline.stdout + offline.stderr
+
+    built = _run_kova(app, "build", "main.kova", "-o", str(app / "bin_out"), env_extra=env_global)
+    assert built.returncode == 0, built.stdout + built.stderr
+    run = subprocess.run([str(app / "bin_out")], capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0
+
+
+def test_kova_global_cache_zero_overrides_keel_global_cache(tmp_path: Path):
+    """Verify KOVA_GLOBAL_CACHE=0 takes precedence over KEEL_GLOBAL_CACHE=1
+    when no BUILD_CAS_ROOT_VARIABLES are set."""
+    repo = tmp_path / "repo_override"
+    rev = _create_git_pkg(repo, "cached_lib", 77)
+
+    app = tmp_path / "app_override"
+    app.mkdir()
+    (app / "mod.kova").write_text(
+        f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
+        f'    cached_lib: {{ git: "{repo.as_posix()}", rev: "{rev}" }}\n  }}\n}}\n',
+        encoding="utf-8",
+    )
+
+    isolated_home = tmp_path / "home_override"
+    isolated_home.mkdir()
+    default_cas_dir = isolated_home / ".cache" / "kova"
+    env_override = {
+        "KOVA_GLOBAL_CACHE": "0",
+        "KEEL_GLOBAL_CACHE": "1",
+        "HOME": str(isolated_home),
+        "USERPROFILE": str(isolated_home),
+        "XDG_CACHE_HOME": str(isolated_home / ".cache"),
+        "LOCALAPPDATA": str(isolated_home / "AppData" / "Local"),
+    }
+
+    fetched = _run_kova(app, "fetch", env_extra=env_override)
+    assert fetched.returncode == 0, fetched.stdout + fetched.stderr
+
+    # KOVA_GLOBAL_CACHE=0 disables global cache even when KEEL_GLOBAL_CACHE=1
+    assert (app / ".kova-cache" / f"cached_lib@{rev}" / "cached_lib.kova").is_file()
+    assert not (default_cas_dir / "p").exists()
