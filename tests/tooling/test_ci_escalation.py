@@ -104,7 +104,7 @@ class EscalationTests(unittest.TestCase):
         return decision
 
     def test_non_pr_events_always_run_full_platforms(self):
-        for event in ("merge_group", "push", "workflow_dispatch", "future_event"):
+        for event in ("merge_group", "push", "workflow_dispatch", "workflow_call", "schedule", "future_event"):
             for paths, cold in (
                 (["docs/guide.md"], ()),
                 (["compiler/parser.kova"], ()),
@@ -117,8 +117,17 @@ class EscalationTests(unittest.TestCase):
                     expected_cold = event in {"push", "workflow_dispatch"} or (
                         bool(cold_seed_paths(paths)) if event == "merge_group" else bool(expected_matched)
                     )
-                    self.assert_lane(self.run_cli("--event-name", event, *paths),
-                                     "full", cold_seed=expected_cold, matched=expected_matched)
+                    if event == "merge_group" and paths == ["docs/guide.md"]:
+                        self.assert_lane(
+                            self.run_cli("--event-name", event, *paths),
+                            "targeted", cold_seed=False, matched=expected_matched,
+                            run_macos=False, run_windows=True,
+                        )
+                    else:
+                        self.assert_lane(
+                            self.run_cli("--event-name", event, *paths),
+                            "full", cold_seed=expected_cold, matched=expected_matched,
+                        )
             for fallback in ([], ["--fallback-escalate"]):
                 with self.subTest(event=event, fallback=fallback):
                     expected_cold = event in {"merge_group", "push", "workflow_dispatch"} or bool(fallback)
@@ -206,17 +215,134 @@ class EscalationTests(unittest.TestCase):
 
     def test_merge_group_cold_seed_is_path_gated_with_diff_fallback(self):
         ordinary = self.run_cli("--event-name", "merge_group", "docs/guide.md")
-        self.assert_lane(ordinary, "full", cold_seed=False)
+        self.assert_lane(ordinary, "targeted", cold_seed=False, run_macos=False, run_windows=True)
         compiler = self.run_cli("--event-name", "merge_group", "compiler/foo.kova")
         self.assert_lane(compiler, "full", cold_seed=False, matched=["compiler/foo.kova"])
         risky = self.run_cli("--event-name", "merge_group", "bootstrap/SEED_MANIFEST.txt")
         self.assert_lane(risky, "full", cold_seed=True, matched=["bootstrap/SEED_MANIFEST.txt"])
         fallback = self.run_cli("--event-name", "merge_group", "--git-diff", "..HEAD")
         self.assert_lane(fallback, "full", cold_seed=True)
-        for path in ("compiler/foo.kova", "bootstrap.lock"):
+        for path in ("docs/guide.md", "std/http/wire.kova", "compiler/foo.kova", "bootstrap.lock"):
             with self.subTest(path=path):
                 pushed = self.run_cli("--event-name", "push", path)
                 self.assert_lane(pushed, "full", cold_seed=True, matched=match_paths([path]))
+
+    def test_merge_group_skips_macos_for_scoped_std_docs_and_pure_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            result = self.run_cli(
+                "--event-name", "merge_group", "--github-output", str(output),
+                "std/http/wire.kova",
+                "std/serde/README.md",
+                "docs/guide.md",
+                "README.md",
+                "LICENSE-MIT",
+                "tests/std_units/url/query_test.kova",
+                "tests/conformance/arith_test.kova",
+                "benchmarks/crypto_sha_throughput.kova",
+                "examples/hello.kova",
+                "editors/vscode/test_lsp_stdio.mjs",
+            )
+            self.assert_lane(result, "targeted", cold_seed=False, run_macos=False, run_windows=True)
+            self.assertEqual(
+                output.read_text(),
+                "cold_seed=false\nmatched_paths=[]\nlane=targeted\n"
+                "run_linux=true\nrun_macos=false\nrun_windows=true\n",
+            )
+
+        for path in (
+            "std/crypto/sha1.kova",
+            "docs/rfc/design.md",
+            "tests/conformance/fmt_buf_reuse.kova",
+            "benchmarks/bench_kova.kova",
+            "examples/http_server.kova",
+            "editors/vscode/src/extension.ts",
+        ):
+            with self.subTest(path=path):
+                self.assert_lane(
+                    self.run_cli("--event-name", "merge_group", path),
+                    "targeted", cold_seed=False, run_macos=False, run_windows=True,
+                )
+
+    def test_merge_group_requires_macos_for_core_native_build_ci_and_macos_paths(self):
+        for path in (
+            "compiler/parser.kova",
+            "runtime/native/rt_carrier.c",
+            "runtime/core/main.kova",
+            "cmake/runtime.cmake",
+            "CMakeLists.txt",
+            "CMakeLists.txt.in",
+            "CMakePresets.json",
+            "bootstrap/SEED_MANIFEST.txt",
+            "bootstrap.lock",
+            "bootstrap.lock.example",
+            ".github/workflows/ci.yml",
+            ".github/workflows/nightly.yml",
+            "scripts/ci_escalation.py",
+            "scripts/audit_stage1_boundaries.py",
+            "tools/lsp/main.kova",
+            "core/prelude.kova",
+            "sdk/manifest.json",
+            "toolchain-sdk.lock.json",
+            "toolchain-host-tools.lock.json",
+            "tests/conformance/obs_p0_recovery.c",
+            "tests/native/shim.cpp",
+            "tests/native/abi.h",
+            "tests/native/trampoline.S",
+            "tests/native/trampoline.s",
+            "tests/std_units/signal/CMakeLists.txt",
+            "tests/std_units/iter/ctest_manifest.cmake",
+            "tests/cli/test_direct_aarch64_macos_e2e.py",
+            "tests/cli/test_r35_arm64_darwin_abi.py",
+            "tests/cli/test_debug_dylib_link.py",
+            "tests/tooling/test_hotpatch_codesign.py",
+            "tests/cli/test_direct_aarch64_dwarf_unwind.py",
+            "tests/cli/test_r25_arm64_ptr_index.py",
+            "std/native/shim.c",
+            "std/unicode/properties/generate_tables.py",
+            "std/os/macos.kova",
+            "benchmarks/native_probe.cpp",
+            "benchmarks/benchmark_discipline.py",
+            "benchmarks/test_benchmark_discipline.py",
+            "benchmarks/b7_json_string_cow/test_run.py",
+            "benchmarks/b8_c10k_io/run.py",
+            "benchmarks/b11_wasm_runtime/run_freestanding.py",
+            "benchmarks/b12_err_obs_overhead/run.py",
+            "examples/ffi/helper.h",
+            "editors/native/bridge.mm",
+            "contracts/std_core_manifest.json",
+            "docs/../compiler/parser.kova",
+            "unclassified/root-file",
+        ):
+            with self.subTest(path=path):
+                self.assert_lane(
+                    self.run_cli("--event-name", "merge_group", "std/http/wire.kova", path),
+                    "full",
+                    cold_seed=bool(cold_seed_paths([path])),
+                    matched=match_paths([path]),
+                    run_macos=True,
+                    run_windows=True,
+                )
+
+    def test_merge_group_empty_diff_and_rename_preserve_macos_safety(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.init_repo(repo)
+            (repo / "compiler").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "compiler/foo.kova").write_text("fn main() {}\n")
+            self.commit(repo)
+
+            empty = self.run_cli("--event-name", "merge_group", "--git-diff", "HEAD..HEAD", cwd=repo)
+            self.assert_lane(empty, "full", cold_seed=False, run_macos=True, run_windows=True)
+
+            self.git(repo, "mv", "compiler/foo.kova", "docs/foo.md")
+            self.commit(repo)
+            renamed = self.run_cli("--event-name", "merge_group", "--git-diff", "HEAD~1..HEAD", cwd=repo)
+            self.assert_lane(
+                renamed, "full", cold_seed=False, matched=["compiler/foo.kova"],
+                run_macos=True, run_windows=True,
+            )
 
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -466,8 +592,12 @@ class WorkflowContractTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
                 if passes and required == "false":
-                    self.assertIn("Platform skipped on pull_request fast/lightweight lane; "
-                                  "enforced on merge_group", result.stdout)
+                    expected_msg = (
+                        "Platform skipped on merge_group targeted lane for non-macOS-scoped changes"
+                        if event == "merge_group"
+                        else "Platform skipped on pull_request fast/lightweight lane; enforced on merge_group"
+                    )
+                    self.assertIn(expected_msg, result.stdout)
 
             with self.subTest(platform=platform):
                 success = dict.fromkeys(upstream, "success")
@@ -478,6 +608,10 @@ class WorkflowContractTests(unittest.TestCase):
                 check(True, skipped, event="pull_request", lane="lightweight", required="false")
                 check(suffix != "linux", skipped, event="pull_request", lane="fast_linux", required="false")
                 check(platform != "linux-x64", skipped, event="pull_request", lane="targeted", required="false")
+                check(platform == "macos-arm64", skipped, event="merge_group", lane="targeted", required="false")
+                check(True, success, event="merge_group", lane="targeted", required="true")
+                check(False, skipped, event="merge_group", lane="full", required="false")
+                check(False, skipped, event="merge_group", lane="fast_linux", required="false")
                 check(False, skipped, lane="lightweight", required="false")
                 check(False, skipped, event="pull_request", lane="full", required="false")
                 check(False, success, required="")
@@ -486,12 +620,96 @@ class WorkflowContractTests(unittest.TestCase):
                     check(False, success, escalation=status)
                     check(False, skipped, event="pull_request", lane="lightweight",
                           required="false", escalation=status)
+                    check(False, skipped, event="merge_group", lane="targeted",
+                          required="false", escalation=status)
                     for job in upstream:
                         check(False, {**success, job: status})
                 for job in upstream:
                     for status in ("success", "failure", "cancelled", ""):
                         check(False, {**skipped, job: status}, event="pull_request",
                               lane="lightweight", required="false")
+                        check(False, {**skipped, job: status}, event="merge_group",
+                              lane="targeted", required="false")
+
+    def test_std_units_gate_tracks_per_platform_ci_decisions(self):
+        gate = self.jobs["std_units"]
+        mappings = {
+            "ESCALATION_RESULT": "${{ needs.ci-escalation.result }}",
+            "LANE": "${{ needs.ci-escalation.outputs.lane }}",
+            "RUN_LINUX": "${{ needs.ci-escalation.outputs.run_linux }}",
+            "RUN_MACOS": "${{ needs.ci-escalation.outputs.run_macos }}",
+            "RUN_WINDOWS": "${{ needs.ci-escalation.outputs.run_windows }}",
+            "LINUX_BUILD_RESULT": "${{ needs.linux-x64-build.result }}",
+            "MACOS_BUILD_RESULT": "${{ needs.macos-arm64-build.result }}",
+            "WINDOWS_BUILD_RESULT": "${{ needs.windows-x64-build.result }}",
+        }
+        if yaml is None:
+            for name, value in mappings.items():
+                self.assertIn(f"{name}: {value}", gate)
+            run = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+        else:
+            step = gate["steps"][0]
+            self.assertEqual(step["env"], mappings)
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            run = step["run"]
+
+        def check_std_units(passes, *, event="merge_group", lane="full", escalation="success",
+                            run_linux="true", run_macos="true", run_windows="true",
+                            linux="success", macos="success", windows="success"):
+            result = self.run_gate(
+                run,
+                GITHUB_EVENT_NAME=event,
+                LANE=lane,
+                ESCALATION_RESULT=escalation,
+                RUN_LINUX=run_linux,
+                RUN_MACOS=run_macos,
+                RUN_WINDOWS=run_windows,
+                LINUX_BUILD_RESULT=linux,
+                MACOS_BUILD_RESULT=macos,
+                WINDOWS_BUILD_RESULT=windows,
+            )
+            self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+
+        # Full merge_group / push / schedule / workflow_dispatch
+        check_std_units(True)
+        check_std_units(True, event="push")
+        check_std_units(True, event="schedule")
+        check_std_units(True, event="workflow_dispatch")
+        # Merge_group targeted (non-macOS-scoped): Linux + Windows pass, macOS skipped
+        check_std_units(True, event="merge_group", lane="targeted", run_macos="false", macos="skipped")
+        # Merge_group targeted must fail if Windows/Linux skipped or failed, or macOS wasn't skipped
+        check_std_units(False, event="merge_group", lane="targeted", run_macos="false",
+                        macos="skipped", windows="failure")
+        check_std_units(False, event="merge_group", lane="targeted", run_macos="false", macos="failure")
+        check_std_units(False, event="merge_group", lane="targeted", run_macos="false", macos="success")
+        check_std_units(False, event="merge_group", lane="targeted", run_linux="false", linux="skipped")
+        check_std_units(False, event="merge_group", lane="targeted", run_windows="false", windows="skipped")
+        # Invalid skips on full lane or push/schedule/workflow_dispatch must fail closed
+        check_std_units(False, event="merge_group", lane="full", run_macos="false", macos="skipped")
+        check_std_units(False, event="push", lane="full", run_macos="false", macos="skipped")
+        check_std_units(False, event="schedule", lane="full", run_macos="false", macos="skipped")
+        check_std_units(False, event="workflow_dispatch", lane="full", run_macos="false", macos="skipped")
+        check_std_units(False, event="merge_group", lane="lightweight",
+                        run_linux="false", run_macos="false", run_windows="false",
+                        linux="skipped", macos="skipped", windows="skipped")
+        # PR fast_linux, targeted, and lightweight lanes
+        check_std_units(True, event="pull_request", lane="fast_linux",
+                        run_macos="false", run_windows="false", macos="skipped", windows="skipped")
+        check_std_units(False, event="pull_request", lane="fast_linux",
+                        run_linux="false", linux="skipped",
+                        run_macos="false", run_windows="false", macos="skipped", windows="skipped")
+        check_std_units(True, event="pull_request", lane="targeted",
+                        run_macos="true", run_windows="false", macos="success", windows="skipped")
+        check_std_units(True, event="pull_request", lane="targeted",
+                        run_macos="false", run_windows="true", macos="skipped", windows="success")
+        check_std_units(True, event="pull_request", lane="lightweight",
+                        run_linux="false", run_macos="false", run_windows="false",
+                        linux="skipped", macos="skipped", windows="skipped")
+        check_std_units(False, event="pull_request", lane="full", run_macos="false", macos="skipped")
+        # Escalation failure or missing output fails closed
+        check_std_units(False, escalation="failure")
+        check_std_units(False, event="merge_group", lane="targeted", run_macos="", macos="skipped")
 
     def test_draft_pr_platform_summaries_require_skipped_jobs(self):
         for platform, upstream in self.PLATFORM_JOBS.items():

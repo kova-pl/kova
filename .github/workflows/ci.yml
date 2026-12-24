@@ -1446,7 +1446,7 @@ jobs:
           fi
           case "$RUN_PLATFORM:$GITHUB_EVENT_NAME:$LANE:$GITHUB_JOB" in
             true:*) expected=success ;;
-            false:pull_request:lightweight:*|false:pull_request:fast_linux:macos-arm64|false:pull_request:fast_linux:windows-x64|false:pull_request:targeted:macos-arm64|false:pull_request:targeted:windows-x64)
+            false:pull_request:lightweight:*|false:pull_request:fast_linux:macos-arm64|false:pull_request:fast_linux:windows-x64|false:pull_request:targeted:macos-arm64|false:pull_request:targeted:windows-x64|false:merge_group:targeted:macos-arm64)
               expected=skipped ;;
             *)
               echo "::error::Invalid platform decision run=$RUN_PLATFORM, event=$GITHUB_EVENT_NAME, lane=$LANE"
@@ -1467,7 +1467,11 @@ jobs:
           if [[ "$IS_DRAFT_PR" == true ]]; then
             echo "Platform skipped on draft pull request"
           elif [[ "$expected" == skipped ]]; then
-            echo "Platform skipped on pull_request fast/lightweight lane; enforced on merge_group"
+            if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+              echo "Platform skipped on merge_group targeted lane for non-macOS-scoped changes"
+            else
+              echo "Platform skipped on pull_request fast/lightweight lane; enforced on merge_group"
+            fi
           fi
 
       - name: Require any requested cold-seed verification
@@ -1564,12 +1568,30 @@ jobs:
     steps:
       - name: Require the native std_units gates selected for this change
         shell: bash
+        env:
+          ESCALATION_RESULT: ${{ needs.ci-escalation.result }}
+          LANE: ${{ needs.ci-escalation.outputs.lane }}
+          RUN_LINUX: ${{ needs.ci-escalation.outputs.run_linux }}
+          RUN_MACOS: ${{ needs.ci-escalation.outputs.run_macos }}
+          RUN_WINDOWS: ${{ needs.ci-escalation.outputs.run_windows }}
+          LINUX_BUILD_RESULT: ${{ needs.linux-x64-build.result }}
+          MACOS_BUILD_RESULT: ${{ needs.macos-arm64-build.result }}
+          WINDOWS_BUILD_RESULT: ${{ needs.windows-x64-build.result }}
         run: |
-          test '${{ needs.ci-escalation.result }}' = success
-          if [[ '${{ needs.ci-escalation.outputs.run_linux }}' == true ]]; then
-            test '${{ needs.linux-x64-build.result }}' = success
+          if [[ "$ESCALATION_RESULT" != success ]]; then
+            echo "::error::CI escalation reported $ESCALATION_RESULT"
+            exit 1
           fi
-          if [[ '${{ needs.ci-escalation.outputs.lane }}' == full ]]; then
-            test '${{ needs.macos-arm64-build.result }}' = success
-            test '${{ needs.windows-x64-build.result }}' = success
-          fi
+          for pair in \
+            "linux:$RUN_LINUX:$LINUX_BUILD_RESULT" \
+            "macos:$RUN_MACOS:$MACOS_BUILD_RESULT" \
+            "windows:$RUN_WINDOWS:$WINDOWS_BUILD_RESULT"; do
+            IFS=: read -r platform run_platform build_result <<< "$pair"
+            case "$run_platform:$GITHUB_EVENT_NAME:$LANE:$platform:$build_result" in
+              true:*:*:*:success|false:pull_request:lightweight:*:skipped|false:pull_request:fast_linux:macos:skipped|false:pull_request:fast_linux:windows:skipped|false:pull_request:targeted:macos:skipped|false:pull_request:targeted:windows:skipped|false:merge_group:targeted:macos:skipped) ;;
+              *)
+                echo "::error::std_units gate mismatch for $platform (run=$run_platform, event=$GITHUB_EVENT_NAME, lane=$LANE, build=$build_result)"
+                exit 1
+                ;;
+            esac
+          done
