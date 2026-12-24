@@ -780,6 +780,7 @@ impl[T] Drop for Vec[T] {
 }
 
 // Fixed capacity: push / push_reserved / try_push never reallocates and reports overflow instead.
+@unique
 pub struct BoundedVec[T] {
     data: i64,
     count: i64,
@@ -840,11 +841,8 @@ impl[T] BoundedVec[T] {
     }
 
     @no_suspend
-    pub fn try_push(mut self, move value: T) -> bool {
-        if self.count >= self.tagged { return false }
-        unsafe { ptr_store[T](self.data, self.count, move value) }
-        self.count += 1
-        return true
+    pub fn try_push(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        return self.push(move value)
     }
 
     @no_suspend
@@ -857,7 +855,7 @@ impl[T] BoundedVec[T] {
         }
         let previous = unsafe { ptr_load[T](self.data, index) }
         unsafe { ptr_store[T](self.data, index, move value) }
-        return Ok(previous)
+        return Ok(move previous)
     }
 
     @no_alloc
@@ -875,9 +873,17 @@ impl[T] BoundedVec[T] {
         return Some(unsafe { ptr_load[T](self.data, index) })
     }
 
+    fn drop_prefix(self) -> void {
+        let mut index = self.count
+        while index > 0 {
+            index -= 1
+            let _element = unsafe { ptr_load[T](self.data, index) }
+        }
+    }
+
     pub fn clear(mut self) -> void {
-        while let Some(value) = self.pop() {
-            let _ = value
+        while let Some(move value) = self.pop() {
+            let _ = move value
         }
     }
 
@@ -891,17 +897,13 @@ impl[T] BoundedVec[T] {
         }
         return unsafe { ptr_load[T](self.data, index) }
     }
+}
 
-    pub fn release(self) -> void {
-        let mut owner = self
-        owner.clear()
-        buffer_destroy(owner.data, owner.tagged, contiguous_align[T]())
-    }
-
-    pub fn destroy(self) -> void {
-        let mut owner = self
-        owner.clear()
-        buffer_destroy(owner.data, owner.tagged, contiguous_align[T]())
+impl[T] Drop for BoundedVec[T] {
+    /// Drop the initialized prefix before releasing its allocation.
+    fn drop(move self) -> void {
+        self.drop_prefix()
+        buffer_destroy(self.data, self.tagged, contiguous_align[T]())
     }
 }
 
