@@ -642,6 +642,64 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
     }
 
+    // Out-of-shard `@inline(always)` functions (including `pub` and `WEAK_ODR`
+    // monomorphizations like `Vec.as_slice`, `buffer_slice`, and `std.simd.*`)
+    // are intentionally owned by a single CGU shard. When optimizing a sharded
+    // build, emit bodies for out-of-shard `@inline(always)` callees reachable
+    // from this shard with `available_externally` linkage so LLVM can inline
+    // them across CGU boundaries without emitting duplicate definitions.
+    std::unordered_set<uint32_t> avail_ext_inline_fns;
+    if (config_.has_shard && config_.optimized && !config_.export_only()) {
+        auto can_avail_ext_inline = [&](uint32_t fi) -> bool {
+            if (fi >= view_.func_count || !fn_reachable[fi]) return false;
+            if (expanded_shard_fns.count(fi) > 0u) return false;
+            const auto& cand = view_.funcs[fi];
+            if ((cand.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) != 0u) return false;
+            if (cand.pod_index == CBPIR_NONE || cand.pod_index >= view_.pod_count) return false;
+            if ((cand.flags & CBPIR_FN_ALWAYSINLINE) == 0u) return false;
+            if ((cand.flags & (CBPIR_FN_NOINLINE | CBPIR_FN_MAY_SUSPEND |
+                               CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SANITIZE)) != 0u) return false;
+            if (parent_to_sl.count(fi) > 0u) return false;
+            if (cand.export_sym != CBPIR_NONE || uses_c_abi(cand)) return false;
+            std::string_view cname = view_.sym_str(cand.name_sym);
+            if (starts_with(cname, "$tls.")) return false;
+            return true;
+        };
+        std::vector<uint32_t> inline_bfs;
+        inline_bfs.reserve(expanded_shard_fns.size());
+        for (uint32_t fi : expanded_shard_fns) {
+            if (fi < view_.func_count) inline_bfs.push_back(fi);
+        }
+        auto maybe_enqueue_inline = [&](uint32_t callee) {
+            if (can_avail_ext_inline(callee) && avail_ext_inline_fns.insert(callee).second) {
+                inline_bfs.push_back(callee);
+            }
+        };
+        for (size_t q = 0; q < inline_bfs.size(); ++q) {
+            const auto& fd = view_.funcs[inline_bfs[q]];
+            if (fd.pod_index == CBPIR_NONE || fd.pod_index >= view_.pod_count) continue;
+            const auto& pod = view_.pods[fd.pod_index];
+            for (uint32_t k = 0; k < pod.insts_len; ++k) {
+                const auto& ins = view_.insts[pod.insts_start + k];
+                if (ins.opcode != CBPIR_OP_CALL &&
+                    ins.opcode != CBPIR_OP_CALL_RESOLVED &&
+                    ins.opcode != CBPIR_OP_MUST_TAIL_CALL) {
+                    continue;
+                }
+                if ((ins.flags & CBPIR_IF_AUX_A) != 0u) {
+                    std::string_view s = view_.sym_str(ins.op2);
+                    if (!s.empty()) {
+                        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) {
+                            maybe_enqueue_inline(it->second);
+                        }
+                    }
+                } else {
+                    maybe_enqueue_inline(ins.op2);
+                }
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < view_.func_count; ++i) {
         const auto& f = view_.funcs[i];
         std::string_view logical_name = view_.sym_str(f.name_sym);
@@ -667,7 +725,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             continue;
         }
         const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u;
-        const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && in_shard;
+        const bool avail_ext = !in_shard && avail_ext_inline_fns.count(i) > 0u;
+        const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && (in_shard || avail_ext);
         fn_is_defined_[i] = defined;
 
         const bool is_sl_entry = (f.flags & CBPIR_FN_SL_ENTRY) != 0u;
@@ -759,7 +818,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool ordinary = f.export_sym == CBPIR_NONE && logical_name != "main" &&
                               logical_name != "keel_vthread_entry" && logical_name != "keel_vthread_entry$sl_init";
         if (defined) {
-            if (config_.export_only()) {
+            if (avail_ext) {
+                linkage = llvm::GlobalValue::AvailableExternallyLinkage;
+            } else if (config_.export_only()) {
                 if (config_.package_object()) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
                     vis = llvm::GlobalValue::HiddenVisibility;
@@ -1859,7 +1920,8 @@ bool PirLowerer::lower_all_pods(std::string& err) {
         if (!fn_is_defined_[pod.fn_id] || !funcs_[pod.fn_id]) continue;
         if (view_.funcs[pod.fn_id].pod_index != pi) continue;
         if (!lower_pod(pod.fn_id, pod, err)) return false;
-        if (view_.funcs[pod.fn_id].export_sym != CBPIR_NONE) {
+        if (view_.funcs[pod.fn_id].export_sym != CBPIR_NONE &&
+            funcs_[pod.fn_id]->getLinkage() != llvm::GlobalValue::AvailableExternallyLinkage) {
             if (!emit_export_wrapper(pod.fn_id, err)) return false;
         }
     }
