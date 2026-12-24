@@ -6,42 +6,28 @@ import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.encoding.{ByteString, hex_decode, hex_encode, hex_encode_bytes, u16_encode_be}
 import std.fmt.{fmt_i64}
-import std.mem.{ArenaMgr}
 import std.text.scan.{byte_len, byte_slice, find_byte_offset}
 
-extern "C" fn keel_buf_push_span(handle: i64, data: i64, size: usize) -> void
-extern "C" fn keel_buf_byte_len(handle: i64) -> usize
-@pure
-@no_suspend
-extern "C" fn keel_buf_take_text_value(handle: i64) -> i64
-
-// The native datagram calls take a pointer and an explicit byte count. The
-// builder supplies the counted value for their existing String FFI signatures.
+// Pass the caller slice pointer directly to the runtime C ABI. For an empty
+// datagram (`size == 0`), supply a non-null dummy stack byte address to
+// satisfy the runtime's `data == 0` guard.
 fn udp_send(fd: i64, host: String, port: u16, data: []u8, loopback: bool) -> Result[i64, NetErr] {
     let size = data.len()
     if size > 65535 { return Err(NetErr.FrameTooLarge) }
-    let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](4 * size + 4096))) else { return Err(NetErr.OutOfMemory) }
-    defer arena.destroy()
-    with (mem: arena) {
-        let buffer = unsafe { keel_buf_new() }
-        if buffer == 0 { return Err(NetErr.OutOfMemory) }
-        defer { unsafe { keel_buf_free(buffer) } }
-        unsafe { keel_buf_push_span(
-            buffer,
-            builtin.lossy_to[i64](builtin.addr(data.as_ptr())),
-            builtin.lossy_to[usize](size),
-        ) }
-        if unsafe { keel_buf_byte_len(buffer) } != builtin.lossy_to[usize](size) { return Err(NetErr.OutOfMemory) }
-        let payload = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
-        if byte_len(payload) != size { return Err(NetErr.OutOfMemory) }
-        let count = if loopback {
-            unsafe { keel_udp_send_to_loopback(fd, builtin.to[i64](port), payload, size) }
-        } else {
-            unsafe { keel_udp_send_to_addr(fd, host, builtin.to[i64](port), payload, size) }
-        }
-        if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
-        return Ok(count)
+    let mut dummy: [1]u8 = [0; 1]
+    let dummy_slice = dummy[..]
+    let data_addr = if size == 0 {
+        builtin.addr(dummy_slice.as_ptr())
+    } else {
+        builtin.addr(data.as_ptr())
     }
+    let count = if loopback {
+        unsafe { keel_udp_send_to_loopback(fd, builtin.to[i64](port), data_addr, size) }
+    } else {
+        unsafe { keel_udp_send_to_addr(fd, host, builtin.to[i64](port), data_addr, size) }
+    }
+    if count < 0 { return Err(net_interruption() ?? NetErr.IoFailed) }
+    return Ok(count)
 }
 
 // Owns the underlying UDP socket until scope exit. Transfer ownership with
@@ -94,22 +80,30 @@ impl UdpSocket {
         // Read a full UDP datagram before applying the caller's bound. This
         // also avoids platform-specific errors on a truncated datagram.
         let mut scratch = Bytes.try_with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
-        defer scratch.drop()
         let count = unsafe { keel_tcp_recv_bytes(
             self.fd,
-            net_bytes_address(scratch.as_mut_ptr()),
+            net_bytes_address(scratch.__as_uninit_mut_ptr()),
             65535,
             0,
         ) }
         if count < 0 {
+            scratch.drop()
             return Err(net_interruption() ?? NetErr.IoFailed)
         }
         let limit = builtin.bitcast[i64](bytes)
         if count > limit {
+            scratch.drop()
             return Err(NetErr.FrameTooLarge)
         }
-        scratch.set_len(count)
-        let out = scratch.slice_copy(0, count) catch { return Err(NetErr.OutOfMemory) }
+        scratch.__assume_init_set_len(count)
+        if count == 65535 {
+            return Ok(move scratch)
+        }
+        let out = scratch.slice_copy(0, count) catch {
+            scratch.drop()
+            return Err(NetErr.OutOfMemory)
+        }
+        scratch.drop()
         return Ok(out)
     }
 

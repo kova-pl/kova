@@ -332,22 +332,67 @@ pub fn varint_decode_i64(input: ByteString) -> Result[i64, EncodingErr] {
     return Ok(zigzag_decode(varint_decode_u64(input)?))
 }
 
+comptime fn encoding_crc32_ieee_tables() -> [2048]u32 {
+    let mut tables: [2048]u32 = [0; 2048]
+    let mut index: u32 = 0
+    let mut slot = 0
+    while index < 256 {
+        let mut value = index
+        let mut bit = 0
+        while bit < 8 {
+            value = if (value & 1) != 0 { (value >> 1) ^ 0xedb88320 } else { value >> 1 }
+            bit += 1
+        }
+        tables[slot] = value
+        index += 1
+        slot += 1
+    }
+    let mut s = 0
+    while s < 256 {
+        let mut c = tables[s]
+        let mut k = 1
+        while k < 8 {
+            c = (c >> 8) ^ tables[builtin.to[i64](c & 255)]
+            tables[k * 256 + s] = c
+            k += 1
+        }
+        s += 1
+    }
+    return tables
+}
+
+const CRC32_IEEE_TABLES: [2048]u32 = comptime encoding_crc32_ieee_tables()
+
 pub fn crc32_str(s: String) -> u64 {
     let len = s.len()
     let base = string_base(s)
+    let tables = CRC32_IEEE_TABLES
     let mut crc: u32 = 0xffffffff
     let mut i = 0
+    let end8 = len - 7
+    while i < end8 {
+        let b0 = builtin.to[u32](unsafe { ptr_load[u8](base, i) })
+        let b1 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 1) })
+        let b2 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 2) })
+        let b3 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 3) })
+        let b4 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 4) })
+        let b5 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 5) })
+        let b6 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 6) })
+        let b7 = builtin.to[u32](unsafe { ptr_load[u8](base, i + 7) })
+        let lo = crc ^ (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+        crc = tables[1792 + builtin.to[i64](lo & 255)]
+            ^ tables[1536 + builtin.to[i64]((lo >> 8) & 255)]
+            ^ tables[1280 + builtin.to[i64]((lo >> 16) & 255)]
+            ^ tables[1024 + builtin.to[i64](lo >> 24)]
+            ^ tables[768 + builtin.to[i64](b4)]
+            ^ tables[512 + builtin.to[i64](b5)]
+            ^ tables[256 + builtin.to[i64](b6)]
+            ^ tables[builtin.to[i64](b7)]
+        i += 8
+    }
     while i < len {
-        crc ^= builtin.truncate[u32](byte_at_address(base, i))
-        let mut bit = 0
-        while bit < 8 {
-            let low = crc & 1
-            crc >>= 1
-            if low == 1 {
-                crc ^= 0xedb88320
-            }
-            bit += 1
-        }
+        let byte = builtin.to[u32](unsafe { ptr_load[u8](base, i) })
+        crc = (crc >> 8) ^ tables[builtin.to[i64]((crc ^ byte) & 255)]
         i += 1
     }
     return builtin.to[u64](~crc)

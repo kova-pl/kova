@@ -1,0 +1,280 @@
+package tests.std_units.net_io_enc
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.encoding.{crc32_str}
+import std.encoding.bases.{Base, EncodingErr, decode_into, decoded_len, encode_into, encoded_len}
+import std.io.{BufWriter, IoErr, Writer}
+import std.net.{NetErr, TcpListener, TcpStream, UdpSocket, tcp_connect_loopback, tcp_listen_loopback, udp_bind_loopback}
+import std.tls.sansio.{
+    PlaintextReadInto,
+    SansIoTlsClientConfig,
+    SansIoTlsErr,
+    SansIoTlsVersion,
+    backend_available,
+    encode_alpn_list,
+}
+
+@test
+fn test_finding1_tcp_uninit_recv_and_high_water_mark() -> void {
+    let mut listener = tcp_listen_loopback() catch { assert_msg(false, "listen"); return }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch { assert_msg(false, "connect"); return }
+    defer client.close()
+    let mut server = listener.accept() catch { assert_msg(false, "accept"); return }
+    defer server.close()
+
+    // send_bytes with large spare capacity (read-only [0..len) path)
+    let mut out_buf = Bytes.with_capacity(65536)
+    defer out_buf.drop()
+    let msg = "finding1-exact-payload-0123456789"
+    out_buf.append_str(msg) catch { assert_msg(false, "append"); return }
+    let sent = client.send_bytes(mut out_buf) catch { assert_msg(false, "send_bytes"); return }
+    assert_eq(sent, msg.len())
+
+    // recv_bytes into 64 KiB buffer without pre-zeroing full capacity
+    let mut recvd = server.recv_bytes(ByteSize.b(65536)) catch { assert_msg(false, "recv_bytes"); return }
+    defer recvd.drop()
+    assert_eq(recvd.len(), msg.len())
+    assert(recvd.eq(msg.as_bytes()))
+
+    // Verify high-water mark was NOT wrongly advanced to capacity:
+    // extending via set_len(count + 32) must zero-initialize [count..count+32).
+    let count = recvd.len()
+    recvd.set_len(count + 32)
+    let slice = recvd.as_slice()
+    let mut i = count
+    while i < count + 32 {
+        assert_eq(slice[i], builtin.truncate[u8](0))
+        i += 1
+    }
+
+    // recv_frame / send_frame round-trip
+    let frame_payload = "framed-binary-payload-xyz"
+    client.send_frame(frame_payload.as_bytes(), ByteSize.b(65536)) catch { assert_msg(false, "send_frame"); return }
+    let frame = server.recv_frame(ByteSize.b(65536)) catch { assert_msg(false, "recv_frame"); return }
+    defer frame.drop()
+    assert(frame.eq(frame_payload.as_bytes()))
+}
+
+@test
+fn test_finding2_udp_zero_copy_empty_nul_and_frame_limit() -> void {
+    let sender = udp_bind_loopback(0) catch { assert_msg(false, "bind sender"); return }
+    defer sender.close()
+    let receiver = udp_bind_loopback(0) catch { assert_msg(false, "bind receiver"); return }
+    defer receiver.close()
+
+    // 0-byte empty datagram via send_to_loopback
+    let empty: []u8 = []
+    let n0 = sender.send_to_loopback(receiver.local_port(), empty) catch { assert_msg(false, "empty loopback send"); return }
+    assert_eq(n0, 0)
+    let r0 = receiver.recv_from(ByteSize.b(64)) catch { assert_msg(false, "empty loopback recv"); return }
+    defer r0.drop()
+    assert_eq(r0.len(), 0)
+
+    // 0-byte empty datagram via send_to("127.0.0.1", ...)
+    let n1 = sender.send_to("127.0.0.1", receiver.local_port(), empty) catch { assert_msg(false, "empty addr send"); return }
+    assert_eq(n1, 0)
+    let r1 = receiver.recv_from(ByteSize.b(64)) catch { assert_msg(false, "empty addr recv"); return }
+    defer r1.drop()
+    assert_eq(r1.len(), 0)
+
+    // Binary payload with embedded NUL bytes
+    let nul_payload: [7]u8 = [0, 1, 0, 255, 0, 42, 0]
+    let n2 = sender.send_to_loopback(receiver.local_port(), nul_payload[..]) catch { assert_msg(false, "nul send"); return }
+    assert_eq(n2, 7)
+    let r2 = receiver.recv_from(ByteSize.b(64)) catch { assert_msg(false, "nul recv"); return }
+    defer r2.drop()
+    assert(r2.eq(nul_payload[..]))
+
+    // Oversized datagram exceeding max_bytes triggers NetErr.FrameTooLarge
+    let big = "0123456789"
+    let n3 = sender.send_to_loopback(receiver.local_port(), big.as_bytes()) catch { assert_msg(false, "big send"); return }
+    assert_eq(n3, 10)
+    let truncated = receiver.recv_from(ByteSize.b(4))
+    assert(match truncated {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    })
+}
+
+pub struct SpyState {
+    pub writes: i64,
+    pub flushes: i64,
+    pub total_bytes: i64,
+}
+
+pub struct SpyWriter {
+    state_addr: usize,
+}
+
+impl Writer for SpyWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let p = unsafe(mem) { ptr.from_addr[*mut SpyState](self.state_addr) }
+        unsafe(mem) {
+            (*p).writes += 1
+            (*p).total_bytes += src.len()
+        }
+        return Ok(builtin.lossy_to[usize](src.len()))
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        let p = unsafe(mem) { ptr.from_addr[*mut SpyState](self.state_addr) }
+        unsafe(mem) { (*p).flushes += 1 }
+        return Ok(void)
+    }
+}
+
+@test
+fn test_finding3_bufwriter_drain_no_spurious_flush() -> void {
+    let mut state: [1]SpyState = [SpyState { writes: 0, flushes: 0, total_bytes: 0 }; 1]
+    let state_slice = state[..]
+    let spy = SpyWriter { state_addr: builtin.addr(state_slice.as_ptr()) }
+    let mut writer = BufWriter[SpyWriter].new(spy, 8)
+    let chunk = "12345"
+    let mut i = 0
+    while i < 10 {
+        let _ = writer.write(chunk.as_bytes()) catch { assert_msg(false, "write"); return }
+        i += 1
+    }
+    assert(state[0].writes > 0)
+    assert_eq(state[0].flushes, 0)
+    writer.flush() catch { assert_msg(false, "flush"); return }
+    assert_eq(state[0].flushes, 1)
+    assert_eq(state[0].total_bytes, 50)
+    writer.finish() catch { assert_msg(false, "finish"); return }
+}
+
+@test
+fn test_finding3_bufwriter_write_byte_no_spurious_flush() -> void {
+    let mut state: [1]SpyState = [SpyState { writes: 0, flushes: 0, total_bytes: 0 }; 1]
+    let state_slice = state[..]
+    let spy = SpyWriter { state_addr: builtin.addr(state_slice.as_ptr()) }
+    let mut writer = BufWriter[SpyWriter].new(spy, 4)
+    let mut i = 0
+    while i < 20 {
+        writer.write_byte(builtin.truncate[u8](65 + i)) catch { assert_msg(false, "write_byte"); return }
+        i += 1
+    }
+    assert(state[0].writes > 0)
+    assert_eq(state[0].flushes, 0)
+    writer.finish() catch { assert_msg(false, "finish"); return }
+    assert_eq(state[0].flushes, 1)
+    assert_eq(state[0].total_bytes, 20)
+}
+
+fn check_variant_lengths(base: Base) -> void {
+    let mut raw: [16]u8 = [0; 16]
+    let mut i = 0
+    while i < 16 {
+        raw[i] = builtin.truncate[u8]((i * 37 + 11) & 255)
+        i += 1
+    }
+    let mut enc_buf = Bytes.with_capacity(64)
+    defer enc_buf.drop()
+    enc_buf.set_len(64)
+    let mut dec_buf = Bytes.with_capacity(64)
+    defer dec_buf.drop()
+    dec_buf.set_len(64)
+    let mut n = 0
+    while n <= 16 {
+        let src: []u8 = raw[0..n]
+        let elen = encode_into(base, src, enc_buf.as_mut_slice()) catch { assert_msg(false, "encode_into"); return }
+        let expected_elen = encoded_len(base, n) catch { assert_msg(false, "encoded_len"); return }
+        assert_eq(elen, expected_elen)
+        let enc_all = enc_buf.as_slice()
+        let enc_slice: []u8 = enc_all[0..elen]
+        let dlen_check = decoded_len(base, enc_slice) catch { assert_msg(false, "decoded_len"); return }
+        assert_eq(dlen_check, n)
+        let dlen = decode_into(base, enc_slice, dec_buf.as_mut_slice()) catch { assert_msg(false, "decode_into"); return }
+        assert_eq(dlen, n)
+        let dec_all = dec_buf.as_slice()
+        let mut j = 0
+        while j < n {
+            assert_eq(dec_all[j], raw[j])
+            j += 1
+        }
+        n += 1
+    }
+}
+
+@test
+fn test_finding4_bases_all_variants_and_error_priority() -> void {
+    check_variant_lengths(Base.Base16Lower)
+    check_variant_lengths(Base.Base16Upper)
+    check_variant_lengths(Base.Base32Padded)
+    check_variant_lengths(Base.Base32Unpadded)
+    check_variant_lengths(Base.Base32HexPadded)
+    check_variant_lengths(Base.Base32HexUnpadded)
+    check_variant_lengths(Base.Base64Padded)
+    check_variant_lengths(Base.Base64Unpadded)
+    check_variant_lengths(Base.Base64UrlPadded)
+    check_variant_lengths(Base.Base64UrlUnpadded)
+
+    // Error priority: invalid character/padding beats InsufficientCapacity
+    let mut tiny = Bytes.with_capacity(1)
+    defer tiny.drop()
+    tiny.set_len(1)
+    let bad_b64 = "AAAA!!!!"
+    assert(match decode_into(Base.Base64Padded, bad_b64.as_bytes(), tiny.as_mut_slice()) {
+        Err(EncodingErr.InvalidCharacter) => true,
+        _ => false,
+    })
+    let mid_pad_b64 = "AA=AAAAA"
+    assert(match decode_into(Base.Base64Padded, mid_pad_b64.as_bytes(), tiny.as_mut_slice()) {
+        Err(EncodingErr.InvalidPadding) => true,
+        _ => false,
+    })
+    let bad_trail_b64 = "Zh=="
+    let mut out4 = Bytes.from_slice("MMMM".as_bytes())
+    defer out4.drop()
+    assert(match decode_into(Base.Base64Padded, bad_trail_b64.as_bytes(), out4.as_mut_slice()) {
+        Err(EncodingErr.InvalidTrailingBits) => true,
+        _ => false,
+    })
+    assert_eq(out4.as_slice()[0], builtin.truncate[u8](77))
+
+    // Valid input with tiny dst returns InsufficientCapacity
+    let valid_b64 = "Zm9vYmFy"
+    assert(match decode_into(Base.Base64Padded, valid_b64.as_bytes(), tiny.as_mut_slice()) {
+        Err(EncodingErr.InsufficientCapacity) => true,
+        _ => false,
+    })
+}
+
+@test
+fn test_finding4_crc32_str_vectors() -> void {
+    assert_eq(crc32_str(""), 0)
+    assert_eq(crc32_str("123456789"), 0xcbf43926)
+    assert_eq(crc32_str("hello"), 907060870)
+    // Exercise slicing-by-8 main loop + tail bytes
+    assert_eq(crc32_str("The quick brown fox jumps over the lazy dog"), 0x414fa339)
+}
+
+@test
+fn test_finding5_sansio_stack_slot_and_error_contract() -> void {
+    let protos: [1]String = ["h2"]
+    let wire = encode_alpn_list(protos[..]) catch { assert_msg(false, "encode_alpn"); return }
+    defer wire.drop()
+    assert_eq(wire.len(), 3)
+
+    // Invalid PEM exercises stack-allocated out_err slot without alloc_i32_slot heap alloc
+    let bad_pem = "not-a-valid-pem"
+    let res = SansIoTlsClientConfig.from_pem(
+        bad_pem.as_bytes(),
+        SansIoTlsVersion.Tls13,
+        wire.as_slice(),
+        true,
+    )
+    if backend_available() {
+        assert(match res {
+            Err(SansIoTlsErr.BadConfig) => true,
+            _ => false,
+        })
+    } else {
+        assert(match res {
+            Err(SansIoTlsErr.BackendUnavailable) => true,
+            _ => false,
+        })
+    }
+}
