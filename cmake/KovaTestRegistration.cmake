@@ -398,6 +398,8 @@ add_test(NAME kova_compiler_and_lint_memory_budget
         ${_keel_memory_test_class}.test_hello_check_and_build_memory
         ${_keel_memory_test_class}.test_materialized_kir_retains_shared_body_digest
         ${_keel_memory_test_class}.test_same_package_directory_lint_shares_source_checks_and_semantic_hints
+        ${_keel_memory_test_class}.test_lint_distinguishes_packages_and_keeps_sibling_copy_warnings
+        ${_keel_memory_test_class}.test_lint_rechecks_siblings_after_package_analysis_fails
         ${_keel_memory_test_class}.test_cross_file_lint_batches_preserve_order_with_bounded_rss)
 foreach(_keel_memory_case IN ITEMS compiler_check_memory_and_phase_trace lint_peak_rss_and_retained_import_diagnostic)
     add_test(NAME kova_compiler_and_lint_memory_budget_${_keel_memory_case}
