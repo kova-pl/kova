@@ -253,12 +253,40 @@ fn two_way_find_from(haystack_address: i64, haystack_size: i64, needle_address: 
     let rev = two_way_maximal_suffix(needle_address, needle_size, true)
     let split = if fwd.split >= rev.split { fwd.split } else { rev.split }
     let period = if fwd.split >= rev.split { fwd.period } else { rev.period }
+
+    // Stack-only bad-character bloom bitmask + Horspool shift table (zero heap alloc).
+    let mut byteset: u64 = 0
+    let mut shift_tbl: [256]i64 = [needle_size; 256]
+    let mut idx: i64 = 0
+    while idx < needle_size {
+        let b = builtin.to[i64](mchr_byte(needle_address, idx))
+        byteset = byteset | ((1 as u64) << builtin.to[u64](b & 63))
+        shift_tbl[b] = needle_size - 1 - idx
+        idx += 1
+    }
+
     let last_start = haystack_size - needle_size
+    let last_ndl = mchr_byte(needle_address, needle_size - 1)
     let mut pos = start
 
     if split < period && two_way_bytes_equal(needle_address, 0, period, split) {
         let mut mem: i64 = 0
         while pos <= last_start {
+            let last_b = mchr_byte(haystack_address, pos + needle_size - 1)
+            let last_i = builtin.to[i64](last_b)
+            if (byteset & ((1 as u64) << builtin.to[u64](last_i & 63))) == 0 {
+                pos += needle_size
+                mem = 0
+                continue
+            }
+            if last_b != last_ndl {
+                let sh = shift_tbl[last_i]
+                if sh > 0 {
+                    pos += sh
+                    mem = 0
+                    continue
+                }
+            }
             let mut i = if split > mem { split } else { mem }
             while i < needle_size && mchr_byte(haystack_address, pos + i) == mchr_byte(needle_address, i) {
                 i += 1
@@ -284,6 +312,19 @@ fn two_way_find_from(haystack_address: i64, haystack_size: i64, needle_address: 
     let right_len = needle_size - split
     let shift = (if split > right_len { split } else { right_len }) + 1
     while pos <= last_start {
+        let last_b = mchr_byte(haystack_address, pos + needle_size - 1)
+        let last_i = builtin.to[i64](last_b)
+        if (byteset & ((1 as u64) << builtin.to[u64](last_i & 63))) == 0 {
+            pos += needle_size
+            continue
+        }
+        if last_b != last_ndl {
+            let sh = shift_tbl[last_i]
+            if sh > 0 {
+                pos += sh
+                continue
+            }
+        }
         let mut i = split
         while i < needle_size && mchr_byte(haystack_address, pos + i) == mchr_byte(needle_address, i) {
             i += 1

@@ -1,0 +1,83 @@
+package main
+
+import std.collections.{Vec, binary_search}
+import std.collections.btree.{BTreeMap}
+
+fn cmp_i64(a: i64, b: i64) -> bool {
+    return a < b
+}
+
+fn main() -> void {
+    // 1. Verify BTreeMap zero-copy get / store_node / insert / remove consistency
+    let mut m = BTreeMap[i64, i64].new()
+    defer m.drop()
+
+    let mut state: u64 = 0x123456789abcdef0 as u64
+    let mut keys = Vec[i64].with_capacity(2000)
+    defer keys.drop()
+    let mut i: i64 = 0
+    while i < 2000 {
+        state = state.wrapping_add(0x9e3779b97f4a7c15 as u64)
+        let mut z = state
+        z = (z ^ (z >> (30 as u64))).wrapping_mul(0xbf58476d1ce4e5b9 as u64)
+        z = (z ^ (z >> (27 as u64))).wrapping_mul(0x94d049bb133111eb as u64)
+        let k = builtin.to[i64]((z ^ (z >> (31 as u64))) >> (2 as u64))
+        keys.push(k)
+        let _ = m.insert(k, k ^ 0x55aa)
+        i += 1
+    }
+    assert_msg(m.len() == 2000, "BTreeMap len after 2000 inserts")
+
+    i = 0
+    while i < 2000 {
+        let k = keys[i]
+        let Some(v) = m.get(k) else {
+            assert_msg(false, "BTreeMap missing inserted key")
+            return
+        }
+        assert_msg(v[0] == (k ^ 0x55aa), "BTreeMap value mismatch")
+        i += 1
+    }
+
+    // Delete first 1000 keys, verify remaining 1000
+    i = 0
+    while i < 1000 {
+        let Some(v) = m.remove(keys[i]) else {
+            assert_msg(false, "BTreeMap remove failed")
+            return
+        }
+        assert_msg(v == (keys[i] ^ 0x55aa), "BTreeMap removed value mismatch")
+        i += 1
+    }
+    assert_msg(m.len() == 1000, "BTreeMap len after 1000 deletes")
+
+    i = 0
+    while i < 1000 {
+        match m.get(keys[i]) {
+            Some(_) => assert_msg(false, "deleted key still present"),
+            None => {},
+        }
+        i += 1
+    }
+    while i < 2000 {
+        let Some(v) = m.get(keys[i]) else {
+            assert_msg(false, "surviving key missing")
+            return
+        }
+        assert_msg(v[0] == (keys[i] ^ 0x55aa), "surviving key value mismatch")
+        i += 1
+    }
+
+    // 2. Verify slice binary_search
+    let sorted: [8]i64 = [2, 5, 9, 14, 21, 33, 48, 99]
+    match binary_search[i64](sorted[0..8], 21, cmp_i64) {
+        Ok(idx) => assert_msg(idx == 4, "binary_search hit index"),
+        Err(_) => assert_msg(false, "binary_search expected Ok"),
+    }
+    match binary_search[i64](sorted[0..8], 22, cmp_i64) {
+        Err(ins) => assert_msg(ins == 5, "binary_search insertion point"),
+        Ok(_) => assert_msg(false, "binary_search expected Err"),
+    }
+
+    println("W3 BTreeMap + slice binary_search regression PASS")
+}
