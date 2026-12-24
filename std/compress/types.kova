@@ -645,31 +645,50 @@ pub fn crc32c_bytes(buf: []u8, first: i64, last: i64) -> u32 {
     return crc ^ 0xffffffff
 }
 
+// Largest chunk length before u32 overflow on worst-case 0xff bytes with
+// initial a = b = 65520: 65520 + 5552*65520 + 255*5552*5553/2 = 4,294,931,520 < 2^32.
+const ADLER32_BASE: u32 = 65521
+const ADLER32_NMAX: i64 = 5552
+
 @no_alloc
 @pure
 pub fn adler32_slice(data: []u8) -> u32 {
     let mut a: u32 = 1
     let mut b: u32 = 0
-    let mut i = 0
-    while i < data.len() {
-        a = (a + u8_to_u32(data[i])) % 65521
-        b = (b + a) % 65521
-        i += 1
+    let len = data.len()
+    let mut pos = 0
+    while pos < len {
+        let rem = len - pos
+        let chunk = if rem > ADLER32_NMAX { ADLER32_NMAX } else { rem }
+        let slice = data[pos..pos + chunk]
+        let n_u32 = builtin.truncate[u32](chunk)
+        let mut sum_a: u32 = 0
+        let mut sum_w: u32 = 0
+        // Decouple 2nd-order prefix sum into two independent 1st-order reductions:
+        //   a_new = a + sum(d[i])
+        //   b_new = b + L*a + sum((L - i) * d[i])
+        // Combined with wrapping arithmetic and 0..slice.len() auto-BCE, LLVM
+        // auto-vectorizes this loop with zero bounds or overflow traps.
+        for i in 0..slice.len() {
+            let v = u8_to_u32(slice[i])
+            sum_a = sum_a.wrapping_add(v)
+            let w = n_u32.wrapping_sub(builtin.truncate[u32](i))
+            sum_w = sum_w.wrapping_add(v.wrapping_mul(w))
+        }
+        b = b.wrapping_add(a.wrapping_mul(n_u32)).wrapping_add(sum_w)
+        a = a.wrapping_add(sum_a)
+        a = a % ADLER32_BASE
+        b = b % ADLER32_BASE
+        pos += chunk
     }
     return (b << 16) | a
 }
 
+@no_alloc
+@pure
 pub fn adler32_bytes(buf: []u8, first: i64, last: i64) -> u32 {
     let (start, end) = checksum_range(buf.len(), first, last)
-    let mut a: u32 = 1
-    let mut b: u32 = 0
-    let mut i = start
-    while i < end {
-        a = (a + u8_to_u32(buf[i])) % 65521
-        b = (b + a) % 65521
-        i += 1
-    }
-    return (b << 16) | a
+    return adler32_slice(buf[start..end])
 }
 
 // xxHash XXH32 (used by LZ4 Frame header, block, and content checksums).
@@ -981,6 +1000,30 @@ fn checksum_range_test() -> void {
     assert_eq(adler32_bytes(b, 40, 50), 1)
     assert_eq(xxh32_bytes(b, -1, 100, 7), xxh32_slice(b, 7))
     assert_eq(xxh64_bytes(b, 100, -1, 7), xxh64_bytes(b, 0, 0, 7))
+}
+
+@test("Adler-32 decoupled NMAX reduction matches canonical vectors and worst-case 0xff boundaries")
+fn adler32_decoupled_nmax_test() -> void {
+    assert_eq(adler32_slice("".as_bytes()), 1)
+    assert_eq(adler32_slice("Wikipedia".as_bytes()), 0x11e60398)
+    assert_eq(adler32_slice("123456789".as_bytes()), 0x091e01de)
+
+    // Worst-case 0xff payload crossing 1x and 2x ADLER32_NMAX (5552) chunk boundaries
+    let mut worst: [11121]u8 = [255; 11121]
+    let lengths: [4]i64 = [5551, 5552, 5553, 11121]
+    for idx in 0..4 {
+        let n = lengths[idx]
+        let slice = worst[0..n]
+        let mut ref_a: u32 = 1
+        let mut ref_b: u32 = 0
+        for i in 0..n {
+            ref_a = (ref_a + 255) % ADLER32_BASE
+            ref_b = (ref_b + ref_a) % ADLER32_BASE
+        }
+        let expected = (ref_b << 16) | ref_a
+        assert_eq(adler32_slice(slice), expected)
+        assert_eq(adler32_bytes(worst[..], 0, n), expected)
+    }
 }
 
 // ============================================================================
