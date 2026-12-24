@@ -1,0 +1,68 @@
+package main
+
+import stage1.build_cas.{BuildCacheFs}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.runtime_abi
+
+extern "C" fn keel_env_get(name: String) -> String
+
+fn verify_blob(fs: BuildCacheFs, name: String, expected_len: i64, seed: u8) -> i32 {
+    let data = fs.read_bytes(name, expected_len) catch { return 10 }
+    defer data.drop()
+    if data.len() != expected_len { return 11 }
+    if expected_len > 0 {
+        let first = data.at(0) ?? 0
+        let mid = data.at(expected_len / 2) ?? 0
+        let last = data.at(expected_len - 1) ?? 0
+        if first != seed { return 12 }
+        if mid != builtin.lossy_to[u8]((builtin.to[i64](seed) + expected_len / 2) % 251) { return 13 }
+        if last != builtin.lossy_to[u8]((builtin.to[i64](seed) + expected_len - 1) % 251) { return 14 }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    let dir = unsafe { keel_env_get("TEST_CAS_FS_DIR") }
+    if dir == "" { return 1 }
+    let fs = BuildCacheFs.open(dir) catch { return 2 }
+    defer fs.destroy()
+
+    // 1. Exact reads at 0 B, 4096 B, 4097 B, 1 MiB (1048576 B).
+    let r0 = verify_blob(fs, "blob_0.bin", 0, 0)
+    if r0 != 0 { return 100 + r0 }
+    let r4096 = verify_blob(fs, "blob_4096.bin", 4096, 17)
+    if r4096 != 0 { return 120 + r4096 }
+    let r4097 = verify_blob(fs, "blob_4097.bin", 4097, 29)
+    if r4097 != 0 { return 140 + r4097 }
+    let r1m = verify_blob(fs, "blob_1m.bin", 1048576, 53)
+    if r1m != 0 { return 160 + r1m }
+
+    // 2. Limit boundary: size == limit succeeds (already checked above); size == limit + 1 must fail with exact error.
+    let over_msg = match fs.read_bytes("blob_4097.bin", 4096) {
+        Ok(b) => { b.drop(); "unexpected ok" },
+        Err(msg) => msg,
+    }
+    if over_msg != "CAS blob exceeds read limit" { return 201 }
+
+    // Negative limit must also fail with exact error.
+    let neg_msg = match fs.read_bytes("blob_0.bin", -1) {
+        Ok(b) => { b.drop(); "unexpected ok" },
+        Err(msg) => msg,
+    }
+    if neg_msg != "CAS blob exceeds read limit" { return 202 }
+
+    // 3. Security boundaries: symlink and '..' traversal must be rejected.
+    let sym_ok = match fs.read_bytes("escape_link.bin", 1024) {
+        Ok(b) => { b.drop(); true },
+        Err(_msg) => false,
+    }
+    if sym_ok { return 203 }
+
+    let trav_ok = match fs.read_bytes("../outside.bin", 1024) {
+        Ok(b) => { b.drop(); true },
+        Err(_msg) => false,
+    }
+    if trav_ok { return 204 }
+
+    return 0
+}

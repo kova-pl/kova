@@ -266,29 +266,52 @@ fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> 
     while true {
         let n = unsafe { kd_chunk(fd, buf.as_mut_ptr(), 32768) }
         if n <= 0 { break }
+        buf.set_len(n)
         let mut job = pool.jobs.index_get(j)
         job.emitted = true
         pool.jobs.set(j, job)
-        if job.client < 0 { continue }
-        buf.set_len(n)
         let deadline = daemon_deadline_ms(500)
-        if !daemon_send_header(job.client, kind, n, deadline) ||
-           !host_uds_transfer(job.client, buf, 0, n, true, deadline) { return false }
-        let chunk = buf.to_str_raw() catch { "" }
-        if chunk != "" && job.key != "" {
-            for other in pool.jobs {
-                if other.key != job.key || other.pid != -1 || other.client < 0 { continue }
-                let forwarded = replace_all(chunk, job.workspace, other.workspace)
-                let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch { continue }
-                let forwarded_len = forwarded_bytes.len()
-                let sent = daemon_send_header(other.client, kind, forwarded_len, deadline) &&
-                    host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, deadline)
-                forwarded_bytes.drop()
-                if !sent {
-                    host_uds_close(other.client)
-                }
+        if job.client >= 0 {
+            if !daemon_send_header(job.client, kind, n, deadline) ||
+               !host_uds_transfer(job.client, buf, 0, n, true, deadline) {
+                host_uds_close(job.client)
+                job.client = -1
+                pool.jobs.set(j, job)
             }
         }
+        let chunk = buf.to_str_raw() catch { "" }
+        let mut active_followers: i64 = 0
+        if job.key != "" {
+            let mut k: i64 = 0
+            while k < pool.jobs.len() {
+                let mut other = pool.jobs.index_get(k)
+                if other.key == job.key && other.pid == -1 && other.client >= 0 {
+                    if chunk != "" {
+                        let forwarded = replace_all(chunk, job.workspace, other.workspace)
+                        let forwarded_bytes = DomainBytes.owned_from_str(forwarded) catch {
+                            active_followers += 1
+                            k += 1
+                            continue
+                        }
+                        let forwarded_len = forwarded_bytes.len()
+                        let sent = daemon_send_header(other.client, kind, forwarded_len, deadline) &&
+                            host_uds_transfer(other.client, forwarded_bytes, 0, forwarded_len, true, deadline)
+                        forwarded_bytes.drop()
+                        if !sent {
+                            host_uds_close(other.client)
+                            other.client = -1
+                            pool.jobs.set(k, other)
+                        } else {
+                            active_followers += 1
+                        }
+                    } else {
+                        active_followers += 1
+                    }
+                }
+                k += 1
+            }
+        }
+        if job.client < 0 && active_followers == 0 { return false }
         if !drain { break }
     }
     return true

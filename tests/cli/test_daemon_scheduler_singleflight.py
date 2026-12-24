@@ -146,5 +146,115 @@ class DaemonSchedulerSingleflightTests(unittest.TestCase):
         self.assertIn("rss_throttled", scheduler)
 
 
+    def test_leader_disconnect_preserves_follower_diagnostics_and_exit_code(self):
+        primed = self.project("prime-f4-leader")
+        self.assertEqual(self.run_check(primed).returncode, 0)
+        bad_a = self.project("f4-bad-a", broken=True)
+        bad_b = self.project("f4-bad-b", broken=True)
+
+        worker_pid = self.status()["workers"][0]["pid"]
+        os.kill(worker_pid, signal.SIGSTOP)
+        try:
+            leader = subprocess.Popen(
+                [KOVA, "check", str(bad_a)], cwd=bad_a,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.15)
+            follower = subprocess.Popen(
+                [KOVA, "check", str(bad_b)], cwd=bad_b,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.25)
+            leader.kill()
+            leader.wait(timeout=10)
+            leader.stdout.close()
+            leader.stderr.close()
+        finally:
+            os.kill(worker_pid, signal.SIGCONT)
+
+        f_out, f_err = follower.communicate(timeout=120)
+        self.assertNotEqual(follower.returncode, 0, f"follower should fail on broken project: {f_out}{f_err}")
+        self.assertTrue(len((f_out + f_err).strip()) > 0, "follower lost diagnostics after leader disconnect")
+
+    def test_follower_disconnect_does_not_corrupt_reused_fd(self):
+        primed = self.project("prime-f4-follower")
+        self.assertEqual(self.run_check(primed).returncode, 0)
+        bad_a = self.project("f4-fd-bad-a", broken=True)
+        bad_b = self.project("f4-fd-bad-b", broken=True)
+        good = self.project("f4-fd-good", broken=False)
+
+        worker_pid = self.status()["workers"][0]["pid"]
+        os.kill(worker_pid, signal.SIGSTOP)
+        try:
+            leader = subprocess.Popen(
+                [KOVA, "check", str(bad_a)], cwd=bad_a,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.15)
+            follower = subprocess.Popen(
+                [KOVA, "check", str(bad_b)], cwd=bad_b,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.2)
+            follower.kill()
+            follower.wait(timeout=10)
+            follower.stdout.close()
+            follower.stderr.close()
+            # Connect a fresh client right after follower disconnect to exercise FD reuse.
+            fresh = subprocess.Popen(
+                [KOVA, "check", str(good)], cwd=good,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.15)
+        finally:
+            os.kill(worker_pid, signal.SIGCONT)
+
+        l_out, l_err = leader.communicate(timeout=120)
+        g_out, g_err = fresh.communicate(timeout=120)
+        self.assertNotEqual(leader.returncode, 0, l_out + l_err)
+        self.assertEqual(fresh.returncode, 0, f"fresh client corrupted by stale FD: {g_out} {g_err}")
+        self.assertNotIn("broken", g_out + g_err)
+
+    def test_all_clients_disconnect_reaps_orphan_worker(self):
+        primed = self.project("prime-f4-orphan")
+        self.assertEqual(self.run_check(primed).returncode, 0)
+        bad_a = self.project("f4-orphan-a", broken=True)
+        bad_b = self.project("f4-orphan-b", broken=True)
+
+        worker_pid = self.status()["workers"][0]["pid"]
+        os.kill(worker_pid, signal.SIGSTOP)
+        try:
+            leader = subprocess.Popen(
+                [KOVA, "check", str(bad_a)], cwd=bad_a,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.15)
+            follower = subprocess.Popen(
+                [KOVA, "check", str(bad_b)], cwd=bad_b,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.2)
+            leader.kill()
+            follower.kill()
+            leader.wait(timeout=10)
+            follower.wait(timeout=10)
+            for proc in (leader, follower):
+                proc.stdout.close()
+                proc.stderr.close()
+        finally:
+            os.kill(worker_pid, signal.SIGCONT)
+
+        # Daemon must remain healthy and serve subsequent checks cleanly.
+        after = self.run_check(primed)
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        self.assertIsInstance(self.status(), dict)
+
 if __name__ == "__main__":
     unittest.main()
