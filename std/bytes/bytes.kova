@@ -242,13 +242,30 @@ impl Bytes {
         let limit = buffer_limit(1, 8) - BYTES_PREFIX
         if capacity > limit { return Err(BytesErr.CapacityExceeded) }
         let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
+        return self.reallocate_to(next)
+    }
+
+    /// Discard spare storage, including any previously truncated tail.
+    pub fn shrink_to_fit(mut self) -> void {
+        if self.count == self.capacity() { return }
+        self.reallocate_to(self.count) catch { assert_msg(false, "Bytes shrink failed") }
+    }
+
+    fn reallocate_to(mut self, next: i64) -> Result[void, BytesErr] {
+        let cap = self.capacity()
         let old = self.header()
         let manager = buffer_manager(if cap == 0 { self.data } else { old }, self.tagged)
+        if next == 0 {
+            buffer_free(old, self.tagged, 8)
+            self.data = manager
+            self.tagged = self.tagged & CUSTOM_MEM_BIT
+            return Ok(void)
+        }
         let header = buffer_alloc(manager, next + BYTES_PREFIX, 8)
         if header == 0 { return Err(BytesErr.OutOfMemory) }
         let data = header + BYTES_PREFIX
         let retained = if cap == 0 { 0 } else { unsafe { ptr_load[i64](self.data - 8, 0) } }
-        let initialized = if retained > self.count { retained } else { self.count }
+        let initialized = if retained > self.count && retained <= next { retained } else { self.count }
         if initialized > 0 { buffer_copy(data, self.data, initialized) }
         unsafe {
             ptr_store[i64](data - 8, 0, initialized)
@@ -262,6 +279,26 @@ impl Bytes {
         buffer_free(old, self.tagged, 8)
         self.data = data
         self.tagged = (self.tagged & CUSTOM_MEM_BIT) | next
+        return Ok(void)
+    }
+
+    /// Copy a half-open range as if through a temporary buffer.
+    pub fn copy_within(mut self, src_start: i64, src_end: i64, dest: i64) -> Result[void, BytesErr] {
+        if src_start < 0 || src_end < src_start || src_end > self.count || dest < 0 {
+            return Err(BytesErr.OutOfBounds)
+        }
+        let n = src_end - src_start
+        if dest > self.count - n { return Err(BytesErr.OutOfBounds) }
+        let mut bytes = self.as_mut_slice()
+        if dest > src_start && dest < src_end {
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                bytes[dest + i] = bytes[src_start + i]
+            }
+        } else {
+            for i in 0..n { bytes[dest + i] = bytes[src_start + i] }
+        }
         return Ok(void)
     }
 

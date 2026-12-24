@@ -1,0 +1,233 @@
+package sync_arc_oncelock
+import std.collections.{Vec}
+import std.sync.{Arc}
+import std.sync.once_lock.{OnceLock}
+import std.sync.atomic.{SyncAtomicI64}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+
+fn read_i64(value: i64) -> i64 { return value }
+
+@test
+fn test_arc_shared() -> void {
+    let a = Arc[i64].new(42)
+    assert_eq(a.strong_count(), 1)
+    let b = a.clone()
+    assert_eq(a.strong_count(), 2)
+    assert_eq(b.with_ref(read_i64), 42)
+    assert_eq(b.read(), 42)
+    let copy = b.unwrap_or_clone()
+    assert_eq(copy, 42)
+    assert_eq(a.strong_count(), 1)
+    let original = a.unwrap_or_clone()
+    assert_eq(original, 42)
+}
+
+fn first() -> i64 { return 77 }
+fn unexpected() -> i64 {
+    assert_msg(false, "initializer ran twice")
+    return 0
+}
+
+@test
+fn test_once_lazy() -> void {
+    let cell = OnceLock[i64].new()
+    assert(!cell.is_initialized())
+    assert(cell.with_get(read_i64).is_none())
+    assert(cell.get_cloned().is_none())
+    assert_eq(cell.with_or_init(first, read_i64), 77)
+    assert(cell.is_initialized())
+    if let Some(v) = cell.with_get(read_i64) { assert_eq(v, 77) } else { assert(false) }
+    if let Some(v) = cell.get_cloned() { assert_eq(v, 77) } else { assert(false) }
+    assert_eq(cell.with_or_init(unexpected, read_i64), 77)
+    let inner = cell.into_inner()
+    if let Some(n) = inner { assert_eq(n, 77) } else { assert(false) }
+}
+
+@test
+fn test_once_set() -> void {
+    let cell = OnceLock[i64].new()
+    assert(cell.set(13).is_ok())
+    if let Err(v) = cell.set(19) { assert_eq(v, 19) } else { assert(false) }
+    if let Some(v) = cell.with_get(read_i64) { assert_eq(v, 13) } else { assert(false) }
+    assert_eq(cell.with_or_init(unexpected, read_i64), 13)
+    cell.drop()
+}
+
+@test
+fn test_once_empty() -> void {
+    let cell = OnceLock[i64].new()
+    let inner = cell.into_inner()
+    assert(inner.is_none())
+}
+
+@test
+fn test_arc_try_unwrap() -> void {
+    let a = Arc[i64].new(11)
+    let b = a.clone()
+    if let Err(move owner) = b.try_unwrap() {
+        assert_eq(owner.strong_count(), 2)
+        owner.drop()
+    } else { assert(false) }
+    assert_eq(a.strong_count(), 1)
+    if let Ok(v) = a.try_unwrap() { assert_eq(v, 11) } else { assert(false) }
+}
+
+@unique
+struct Ticket { number: i64 }
+
+impl Ticket {
+    pub fn clone(self) -> Ticket { return Ticket { number: self.number + 1 } }
+}
+
+@test
+fn test_arc_clone_payload() -> void {
+    let a = Arc[Ticket].new(Ticket { number: 7 })
+    let b = a.clone()
+    let duplicate = b.unwrap_or_clone()
+    assert_eq(duplicate.number, 8)
+    let original = a.unwrap_or_clone()
+    assert_eq(original.number, 7)
+}
+
+@test
+fn test_last_owner_drops_payload() -> void {
+    let value = Arc[i64].new(5)
+    let outer = Arc[Arc[i64]].new(value.clone())
+    let other = outer.clone()
+    outer.drop()
+    assert_eq(value.strong_count(), 2)
+    other.drop()
+    assert_eq(value.strong_count(), 1)
+    value.drop()
+}
+
+@test
+fn test_once_owns_payload() -> void {
+    let value = Arc[i64].new(5)
+    let cell = OnceLock[Arc[i64]].new()
+    assert(cell.set(value.clone()).is_ok())
+    assert_eq(value.strong_count(), 2)
+    let inner = cell.into_inner()
+    if let Some(move owner) = move inner {
+        assert_eq(owner.strong_count(), 2)
+        owner.drop()
+    } else { assert(false) }
+    assert_eq(value.strong_count(), 1)
+    value.drop()
+}
+
+@test
+fn test_racing_initializers() -> void {
+    let cell = Arc[OnceLock[i64]].new(OnceLock[i64].new())
+    defer cell.drop()
+    let calls = SyncAtomicI64.new(0)
+    defer calls.drop()
+    let manager = TaskMgr.isolated(2, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    for i in 0..4 {
+        let shared = cell.clone()
+        let counter = calls.retain()
+        assert(scope.spawn(move || {
+            defer shared.drop()
+            defer counter.drop()
+            let result = shared.with_ref(|lock| {
+                return lock.with_or_init(|| {
+                    assert(counter.fetch_add(1, .Relaxed).is_ok())
+                    return 91
+                }, read_i64)
+            })
+            assert_eq(result, 91)
+        }).is_ok())
+    }
+    assert(scope.join().is_ok())
+    assert_eq(calls.load(.Acquire) catch { 0 }, 1)
+    assert_eq(cell.strong_count(), 1)
+}
+
+@test
+fn test_arc_string() -> void {
+    let a = Arc[String].new("shared")
+    let b = a.clone()
+    let copy = b.unwrap_or_clone()
+    assert(copy == "shared")
+    assert_eq(a.strong_count(), 1)
+    a.drop()
+    assert(copy == "shared")
+}
+
+@test
+fn test_once_drop_and_reject() -> void {
+    let value = Arc[i64].new(9)
+    let cell = OnceLock[Arc[i64]].new()
+    assert(cell.set(value.clone()).is_ok())
+    if let Err(rejected) = cell.set(value.clone()) {
+        assert_eq(value.strong_count(), 3)
+        rejected.drop()
+    } else { assert(false) }
+    assert_eq(value.strong_count(), 2)
+    if let Some(count) = cell.with_get(|a| { return a.strong_count() }) {
+        assert_eq(count, 2)
+    } else { assert(false) }
+    assert_eq(value.strong_count(), 2)
+    cell.drop()
+    assert_eq(value.strong_count(), 1)
+    value.drop()
+}
+
+@test
+fn test_scoped_read_outlives_owner() -> void {
+    let a = Arc[Ticket].new(Ticket { number: 21 })
+    assert_eq(a.with_ref(|t| { return t.number }), 21)
+    let cloned_arc = a.read()
+    assert_eq(cloned_arc.number, 22)
+    a.drop()
+    assert_eq(cloned_arc.number, 22)
+
+    let cell = OnceLock[Ticket].new()
+    assert(cell.set(Ticket { number: 30 }).is_ok())
+    if let Some(n) = cell.with_get(|t| { return t.number }) {
+        assert_eq(n, 30)
+    } else { assert(false) }
+    let cloned_cell = cell.get_cloned()
+    cell.drop()
+    if let Some(t) = cloned_cell {
+        assert_eq(t.number, 31)
+    } else { assert(false) }
+
+    let str_cell = OnceLock[String].new()
+    let ready_len = str_cell.with_or_init(|| { return "ready" }, |s| { return s.len() })
+    assert_eq(ready_len, 5)
+    let cloned_str = str_cell.get_cloned()
+    str_cell.drop()
+    if let Some(s) = cloned_str { assert(s == "ready") } else { assert(false) }
+
+    let mut bytes = Vec[u8].new()
+    bytes.push(10)
+    bytes.push(20)
+    let shared_bytes = Arc[Vec[u8]].new(move bytes)
+    let first_byte = shared_bytes.with_ref(|v| {
+        let s = v.as_slice()
+        return s[0]
+    })
+    shared_bytes.with_ref(|v| { assert_eq(v.as_slice().len(), 2) })
+    shared_bytes.drop()
+    assert_eq(first_byte, 10)
+
+    let vec_cell = OnceLock[Vec[u8]].new()
+    let init_byte = vec_cell.with_or_init(|| {
+        let mut v = Vec[u8].new()
+        v.push(42)
+        return move v
+    }, |v| {
+        let s = v.as_slice()
+        return s[0]
+    })
+    if let Some(len) = vec_cell.with_get(|v| { return v.as_slice().len() }) {
+        assert_eq(len, 1)
+    } else { assert(false) }
+    vec_cell.drop()
+    assert_eq(init_byte, 42)
+}

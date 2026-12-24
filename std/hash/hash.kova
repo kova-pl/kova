@@ -9,6 +9,7 @@ package std.hash
 
 import crc
 import xxh3
+import std.encoding.{ByteString, u64_encode_le}
 
 
 @pure
@@ -22,4 +23,70 @@ pub fn fnv1a_64(bytes: []u8) -> u64 {
         index += 1
     }
     return hash
+}
+
+pub trait Hasher {
+    fn finish(self) -> u64
+    fn write(mut self, bytes: []u8) -> void
+    /// Append the eight little-endian bytes of v.
+    fn write_u64(mut self, v: u64) -> void
+}
+
+/// Each call must start a fresh stream with the same configuration.
+pub trait BuildHasher {
+    type H: Hasher
+    fn build_hasher(self) -> Self.H
+
+    /// HashMap keys provide a stable 64-bit fingerprint. External builders
+    /// should implement this explicitly for generic dispatch across packages.
+    fn hash_u64(self, v: u64) -> u64 {
+        let mut stream = self.build_hasher()
+        stream.write_u64(v)
+        return stream.finish()
+    }
+}
+
+/// Streaming XXH3-64. Reading the digest leaves the stream open.
+pub struct DefaultHasher {
+    state: Xxh3State,
+}
+
+impl DefaultHasher {
+    pub fn new() -> DefaultHasher { return DefaultHasher.with_seed(0) }
+
+    pub fn with_seed(seed: u64) -> DefaultHasher {
+        return DefaultHasher { state: Xxh3State.with_seed(seed) }
+    }
+}
+
+impl Hasher for DefaultHasher {
+    pub fn finish(self) -> u64 { return self.state.digest64() }
+
+    pub fn write(mut self, bytes: []u8) -> void {
+        self.state.update(ByteString.from_slice(bytes))
+    }
+
+    pub fn write_u64(mut self, v: u64) -> void {
+        self.state.update(u64_encode_le(v))
+    }
+}
+
+pub struct XxHash3Builder {
+    seed: u64,
+}
+
+impl XxHash3Builder {
+    pub fn new() -> XxHash3Builder { return XxHash3Builder.with_seed(0) }
+
+    pub fn with_seed(seed: u64) -> XxHash3Builder {
+        return XxHash3Builder { seed: seed }
+    }
+}
+
+impl BuildHasher for XxHash3Builder {
+    type H = DefaultHasher
+
+    pub fn build_hasher(self) -> DefaultHasher {
+        return DefaultHasher.with_seed(self.seed)
+    }
 }

@@ -93,7 +93,12 @@ pub fn parse_pattern_atom(p: SyntaxParser) -> u32 {
 
     // Negative integer literal pattern `-42`
     if p.consume_kind(TOK_MINUS) {
-        if p.peek_kind() == TOK_INT || p.peek_kind() == TOK_FLOAT {
+        if p.peek_kind() == TOK_INT {
+            let (mag, suffix) = split_integer_literal(p, p.peek_text())
+            p.advance()
+            return p.arena.alloc_node(AST_PAT_LIT, 1, p.span_from(start), syn_to_u32(TOK_INT), mag, suffix, 0)
+        }
+        if p.peek_kind() == TOK_FLOAT {
             let k = syn_to_u32(p.peek_kind())
             let s = p.arena.intern_str(p.peek_text())
             p.advance()
@@ -105,7 +110,12 @@ pub fn parse_pattern_atom(p: SyntaxParser) -> u32 {
 
     // Literal patterns: int, char, str, float
     let k = p.peek_kind()
-    if k == TOK_INT || k == TOK_CHAR || k == TOK_STR || k == TOK_FLOAT {
+    if k == TOK_INT {
+        let (mag, suffix) = split_integer_literal(p, p.peek_text())
+        p.advance()
+        return p.arena.alloc_node(AST_PAT_LIT, AST_FLAG_NONE, p.span_from(start), syn_to_u32(k), mag, suffix, 0)
+    }
+    if k == TOK_CHAR || k == TOK_STR || k == TOK_FLOAT {
         let s = p.arena.intern_str(p.peek_text())
         p.advance()
         return p.arena.alloc_node(AST_PAT_LIT, AST_FLAG_NONE, p.span_from(start), syn_to_u32(k), s, 0, 0)
@@ -624,6 +634,18 @@ fn parse_match_expr(p: SyntaxParser, start: i64) -> u32 {
         let _arrow = p.expect_kind(TOK_FAT_ARROW, "`=>` before match arm body")
         let body = if p.peek_kind() == TOK_LBRACE {
             invoke_block_hook(p)
+        } else if p.at_kw("return") {
+            // Lower the shorthand to the same block as { return value }.
+            let rstart = p.pos()
+            p.advance()
+            let k = p.peek_kind()
+            let mut value: u32 = AST_NONE
+            if p.same_line_as_prev() && k != TOK_COMMA && k != TOK_SEMI && k != TOK_RBRACE && k != TOK_EOF {
+                value = parse_expr(p, 1, false, false)
+            }
+            let span = p.span_from(rstart)
+            let stmt = p.arena.alloc_node(AST_STMT_RETURN, AST_FLAG_NONE, span, value, AST_NONE, 0, 0)
+            p.arena.alloc_node(AST_BLOCK, AST_FLAG_NONE, span, p.arena.push_extra(stmt), 1, 0, 0)
         } else {
             parse_expr(p, 1, false, false)
         }
@@ -805,11 +827,7 @@ fn parse_atom(p: SyntaxParser, before_block: bool, match_subject: bool) -> u32 {
     }
 
     // Scalar literals
-    if k == TOK_INT {
-        p.advance()
-        let sid = p.arena.intern_str(text)
-        return p.arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, p.span_from(start), sid, 0, 0, 0)
-    }
+    if k == TOK_INT { return parse_integer_literal(p) }
     if k == TOK_FLOAT {
         p.advance()
         let sid = p.arena.intern_str(text)
@@ -1075,6 +1093,24 @@ struct PrattFrame {
     start: i64,
 }
 
+fn newline_starts_closure(p: SyntaxParser, start: i64) -> bool {
+    if p.peek_kind() == TOK_PIPE {
+        if p.at_kw_at(1, "move") || p.at_kw_at(1, "mut") { return true }
+        if p.peek_kind_at(1) != TOK_IDENT { return false }
+        let next = p.peek_kind_at(2)
+        return next == TOK_PIPE || next == TOK_COLON || next == TOK_COMMA
+    }
+    if p.peek_kind() != TOK_OROR { return false }
+    if p.peek_kind_at(1) == TOK_LBRACE || p.peek_kind_at(1) == TOK_ARROW { return true }
+    // An expression-bodied || is ambiguous. Keep indented logical OR
+    // continuations, but leave an aligned closure for the next statement.
+    let mut first = start
+    while first > 0 && p.token_line_at(first - 1) == p.token_line_at(start) {
+        first -= 1
+    }
+    return p.span_at(p.pos()).col <= p.span_at(first).col
+}
+
 pub fn parse_expr(p: SyntaxParser, min_prec: i64, before_block: bool, match_subject: bool) -> u32 {
     let start = p.pos()
     if !p.enter_expr() {
@@ -1095,9 +1131,13 @@ pub fn parse_expr(p: SyntaxParser, min_prec: i64, before_block: bool, match_subj
         let k = p.peek_kind()
         let prec = syntax_binary_precedence(k)
         if prec < min_prec { break }
-        // Kova ASI line-continuation rule: binary ops require same line except `orelse`/`catch`/`??`.
-        if k != TOK_ORELSE && k != TOK_CATCH && k != TOK_QUESTION_QUESTION && !p.same_line_as_prev() {
-            break
+        // A newline before negation, address-of or dereference starts a new expression.
+        // This also leaves negative patterns (including guards and alternatives)
+        // for the next match arm.
+        if !p.same_line_as_prev() {
+            if k == TOK_CONCAT || k == TOK_STAR || k == TOK_MINUS || k == TOK_AMP { break }
+            if newline_starts_closure(p, start) { break }
+            if k == TOK_PIPE && p.token_kind_at(p.pos() - 1) == TOK_RBRACE { break }
         }
 
         // Fold pending frames whose binding power exceeds this operator's precedence.

@@ -1,0 +1,167 @@
+//! A single-assignment cell. Initializers must not reenter the same cell.
+package std.sync.once_lock
+
+import core.atomic.{atomic_load_i64, atomic_store_i64, atomic_cmpxchg_i64_relaxed_failure}
+import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.meta
+
+extern "C" fn kova_carrier_yield_once() -> void
+
+const UNINIT: i64 = 0
+const INITIALIZING: i64 = 1
+const INIT: i64 = 2
+
+// Places one atomic state word before an aligned, initially empty payload slot.
+// All operations are package-private; ownership transfers consume the slot and
+// inspect its state word directly so destruction/extraction cannot double-free.
+@unique
+struct OnceSlot[T] {
+    base: i64,
+    address: i64,
+}
+
+impl[T] OnceSlot[T] {
+    fn allocate() -> OnceSlot[T] {
+        let align = builtin.align_of[T]()
+        let base = __alloc_state(8 + align + builtin.size_of[T]())
+        assert_msg(base != 0, "std.sync: out of memory")
+        atomic_store_i64(builtin.lossy_to[usize](base), UNINIT, .Relaxed)
+        return OnceSlot[T] { base: base, address: (base + 8 + align - 1) & -align }
+    }
+
+    fn word(self) -> usize { return builtin.lossy_to[usize](self.base) }
+
+    fn pointer(self) -> *mut T {
+        return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
+    }
+
+    fn is_initialized(self) -> bool {
+        return atomic_load_i64(self.word(), .Acquire) == INIT
+    }
+
+    fn write(self, move value: T) {
+        let storage = self.pointer()
+        unsafe { *storage = move value }
+    }
+
+    fn read_owned(move self) -> T {
+        assert_msg(self.is_initialized(), "OnceLock: read uninitialized slot")
+        atomic_store_i64(self.word(), UNINIT, .Release)
+        defer __free_state(self.base)
+        let storage = self.pointer()
+        return unsafe { *storage }
+    }
+
+    fn destroy(move self) {
+        let initialized = self.is_initialized()
+        atomic_store_i64(self.word(), UNINIT, .Release)
+        defer __free_state(self.base)
+        if initialized {
+            let storage = self.pointer()
+            unsafe { builtin.drop_in_place[T](*storage) }
+        }
+    }
+}
+
+@trusted_sync
+@unique
+pub struct OnceLock[T] {
+    slot: OnceSlot[T],
+}
+
+impl[T] OnceLock[T] {
+    pub fn new() -> OnceLock[T] {
+        return OnceLock[T] { slot: OnceSlot[T].allocate() }
+    }
+
+    pub fn is_initialized(self) -> bool {
+        return self.slot.is_initialized()
+    }
+
+    /// Runs `f` with a borrow of the initialized payload, or returns `None` if
+    /// the cell is not yet initialized. Never waits for an in-progress initializer.
+    /// Requires `R: BitwiseCopy` so payload-derived slices and references cannot escape.
+    @effects_of(f)
+    pub fn with_get[R: BitwiseCopy](self, f: fn(T) -> R) -> Option[R] {
+        if !self.is_initialized() { return None }
+        let storage = self.slot.pointer()
+        return Some(unsafe { f(*storage) })
+    }
+
+    // Only the winner may write. Losers acquire the published value or
+    // retry if the initializer unwound before publication.
+    fn claim(self) -> bool {
+        let word = self.slot.word()
+        while true {
+            let state = atomic_load_i64(word, .Acquire)
+            if state == INIT { return false }
+            if state == UNINIT {
+                if atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, INITIALIZING, 0, .Acquire) {
+                    return true
+                }
+            } else {
+                unsafe { kova_carrier_yield_once() }
+            }
+        }
+    }
+
+    fn publish(self, move value: T) {
+        self.slot.write(move value)
+        atomic_store_i64(self.slot.word(), INIT, .Release)
+    }
+
+    pub fn set(self, move value: T) -> Result[void, T] {
+        if !self.claim() { return Err(move value) }
+        self.publish(move value)
+        return Ok(void)
+    }
+
+    /// Initializes the cell if empty, then runs `f` with a borrow of the payload.
+    /// Requires `R: BitwiseCopy` so payload-derived slices and references cannot escape.
+    pub fn with_or_init[R: BitwiseCopy](self, init: fn() -> T, f: fn(T) -> R) -> R {
+        if self.claim() {
+            errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)
+            self.publish(init())
+        }
+        let storage = self.slot.pointer()
+        return unsafe { f(*storage) }
+    }
+
+    pub fn into_inner(move self) -> Option[T] {
+        if self.is_initialized() {
+            return Some(self.slot.read_owned())
+        }
+        self.slot.destroy()
+        return None
+    }
+}
+
+impl[T: Clone] OnceLock[T] {
+    /// Returns a cloned copy of the payload if initialized.
+    pub fn get_cloned(self) -> Option[T] {
+        if !self.is_initialized() { return None }
+        let storage = self.slot.pointer()
+        return Some(clone_payload[T](unsafe { *storage }))
+    }
+}
+
+impl[T] Drop for OnceLock[T] {
+    fn drop(move self) {
+        self.slot.destroy()
+    }
+}
+
+// The bootstrap compiler cannot resolve .clone() on primitive receivers.
+// Specialize those copies at compile time and dispatch user clone methods
+// on a borrow, so the original never leaves its slot.
+struct OncePayload[T] { value: T }
+
+fn clone_payload[T: Clone](value: T) -> T {
+    comptime for field in meta.fields(comptime OncePayload[T]) {
+        comptime if field.is_int { return value }
+        else comptime if field.is_string { return value }
+        else comptime if field.is_bool { return value }
+        else comptime if field.is_float { return value }
+        else { return value.clone() }
+    }
+}

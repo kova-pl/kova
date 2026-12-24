@@ -397,11 +397,26 @@ fn decimal_end(bytes: []u8, start: i64) -> i64 {
     return pos
 }
 
-/// Parse a complete finite decimal, with optional sign and exponent.
-pub fn parse_f64(text: String) -> Option[f64] {
+pub enum ParseNumberError {
+    Invalid,
+    Overflow,
+}
+
+struct DecimalParts {
+    negative: bool,
+    digits_start: i64,
+    digits_end: i64,
+    significant_digits: i64,
+    exponent: i64,
+}
+
+const F32_INFINITY_BITS: u32 = 0x7f800000
+const DECIMAL_EXPONENT_TRACKING_LIMIT: i64 = 1000000
+
+fn valid_decimal(text: String) -> bool {
     let bytes = text.as_bytes()
     let size = bytes.len()
-    if size == 0 { return None }
+    if size == 0 { return false }
     let start = if bytes[0] == 43 || bytes[0] == 45 { 1 } else { 0 }
     let mut pos = decimal_end(bytes, start)
     let mut digits = pos - start
@@ -410,18 +425,331 @@ pub fn parse_f64(text: String) -> Option[f64] {
         pos = decimal_end(bytes, fraction)
         digits += pos - fraction
     }
-    if digits == 0 { return None }
+    if digits == 0 { return false }
     if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
         pos += 1
         if pos < size && (bytes[pos] == 43 || bytes[pos] == 45) { pos += 1 }
         let end = decimal_end(bytes, pos)
-        if end == pos { return None }
+        if end == pos { return false }
         pos = end
     }
-    if pos != size { return None }
+    return pos == size
+}
+
+fn parse_decimal(text: String) -> Result[f64, ParseNumberError] {
+    if !valid_decimal(text) { return Err(ParseNumberError.Invalid) }
     let decimal = unsafe { keel_json_decimal_point() }
     let normalized = if decimal == "." { text } else { replace_all(text, ".", decimal) }
     let value = unsafe { keel_json_parse_f64(normalized) }
-    if value - value != 0.0 { return None }
+    if value - value != 0.0 { return Err(ParseNumberError.Overflow) }
+    return Ok(value)
+}
+
+fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
+    let size = bytes.len()
+    if size == 0 { return Err(ParseNumberError.Invalid) }
+
+    let mut pos: i64 = 0
+    let mut negative = false
+    if bytes[0] == 43 || bytes[0] == 45 {
+        negative = bytes[0] == 45
+        pos = 1
+    }
+
+    let mut digit_count: i64 = 0
+    let mut significant_ordinal: i64 = 0
+    let mut fraction_digits: i64 = 0
+    let mut first_nonzero: i64 = -1
+    while pos < size && bytes[pos] >= 48 && bytes[pos] <= 57 {
+        if bytes[pos] != 48 {
+            if first_nonzero < 0 {
+                first_nonzero = pos
+                significant_ordinal = digit_count
+            }
+        }
+        digit_count += 1
+        pos += 1
+    }
+    if pos < size && bytes[pos] == 46 {
+        pos += 1
+        while pos < size && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            if bytes[pos] != 48 {
+                if first_nonzero < 0 {
+                    first_nonzero = pos
+                    significant_ordinal = digit_count
+                }
+            }
+            digit_count += 1
+            fraction_digits += 1
+            pos += 1
+        }
+    }
+    if digit_count == 0 { return Err(ParseNumberError.Invalid) }
+
+    let digits_end = pos
+    let exponent_bound: i64 = 9223372036854775807
+    let mut explicit_exponent: i64 = 0
+    if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
+        pos += 1
+        let mut exponent_negative = false
+        if pos < size && (bytes[pos] == 43 || bytes[pos] == 45) {
+            exponent_negative = bytes[pos] == 45
+            pos += 1
+        }
+        if pos == size || bytes[pos] < 48 || bytes[pos] > 57 {
+            return Err(ParseNumberError.Invalid)
+        }
+        while pos < size && bytes[pos] >= 48 && bytes[pos] <= 57 {
+            let digit = builtin.to[i64](bytes[pos] - 48)
+            if explicit_exponent > (exponent_bound - digit) / 10 {
+                explicit_exponent = exponent_bound
+            } else {
+                explicit_exponent = explicit_exponent * 10 + digit
+            }
+            pos += 1
+        }
+        if exponent_negative { explicit_exponent = -explicit_exponent }
+    }
+    if pos != size { return Err(ParseNumberError.Invalid) }
+
+    if first_nonzero < 0 {
+        return Ok(DecimalParts {
+            negative: negative, digits_start: 0, digits_end: 0, significant_digits: 0, exponent: 0,
+        })
+    }
+
+    let exponent = explicit_exponent.checked_sub(fraction_digits) ??
+        if explicit_exponent < 0 { -9223372036854775807 } else { 9223372036854775807 }
+
+    return Ok(DecimalParts {
+        negative: negative, digits_start: first_nonzero, digits_end: digits_end,
+        significant_digits: digit_count - significant_ordinal, exponent: exponent,
+    })
+}
+
+// Little-endian base 2^32 limbs. Zero has no limbs.
+@unique
+struct DecimalBigUint {
+    limbs: Vec[u64],
+}
+
+impl Drop for DecimalBigUint {
+    fn drop(move self) -> void {
+        self.limbs.drop()
+    }
+}
+
+impl DecimalBigUint {
+    fn zero() -> DecimalBigUint {
+        return DecimalBigUint { limbs: Vec[u64].new() }
+    }
+
+    fn one() -> DecimalBigUint { return DecimalBigUint.from_u64(1) }
+
+    fn from_u64(value: u64) -> DecimalBigUint {
+        let mut result = DecimalBigUint.zero()
+        if value != 0 { result.limbs.push(value & 0xffffffff) }
+        if value >> 32 != 0 { result.limbs.push(value >> 32) }
+        return result
+    }
+
+    fn is_zero(self) -> bool { return self.limbs.len() == 0 }
+
+    fn bit_len(self) -> i64 {
+        if self.is_zero() { return 0 }
+        let last = self.limbs.len() - 1
+        let mut bits = last * 32
+        let mut top = self.limbs[last]
+        while top != 0 {
+            bits += 1
+            top = top >> 1
+        }
+        return bits
+    }
+
+    fn cmp(self, other: DecimalBigUint) -> i64 {
+        let mut i = self.limbs.len()
+        if i != other.limbs.len() { return i - other.limbs.len() }
+        while i > 0 {
+            i -= 1
+            if self.limbs[i] < other.limbs[i] { return -1 }
+            if self.limbs[i] > other.limbs[i] { return 1 }
+        }
+        return 0
+    }
+
+    fn add(mut self, digit: u32) -> void {
+        let mut carry = builtin.to[u64](digit)
+        let mut i: i64 = 0
+        while carry != 0 && i < self.limbs.len() {
+            let sum = self.limbs[i] + carry
+            self.limbs[i] = sum & 0xffffffff
+            carry = sum >> 32
+            i += 1
+        }
+        if carry != 0 { self.limbs.push(carry) }
+    }
+
+    // A single 32-bit factor keeps each product plus carry within u64.
+    fn mul(mut self, factor: u32) -> void {
+        if factor == 0 { self.limbs.clear(); return }
+        let mut carry: u64 = 0
+        for i in 0..self.limbs.len() {
+            let product = self.limbs[i] * builtin.to[u64](factor) + carry
+            self.limbs[i] = product & 0xffffffff
+            carry = product >> 32
+        }
+        if carry != 0 { self.limbs.push(carry) }
+    }
+
+    fn shl(self, bits: i64) -> DecimalBigUint {
+        let mut result = DecimalBigUint.zero()
+        if self.is_zero() { return result }
+        for _ in 0..(bits / 32) { result.limbs.push(0) }
+        let shift = builtin.to[u64](bits % 32)
+        let mut carry: u64 = 0
+        for i in 0..self.limbs.len() {
+            let word = (self.limbs[i] << shift) | carry
+            result.limbs.push(word & 0xffffffff)
+            carry = word >> 32
+        }
+        if carry != 0 { result.limbs.push(carry) }
+        return result
+    }
+}
+
+fn decimal_big_uint(bytes: []u8, start: i64, end: i64) -> DecimalBigUint {
+    let mut value = DecimalBigUint.zero()
+    for i in start..end {
+        if bytes[i] == 46 { continue }
+        value.mul(10)
+        value.add(builtin.to[u32](bytes[i] - 48))
+    }
+    return value
+}
+
+fn ratio_ge_power_of_two(numerator: DecimalBigUint, denominator: DecimalBigUint, exponent: i64) -> bool {
+    if exponent >= 0 {
+        let scaled = denominator.shl(exponent)
+        return numerator.cmp(scaled) >= 0
+    }
+    let scaled = numerator.shl(-exponent)
+    return scaled.cmp(denominator) >= 0
+}
+
+fn round_exact_ratio(numerator: DecimalBigUint, denominator: DecimalBigUint, negative: bool)
+        -> Result[f32, ParseNumberError] {
+    let exponent = numerator.bit_len() - denominator.bit_len()
+    let binary_exponent = if ratio_ge_power_of_two(numerator, denominator, exponent) {
+        exponent
+    } else {
+        exponent - 1
+    }
+    if binary_exponent > 127 { return Err(ParseNumberError.Overflow) }
+
+    let quantum_exponent = if binary_exponent < -126 { -149 } else { binary_exponent - 23 }
+    let scaled = numerator.shl(if quantum_exponent < 0 { -quantum_exponent } else { 0 })
+    let mut unit = denominator.shl(if quantum_exponent > 0 { quantum_exponent } else { 0 })
+
+    // In units of one ULP the quotient is below 2^24, even for subnormals.
+    let mut significand: u32 = 0
+    let mut bit: u32 = 0x800000
+    let mut product = DecimalBigUint.zero()
+    while bit != 0 {
+        let candidate = significand | bit
+        product.limbs.clear()
+        product.limbs.extend(unit.limbs)
+        product.mul(candidate)
+        if scaled.cmp(product) >= 0 { significand = candidate }
+        bit = bit >> 1
+    }
+
+    let lower_bits: u32 = if binary_exponent < -126 {
+        significand
+    } else {
+        let biased = builtin.to[u32](binary_exponent + 127)
+        (biased << 23) | (significand - builtin.to[u32](0x800000))
+    }
+    // Compare twice the exact value with the midpoint to round ties to even.
+    let twice = scaled.shl(1)
+    unit.mul(significand * 2 + 1)
+    let comparison = twice.cmp(unit)
+    let magnitude_bits: u32 = if comparison < 0 || (comparison == 0 && (lower_bits & 1) == 0) {
+        lower_bits
+    } else {
+        lower_bits + 1
+    }
+    if magnitude_bits >= F32_INFINITY_BITS { return Err(ParseNumberError.Overflow) }
+    let bits: u32 = if negative { magnitude_bits | 0x80000000 } else { magnitude_bits }
+    return Ok(builtin.bitcast[f32](bits))
+}
+
+fn exact_f32_parse(text: String) -> Result[f32, ParseNumberError] {
+    let bytes = text.as_bytes()
+    let parts = decimal_parts(bytes)?
+    if parts.significant_digits == 0 {
+        let zero_bits: u32 = if parts.negative { 0x80000000 } else { 0 }
+        return Ok(builtin.bitcast[f32](zero_bits))
+    }
+    let decimal_exponent = parts.significant_digits.checked_add(parts.exponent) ??
+        if parts.exponent < 0 { -9223372036854775807 } else { 9223372036854775807 }
+    if decimal_exponent > 39 { return Err(ParseNumberError.Overflow) }
+    if decimal_exponent <= -46 {
+        let zero_bits: u32 = if parts.negative { 0x80000000 } else { 0 }
+        return Ok(builtin.bitcast[f32](zero_bits))
+    }
+
+    let mut coefficient = decimal_big_uint(bytes, parts.digits_start, parts.digits_end)
+    let mut denominator = DecimalBigUint.one()
+    if parts.exponent >= 0 {
+        for _ in 0..parts.exponent { coefficient.mul(10) }
+    } else {
+        for _ in 0..(-parts.exponent) { denominator.mul(10) }
+    }
+    return round_exact_ratio(coefficient, denominator, parts.negative)
+}
+
+/// Parse a complete finite decimal, with optional sign and exponent.
+pub fn parse_f64(text: String) -> Option[f64] {
+    let Ok(value) = parse_decimal(text) else { return None }
     return Some(value)
+}
+
+fn parse_magnitude(bytes: []u8, start: i64, limit: u128) -> Result[u128, ParseNumberError] {
+    if start == bytes.len() { return Err(ParseNumberError.Invalid) }
+    let mut value: u128 = 0
+    for i in start..bytes.len() {
+        let ch = bytes[i]
+        if ch < 48 || ch > 57 { return Err(ParseNumberError.Invalid) }
+        let digit = builtin.to[u128](ch) - 48
+        if value > (limit - digit) / 10 { return Err(ParseNumberError.Overflow) }
+        value = value * 10 + digit
+    }
+    return Ok(value)
+}
+
+pub fn parse_u128(s: String) -> Result[u128, ParseNumberError] {
+    let bytes = s.as_bytes()
+    let start = if bytes.len() > 0 && bytes[0] == 43 { 1 } else { 0 }
+    let zero: u128 = 0
+    return parse_magnitude(bytes, start, ~zero)
+}
+
+pub fn parse_i128(s: String) -> Result[i128, ParseNumberError] {
+    let bytes = s.as_bytes()
+    if bytes.len() == 0 { return Err(ParseNumberError.Invalid) }
+    let negative = bytes[0] == 45
+    let start = if negative || bytes[0] == 43 { 1 } else { 0 }
+    let one: u128 = 1
+    let sign = one << 127
+    let limit = if negative { sign } else { sign - 1 }
+    let magnitude = parse_magnitude(bytes, start, limit)?
+    if negative && magnitude != 0 {
+        return Ok(builtin.bitcast[i128](~(magnitude - 1)))
+    }
+    return Ok(builtin.bitcast[i128](magnitude))
+}
+
+pub fn parse_f32(s: String) -> Result[f32, ParseNumberError] {
+    return exact_f32_parse(s)
 }

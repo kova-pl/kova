@@ -862,7 +862,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     if node.kind == AST_EXPR_INT {
         let raw = arena.str_at(node.data0)
         let sym = hir.pool.intern_sym(raw)
-        let tid = if expected != HIR_NONE && hir.pool.is_int(expected) { expected } else { HIR_TID_I64 }
+        let mut tid = if expected != HIR_NONE && hir.pool.is_int(expected) { expected } else { HIR_TID_I64 }
+        if node.data1 != 0 {
+            let suffix = arena.str_at(node.data1 - 1)
+            let explicit_ty = hir_int_suffix_type(suffix)
+            if explicit_ty == HIR_NONE {
+                hir.diags.error("E0202", node.span, "invalid integer suffix `" + suffix + "`")
+            } else {
+                tid = explicit_ty
+                let parsed = hir_parse_int_literal_128(raw)
+                if !parsed.ok || !hir_integer_fits(hir_literal_magnitude(parsed), false, tid, ctx.target) {
+                    hir.diags.error("E0202", node.span, "integer literal out of range for its suffix")
+                }
+            }
+        }
         let eid = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0)
         return (eid, st)
     }
@@ -1051,17 +1064,28 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             hir.diags.error("E0920", node.span, "prefix 'try expr' has been removed (KOV-1483); use postfix 'expr?' instead")
             return check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         }
+        // Recognize signed minima before checking the positive magnitude.
+        // PIR needs the unary minus to distinguish i128.MIN from positive overflow.
+        if op == TOK_MINUS && arena.node(node.data1).kind == AST_EXPR_INT {
+            let lit = arena.node(node.data1)
+            let tid = if lit.data1 != 0 { hir_int_suffix_type(arena.str_at(lit.data1 - 1)) }
+                else if expected != HIR_NONE && hir.pool.is_int(expected) { expected } else { HIR_TID_I64 }
+            let raw = arena.str_at(lit.data0)
+            let parsed = hir_parse_int_literal_128(raw)
+            if tid != HIR_NONE && parsed.ok && hir_literal_is_signed_min(hir_literal_magnitude(parsed), tid, ctx.target) {
+                let sym = hir.pool.intern_sym(raw)
+                let magnitude = hir.alloc_expr(HIR_EXPR_INT, HIR_EFLAG_NONE, tid, node.span, sym, 0, 0, 0)
+                if tid == HIR_TID_I128 {
+                    return (hir.alloc_expr(HIR_EXPR_UNARY, HIR_EFLAG_NONE, tid, node.span, node.data0, magnitude, 0, 0), st)
+                }
+                return (magnitude, st)
+            }
+        }
         let is_move_op = str_eq(op_str, "move")
         let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         let in_expr = hir.exprs.index_get(hir_i64(inner))
-        // The magnitude of a signed minimum already has the sign bit set.
-        // Negating that bit pattern at run time would spuriously overflow.
-        if op == TOK_MINUS && in_expr.kind == HIR_EXPR_INT && arena.node(node.data1).kind == AST_EXPR_INT {
-            let ty = in_expr.type_id
-            let magnitude = hir_parse_int_literal(hir.pool.sym_text(in_expr.data0)) ?? 0
-            if hir_is_min_magnitude(ty, magnitude) {
-                return (inner, st1)
-            }
+        if op == TOK_TILDE && !hir.pool.is_int(in_expr.type_id) && !hir.pool.is_error_or_unknown(in_expr.type_id) {
+            hir.diags.error("E0202", node.span, "bitwise complement requires an integer operand")
         }
         if op == TOK_BANG && in_expr.kind == HIR_EXPR_BOOL {
             return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, 1 - in_expr.data0, 0, 0, 0), st1)
@@ -1162,26 +1186,27 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         let lhs_ast_n = arena.node(node.data1)
         let rhs_ast_n = arena.node(node.data2)
-        let lhs_is_lit = lhs_ast_n.kind == AST_EXPR_INT || lhs_ast_n.kind == AST_EXPR_FLOAT
-        let rhs_is_lit = rhs_ast_n.kind == AST_EXPR_INT || rhs_ast_n.kind == AST_EXPR_FLOAT
+        let is_shift = op == TOK_SHL || op == TOK_SHR
+        let lhs_is_lit = (lhs_ast_n.kind == AST_EXPR_INT && lhs_ast_n.data1 == 0) || lhs_ast_n.kind == AST_EXPR_FLOAT
+        let rhs_is_lit = (rhs_ast_n.kind == AST_EXPR_INT && rhs_ast_n.data1 == 0) || rhs_ast_n.kind == AST_EXPR_FLOAT
         let lhs_exp = if op == TOK_ANDAND || op == TOK_OROR { HIR_TID_BOOL }
             else if lhs_is_lit && expected != HIR_NONE && (hir.pool.is_int(expected) || hir.pool.is_float(expected)) { expected }
             else { HIR_NONE }
         let (lhs, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, lhs_exp)
         let mut lty = hir.exprs.index_get(hir_i64(lhs)).type_id
         let rhs_exp = if op == TOK_ANDAND || op == TOK_OROR { HIR_TID_BOOL }
-            else if lhs_is_lit && !rhs_is_lit { HIR_NONE }
+            else if is_shift || (lhs_is_lit && !rhs_is_lit) { HIR_NONE }
             else { lty }
         let (rhs, st2) = check_expr(arena, stream_opt, hir, ctx, st1, node.data2, rhs_exp)
         let mut rty = hir.exprs.index_get(hir_i64(rhs)).type_id
-        if lhs_is_lit && !rhs_is_lit && ((lhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(rty)) || (lhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(rty))) {
+        if !is_shift && lhs_is_lit && !rhs_is_lit && ((lhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(rty)) || (lhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(rty))) {
             let mut lex = hir.exprs.index_get(hir_i64(lhs))
             lex.type_id = rty
             let mut es = hir.exprs
             es.index_set(hir_i64(lhs), lex)
             lty = rty
         }
-        if rhs_is_lit && !lhs_is_lit && ((rhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(lty)) || (rhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(lty))) {
+        if !is_shift && rhs_is_lit && !lhs_is_lit && ((rhs_ast_n.kind == AST_EXPR_INT && hir.pool.is_int(lty)) || (rhs_ast_n.kind == AST_EXPR_FLOAT && hir.pool.is_float(lty))) {
             let mut rex = hir.exprs.index_get(hir_i64(rhs))
             rex.type_id = lty
             let mut es = hir.exprs
@@ -1200,9 +1225,23 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let is_ord = op == 60 || op == 62 || op == TOK_LE || op == TOK_GE
         let is_cmp = op == TOK_EQEQ || op == TOK_NE || is_ord
         let is_log = op == TOK_ANDAND || op == TOK_OROR
-        let scalar_shift = (op == TOK_SHL || op == TOK_SHR) && hir.pool.type_row(lty).kind == HIR_TY_ARRAY &&
-            hir.pool.is_int(hir.pool.type_row(lty).first) && hir.pool.is_int(rty)
-        if !scalar_shift && !hir.pool.types_compatible(lty, rty) {
+        if is_shift {
+            // Scalar counts need not match the left operand's width. Vector
+            // counts are lane-wise shifts, so both vectors must be compatible.
+            let lhs_vector = hir.pool.type_row(lty).kind == HIR_TY_ARRAY &&
+                hir.pool.is_int(hir.pool.type_row(lty).first)
+            let rhs_vector = hir.pool.type_row(rty).kind == HIR_TY_ARRAY &&
+                hir.pool.is_int(hir.pool.type_row(rty).first)
+            let lhs_int = lhs_vector || hir.pool.is_int(lty) || hir.pool.is_error_or_unknown(lty)
+            let rhs_int = rhs_vector || hir.pool.is_int(rty) || hir.pool.is_error_or_unknown(rty)
+            if !lhs_int || !rhs_int {
+                hir.diags.error("E0202", node.span, "shift operands must be integers")
+            } else if rhs_vector && !hir.pool.types_compatible(lty, rty) {
+                hir.diags.error("E0202", node.span,
+                    "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
+                    "` vs `" + hir.pool.canonical_type_key(rty) + "`")
+            }
+        } else if !hir.pool.types_compatible(lty, rty) {
             hir.diags.error("E0202", node.span,
                 "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
                 "` vs `" + hir.pool.canonical_type_key(rty) + "`")
