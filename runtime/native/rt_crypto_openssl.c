@@ -14,6 +14,7 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/sha.h>
 #else
 #include "rt_wasm_crypto/crypto_internal.h"
 
@@ -461,14 +462,117 @@ int32_t keel_rt_crypto_provider_active(void) {
     return 1;
 }
 
+typedef union {
+    SHA_CTX ctx;
+    uint64_t raw[KEEL_CRYPTO_SHA_CTX_WORDS];
+} KeelSha1Ctx;
+
+typedef union {
+    SHA256_CTX ctx;
+    uint64_t raw[KEEL_CRYPTO_SHA_CTX_WORDS];
+} KeelSha256Ctx;
+
+typedef char keel_sha1_ctx_size_check[
+    sizeof(SHA_CTX) <= sizeof(uint64_t) * KEEL_CRYPTO_SHA_CTX_WORDS ? 1 : -1];
+typedef char keel_sha256_ctx_size_check[
+    sizeof(SHA256_CTX) <= sizeof(uint64_t) * KEEL_CRYPTO_SHA_CTX_WORDS ? 1 : -1];
+
+int32_t keel_rt_crypto_sha1(const uint8_t* input, size_t len, uint8_t output[20]) {
+    if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    const uint8_t empty = 0;
+    if (SHA1(input ? input : &empty, len, output) != NULL) {
+        return 0;
+    }
+    OPENSSL_cleanse(output, 20);
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha1_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]) {
+    if (!state) return KEEL_PROVIDER_INVALID;
+    KeelSha1Ctx local;
+    memset(&local, 0, sizeof(local));
+    if (SHA1_Init(&local.ctx) == 1) {
+        memcpy(state, local.raw, sizeof(local.raw));
+        OPENSSL_cleanse(&local, sizeof(local));
+        return 0;
+    }
+    OPENSSL_cleanse(&local, sizeof(local));
+    memset(state, 0, sizeof(local.raw));
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha1_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len) {
+    if (!state || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    if (len == 0) return 0;
+    KeelSha1Ctx local;
+    memcpy(local.raw, state, sizeof(local.raw));
+    int ok = SHA1_Update(&local.ctx, input, len);
+    if (ok == 1) {
+        memcpy(state, local.raw, sizeof(local.raw));
+    }
+    OPENSSL_cleanse(&local, sizeof(local));
+    return ok == 1 ? 0 : KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha1_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[20]) {
+    if (!state || !output) return KEEL_PROVIDER_INVALID;
+    KeelSha1Ctx local;
+    memcpy(local.raw, state, sizeof(local.raw));
+    int ok = SHA1_Final(output, &local.ctx);
+    OPENSSL_cleanse(&local, sizeof(local));
+    if (ok == 1) return 0;
+    OPENSSL_cleanse(output, 20);
+    return KEEL_PROVIDER_SYSTEM;
+}
+
 int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]) {
     if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
     const uint8_t empty = 0;
-    unsigned int written = 0;
-    if (EVP_Digest(input ? input : &empty, len, output, &written, EVP_sha256(), NULL) == 1 &&
-        written == 32) {
+    if (SHA256(input ? input : &empty, len, output) != NULL) {
         return 0;
     }
+    OPENSSL_cleanse(output, 32);
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha256_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]) {
+    if (!state) return KEEL_PROVIDER_INVALID;
+    KeelSha256Ctx local;
+    memset(&local, 0, sizeof(local));
+    if (SHA256_Init(&local.ctx) == 1) {
+        memcpy(state, local.raw, sizeof(local.raw));
+        OPENSSL_cleanse(&local, sizeof(local));
+        return 0;
+    }
+    OPENSSL_cleanse(&local, sizeof(local));
+    memset(state, 0, sizeof(local.raw));
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha256_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len) {
+    if (!state || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    if (len == 0) return 0;
+    KeelSha256Ctx local;
+    memcpy(local.raw, state, sizeof(local.raw));
+    int ok = SHA256_Update(&local.ctx, input, len);
+    if (ok == 1) {
+        memcpy(state, local.raw, sizeof(local.raw));
+    }
+    OPENSSL_cleanse(&local, sizeof(local));
+    return ok == 1 ? 0 : KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_sha256_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[32]) {
+    if (!state || !output) return KEEL_PROVIDER_INVALID;
+    KeelSha256Ctx local;
+    memcpy(local.raw, state, sizeof(local.raw));
+    int ok = SHA256_Final(output, &local.ctx);
+    OPENSSL_cleanse(&local, sizeof(local));
+    if (ok == 1) return 0;
     OPENSSL_cleanse(output, 32);
     return KEEL_PROVIDER_SYSTEM;
 }

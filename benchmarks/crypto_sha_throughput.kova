@@ -1,0 +1,92 @@
+//! Same-machine throughput benchmark for hardware-accelerated SHA-1 & SHA-256
+//! (one-shot and streaming) in `std.crypto`.
+import std.bytes.{Bytes}
+import std.crypto.{
+    Sha1Hasher,
+    Sha256Hasher,
+    provider_active,
+    sha1_slice,
+    sha256_slice,
+}
+import std.time.{Instant}
+
+fn print_rate(label: String, total_bytes: i64, elapsed_ns: i64) -> void {
+    let ns = if elapsed_ns > 0 { elapsed_ns } else { 1 }
+    // MiB/s = (bytes / 1048576) / (ns / 1e9) = bytes * 1000000000 / (1048576 * ns)
+    // Scale by 100 for 2 decimal places in GiB/s: GiB/s * 100 = bytes * 100000000000 / (1073741824 * ns)
+    let mib_x10 = (total_bytes / 1048576) * 10000000000 / ns
+    let gib_x100 = (total_bytes / 1048576) * 100000000000 / (1024 * ns)
+    let mib_whole = mib_x10 / 10
+    let mib_frac = mib_x10 % 10
+    let gib_whole = gib_x100 / 100
+    let gib_frac = gib_x100 % 100
+    let pad = if gib_frac < 10 { "0" } else { "" }
+    println(f"{label}: {mib_whole}.{mib_frac} MiB/s ({gib_whole}.{pad}{gib_frac} GiB/s)")
+}
+
+fn main() -> i64 {
+    let chunk_size: i64 = 65536
+    let iters: i64 = 4096 // 256 MiB per benchmark
+    let total_bytes: i64 = chunk_size * iters
+
+    let mut buf = Bytes.try_with_capacity(chunk_size) catch { return 1 }
+    defer buf.drop()
+    for i in 0..chunk_size {
+        buf.push_byte(builtin.truncate[u8]((i * 31 + 17) & 255)) catch { return 2 }
+    }
+    let slice = buf.as_slice()
+
+    println("std.crypto SHA-1 / SHA-256 throughput (256 MiB, 64 KiB chunks, provider_active=" +
+        (if provider_active() { "true" } else { "false" }) + ")")
+
+    // Warmup
+    let _ = sha1_slice(slice)
+    let _ = sha256_slice(slice)
+
+    // 1. One-shot sha1_slice
+    let t0 = Instant.now()
+    let mut acc1: u8 = 0
+    for i in 0..iters {
+        let d = sha1_slice(slice)
+        acc1 ^= d[0]
+    }
+    let dt0 = t0.elapsed_ns()
+    print_rate("sha1_slice   (one-shot)", total_bytes, dt0)
+
+    // 2. Streaming Sha1Hasher
+    let t1 = Instant.now()
+    let mut h1 = Sha1Hasher.new()
+    for i in 0..iters {
+        h1.update(slice)
+    }
+    let d1 = h1.finalize()
+    let dt1 = t1.elapsed_ns()
+    acc1 ^= d1[0]
+    print_rate("Sha1Hasher   (stream)  ", total_bytes, dt1)
+
+    // 3. One-shot sha256_slice
+    let t2 = Instant.now()
+    let mut acc2: u8 = 0
+    for i in 0..iters {
+        let d = sha256_slice(slice)
+        acc2 ^= d[0]
+    }
+    let dt2 = t2.elapsed_ns()
+    print_rate("sha256_slice (one-shot)", total_bytes, dt2)
+
+    // 4. Streaming Sha256Hasher
+    let t3 = Instant.now()
+    let mut h256 = Sha256Hasher.new()
+    for i in 0..iters {
+        h256.update(slice)
+    }
+    let d2 = h256.finalize()
+    let dt3 = t3.elapsed_ns()
+    acc2 ^= d2[0]
+    print_rate("Sha256Hasher (stream)  ", total_bytes, dt3)
+
+    if acc1 == 255 && acc2 == 255 {
+        println("sink")
+    }
+    return 0
+}

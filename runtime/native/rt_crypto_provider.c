@@ -164,8 +164,47 @@ int32_t keel_rt_crypto_provider_active(void) {
     return 0;
 }
 
+int32_t keel_rt_crypto_sha1(const uint8_t* input, size_t len, uint8_t output[20]) {
+    if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 20);
+}
+
+int32_t keel_rt_crypto_sha1_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]) {
+    if (!state) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+
+int32_t keel_rt_crypto_sha1_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len) {
+    if (!state || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+
+int32_t keel_rt_crypto_sha1_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[20]) {
+    if (!state || !output) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 20);
+}
+
 int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]) {
     if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 32);
+}
+
+int32_t keel_rt_crypto_sha256_init(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS]) {
+    if (!state) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+
+int32_t keel_rt_crypto_sha256_update(uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    const uint8_t* input, size_t len) {
+    if (!state || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    return KEEL_PROVIDER_UNAVAILABLE;
+}
+
+int32_t keel_rt_crypto_sha256_final(const uint64_t state[KEEL_CRYPTO_SHA_CTX_WORDS],
+    uint8_t output[32]) {
+    if (!state || !output) return KEEL_PROVIDER_INVALID;
     return crypto_result(KEEL_PROVIDER_UNAVAILABLE, output, 32);
 }
 
