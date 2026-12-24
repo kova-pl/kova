@@ -75,7 +75,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 }
 import stage1.pir.hir_to_cbpir_builtin.{h2c_is_unreachable_inst}
 import stage1.storage.vec.{DomainVec}
-import std.text.{contains, starts_with}
+import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
 
 pub fn h2c_is_suspend_fn_type(hir: TypedHir, tid: TypeId) -> bool {
@@ -86,9 +86,61 @@ pub fn h2c_is_suspend_fn_type(hir: TypedHir, tid: TypeId) -> bool {
         (r.tag_bits & HIR_FN_KIND_EXTERN_C) == 0
 }
 
+fn h2c_strip_par_suffix(name: String) -> String {
+    let mut s = name
+    if let Some(idx) = find_byte_offset(s, "$m$", 0) {
+        s = byte_slice(s, 0, idx)
+    }
+    if ends_with(s, "$poly") {
+        s = byte_slice(s, 0, byte_len(s) - 5)
+    }
+    return s
+}
+
+fn h2c_scoped_par_cb_mask(ctx: H2cCtx, fn_id: u32) -> u64 {
+    if fn_id == HIR_NONE || hir_i64(fn_id) >= ctx.hir.funcs.len() { return 0 }
+    let orig_fid = ctx.hir.mono_origin_fn.get(hir_i64(fn_id)) ?? fn_id
+    if orig_fid == HIR_NONE || hir_i64(orig_fid) >= ctx.hir.funcs.len() { return 0 }
+    let orig_f = ctx.hir.funcs.index_get(hir_i64(orig_fid))
+    if orig_f.is_extern { return 0 }
+    if !orig_f.is_imported {
+        let pkg = ctx.hir.module.pkg_name
+        if !(pkg == "std.par" || pkg == "std.par.pool" || starts_with(pkg, "std.par.")) {
+            return 0
+        }
+    }
+    let mut canon = ""
+    if orig_f.link_sym != HIR_NONE {
+        let ln = ctx.hir.pool.sym_text(orig_f.link_sym)
+        if starts_with(ln, "kova_fn_std_par__") {
+            canon = byte_slice(ln, 17, byte_len(ln))
+        } else if starts_with(ln, "kova_fn_std_par_pool__") {
+            canon = byte_slice(ln, 22, byte_len(ln))
+        }
+    }
+    if canon == "" && orig_f.export_sym != HIR_NONE {
+        let en = ctx.hir.pool.sym_text(orig_f.export_sym)
+        if starts_with(en, "std.par.pool.") {
+            canon = byte_slice(en, 13, byte_len(en))
+        } else if starts_with(en, "std.par.") {
+            canon = byte_slice(en, 8, byte_len(en))
+        }
+    }
+    if canon == "" { return 0 }
+    canon = h2c_strip_par_suffix(canon)
+    if canon == "fork" || canon == "join" { return 3 }
+    if canon == "with_executor" || canon == "with_deterministic" || canon == "ParExecutor.with" { return 2 }
+    if canon == "chunks" { return 4 }
+    if canon == "for_range" { return 8 }
+    if canon == "map_reduce" { return 24 }
+    return 0
+}
+
 // Conservative escape check for capturing closures: returns false only when the
-// closure is provably immediately invoked or bound to a local that is never
-// captured and only ever used as the callee of `HIR_EXPR_INDIRECT_CALL`.
+// closure is provably immediately invoked, passed directly to a known
+// non-escaping callback slot of a synchronous scoped-parallelism call
+// (`std.par.*`), or bound to a local that is never captured and only ever used
+// as the callee of `HIR_EXPR_INDIRECT_CALL`.
 fn h2c_closure_may_escape(ctx: H2cCtx, expr_id: u32) -> bool {
     let nexprs = ctx.hir.exprs.len()
     let mut ei: i64 = 0
@@ -96,6 +148,22 @@ fn h2c_closure_may_escape(ctx: H2cCtx, expr_id: u32) -> bool {
         let ex = ctx.hir.exprs.index_get(ei)
         if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 == expr_id {
             return false
+        }
+        if (ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL) &&
+           (ex.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 {
+            let mask = h2c_scoped_par_cb_mask(ctx, ex.data0)
+            if mask != 0 {
+                let astart = hir_i64(ex.data1)
+                let alen = hir_i64(ex.data2)
+                let mut ai: i64 = 0
+                while ai < alen && (astart + ai) < ctx.hir.extra_u32.len() {
+                    if ctx.hir.extra_u32.index_get(astart + ai) == expr_id &&
+                       ai < 64 && (mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                        return false
+                    }
+                    ai += 1
+                }
+            }
         }
         ei += 1
     }

@@ -35,6 +35,11 @@ Covers:
     an uninstantiated generic template calling `fn(T) -> bool` in a module with
     `CBPIR_MOD_HAS_CORO != 0` must not force concrete sync `fn(String) -> bool`
     callbacks into `$sl_sync_thunk` wrappers while callers invoke them with sync ABI.
+15. R5 P0 closure escape soundness:
+    - User-defined `fork` and `join[T]` returning capturing closures must keep
+      heap-allocated closure environments after outer-frame return and stack clobbering.
+    - `std.par.map_reduce` with a capturing closure as `identity` (arg 5) must
+      keep a heap-allocated closure environment after outer-frame return and stack clobbering.
 """
 
 import os
@@ -1164,6 +1169,112 @@ class UiNightlyRegressionTests(unittest.TestCase):
         )
         nested_bin = self.root / _exe_name("reg_uninst_generic_nested_closure_coro_sync_cb")
         self._build_and_run(nested_src, nested_bin, cwd=self.root, env=env)
+
+    def test_user_defined_fork_join_capturing_closure_escapes(self):
+        src = self.root / "reg_r5_user_fork_join_escape.kova"
+        src.write_text(
+            "package reg_r5_user_fork_join_escape\n"
+            "\n"
+            "fn fork(cb: fn() -> i64) -> fn() -> i64 {\n"
+            "    return cb\n"
+            "}\n"
+            "\n"
+            "fn join[T](a: T, b: T) -> (T, T) {\n"
+            "    return (a, b)\n"
+            "}\n"
+            "\n"
+            "fn make_forked(x: i64, y: i64) -> fn() -> i64 {\n"
+            "    return fork(|| { x + y })\n"
+            "}\n"
+            "\n"
+            "fn make_joined(x: i64, y: i64) -> (fn() -> i64, fn() -> i64) {\n"
+            "    return join[fn() -> i64](|| { x + 1 }, || { y + 2 })\n"
+            "}\n"
+            "\n"
+            "fn clobber_stack(depth: i64, seed: i64) -> i64 {\n"
+            "    let mut buf: [32]i64 = [seed; 32]\n"
+            "    let mut acc: i64 = 0\n"
+            "    let mut i: i64 = 0\n"
+            "    while i < 32 {\n"
+            "        buf[i] = seed + i * 17\n"
+            "        acc += buf[i]\n"
+            "        i += 1\n"
+            "    }\n"
+            "    if depth > 0 {\n"
+            "        return acc + clobber_stack(depth - 1, seed + 13)\n"
+            "    }\n"
+            "    return acc\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let f = make_forked(100, 23)\n"
+            "    let (j1, j2) = make_joined(100, 200)\n"
+            "    let junk = clobber_stack(8, 12345)\n"
+            "    assert(junk != 0)\n"
+            "    assert(f() == 123)\n"
+            "    assert(j1() == 101)\n"
+            "    assert(j2() == 202)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_r5_user_fork_join_escape")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+    def test_std_par_map_reduce_identity_capturing_closure_escapes(self):
+        src = self.root / "reg_r5_par_map_reduce_identity_escape.kova"
+        src.write_text(
+            "package reg_r5_par_map_reduce_identity_escape\n"
+            "\n"
+            "import std.par\n"
+            "\n"
+            "@no_suspend\n"
+            "fn zero_cb() -> i64 {\n"
+            "    return 0\n"
+            "}\n"
+            "\n"
+            "@no_suspend\n"
+            "fn map_i(_i: i64) -> @no_suspend fn() -> i64 {\n"
+            "    return zero_cb\n"
+            "}\n"
+            "\n"
+            "@no_suspend\n"
+            "fn red_f(a: @no_suspend fn() -> i64, _b: @no_suspend fn() -> i64) -> @no_suspend fn() -> i64 {\n"
+            "    return a\n"
+            "}\n"
+            "\n"
+            "fn make_identity(x: i64, y: i64) -> @no_suspend fn() -> i64 {\n"
+            "    return par.map_reduce[@no_suspend fn() -> i64](5, 0, 1, map_i, red_f, || { x + y })\n"
+            "}\n"
+            "\n"
+            "fn clobber_stack(depth: i64, seed: i64) -> i64 {\n"
+            "    let mut buf: [32]i64 = [seed; 32]\n"
+            "    let mut acc: i64 = 0\n"
+            "    let mut i: i64 = 0\n"
+            "    while i < 32 {\n"
+            "        buf[i] = seed + i * 17\n"
+            "        acc += buf[i]\n"
+            "        i += 1\n"
+            "    }\n"
+            "    if depth > 0 {\n"
+            "        return acc + clobber_stack(depth - 1, seed + 13)\n"
+            "    }\n"
+            "    return acc\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let id_cb = make_identity(100, 23)\n"
+            "    let junk = clobber_stack(8, 12345)\n"
+            "    assert(junk != 0)\n"
+            "    assert(id_cb() == 123)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_r5_par_map_reduce_identity_escape")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
 
 
 if __name__ == "__main__":
