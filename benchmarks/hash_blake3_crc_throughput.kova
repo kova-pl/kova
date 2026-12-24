@@ -1,0 +1,96 @@
+//! Throughput benchmark for native-accelerated `std.hash.blake3` and `std.hash.crc`.
+
+import std.bytes.{Bytes}
+import std.hash.{Crc32IeeeState, Crc32cState, crc32_ieee_bytes, crc32c_bytes}
+import std.hash.blake3.{Blake3Hasher, blake3}
+import std.time.{Instant}
+
+fn print_rate(label: String, total_bytes: i64, elapsed_ns: i64) -> void {
+    let ns = if elapsed_ns > 0 { elapsed_ns } else { 1 }
+    let mib = total_bytes / 1048576
+    let mib_x10 = mib * 10000000000 / ns
+    let gib_x100 = mib * 100000000000 / (1024 * ns)
+    let mib_whole = mib_x10 / 10
+    let mib_frac = mib_x10 % 10
+    let gib_whole = gib_x100 / 100
+    let gib_frac = gib_x100 % 100
+    let pad = if gib_frac < 10 { "0" } else { "" }
+    println(f"{label}: {mib_whole}.{mib_frac} MiB/s ({gib_whole}.{pad}{gib_frac} GiB/s)")
+}
+
+fn main() -> i64 {
+    let chunk_size: i64 = 65536
+    let iters: i64 = 4096 // 256 MiB
+    let total_bytes: i64 = chunk_size * iters
+
+    let mut buf = Bytes.try_with_capacity(chunk_size) catch { return 1 }
+    defer buf.drop()
+    for i in 0..chunk_size {
+        buf.push_byte(builtin.truncate[u8]((i * 31 + 17) & 255)) catch { return 2 }
+    }
+    let slice = buf.as_slice()
+
+    // Warmup
+    let _ = blake3(slice)
+    let _ = crc32c_bytes(slice)
+    let _ = crc32_ieee_bytes(slice)
+
+    println("std.hash BLAKE3 / CRC-32 throughput (256 MiB, 64 KiB chunks)")
+
+    // 1. One-shot BLAKE3
+    let t0 = Instant.now()
+    let mut sink_b: u8 = 0
+    for i in 0..iters {
+        let d = blake3(slice)
+        sink_b ^= d[0]
+    }
+    print_rate("blake3          (one-shot)", total_bytes, t0.elapsed_ns())
+
+    // 2. Streaming Blake3Hasher
+    let t1 = Instant.now()
+    let mut h = Blake3Hasher.new()
+    for i in 0..iters {
+        h.update(slice)
+    }
+    let d1 = h.finalize()
+    sink_b ^= d1[0]
+    print_rate("Blake3Hasher    (stream)  ", total_bytes, t1.elapsed_ns())
+
+    // 3. One-shot CRC-32C
+    let t2 = Instant.now()
+    let mut sink_c: u32 = 0
+    for i in 0..iters {
+        sink_c ^= crc32c_bytes(slice)
+    }
+    print_rate("crc32c_bytes    (one-shot)", total_bytes, t2.elapsed_ns())
+
+    // 4. Streaming Crc32cState
+    let t3 = Instant.now()
+    let mut sc = Crc32cState.new()
+    for i in 0..iters {
+        sc.update_bytes(slice)
+    }
+    sink_c ^= sc.digest()
+    print_rate("Crc32cState     (stream)  ", total_bytes, t3.elapsed_ns())
+
+    // 5. One-shot CRC-32/IEEE
+    let t4 = Instant.now()
+    for i in 0..iters {
+        sink_c ^= crc32_ieee_bytes(slice)
+    }
+    print_rate("crc32_ieee_bytes(one-shot)", total_bytes, t4.elapsed_ns())
+
+    // 6. Streaming Crc32IeeeState
+    let t5 = Instant.now()
+    let mut si = Crc32IeeeState.new()
+    for i in 0..iters {
+        si.update_bytes(slice)
+    }
+    sink_c ^= si.digest()
+    print_rate("Crc32IeeeState  (stream)  ", total_bytes, t5.elapsed_ns())
+
+    if sink_b == 255 && sink_c == 0xdeadbeef {
+        println("sink")
+    }
+    return 0
+}

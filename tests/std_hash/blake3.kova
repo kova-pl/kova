@@ -1,0 +1,267 @@
+//! Official BLAKE3 test vectors, streaming boundary equivalence, XOF, reset, and RAII tests.
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString, hex_encode_bytes}
+import std.hash.blake3.{
+    Blake3Hasher,
+    blake3,
+    blake3_bytes,
+    blake3_derive_key,
+    blake3_keyed,
+}
+import std.mem
+
+const TEST_CONTEXT: String = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+
+fn test_key() -> [32]u8 {
+    let raw = "whats the Elvish word for friend".as_bytes()
+    let mut key: [32]u8 = [0; 32]
+    for i in 0..32 {
+        key[i] = raw[i]
+    }
+    return key
+}
+
+fn make_pattern_bytes(len: i64) -> Bytes {
+    let mut buf = Bytes.try_with_capacity(len) catch {
+        assert(false)
+        return Bytes.new()
+    }
+    for i in 0..len {
+        buf.push_byte(builtin.truncate[u8](i % 251)) catch {
+            assert(false)
+            return buf
+        }
+    }
+    return buf
+}
+
+fn hex32(d: [32]u8) -> String {
+    return hex_encode_bytes(ByteString.from_slice(d[0..32]))
+}
+
+fn check_streaming_standard(input: Bytes, expected_hash_xof: String, expected_hash_32: String) -> void {
+    let slice = input.as_slice()
+    let mut h = Blake3Hasher.new()
+    h.update(slice)
+    assert_eq(hex32(h.finalize()), expected_hash_32)
+
+    let mut xof_out: [131]u8 = [0; 131]
+    h.finalize_xof(xof_out.as_mut_slice())
+    assert_eq(hex_encode_bytes(ByteString.from_slice(xof_out[0..131])), expected_hash_xof)
+
+    // Verify zero-length finalize_xof is a clean no-op
+    let mut empty_xof: [1]u8 = [0xaa]
+    h.finalize_xof(empty_xof.as_mut_slice().subslice_mut(0, 0))
+    assert_eq(empty_xof[0], 0xaa)
+
+    // Verify finalize_xof_seek matches slices both < 64 and >= 64 (cross-block seek)
+    let mut seek_out: [50]u8 = [0; 50]
+    h.finalize_xof_seek(37, seek_out.as_mut_slice())
+    assert_eq(
+        hex_encode_bytes(ByteString.from_slice(seek_out[0..50])),
+        hex_encode_bytes(ByteString.from_slice(xof_out[37..87])),
+    )
+    let mut seek_hi: [64]u8 = [0; 64]
+    h.finalize_xof_seek(67, seek_hi.as_mut_slice())
+    assert_eq(
+        hex_encode_bytes(ByteString.from_slice(seek_hi[0..64])),
+        hex_encode_bytes(ByteString.from_slice(xof_out[67..131])),
+    )
+
+    // Reset and re-hash via update_bytes
+    h.reset()
+    h.update_bytes(input)
+    assert_eq(hex32(h.finalize()), expected_hash_32)
+}
+
+fn check_streaming_keyed(slice: []u8, key: [32]u8, expected_keyed_32: String) -> void {
+    let mut hk = Blake3Hasher.new_keyed(key)
+    hk.update(slice)
+    assert_eq(hex32(hk.finalize()), expected_keyed_32)
+    hk.reset()
+    hk.update(slice)
+    assert_eq(hex32(hk.finalize()), expected_keyed_32)
+}
+
+fn check_streaming_derive(slice: []u8, expected_derive_32: String) -> void {
+    let mut hd = Blake3Hasher.new_derive_key(TEST_CONTEXT)
+    hd.update(slice)
+    assert_eq(hex32(hd.finalize()), expected_derive_32)
+    hd.reset()
+    hd.update(slice)
+    assert_eq(hex32(hd.finalize()), expected_derive_32)
+}
+
+fn check_vector(
+    len: i64,
+    expected_hash_xof: String,
+    expected_keyed_32: String,
+    expected_derive_32: String,
+) -> void {
+    let input = make_pattern_bytes(len)
+    defer input.drop()
+    let slice = input.as_slice()
+    let key = test_key()
+    let got_one_shot = blake3(slice)
+    let expected_hash_32 = hex32(got_one_shot)
+    assert_eq(expected_hash_xof.as_bytes().len(), 262)
+    // Verify prefix of expected_hash_xof matches expected_hash_32 byte-for-byte
+    for i in 0..64 {
+        assert_eq(expected_hash_32.as_bytes()[i], expected_hash_xof.as_bytes()[i])
+    }
+
+    // 1. One-shot APIs
+    assert_eq(hex32(blake3_bytes(input)), expected_hash_32)
+    assert_eq(hex32(blake3_keyed(key, slice)), expected_keyed_32)
+    assert_eq(hex32(blake3_derive_key(TEST_CONTEXT, slice)), expected_derive_32)
+
+    // 2. Streaming standard, keyed, and derive_key (split into sub-frames for Wasm32 stack safety)
+    check_streaming_standard(input, expected_hash_xof, expected_hash_32)
+    check_streaming_keyed(slice, key, expected_keyed_32)
+    check_streaming_derive(slice, expected_derive_32)
+}
+
+@test("BLAKE3 official test vectors across chunk and tree boundaries")
+fn blake3_official_vectors() {
+    check_vector(
+        0,
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" +
+        "e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a" +
+        "26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda" +
+        "7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d",
+        "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26",
+        "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d",
+    )
+    check_vector(
+        1,
+        "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213" +
+        "c3a6cb8bf623e20cdb535f8d1a5ffb86342d9c0b64aca3bce1d31f60adfa137b" +
+        "358ad4d79f97b47c3d5e79f179df87a3b9776ef8325f8329886ba42f07fb138b" +
+        "b502f4081cbcec3195c5871e6c23e2cc97d3c69a613eba131e5f1351f3f1da786545e5",
+        "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b",
+        "b3e2e340a117a499c6cf2398a19ee0d29cca2bb7404c73063382693bf66cb06c",
+    )
+    check_vector(
+        63,
+        "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b" +
+        "1197012b1e7d9af4d7cb7bdd1f3bb49a90a9b5dec3ea2bbc6eaebce77f4e470c" +
+        "bf4687093b5352f04e4a4570fba233164e6acc36900e35d185886a827f7ea9bd" +
+        "c1e5c3ce88b095a200e62c10c043b3e9bc6cb9b6ac4dfa51794b02ace9f98779040755",
+        "bb1eb5d4afa793c1ebdd9fb08def6c36d10096986ae0cfe148cd101170ce37ae",
+        "b6451e30b953c206e34644c6803724e9d2725e0893039cfc49584f991f451af3",
+    )
+    check_vector(
+        64,
+        "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98" +
+        "fc9cc56cb831ffe33ea8e7e1d1df09b26efd2767670066aa82d023b1dfe8ab1b" +
+        "2b7fbb5b97592d46ffe3e05a6a9b592e2949c74160e4674301bc3f97e04903f8" +
+        "c6cf95b863174c33228924cdef7ae47559b10b294acd660666c4538833582b43f82d74",
+        "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6",
+        "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e",
+    )
+    check_vector(
+        1024,
+        "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7" +
+        "1cf8107265ecdaf8505b95d8fcec83a98a6a96ea5109d2c179c47a387ffbb404" +
+        "756f6eeae7883b446b70ebb144527c2075ab8ab204c0086bb22b7c93d465efc5" +
+        "7f8d917f0b385c6df265e77003b85102967486ed57db5c5ca170ba441427ed9afa684e",
+        "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4",
+        "7356cd7720d5b66b6d0697eb3177d9f8d73a4a5c5e968896eb6a689684302706",
+    )
+    check_vector(
+        1025,
+        "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444" +
+        "f4c4a22b4b399155358a994e52bf255de60035742ec71bd08ac275a1b51cc6bf" +
+        "e332b0ef84b409108cda080e6269ed4b3e2c3f7d722aa4cdc98d16deb554e562" +
+        "7be8f955c98e1d5f9565a9194cad0c4285f93700062d9595adb992ae68ff12800ab67a",
+        "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69",
+        "effaa245f065fbf82ac186839a249707c3bddf6d3fdda22d1b95a3c970379bcb",
+    )
+    check_vector(
+        2048,
+        "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a" +
+        "9a60bf80001410ec9eea6698cd537939fad4749edd484cb541aced55cd9bf547" +
+        "64d063f23f6f1e32e12958ba5cfeb1bf618ad094266d4fc3c968c2088f677454" +
+        "c288c67ba0dba337b9d91c7e1ba586dc9a5bc2d5e90c14f53a8863ac75655461cea8f9",
+        "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1",
+        "7b2945cb4fef70885cc5d78a87bf6f6207dd901ff239201351ffac04e1088a23",
+    )
+    check_vector(
+        102400,
+        "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085" +
+        "e01c59dab908c04c3342b816941a26d69c2605ebee5ec5291cc55e15b76146e6" +
+        "745f0601156c3596cb75065a9c57f35585a52e1ac70f69131c23d611ce11ee4a" +
+        "b1ec2c009012d236648e77be9295dd0426f29b764d65de58eb7d01dd42248204f45f8e",
+        "1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7",
+        "4652cff7a3f385a6103b5c260fc1593e13c778dbe608efb092fe7ee69df6e9c6",
+    )
+}
+
+@test("BLAKE3 streaming chunk-boundary equivalence and non-destructive snapshots")
+fn blake3_streaming_boundaries() {
+    let data = make_pattern_bytes(4113)
+    defer data.drop()
+    let slice = data.as_slice()
+    let expected = hex32(blake3(slice))
+
+    for step in [1, 3, 7, 63, 64, 65, 511, 1023, 1024, 1025, 2048, 4113] {
+        let mut h = Blake3Hasher.new()
+        let mut pos: i64 = 0
+        while pos < 4113 {
+            let end = if pos + step < 4113 { pos + step } else { 4113 }
+            h.update(slice[pos..end])
+            h.update(slice[pos..pos])
+            pos = end
+        }
+        assert_eq(hex32(h.finalize()), expected)
+        // Snapshot is non-destructive: second finalize must match and further updates advance
+        assert_eq(hex32(h.finalize()), expected)
+        h.update(slice[0..1])
+        assert(hex32(h.finalize()) != expected)
+    }
+}
+
+@test("BLAKE3 zero-allocation arena streaming and RAII Drop lifecycle")
+fn blake3_arena_and_raii() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut chunk = Bytes.with_capacity_in(65536, arena)
+        chunk.set_len(65536)
+        let before = arena.used()
+        let mut h = Blake3Hasher.new()
+        for i in 0..32 {
+            h.update(chunk.as_slice())
+        }
+        let digest = h.finalize()
+        let mut xof: [64]u8 = [0; 64]
+        h.finalize_xof(xof.as_mut_slice())
+        assert_eq(arena.used(), before)
+        assert_eq(
+            hex32(digest),
+            hex_encode_bytes(ByteString.from_slice(xof[0..32])),
+        )
+    }
+    // Exercise empty-context derive_key equivalence (one-shot vs streaming)
+    let empty_ctx_km = "key-material".as_bytes()
+    let d_empty_ctx = blake3_derive_key("", empty_ctx_km)
+    let mut h_empty_ctx = Blake3Hasher.new_derive_key("")
+    h_empty_ctx.update(empty_ctx_km)
+    assert_eq(hex32(d_empty_ctx), hex32(h_empty_ctx.finalize()))
+
+    // Exercise repeated Drop cycles
+    for i in 0..64 {
+        let mut h = Blake3Hasher.new()
+        let b: [4]u8 = [1, 2, 3, builtin.truncate[u8](i)]
+        h.update(b[0..4])
+        let _ = h.finalize()
+    }
+}
+
+fn main() -> i64 {
+    blake3_official_vectors()
+    blake3_streaming_boundaries()
+    blake3_arena_and_raii()
+    return 0
+}

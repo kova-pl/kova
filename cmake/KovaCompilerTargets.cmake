@@ -445,6 +445,9 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
     if(_keel_rt_arch_object)
         target_sources(kova_rt_shared PRIVATE "${_keel_rt_arch_object}")
     endif()
+    if(_kova_blake3_asm_objects)
+        target_sources(kova_rt_shared PRIVATE ${_kova_blake3_asm_objects})
+    endif()
     target_include_directories(kova_rt_shared PRIVATE runtime/abi/include)
     target_compile_options(kova_rt_shared PRIVATE
         -ffunction-sections -fdata-sections -fexceptions ${_keel_rt_atomic_flags})
