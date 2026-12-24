@@ -1377,13 +1377,50 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             call_args.push_back(ptr);
             continue;
         }
+        const bool byref = is_borrow_byref_param(callee_id, i);
         PirVal av{};
-        if (!eval_val(fctx, arg_id, av, err)) return false;
+        bool have_value = false;
+        if (byref) {
+            // Even a successful place can be an alloca in this frame.
+            musttail = false;
+            const auto expected = view_.fields[cf.params_start + i].type_id;
+            PirPlace pl{};
+            if (eval_place(fctx, arg_id, pl, err)) {
+                if (is_block_terminated()) { out = {}; return true; }
+                const auto* pt = types_.raw_type(pl.type_id);
+                if (pl.type_id != expected && is_pointer_param(pt) && pt->first == expected) {
+                    call_args.push_back(builder_.CreateAlignedLoad(types_.ptr_type(), pl.ptr, llvm::Align(pl.align)));
+                    continue;
+                }
+                PirTypeLayout layout{};
+                if (!types_.get_layout(expected, layout, err)) return false;
+                if (pl.type_id == expected && pl.align >= layout.align) {
+                    call_args.push_back(pl.ptr);
+                    continue;
+                }
+                // Packed or coercible place. Do not evaluate its index twice.
+                auto* ty = types_.get_type(pl.type_id, err);
+                if (!ty) return false;
+                av = {builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align)), pl.type_id, 0};
+                have_value = true;
+            } else {
+                err.clear();
+            }
+        }
+        if (!have_value && !eval_val(fctx, arg_id, av, err)) return false;
+        if (is_block_terminated()) { out = {}; return true; }
         if (i < cf.params_len) {
             uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
             if (!coerce_val(fctx, av, expected_tid, av, err)) {
                 err = "call " + std::string(cname) + ": " + err;
                 return false;
+            }
+            if (byref) {
+                auto tmp = alloc_local(fctx, expected_tid, err, "borrow.tmp");
+                if (!tmp.ptr) return false;
+                builder_.CreateAlignedStore(av.v, tmp.ptr, llvm::Align(tmp.align));
+                call_args.push_back(tmp.ptr);
+                continue;
             }
         }
         call_args.push_back(av.v);

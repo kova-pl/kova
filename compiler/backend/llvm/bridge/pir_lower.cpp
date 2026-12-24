@@ -387,9 +387,15 @@ bool PirLowerer::is_non_poison_scalar_type(uint32_t type_id) const noexcept {
     return t && t->kind == CBPIR_TY_BOOL;
 }
 
+static bool requires_raw_ssa(const CbpirInst& ins) {
+    return ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP ||
+           ins.opcode == CBPIR_OP_PARAM || ins.opcode == CBPIR_OP_BLOCK;
+}
+
 bool PirLowerer::predeclare_functions(std::string& err) {
     funcs_.assign(view_.func_count, nullptr);
     fn_is_defined_.assign(view_.func_count, false);
+    fn_borrow_byref_.assign(view_.func_count, {});
     fn_is_dps_sret_.assign(view_.func_count, false);
     fn_is_compact_res_.assign(view_.func_count, false);
 
@@ -642,6 +648,25 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;
 
+        // Every shard sees the same pods and address-taken set. Never base the
+        // signature on whether this shard happens to define the function.
+        bool allow_borrow = !uses_c_abi(f) && !is_sl_entry && !fn_addr_taken[i] &&
+            !config_.export_only() && !config_.package_object() && f.export_sym == CBPIR_NONE &&
+            (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
+                        CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
+            f.pod_index < view_.pod_count;
+        bool has_mut = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
+        if (allow_borrow) {
+            // Raw SSA parameters are values, with no named local to bind.
+            const auto& pod = view_.pods[f.pod_index];
+            for (uint32_t j = 0; j < pod.insts_len; ++j) {
+                if (requires_raw_ssa(view_.insts[pod.insts_start + j])) {
+                    allow_borrow = false;
+                    break;
+                }
+            }
+        }
+
         llvm::FunctionType* ft = nullptr;
         CAbiArg ext_ret_abi{};
         std::vector<CAbiArg> ext_param_abis;
@@ -667,7 +692,18 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_mut_param =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                if (is_mut_param) {
+                has_mut |= is_mut_param;
+                if (allow_borrow && !is_mut_param && p.name_sym != CBPIR_NONE &&
+                    (p.flags & (CBPIR_FIELDF_BORROW_REF | CBPIR_FIELDF_BORROW_LARGE))) {
+                    PirTypeLayout layout{};
+                    if (!types_.get_layout(p.type_id, layout, err)) return false;
+                    if (layout.size > 16u || (p.flags & CBPIR_FIELDF_BORROW_REF)) {
+                        auto& params = fn_borrow_byref_[i];
+                        params.resize(f.params_len);
+                        params[pi] = true;
+                    }
+                }
+                if (is_mut_param || is_borrow_byref_param(i, pi)) {
                     param_tys.push_back(types_.ptr_type());
                 } else {
                     llvm::Type* pty = types_.get_type(p.type_id, err);
@@ -789,8 +825,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                if (is_borrow_mut && !may_suspend && (f.flags & CBPIR_FN_SL_ENTRY) == 0u) {
-                    if (exclusive) {
+                const bool byref = is_borrow_byref_param(i, pi);
+                if (byref) fn->addParamAttr(llvm_arg, llvm::Attribute::ReadOnly);
+                if (byref || (is_borrow_mut && !may_suspend && !is_sl_entry)) {
+                    if (byref ? !has_mut : exclusive) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
                     }
                     fn->addParamAttr(llvm_arg, llvm::Attribute::getWithCaptureInfo(
@@ -1600,8 +1638,7 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     for (uint32_t i = 0; i < pod.insts_len; ++i) {
         const auto& ins = view_.insts[pod.insts_start + i];
         if (ins.result_id != CBPIR_NONE && ins.result_id >= max_res) max_res = ins.result_id + 1u;
-        if (ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP ||
-            ins.opcode == CBPIR_OP_PARAM || ins.opcode == CBPIR_OP_BLOCK) {
+        if (requires_raw_ssa(ins)) {
             has_ssa_ctrl = true;
         }
     }
@@ -1663,7 +1700,7 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
         fctx.param_types.push_back(p.type_id);
         if (!fctx.is_raw_ssa && p.name_sym != CBPIR_NONE) {
             const bool is_mut_param = (pi == 0u && borrowed) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-            if (is_mut_param) {
+            if (is_mut_param || is_borrow_byref_param(fn_id, pi)) {
                 PirTypeLayout pl{};
                 if (!types_.get_layout(p.type_id, pl, err)) return false;
                 fctx.locals.push_back({p.name_sym, p.type_id, arg, std::max<uint64_t>(1u, pl.align)});

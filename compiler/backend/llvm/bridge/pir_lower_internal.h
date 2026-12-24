@@ -450,6 +450,12 @@ private:
 
     std::vector<llvm::Function*> funcs_;
     std::vector<bool> fn_is_defined_;
+    std::vector<std::vector<bool>> fn_borrow_byref_;
+    bool is_borrow_byref_param(uint32_t fn_id, uint32_t pi) const {
+        const auto& params = fn_borrow_byref_[fn_id];
+        return pi < params.size() && params[pi];
+    }
+
     std::vector<bool> fn_is_dps_sret_;
     std::vector<bool> fn_is_compact_res_;
     std::unordered_map<uint32_t, llvm::GlobalVariable*> tls_globals_;
