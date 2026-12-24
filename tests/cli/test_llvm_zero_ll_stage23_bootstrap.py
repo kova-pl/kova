@@ -36,10 +36,29 @@ class LlvmStage23Bootstrap(CompilerTest):
         # compiler/llvm_ir_lower.kova uses one CGU for Windows COFF coroutine
         # executables so dead-code elimination is safe.
         env = dict(
-            self.trace, KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0", KEEL_CACHE_ACCEL="0",
-            KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
-            KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KOVA_KEEP_SELF_LINK_ARCHIVE="1",
-            KEEL_CGU_COUNT=str(cgu_count), KOVA_CGU_MODE="consistent-hash", TMPDIR=str(work),
+            self.trace,
+            KOVA_NO_CACHE="1",
+            KEEL_NO_CACHE="1",
+            KOVA_CGU_CACHE="0",
+            KEEL_CGU_CACHE="0",
+            KOVA_FRONTEND_CACHE="0",
+            KEEL_FRONTEND_CACHE="0",
+            KOVA_CACHE_ACCEL="0",
+            KEEL_CACHE_ACCEL="0",
+            KOVA_BACKEND_RSP=str(response),
+            KEEL_BACKEND_RSP=str(response),
+            KOVA_INSTALLED_ROOT=str(ROOT),
+            KEEL_INSTALLED_ROOT=str(ROOT),
+            KOVA_SOURCE_ROOT=str(ROOT),
+            KEEL_SOURCE_ROOT=str(ROOT),
+            KOVA_STD_DIR=str(ROOT / "std"),
+            KEEL_STD_DIR=str(ROOT / "std"),
+            KOVA_KEEP_SELF_LINK_ARCHIVE="1",
+            KEEL_KEEP_SELF_LINK_ARCHIVE="1",
+            KOVA_CGU_COUNT=str(cgu_count),
+            KEEL_CGU_COUNT=str(cgu_count),
+            KOVA_CGU_MODE="consistent-hash",
+            TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
         binary = work / ("kova.exe" if os.name == "nt" else "kova")
@@ -48,12 +67,28 @@ class LlvmStage23Bootstrap(CompilerTest):
         cbpir = work / "compiler.cbpir"
 
         def build(compiler, stage):
+            stage_cache = work / f"{stage}-cache"
+            stage_env = dict(
+                env,
+                KOVA_CACHE_DIR=str(stage_cache),
+                KEEL_CACHE_DIR=str(stage_cache),
+                KOVA_GLOBAL_CACHE_DIR=str(stage_cache),
+                KEEL_GLOBAL_CACHE_DIR=str(stage_cache),
+                KOVA_NO_CACHE="1",
+                KEEL_NO_CACHE="1",
+                KOVA_CGU_CACHE="0",
+                KEEL_CGU_CACHE="0",
+                KOVA_FRONTEND_CACHE="0",
+                KEEL_FRONTEND_CACHE="0",
+                KOVA_CACHE_ACCEL="0",
+                KEEL_CACHE_ACCEL="0",
+            )
             log = work / f"{stage}.log"
             with log.open("wb") as output:
                 result = subprocess.run(
                     [compiler, "build", source, "--release", "--self-link",
                      f"--keep-obj={archive}", f"--emit-cbpir={cbpir}", "-o", binary],
-                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
+                    cwd=ROOT, env=stage_env, stdout=output, stderr=subprocess.STDOUT, timeout=900,
                 )
             if result.returncode:
                 self.fail("\n".join(log.read_text(errors="replace").splitlines()[-80:]))
