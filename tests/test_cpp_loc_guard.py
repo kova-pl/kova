@@ -186,20 +186,41 @@ class LocReportTests(GuardTests):
         self.assertEqual(report["cpp_loc"], 1)
         self.assertEqual(report["remaining_file_count"], 1)
 
-    def test_cli_gate_below_at_and_above_limit(self):
+    def test_cli_reports_only_by_default(self):
+        self.write(SOURCE, b"// bridge implementation\n")
+        result = self.run_guard()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertIs(report["passed"], True)
+        self.assertIs(report["enforced"], False)
+        self.assertIsNone(report["limit"])
+
+    def test_cli_limit_alone_does_not_enforce(self):
+        self.write(SOURCE, b"// bridge implementation\n")
+        result = self.run_guard("--limit", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIs(json.loads(result.stdout)["passed"], True)
+
+    def test_cli_enforces_explicit_limit(self):
+        limit = 10
         self.write(HEADER, b"// bridge ABI\n")
-        self.assertEqual(GUARD.LOC_LIMIT, 14100)
-        for loc, exit_code in ((GUARD.LOC_LIMIT - 1, 0), (GUARD.LOC_LIMIT, 0), (GUARD.LOC_LIMIT + 1, 1)):
+        for loc, exit_code in ((limit - 1, 0), (limit, 0), (limit + 1, 1)):
             with self.subTest(loc=loc):
                 self.write(SOURCE, b"// bridge implementation\n" * (loc - 1))
-                result = self.run_guard()
+                result = self.run_guard("--enforce", "--limit", str(limit))
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertEqual(report["cpp_loc"], loc)
-                self.assertEqual(report["limit"], GUARD.LOC_LIMIT)
+                self.assertEqual(report["limit"], limit)
+                self.assertIs(report["enforced"], True)
                 self.assertEqual(report["passed"], exit_code == 0)
                 self.assertEqual(report["remaining_file_count"], 2)
                 self.assertIn("exclusions", report)
+
+    def test_cli_enforce_requires_limit(self):
+        result = self.run_guard("--enforce")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--enforce requires --limit", result.stderr)
 
     def test_missing_source_root_fails(self):
         with self.assertRaisesRegex(ValueError, "source root is not a directory"):
