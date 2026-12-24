@@ -1,0 +1,198 @@
+//! Loop performance warnings inspect each source body once, skipping imported and specialized copies.
+package kova_stage1
+
+import kinds
+import kova_hir_model
+import kova_hir_pool
+import kova_hir_resolve_exports
+import std.text.{contains, ends_with, starts_with}
+
+struct PerfContext {
+    in_loop: bool = false,
+    skip_clone: bool = false,
+    skip_alloc: bool = false,
+}
+
+fn perf_container(hir: TypedHir, ty: TypeId) -> bool {
+    if ty == HIR_TID_STRING || ty == HIR_TID_BYTES { return true }
+    let row = hir.pool.type_row(ty)
+    if row.kind != HIR_TY_STRUCT { return false }
+    let name = hir.pool.sym_text(row.name_sym)
+    return name == "Vec" || name == "Bytes"
+}
+
+fn perf_expensive_clone_depth(hir: TypedHir, ty: TypeId, depth: i64) -> bool {
+    if ty == HIR_NONE || ty == HIR_TID_ERROR || depth >= 8 { return false }
+    if perf_container(hir, ty) || hir.pool.is_unique(ty) { return true }
+    let row = hir.pool.type_row(ty)
+    if row.kind != HIR_TY_STRUCT || hir_i64(row.def_id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    for i in 0..hir_i64(td.field_len) {
+        let field = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if perf_expensive_clone_depth(hir, field.type_id, depth + 1) { return true }
+    }
+    return false
+}
+
+fn perf_expensive_clone(hir: TypedHir, ty: TypeId) -> bool {
+    return perf_expensive_clone_depth(hir, ty, 0)
+}
+
+fn perf_warn_alloc(hir: TypedHir, span: AstSpan) -> void {
+    hir.diags.warn("W0961", span, "creating temporary storage inside a loop can allocate on every iteration; help: preallocate outside the loop or use WriteBuf / `[]mut T` / ScopeArena.scoped(...); run 'kova query --recipe hot-loop-alloc --format=agent'")
+}
+
+fn perf_call(hir: TypedHir, e: HirExpr, mut ctx: PerfContext) -> PerfContext {
+    let mut name = ""
+    let mut owner = ""
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 == HIR_NONE { return ctx }
+        name = hir.pool.sym_text(e.data3)
+    } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if hir_i64(e.data3) >= hir.trait_methods.len() { return ctx }
+        name = hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+    } else {
+        if hir_i64(e.data0) >= hir.funcs.len() { return ctx }
+        let f = hir.funcs.index_get(hir_i64(e.data0))
+        name = hir.pool.sym_text(f.name_sym)
+        if f.owner_type_id != HIR_NONE {
+            owner = hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+        }
+    }
+    if (owner == "ScopeArena" && (name == "scoped" || starts_with(name, "scoped$m$"))) ||
+        name == "ScopeArena.scoped" || starts_with(name, "ScopeArena.scoped$m$") ||
+        ends_with(name, ".ScopeArena.scoped") || contains(name, ".ScopeArena.scoped$m$") {
+        ctx.skip_alloc = true
+    }
+    if !ctx.in_loop { return ctx }
+    // Monomorphization moves the owner into the name and appends $m$<type arguments>.
+    if !ctx.skip_clone && e.kind == HIR_EXPR_METHOD_CALL && e.data2 > 0 &&
+        (name == "clone" || ends_with(name, ".clone") || contains(name, ".clone$m$")) {
+        let receiver = hir.extra_u32.index_get(hir_i64(e.data1))
+        if receiver != HIR_NONE && perf_expensive_clone(hir, hir.exprs.index_get(hir_i64(receiver)).type_id) {
+            hir.diags.warn("W0960", e.span, "cloning a value inside a loop can copy its contents on every iteration; help: pass a `[]T` / `[]mut T` view or access fields in place instead of cloning inside a loop; run 'kova query --recipe avoid-loop-clone --format=agent'")
+        }
+    }
+    if !ctx.skip_alloc && (name == "Vec.new" || name == "Bytes.new" ||
+        starts_with(name, "Vec.new$m$") || starts_with(name, "Bytes.new$m$") ||
+        (name == "new" && (owner == "Vec" || owner == "Bytes"))) {
+        perf_warn_alloc(hir, e.span)
+    }
+    return ctx
+}
+
+fn perf_exprs(hir: TypedHir, start: u32, count: u32, ctx: PerfContext) -> void {
+    for i in 0..hir_i64(count) {
+        perf_expr(hir, hir.extra_u32.index_get(hir_i64(start) + i), ctx)
+    }
+}
+
+fn perf_expr(hir: TypedHir, id: ExprId, mut ctx: PerfContext) -> void {
+    if id == HIR_NONE { return }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let k = e.kind
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        let inner = perf_call(hir, e, ctx)
+        perf_exprs(hir, e.data1, e.data2, inner)
+    } else if k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_SUSPEND {
+        if k == HIR_EXPR_INDIRECT_CALL { perf_expr(hir, e.data0, ctx) }
+        perf_exprs(hir, e.data1, e.data2, ctx)
+    } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        if k == HIR_EXPR_BINARY && ctx.in_loop && !ctx.skip_alloc &&
+            hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+            perf_warn_alloc(hir, e.span)
+        }
+        perf_expr(hir, e.data1, ctx)
+        perf_expr(hir, e.data2, ctx)
+    } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        if k == HIR_EXPR_WITH && e.data1 != 0 { ctx.skip_alloc = true }
+        perf_block(hir, e.data0, ctx)
+    } else if k == HIR_EXPR_IF {
+        perf_expr(hir, e.data0, ctx)
+        perf_block(hir, e.data1, ctx)
+        perf_expr(hir, e.data2, ctx)
+    } else if k == HIR_EXPR_MATCH {
+        perf_expr(hir, e.data0, ctx)
+        for i in 0..hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            perf_expr(hir, hir.extra_u32.index_get(arm + 1), ctx)
+            perf_expr(hir, hir.extra_u32.index_get(arm + 2), ctx)
+        }
+    } else if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        perf_expr(hir, e.data0, ctx)
+        perf_expr(hir, e.data1, ctx)
+        if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 { perf_expr(hir, e.data2, ctx) }
+    } else if k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_FIELD || k == HIR_EXPR_NEW {
+        perf_expr(hir, e.data0, ctx)
+    } else if k == HIR_EXPR_CLOSURE || k == HIR_EXPR_UNARY {
+        perf_expr(hir, e.data1, ctx)
+    } else if k == HIR_EXPR_STRUCT_LIT {
+        perf_exprs(hir, e.data1, e.data2, ctx)
+    } else if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            perf_exprs(hir, e.data1, e.data2, ctx)
+        } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && tag == "Some") ||
+                (ek == HIR_TY_RES && (tag == "Ok" || tag == "Err")) {
+                perf_expr(hir, e.data1, ctx)
+            }
+        }
+    } else if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        perf_expr(hir, e.data2, ctx)
+    } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
+        perf_exprs(hir, e.data0, e.data1, ctx)
+    }
+}
+
+fn perf_block(hir: TypedHir, id: u32, ctx: PerfContext) -> void {
+    if id == HIR_NONE { return }
+    let block = hir.blocks.index_get(hir_i64(id))
+    for i in 0..hir_i64(block.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_FOR || st.kind == HIR_STMT_WHILE {
+            let mut inner = ctx
+            inner.in_loop = true
+            if hir.attributes.contains(hir_perf_allow_key(st.span, "W0960")) { inner.skip_clone = true }
+            if hir.attributes.contains(hir_perf_allow_key(st.span, "W0961")) { inner.skip_alloc = true }
+            if st.kind == HIR_STMT_WHILE {
+                perf_expr(hir, st.data0, inner)
+            } else {
+                perf_expr(hir, st.data0, ctx)
+                perf_expr(hir, st.data2, ctx)
+            }
+            perf_block(hir, st.data1, inner)
+        } else if st.kind == HIR_STMT_LET {
+            perf_expr(hir, st.data1, ctx)
+            perf_block(hir, st.data3, ctx)
+        } else if st.kind == HIR_STMT_ASSIGN {
+            if ctx.in_loop && !ctx.skip_alloc && hir_i64(st.data0) == TOK_PLUS_EQ &&
+                st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
+                hir.exprs.index_get(hir_i64(st.data1)).type_id == HIR_TID_STRING {
+                perf_warn_alloc(hir, st.span)
+            }
+            perf_expr(hir, st.data1, ctx)
+            perf_expr(hir, st.data2, ctx)
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+            st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            perf_expr(hir, st.data0, ctx)
+        }
+    }
+    perf_expr(hir, block.tail_expr, ctx)
+}
+
+pub fn hir_run_perf_lint_pass(hir: TypedHir) -> TypedHir {
+    if hir_is_trusted_std_pkg(hir.module.pkg_name) { return hir }
+    for body in hir.bodies {
+        let f = hir.funcs.index_get(hir_i64(body.fn_id))
+        if f.is_imported || contains(hir.pool.sym_text(f.name_sym), "$m$") { continue }
+        let ctx = PerfContext {
+            skip_clone: hir.attributes.contains(hir_perf_allow_key(f.span, "W0960")),
+            skip_alloc: hir.attributes.contains(hir_perf_allow_key(f.span, "W0961")),
+        }
+        if !ctx.skip_clone || !ctx.skip_alloc { perf_block(hir, body.root_block, ctx) }
+    }
+    return hir
+}

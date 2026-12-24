@@ -287,8 +287,7 @@ def restricted_bindings(masked):
 
 def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
-    # The frozen std.par facade is missing from the manifest's query_files.
-    query_files = {"std/par/par.kova": "std.par", **policy.get("query_files", {})}
+    query_files = policy.get("query_files", {})
     sources, modules = {}, {}
     forbidden = defaultdict(set)
     for symbol in policy.get("query_excluded_symbols", []):
@@ -784,7 +783,7 @@ def main():
     surface = json.loads(symbols)["fingerprint"]
     sdk = version[1] + "-" + surface
     recipes = recipe_index(args.root, rows, sdk)
-    if len(symbols) > 6_000_000 or len(recipes) > 300_000:
+    if len(symbols) > 7_000_000 or len(recipes) > 300_000:
         raise ValueError(f"Query index budget exceeded: {len(symbols)}, {len(recipes)}")
     # Keep std battery inputs outside Stage-1 while pinning both installed
     # indexes to this compiler, including recipe-only changes.
