@@ -2970,37 +2970,37 @@ fn qbuild_rts_cli_plan(
     let rts_cache_dir = if qdb_cache_dir == "" { "" } else { host_path_join(qdb_cache_dir, "rts-v1") }
     if rts_cache_dir != "" { let _ = qbuild_ensure_dir(rts_cache_dir) }
     let workspace_fingerprint = qbuild_rts_workspace_fingerprint(db, graph)
-    for pid in graph.topo_order {
-        if qbuild_is_sysroot_pkg(db, pid) { continue }
-        let sidecar = qbuild_package_rts(db, pid, rts_cache_dir)?
-        defer sidecar.nodes.drop()
-        defer sidecar.edges.destroy()
-        for node in sidecar.nodes.as_slice() {
-            let h_trans = rts_pir_body_digest(
-                node.symbol,
-                digest_to_hex(node.h_trans) + "|workspace:" + workspace_fingerprint,
-            ) catch {
-                return Err("failed to hash transitive RTS dependency graph")
-            }
-            let adjusted = RtsNodeDigest {
-                symbol: node.symbol,
-                scc_id: node.scc_id,
-                is_test: node.is_test,
-                body_digest: node.body_digest,
-                h_trans: h_trans,
-                taint_flags: node.taint_flags,
-            }
-            if adjusted.is_test { test_symbols.push(adjusted.symbol + "") }
-            if runner_output == "" && adjusted.is_test && (opts.dry_run || execution_status >= 0) {
-                outcomes.push(ShadowTestOutcome {
-                    test_symbol: adjusted.symbol,
-                    actual_passed: if opts.dry_run { true } else { execution_status == 0 },
-                })
-            }
-            nodes.push(adjusted)
+    // Only the entry package runs in test mode. Dependency bodies already
+    // contribute to the workspace fingerprint, even on a CBPIR cache hit.
+    let sidecar = qbuild_package_rts(db, graph.entry_pkg_id, rts_cache_dir)?
+    defer sidecar.nodes.drop()
+    defer sidecar.edges.destroy()
+    if sidecar.nodes.len() == 0 { return Err("TypedHir produced no RTS nodes") }
+    for node in sidecar.nodes.as_slice() {
+        if !node.is_test { continue }
+        let h_trans = rts_pir_body_digest(
+            node.symbol,
+            digest_to_hex(node.h_trans) + "|workspace:" + workspace_fingerprint,
+        ) catch {
+            return Err("failed to hash transitive RTS dependency graph")
         }
+        let adjusted = RtsNodeDigest {
+            symbol: node.symbol,
+            scc_id: node.scc_id,
+            is_test: node.is_test,
+            body_digest: node.body_digest,
+            h_trans: h_trans,
+            taint_flags: node.taint_flags,
+        }
+        test_symbols.push(adjusted.symbol + "")
+        if runner_output == "" && (opts.dry_run || execution_status >= 0) {
+            outcomes.push(ShadowTestOutcome {
+                test_symbol: adjusted.symbol,
+                actual_passed: if opts.dry_run { true } else { execution_status == 0 },
+            })
+        }
+        nodes.push(adjusted)
     }
-    if nodes.len() == 0 { return Err("TypedHir produced no RTS nodes") }
     if runner_output != "" {
         let parsed = parse_shadow_test_outcomes(runner_output, nodes.as_slice(), execution_status)
         let mut parsed_i: i64 = 0
