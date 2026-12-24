@@ -42,8 +42,10 @@ Covers:
       keep a heap-allocated closure environment after outer-frame return and stack clobbering.
 """
 
+import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import tempfile
 import unittest
@@ -1275,6 +1277,351 @@ class UiNightlyRegressionTests(unittest.TestCase):
         env = _clean_env(self.cache)
         out_bin = self.root / _exe_name("reg_r5_par_map_reduce_identity_escape")
         self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+    def test_emit_analysis_check_build_closures_filter_and_targets(self):
+        src = self.root / "reg_emit_analysis.kova"
+        src.write_text(
+            "package reg.analysis\n"
+            "\n"
+            "@annotation(targets: [.fn, .struct])\n"
+            "struct mark { label: String = \"\" }\n"
+            "\n"
+            "@mark(label: \"cfg\")\n"
+            "struct Config {\n"
+            "    width: i32 = -1,\n"
+            "    text: String = \"雪\\n\",\n"
+            "}\n"
+            "\n"
+            "@mark(label: \"entry\")\n"
+            "fn build_cfg(seed: i64, cb: fn() -> i64) -> i64 {\n"
+            "    let c0 = || -> i64 { return 7 }\n"
+            "    let c1 = || -> i64 { return seed + 1 }\n"
+            "    let cfg = Config {}\n"
+            "    return c0() + c1() + cb() + (cfg.width as i64)\n"
+            "}\n"
+            "\n"
+            "fn open[T](item: T) {\n"
+            "    let mut i = 0\n"
+            "    while i < 1 { i += 1 }\n"
+            "}\n"
+            "\n"
+            "fn main() {}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        chk_out = self.root / "chk_analysis.json"
+        chk = self._run(
+            [str(KOVA), "check", str(src), f"--emit-analysis={chk_out}", "--analysis-filter=mark"],
+            cwd=self.root,
+            env=env,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertTrue(chk_out.is_file(), "check --emit-analysis must write file")
+        doc = json.loads(chk_out.read_text(encoding="utf-8"))
+        self.assertTrue(doc["schema"].endswith(".analysis.v1"), doc["schema"])
+        self.assertIn(doc["pointer_bytes"], (4, 8))
+
+        cfg = next(s for s in doc["structs"] if s["qualified_name"] == "reg.analysis.Config")
+        self.assertIsNone(cfg["align"])
+        fields = {f["name"]: f for f in cfg["fields"]}
+        self.assertEqual(fields["width"]["default_value"], ["int", "-1"])
+        self.assertEqual(fields["text"]["default_bytes_hex"], "e99baa0a")
+
+        fn_entry = next(f for f in doc["functions"] if f["qualified_name"] == "reg.analysis.build_cfg")
+        self.assertTrue(fn_entry["effects"]["may_suspend"])
+        indirect_calls = [c for c in fn_entry["calls"] if c["dispatch"] == "indirect"]
+        self.assertTrue(any(c["may_suspend"] and c["callee"] is None for c in indirect_calls), indirect_calls)
+        kir_str = json.dumps(fn_entry["kir_body"])
+        self.assertIn('"CLOSURE"', kir_str)
+        self.assertIn('["int", "-1"]', kir_str)
+        closure_syms = [s for s in doc["symbols"] if s["link_name"].startswith("$closure.")]
+        self.assertGreaterEqual(len(closure_syms), 2, closure_syms)
+
+        # Build parity
+        bin_out = self.root / _exe_name("reg_emit_analysis_bin")
+        bld_out = self.root / "bld_analysis.json"
+        bld = self._run(
+            [str(KOVA), "build", str(src), f"--emit-analysis={bld_out}", "--analysis-filter=mark", "-o", str(bin_out)],
+            cwd=self.root,
+            env=env,
+        )
+        self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+        self.assertEqual(bld_out.read_bytes(), chk_out.read_bytes())
+
+        # Unfiltered includes generic function with kir_body=None, and wasm32 uses 4-byte pointers
+        wasm_out = self.root / "wasm_analysis.json"
+        wres = self._run(
+            [str(KOVA), "check", str(src), f"--emit-analysis={wasm_out}", "--target=wasm32-unknown-unknown"],
+            cwd=self.root,
+            env=env,
+        )
+        self.assertEqual(wres.returncode, 0, wres.stdout + wres.stderr)
+        wdoc = json.loads(wasm_out.read_text(encoding="utf-8"))
+        self.assertEqual(wdoc["pointer_bytes"], 4)
+        open_fn = next(f for f in wdoc["functions"] if f["qualified_name"] == "reg.analysis.open")
+        self.assertTrue(open_fn["is_generic"])
+        self.assertIsNone(open_fn["kir_body"])
+        self.assertTrue(open_fn["effects"]["has_while"])
+
+        # Unsupported target must fail with rc=2 and write no file
+        bad_out = self.root / "bad_target.json"
+        bad = self._run(
+            [str(KOVA), "check", str(src), f"--emit-analysis={bad_out}", "--target=i386-unknown-linux-gnu"],
+            cwd=self.root,
+            env=env,
+        )
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertFalse(bad_out.exists())
+
+    def test_pure_callable_effect_enforcement_e0729(self):
+        pkg_a = (
+            "package pure_pkg.pkg_a\n"
+            "\n"
+            "pub type Validator = @pure @no_alloc @no_suspend fn(i64) -> bool\n"
+            "\n"
+            "pub fn register(v: Option[Validator]) -> bool {\n"
+            "    return match v { Some(f) => f(42), None => false }\n"
+            "}\n"
+        )
+        bad_main = (
+            "package pure_pkg.app\n"
+            "\n"
+            "import pkg_a.{register}\n"
+            "\n"
+            "@io\n"
+            "fn impure(x: i64) -> bool {\n"
+            "    println(\"impure\")\n"
+            "    return x > 0\n"
+            "}\n"
+            "\n"
+            "fn takes_pure(f: @pure fn(i64) -> bool) -> bool { return f(1) }\n"
+            "\n"
+            "fn main() {\n"
+            "    let _ = register(Some(impure))\n"
+            "    let _ = takes_pure(impure)\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("pure_effect_e0729", pkg_a, bad_main)
+        env = _clean_env(self.cache)
+        chk = self._run([str(KOVA), "check", str(proj / "src" / "main.kova")], cwd=self.root, env=env)
+        combined = chk.stdout + chk.stderr
+        self.assertNotEqual(chk.returncode, 0, combined)
+        self.assertIn("E0729", combined)
+
+        # Positive case: @pure @no_alloc @no_suspend passes cleanly
+        good_main = (
+            "package pure_pkg.app\n"
+            "\n"
+            "import pkg_a.{register}\n"
+            "\n"
+            "@pure\n"
+            "@no_alloc\n"
+            "@no_suspend\n"
+            "fn pure_ok(x: i64) -> bool { return x == 42 }\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    assert(register(Some(pure_ok)))\n"
+            "    return 0\n"
+            "}\n"
+        )
+        (proj / "src" / "main.kova").write_text(good_main, encoding="utf-8")
+        out_bin = proj / _exe_name("pure_ok_app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_custom_annotation_targets_e0801_and_bare_view_e0920(self):
+        pkg_a = (
+            "package ann_pkg.pkg_a\n"
+            "\n"
+            "@annotation(targets: [.fn])\n"
+            "pub struct view {}\n"
+            "\n"
+            "@annotation(targets: [.struct])\n"
+            "pub struct state {}\n"
+        )
+        bad_main = (
+            "package ann_pkg.app\n"
+            "\n"
+            "import pkg_a.{view, state}\n"
+            "\n"
+            "@view\n"
+            "enum BadEnum { A }\n"
+            "\n"
+            "@state\n"
+            "fn bad_fn() {}\n"
+        )
+        proj = self._write_two_pkg_project("ann_targets_e0801", pkg_a, bad_main)
+        env = _clean_env(self.cache)
+        chk = self._run([str(KOVA), "check", str(proj / "src" / "main.kova")], cwd=self.root, env=env)
+        combined = chk.stdout + chk.stderr
+        self.assertNotEqual(chk.returncode, 0, combined)
+        self.assertGreaterEqual(combined.count("E0801"), 2, combined)
+
+        legacy_src = self.root / "legacy_bare_view.kova"
+        legacy_src.write_text("@view\nfn old_view() {}\n", encoding="utf-8")
+        leg = self._run([str(KOVA), "check", str(legacy_src)], cwd=self.root, env=env)
+        self.assertNotEqual(leg.returncode, 0, leg.stdout + leg.stderr)
+        self.assertIn("E0920", leg.stdout + leg.stderr)
+
+    def test_bytes_try_with_capacity_ambient_arena_oom_and_evacuate(self):
+        src = self.root / "reg_bytes_ambient_arena.kova"
+        src.write_text(
+            "package reg_bytes_ambient_arena\n"
+            "\n"
+            "import std.bytes.{Bytes, BytesErr}\n"
+            "import std.mem.{ArenaMgr, ByteSize}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    // Outside with (mem: ...): heap-backed\n"
+            "    let heap_b = Bytes.try_with_capacity(64) catch { return 1 }\n"
+            "    assert(!heap_b.is_arena_backed())\n"
+            "    heap_b.drop()\n"
+            "\n"
+            "    // Inside 16 KiB ArenaMgr: arena-backed, OOM on oversized request & growth\n"
+            "    let tight = ArenaMgr.new(ByteSize.b(16384))\n"
+            "    let survived = with (mem: tight) {\n"
+            "        let oom_init = match Bytes.try_with_capacity(32768) {\n"
+            "            Ok(b) => { b.drop(); false },\n"
+            "            Err(e) => match e { BytesErr.OutOfMemory => true, _ => false },\n"
+            "        }\n"
+            "        assert_msg(oom_init, \"oversized Bytes.try_with_capacity must OOM in 16KiB arena\")\n"
+            "\n"
+            "        let mut small = Bytes.try_with_capacity(128) catch { return 2 }\n"
+            "        assert_msg(small.is_arena_backed(), \"Bytes.try_with_capacity inside with(mem:) must be arena-backed\")\n"
+            "        small.append_str(\"hello-arena\") catch { return 3 }\n"
+            "        let oom_grow = match small.try_reserve(32768) {\n"
+            "            Ok(_) => false,\n"
+            "            Err(e) => match e { BytesErr.OutOfMemory => true, _ => false },\n"
+            "        }\n"
+            "        assert_msg(oom_grow, \"arena-backed Bytes growth past budget must OOM\")\n"
+            "        let detached = small.evacuate() catch { return 4 }\n"
+            "        assert(!detached.is_arena_backed())\n"
+            "        small.drop()\n"
+            "        detached\n"
+            "    }\n"
+            "    tight.destroy()\n"
+            "    let text = survived.to_str() catch { return 5 }\n"
+            "    assert(text == \"hello-arena\")\n"
+            "    survived.drop()\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_bytes_ambient_arena")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+    def test_option_large_struct_with_bool_niche_and_option_try_in_match_arm(self):
+        src = self.root / "reg_niche_bool_and_opt_try_match.kova"
+        src.write_text(
+            "package reg_niche_bool_and_opt_try_match\n"
+            "\n"
+            "enum Kind { Alpha, Beta, Gamma }\n"
+            "\n"
+            "struct LargeWithBoolFirst {\n"
+            "    flag_a: bool,\n"
+            "    flag_b: bool,\n"
+            "    id: i64,\n"
+            "    extra: i64,\n"
+            "    kind: Kind,\n"
+            "}\n"
+            "\n"
+            "struct PtrBeforeEnum {\n"
+            "    p: *const u8,\n"
+            "    kind: Kind,\n"
+            "}\n"
+            "\n"
+            "fn make_none() -> Option[LargeWithBoolFirst] { return None }\n"
+            "fn make_some(f: bool) -> Option[LargeWithBoolFirst] {\n"
+            "    return Some(LargeWithBoolFirst { flag_a: f, flag_b: !f, id: 99, extra: 7, kind: Kind.Gamma })\n"
+            "}\n"
+            "fn make_ptr_some() -> Option[PtrBeforeEnum] {\n"
+            "    return Some(PtrBeforeEnum { p: ptr.null[*const u8](), kind: Kind.Alpha })\n"
+            "}\n"
+            "fn make_ptr_none() -> Option[PtrBeforeEnum] { return None }\n"
+            "\n"
+            "fn find_val(x: i64) -> Option[i64] {\n"
+            "    if x > 0 { return Some(x * 10) }\n"
+            "    return None\n"
+            "}\n"
+            "\n"
+            "fn try_in_match(a: i64, b: i64) -> Option[i64] {\n"
+            "    let chosen = match find_val(a) {\n"
+            "        Some(v) => v,\n"
+            "        None => find_val(b)?,\n"
+            "    }\n"
+            "    return Some(chosen + 1)\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let none_v = make_none()\n"
+            "    assert(none_v.is_none())\n"
+            "    match none_v {\n"
+            "        Some(_) => { return 1 },\n"
+            "        None => {},\n"
+            "    }\n"
+            "    let some_v = make_some(true)\n"
+            "    assert(some_v.is_some())\n"
+            "    match some_v {\n"
+            "        Some(v) => {\n"
+            "            assert(v.id == 99 && v.flag_a && !v.flag_b && v.kind == Kind.Gamma)\n"
+            "        },\n"
+            "        None => { return 2 },\n"
+            "    }\n"
+            "    assert(make_ptr_some().is_some())\n"
+            "    assert(make_ptr_none().is_none())\n"
+            "    assert((try_in_match(3, 5) ?? -1) == 31)\n"
+            "    assert((try_in_match(-1, 5) ?? -1) == 51)\n"
+            "    assert(try_in_match(-1, -2).is_none())\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_niche_bool_and_opt_try_match")
+        build = self._run(
+            [str(KOVA), "build", str(src), "--verify-llvm", "-o", str(out_bin)],
+            cwd=self.root,
+            env=env,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = self._run([str(out_bin)], cwd=self.root, env=env, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+        # Also verify direct backend agrees on PtrBeforeEnum niche layout on AArch64 hosts
+        # (direct_x86_64 host CBPIR body lowering is not enabled on Linux x86_64).
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            direct_src = self.root / "reg_niche_ptr_direct.kova"
+            direct_src.write_text(
+                "package reg_niche_ptr_direct\n"
+                "\n"
+                "enum Kind { Alpha, Beta, Gamma }\n"
+                "struct PtrBeforeEnum { p: *const u8, kind: Kind }\n"
+                "fn make_ptr_some() -> Option[PtrBeforeEnum] {\n"
+                "    return Some(PtrBeforeEnum { p: ptr.null[*const u8](), kind: Kind.Alpha })\n"
+                "}\n"
+                "fn make_ptr_none() -> Option[PtrBeforeEnum] { return None }\n"
+                "fn main() -> i64 {\n"
+                "    assert(make_ptr_some().is_some())\n"
+                "    assert(make_ptr_none().is_none())\n"
+                "    return 0\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            direct_bin = self.root / _exe_name("reg_niche_ptr_direct")
+            direct_build = self._run(
+                [str(KOVA), "build", str(direct_src), "--backend=direct-strict", "-o", str(direct_bin)],
+                cwd=self.root,
+                env=env,
+            )
+            self.assertEqual(direct_build.returncode, 0, direct_build.stdout + direct_build.stderr)
+            direct_run = self._run([str(direct_bin)], cwd=self.root, env=env, timeout=30)
+            self.assertEqual(direct_run.returncode, 0, direct_run.stdout + direct_run.stderr)
+
+        # Unresolved freeze(42) must not be intercepted as $prim.island_freeze.
+        bad_freeze = self.root / "reg_bad_freeze.kova"
+        bad_freeze.write_text("fn main() { let _ = freeze(42) }\n", encoding="utf-8")
+        chk_freeze = self._run([str(KOVA), "check", str(bad_freeze)], cwd=self.root, env=env)
+        self.assertNotEqual(chk_freeze.returncode, 0, chk_freeze.stdout + chk_freeze.stderr)
 
 
 if __name__ == "__main__":

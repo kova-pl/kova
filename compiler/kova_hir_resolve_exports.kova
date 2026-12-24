@@ -434,6 +434,168 @@ fn hir_is_compiler_owned_std_annotation(name: String) -> bool {
         str_eq(name, "model_invariant")
 }
 
+fn hir_annotation_target_bit(tok: String) -> u32 {
+    if str_eq(tok, "fn") { return HIR_ANN_TGT_FN }
+    if str_eq(tok, "struct") { return HIR_ANN_TGT_STRUCT }
+    if str_eq(tok, "enum") { return HIR_ANN_TGT_ENUM }
+    if str_eq(tok, "field") { return HIR_ANN_TGT_FIELD }
+    if str_eq(tok, "variant") { return HIR_ANN_TGT_VARIANT }
+    if str_eq(tok, "trait") { return HIR_ANN_TGT_TRAIT }
+    if str_eq(tok, "impl") { return HIR_ANN_TGT_IMPL }
+    if str_eq(tok, "stmt") { return HIR_ANN_TGT_STMT }
+    if str_eq(tok, "package") { return HIR_ANN_TGT_PACKAGE }
+    if str_eq(tok, "const") { return HIR_ANN_TGT_CONST }
+    if str_eq(tok, "type") { return HIR_ANN_TGT_TYPE }
+    return 0
+}
+
+fn hir_parse_annotation_targets(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann: AstNode) -> u32 {
+    if ann.flags == 0 { return 0 }
+    let mut mask: u32 = 0
+    let arg_start = hir_i64(ann.data1)
+    let arg_end = hir_i64(ann.data2)
+    if let Some(st) = stream_opt {
+        let mut saw_targets = false
+        let mut in_bracket = false
+        let mut k = arg_start
+        while k < arg_end && k < st.len() {
+            let t = st.texts.index_get(k)
+            if !saw_targets {
+                if str_eq(t, "targets") { saw_targets = true }
+            } else if !in_bracket {
+                if str_eq(t, "[") { in_bracket = true }
+            } else {
+                if str_eq(t, "]") { break }
+                mask = mask | hir_annotation_target_bit(t)
+            }
+            k += 1
+        }
+        return mask
+    }
+    if ann.data3 != AST_NONE {
+        let raw = arena.str_at(ann.data3)
+        let rlen = str_len(raw)
+        let mut rpos: i64 = 0
+        let mut saw_targets = false
+        let mut in_bracket = false
+        while rpos < rlen {
+            let ch = str_at(raw, rpos)
+            if ch == 91 {
+                if saw_targets { in_bracket = true }
+                rpos += 1
+                continue
+            }
+            if ch == 93 {
+                if in_bracket { break }
+                rpos += 1
+                continue
+            }
+            if ch == 32 || ch == 44 || ch == 46 || ch == 58 || ch == 40 || ch == 41 || ch == 9 || ch == 10 || ch == 13 {
+                rpos += 1
+                continue
+            }
+            let rstart = rpos
+            while rpos < rlen {
+                let c2 = str_at(raw, rpos)
+                if c2 == 32 || c2 == 44 || c2 == 46 || c2 == 58 || c2 == 91 || c2 == 93 || c2 == 40 || c2 == 41 || c2 == 9 || c2 == 10 || c2 == 13 { break }
+                rpos += 1
+            }
+            let tok = str_slice(raw, rstart, rpos)
+            if !saw_targets {
+                if str_eq(tok, "targets") { saw_targets = true }
+            } else if in_bracket {
+                mask = mask | hir_annotation_target_bit(tok)
+            }
+        }
+    }
+    return mask
+}
+
+fn hir_find_annotation_type(hir: TypedHir, name: String) -> Option[HirTypeDef] {
+    let mut i: i64 = 0
+    while i < hir.types.len() {
+        let td = hir.types.index_get(i)
+        if (td.sema_flags & HIR_TSEMA_ANNOTATION) != 0 {
+            let tname = hir.pool.sym_text(td.name_sym)
+            if str_eq(tname, name) { return Some(td) }
+            let tpkg = hir.pool.sym_text(td.pkg_sym)
+            if !str_eq(tpkg, "") {
+                if str_eq(tpkg + "." + tname, name) { return Some(td) }
+                let short_pkg = hir_last_dot_segment(tpkg)
+                if !str_eq(short_pkg, tpkg) && str_eq(short_pkg + "." + tname, name) { return Some(td) }
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn hir_builtin_annotation_targets(name: String) -> u32 {
+    if str_eq(name, "unique") || str_eq(name, "thread_bound") ||
+       str_eq(name, "sync_lock_guard") || str_eq(name, "derive") || str_eq(name, "invariant") {
+        return HIR_ANN_TGT_STRUCT | HIR_ANN_TGT_ENUM
+    }
+    if str_eq(name, "repr") || str_eq(name, "c_layout") || str_eq(name, "packed") {
+        return HIR_ANN_TGT_STRUCT | HIR_ANN_TGT_ENUM | HIR_ANN_TGT_FIELD
+    }
+    if str_eq(name, "annotation") {
+        return HIR_ANN_TGT_STRUCT
+    }
+    if str_eq(name, "inline") || str_eq(name, "hot") || str_eq(name, "cold") ||
+       str_eq(name, "effects_of") || str_eq(name, "callback_send") ||
+       str_eq(name, "callback_sync") || str_eq(name, "scoped") {
+        return HIR_ANN_TGT_FN
+    }
+    if str_eq(name, "no_suspend") || str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "io") {
+        return HIR_ANN_TGT_FN | HIR_ANN_TGT_TRAIT | HIR_ANN_TGT_IMPL
+    }
+    if str_eq(name, "tls") || str_eq(name, "thread_local") {
+        return HIR_ANN_TGT_CONST
+    }
+    return 0
+}
+
+pub fn hir_validate_decl_annotations(arena: AstArena, ctx: HirResolveContext, ann_list: u32, hir: TypedHir, target_kind: u32) -> void {
+    if ann_list == AST_NONE || target_kind == 0 { return }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann_id = arena.extra_at(hir_u32(start + i))
+        let ann = arena.node(ann_id)
+        if ann.kind != AST_ANNOTATION { i += 1; continue }
+        let name = arena.str_at(ann.data0)
+        if hir_is_frontend_only_annotation(name) || hir_is_abi_annotation(name) {
+            let allowed = hir_builtin_annotation_targets(name)
+            if allowed != 0 && (allowed & target_kind) == 0 {
+                hir.diags.error("E0801", ann.span, "annotation `@" + name + "` is not allowed on this target")
+            }
+        } else if hir_is_trusted_std_pkg(hir.module.pkg_name) && hir_is_compiler_owned_std_annotation(name) {
+            i += 1
+            continue
+        } else {
+            let lookup = ctx.resolve_import_alias(arena.file_id, name)
+            let mut found = hir_find_annotation_type(hir, lookup)
+            if found.is_none() && !str_eq(lookup, name) {
+                found = hir_find_annotation_type(hir, name)
+            }
+            if let Some(td) = found {
+                let tmask = td.sema_flags & HIR_ANN_TGT_MASK
+                if tmask != 0 && (tmask & target_kind) == 0 {
+                    hir.diags.error("E0801", ann.span, "annotation `@" + name + "` is not allowed on this target")
+                }
+            } else if str_eq(name, "view") {
+                hir.diags.error("E0920", ann.span, "bare @view annotation was removed; import x.ui and use @x.ui.view")
+            } else {
+                hir.diags.warn("W0801", ann.span, "unrecognized annotation `@" + name + "` stripped in HIR")
+            }
+        }
+        i += 1
+    }
+}
+
 // Only a direct child of the file may own this annotation list.
 fn hir_mv_allowed(arena: AstArena, list: u32) -> bool {
     let anns = arena.node(list)
@@ -552,7 +714,7 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             } else if str_eq(name, "must_use") {
                 info.is_must_use = true
             } else if str_eq(name, "annotation") {
-                info.sema_flags = info.sema_flags | HIR_TSEMA_ANNOTATION
+                info.sema_flags = info.sema_flags | HIR_TSEMA_ANNOTATION | hir_parse_annotation_targets(arena, stream_opt, ann)
             } else if str_eq(name, "invariant") {
                 info.sema_flags = info.sema_flags | HIR_TSEMA_HAS_INVARIANT
             } else if str_eq(name, "allow") {
@@ -842,16 +1004,8 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
         } else if hir_is_trusted_std_pkg(hir.module.pkg_name) && hir_is_compiler_owned_std_annotation(name) {
             info.stripped_count += 1
         } else {
-            let mut declared = false
-            for td in hir.types {
-                if (td.sema_flags & HIR_TSEMA_ANNOTATION) != 0 && hir.pool.sym_text(td.name_sym) == name {
-                    declared = true
-                    break
-                }
-            }
-            if declared { i += 1; continue }
+            if hir_find_annotation_type(hir, name).is_some() { i += 1; continue }
             info.stripped_count += 1
-            hir.diags.warn("W0801", ann.span, "unrecognized annotation `@" + name + "` stripped in HIR")
         }
         i += 1
     }
@@ -1462,8 +1616,13 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
     // Function pointer `...fn(A,B)->R`
     let mut fn_key = key
     let mut fkind: u16 = HIR_FN_KIND_FN
-    if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 11, str_len(fn_key)) }
-    if str_starts_with(fn_key, "@no_suspend ") { fkind = fkind | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 12, str_len(fn_key)) }
+    while true {
+        if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 11, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "@pure ") { fkind = fkind | HIR_FN_KIND_PURE; fn_key = str_slice(fn_key, 6, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "@no_alloc ") { fkind = fkind | HIR_FN_KIND_NO_ALLOC; fn_key = str_slice(fn_key, 10, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "@no_suspend ") { fkind = fkind | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 12, str_len(fn_key)); continue }
+        break
+    }
     if str_starts_with(fn_key, "once ") { fkind = fkind | HIR_FN_KIND_ONCE_FN; fn_key = str_slice(fn_key, 5, str_len(fn_key)) }
     else if str_starts_with(fn_key, "mut ") { fkind = fkind | HIR_FN_KIND_MUT_FN; fn_key = str_slice(fn_key, 4, str_len(fn_key)) }
     if str_starts_with(fn_key, "fn(") {
@@ -1907,6 +2066,12 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             let ann_info = hir_parse_annotations(arena, stream_opt, ann_list, hir)
             if (ann_info.effect_flags & HIR_EFF_NO_SUSPEND) != 0 {
                 fn_kind = fn_kind | HIR_FN_KIND_NO_SUSPEND
+            }
+            if (ann_info.effect_flags & HIR_EFF_PURE) != 0 {
+                fn_kind = fn_kind | HIR_FN_KIND_PURE
+            }
+            if (ann_info.effect_flags & HIR_EFF_NO_ALLOC) != 0 {
+                fn_kind = fn_kind | HIR_FN_KIND_NO_ALLOC
             }
             ann_info.destroy()
         }

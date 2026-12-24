@@ -1,0 +1,4388 @@
+//! Semantic Analysis Snapshot Exporter (analysis v1) for `--emit-analysis`
+//! and `--analysis-filter`.
+//! Pure Kova Stage-1 driver-layer module; consumes `QueryDb` (`AstArena` +
+//! `TypedHir`) without mutating compiler state or touching legacy KIR.
+package kova_stage1
+
+import build_cas
+import direct_backend.{direct_host_default_triple, direct_supported_target}
+import host_platform
+import kinds
+import kova_hir_model
+import kova_hir_pool
+import kova_query_graph
+import kova_query_model
+import kova_query_scan
+import kova_syntax_arena
+import kova_syntax_decl
+import runtime_abi
+import stage1.abi_flags.{
+    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
+}
+import stage1.pir.hir_to_cbpir_agg.{h2c_parse_char_code, h2c_parse_f64_bits, h2c_parse_int_128}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_u64}
+import std.text.{byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with}
+
+const EA_TOK_PERCENT: i64 = 37
+const EA_TOK_SLASH: i64 = 47
+const EA_TOK_LT: i64 = 60
+const EA_TOK_GT: i64 = 62
+const EA_TOK_CARET: i64 = 94
+
+// ── Target Validation & Resolution ────────────────────────────────────────────
+
+fn analysis_is_wasm32_target(t: String) -> bool {
+    return t == "wasm32-unknown-unknown" ||
+        t == "wasm32-wasi" ||
+        t == "wasm32-wasip1" ||
+        t == "wasm32-wasip2" ||
+        t == "wasm32-unknown-wasip1" ||
+        t == "wasm32-unknown-wasip1-threads" ||
+        t == "wasm32-unknown-wasip2"
+}
+
+fn analysis_is_native64_target(t: String) -> bool {
+    if direct_supported_target(t) { return true }
+    if starts_with(t, "aarch64-apple-darwin") || starts_with(t, "arm64-apple-darwin") ||
+       starts_with(t, "aarch64-apple-macosx") || starts_with(t, "arm64-apple-macosx") ||
+       starts_with(t, "aarch64-macos-") || starts_with(t, "arm64-macos-") ||
+       starts_with(t, "x86_64-apple-darwin") || starts_with(t, "x86_64-apple-macosx") ||
+       starts_with(t, "x86_64-macos-") {
+        return true
+    }
+    if t == "x86_64-unknown-linux" || t == "x86_64-unknown-linux-gnu" || t == "x86_64-unknown-linux-musl" ||
+       t == "x86_64-pc-linux-gnu" || t == "x86_64-pc-linux-musl" || t == "x86_64-linux-gnu" || t == "x86_64-linux-musl" ||
+       t == "aarch64-unknown-linux" || t == "aarch64-unknown-linux-gnu" || t == "aarch64-unknown-linux-musl" ||
+       t == "aarch64-linux-gnu" || t == "aarch64-linux-musl" {
+        return true
+    }
+    if t == "x86_64-pc-windows-msvc" || t == "x86_64-pc-windows-gnu" || t == "x86_64-windows-msvc" ||
+       t == "aarch64-pc-windows-msvc" || t == "aarch64-windows-msvc" {
+        return true
+    }
+    return false
+}
+
+fn analysis_is_host_equivalent(t: String, os: String, arch: String) -> bool {
+    if os == "macos" || os == "darwin" {
+        if arch == "arm64" || arch == "aarch64" {
+            return starts_with(t, "aarch64-apple-") || starts_with(t, "arm64-apple-")
+        }
+        if arch == "x86_64" {
+            return starts_with(t, "x86_64-apple-")
+        }
+        return false
+    }
+    if os == "linux" {
+        if arch == "x86_64" {
+            return t == "x86_64-unknown-linux" || t == "x86_64-unknown-linux-gnu" || t == "x86_64-pc-linux-gnu"
+        }
+        if arch == "arm64" || arch == "aarch64" {
+            return t == "aarch64-unknown-linux" || t == "aarch64-unknown-linux-gnu"
+        }
+        return false
+    }
+    if os == "windows" {
+        if arch == "x86_64" {
+            return t == "x86_64-pc-windows-msvc" || t == "x86_64-windows-msvc"
+        }
+        if arch == "arm64" || arch == "aarch64" {
+            return t == "aarch64-pc-windows-msvc" || t == "aarch64-windows-msvc"
+        }
+        return false
+    }
+    return false
+}
+
+pub fn analysis_resolve_target(raw_triple: String) -> Result[(String, i64), String] {
+    let os = host_os()
+    let arch = host_arch()
+    let mut host_default = direct_host_default_triple(os, arch)
+    if host_default == "" {
+        if (os == "macos" || os == "darwin") && arch == "x86_64" {
+            host_default = "x86_64-apple-darwin"
+        } else if os == "windows" && (arch == "arm64" || arch == "aarch64") {
+            host_default = "aarch64-pc-windows-msvc"
+        }
+    }
+    if raw_triple == "" || raw_triple == "native" {
+        if host_default != "" {
+            return Ok((host_default, 8))
+        }
+        return Err("unsupported host target: " + os + "/" + arch)
+    }
+    if analysis_is_wasm32_target(raw_triple) {
+        return Ok((raw_triple, 4))
+    }
+    if raw_triple == "wasm64-unknown-unknown" {
+        return Ok((raw_triple, 8))
+    }
+    if analysis_is_native64_target(raw_triple) {
+        if host_default != "" && analysis_is_host_equivalent(raw_triple, os, arch) {
+            return Ok((host_default, 8))
+        }
+        return Ok((raw_triple, 8))
+    }
+    return Err("unsupported target: " + raw_triple)
+}
+
+// ── Low-Level String, Hex, and KIR Escaping Helpers ───────────────────────────
+
+fn ea_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](v)
+}
+
+fn ea_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn ea_align_up(val: i64, align: i64) -> i64 {
+    if align <= 1 { return val }
+    let rem = val % align
+    return if rem == 0 { val } else { val + align - rem }
+}
+
+fn ea_trim(s: String) -> String {
+    let n = str_len(s)
+    let mut a: i64 = 0
+    while a < n {
+        let c = str_at(s, a)
+        if c == 32 || c == 9 || c == 10 || c == 13 { a += 1 } else { break }
+    }
+    let mut b: i64 = n
+    while b > a {
+        let c = str_at(s, b - 1)
+        if c == 32 || c == 9 || c == 10 || c == 13 { b -= 1 } else { break }
+    }
+    return str_slice(s, a, b)
+}
+
+fn ea_last_dot_seg(s: String) -> String {
+    let n = str_len(s)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_at(s, i) == 46 {
+            return str_slice(s, i + 1, n)
+        }
+        i -= 1
+    }
+    return s
+}
+
+fn ea_first_dot_idx(s: String) -> i64 {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn ea_last_dot_idx(s: String) -> i64 {
+    let n = str_len(s)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_at(s, i) == 46 { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn ea_normalize_slashes(path: String) -> String {
+    let n = str_len(path)
+    let mut has_bs = false
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(path, i) == 92 { has_bs = true; break }
+        i += 1
+    }
+    if !has_bs { return path }
+    let b = buf_new()
+    defer { buf_free(b) }
+    i = 0
+    while i < n {
+        let c = str_at(path, i)
+        buf_push_byte(b, if c == 92 { 47 } else { c })
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_hex_digit(n: i64) -> i64 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn ea_push_hex_byte(b: i64, byte_val: i64) -> void {
+    let v = byte_val & 255
+    buf_push_byte(b, ea_hex_digit((v >> 4) & 15))
+    buf_push_byte(b, ea_hex_digit(v & 15))
+}
+
+fn ea_bytes_to_hex(bytes: DomainVec[u8]) -> String {
+    let b = buf_new()
+    defer { buf_free(b) }
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        ea_push_hex_byte(b, builtin.to[i64](bytes.index_get(i)))
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_str_to_hex(s: String) -> String {
+    let b = buf_new()
+    defer { buf_free(b) }
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        ea_push_hex_byte(b, str_at(s, i))
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_push_le_u64(out: DomainVec[u8], val: u64, width: i64) -> void {
+    let mut i: i64 = 0
+    while i < width {
+        let shift = builtin.bitcast[u64](i * 8)
+        let byte_v: u8 = builtin.truncate[u8]((val >> shift) & 255)
+        out.push(byte_v)
+        i += 1
+    }
+}
+
+fn ea_push_zeros(out: DomainVec[u8], count: i64) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        out.push(0)
+        i += 1
+    }
+}
+
+fn ea_parse_simple_u64(s: String) -> Option[i64] {
+    let t = ea_trim(s)
+    let n = str_len(t)
+    if n == 0 { return None }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(t, i)
+        if c < 48 || c > 57 { return None }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn ea_hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return 10 + (c - 97) }
+    if c >= 65 && c <= 70 { return 10 + (c - 65) }
+    return -1
+}
+
+fn ea_push_utf8_codepoint(b: i64, cp: i64) -> void {
+    if cp < 0 || cp > 1114111 { return }
+    if cp <= 127 {
+        buf_push_byte(b, cp)
+    } else if cp <= 2047 {
+        buf_push_byte(b, 192 | (cp >> 6))
+        buf_push_byte(b, 128 | (cp & 63))
+    } else if cp <= 65535 {
+        buf_push_byte(b, 224 | (cp >> 12))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
+    } else {
+        buf_push_byte(b, 240 | (cp >> 18))
+        buf_push_byte(b, 128 | ((cp >> 12) & 63))
+        buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        buf_push_byte(b, 128 | (cp & 63))
+    }
+}
+
+fn ea_unescape_str(raw: String) -> String {
+    let n = str_len(raw)
+    let b = buf_new()
+    defer { buf_free(b) }
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(raw, i)
+        if c == 92 && i + 1 < n {
+            let nx = str_at(raw, i + 1)
+            if nx == 110 { buf_push_byte(b, 10); i += 2 }
+            else if nx == 114 { buf_push_byte(b, 13); i += 2 }
+            else if nx == 116 { buf_push_byte(b, 9); i += 2 }
+            else if nx == 48 { buf_push_byte(b, 0); i += 2 }
+            else if nx == 92 { buf_push_byte(b, 92); i += 2 }
+            else if nx == 34 { buf_push_byte(b, 34); i += 2 }
+            else if nx == 39 { buf_push_byte(b, 39); i += 2 }
+            else if nx == 120 && i + 3 < n {
+                let h1 = ea_hex_val(str_at(raw, i + 2))
+                let h2 = ea_hex_val(str_at(raw, i + 3))
+                if h1 >= 0 && h2 >= 0 {
+                    buf_push_byte(b, (h1 << 4) | h2)
+                    i += 4
+                } else {
+                    buf_push_byte(b, nx)
+                    i += 2
+                }
+            } else if nx == 117 && i + 3 < n && str_at(raw, i + 2) == 123 {
+                let mut j = i + 3
+                let mut cp: i64 = 0
+                let mut ok = false
+                while j < n && str_at(raw, j) != 125 {
+                    let hv = ea_hex_val(str_at(raw, j))
+                    if hv < 0 { ok = false; break }
+                    cp = (cp << 4) | hv
+                    ok = true
+                    j += 1
+                }
+                if ok && j < n && str_at(raw, j) == 125 {
+                    ea_push_utf8_codepoint(b, cp)
+                    i = j + 1
+                } else {
+                    buf_push_byte(b, nx)
+                    i += 2
+                }
+            } else {
+                buf_push_byte(b, nx)
+                i += 2
+            }
+        } else {
+            buf_push_byte(b, c)
+            i += 1
+        }
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_kir_escape_string(s: String) -> String {
+    let b = buf_new()
+    defer { buf_free(b) }
+    buf_push_byte(b, 34)
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(s, i)
+        if c == 34 { buf_push_str(b, "\\\"") }
+        else if c == 92 { buf_push_str(b, "\\\\") }
+        else if c == 10 { buf_push_str(b, "\\n") }
+        else if c == 13 { buf_push_str(b, "\\r") }
+        else if c == 9 { buf_push_str(b, "\\t") }
+        else if c == 0 { buf_push_str(b, "\\0") }
+        else { buf_push_byte(b, c) }
+        i += 1
+    }
+    buf_push_byte(b, 34)
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_json_escape(s: String) -> String {
+    let b = buf_new()
+    defer { buf_free(b) }
+    buf_push_byte(b, 34)
+    let n = str_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(s, i)
+        if c == 34 { buf_push_str(b, "\\\"") }
+        else if c == 92 { buf_push_str(b, "\\\\") }
+        else if c == 8 { buf_push_str(b, "\\b") }
+        else if c == 12 { buf_push_str(b, "\\f") }
+        else if c == 10 { buf_push_str(b, "\\n") }
+        else if c == 13 { buf_push_str(b, "\\r") }
+        else if c == 9 { buf_push_str(b, "\\t") }
+        else if c >= 0 && c < 32 {
+            buf_push_str(b, "\\u00")
+            ea_push_hex_byte(b, c)
+        } else {
+            buf_push_byte(b, c)
+        }
+        i += 1
+    }
+    buf_push_byte(b, 34)
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_json_opt_str(s: String, has_val: bool) -> String {
+    if !has_val { return "null" }
+    return ea_json_escape(s)
+}
+
+// ── Analysis Data Models ──────────────────────────────────────────────────────
+
+struct EaSource {
+    id: i64,
+    db_file_id: u32,
+    path: String,
+    abs_path: String,
+    pkg_name: String,
+    content_sha256: String,
+    from_bundled: bool,
+    from_dependency: bool,
+    content: String,
+    tokens: SyntaxTokenStream,
+}
+
+struct EaSpan {
+    valid: bool,
+    source_id: i64,
+    file: String,
+    line: i64,
+    col: i64,
+    end_line: i64,
+    end_col: i64,
+    offset: i64,
+    end_offset: i64,
+}
+
+fn ea_empty_span() -> EaSpan {
+    return EaSpan {
+        valid: false, source_id: 0, file: "",
+        line: 0, col: 0, end_line: 0, end_col: 0, offset: 0, end_offset: 0,
+    }
+}
+
+fn ea_span_json(sp: EaSpan) -> String {
+    return "{\"source_id\":" + i64_text(sp.source_id) +
+        ",\"file\":" + ea_json_escape(sp.file) +
+        ",\"line\":" + i64_text(sp.line) +
+        ",\"col\":" + i64_text(sp.col) +
+        ",\"end_line\":" + i64_text(sp.end_line) +
+        ",\"end_col\":" + i64_text(sp.end_col) +
+        ",\"offset\":" + i64_text(sp.offset) +
+        ",\"end_offset\":" + i64_text(sp.end_offset) + "}"
+}
+
+struct EaAnnArg {
+    has_name: bool,
+    name: String,
+    source: String,
+}
+
+struct EaAnn {
+    name: String,
+    qualified_name: String,
+    span: EaSpan,
+    args_start: i64,
+    args_len: i64,
+}
+
+struct EaAstRef {
+    file_id: u32,
+    node_id: u32,
+}
+
+struct EaFileImports {
+    sel_map: DomainMap[String, String],
+    alias_map: DomainMap[String, String],
+    whole_pkgs: DomainVec[String],
+}
+
+impl EaFileImports {
+    fn new() -> EaFileImports {
+        return EaFileImports {
+            sel_map: DomainMap[String, String].new(),
+            alias_map: DomainMap[String, String].new(),
+            whole_pkgs: DomainVec[String].new(),
+        }
+    }
+    fn destroy(self) -> void {
+        self.sel_map.destroy()
+        self.alias_map.destroy()
+        self.whole_pkgs.destroy()
+    }
+}
+
+struct EaField {
+    name: String,
+    type_display: String,
+    type_ref: String,
+    is_pub: bool,
+    offset_bytes: i64,
+    size_bytes: i64,
+    align_bytes: i64,
+    has_default: bool,
+    default_value_json: String,
+    has_default_bytes: bool,
+    default_bytes_hex: String,
+    default_encoding: String,
+    has_default_error: bool,
+    default_eval_error: String,
+    ann_start: i64,
+    ann_len: i64,
+    span: EaSpan,
+}
+
+struct EaStruct {
+    pkg_id: u32,
+    pkg_name: String,
+    name: String,
+    qualified_name: String,
+    link_name: String,
+    type_ref: String,
+    is_pub: bool,
+    is_generic: bool,
+    repr_str: String,
+    has_explicit_align: bool,
+    explicit_align: i64,
+    size_bytes: i64,
+    align_bytes: i64,
+    layout_fingerprint: String,
+    field_start: i64,
+    field_len: i64,
+    ann_start: i64,
+    ann_len: i64,
+    span: EaSpan,
+    hir_def_id: u32,
+    hir_type_id: u32,
+    dep_types_start: i64,
+    dep_types_len: i64,
+}
+
+struct EaVariant {
+    name: String,
+    tag: i64,
+    payload_start: i64,
+    payload_len: i64,
+    span: EaSpan,
+}
+
+struct EaEnum {
+    pkg_id: u32,
+    pkg_name: String,
+    name: String,
+    qualified_name: String,
+    link_name: String,
+    type_ref: String,
+    is_pub: bool,
+    is_generic: bool,
+    repr_str: String,
+    has_explicit_align: bool,
+    explicit_align: i64,
+    size_bytes: i64,
+    align_bytes: i64,
+    layout_fingerprint: String,
+    variant_start: i64,
+    variant_len: i64,
+    ann_start: i64,
+    ann_len: i64,
+    span: EaSpan,
+    hir_def_id: u32,
+    hir_type_id: u32,
+    dep_types_start: i64,
+    dep_types_len: i64,
+}
+
+struct EaParam {
+    name: String,
+    type_display: String,
+    type_ref: String,
+    is_mut: bool,
+    is_move: bool,
+    is_self: bool,
+}
+
+struct EaCall {
+    has_callee: bool,
+    callee: String,
+    link_name: String,
+    resolved_pkg: String,
+    dispatch: String,
+    may_suspend: bool,
+    span: EaSpan,
+    term_json: String,
+    target_fn_idx: i64,
+}
+
+struct EaFn {
+    pkg_id: u32,
+    pkg_name: String,
+    hir_pkg_id: u32,
+    hir_fn_id: u32,
+    name: String,
+    qualified_name: String,
+    link_name: String,
+    is_pub: bool,
+    is_method: bool,
+    has_owner_type: bool,
+    owner_type: String,
+    is_generic: bool,
+    is_extern: bool,
+    synthetic: bool,
+    in_functions: bool,
+    in_symbols: bool,
+    return_type: String,
+    return_type_ref: String,
+    param_start: i64,
+    param_len: i64,
+    ann_start: i64,
+    ann_len: i64,
+    span: EaSpan,
+    has_kir_body: bool,
+    kir_body_json: String,
+    calls_start: i64,
+    calls_len: i64,
+    is_pure: bool,
+    may_suspend: bool,
+    has_while: bool,
+    has_unsafe: bool,
+    has_extern_c: bool,
+    while_spans_start: i64,
+    while_spans_len: i64,
+    unsafe_spans_start: i64,
+    unsafe_spans_len: i64,
+    extern_spans_start: i64,
+    extern_spans_len: i64,
+    dep_types_start: i64,
+    dep_types_len: i64,
+    dep_links_start: i64,
+    dep_links_len: i64,
+}
+
+struct EaCtx {
+    db: QueryDb,
+    entry_file: String,
+    entry_dir: String,
+    project_root: String,
+    target_triple: String,
+    pointer_bytes: i64,
+    user_pkg_ids: DomainVec[u32],
+    sources: DomainVec[EaSource],
+    src_by_file_id: DomainMap[i64, i64],
+    fallback_arenas: DomainVec[AstArena],
+    fallback_arena_by_fid: DomainMap[i64, i64],
+    ann_args: DomainVec[EaAnnArg],
+    anns: DomainVec[EaAnn],
+    ann_struct_qnames: DomainMap[String, String],
+    decl_ann_start: DomainMap[String, i64],
+    decl_ann_len: DomainMap[String, i64],
+    field_default_ast: DomainMap[String, EaAstRef],
+    decl_repr: DomainMap[String, String],
+    decl_align: DomainMap[String, i64],
+    fn_ast_body: DomainMap[String, EaAstRef],
+    structs: DomainVec[EaStruct],
+    struct_by_qname: DomainMap[String, i64],
+    struct_by_link: DomainMap[String, i64],
+    struct_fields: DomainVec[EaField],
+    enums: DomainVec[EaEnum],
+    enum_by_qname: DomainMap[String, i64],
+    enum_by_link: DomainMap[String, i64],
+    enum_variants: DomainVec[EaVariant],
+    variant_payloads: DomainVec[String],
+    short_type_counts: DomainMap[String, i64],
+    type_dep_pool: DomainVec[String],
+    link_dep_pool: DomainVec[String],
+    funcs: DomainVec[EaFn],
+    fn_by_link: DomainMap[String, i64],
+    fn_by_raw_link: DomainMap[String, i64],
+    fn_by_pkg_hir: DomainMap[String, i64],
+    closure_link_by_pkg_hir: DomainMap[String, String],
+    next_closure_id: DomainVec[i64],
+    params: DomainVec[EaParam],
+    calls: DomainVec[EaCall],
+    effect_spans: DomainVec[EaSpan],
+    mut_wrapper_needed: DomainMap[String, i64],
+}
+
+impl EaCtx {
+    fn create(db: QueryDb, entry_file: String, project_root: String,
+              target_triple: String, pointer_bytes: i64,
+              user_pkg_ids: DomainVec[u32]) -> EaCtx {
+        let nc = DomainVec[i64].with_capacity(1)
+        nc.push(0)
+        return EaCtx {
+            db: db,
+            entry_file: entry_file,
+            entry_dir: host_path_dirname(entry_file),
+            project_root: project_root,
+            target_triple: target_triple,
+            pointer_bytes: pointer_bytes,
+            user_pkg_ids: user_pkg_ids,
+            sources: DomainVec[EaSource].new(),
+            src_by_file_id: DomainMap[i64, i64].new(),
+            fallback_arenas: DomainVec[AstArena].new(),
+            fallback_arena_by_fid: DomainMap[i64, i64].new(),
+            ann_args: DomainVec[EaAnnArg].new(),
+            anns: DomainVec[EaAnn].new(),
+            ann_struct_qnames: DomainMap[String, String].new(),
+            decl_ann_start: DomainMap[String, i64].new(),
+            decl_ann_len: DomainMap[String, i64].new(),
+            field_default_ast: DomainMap[String, EaAstRef].new(),
+            decl_repr: DomainMap[String, String].new(),
+            decl_align: DomainMap[String, i64].new(),
+            fn_ast_body: DomainMap[String, EaAstRef].new(),
+            structs: DomainVec[EaStruct].new(),
+            struct_by_qname: DomainMap[String, i64].new(),
+            struct_by_link: DomainMap[String, i64].new(),
+            struct_fields: DomainVec[EaField].new(),
+            enums: DomainVec[EaEnum].new(),
+            enum_by_qname: DomainMap[String, i64].new(),
+            enum_by_link: DomainMap[String, i64].new(),
+            enum_variants: DomainVec[EaVariant].new(),
+            variant_payloads: DomainVec[String].new(),
+            short_type_counts: DomainMap[String, i64].new(),
+            type_dep_pool: DomainVec[String].new(),
+            link_dep_pool: DomainVec[String].new(),
+            funcs: DomainVec[EaFn].new(),
+            fn_by_link: DomainMap[String, i64].new(),
+            fn_by_raw_link: DomainMap[String, i64].new(),
+            fn_by_pkg_hir: DomainMap[String, i64].new(),
+            closure_link_by_pkg_hir: DomainMap[String, String].new(),
+            next_closure_id: nc,
+            params: DomainVec[EaParam].new(),
+            calls: DomainVec[EaCall].new(),
+            effect_spans: DomainVec[EaSpan].new(),
+            mut_wrapper_needed: DomainMap[String, i64].new(),
+        }
+    }
+
+    fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.sources.len() {
+            self.sources.index_get(i).tokens.destroy()
+            i += 1
+        }
+        self.sources.destroy()
+        self.src_by_file_id.destroy()
+        i = 0
+        while i < self.fallback_arenas.len() {
+            self.fallback_arenas.index_get(i).destroy()
+            i += 1
+        }
+        self.fallback_arenas.destroy()
+        self.fallback_arena_by_fid.destroy()
+        self.ann_args.destroy()
+        self.anns.destroy()
+        self.ann_struct_qnames.destroy()
+        self.decl_ann_start.destroy()
+        self.decl_ann_len.destroy()
+        self.field_default_ast.destroy()
+        self.decl_repr.destroy()
+        self.decl_align.destroy()
+        self.fn_ast_body.destroy()
+        self.structs.destroy()
+        self.struct_by_qname.destroy()
+        self.struct_by_link.destroy()
+        self.struct_fields.destroy()
+        self.enums.destroy()
+        self.enum_by_qname.destroy()
+        self.enum_by_link.destroy()
+        self.enum_variants.destroy()
+        self.variant_payloads.destroy()
+        self.short_type_counts.destroy()
+        self.type_dep_pool.destroy()
+        self.link_dep_pool.destroy()
+        self.funcs.destroy()
+        self.fn_by_link.destroy()
+        self.fn_by_raw_link.destroy()
+        self.fn_by_pkg_hir.destroy()
+        self.closure_link_by_pkg_hir.destroy()
+        self.next_closure_id.destroy()
+        self.params.destroy()
+        self.calls.destroy()
+        self.effect_spans.destroy()
+        self.mut_wrapper_needed.destroy()
+    }
+}
+
+// ── Source Collection & Span Conversion ───────────────────────────────────────
+
+fn ea_relative_source_path(ctx: EaCtx, raw_path: String) -> (String, bool, bool) {
+    let norm = ea_normalize_slashes(raw_path)
+    if starts_with(norm, "<sysroot>:") {
+        return (byte_slice(norm, 10, byte_len(norm)), true, false)
+    }
+    let from_dep = contains(norm, "/.kova/deps/") || contains(norm, "/vendor/")
+    let entry_norm = ea_normalize_slashes(ctx.entry_file)
+    if norm == entry_norm {
+        return (host_path_basename(norm), false, from_dep)
+    }
+    let entry_dir = ea_normalize_slashes(ctx.entry_dir)
+    if entry_dir != "" && starts_with(norm, entry_dir + "/") {
+        return (byte_slice(norm, byte_len(entry_dir) + 1, byte_len(norm)), false, from_dep)
+    }
+    let root = ea_normalize_slashes(ctx.project_root)
+    if root != "" && starts_with(norm, root + "/") {
+        return (byte_slice(norm, byte_len(root) + 1, byte_len(norm)), false, from_dep)
+    }
+    return (norm, false, from_dep)
+}
+
+fn ea_get_arena(ctx: EaCtx, fid: u32) -> AstArena {
+    let idx = ea_i64(fid)
+    if idx >= 0 && idx < ctx.db.asts.len() {
+        let ae = ctx.db.asts.index_get(idx)
+        if ae.has_arena { return ae.arena }
+    }
+    if let Some(fb_idx) = ctx.fallback_arena_by_fid.get(idx) {
+        return ctx.fallback_arenas.index_get(fb_idx)
+    }
+    let f = ctx.db.files.index_get(idx)
+    let arena = parse_source(f.content, f.path, builtin.lossy_to[u16](idx))
+    let fb_idx = ctx.fallback_arenas.len()
+    ctx.fallback_arenas.push(arena)
+    let _ = ctx.fallback_arena_by_fid.insert(idx, fb_idx)
+    return arena
+}
+
+fn ea_collect_sources(ctx: EaCtx) -> void {
+    let mut pi: i64 = 0
+    while pi < ctx.user_pkg_ids.len() {
+        let pid = ctx.user_pkg_ids.index_get(pi)
+        let rec = ctx.db.pkgs.index_get(ea_i64(pid))
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            let fid_i = ea_i64(fid)
+            if !ctx.src_by_file_id.contains(fid_i) && fid_i >= 0 && fid_i < ctx.db.files.len() {
+                let f = ctx.db.files.index_get(fid_i)
+                let (rel, bundled, dep) = ea_relative_source_path(ctx, f.path)
+                let sid = ctx.sources.len()
+                let toks = lex_syntax_source(f.content, f.path, builtin.lossy_to[u16](fid_i))
+                let digest = sha256_hex(f.content)
+                ctx.sources.push(EaSource {
+                    id: sid,
+                    db_file_id: fid,
+                    path: rel,
+                    abs_path: f.path,
+                    pkg_name: rec.pkg_name,
+                    content_sha256: digest,
+                    from_bundled: bundled,
+                    from_dependency: dep,
+                    content: f.content,
+                    tokens: toks,
+                })
+                let _ = ctx.src_by_file_id.insert(fid_i, sid)
+            }
+            fi += 1
+        }
+        pi += 1
+    }
+}
+
+fn ea_skip_leading_annotations(toks: SyntaxTokenStream, start: i64, end: i64) -> i64 {
+    let n = toks.len()
+    let lim = if end < n { end } else { n }
+    let mut i = start
+    while i < lim && toks.kinds.index_get(i) == TOK_AT {
+        i += 1
+        if i < lim && toks.kinds.index_get(i) == TOK_IDENT {
+            i += 1
+            while i + 1 < lim && toks.kinds.index_get(i) == TOK_DOT && toks.kinds.index_get(i + 1) == TOK_IDENT {
+                i += 2
+            }
+        }
+        if i < lim && toks.kinds.index_get(i) == TOK_LPAREN {
+            let mut depth: i64 = 1
+            i += 1
+            while i < lim && depth > 0 {
+                let k = toks.kinds.index_get(i)
+                if k == TOK_LPAREN { depth += 1 }
+                else if k == TOK_RPAREN { depth -= 1 }
+                i += 1
+            }
+        }
+    }
+    return i
+}
+
+fn ea_pos_after(src: String, start: i64, end: i64, line: i64, col: i64) -> (i64, i64) {
+    let mut cur_line = line
+    let mut cur_col = col
+    let mut after_cr = false
+    let mut i = start
+    let n = str_len(src)
+    let lim = if end < n { end } else { n }
+    while i < lim {
+        let ch = str_at(src, i)
+        if ch == 13 {
+            cur_line += 1
+            cur_col = 1
+            after_cr = true
+        } else if ch == 10 {
+            if !after_cr { cur_line += 1 }
+            cur_col = 1
+            after_cr = false
+        } else {
+            cur_col += 1
+            after_cr = false
+        }
+        i += 1
+    }
+    return (cur_line, cur_col)
+}
+
+fn ea_convert_span(ctx: EaCtx, span: AstSpan, skip_anns: bool) -> EaSpan {
+    let fid = builtin.to[i64](span.file_id)
+    let Some(src_idx) = ctx.src_by_file_id.get(fid) else {
+        return ea_empty_span()
+    }
+    let src = ctx.sources.index_get(src_idx)
+    let toks = src.tokens
+    let n = toks.len()
+    if n == 0 { return ea_empty_span() }
+    let mut s_tok = ea_i64(span.tok_start)
+    let mut e_tok = ea_i64(span.tok_end)
+    if s_tok < 0 { s_tok = 0 }
+    if s_tok >= n { s_tok = n - 1 }
+    if e_tok < s_tok { e_tok = s_tok }
+    if e_tok > n { e_tok = n }
+    if skip_anns {
+        let skipped = ea_skip_leading_annotations(toks, s_tok, e_tok)
+        if skipped < e_tok { s_tok = skipped }
+    }
+    let offset = toks.offsets.index_get(s_tok)
+    let line = toks.lines.index_get(s_tok)
+    let col = toks.cols.index_get(s_tok)
+    let mut end_offset = offset
+    let mut end_line = line
+    let mut end_col = col
+    if e_tok > s_tok {
+        let last = e_tok - 1
+        if last >= 0 && last < n {
+            let loff = toks.offsets.index_get(last)
+            let llen = toks.lengths.index_get(last)
+            end_offset = loff + llen
+            let (el, ec) = ea_pos_after(
+                src.content, loff, end_offset,
+                toks.lines.index_get(last), toks.cols.index_get(last),
+            )
+            end_line = el
+            end_col = ec
+        }
+    }
+    return EaSpan {
+        valid: true,
+        source_id: src.id,
+        file: src.path,
+        line: line,
+        col: col,
+        end_line: end_line,
+        end_col: end_col,
+        offset: offset,
+        end_offset: end_offset,
+    }
+}
+
+// ── AST Annotation & Default Extraction ───────────────────────────────────────
+
+fn ea_list_has_annotation_marker(arena: AstArena, ann_list_id: u32) -> bool {
+    if ann_list_id == AST_NONE { return false }
+    let list_node = arena.node(ann_list_id)
+    if list_node.kind != AST_LIST { return false }
+    let start = ea_i64(list_node.data0)
+    let count = ea_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(ea_u32(start + i)))
+        if ann.kind == AST_ANNOTATION {
+            let nm = arena.str_at(ann.data0)
+            if nm == "annotation" || ends_with(nm, ".annotation") { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn ea_resolve_ann_qname(ctx: EaCtx, raw_name: String, pkg_name: String, imps: EaFileImports) -> String {
+    let dot = ea_first_dot_idx(raw_name)
+    if dot >= 0 {
+        let prefix = str_slice(raw_name, 0, dot)
+        let rest = str_slice(raw_name, dot + 1, str_len(raw_name))
+        if let Some(mapped) = imps.alias_map.get(prefix) {
+            return mapped + "." + rest
+        }
+        return raw_name
+    }
+    if let Some(sel) = imps.sel_map.get(raw_name) {
+        return sel
+    }
+    let local_cand = pkg_name + "." + raw_name
+    if let Some(found) = ctx.ann_struct_qnames.get(local_cand) {
+        return found
+    }
+    let mut i: i64 = 0
+    while i < imps.whole_pkgs.len() {
+        let cand = imps.whole_pkgs.index_get(i) + "." + raw_name
+        if let Some(found) = ctx.ann_struct_qnames.get(cand) {
+            return found
+        }
+        i += 1
+    }
+    return raw_name
+}
+
+fn ea_extract_ann_args(ctx: EaCtx, src: EaSource, ann: AstNode) -> (i64, i64) {
+    let start_idx = ctx.ann_args.len()
+    if ann.flags == 0 { return (start_idx, 0) }
+    let toks = src.tokens
+    let a_start = ea_i64(ann.data1)
+    let a_end = ea_i64(ann.data2)
+    if a_start >= a_end || a_end > toks.len() { return (start_idx, 0) }
+    let mut seg_start = a_start
+    let mut depth: i64 = 0
+    let mut i = a_start
+    while i <= a_end {
+        let is_split = if i == a_end { true } else {
+            let k = toks.kinds.index_get(i)
+            if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE { depth += 1; false }
+            else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE { depth -= 1; false }
+            else { k == TOK_COMMA && depth == 0 }
+        }
+        if is_split {
+            if seg_start < i {
+                let mut has_name = false
+                let mut arg_name = ""
+                let mut val_start = seg_start
+                if i - seg_start >= 2 &&
+                   toks.kinds.index_get(seg_start) == TOK_IDENT &&
+                   toks.kinds.index_get(seg_start + 1) == TOK_COLON {
+                    has_name = true
+                    arg_name = toks.texts.index_get(seg_start)
+                    val_start = seg_start + 2
+                }
+                let val_src = if val_start < i {
+                    let b0 = toks.offsets.index_get(val_start)
+                    let last = i - 1
+                    let b1 = toks.offsets.index_get(last) + toks.lengths.index_get(last)
+                    ea_trim(str_slice(src.content, b0, b1))
+                } else { "" }
+                ctx.ann_args.push(EaAnnArg {
+                    has_name: has_name,
+                    name: arg_name,
+                    source: val_src,
+                })
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    return (start_idx, ctx.ann_args.len() - start_idx)
+}
+
+fn ea_record_decl_anns(ctx: EaCtx, src: EaSource, arena: AstArena, ann_list_id: u32,
+                       pkg_name: String, imps: EaFileImports, key: String) -> void {
+    if ann_list_id == AST_NONE { return }
+    let list_node = arena.node(ann_list_id)
+    if list_node.kind != AST_LIST { return }
+    let start_idx = ctx.anns.len()
+    let lstart = ea_i64(list_node.data0)
+    let lcount = ea_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < lcount {
+        let ann_id = arena.extra_at(ea_u32(lstart + i))
+        let ann = arena.node(ann_id)
+        if ann.kind == AST_ANNOTATION {
+            let raw_name = arena.str_at(ann.data0)
+            let short_name = ea_last_dot_seg(raw_name)
+            let qname = ea_resolve_ann_qname(ctx, raw_name, pkg_name, imps)
+            let sp = ea_convert_span(ctx, ann.span, false)
+            let (as_idx, as_len) = ea_extract_ann_args(ctx, src, ann)
+            ctx.anns.push(EaAnn {
+                name: short_name,
+                qualified_name: qname,
+                span: sp,
+                args_start: as_idx,
+                args_len: as_len,
+            })
+            if short_name == "repr" {
+                let mut ai: i64 = 0
+                while ai < as_len {
+                    let arg = ctx.ann_args.index_get(as_idx + ai)
+                    if arg.has_name && arg.name == "align" {
+                        if let Some(av) = ea_parse_simple_u64(arg.source) {
+                            let _ = ctx.decl_align.insert(key, av)
+                        }
+                    } else if !arg.has_name {
+                        let v = ea_trim(arg.source)
+                        let clean = if starts_with(v, ".") { byte_slice(v, 1, byte_len(v)) } else { v }
+                        if clean == "c" || clean == "C" { let _ = ctx.decl_repr.insert(key, "c") }
+                        else if clean == "packed" { let _ = ctx.decl_repr.insert(key, "packed") }
+                        else if clean == "transparent" { let _ = ctx.decl_repr.insert(key, "transparent") }
+                        else if clean == "u8" || clean == "u16" || clean == "u32" || clean == "u64" ||
+                                clean == "i8" || clean == "i16" || clean == "i32" || clean == "i64" {
+                            let _ = ctx.decl_repr.insert(key, clean)
+                        }
+                    }
+                    ai += 1
+                }
+            } else if short_name == "align" && as_len >= 1 {
+                let arg = ctx.ann_args.index_get(as_idx)
+                if let Some(av) = ea_parse_simple_u64(arg.source) {
+                    let _ = ctx.decl_align.insert(key, av)
+                }
+            } else if short_name == "c_layout" {
+                let _ = ctx.decl_repr.insert(key, "c")
+            } else if short_name == "packed" {
+                let _ = ctx.decl_repr.insert(key, "packed")
+            }
+        }
+        i += 1
+    }
+    let added = ctx.anns.len() - start_idx
+    if added > 0 {
+        let _ = ctx.decl_ann_start.insert(key, start_idx)
+        let _ = ctx.decl_ann_len.insert(key, added)
+    }
+}
+
+fn ea_ast_type_short_name(arena: AstArena, ty_id: u32) -> String {
+    if ty_id == AST_NONE { return "" }
+    let n = arena.node(ty_id)
+    if n.kind == AST_TYPE_NAMED {
+        return ea_last_dot_seg(arena.str_at(n.data0))
+    }
+    if n.kind == AST_TYPE_REF {
+        return ea_ast_type_short_name(arena, n.data0)
+    }
+    return ""
+}
+
+fn ea_collect_ast_metadata(ctx: EaCtx) -> void {
+    // Pass 1: discover all `@annotation struct Name` declarations across user packages.
+    let mut si: i64 = 0
+    while si < ctx.sources.len() {
+        let src = ctx.sources.index_get(si)
+        let arena = ea_get_arena(ctx, src.db_file_id)
+        if arena.root != AST_NONE {
+            let root = arena.node(arena.root)
+            if root.kind == AST_FILE {
+                let dstart = ea_i64(root.data1)
+                let dlen = ea_i64(root.data2)
+                let mut di: i64 = 0
+                while di < dlen {
+                    let decl = arena.node(arena.extra_at(ea_u32(dstart + di)))
+                    if decl.kind == AST_STRUCT_DECL {
+                        let sname = arena.str_at(decl.data0)
+                        let hdr = ea_i64(decl.data1)
+                        let ann_list = arena.extra_at(ea_u32(hdr))
+                        if ea_list_has_annotation_marker(arena, ann_list) {
+                            let q = src.pkg_name + "." + sname
+                            let _ = ctx.ann_struct_qnames.insert(q, q)
+                        }
+                    }
+                    di += 1
+                }
+            }
+        }
+        si += 1
+    }
+
+    // Pass 2: collect per-file imports, annotations, repr/align, field defaults, and fn AST bodies.
+    si = 0
+    while si < ctx.sources.len() {
+        let src = ctx.sources.index_get(si)
+        let arena = ea_get_arena(ctx, src.db_file_id)
+        if arena.root == AST_NONE { si += 1; continue }
+        let root = arena.node(arena.root)
+        if root.kind != AST_FILE { si += 1; continue }
+
+        let imps = EaFileImports.new()
+        defer imps.destroy()
+        let dstart = ea_i64(root.data1)
+        let dlen = ea_i64(root.data2)
+        let mut di: i64 = 0
+        while di < dlen {
+            let decl = arena.node(arena.extra_at(ea_u32(dstart + di)))
+            if decl.kind == AST_IMPORT_DECL {
+                let ipath = arena.str_at(decl.data0)
+                let icount = ea_i64(decl.data3)
+                if icount > 0 {
+                    let istart = ea_i64(decl.data2)
+                    let mut ii: i64 = 0
+                    while ii < icount {
+                        let item = arena.node(arena.extra_at(ea_u32(istart + ii)))
+                        let iname = arena.str_at(item.data0)
+                        let bind = if item.data1 != AST_NONE { arena.str_at(item.data1) } else { iname }
+                        let _ = imps.sel_map.insert(bind, ipath + "." + iname)
+                        ii += 1
+                    }
+                } else if decl.data1 != AST_NONE {
+                    let alias = arena.str_at(decl.data1)
+                    let _ = imps.alias_map.insert(alias, ipath)
+                    imps.whole_pkgs.push(ipath)
+                } else {
+                    imps.whole_pkgs.push(ipath)
+                    let short_mod = ea_last_dot_seg(ipath)
+                    if short_mod != "" && !imps.alias_map.contains(short_mod) {
+                        let _ = imps.alias_map.insert(short_mod, ipath)
+                    }
+                }
+            }
+            di += 1
+        }
+
+        di = 0
+        while di < dlen {
+            let decl_id = arena.extra_at(ea_u32(dstart + di))
+            let decl = arena.node(decl_id)
+            if decl.kind == AST_STRUCT_DECL {
+                let sname = arena.str_at(decl.data0)
+                let hdr = ea_i64(decl.data1)
+                let ann_list = arena.extra_at(ea_u32(hdr))
+                let f_start = ea_i64(arena.extra_at(ea_u32(hdr + 2)))
+                let f_len = ea_i64(arena.extra_at(ea_u32(hdr + 3)))
+                let skey = "S:" + src.pkg_name + "." + sname
+                ea_record_decl_anns(ctx, src, arena, ann_list, src.pkg_name, imps, skey)
+                let mut fi: i64 = 0
+                while fi < f_len {
+                    let fnode = arena.node(arena.extra_at(ea_u32(f_start + fi)))
+                    if fnode.kind == AST_FIELD_DECL {
+                        let fname = arena.str_at(fnode.data0)
+                        let fkey = "F:" + src.pkg_name + "." + sname + "." + fname
+                        ea_record_decl_anns(ctx, src, arena, fnode.data3, src.pkg_name, imps, fkey)
+                        if fnode.data2 != AST_NONE {
+                            let _ = ctx.field_default_ast.insert(fkey, EaAstRef {
+                                file_id: src.db_file_id,
+                                node_id: fnode.data2,
+                            })
+                        }
+                    }
+                    fi += 1
+                }
+            } else if decl.kind == AST_ENUM_DECL {
+                let ename = arena.str_at(decl.data0)
+                let hdr = ea_i64(decl.data1)
+                let ann_list = arena.extra_at(ea_u32(hdr))
+                let ekey = "E:" + src.pkg_name + "." + ename
+                ea_record_decl_anns(ctx, src, arena, ann_list, src.pkg_name, imps, ekey)
+            } else if decl.kind == AST_FN_DECL {
+                let fname = arena.str_at(decl.data0)
+                let hdr = ea_i64(decl.data1)
+                let ann_list = arena.extra_at(ea_u32(hdr))
+                let body_id = arena.extra_at(ea_u32(hdr + 5))
+                let fkey = "FN:" + src.pkg_name + "." + fname
+                ea_record_decl_anns(ctx, src, arena, ann_list, src.pkg_name, imps, fkey)
+                let sp_key = "SP:" + i64_text(ea_i64(src.db_file_id)) + ":" + i64_text(ea_i64(decl.span.tok_start))
+                ea_record_decl_anns(ctx, src, arena, ann_list, src.pkg_name, imps, sp_key)
+                if body_id != AST_NONE {
+                    let _ = ctx.fn_ast_body.insert(fkey, EaAstRef { file_id: src.db_file_id, node_id: body_id })
+                    let _ = ctx.fn_ast_body.insert(sp_key, EaAstRef { file_id: src.db_file_id, node_id: body_id })
+                }
+            } else if decl.kind == AST_IMPL_DECL {
+                let hdr = ea_i64(decl.data0)
+                let target_ty = arena.extra_at(ea_u32(hdr + 3))
+                let m_start = ea_i64(arena.extra_at(ea_u32(hdr + 4)))
+                let m_len = ea_i64(arena.extra_at(ea_u32(hdr + 5)))
+                let tshort = ea_ast_type_short_name(arena, target_ty)
+                let mut mi: i64 = 0
+                while mi < m_len {
+                    let mdecl = arena.node(arena.extra_at(ea_u32(m_start + mi)))
+                    if mdecl.kind == AST_FN_DECL {
+                        let mname = arena.str_at(mdecl.data0)
+                        let mhdr = ea_i64(mdecl.data1)
+                        let mann = arena.extra_at(ea_u32(mhdr))
+                        let mbody = arena.extra_at(ea_u32(mhdr + 5))
+                        let mkey = "M:" + src.pkg_name + "." + tshort + "." + mname
+                        ea_record_decl_anns(ctx, src, arena, mann, src.pkg_name, imps, mkey)
+                        let sp_key = "SP:" + i64_text(ea_i64(src.db_file_id)) + ":" + i64_text(ea_i64(mdecl.span.tok_start))
+                        ea_record_decl_anns(ctx, src, arena, mann, src.pkg_name, imps, sp_key)
+                        if mbody != AST_NONE {
+                            let _ = ctx.fn_ast_body.insert(mkey, EaAstRef { file_id: src.db_file_id, node_id: mbody })
+                            let _ = ctx.fn_ast_body.insert(sp_key, EaAstRef { file_id: src.db_file_id, node_id: mbody })
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            di += 1
+        }
+        si += 1
+    }
+}
+
+// ── Type Naming, Layout, and Fingerprints ─────────────────────────────────────
+
+fn ea_sanitize_type_link(pkg: String, name: String) -> String {
+    let b = buf_new()
+    defer { buf_free(b) }
+    let n = str_len(pkg)
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(pkg, i)
+        buf_push_byte(b, if c == 46 { 95 } else { c })
+        i += 1
+    }
+    buf_push_str(b, "__")
+    buf_push_str(b, name)
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_type_link_name(ctx: EaCtx, pkg: String, name: String) -> String {
+    let cnt = ctx.short_type_counts.get(name) ?? 0
+    if cnt <= 1 || pkg == "" { return name }
+    return ea_sanitize_type_link(pkg, name)
+}
+
+fn ea_type_ref(ctx: EaCtx, hir: TypedHir, tid: TypeId, deps: DomainVec[String], depth: i64) -> String {
+    if depth > 48 || tid == HIR_NONE { return "void" }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_VOID { return "void" }
+    if row.kind == HIR_TY_BOOL { return "bool" }
+    if row.kind == HIR_TY_I8 { return "i8" }
+    if row.kind == HIR_TY_I16 { return "i16" }
+    if row.kind == HIR_TY_I32 { return "i32" }
+    if row.kind == HIR_TY_I64 { return "i64" }
+    if row.kind == HIR_TY_I128 { return "i128" }
+    if row.kind == HIR_TY_U8 { return "u8" }
+    if row.kind == HIR_TY_U16 { return "u16" }
+    if row.kind == HIR_TY_U32 { return "u32" }
+    if row.kind == HIR_TY_U64 { return "u64" }
+    if row.kind == HIR_TY_U128 { return "u128" }
+    if row.kind == HIR_TY_ISIZE { return "isize" }
+    if row.kind == HIR_TY_USIZE { return "usize" }
+    if row.kind == HIR_TY_F32 { return "f32" }
+    if row.kind == HIR_TY_F64 { return "f64" }
+    if row.kind == HIR_TY_CHAR { return "char" }
+    if row.kind == HIR_TY_STRING { return "str" }
+    if row.kind == HIR_TY_BYTES { return "bytes" }
+    if row.kind == HIR_TY_MEM { return "mem" }
+    if row.kind == HIR_TY_PTR {
+        return "*const " + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_PTR_MUT {
+        return "*mut " + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_REF {
+        let inner = ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+        if row.tag_bits == HIR_REF_MUT || row.tag_bits == HIR_REF_SCOPED_MUT {
+            return "ref_mut:" + inner
+        }
+        return "ref:" + inner
+    }
+    if row.kind == HIR_TY_SLICE {
+        return "slice:" + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_SLICE_MUT {
+        return "slice_mut:" + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_ARRAY {
+        return "array:" + i64_text(builtin.to[i64](row.second)) + ":" + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_OPT {
+        return "opt:" + ea_type_ref(ctx, hir, row.first, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_RES {
+        return "res:" + ea_type_ref(ctx, hir, row.first, deps, depth + 1) + ":" + ea_type_ref(ctx, hir, row.second, deps, depth + 1)
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "tuple(")
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            if i > 0 { buf_push_byte(b, 44) }
+            buf_push_str(b, ea_type_ref(ctx, hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), deps, depth + 1))
+            i += 1
+        }
+        buf_push_byte(b, 41)
+        return copy_string(buf_as_str(b))
+    }
+    if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "fn(")
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            if i > 0 { buf_push_str(b, ", ") }
+            buf_push_str(b, ea_type_ref(ctx, hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), deps, depth + 1))
+            i += 1
+        }
+        buf_push_str(b, ") -> ")
+        buf_push_str(b, ea_type_ref(ctx, hir, row.first, deps, depth + 1))
+        return copy_string(buf_as_str(b))
+    }
+    if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+        let prefix = if row.kind == HIR_TY_STRUCT { "struct:" } else { "enum:" }
+        let name = ea_last_dot_seg(hir.pool.sym_text(row.name_sym))
+        let mut pkg = hir.pool.sym_text(row.pkg_sym)
+        if pkg == "" && row.def_id != HIR_NONE && ea_i64(row.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(row.def_id))
+            pkg = hir.pool.sym_text(td.pkg_sym)
+            if pkg == "" && !td.is_imported { pkg = hir.module.pkg_name }
+        }
+        let qname = if pkg != "" { pkg + "." + name } else { name }
+        deps.push(qname)
+        let mut link = ea_type_link_name(ctx, pkg, name)
+        if row.extra_len > 0 {
+            let b = buf_new()
+            defer { buf_free(b) }
+            buf_push_str(b, link)
+            let mut ai: i64 = 0
+            while ai < ea_i64(row.extra_len) {
+                buf_push_byte(b, 36)
+                buf_push_str(b, ea_type_ref(ctx, hir, hir.pool.extra_at(row.extra_start + ea_u32(ai)), deps, depth + 1))
+                ai += 1
+            }
+            link = copy_string(buf_as_str(b))
+        }
+        return prefix + link
+    }
+    if row.kind == HIR_TY_PARAM {
+        return hir.pool.sym_text(row.name_sym)
+    }
+    let nm = hir.pool.sym_text(row.name_sym)
+    return if nm != "" { nm } else { "unknown" }
+}
+
+fn ea_type_display(hir: TypedHir, tid: TypeId, depth: i64) -> String {
+    if depth > 48 || tid == HIR_NONE { return "void" }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_VOID { return "void" }
+    if row.kind == HIR_TY_BOOL { return "bool" }
+    if row.kind == HIR_TY_I8 { return "i8" }
+    if row.kind == HIR_TY_I16 { return "i16" }
+    if row.kind == HIR_TY_I32 { return "i32" }
+    if row.kind == HIR_TY_I64 { return "i64" }
+    if row.kind == HIR_TY_I128 { return "i128" }
+    if row.kind == HIR_TY_U8 { return "u8" }
+    if row.kind == HIR_TY_U16 { return "u16" }
+    if row.kind == HIR_TY_U32 { return "u32" }
+    if row.kind == HIR_TY_U64 { return "u64" }
+    if row.kind == HIR_TY_U128 { return "u128" }
+    if row.kind == HIR_TY_ISIZE { return "isize" }
+    if row.kind == HIR_TY_USIZE { return "usize" }
+    if row.kind == HIR_TY_F32 { return "f32" }
+    if row.kind == HIR_TY_F64 { return "f64" }
+    if row.kind == HIR_TY_CHAR { return "char" }
+    if row.kind == HIR_TY_STRING { return "String" }
+    if row.kind == HIR_TY_BYTES { return "Bytes" }
+    if row.kind == HIR_TY_PTR { return "*const " + ea_type_display(hir, row.first, depth + 1) }
+    if row.kind == HIR_TY_PTR_MUT { return "*mut " + ea_type_display(hir, row.first, depth + 1) }
+    if row.kind == HIR_TY_REF {
+        let inner = ea_type_display(hir, row.first, depth + 1)
+        if row.tag_bits == HIR_REF_MUT || row.tag_bits == HIR_REF_SCOPED_MUT {
+            return "ref mut " + inner
+        }
+        return "ref " + inner
+    }
+    if row.kind == HIR_TY_SLICE { return "[]" + ea_type_display(hir, row.first, depth + 1) }
+    if row.kind == HIR_TY_SLICE_MUT { return "[]mut " + ea_type_display(hir, row.first, depth + 1) }
+    if row.kind == HIR_TY_ARRAY {
+        return "[" + i64_text(builtin.to[i64](row.second)) + "]" + ea_type_display(hir, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_OPT { return "Option[" + ea_type_display(hir, row.first, depth + 1) + "]" }
+    if row.kind == HIR_TY_RES {
+        return "Result[" + ea_type_display(hir, row.first, depth + 1) + ", " + ea_type_display(hir, row.second, depth + 1) + "]"
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_byte(b, 40)
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            if i > 0 { buf_push_str(b, ", ") }
+            buf_push_str(b, ea_type_display(hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), depth + 1))
+            i += 1
+        }
+        buf_push_byte(b, 41)
+        return copy_string(buf_as_str(b))
+    }
+    if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "fn(")
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            if i > 0 { buf_push_str(b, ", ") }
+            buf_push_str(b, ea_type_display(hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), depth + 1))
+            i += 1
+        }
+        buf_push_str(b, ") -> ")
+        buf_push_str(b, ea_type_display(hir, row.first, depth + 1))
+        return copy_string(buf_as_str(b))
+    }
+    if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+        let base = ea_last_dot_seg(hir.pool.sym_text(row.name_sym))
+        if row.extra_len == 0 { return base }
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, base)
+        buf_push_byte(b, 91)
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            if i > 0 { buf_push_str(b, ", ") }
+            buf_push_str(b, ea_type_display(hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), depth + 1))
+            i += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    let nm = hir.pool.sym_text(row.name_sym)
+    return if nm != "" { nm } else { "unknown" }
+}
+
+fn ea_repr_tag_size(repr_str: String, variant_count: i64) -> i64 {
+    if repr_str == "u8" || repr_str == "i8" { return 1 }
+    if repr_str == "u16" || repr_str == "i16" { return 2 }
+    if repr_str == "u32" || repr_str == "i32" { return 4 }
+    if repr_str == "u64" || repr_str == "i64" { return 8 }
+    if variant_count <= 256 { return 1 }
+    if variant_count <= 65536 { return 2 }
+    return 4
+}
+
+fn ea_layout_of(ctx: EaCtx, hir: TypedHir, tid: TypeId, depth: i64) -> (i64, i64) {
+    if depth > 48 || tid == HIR_NONE { return (0, 1) }
+    let row = hir.pool.type_row(tid)
+    let ptr_sz = ctx.pointer_bytes
+    if row.kind == HIR_TY_VOID { return (0, 1) }
+    if row.kind == HIR_TY_BOOL || row.kind == HIR_TY_I8 || row.kind == HIR_TY_U8 { return (1, 1) }
+    if row.kind == HIR_TY_I16 || row.kind == HIR_TY_U16 { return (2, 2) }
+    if row.kind == HIR_TY_I32 || row.kind == HIR_TY_U32 || row.kind == HIR_TY_CHAR || row.kind == HIR_TY_F32 { return (4, 4) }
+    if row.kind == HIR_TY_I64 || row.kind == HIR_TY_U64 || row.kind == HIR_TY_F64 { return (8, 8) }
+    if row.kind == HIR_TY_I128 || row.kind == HIR_TY_U128 { return (16, 16) }
+    if row.kind == HIR_TY_STRING || row.kind == HIR_TY_BYTES { return (24, 8) }
+    if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT || row.kind == HIR_TY_DYN || row.kind == HIR_TY_CLOSURE {
+        return (ptr_sz * 2, ptr_sz)
+    }
+    if row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT || row.kind == HIR_TY_REF ||
+       row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_TRAIT || row.kind == HIR_TY_MEM ||
+       row.kind == HIR_TY_ISIZE || row.kind == HIR_TY_USIZE {
+        return (ptr_sz, ptr_sz)
+    }
+    if row.kind == HIR_TY_ARRAY {
+        let (es, ea) = ea_layout_of(ctx, hir, row.first, depth + 1)
+        return (es * builtin.to[i64](row.second), ea)
+    }
+    if row.kind == HIR_TY_MAYBE_UNINIT {
+        return ea_layout_of(ctx, hir, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let mut off: i64 = 0
+        let mut ma: i64 = 1
+        let mut i: i64 = 0
+        while i < ea_i64(row.extra_len) {
+            let (es, ea) = ea_layout_of(ctx, hir, hir.pool.extra_at(row.extra_start + ea_u32(i)), depth + 1)
+            off = ea_align_up(off, ea) + es
+            if ea > ma { ma = ea }
+            i += 1
+        }
+        return (ea_align_up(off, ma), ma)
+    }
+    if row.kind == HIR_TY_OPT {
+        let inner = hir.pool.type_row(row.first)
+        if inner.kind == HIR_TY_REF || inner.kind == HIR_TY_DYN {
+            return ea_layout_of(ctx, hir, row.first, depth + 1)
+        }
+        let (ps0, pa0) = ea_layout_of(ctx, hir, row.first, depth + 1)
+        let pa = if pa0 > 0 { pa0 } else { 1 }
+        let ps = if ps0 == 0 { 1 } else { ps0 }
+        let sz = ea_align_up(1, pa) + ps
+        return (ea_align_up(sz, pa), pa)
+    }
+    if row.kind == HIR_TY_RES {
+        let (oks0, oka0) = ea_layout_of(ctx, hir, row.first, depth + 1)
+        let (ers0, era0) = ea_layout_of(ctx, hir, row.second, depth + 1)
+        let oka = if oka0 > 0 { oka0 } else { 1 }
+        let era = if era0 > 0 { era0 } else { 1 }
+        let oks = if oks0 == 0 { 1 } else { oks0 }
+        let ers = if ers0 == 0 { 1 } else { ers0 }
+        let ma = if oka > era { oka } else { era }
+        let sz = ea_align_up(ea_align_up(1, oka) + oks, era) + ers
+        return (ea_align_up(sz, ma), ma)
+    }
+    if row.kind == HIR_TY_ENUM {
+        if row.def_id != HIR_NONE && ea_i64(row.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(row.def_id))
+            let ename = ea_last_dot_seg(hir.pool.sym_text(td.name_sym))
+            let epkg = if hir.pool.sym_text(td.pkg_sym) != "" { hir.pool.sym_text(td.pkg_sym) } else { hir.module.pkg_name }
+            let ekey = "E:" + epkg + "." + ename
+            let rstr = ctx.decl_repr.get(ekey) ?? "native"
+            let tag_sz = ea_repr_tag_size(rstr, ea_i64(td.variant_len))
+            let mut max_pay: i64 = 0
+            let mut max_pay_align: i64 = 1
+            let mut vi: i64 = 0
+            while vi < ea_i64(td.variant_len) {
+                let vd = hir.variants.index_get(ea_i64(td.variant_start) + vi)
+                let mut vsz: i64 = 0
+                let mut pi: i64 = 0
+                while pi < ea_i64(vd.payload_len) {
+                    let ptid = hir.extra_u32.index_get(ea_i64(vd.payload_start) + pi)
+                    let (ps, pa) = ea_layout_of(ctx, hir, ptid, depth + 1)
+                    if pa > max_pay_align { max_pay_align = pa }
+                    vsz = ea_align_up(vsz, pa) + ps
+                    pi += 1
+                }
+                if vsz > max_pay { max_pay = vsz }
+                vi += 1
+            }
+            let mut al = tag_sz
+            if max_pay > 0 && max_pay_align > al { al = max_pay_align }
+            if let Some(ea_al) = ctx.decl_align.get(ekey) {
+                if ea_al > al { al = ea_al }
+            }
+            let total = if max_pay == 0 {
+                ea_align_up(tag_sz, al)
+            } else {
+                ea_align_up(ea_align_up(tag_sz, max_pay_align) + max_pay, al)
+            }
+            return (total, al)
+        }
+        return (1, 1)
+    }
+    if row.kind == HIR_TY_STRUCT {
+        if row.def_id != HIR_NONE && ea_i64(row.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(row.def_id))
+            let sname = ea_last_dot_seg(hir.pool.sym_text(td.name_sym))
+            let spkg = if hir.pool.sym_text(td.pkg_sym) != "" { hir.pool.sym_text(td.pkg_sym) } else { hir.module.pkg_name }
+            let skey = "S:" + spkg + "." + sname
+            let rstr = ctx.decl_repr.get(skey) ?? ""
+            let is_packed = (td.cbpir_flags & CBPIR_TYF_PACKED) != 0 || rstr == "packed"
+            let targs = DomainVec[u32].with_capacity(ea_i64(row.extra_len))
+            defer targs.destroy()
+            let mut tai: i64 = 0
+            while tai < ea_i64(row.extra_len) {
+                targs.push(hir.pool.extra_at(row.extra_start + ea_u32(tai)))
+                tai += 1
+            }
+            let mut off: i64 = 0
+            let mut ma: i64 = 1
+            let mut fi: i64 = 0
+            while fi < ea_i64(td.field_len) {
+                let fd = hir.fields.index_get(ea_i64(td.field_start) + fi)
+                let ftid = if targs.len() > 0 { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                let (fs, fa_nat) = ea_layout_of(ctx, hir, ftid, depth + 1)
+                let fname = hir.pool.sym_text(fd.name_sym)
+                let fkey = "F:" + spkg + "." + sname + "." + fname
+                let mut f_explicit = builtin.to[i64](fd.align)
+                if let Some(fa_ann) = ctx.decl_align.get(fkey) {
+                    if fa_ann > f_explicit { f_explicit = fa_ann }
+                }
+                let fa = if is_packed {
+                    if f_explicit > 1 { f_explicit } else { 1 }
+                } else {
+                    if f_explicit > fa_nat { f_explicit } else { fa_nat }
+                }
+                off = ea_align_up(off, fa) + fs
+                if fa > ma { ma = fa }
+                fi += 1
+            }
+            if let Some(sa_ann) = ctx.decl_align.get(skey) {
+                if sa_ann > ma { ma = sa_ann }
+            }
+            return (ea_align_up(off, ma), ma)
+        }
+        return (0, 1)
+    }
+    return (0, 1)
+}
+
+// ── Field Default Expression Evaluator & Byte Encoder ─────────────────────────
+
+struct EaDefaultEval {
+    ok: bool,
+    err_msg: String,
+    value_json: String,
+    has_bytes: bool,
+    encoding: String,
+    bytes: DomainVec[u8],
+}
+
+fn ea_def_err(msg: String) -> EaDefaultEval {
+    return EaDefaultEval {
+        ok: false, err_msg: msg, value_json: "null",
+        has_bytes: false, encoding: "bytes", bytes: DomainVec[u8].new(),
+    }
+}
+
+fn ea_eval_int_const(arena: AstArena, node_id: u32, depth: i64) -> Option[(i64, u64, bool)] {
+    if depth > 32 || node_id == AST_NONE { return None }
+    let n = arena.node(node_id)
+    if n.kind == AST_EXPR_GROUP {
+        return ea_eval_int_const(arena, n.data0, depth + 1)
+    }
+    if n.kind == AST_EXPR_INT {
+        let raw = arena.str_at(n.data0)
+        let p = h2c_parse_int_128(raw, false)
+        if p.neg {
+            let zero: u64 = 0
+            let u = zero.wrapping_sub(p.lo)
+            return Some((builtin.bitcast[i64](u), u, true))
+        }
+        return Some((builtin.bitcast[i64](p.lo), p.lo, false))
+    }
+    if n.kind == AST_EXPR_CHAR {
+        let code = h2c_parse_char_code(arena.str_at(n.data0))
+        return Some((builtin.bitcast[i64](code), code, false))
+    }
+    if n.kind == AST_EXPR_UNARY {
+        let op = ea_i64(n.data0)
+        let Some((sv, uv, is_neg)) = ea_eval_int_const(arena, n.data1, depth + 1) else { return None }
+        if op == TOK_MINUS {
+            let zero: u64 = 0
+            let nu = zero.wrapping_sub(uv)
+            return Some((-sv, nu, !is_neg))
+        }
+        if op == TOK_TILDE {
+            let nu = ~uv
+            return Some((builtin.bitcast[i64](nu), nu, builtin.bitcast[i64](nu) < 0))
+        }
+        return None
+    }
+    if n.kind == AST_EXPR_BINARY {
+        let op = ea_i64(n.data0)
+        let Some((ls, lu, _)) = ea_eval_int_const(arena, n.data1, depth + 1) else { return None }
+        let Some((rs, ru, _)) = ea_eval_int_const(arena, n.data2, depth + 1) else { return None }
+        if op == TOK_PLUS { let u = lu.wrapping_add(ru); return Some((ls + rs, u, (ls + rs) < 0)) }
+        if op == TOK_MINUS { let u = lu.wrapping_sub(ru); return Some((ls - rs, u, (ls - rs) < 0)) }
+        if op == TOK_STAR { let u = lu.wrapping_mul(ru); return Some((ls * rs, u, (ls * rs) < 0)) }
+        if op == EA_TOK_SLASH && rs != 0 { let s = ls / rs; return Some((s, builtin.bitcast[u64](s), s < 0)) }
+        if op == EA_TOK_PERCENT && rs != 0 { let s = ls % rs; return Some((s, builtin.bitcast[u64](s), s < 0)) }
+        if op == TOK_AMP { let u = lu & ru; return Some((builtin.bitcast[i64](u), u, builtin.bitcast[i64](u) < 0)) }
+        if op == TOK_PIPE { let u = lu | ru; return Some((builtin.bitcast[i64](u), u, builtin.bitcast[i64](u) < 0)) }
+        if op == EA_TOK_CARET { let u = lu ^ ru; return Some((builtin.bitcast[i64](u), u, builtin.bitcast[i64](u) < 0)) }
+        if op == TOK_SHL { let u = lu << (ru & 63); return Some((builtin.bitcast[i64](u), u, builtin.bitcast[i64](u) < 0)) }
+        if op == TOK_SHR { let u = lu >> (ru & 63); return Some((builtin.bitcast[i64](u), u, builtin.bitcast[i64](u) < 0)) }
+        return None
+    }
+    return None
+}
+
+fn ea_eval_float_const(arena: AstArena, node_id: u32, depth: i64) -> Option[(String, bool, u64, u32)] {
+    if depth > 32 || node_id == AST_NONE { return None }
+    let n = arena.node(node_id)
+    if n.kind == AST_EXPR_GROUP {
+        return ea_eval_float_const(arena, n.data0, depth + 1)
+    }
+    if n.kind == AST_EXPR_FLOAT {
+        let raw = arena.str_at(n.data0)
+        let bits64 = h2c_parse_f64_bits(raw)
+        let v64: f64 = builtin.bitcast[f64](bits64)
+        let v32: f32 = builtin.lossy_to[f32](v64)
+        let bits32: u32 = builtin.bitcast[u32](v32)
+        return Some((raw, starts_with(raw, "-"), bits64, bits32))
+    }
+    if n.kind == AST_EXPR_INT {
+        let raw = arena.str_at(n.data0)
+        let bits64 = h2c_parse_f64_bits(raw)
+        let v64: f64 = builtin.bitcast[f64](bits64)
+        let v32: f32 = builtin.lossy_to[f32](v64)
+        let bits32: u32 = builtin.bitcast[u32](v32)
+        return Some((raw, starts_with(raw, "-"), bits64, bits32))
+    }
+    if n.kind == AST_EXPR_UNARY && ea_i64(n.data0) == TOK_MINUS {
+        let Some((raw, neg, b64, b32)) = ea_eval_float_const(arena, n.data1, depth + 1) else { return None }
+        let sign64: u64 = 0x8000000000000000
+        let sign32: u32 = 2147483648
+        let nb64 = b64 ^ sign64
+        let nb32 = b32 ^ sign32
+        let text = if neg { byte_slice(raw, 1, byte_len(raw)) } else { "-" + raw }
+        return Some((text, !neg, nb64, nb32))
+    }
+    return None
+}
+
+fn ea_is_int_kind(k: u8) -> bool {
+    return k == HIR_TY_I8 || k == HIR_TY_I16 || k == HIR_TY_I32 || k == HIR_TY_I64 ||
+        k == HIR_TY_U8 || k == HIR_TY_U16 || k == HIR_TY_U32 || k == HIR_TY_U64 ||
+        k == HIR_TY_ISIZE || k == HIR_TY_USIZE || k == HIR_TY_CHAR
+}
+
+fn ea_is_unsigned_kind(k: u8) -> bool {
+    return k == HIR_TY_U8 || k == HIR_TY_U16 || k == HIR_TY_U32 || k == HIR_TY_U64 ||
+        k == HIR_TY_USIZE || k == HIR_TY_CHAR
+}
+
+fn ea_int_width(k: u8, ptr_bytes: i64) -> i64 {
+    if k == HIR_TY_I8 || k == HIR_TY_U8 { return 1 }
+    if k == HIR_TY_I16 || k == HIR_TY_U16 { return 2 }
+    if k == HIR_TY_I32 || k == HIR_TY_U32 || k == HIR_TY_CHAR { return 4 }
+    if k == HIR_TY_ISIZE || k == HIR_TY_USIZE { return ptr_bytes }
+    return 8
+}
+
+fn ea_eval_default_expr(ctx: EaCtx, hir: TypedHir, arena: AstArena,
+                        node_id: u32, tid: TypeId, depth: i64) -> EaDefaultEval {
+    if depth > 24 || node_id == AST_NONE || tid == HIR_NONE {
+        return ea_def_err("invalid default expression")
+    }
+    let n = arena.node(node_id)
+    if n.kind == AST_EXPR_GROUP {
+        return ea_eval_default_expr(ctx, hir, arena, n.data0, tid, depth + 1)
+    }
+    if n.kind == AST_EXPR_CAST {
+        return ea_eval_default_expr(ctx, hir, arena, n.data0, tid, depth + 1)
+    }
+    let row = hir.pool.type_row(tid)
+    let dummy_deps = DomainVec[String].new()
+    defer dummy_deps.destroy()
+
+    if row.kind == HIR_TY_BOOL {
+        if n.kind == AST_EXPR_BOOL {
+            let v: u8 = if n.flags != 0 { 1 } else { 0 }
+            let bs = DomainVec[u8].with_capacity(1)
+            bs.push(v)
+            let s = if v != 0 { "1" } else { "0" }
+            return EaDefaultEval {
+                ok: true, err_msg: "", value_json: "[\"bool\"," + ea_json_escape(s) + "]",
+                has_bytes: true, encoding: "bytes", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant bool default")
+    }
+
+    if ea_is_int_kind(row.kind) {
+        if let Some((sv, uv, is_neg)) = ea_eval_int_const(arena, node_id, 0) {
+            let w = ea_int_width(row.kind, ctx.pointer_bytes)
+            let bs = DomainVec[u8].with_capacity(w)
+            ea_push_le_u64(bs, uv, w)
+            let txt = if ea_is_unsigned_kind(row.kind) && !is_neg { fmt_u64(uv) } else { i64_text(sv) }
+            let vjson = "[\"int\"," + ea_json_escape(txt) + "]"
+            return EaDefaultEval {
+                ok: true, err_msg: "", value_json: vjson,
+                has_bytes: true, encoding: "bytes", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant integer default")
+    }
+
+    if row.kind == HIR_TY_F32 || row.kind == HIR_TY_F64 {
+        if let Some((txt, _, b64, b32)) = ea_eval_float_const(arena, node_id, 0) {
+            let is_32 = row.kind == HIR_TY_F32
+            let w = if is_32 { 4 } else { 8 }
+            let bs = DomainVec[u8].with_capacity(w)
+            if is_32 { ea_push_le_u64(bs, builtin.to[u64](b32), 4) }
+            else { ea_push_le_u64(bs, b64, 8) }
+            let ty_s = if is_32 { "f32" } else { "f64" }
+            return EaDefaultEval {
+                ok: true, err_msg: "",
+                value_json: "[\"scalar\"," + ea_json_escape(ty_s) + "," + ea_json_escape(txt) + "]",
+                has_bytes: true, encoding: "bytes", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant float default")
+    }
+
+    if row.kind == HIR_TY_STRING {
+        if n.kind == AST_EXPR_STR {
+            let unesc = ea_unescape_str(arena.str_at(n.data0))
+            let bs = DomainVec[u8].with_capacity(str_len(unesc))
+            let mut i: i64 = 0
+            while i < str_len(unesc) {
+                bs.push(builtin.truncate[u8](str_at(unesc, i)))
+                i += 1
+            }
+            let kir_s = ea_kir_escape_string(unesc)
+            return EaDefaultEval {
+                ok: true, err_msg: "",
+                value_json: "[\"str\"," + ea_json_escape(kir_s) + "]",
+                has_bytes: true, encoding: "utf8", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant string default")
+    }
+
+    if row.kind == HIR_TY_OPT {
+        let opt_tref = ea_type_ref(ctx, hir, tid, dummy_deps, 0)
+        let (opt_sz, _) = ea_layout_of(ctx, hir, tid, 0)
+        let (_, inner_al) = ea_layout_of(ctx, hir, row.first, 0)
+        if n.kind == AST_EXPR_IDENT && arena.str_at(n.data0) == "None" {
+            let bs = DomainVec[u8].with_capacity(opt_sz)
+            ea_push_zeros(bs, opt_sz)
+            return EaDefaultEval {
+                ok: true, err_msg: "",
+                value_json: "[\"wrap\",\"none\"," + ea_json_escape(opt_tref) + "]",
+                has_bytes: true, encoding: "bytes", bytes: bs,
+            }
+        }
+        if n.kind == AST_EXPR_CALL {
+            let callee = arena.node(n.data0)
+            if callee.kind == AST_EXPR_IDENT && arena.str_at(callee.data0) == "Some" && n.data2 == 1 {
+                let arg_node = arena.node(arena.extra_at(n.data1))
+                let arg_expr = if arg_node.kind == AST_EXPR_ARG { arg_node.data1 } else { arena.extra_at(n.data1) }
+                let inner_eval = ea_eval_default_expr(ctx, hir, arena, arg_expr, row.first, depth + 1)
+                if !inner_eval.ok {
+                    inner_eval.bytes.destroy()
+                    return ea_def_err(inner_eval.err_msg)
+                }
+                let bs = DomainVec[u8].with_capacity(opt_sz)
+                let has_b = inner_eval.has_bytes && inner_eval.encoding == "bytes"
+                if has_b {
+                    bs.push(1)
+                    let pay_off = ea_align_up(1, inner_al)
+                    ea_push_zeros(bs, pay_off - 1)
+                    let mut bi: i64 = 0
+                    while bi < inner_eval.bytes.len() {
+                        bs.push(inner_eval.bytes.index_get(bi))
+                        bi += 1
+                    }
+                    if bs.len() < opt_sz { ea_push_zeros(bs, opt_sz - bs.len()) }
+                }
+                inner_eval.bytes.destroy()
+                return EaDefaultEval {
+                    ok: true, err_msg: "",
+                    value_json: "[\"wrap\",\"some\"," + ea_json_escape(opt_tref) + "," + inner_eval.value_json + "]",
+                    has_bytes: has_b, encoding: "bytes", bytes: bs,
+                }
+            }
+        }
+        return ea_def_err("non-constant Option default")
+    }
+
+    if row.kind == HIR_TY_ARRAY {
+        let arr_len = builtin.to[i64](row.second)
+        let arr_tref = ea_type_ref(ctx, hir, tid, dummy_deps, 0)
+        if n.kind == AST_EXPR_ARRAY_LIT {
+            let e_start = ea_i64(n.data0)
+            let e_len = ea_i64(n.data1)
+            let is_repeat = (n.flags & 1) != 0
+            let bs = DomainVec[u8].new()
+            let jb = buf_new()
+            defer { buf_free(jb) }
+            buf_push_str(jb, "[\"ARRAY_LIT\",")
+            buf_push_str(jb, ea_json_escape(arr_tref))
+            let mut all_bytes = true
+            if is_repeat && e_len >= 1 {
+                let first_ev = ea_eval_default_expr(ctx, hir, arena, arena.extra_at(ea_u32(e_start)), row.first, depth + 1)
+                if !first_ev.ok {
+                    first_ev.bytes.destroy(); bs.destroy()
+                    return ea_def_err(first_ev.err_msg)
+                }
+                let mut ri: i64 = 0
+                while ri < arr_len {
+                    buf_push_byte(jb, 44)
+                    buf_push_str(jb, first_ev.value_json)
+                    if first_ev.has_bytes && first_ev.encoding == "bytes" {
+                        let mut bi: i64 = 0
+                        while bi < first_ev.bytes.len() { bs.push(first_ev.bytes.index_get(bi)); bi += 1 }
+                    } else { all_bytes = false }
+                    ri += 1
+                }
+                first_ev.bytes.destroy()
+            } else {
+                let mut ei: i64 = 0
+                while ei < e_len {
+                    let ev = ea_eval_default_expr(ctx, hir, arena, arena.extra_at(ea_u32(e_start + ei)), row.first, depth + 1)
+                    if !ev.ok {
+                        ev.bytes.destroy(); bs.destroy()
+                        return ea_def_err(ev.err_msg)
+                    }
+                    buf_push_byte(jb, 44)
+                    buf_push_str(jb, ev.value_json)
+                    if ev.has_bytes && ev.encoding == "bytes" {
+                        let mut bi: i64 = 0
+                        while bi < ev.bytes.len() { bs.push(ev.bytes.index_get(bi)); bi += 1 }
+                    } else { all_bytes = false }
+                    ev.bytes.destroy()
+                    ei += 1
+                }
+            }
+            buf_push_byte(jb, 93)
+            return EaDefaultEval {
+                ok: true, err_msg: "", value_json: copy_string(buf_as_str(jb)),
+                has_bytes: all_bytes, encoding: "bytes", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant array default")
+    }
+
+    if row.kind == HIR_TY_ENUM && row.def_id != HIR_NONE && ea_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(ea_i64(row.def_id))
+        let ename = ea_last_dot_seg(hir.pool.sym_text(td.name_sym))
+        let epkg = if hir.pool.sym_text(td.pkg_sym) != "" { hir.pool.sym_text(td.pkg_sym) } else { hir.module.pkg_name }
+        let elink = ea_type_link_name(ctx, epkg, ename)
+        let mut vname = ""
+        if n.kind == AST_EXPR_FIELD {
+            vname = arena.str_at(n.data1)
+        } else if n.kind == AST_EXPR_INFERRED_VARIANT {
+            vname = arena.str_at(n.data0)
+        } else if n.kind == AST_EXPR_IDENT {
+            vname = arena.str_at(n.data0)
+        }
+        if vname != "" {
+            let mut vi: i64 = 0
+            while vi < ea_i64(td.variant_len) {
+                let vd = hir.variants.index_get(ea_i64(td.variant_start) + vi)
+                if hir.pool.sym_text(vd.name_sym) == vname && vd.payload_len == 0 {
+                    let (esz, _) = ea_layout_of(ctx, hir, tid, 0)
+                    let ekey = "E:" + epkg + "." + ename
+                    let tag_sz = ea_repr_tag_size(ctx.decl_repr.get(ekey) ?? "native", ea_i64(td.variant_len))
+                    let bs = DomainVec[u8].with_capacity(esz)
+                    ea_push_le_u64(bs, builtin.to[u64](vd.tag), tag_sz)
+                    if bs.len() < esz { ea_push_zeros(bs, esz - bs.len()) }
+                    let vjson = "[\"enum\"," + ea_json_escape(elink) + "," + ea_json_escape(vname) + "," + ea_json_escape(i64_text(ea_i64(vd.tag))) + "]"
+                    return EaDefaultEval {
+                        ok: true, err_msg: "", value_json: vjson,
+                        has_bytes: true, encoding: "bytes", bytes: bs,
+                    }
+                }
+                vi += 1
+            }
+        }
+        return ea_def_err("non-constant enum default")
+    }
+
+    if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && ea_i64(row.def_id) < hir.types.len() {
+        if n.kind == AST_EXPR_STRUCT_LIT {
+            let td = hir.types.index_get(ea_i64(row.def_id))
+            let sname = ea_last_dot_seg(hir.pool.sym_text(td.name_sym))
+            let spkg = if hir.pool.sym_text(td.pkg_sym) != "" { hir.pool.sym_text(td.pkg_sym) } else { hir.module.pkg_name }
+            let slink = ea_type_link_name(ctx, spkg, sname)
+            let skey = "S:" + spkg + "." + sname
+            let (ssz, _) = ea_layout_of(ctx, hir, tid, 0)
+            let is_packed = (td.cbpir_flags & CBPIR_TYF_PACKED) != 0 || (ctx.decl_repr.get(skey) ?? "") == "packed"
+
+            // Map explicit field initializers from AST_EXPR_STRUCT_LIT.
+            let init_map = DomainMap[String, u32].new()
+            defer init_map.destroy()
+            let sf_start = ea_i64(n.data1)
+            let sf_len = ea_i64(n.data2)
+            let mut sfi: i64 = 0
+            while sfi < sf_len {
+                let sf = arena.node(arena.extra_at(ea_u32(sf_start + sfi)))
+                if sf.kind == AST_EXPR_STRUCT_FIELD && sf.flags == 0 {
+                    let _ = init_map.insert(arena.str_at(sf.data0), sf.data1)
+                }
+                sfi += 1
+            }
+
+            let bs = DomainVec[u8].with_capacity(ssz)
+            ea_push_zeros(bs, ssz)
+            let jb = buf_new()
+            defer { buf_free(jb) }
+            buf_push_str(jb, "[\"struct\",")
+            buf_push_str(jb, ea_json_escape(slink))
+
+            let mut all_bytes = true
+            let mut off: i64 = 0
+            let mut fi: i64 = 0
+            while fi < ea_i64(td.field_len) {
+                let fd = hir.fields.index_get(ea_i64(td.field_start) + fi)
+                let fname = hir.pool.sym_text(fd.name_sym)
+                let fkey = "F:" + spkg + "." + sname + "." + fname
+                let (fs, fa_nat) = ea_layout_of(ctx, hir, fd.type_id, 0)
+                let mut f_explicit = builtin.to[i64](fd.align)
+                if let Some(fa_ann) = ctx.decl_align.get(fkey) {
+                    if fa_ann > f_explicit { f_explicit = fa_ann }
+                }
+                let fa = if is_packed {
+                    if f_explicit > 1 { f_explicit } else { 1 }
+                } else {
+                    if f_explicit > fa_nat { f_explicit } else { fa_nat }
+                }
+                off = ea_align_up(off, fa)
+
+                let ev = if let Some(expr_id) = init_map.get(fname) {
+                    ea_eval_default_expr(ctx, hir, arena, expr_id, fd.type_id, depth + 1)
+                } else if let Some(def_ref) = ctx.field_default_ast.get(fkey) {
+                    let def_arena = ea_get_arena(ctx, def_ref.file_id)
+                    ea_eval_default_expr(ctx, hir, def_arena, def_ref.node_id, fd.type_id, depth + 1)
+                } else {
+                    ea_def_err("missing field default")
+                }
+                if !ev.ok {
+                    ev.bytes.destroy(); bs.destroy()
+                    return ea_def_err(ev.err_msg)
+                }
+                buf_push_byte(jb, 44)
+                buf_push_str(jb, ea_json_escape(fname + "="))
+                buf_push_byte(jb, 44)
+                buf_push_str(jb, ev.value_json)
+                if ev.has_bytes && ev.encoding == "bytes" && off + ev.bytes.len() <= bs.len() {
+                    let mut bm = bs
+                    let mut bi: i64 = 0
+                    while bi < ev.bytes.len() {
+                        bm.index_set(off + bi, ev.bytes.index_get(bi))
+                        bi += 1
+                    }
+                } else {
+                    all_bytes = false
+                }
+                ev.bytes.destroy()
+                off += fs
+                fi += 1
+            }
+            buf_push_byte(jb, 93)
+            return EaDefaultEval {
+                ok: true, err_msg: "", value_json: copy_string(buf_as_str(jb)),
+                has_bytes: all_bytes, encoding: "bytes", bytes: bs,
+            }
+        }
+        return ea_def_err("non-constant struct default")
+    }
+
+    return ea_def_err("unsupported default type")
+}
+
+// ── Collect Structs & Enums Across User Packages ──────────────────────────────
+
+fn ea_collect_types(ctx: EaCtx) -> void {
+    // First pass: count short type names across user packages to detect collisions.
+    let mut pi: i64 = 0
+    while pi < ctx.user_pkg_ids.len() {
+        let pid = ctx.user_pkg_ids.index_get(pi)
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(pid))
+        if he.has_hir {
+            let mut ti: i64 = 0
+            while ti < he.hir.types.len() {
+                let td = he.hir.types.index_get(ti)
+                if !td.is_imported && (td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM) {
+                    let sname = ea_last_dot_seg(he.hir.pool.sym_text(td.name_sym))
+                    if sname != "" && !starts_with(sname, "$") {
+                        let cur = ctx.short_type_counts.get(sname) ?? 0
+                        let _ = ctx.short_type_counts.insert(sname, cur + 1)
+                    }
+                }
+                ti += 1
+            }
+        }
+        pi += 1
+    }
+
+    // Second pass: populate structs and enums with full layout, defaults, and fingerprints.
+    pi = 0
+    while pi < ctx.user_pkg_ids.len() {
+        let pid = ctx.user_pkg_ids.index_get(pi)
+        let pkg_name = ctx.db.pkgs.index_get(ea_i64(pid)).pkg_name
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(pid))
+        if !he.has_hir { pi += 1; continue }
+        let hir = he.hir
+        let mut ti: i64 = 0
+        while ti < hir.types.len() {
+            let td = hir.types.index_get(ti)
+            if td.is_imported || (td.kind != HIR_TY_STRUCT && td.kind != HIR_TY_ENUM) {
+                ti += 1; continue
+            }
+            let name = ea_last_dot_seg(hir.pool.sym_text(td.name_sym))
+            if name == "" || starts_with(name, "$") { ti += 1; continue }
+            let qname = pkg_name + "." + name
+            let link = ea_type_link_name(ctx, pkg_name, name)
+            let is_gen = td.type_param_len > 0
+
+            if td.kind == HIR_TY_STRUCT {
+                if ctx.struct_by_qname.contains(qname) { ti += 1; continue }
+                let skey = "S:" + qname
+                let mut repr_str = ctx.decl_repr.get(skey) ?? ""
+                if repr_str == "" {
+                    if (td.cbpir_flags & CBPIR_TYF_PACKED) != 0 { repr_str = "packed" }
+                    else if (td.cbpir_flags & CBPIR_TYF_STRUCT_C) != 0 { repr_str = "c" }
+                    else if (td.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0 { repr_str = "transparent" }
+                    else { repr_str = "native" }
+                }
+                let is_packed = repr_str == "packed" || (td.cbpir_flags & CBPIR_TYF_PACKED) != 0
+                let mut has_exp_align = false
+                let mut exp_align: i64 = 0
+                if let Some(al) = ctx.decl_align.get(skey) {
+                    has_exp_align = true
+                    exp_align = al
+                }
+
+                let f_start = ctx.struct_fields.len()
+                let dep_start = ctx.type_dep_pool.len()
+                let fp_buf = buf_new()
+                defer { buf_free(fp_buf) }
+                buf_push_str(fp_buf, "struct|ptr=" + i64_text(ctx.pointer_bytes) + "|q=" + qname + "|repr=" + repr_str)
+                let mut off: i64 = 0
+                let mut ma: i64 = 1
+                let mut fi: i64 = 0
+                while fi < ea_i64(td.field_len) {
+                    let fd = hir.fields.index_get(ea_i64(td.field_start) + fi)
+                    let fname = hir.pool.sym_text(fd.name_sym)
+                    let fkey = "F:" + qname + "." + fname
+                    let fdeps = DomainVec[String].new()
+                    defer fdeps.destroy()
+                    let f_tref = ea_type_ref(ctx, hir, fd.type_id, fdeps, 0)
+                    let f_tdisp = ea_type_display(hir, fd.type_id, 0)
+                    let mut di: i64 = 0
+                    while di < fdeps.len() { ctx.type_dep_pool.push(fdeps.index_get(di)); di += 1 }
+                    let (fs, fa_nat) = if is_gen { (0, 1) } else { ea_layout_of(ctx, hir, fd.type_id, 0) }
+                    let mut f_exp = builtin.to[i64](fd.align)
+                    if let Some(fa_ann) = ctx.decl_align.get(fkey) {
+                        if fa_ann > f_exp { f_exp = fa_ann }
+                    }
+                    let fa = if is_packed {
+                        if f_exp > 1 { f_exp } else { 1 }
+                    } else {
+                        if f_exp > fa_nat { f_exp } else { fa_nat }
+                    }
+                    let f_off = if is_gen { 0 } else { ea_align_up(off, fa) }
+                    if !is_gen {
+                        off = f_off + fs
+                        if fa > ma { ma = fa }
+                    }
+                    let mut has_def = fd.has_default || ctx.field_default_ast.contains(fkey)
+                    let mut def_vjson = "null"
+                    let mut has_def_b = false
+                    let mut def_hex = ""
+                    let mut def_enc = "bytes"
+                    let mut has_def_err = false
+                    let mut def_err = ""
+                    if has_def && !is_gen {
+                        if let Some(dref) = ctx.field_default_ast.get(fkey) {
+                            let darena = ea_get_arena(ctx, dref.file_id)
+                            let ev = ea_eval_default_expr(ctx, hir, darena, dref.node_id, fd.type_id, 0)
+                            if ev.ok {
+                                def_vjson = ev.value_json
+                                has_def_b = ev.has_bytes
+                                def_enc = ev.encoding
+                                if ev.has_bytes { def_hex = ea_bytes_to_hex(ev.bytes) }
+                            } else {
+                                has_def_err = true
+                                def_err = ev.err_msg
+                            }
+                            ev.bytes.destroy()
+                        } else {
+                            has_def = false
+                        }
+                    }
+                    let f_as = ctx.decl_ann_start.get(fkey) ?? 0
+                    let f_al = ctx.decl_ann_len.get(fkey) ?? 0
+                    ctx.struct_fields.push(EaField {
+                        name: fname,
+                        type_display: f_tdisp,
+                        type_ref: f_tref,
+                        is_pub: fd.is_pub,
+                        offset_bytes: f_off,
+                        size_bytes: fs,
+                        align_bytes: fa,
+                        has_default: has_def,
+                        default_value_json: def_vjson,
+                        has_default_bytes: has_def_b,
+                        default_bytes_hex: def_hex,
+                        default_encoding: def_enc,
+                        has_default_error: has_def_err,
+                        default_eval_error: def_err,
+                        ann_start: f_as,
+                        ann_len: f_al,
+                        span: ea_convert_span(ctx, fd.span, true),
+                    })
+                    buf_push_str(fp_buf, "|" + fname + ":" + f_tref + "@" + i64_text(f_off) + ":" + i64_text(fs) + ":" + i64_text(fa))
+                    fi += 1
+                }
+                if has_exp_align && exp_align > ma { ma = exp_align }
+                let total_sz = if is_gen { 0 } else { ea_align_up(off, ma) }
+                buf_push_str(fp_buf, "|sz=" + i64_text(total_sz) + "|al=" + i64_text(ma))
+                let fp = sha256_hex(buf_as_str(fp_buf))
+                let s_idx = ctx.structs.len()
+                ctx.structs.push(EaStruct {
+                    pkg_id: pid,
+                    pkg_name: pkg_name,
+                    name: name,
+                    qualified_name: qname,
+                    link_name: link,
+                    type_ref: "struct:" + link,
+                    is_pub: td.is_pub,
+                    is_generic: is_gen,
+                    repr_str: repr_str,
+                    has_explicit_align: has_exp_align,
+                    explicit_align: exp_align,
+                    size_bytes: total_sz,
+                    align_bytes: ma,
+                    layout_fingerprint: fp,
+                    field_start: f_start,
+                    field_len: ctx.struct_fields.len() - f_start,
+                    ann_start: ctx.decl_ann_start.get(skey) ?? 0,
+                    ann_len: ctx.decl_ann_len.get(skey) ?? 0,
+                    span: ea_convert_span(ctx, td.span, true),
+                    hir_def_id: td.def_id,
+                    hir_type_id: td.type_id,
+                    dep_types_start: dep_start,
+                    dep_types_len: ctx.type_dep_pool.len() - dep_start,
+                })
+                let _ = ctx.struct_by_qname.insert(qname, s_idx)
+                let _ = ctx.struct_by_link.insert(link, s_idx)
+            } else {
+                if ctx.enum_by_qname.contains(qname) { ti += 1; continue }
+                let ekey = "E:" + qname
+                let repr_str = ctx.decl_repr.get(ekey) ?? "native"
+                let mut has_exp_align = false
+                let mut exp_align: i64 = 0
+                if let Some(al) = ctx.decl_align.get(ekey) {
+                    has_exp_align = true; exp_align = al
+                }
+                let v_start = ctx.enum_variants.len()
+                let dep_start = ctx.type_dep_pool.len()
+                let fp_buf = buf_new()
+                defer { buf_free(fp_buf) }
+                buf_push_str(fp_buf, "enum|ptr=" + i64_text(ctx.pointer_bytes) + "|q=" + qname + "|repr=" + repr_str)
+                let mut vi: i64 = 0
+                while vi < ea_i64(td.variant_len) {
+                    let vd = hir.variants.index_get(ea_i64(td.variant_start) + vi)
+                    let vname = hir.pool.sym_text(vd.name_sym)
+                    let p_start = ctx.variant_payloads.len()
+                    buf_push_str(fp_buf, "|" + vname + "=" + i64_text(ea_i64(vd.tag)))
+                    let mut pji: i64 = 0
+                    while pji < ea_i64(vd.payload_len) {
+                        let ptid = hir.extra_u32.index_get(ea_i64(vd.payload_start) + pji)
+                        let pdeps = DomainVec[String].new()
+                        defer pdeps.destroy()
+                        let p_tref = ea_type_ref(ctx, hir, ptid, pdeps, 0)
+                        let mut di: i64 = 0
+                        while di < pdeps.len() { ctx.type_dep_pool.push(pdeps.index_get(di)); di += 1 }
+                        ctx.variant_payloads.push(p_tref)
+                        buf_push_str(fp_buf, ":" + p_tref)
+                        pji += 1
+                    }
+                    ctx.enum_variants.push(EaVariant {
+                        name: vname,
+                        tag: ea_i64(vd.tag),
+                        payload_start: p_start,
+                        payload_len: ctx.variant_payloads.len() - p_start,
+                        span: ea_convert_span(ctx, vd.span, true),
+                    })
+                    vi += 1
+                }
+                let (esz, eal) = if is_gen { (0, 1) } else { ea_layout_of(ctx, hir, td.type_id, 0) }
+                buf_push_str(fp_buf, "|sz=" + i64_text(esz) + "|al=" + i64_text(eal))
+                let fp = sha256_hex(buf_as_str(fp_buf))
+                let e_idx = ctx.enums.len()
+                ctx.enums.push(EaEnum {
+                    pkg_id: pid,
+                    pkg_name: pkg_name,
+                    name: name,
+                    qualified_name: qname,
+                    link_name: link,
+                    type_ref: "enum:" + link,
+                    is_pub: td.is_pub,
+                    is_generic: is_gen,
+                    repr_str: repr_str,
+                    has_explicit_align: has_exp_align,
+                    explicit_align: exp_align,
+                    size_bytes: esz,
+                    align_bytes: eal,
+                    layout_fingerprint: fp,
+                    variant_start: v_start,
+                    variant_len: ctx.enum_variants.len() - v_start,
+                    ann_start: ctx.decl_ann_start.get(ekey) ?? 0,
+                    ann_len: ctx.decl_ann_len.get(ekey) ?? 0,
+                    span: ea_convert_span(ctx, td.span, true),
+                    hir_def_id: td.def_id,
+                    hir_type_id: td.type_id,
+                    dep_types_start: dep_start,
+                    dep_types_len: ctx.type_dep_pool.len() - dep_start,
+                })
+                let _ = ctx.enum_by_qname.insert(qname, e_idx)
+                let _ = ctx.enum_by_link.insert(link, e_idx)
+            }
+            ti += 1
+        }
+        pi += 1
+    }
+}
+
+// ── Function / Symbol Identity & Link Name Resolution ─────────────────────────
+
+fn ea_strip_eff_suffix(s: String) -> String {
+    if let Some(idx) = find_byte_offset(s, "$eff", 0) {
+        return byte_slice(s, 0, idx)
+    }
+    return s
+}
+
+fn ea_parse_mono_targs(spec_name: String) -> (String, String, String) {
+    let clean = ea_strip_eff_suffix(spec_name)
+    if let Some(idx) = find_byte_offset(clean, "$m$", 0) {
+        let base = byte_slice(clean, 0, idx)
+        let raw_targs = byte_slice(clean, idx + 3, byte_len(clean))
+        // Convert `$` separators to `, ` for qualified_name display and keep `$` for link_name.
+        let disp_b = buf_new()
+        let link_b = buf_new()
+        defer { buf_free(disp_b); buf_free(link_b) }
+        let n = str_len(raw_targs)
+        let mut seg_s: i64 = 0
+        let mut first = true
+        let mut i: i64 = 0
+        while i <= n {
+            if i == n || str_at(raw_targs, i) == 36 {
+                let seg = str_slice(raw_targs, seg_s, i)
+                if !first {
+                    buf_push_str(disp_b, ", ")
+                    buf_push_byte(link_b, 36)
+                }
+                first = false
+                let dseg = if seg == "String" { "String" } else { seg }
+                let lseg = if seg == "String" { "str" } else { seg }
+                buf_push_str(disp_b, dseg)
+                buf_push_str(link_b, lseg)
+                seg_s = i + 1
+            }
+            i += 1
+        }
+        return (base, copy_string(buf_as_str(disp_b)), copy_string(buf_as_str(link_b)))
+    }
+    return (clean, "", "")
+}
+
+fn ea_pkg_from_export_sym(esym: String) -> String {
+    let dot = ea_last_dot_idx(esym)
+    if dot <= 0 { return "" }
+    let head = str_slice(esym, 0, dot)
+    // If method export like `x.ui.Edges.all`, check if second-to-last segment starts with uppercase.
+    let dot2 = ea_last_dot_idx(head)
+    if dot2 > 0 {
+        let ch = str_at(head, dot2 + 1)
+        if ch >= 65 && ch <= 90 {
+            return str_slice(head, 0, dot2)
+        }
+    }
+    return head
+}
+
+fn ea_fn_has_mut_self(hir: TypedHir, f: HirFunc) -> bool {
+    if !f.is_method || f.param_len == 0 { return false }
+    let p0 = hir.params.index_get(ea_i64(f.param_start))
+    return p0.is_self && p0.is_mut
+}
+
+fn ea_fn_is_suspend_extern(name: String) -> bool {
+    return is_coro_runtime_symbol(name)
+}
+
+fn ea_collect_functions(ctx: EaCtx) -> void {
+    let mut pi: i64 = 0
+    while pi < ctx.user_pkg_ids.len() {
+        let pid = ctx.user_pkg_ids.index_get(pi)
+        let pkg_name = ctx.db.pkgs.index_get(ea_i64(pid)).pkg_name
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(pid))
+        if !he.has_hir { pi += 1; continue }
+        let hir = he.hir
+        let mut fi: i64 = 0
+        while fi < hir.funcs.len() {
+            let f = hir.funcs.index_get(fi)
+            if f.is_imported { fi += 1; continue }
+            let raw_name = hir.pool.sym_text(f.name_sym)
+            if raw_name == "" || starts_with(raw_name, "$drop") || starts_with(raw_name, "__kova_test") {
+                fi += 1; continue
+            }
+            let raw_link = hir.pool.sym_text(f.link_sym)
+            let is_closure = starts_with(raw_name, "$closure_fn_")
+            let mono_orig = hir.mono_origin_fn.get(fi)
+            let is_mono = mono_orig.is_some()
+            let ph_key = i64_text(ea_i64(pid)) + ":" + i64_text(fi)
+
+            let mut eff_pkg = pkg_name
+            let mut short_name = raw_name
+            let mut qname = pkg_name + "." + raw_name
+            let mut link_name = if raw_link != "" { raw_link } else { qname }
+            let mut is_method = f.is_method
+            let mut has_owner = false
+            let mut owner_str = ""
+            let mut synthetic = false
+            let mut in_funcs = true
+            let mut in_syms = true
+            let mut is_pub = f.is_pub
+            let mut decl_span = f.span
+
+            if is_closure {
+                let cid = ctx.next_closure_id.index_get(0)
+                let mut ncm = ctx.next_closure_id
+                ncm.index_set(0, cid + 1)
+                link_name = "$closure." + i64_text(cid)
+                short_name = link_name
+                qname = pkg_name + "." + link_name
+                synthetic = true
+                in_funcs = false
+                in_syms = true
+                let _ = ctx.closure_link_by_pkg_hir.insert(ph_key, link_name)
+            } else if let Some(orig_fid) = mono_orig {
+                synthetic = true
+                in_funcs = false
+                in_syms = true
+                let orig_f = hir.funcs.index_get(ea_i64(orig_fid))
+                decl_span = orig_f.span
+                let mut provider = if orig_f.is_imported {
+                    let gp = hir.generic_providers.get(ea_i64(orig_fid)) ?? ""
+                    if gp != "" { gp } else { ea_pkg_from_export_sym(hir.pool.sym_text(orig_f.export_sym)) }
+                } else { pkg_name }
+                if provider == "" { provider = pkg_name }
+                eff_pkg = provider
+                let (base_name, targs_disp, targs_link) = ea_parse_mono_targs(raw_name)
+                if orig_f.owner_type_id != HIR_NONE {
+                    let oshort = ea_last_dot_seg(hir.pool.sym_text(hir.pool.type_row(orig_f.owner_type_id).name_sym))
+                    let mname = ea_last_dot_seg(base_name)
+                    let place_suf = if ea_fn_has_mut_self(hir, orig_f) { ".$place" } else { "" }
+                    is_method = true
+                    has_owner = true
+                    owner_str = oshort
+                    short_name = mname
+                    qname = eff_pkg + "." + oshort + "." + mname + (if targs_disp != "" { "[" + targs_disp + "]" } else { "" })
+                    link_name = "$impl." + oshort + "." + mname + (if targs_link != "" { "$" + targs_link } else { "" }) + place_suf
+                } else {
+                    short_name = base_name
+                    qname = eff_pkg + "." + base_name + (if targs_disp != "" { "[" + targs_disp + "]" } else { "" })
+                    link_name = if raw_link != "" { raw_link } else { "$spec." + eff_pkg + "." + raw_name }
+                }
+                if ctx.fn_by_link.contains(link_name) {
+                    let existing_idx = ctx.fn_by_link.index_get(link_name)
+                    let _ = ctx.fn_by_pkg_hir.insert(ph_key, existing_idx)
+                    if raw_link != "" { let _ = ctx.fn_by_raw_link.insert(raw_link, existing_idx) }
+                    fi += 1
+                    continue
+                }
+            } else if f.owner_type_id != HIR_NONE {
+                let oshort = ea_last_dot_seg(hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym))
+                let place_suf = if ea_fn_has_mut_self(hir, f) { ".$place" } else { "" }
+                is_method = true
+                has_owner = true
+                owner_str = oshort
+                short_name = raw_name
+                qname = pkg_name + "." + oshort + "." + raw_name
+                link_name = "$method." + oshort + "." + raw_name + place_suf
+                if ctx.fn_by_link.contains(link_name) {
+                    link_name = "$method." + ea_sanitize_type_link(pkg_name, oshort) + "." + raw_name + place_suf
+                }
+            } else {
+                // Free function
+                short_name = raw_name
+                qname = pkg_name + "." + raw_name
+                link_name = if raw_link != "" { raw_link } else { qname }
+            }
+
+            // Collect params & return type & referenced type dependencies.
+            let p_start = ctx.params.len()
+            let dep_start = ctx.type_dep_pool.len()
+            let fdeps = DomainVec[String].new()
+            defer fdeps.destroy()
+            let ret_disp = ea_type_display(hir, f.ret_type, 0)
+            let ret_ref = ea_type_ref(ctx, hir, f.ret_type, fdeps, 0)
+            let mut k: i64 = 0
+            while k < ea_i64(f.param_len) {
+                let pm = hir.params.index_get(ea_i64(f.param_start) + k)
+                let pname = hir.pool.sym_text(pm.name_sym)
+                if is_closure && k == 0 && pname == "$env" {
+                    k += 1; continue
+                }
+                let mut pdisp = ea_type_display(hir, pm.type_id, 0)
+                if pm.is_mut && !pm.is_move && !starts_with(pdisp, "ref mut ") && !starts_with(pdisp, "mut ") {
+                    pdisp = "mut " + pdisp
+                }
+                let pref = ea_type_ref(ctx, hir, pm.type_id, fdeps, 0)
+                ctx.params.push(EaParam {
+                    name: pname,
+                    type_display: pdisp,
+                    type_ref: pref,
+                    is_mut: pm.is_mut,
+                    is_move: pm.is_move,
+                    is_self: pm.is_self,
+                })
+                k += 1
+            }
+            let mut di: i64 = 0
+            while di < fdeps.len() { ctx.type_dep_pool.push(fdeps.index_get(di)); di += 1 }
+
+            // Look up annotations from AST metadata.
+            let sp_key = "SP:" + i64_text(builtin.to[i64](decl_span.file_id)) + ":" + i64_text(ea_i64(decl_span.tok_start))
+            let mut ann_s: i64 = 0
+            let mut ann_l: i64 = 0
+            if !is_closure && !is_mono {
+                if let Some(s) = ctx.decl_ann_start.get(sp_key) {
+                    ann_s = s
+                    ann_l = ctx.decl_ann_len.get(sp_key) ?? 0
+                } else {
+                    let alt_key = if has_owner { "M:" + qname } else { "FN:" + qname }
+                    ann_s = ctx.decl_ann_start.get(alt_key) ?? 0
+                    ann_l = ctx.decl_ann_len.get(alt_key) ?? 0
+                }
+            }
+
+            let is_pure = (f.effect_flags & HIR_EFF_PURE) != 0
+            let mut may_susp = (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 ||
+                (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 ||
+                (f.is_extern && ea_fn_is_suspend_extern(raw_name))
+            if f.body_id != HIR_NONE && ea_i64(f.body_id) < hir.bodies.len() {
+                if hir.bodies.index_get(ea_i64(f.body_id)).may_suspend { may_susp = true }
+            }
+            if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 {
+                may_susp = false
+            }
+
+            let fn_idx = ctx.funcs.len()
+            ctx.funcs.push(EaFn {
+                pkg_id: pid,
+                pkg_name: eff_pkg,
+                hir_pkg_id: pid,
+                hir_fn_id: ea_u32(fi),
+                name: short_name,
+                qualified_name: qname,
+                link_name: link_name,
+                is_pub: is_pub,
+                is_method: is_method,
+                has_owner_type: has_owner,
+                owner_type: owner_str,
+                is_generic: f.is_generic,
+                is_extern: f.is_extern,
+                synthetic: synthetic,
+                in_functions: in_funcs,
+                in_symbols: in_syms,
+                return_type: ret_disp,
+                return_type_ref: ret_ref,
+                param_start: p_start,
+                param_len: ctx.params.len() - p_start,
+                ann_start: ann_s,
+                ann_len: ann_l,
+                span: ea_convert_span(ctx, decl_span, true),
+                has_kir_body: false,
+                kir_body_json: "null",
+                calls_start: 0,
+                calls_len: 0,
+                is_pure: is_pure,
+                may_suspend: may_susp,
+                has_while: false,
+                has_unsafe: false,
+                has_extern_c: false,
+                while_spans_start: 0,
+                while_spans_len: 0,
+                unsafe_spans_start: 0,
+                unsafe_spans_len: 0,
+                extern_spans_start: 0,
+                extern_spans_len: 0,
+                dep_types_start: dep_start,
+                dep_types_len: ctx.type_dep_pool.len() - dep_start,
+                dep_links_start: 0,
+                dep_links_len: 0,
+            })
+            let _ = ctx.fn_by_link.insert(link_name, fn_idx)
+            if raw_link != "" && !ctx.fn_by_raw_link.contains(raw_link) {
+                let _ = ctx.fn_by_raw_link.insert(raw_link, fn_idx)
+            }
+            let _ = ctx.fn_by_pkg_hir.insert(ph_key, fn_idx)
+            fi += 1
+        }
+        pi += 1
+    }
+}
+
+// ── HIR -> kir_body S-expr, Calls & Effects Emitter ───────────────────────────
+
+fn ea_bin_op_str(op: i64) -> String {
+    if op == TOK_PLUS { return "+" }
+    if op == TOK_MINUS { return "-" }
+    if op == TOK_STAR { return "*" }
+    if op == EA_TOK_SLASH { return "/" }
+    if op == EA_TOK_PERCENT { return "%" }
+    if op == TOK_EQEQ { return "==" }
+    if op == TOK_NE { return "!=" }
+    if op == EA_TOK_LT { return "<" }
+    if op == TOK_LE { return "<=" }
+    if op == EA_TOK_GT { return ">" }
+    if op == TOK_GE { return ">=" }
+    if op == TOK_ANDAND { return "&&" }
+    if op == TOK_OROR { return "||" }
+    if op == TOK_AMP { return "&" }
+    if op == TOK_PIPE { return "|" }
+    if op == EA_TOK_CARET { return "^" }
+    if op == TOK_SHL { return "<<" }
+    if op == TOK_SHR { return ">>" }
+    if op == TOK_CONCAT { return "++" }
+    return "+"
+}
+
+fn ea_update_op_str(op: i64) -> String {
+    if op == TOK_PLUS_EQ { return "+=" }
+    if op == TOK_MINUS_EQ { return "-=" }
+    if op == TOK_MUL_EQ { return "*=" }
+    if op == TOK_DIV_EQ { return "/=" }
+    if op == TOK_MOD_EQ { return "%=" }
+    if op == TOK_AND_EQ { return "&=" }
+    if op == TOK_OR_EQ { return "|=" }
+    if op == TOK_XOR_EQ { return "^=" }
+    if op == TOK_SHL_EQ { return "<<=" }
+    if op == TOK_SHR_EQ { return ">>=" }
+    return "+="
+}
+
+fn ea_unary_op_str(op: i64) -> String {
+    if op == TOK_MINUS { return "-" }
+    if op == TOK_BANG { return "!" }
+    if op == TOK_TILDE { return "~" }
+    if op == TOK_STAR { return "*" }
+    if op == TOK_AMP { return "&" }
+    return "-"
+}
+
+struct EaBodyState {
+    hir: TypedHir,
+    pkg_id: u32,
+    is_closure: bool,
+    env_local_id: u32,
+    calls: DomainVec[EaCall],
+    while_spans: DomainVec[EaSpan],
+    unsafe_spans: DomainVec[EaSpan],
+    extern_spans: DomainVec[EaSpan],
+    dep_types: DomainVec[String],
+    dep_links: DomainVec[String],
+    direct_may_suspend: DomainVec[bool],
+}
+
+impl EaBodyState {
+    fn new(hir: TypedHir, pkg_id: u32, is_closure: bool, env_lid: u32) -> EaBodyState {
+        let dms = DomainVec[bool].with_capacity(1)
+        dms.push(false)
+        return EaBodyState {
+            hir: hir,
+            pkg_id: pkg_id,
+            is_closure: is_closure,
+            env_local_id: env_lid,
+            calls: DomainVec[EaCall].new(),
+            while_spans: DomainVec[EaSpan].new(),
+            unsafe_spans: DomainVec[EaSpan].new(),
+            extern_spans: DomainVec[EaSpan].new(),
+            dep_types: DomainVec[String].new(),
+            dep_links: DomainVec[String].new(),
+            direct_may_suspend: dms,
+        }
+    }
+    fn set_may_suspend(self) -> void {
+        let mut v = self.direct_may_suspend
+        v.index_set(0, true)
+    }
+    fn destroy(self) -> void {
+        self.calls.destroy()
+        self.while_spans.destroy()
+        self.unsafe_spans.destroy()
+        self.extern_spans.destroy()
+        self.dep_types.destroy()
+        self.dep_links.destroy()
+        self.direct_may_suspend.destroy()
+    }
+}
+
+fn ea_local_name(hir: TypedHir, lid: u32) -> String {
+    if lid == HIR_NONE || ea_i64(lid) >= hir.locals.len() { return "$tmp" }
+    let nm = hir.pool.sym_text(hir.locals.index_get(ea_i64(lid)).name_sym)
+    return if nm != "" { nm } else { "$l" + i64_text(ea_i64(lid)) }
+}
+
+fn ea_resolve_callee(ctx: EaCtx, st: EaBodyState, callee_fid: u32) -> (i64, String, String, String, bool, bool) {
+    // Returns (target_fn_idx, qname, link_name, resolved_pkg, is_extern, may_suspend)
+    if callee_fid == HIR_NONE || ea_i64(callee_fid) >= st.hir.funcs.len() {
+        return (-1, "", "$unresolved", "", false, false)
+    }
+    let cf = st.hir.funcs.index_get(ea_i64(callee_fid))
+    let ph_key = i64_text(ea_i64(st.pkg_id)) + ":" + i64_text(ea_i64(callee_fid))
+    if let Some(tidx) = ctx.fn_by_pkg_hir.get(ph_key) {
+        let tf = ctx.funcs.index_get(tidx)
+        return (tidx, tf.qualified_name, tf.link_name, tf.pkg_name, tf.is_extern, tf.may_suspend)
+    }
+    let raw_link = st.hir.pool.sym_text(cf.link_sym)
+    if raw_link != "" {
+        if let Some(tidx) = ctx.fn_by_raw_link.get(raw_link) {
+            let tf = ctx.funcs.index_get(tidx)
+            return (tidx, tf.qualified_name, tf.link_name, tf.pkg_name, tf.is_extern, tf.may_suspend)
+        }
+    }
+    let cname = st.hir.pool.sym_text(cf.name_sym)
+    if cf.owner_type_id != HIR_NONE {
+        let oshort = ea_last_dot_seg(st.hir.pool.sym_text(st.hir.pool.type_row(cf.owner_type_id).name_sym))
+        let place_suf = if ea_fn_has_mut_self(st.hir, cf) { ".$place" } else { "" }
+        let cand_link = "$method." + oshort + "." + cname + place_suf
+        if let Some(tidx) = ctx.fn_by_link.get(cand_link) {
+            let tf = ctx.funcs.index_get(tidx)
+            return (tidx, tf.qualified_name, tf.link_name, tf.pkg_name, tf.is_extern, tf.may_suspend)
+        }
+        let epkg = ea_pkg_from_export_sym(st.hir.pool.sym_text(cf.export_sym))
+        let qn = if epkg != "" { epkg + "." + oshort + "." + cname } else { oshort + "." + cname }
+        let ms = (cf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (cf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        return (-1, qn, cand_link, epkg, cf.is_extern, ms)
+    }
+    let exp = st.hir.pool.sym_text(cf.export_sym)
+    let epkg = if exp != "" { ea_pkg_from_export_sym(exp) } else if !cf.is_imported { st.hir.module.pkg_name } else { "" }
+    let qn = if exp != "" { exp } else if epkg != "" { epkg + "." + cname } else { cname }
+    let ln = if raw_link != "" { raw_link } else { qn }
+    let ms = (cf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (cf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 ||
+        (cf.is_extern && ea_fn_is_suspend_extern(cname))
+    return (-1, qn, ln, epkg, cf.is_extern, ms)
+}
+
+fn ea_emit_expr(ctx: EaCtx, mut st: EaBodyState, expr_id: u32, depth: i64) -> String {
+    if depth > 96 || expr_id == HIR_NONE || ea_i64(expr_id) >= st.hir.exprs.len() {
+        return "[\"void\"]"
+    }
+    let e = st.hir.exprs.index_get(ea_i64(expr_id))
+    let hir = st.hir
+    let _ = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+
+    if e.kind == HIR_EXPR_VOID { return "[\"void\"]" }
+    if e.kind == HIR_EXPR_BOOL {
+        return "[\"bool\"," + ea_json_escape(if e.data0 != 0 { "1" } else { "0" }) + "]"
+    }
+    if e.kind == HIR_EXPR_INT {
+        let raw = hir.pool.sym_text(e.data0)
+        return "[\"int\"," + ea_json_escape(raw) + "]"
+    }
+    if e.kind == HIR_EXPR_FLOAT {
+        let raw = hir.pool.sym_text(e.data0)
+        let fty = if hir.pool.type_row(e.type_id).kind == HIR_TY_F32 { "f32" } else { "f64" }
+        return "[\"scalar\"," + ea_json_escape(fty) + "," + ea_json_escape(raw) + "]"
+    }
+    if e.kind == HIR_EXPR_CHAR {
+        let code = h2c_parse_char_code(hir.pool.sym_text(e.data0))
+        return "[\"scalar\",\"char\"," + ea_json_escape(fmt_u64(code)) + "]"
+    }
+    if e.kind == HIR_EXPR_STR {
+        let raw = hir.pool.sym_text(e.data0)
+        return "[\"str\"," + ea_json_escape(ea_kir_escape_string(raw)) + "]"
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        return "[\"var\"," + ea_json_escape(ea_local_name(hir, e.data0)) + "]"
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        if e.data0 != HIR_NONE && ea_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(ea_i64(e.data0))
+            if g.const_str_sym != HIR_NONE {
+                let raw = hir.pool.sym_text(g.const_str_sym)
+                return "[\"str\"," + ea_json_escape(ea_kir_escape_string(raw)) + "]"
+            }
+            if g.has_const_int {
+                return "[\"int\"," + ea_json_escape(i64_text(g.const_int)) + "]"
+            }
+            return "[\"var\"," + ea_json_escape(hir.pool.sym_text(g.name_sym)) + "]"
+        }
+        return "[\"void\"]"
+    }
+    if e.kind == HIR_EXPR_FN_REF {
+        let fty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let (_, _, ln, _, _, _) = ea_resolve_callee(ctx, st, e.data0)
+        st.dep_links.push(ln)
+        return "[\"FN_ADDR\"," + ea_json_escape(fty) + "," + ea_json_escape(ln) + "]"
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        let mut fname = hir.pool.sym_text(e.data1)
+        if fname == "" { fname = i64_text(ea_i64(e.data2)) }
+        if st.is_closure && e.data0 != HIR_NONE && ea_i64(e.data0) < hir.exprs.len() {
+            let base = hir.exprs.index_get(ea_i64(e.data0))
+            if base.kind == HIR_EXPR_LOCAL && base.data0 == st.env_local_id {
+                return "[\"var\"," + ea_json_escape(fname) + "]"
+            }
+        }
+        let base_j = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        return "[\"field\"," + base_j + "," + ea_json_escape(fname) + "]"
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        let op_tok = ea_i64(e.data0)
+        if op_tok == TOK_MINUS && e.data1 != HIR_NONE && ea_i64(e.data1) < hir.exprs.len() {
+            let inner_e = hir.exprs.index_get(ea_i64(e.data1))
+            if inner_e.kind == HIR_EXPR_INT {
+                let raw = hir.pool.sym_text(inner_e.data0)
+                let folded = if starts_with(raw, "-") { byte_slice(raw, 1, byte_len(raw)) } else { "-" + raw }
+                return "[\"int\"," + ea_json_escape(folded) + "]"
+            }
+            if inner_e.kind == HIR_EXPR_FLOAT {
+                let raw = hir.pool.sym_text(inner_e.data0)
+                let folded = if starts_with(raw, "-") { byte_slice(raw, 1, byte_len(raw)) } else { "-" + raw }
+                let fty = if hir.pool.type_row(e.type_id).kind == HIR_TY_F32 { "f32" } else { "f64" }
+                return "[\"scalar\"," + ea_json_escape(fty) + "," + ea_json_escape(folded) + "]"
+            }
+        }
+        let op = ea_unary_op_str(op_tok)
+        let inner = ea_emit_expr(ctx, mut st, e.data1, depth + 1)
+        return "[\"un\"," + ea_json_escape(op) + "," + inner + "]"
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let op = ea_bin_op_str(ea_i64(e.data0))
+        let lhs = ea_emit_expr(ctx, mut st, e.data1, depth + 1)
+        let rhs = ea_emit_expr(ctx, mut st, e.data2, depth + 1)
+        return "[\"bin\"," + ea_json_escape(op) + "," + lhs + "," + rhs + "]"
+    }
+    if e.kind == HIR_EXPR_CAST {
+        let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let inner = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        return "[\"cast\"," + ea_json_escape(ty) + "," + inner + "]"
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        let base = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            let lo = if e.data1 != HIR_NONE { ea_emit_expr(ctx, mut st, e.data1, depth + 1) } else { "[\"int\",\"0\"]" }
+            let hi = if e.data2 != HIR_NONE { ea_emit_expr(ctx, mut st, e.data2, depth + 1) } else { "null" }
+            return "[\"subslice\"," + base + "," + lo + "," + hi + "]"
+        }
+        let idx = ea_emit_expr(ctx, mut st, e.data1, depth + 1)
+        return "[\"index\"," + base + "," + idx + "]"
+    }
+    if e.kind == HIR_EXPR_NEW {
+        let inner = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        return "[\"new\"," + inner + "]"
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let trow = hir.pool.type_row(e.type_id)
+        let sname = ea_last_dot_seg(hir.pool.sym_text(trow.name_sym))
+        let mut spkg = hir.pool.sym_text(trow.pkg_sym)
+        if spkg == "" && trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(trow.def_id))
+            spkg = hir.pool.sym_text(td.pkg_sym)
+            if spkg == "" && !td.is_imported { spkg = hir.module.pkg_name }
+        }
+        let slink = ea_type_link_name(ctx, spkg, sname)
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"struct\",")
+        buf_push_str(b, ea_json_escape(slink))
+        let fstart = ea_i64(e.data1)
+        let flen = ea_i64(e.data2)
+        let has_td = trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len()
+        let mut fi: i64 = 0
+        while fi < flen {
+            let feid = hir.extra_u32.index_get(fstart + fi)
+            let fname = if has_td {
+                let td = hir.types.index_get(ea_i64(trow.def_id))
+                if fi < ea_i64(td.field_len) {
+                    hir.pool.sym_text(hir.fields.index_get(ea_i64(td.field_start) + fi).name_sym)
+                } else { "f" + i64_text(fi) }
+            } else { "f" + i64_text(fi) }
+            let fval = ea_emit_expr(ctx, mut st, feid, depth + 1)
+            buf_push_byte(b, 44)
+            buf_push_str(b, ea_json_escape(fname + "="))
+            buf_push_byte(b, 44)
+            buf_push_str(b, fval)
+            fi += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"tuple\"")
+        let fstart = ea_i64(e.data0)
+        let flen = ea_i64(e.data1)
+        let mut fi: i64 = 0
+        while fi < flen {
+            buf_push_byte(b, 44)
+            buf_push_str(b, ea_emit_expr(ctx, mut st, hir.extra_u32.index_get(fstart + fi), depth + 1))
+            fi += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let tag = if (e.flags & HIR_EFLAG_SLICE_LIT) != 0 { "SLICE_LITERAL" } else { "ARRAY_LIT" }
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[" + ea_json_escape(tag) + "," + ea_json_escape(ty))
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            let cnt = builtin.to[i64](hir.pool.type_row(e.type_id).second)
+            let v = ea_emit_expr(ctx, mut st, e.data2, depth + 1)
+            let mut ri: i64 = 0
+            while ri < cnt {
+                buf_push_byte(b, 44)
+                buf_push_str(b, v)
+                ri += 1
+            }
+        } else {
+            let astart = ea_i64(e.data0)
+            let alen = ea_i64(e.data1)
+            let mut ai: i64 = 0
+            while ai < alen {
+                buf_push_byte(b, 44)
+                buf_push_str(b, ea_emit_expr(ctx, mut st, hir.extra_u32.index_get(astart + ai), depth + 1))
+                ai += 1
+            }
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        let vname = hir.pool.sym_text(e.data0)
+        let trow = hir.pool.type_row(e.type_id)
+        if ((vname == "Some" || vname == "None") && trow.kind == HIR_TY_OPT) ||
+           ((vname == "Ok" || vname == "Err") && trow.kind == HIR_TY_RES) {
+            let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+            let wk = if vname == "Some" { "some" } else if vname == "None" { "none" } else if vname == "Ok" { "ok" } else { "err" }
+            if vname == "None" || e.data1 == HIR_NONE {
+                return "[\"wrap\"," + ea_json_escape(wk) + "," + ea_json_escape(ty) + "]"
+            }
+            let pay = ea_emit_expr(ctx, mut st, e.data1, depth + 1)
+            return "[\"wrap\"," + ea_json_escape(wk) + "," + ea_json_escape(ty) + "," + pay + "]"
+        }
+        let ename = ea_last_dot_seg(hir.pool.sym_text(trow.name_sym))
+        let mut epkg = hir.pool.sym_text(trow.pkg_sym)
+        if epkg == "" && trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(trow.def_id))
+            epkg = hir.pool.sym_text(td.pkg_sym)
+            if epkg == "" && !td.is_imported { epkg = hir.module.pkg_name }
+        }
+        let elink = ea_type_link_name(ctx, epkg, ename)
+        let mut tag_val: i64 = 0
+        if trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len() {
+            let td = hir.types.index_get(ea_i64(trow.def_id))
+            let mut vi: i64 = 0
+            while vi < ea_i64(td.variant_len) {
+                let vd = hir.variants.index_get(ea_i64(td.variant_start) + vi)
+                if hir.pool.sym_text(vd.name_sym) == vname { tag_val = ea_i64(vd.tag); break }
+                vi += 1
+            }
+        }
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"enum\"," + ea_json_escape(elink) + "," + ea_json_escape(vname) + "," + ea_json_escape(i64_text(tag_val)))
+        let plen = ea_i64(e.data2)
+        let mut pi: i64 = 0
+        while pi < plen {
+            let arg = if plen == 1 { e.data1 } else { hir.extra_u32.index_get(ea_i64(e.data1) + pi) }
+            if arg != HIR_NONE {
+                buf_push_byte(b, 44)
+                buf_push_str(b, ea_emit_expr(ctx, mut st, arg, depth + 1))
+            }
+            pi += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        let cid = e.data0
+        let ci = hir.closures.index_get(ea_i64(cid))
+        let fty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let lkey = i64_text(ea_i64(st.pkg_id)) + ":" + i64_text(ea_i64(ci.lifted_fn_id))
+        let clink = ctx.closure_link_by_pkg_hir.get(lkey) ?? ("$closure." + i64_text(ea_i64(cid)))
+        st.dep_links.push(clink)
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"CLOSURE\"," + ea_json_escape(fty) + "," + ea_json_escape(clink))
+        let mut k: i64 = 0
+        while k < ea_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(ea_i64(ci.capture_start) + k)
+            let cname = hir.pool.sym_text(cap.name_sym)
+            buf_push_str(b, ",[\"var\"," + ea_json_escape(cname) + "]")
+            k += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_UNSAFE {
+        st.unsafe_spans.push(ea_convert_span(ctx, e.span, false))
+        return ea_emit_block_expr(ctx, mut st, e.data0, e.type_id, depth + 1)
+    }
+    if e.kind == HIR_EXPR_WITH {
+        let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let blk = ea_emit_block_term(ctx, mut st, e.data0, depth + 1)
+        return "[\"with_expr\"," + ea_json_escape(ty) + ",\"none\"," + blk + "]"
+    }
+    if e.kind == HIR_EXPR_BLOCK {
+        // Detect desugared struct spread: `{ let S { f0, f1, ... } = base; S { f0: ..., f1: ... } }`
+        if e.data0 != HIR_NONE && ea_i64(e.data0) < hir.blocks.len() {
+            let blk = hir.blocks.index_get(ea_i64(e.data0))
+            if blk.stmt_len == 1 && blk.tail_expr != HIR_NONE && ea_i64(blk.tail_expr) < hir.exprs.len() {
+                let s0 = hir.stmts.index_get(ea_i64(hir.extra_u32.index_get(ea_i64(blk.stmt_start))))
+                let tail = hir.exprs.index_get(ea_i64(blk.tail_expr))
+                if s0.kind == HIR_STMT_LET && tail.kind == HIR_EXPR_STRUCT_LIT &&
+                   s0.data0 != HIR_NONE && ea_i64(s0.data0) < hir.pats.len() {
+                    let pat = hir.pats.index_get(ea_i64(s0.data0))
+                    if pat.kind == HIR_PAT_STRUCT && s0.type_id == tail.type_id {
+                        let bound_by_field = DomainMap[String, u32].new()
+                        defer bound_by_field.destroy()
+                        let pstart = ea_i64(pat.data0)
+                        let pcnt = builtin.to[i64](pat.flags)
+                        let mut pi: i64 = 0
+                        while pi < pcnt {
+                            let fn_sym = hir.extra_u32.index_get(pstart + pi * 2)
+                            let sp_id = hir.extra_u32.index_get(pstart + pi * 2 + 1)
+                            let sp = hir.pats.index_get(ea_i64(sp_id))
+                            if sp.kind == HIR_PAT_BIND && sp.local_id != HIR_NONE {
+                                let _ = bound_by_field.insert(hir.pool.sym_text(fn_sym), sp.local_id)
+                            }
+                            pi += 1
+                        }
+                        let trow = hir.pool.type_row(tail.type_id)
+                        let sname = ea_last_dot_seg(hir.pool.sym_text(trow.name_sym))
+                        let mut spkg = hir.pool.sym_text(trow.pkg_sym)
+                        if spkg == "" && trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len() {
+                            let td = hir.types.index_get(ea_i64(trow.def_id))
+                            spkg = hir.pool.sym_text(td.pkg_sym)
+                            if spkg == "" && !td.is_imported { spkg = hir.module.pkg_name }
+                        }
+                        let slink = ea_type_link_name(ctx, spkg, sname)
+                        let base_j = ea_emit_expr(ctx, mut st, s0.data1, depth + 1)
+                        let sb = buf_new()
+                        defer { buf_free(sb) }
+                        buf_push_str(sb, "[\"struct_spread\"," + ea_json_escape(slink) + "," + base_j)
+                        let has_td = trow.def_id != HIR_NONE && ea_i64(trow.def_id) < hir.types.len()
+                        let fstart = ea_i64(tail.data1)
+                        let flen = ea_i64(tail.data2)
+                        let mut fi: i64 = 0
+                        while fi < flen {
+                            let feid = hir.extra_u32.index_get(fstart + fi)
+                            let fname = if has_td {
+                                let td = hir.types.index_get(ea_i64(trow.def_id))
+                                if fi < ea_i64(td.field_len) {
+                                    hir.pool.sym_text(hir.fields.index_get(ea_i64(td.field_start) + fi).name_sym)
+                                } else { "f" + i64_text(fi) }
+                            } else { "f" + i64_text(fi) }
+                            let mut unchanged = false
+                            if let Some(blid) = bound_by_field.get(fname) {
+                                if feid != HIR_NONE && ea_i64(feid) < hir.exprs.len() {
+                                    let fe = hir.exprs.index_get(ea_i64(feid))
+                                    if fe.kind == HIR_EXPR_LOCAL && fe.data0 == blid {
+                                        unchanged = true
+                                    }
+                                }
+                            }
+                            if !unchanged {
+                                let fval = ea_emit_expr(ctx, mut st, feid, depth + 1)
+                                buf_push_byte(sb, 44)
+                                buf_push_str(sb, ea_json_escape(fname + "="))
+                                buf_push_byte(sb, 44)
+                                buf_push_str(sb, fval)
+                            }
+                            fi += 1
+                        }
+                        buf_push_byte(sb, 93)
+                        return copy_string(buf_as_str(sb))
+                    }
+                }
+            }
+        }
+        return ea_emit_block_expr(ctx, mut st, e.data0, e.type_id, depth + 1)
+    }
+    if e.kind == HIR_EXPR_IF {
+        let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let cond = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        let then_j = ea_emit_block_expr(ctx, mut st, e.data1, e.type_id, depth + 1)
+        let else_j = if e.data2 != HIR_NONE {
+            ea_emit_expr(ctx, mut st, e.data2, depth + 1)
+        } else { "[\"void\"]" }
+        return "[\"ifexpr\"," + ea_json_escape(ty) + "," + cond + "," + then_j + "," + else_j + "]"
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let ty = ea_type_ref(ctx, hir, e.type_id, st.dep_types, 0)
+        let subj = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"match\"," + ea_json_escape(ty) + "," + subj)
+        let astart = ea_i64(e.data1)
+        let alen = ea_i64(e.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            let arm_body = hir.extra_u32.index_get(astart + ai * 3 + 2)
+            let body_j = ea_emit_expr(ctx, mut st, arm_body, depth + 1)
+            buf_push_str(b, ",[\"arm\"," + body_j + "]")
+            ai += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let lhs = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        if e.kind == HIR_EXPR_TRY { return "[\"try\"," + lhs + "]" }
+        let rhs = if e.data1 != HIR_NONE { ea_emit_expr(ctx, mut st, e.data1, depth + 1) } else { "[\"void\"]" }
+        let tag = if e.kind == HIR_EXPR_ORELSE { "orelse" } else { "catch" }
+        return "[" + ea_json_escape(tag) + "," + lhs + "," + rhs + "]"
+    }
+    if e.kind == HIR_EXPR_TEMPLATE {
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"template\"")
+        let pstart = ea_i64(e.data0)
+        let plen = ea_i64(e.data1)
+        let mut pi: i64 = 0
+        while pi < plen {
+            buf_push_byte(b, 44)
+            buf_push_str(b, ea_emit_expr(ctx, mut st, hir.extra_u32.index_get(pstart + pi), depth + 1))
+            pi += 1
+        }
+        buf_push_byte(b, 93)
+        return copy_string(buf_as_str(b))
+    }
+    if e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_SELECT {
+        st.set_may_suspend()
+        return "[\"suspend\"]"
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        let callee_j = ea_emit_expr(ctx, mut st, e.data0, depth + 1)
+        let callee_ty = hir.exprs.index_get(ea_i64(e.data0)).type_id
+        let crow = hir.pool.type_row(callee_ty)
+        let may_susp = (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0
+        if may_susp { st.set_may_suspend() }
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"invoke\"," + callee_j)
+        let astart = ea_i64(e.data1)
+        let alen = ea_i64(e.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            buf_push_byte(b, 44)
+            buf_push_str(b, ea_emit_expr(ctx, mut st, hir.extra_u32.index_get(astart + ai), depth + 1))
+            ai += 1
+        }
+        buf_push_byte(b, 93)
+        let term_j = copy_string(buf_as_str(b))
+        st.calls.push(EaCall {
+            has_callee: false,
+            callee: "",
+            link_name: "",
+            resolved_pkg: "",
+            dispatch: "indirect",
+            may_suspend: may_susp,
+            span: ea_convert_span(ctx, e.span, false),
+            term_json: term_j,
+            target_fn_idx: -1,
+        })
+        return term_j
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        let astart = ea_i64(e.data1)
+        let alen = ea_i64(e.data2)
+        if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            let bname = hir.pool.sym_text(e.data3)
+            let b = buf_new()
+            defer { buf_free(b) }
+            buf_push_str(b, "[\"builtin\"," + ea_json_escape(bname))
+            let mut ai: i64 = 0
+            while ai < alen {
+                buf_push_byte(b, 44)
+                buf_push_str(b, ea_emit_expr(ctx, mut st, hir.extra_u32.index_get(astart + ai), depth + 1))
+                ai += 1
+            }
+            buf_push_byte(b, 93)
+            return copy_string(buf_as_str(b))
+        }
+        let (tidx, qn, base_link, rpkg, is_ext, may_susp) = ea_resolve_callee(ctx, st, e.data0)
+        if is_ext {
+            st.extern_spans.push(ea_convert_span(ctx, e.span, false))
+        }
+        if may_susp { st.set_may_suspend() }
+        let mut has_mut_arg = false
+        let arg_jsons = DomainVec[String].with_capacity(alen)
+        defer arg_jsons.destroy()
+        let mut ai: i64 = 0
+        while ai < alen {
+            let ae_id = hir.extra_u32.index_get(astart + ai)
+            if ae_id != HIR_NONE && ea_i64(ae_id) < hir.exprs.len() {
+                if (hir.exprs.index_get(ea_i64(ae_id)).flags & HIR_EFLAG_MUT_ARG) != 0 {
+                    has_mut_arg = true
+                }
+            }
+            arg_jsons.push(ea_emit_expr(ctx, mut st, ae_id, depth + 1))
+            ai += 1
+        }
+        let mut call_link = base_link
+        if has_mut_arg && e.kind == HIR_EXPR_CALL && !ends_with(call_link, ".$mut") {
+            call_link = base_link + ".$mut"
+            if tidx >= 0 && !ctx.mut_wrapper_needed.contains(call_link) {
+                let _ = ctx.mut_wrapper_needed.insert(call_link, tidx)
+            }
+        }
+        st.dep_links.push(call_link)
+        if call_link != base_link { st.dep_links.push(base_link) }
+        let b = buf_new()
+        defer { buf_free(b) }
+        buf_push_str(b, "[\"call\"," + ea_json_escape(call_link))
+        ai = 0
+        while ai < arg_jsons.len() {
+            buf_push_byte(b, 44)
+            buf_push_str(b, arg_jsons.index_get(ai))
+            ai += 1
+        }
+        buf_push_byte(b, 93)
+        let term_j = copy_string(buf_as_str(b))
+        st.calls.push(EaCall {
+            has_callee: true,
+            callee: qn,
+            link_name: call_link,
+            resolved_pkg: rpkg,
+            dispatch: "direct",
+            may_suspend: may_susp,
+            span: ea_convert_span(ctx, e.span, false),
+            term_json: term_j,
+            target_fn_idx: tidx,
+        })
+        return term_j
+    }
+    return "[\"void\"]"
+}
+
+fn ea_emit_stmt(ctx: EaCtx, mut st: EaBodyState, stmt_id: u32, out: DomainVec[String], depth: i64) -> void {
+    if depth > 96 || stmt_id == HIR_NONE || ea_i64(stmt_id) >= st.hir.stmts.len() { return }
+    let s = st.hir.stmts.index_get(ea_i64(stmt_id))
+    let hir = st.hir
+    if s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_ERROR || s.kind == HIR_STMT_DROP { return }
+
+    if s.kind == HIR_STMT_LET {
+        let ty = ea_type_ref(ctx, hir, s.type_id, st.dep_types, 0)
+        let rhs = ea_emit_expr(ctx, mut st, s.data1, depth + 1)
+        if s.data0 != HIR_NONE && ea_i64(s.data0) < hir.pats.len() {
+            let pat = hir.pats.index_get(ea_i64(s.data0))
+            if pat.kind == HIR_PAT_TUPLE {
+                let tmp = "$destr_" + i64_text(ea_i64(stmt_id))
+                out.push("[\"LET\"," + ea_json_escape(tmp) + "," + ea_json_escape(ty) + "," + rhs + "]")
+                let pstart = ea_i64(pat.data0)
+                let plen = ea_i64(pat.data1)
+                let mut ti: i64 = 0
+                while ti < plen {
+                    let sub = hir.pats.index_get(ea_i64(hir.extra_u32.index_get(pstart + ti)))
+                    if sub.kind == HIR_PAT_BIND && sub.local_id != HIR_NONE {
+                        let sub_ty = ea_type_ref(ctx, hir, sub.type_id, st.dep_types, 0)
+                        let sub_nm = ea_local_name(hir, sub.local_id)
+                        out.push("[\"LET\"," + ea_json_escape(sub_nm) + "," + ea_json_escape(sub_ty) +
+                            ",[\"field\",[\"var\"," + ea_json_escape(tmp) + "]," + ea_json_escape(i64_text(ti)) + "]]")
+                    }
+                    ti += 1
+                }
+                return
+            }
+            if pat.kind == HIR_PAT_STRUCT {
+                let tmp = "$destr_" + i64_text(ea_i64(stmt_id))
+                out.push("[\"LET\"," + ea_json_escape(tmp) + "," + ea_json_escape(ty) + "," + rhs + "]")
+                let pstart = ea_i64(pat.data0)
+                let pcnt = builtin.to[i64](pat.flags)
+                let mut fi: i64 = 0
+                while fi < pcnt {
+                    let fn_sym = hir.extra_u32.index_get(pstart + fi * 2)
+                    let sub = hir.pats.index_get(ea_i64(hir.extra_u32.index_get(pstart + fi * 2 + 1)))
+                    if sub.kind == HIR_PAT_BIND && sub.local_id != HIR_NONE {
+                        let sub_ty = ea_type_ref(ctx, hir, sub.type_id, st.dep_types, 0)
+                        let sub_nm = ea_local_name(hir, sub.local_id)
+                        let fname = hir.pool.sym_text(fn_sym)
+                        out.push("[\"LET\"," + ea_json_escape(sub_nm) + "," + ea_json_escape(sub_ty) +
+                            ",[\"field\",[\"var\"," + ea_json_escape(tmp) + "]," + ea_json_escape(fname) + "]]")
+                    }
+                    fi += 1
+                }
+                return
+            }
+        }
+        let lname = if s.data2 != HIR_NONE { ea_local_name(hir, s.data2) } else { "_" }
+        out.push("[\"LET\"," + ea_json_escape(lname) + "," + ea_json_escape(ty) + "," + rhs + "]")
+        return
+    }
+    if s.kind == HIR_STMT_ASSIGN {
+        let op = ea_i64(s.data0)
+        let lhs = ea_emit_expr(ctx, mut st, s.data1, depth + 1)
+        let rhs = ea_emit_expr(ctx, mut st, s.data2, depth + 1)
+        if op == TOK_EQ {
+            out.push("[\"set\"," + lhs + "," + rhs + "]")
+        } else {
+            out.push("[\"update\"," + ea_json_escape(ea_update_op_str(op)) + "," + lhs + "," + rhs + "]")
+        }
+        return
+    }
+    if s.kind == HIR_STMT_RETURN {
+        if s.data0 != HIR_NONE {
+            let rv = ea_emit_expr(ctx, mut st, s.data0, depth + 1)
+            out.push("[\"RET\"," + rv + "]")
+        } else {
+            out.push("[\"RET\"]")
+        }
+        return
+    }
+    if s.kind == HIR_STMT_EXPR {
+        let ev = ea_emit_expr(ctx, mut st, s.data0, depth + 1)
+        out.push("[\"EXPR\"," + ev + "]")
+        return
+    }
+    if s.kind == HIR_STMT_WHILE {
+        st.while_spans.push(ea_convert_span(ctx, s.span, false))
+        let cond = ea_emit_expr(ctx, mut st, s.data0, depth + 1)
+        let blk = ea_emit_block_term(ctx, mut st, s.data1, depth + 1)
+        out.push("[\"while\"," + cond + "," + blk + "]")
+        return
+    }
+    if s.kind == HIR_STMT_FOR {
+        let iter_s = ea_emit_expr(ctx, mut st, s.data0, depth + 1)
+        let end_s = if s.data2 != HIR_NONE { ea_emit_expr(ctx, mut st, s.data2, depth + 1) } else { "null" }
+        let bname = if s.data3 != HIR_NONE { ea_local_name(hir, s.data3) } else { "_" }
+        let blk = ea_emit_block_term(ctx, mut st, s.data1, depth + 1)
+        out.push("[\"for\"," + ea_json_escape(bname) + "," + iter_s + "," + end_s + "," + blk + "]")
+        return
+    }
+    if s.kind == HIR_STMT_BREAK { out.push("[\"break\"]"); return }
+    if s.kind == HIR_STMT_CONTINUE { out.push("[\"continue\"]"); return }
+    if s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+        let ev = ea_emit_expr(ctx, mut st, s.data0, depth + 1)
+        out.push("[\"defer\"," + ev + "]")
+        return
+    }
+}
+
+fn ea_emit_block_term(ctx: EaCtx, mut st: EaBodyState, block_id: u32, depth: i64) -> String {
+    if block_id == HIR_NONE || ea_i64(block_id) >= st.hir.blocks.len() {
+        return "[\"block\"]"
+    }
+    let blk = st.hir.blocks.index_get(ea_i64(block_id))
+    let items = DomainVec[String].with_capacity(ea_i64(blk.stmt_len) + 1)
+    defer items.destroy()
+    let mut si: i64 = 0
+    while si < ea_i64(blk.stmt_len) {
+        let sid = st.hir.extra_u32.index_get(ea_i64(blk.stmt_start) + si)
+        ea_emit_stmt(ctx, mut st, sid, items, depth + 1)
+        si += 1
+    }
+    if blk.tail_expr != HIR_NONE {
+        let tj = ea_emit_expr(ctx, mut st, blk.tail_expr, depth + 1)
+        items.push("[\"tail\"," + tj + "]")
+    }
+    let b = buf_new()
+    defer { buf_free(b) }
+    buf_push_str(b, "[\"block\"")
+    let mut i: i64 = 0
+    while i < items.len() {
+        buf_push_byte(b, 44)
+        buf_push_str(b, items.index_get(i))
+        i += 1
+    }
+    buf_push_byte(b, 93)
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_emit_block_expr(ctx: EaCtx, mut st: EaBodyState, block_id: u32, ty_id: TypeId, depth: i64) -> String {
+    if block_id == HIR_NONE || ea_i64(block_id) >= st.hir.blocks.len() {
+        return "[\"void\"]"
+    }
+    let blk = st.hir.blocks.index_get(ea_i64(block_id))
+    if blk.stmt_len == 0 && blk.tail_expr != HIR_NONE {
+        return ea_emit_expr(ctx, mut st, blk.tail_expr, depth + 1)
+    }
+    let ty = ea_type_ref(ctx, st.hir, ty_id, st.dep_types, 0)
+    let bterm = ea_emit_block_term(ctx, mut st, block_id, depth + 1)
+    return "[\"with_expr\"," + ea_json_escape(ty) + ",\"none\"," + bterm + "]"
+}
+
+fn ea_scan_ast_effects(ctx: EaCtx, arena: AstArena, node_id: u32,
+                       while_spans: DomainVec[EaSpan], unsafe_spans: DomainVec[EaSpan],
+                       depth: i64) -> void {
+    if depth > 64 || node_id == AST_NONE || ea_i64(node_id) >= arena.nodes.len() { return }
+    let n = arena.node(node_id)
+    if n.kind == AST_BLOCK {
+        let s = ea_i64(n.data0)
+        let l = ea_i64(n.data1)
+        let mut i: i64 = 0
+        while i < l {
+            ea_scan_ast_effects(ctx, arena, arena.extra_at(ea_u32(s + i)), while_spans, unsafe_spans, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if n.kind == AST_STMT_WHILE {
+        while_spans.push(ea_convert_span(ctx, n.span, false))
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data1, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_STMT_FOR {
+        let h = ea_i64(n.data0)
+        ea_scan_ast_effects(ctx, arena, arena.extra_at(ea_u32(h + 1)), while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, arena.extra_at(ea_u32(h + 2)), while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, arena.extra_at(ea_u32(h + 3)), while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_STMT_LET {
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data3, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_STMT_EXPR || n.kind == AST_STMT_RETURN || n.kind == AST_STMT_DEFER {
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_STMT_ASSIGN {
+        ea_scan_ast_effects(ctx, arena, n.data1, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_UNSAFE {
+        unsafe_spans.push(ea_convert_span(ctx, n.span, false))
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_IF {
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data1, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data3, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_MATCH {
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        let s = ea_i64(n.data1)
+        let l = ea_i64(n.data2)
+        let mut i: i64 = 0
+        while i < l {
+            let arm = arena.node(arena.extra_at(ea_u32(s + i)))
+            ea_scan_ast_effects(ctx, arena, arm.data1, while_spans, unsafe_spans, depth + 1)
+            ea_scan_ast_effects(ctx, arena, arm.data2, while_spans, unsafe_spans, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if n.kind == AST_EXPR_WITH {
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_CALL {
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        let s = ea_i64(n.data1)
+        let l = ea_i64(n.data2)
+        let mut i: i64 = 0
+        while i < l {
+            let a = arena.node(arena.extra_at(ea_u32(s + i)))
+            let ae = if a.kind == AST_EXPR_ARG { a.data1 } else { arena.extra_at(ea_u32(s + i)) }
+            ea_scan_ast_effects(ctx, arena, ae, while_spans, unsafe_spans, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if n.kind == AST_EXPR_BINARY {
+        ea_scan_ast_effects(ctx, arena, n.data1, while_spans, unsafe_spans, depth + 1)
+        ea_scan_ast_effects(ctx, arena, n.data2, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_UNARY {
+        ea_scan_ast_effects(ctx, arena, n.data1, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+    if n.kind == AST_EXPR_GROUP || n.kind == AST_EXPR_TRY || n.kind == AST_EXPR_FIELD || n.kind == AST_EXPR_CAST {
+        ea_scan_ast_effects(ctx, arena, n.data0, while_spans, unsafe_spans, depth + 1)
+        return
+    }
+}
+
+fn ea_build_fn_header(ctx: EaCtx, hir: TypedHir, f: HirFunc, ef: EaFn, is_closure: bool,
+                      override_link: String) -> String {
+    let ln = if override_link != "" { override_link } else { ef.link_name }
+    let b = buf_new()
+    defer { buf_free(b) }
+    buf_push_str(b, "[\"FN\"," + ea_json_escape(ln) + "," + ea_json_escape(ef.return_type_ref))
+    let dummy_deps = DomainVec[String].new()
+    defer dummy_deps.destroy()
+    // For lifted closures, emit captured variables first in header so UI lowerer binds them cleanly.
+    if is_closure {
+        let mut ci: i64 = 0
+        while ci < hir.closures.len() {
+            let cl = hir.closures.index_get(ci)
+            if cl.lifted_fn_id == f.def_id {
+                let mut k: i64 = 0
+                while k < ea_i64(cl.capture_len) {
+                    let cap = hir.captures.index_get(ea_i64(cl.capture_start) + k)
+                    let cname = hir.pool.sym_text(cap.name_sym)
+                    let cty = ea_type_ref(ctx, hir, cap.type_id, dummy_deps, 0)
+                    buf_push_byte(b, 44)
+                    buf_push_str(b, ea_json_escape(cname + ":" + cty))
+                    k += 1
+                }
+                break
+            }
+            ci += 1
+        }
+    }
+    let mut pi: i64 = 0
+    while pi < ef.param_len {
+        let pm = ctx.params.index_get(ef.param_start + pi)
+        buf_push_byte(b, 44)
+        buf_push_str(b, ea_json_escape(pm.name + ":" + pm.type_ref))
+        pi += 1
+    }
+    buf_push_byte(b, 93)
+    return copy_string(buf_as_str(b))
+}
+
+fn ea_lower_all_bodies(ctx: EaCtx) -> void {
+    let orig_count = ctx.funcs.len()
+    let mut fi: i64 = 0
+    while fi < orig_count {
+        let mut ef = ctx.funcs.index_get(fi)
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(ef.hir_pkg_id))
+        if !he.has_hir { fi += 1; continue }
+        let hir = he.hir
+        let f = hir.funcs.index_get(ea_i64(ef.hir_fn_id))
+        let is_closure = starts_with(ef.link_name, "$closure.")
+
+        // Generic functions have `kir_body: null` but still report AST/HIR effect spans.
+        if ef.is_generic {
+            let ws = DomainVec[EaSpan].new()
+            let us = DomainVec[EaSpan].new()
+            defer ws.destroy()
+            defer us.destroy()
+            let sp_key = "SP:" + i64_text(builtin.to[i64](f.span.file_id)) + ":" + i64_text(ea_i64(f.span.tok_start))
+            let alt_key = if ef.has_owner_type { "M:" + ef.qualified_name } else { "FN:" + ef.qualified_name }
+            let mut ast_ref_opt = ctx.fn_ast_body.get(sp_key)
+            if ast_ref_opt.is_none() { ast_ref_opt = ctx.fn_ast_body.get(alt_key) }
+            if let Some(aref) = ast_ref_opt {
+                let arena = ea_get_arena(ctx, aref.file_id)
+                ea_scan_ast_effects(ctx, arena, aref.node_id, ws, us, 0)
+            }
+            if ws.len() > 0 {
+                ef.has_while = true
+                ef.while_spans_start = ctx.effect_spans.len()
+                let mut wi: i64 = 0
+                while wi < ws.len() { ctx.effect_spans.push(ws.index_get(wi)); wi += 1 }
+                ef.while_spans_len = ws.len()
+            }
+            if us.len() > 0 {
+                ef.has_unsafe = true
+                ef.unsafe_spans_start = ctx.effect_spans.len()
+                let mut ui: i64 = 0
+                while ui < us.len() { ctx.effect_spans.push(us.index_get(ui)); ui += 1 }
+                ef.unsafe_spans_len = us.len()
+            }
+            let mut fm = ctx.funcs
+            fm.index_set(fi, ef)
+            fi += 1
+            continue
+        }
+
+        let mut closure_body_eid: u32 = HIR_NONE
+        if is_closure {
+            let mut ci: i64 = 0
+            while ci < hir.closures.len() {
+                let cl = hir.closures.index_get(ci)
+                if cl.lifted_fn_id == f.def_id {
+                    let mut ei: i64 = 0
+                    while ei < hir.exprs.len() {
+                        let ex = hir.exprs.index_get(ei)
+                        if ex.kind == HIR_EXPR_CLOSURE && ex.data0 == cl.closure_id {
+                            closure_body_eid = ex.data1
+                            break
+                        }
+                        ei += 1
+                    }
+                    break
+                }
+                ci += 1
+            }
+        }
+        let has_hir_body = f.body_id != HIR_NONE && ea_i64(f.body_id) < hir.bodies.len()
+        if f.is_extern || (!has_hir_body && closure_body_eid == HIR_NONE) {
+            fi += 1
+            continue
+        }
+
+        let mut env_lid: u32 = HIR_NONE
+        if is_closure && f.param_len > 0 {
+            let p0 = hir.params.index_get(ea_i64(f.param_start))
+            if hir.pool.sym_text(p0.name_sym) == "$env" {
+                env_lid = p0.local_id
+            }
+        }
+        let mut st = EaBodyState.new(hir, ef.hir_pkg_id, is_closure, env_lid)
+        defer st.destroy()
+
+        let stmt_jsons = DomainVec[String].new()
+        defer stmt_jsons.destroy()
+        if has_hir_body {
+            let body = hir.bodies.index_get(ea_i64(f.body_id))
+            if body.root_block != HIR_NONE && ea_i64(body.root_block) < hir.blocks.len() {
+                let root = hir.blocks.index_get(ea_i64(body.root_block))
+                let mut si: i64 = 0
+                while si < ea_i64(root.stmt_len) {
+                    let sid = hir.extra_u32.index_get(ea_i64(root.stmt_start) + si)
+                    ea_emit_stmt(ctx, mut st, sid, stmt_jsons, 0)
+                    si += 1
+                }
+                if root.tail_expr != HIR_NONE {
+                    let tj = ea_emit_expr(ctx, mut st, root.tail_expr, 0)
+                    stmt_jsons.push("[\"RET\"," + tj + "]")
+                }
+            }
+        } else if closure_body_eid != HIR_NONE && ea_i64(closure_body_eid) < hir.exprs.len() {
+            let be = hir.exprs.index_get(ea_i64(closure_body_eid))
+            if be.kind == HIR_EXPR_BLOCK && be.data0 != HIR_NONE && ea_i64(be.data0) < hir.blocks.len() {
+                let root = hir.blocks.index_get(ea_i64(be.data0))
+                let mut si: i64 = 0
+                while si < ea_i64(root.stmt_len) {
+                    let sid = hir.extra_u32.index_get(ea_i64(root.stmt_start) + si)
+                    ea_emit_stmt(ctx, mut st, sid, stmt_jsons, 0)
+                    si += 1
+                }
+                if root.tail_expr != HIR_NONE {
+                    let tj = ea_emit_expr(ctx, mut st, root.tail_expr, 0)
+                    if f.ret_type == HIR_TID_VOID { stmt_jsons.push("[\"EXPR\"," + tj + "]") }
+                    else { stmt_jsons.push("[\"RET\"," + tj + "]") }
+                }
+            } else {
+                let tj = ea_emit_expr(ctx, mut st, closure_body_eid, 0)
+                if f.ret_type == HIR_TID_VOID { stmt_jsons.push("[\"EXPR\"," + tj + "]") }
+                else { stmt_jsons.push("[\"RET\"," + tj + "]") }
+            }
+        }
+
+        let hdr = ea_build_fn_header(ctx, hir, f, ef, is_closure, "")
+        let kb = buf_new()
+        defer { buf_free(kb) }
+        buf_push_byte(kb, 91)
+        buf_push_str(kb, hdr)
+        let mut sj: i64 = 0
+        while sj < stmt_jsons.len() {
+            buf_push_byte(kb, 44)
+            buf_push_str(kb, stmt_jsons.index_get(sj))
+            sj += 1
+        }
+        buf_push_byte(kb, 93)
+        ef.has_kir_body = true
+        ef.kir_body_json = copy_string(buf_as_str(kb))
+
+        // Commit calls
+        ef.calls_start = ctx.calls.len()
+        let mut ci: i64 = 0
+        while ci < st.calls.len() { ctx.calls.push(st.calls.index_get(ci)); ci += 1 }
+        ef.calls_len = st.calls.len()
+
+        // Commit effect spans
+        if st.while_spans.len() > 0 {
+            ef.has_while = true
+            ef.while_spans_start = ctx.effect_spans.len()
+            let mut wi: i64 = 0
+            while wi < st.while_spans.len() { ctx.effect_spans.push(st.while_spans.index_get(wi)); wi += 1 }
+            ef.while_spans_len = st.while_spans.len()
+        }
+        if st.unsafe_spans.len() > 0 {
+            ef.has_unsafe = true
+            ef.unsafe_spans_start = ctx.effect_spans.len()
+            let mut ui: i64 = 0
+            while ui < st.unsafe_spans.len() { ctx.effect_spans.push(st.unsafe_spans.index_get(ui)); ui += 1 }
+            ef.unsafe_spans_len = st.unsafe_spans.len()
+        }
+        if st.extern_spans.len() > 0 {
+            ef.has_extern_c = true
+            ef.extern_spans_start = ctx.effect_spans.len()
+            let mut ei: i64 = 0
+            while ei < st.extern_spans.len() { ctx.effect_spans.push(st.extern_spans.index_get(ei)); ei += 1 }
+            ef.extern_spans_len = st.extern_spans.len()
+        }
+        if st.direct_may_suspend.index_get(0) && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 && (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) == 0 {
+            ef.may_suspend = true
+        }
+
+        // Commit body type & link dependencies
+        let prev_tdep_s = ef.dep_types_start
+        let prev_tdep_l = ef.dep_types_len
+        if st.dep_types.len() > 0 {
+            let ns = ctx.type_dep_pool.len()
+            let mut di: i64 = 0
+            while di < prev_tdep_l { ctx.type_dep_pool.push(ctx.type_dep_pool.index_get(prev_tdep_s + di)); di += 1 }
+            di = 0
+            while di < st.dep_types.len() { ctx.type_dep_pool.push(st.dep_types.index_get(di)); di += 1 }
+            ef.dep_types_start = ns
+            ef.dep_types_len = ctx.type_dep_pool.len() - ns
+        }
+        ef.dep_links_start = ctx.link_dep_pool.len()
+        let mut li: i64 = 0
+        while li < st.dep_links.len() { ctx.link_dep_pool.push(st.dep_links.index_get(li)); li += 1 }
+        ef.dep_links_len = st.dep_links.len()
+
+        let mut fm = ctx.funcs
+        fm.index_set(fi, ef)
+        fi += 1
+    }
+
+    // Materialize companion `.$mut` synthetic symbols referenced by mutable-arg calls.
+    let mut_keys = ctx.mut_wrapper_needed.keys()
+    defer mut_keys.destroy()
+    let mut mi: i64 = 0
+    while mi < mut_keys.len() {
+        let mlink = mut_keys.index_get(mi)
+        if !ctx.fn_by_link.contains(mlink) {
+            let base_idx = ctx.mut_wrapper_needed.index_get(mlink)
+            let base = ctx.funcs.index_get(base_idx)
+            let he = ctx.db.pkg_hirs.index_get(ea_i64(base.hir_pkg_id))
+            let hir = he.hir
+            let f = hir.funcs.index_get(ea_i64(base.hir_fn_id))
+            let mut w = base
+            w.link_name = mlink
+            w.synthetic = true
+            w.in_functions = false
+            w.in_symbols = true
+            if base.has_kir_body {
+                let new_hdr = ea_build_fn_header(ctx, hir, f, base, false, mlink)
+                let old_hdr = ea_build_fn_header(ctx, hir, f, base, false, "")
+                let old_prefix = "[" + old_hdr
+                if starts_with(base.kir_body_json, old_prefix) {
+                    w.kir_body_json = "[" + new_hdr + byte_slice(base.kir_body_json, byte_len(old_prefix), byte_len(base.kir_body_json))
+                } else {
+                    w.kir_body_json = "[" + new_hdr + "]"
+                }
+            }
+            let new_idx = ctx.funcs.len()
+            ctx.funcs.push(w)
+            let _ = ctx.fn_by_link.insert(mlink, new_idx)
+        }
+        mi += 1
+    }
+
+    // Fixed-point propagation of `may_suspend` across the call graph.
+    let mut changed = true
+    let mut iter: i64 = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        let mut i: i64 = 0
+        while i < ctx.funcs.len() {
+            let mut ef = ctx.funcs.index_get(i)
+            let mut ci: i64 = 0
+            while ci < ef.calls_len {
+                let cidx = ef.calls_start + ci
+                let mut c = ctx.calls.index_get(cidx)
+                if c.target_fn_idx >= 0 && c.target_fn_idx < ctx.funcs.len() {
+                    let tf = ctx.funcs.index_get(c.target_fn_idx)
+                    if tf.may_suspend && !c.may_suspend {
+                        c.may_suspend = true
+                        let mut cm = ctx.calls
+                        cm.index_set(cidx, c)
+                        changed = true
+                    }
+                }
+                if c.may_suspend && !ef.may_suspend {
+                    let he = ctx.db.pkg_hirs.index_get(ea_i64(ef.hir_pkg_id))
+                    let mut explicit_no_susp = false
+                    if he.has_hir && ea_i64(ef.hir_fn_id) < he.hir.funcs.len() {
+                        let hf = he.hir.funcs.index_get(ea_i64(ef.hir_fn_id))
+                        explicit_no_susp = (hf.effect_flags & HIR_EFF_NO_SUSPEND) != 0 ||
+                            (hf.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0
+                    }
+                    if !explicit_no_susp {
+                        ef.may_suspend = true
+                        let mut fm = ctx.funcs
+                        fm.index_set(i, ef)
+                        changed = true
+                    }
+                }
+                ci += 1
+            }
+            i += 1
+        }
+    }
+}
+
+// ── `--analysis-filter` & Transitive Retention ────────────────────────────────
+
+fn ea_pkg_matches_filter(pkg: String, filter: String) -> bool {
+    return pkg == filter || starts_with(pkg, filter + ".")
+}
+
+fn ea_anns_match_filter(ctx: EaCtx, ann_s: i64, ann_l: i64, filter: String) -> bool {
+    let bare = !contains(filter, ".")
+    let mut i: i64 = 0
+    while i < ann_l {
+        let a = ctx.anns.index_get(ann_s + i)
+        if a.qualified_name == filter { return true }
+        if bare && a.name == filter { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ea_compute_retention(ctx: EaCtx, filter: String,
+                        keep_struct: DomainVec[bool],
+                        keep_enum: DomainVec[bool],
+                        keep_fn: DomainVec[bool],
+                        keep_sym: DomainVec[bool],
+                        keep_pkg: DomainMap[String, bool],
+                        keep_src: DomainVec[bool]) -> void {
+    let mut i: i64 = 0
+    while i < ctx.structs.len() { keep_struct.push(false); i += 1 }
+    i = 0
+    while i < ctx.enums.len() { keep_enum.push(false); i += 1 }
+    i = 0
+    while i < ctx.funcs.len() { keep_fn.push(false); keep_sym.push(false); i += 1 }
+    i = 0
+    while i < ctx.sources.len() { keep_src.push(false); i += 1 }
+
+    let mut ks = keep_struct
+    let mut ke = keep_enum
+    let mut kf = keep_fn
+    let mut ksym = keep_sym
+    let mut ksrc = keep_src
+
+    if filter == "" {
+        i = 0
+        while i < ctx.structs.len() { ks.index_set(i, true); i += 1 }
+        i = 0
+        while i < ctx.enums.len() { ke.index_set(i, true); i += 1 }
+        i = 0
+        while i < ctx.funcs.len() {
+            let ef = ctx.funcs.index_get(i)
+            kf.index_set(i, ef.in_functions)
+            ksym.index_set(i, ef.in_symbols)
+            i += 1
+        }
+        i = 0
+        while i < ctx.user_pkg_ids.len() {
+            let pname = ctx.db.pkgs.index_get(ea_i64(ctx.user_pkg_ids.index_get(i))).pkg_name
+            let _ = keep_pkg.insert(pname, true)
+            i += 1
+        }
+        i = 0
+        while i < ctx.sources.len() { ksrc.index_set(i, true); i += 1 }
+        return
+    }
+
+    // Seed matches from filter.
+    i = 0
+    while i < ctx.structs.len() {
+        let s = ctx.structs.index_get(i)
+        if ea_pkg_matches_filter(s.pkg_name, filter) || ea_anns_match_filter(ctx, s.ann_start, s.ann_len, filter) {
+            ks.index_set(i, true)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.enums.len() {
+        let e = ctx.enums.index_get(i)
+        if ea_pkg_matches_filter(e.pkg_name, filter) || ea_anns_match_filter(ctx, e.ann_start, e.ann_len, filter) {
+            ke.index_set(i, true)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.funcs.len() {
+        let f = ctx.funcs.index_get(i)
+        if f.in_functions && (ea_pkg_matches_filter(f.pkg_name, filter) || ea_anns_match_filter(ctx, f.ann_start, f.ann_len, filter)) {
+            kf.index_set(i, true)
+            ksym.index_set(i, true)
+        }
+        i += 1
+    }
+
+    // Fixed-point transitive closure over types and called/referenced symbols.
+    let mut changed = true
+    while changed {
+        changed = false
+        i = 0
+        while i < ctx.structs.len() {
+            if ks.index_get(i) {
+                let s = ctx.structs.index_get(i)
+                let mut di: i64 = 0
+                while di < s.dep_types_len {
+                    let dq = ctx.type_dep_pool.index_get(s.dep_types_start + di)
+                    if let Some(si) = ctx.struct_by_qname.get(dq) {
+                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
+                    }
+                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
+                    }
+                    di += 1
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < ctx.enums.len() {
+            if ke.index_get(i) {
+                let e = ctx.enums.index_get(i)
+                let mut di: i64 = 0
+                while di < e.dep_types_len {
+                    let dq = ctx.type_dep_pool.index_get(e.dep_types_start + di)
+                    if let Some(si) = ctx.struct_by_qname.get(dq) {
+                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
+                    }
+                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
+                    }
+                    di += 1
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < ctx.funcs.len() {
+            if kf.index_get(i) || ksym.index_get(i) {
+                let f = ctx.funcs.index_get(i)
+                let mut di: i64 = 0
+                while di < f.dep_types_len {
+                    let dq = ctx.type_dep_pool.index_get(f.dep_types_start + di)
+                    if let Some(si) = ctx.struct_by_qname.get(dq) {
+                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
+                    }
+                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
+                    }
+                    di += 1
+                }
+                let mut li: i64 = 0
+                while li < f.dep_links_len {
+                    let dl = ctx.link_dep_pool.index_get(f.dep_links_start + li)
+                    if let Some(ti) = ctx.fn_by_link.get(dl) {
+                        if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
+                    }
+                    li += 1
+                }
+                let mut ci: i64 = 0
+                while ci < f.calls_len {
+                    let c = ctx.calls.index_get(f.calls_start + ci)
+                    if c.target_fn_idx >= 0 && !ksym.index_get(c.target_fn_idx) {
+                        ksym.index_set(c.target_fn_idx, true)
+                        changed = true
+                    }
+                    if c.link_name != "" {
+                        if let Some(ti) = ctx.fn_by_link.get(c.link_name) {
+                            if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    // Mark owning packages and sources of all retained items.
+    i = 0
+    while i < ctx.structs.len() {
+        if ks.index_get(i) {
+            let s = ctx.structs.index_get(i)
+            let _ = keep_pkg.insert(s.pkg_name, true)
+            if s.span.valid && s.span.source_id >= 0 && s.span.source_id < ksrc.len() {
+                ksrc.index_set(s.span.source_id, true)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.enums.len() {
+        if ke.index_get(i) {
+            let e = ctx.enums.index_get(i)
+            let _ = keep_pkg.insert(e.pkg_name, true)
+            if e.span.valid && e.span.source_id >= 0 && e.span.source_id < ksrc.len() {
+                ksrc.index_set(e.span.source_id, true)
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.funcs.len() {
+        if kf.index_get(i) || ksym.index_get(i) {
+            let f = ctx.funcs.index_get(i)
+            let _ = keep_pkg.insert(f.pkg_name, true)
+            if f.span.valid && f.span.source_id >= 0 && f.span.source_id < ksrc.len() {
+                ksrc.index_set(f.span.source_id, true)
+            }
+        }
+        i += 1
+    }
+    // Also keep all sources belonging to any retained package.
+    i = 0
+    while i < ctx.sources.len() {
+        let src = ctx.sources.index_get(i)
+        if keep_pkg.contains(src.pkg_name) { ksrc.index_set(i, true) }
+        i += 1
+    }
+}
+
+// ── JSON Serialization ────────────────────────────────────────────────────────
+
+fn ea_write_anns_json(ctx: EaCtx, out: i64, ann_s: i64, ann_l: i64) -> void {
+    buf_push_byte(out, 91)
+    let mut i: i64 = 0
+    while i < ann_l {
+        if i > 0 { buf_push_byte(out, 44) }
+        let a = ctx.anns.index_get(ann_s + i)
+        buf_push_str(out, "{\"name\":" + ea_json_escape(a.name) +
+            ",\"qualified_name\":" + ea_json_escape(a.qualified_name) +
+            ",\"span\":" + ea_span_json(a.span) + ",\"arguments\":[")
+        let mut j: i64 = 0
+        while j < a.args_len {
+            if j > 0 { buf_push_byte(out, 44) }
+            let arg = ctx.ann_args.index_get(a.args_start + j)
+            buf_push_str(out, "{\"name\":" + ea_json_opt_str(arg.name, arg.has_name) +
+                ",\"source\":" + ea_json_escape(arg.source) + "}")
+            j += 1
+        }
+        buf_push_str(out, "]}")
+        i += 1
+    }
+    buf_push_byte(out, 93)
+}
+
+fn ea_write_spans_json(ctx: EaCtx, out: i64, s_start: i64, s_len: i64) -> void {
+    buf_push_byte(out, 91)
+    let mut i: i64 = 0
+    while i < s_len {
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, ea_span_json(ctx.effect_spans.index_get(s_start + i)))
+        i += 1
+    }
+    buf_push_byte(out, 93)
+}
+
+fn ea_write_fn_entry_json(ctx: EaCtx, out: i64, f: EaFn) -> void {
+    buf_push_str(out, "{\"name\":" + ea_json_escape(f.name) +
+        ",\"qualified_name\":" + ea_json_escape(f.qualified_name) +
+        ",\"link_name\":" + ea_json_escape(f.link_name) +
+        ",\"package\":" + ea_json_escape(f.pkg_name) +
+        ",\"pub\":" + (if f.is_pub { "true" } else { "false" }) +
+        ",\"is_method\":" + (if f.is_method { "true" } else { "false" }) +
+        ",\"owner_type\":" + ea_json_opt_str(f.owner_type, f.has_owner_type) +
+        ",\"is_generic\":" + (if f.is_generic { "true" } else { "false" }) +
+        ",\"is_extern\":" + (if f.is_extern { "true" } else { "false" }) +
+        ",\"synthetic\":" + (if f.synthetic { "true" } else { "false" }) +
+        ",\"return_type\":" + ea_json_escape(f.return_type) +
+        ",\"return_type_ref\":" + ea_json_escape(f.return_type_ref) +
+        ",\"span\":" + ea_span_json(f.span) +
+        ",\"annotations\":")
+    ea_write_anns_json(ctx, out, f.ann_start, f.ann_len)
+    buf_push_str(out, ",\"params\":[")
+    let mut pi: i64 = 0
+    while pi < f.param_len {
+        if pi > 0 { buf_push_byte(out, 44) }
+        let p = ctx.params.index_get(f.param_start + pi)
+        buf_push_str(out, "{\"name\":" + ea_json_escape(p.name) +
+            ",\"type\":" + ea_json_escape(p.type_display) +
+            ",\"type_ref\":" + ea_json_escape(p.type_ref) +
+            ",\"mut\":" + (if p.is_mut { "true" } else { "false" }) +
+            ",\"move\":" + (if p.is_move { "true" } else { "false" }) + "}")
+        pi += 1
+    }
+    buf_push_str(out, "],\"effects\":{\"is_pure\":" + (if f.is_pure { "true" } else { "false" }) +
+        ",\"may_suspend\":" + (if f.may_suspend { "true" } else { "false" }) +
+        ",\"has_while\":" + (if f.has_while { "true" } else { "false" }) +
+        ",\"has_unsafe\":" + (if f.has_unsafe { "true" } else { "false" }) +
+        ",\"has_extern_c\":" + (if f.has_extern_c { "true" } else { "false" }) +
+        ",\"while_spans\":")
+    ea_write_spans_json(ctx, out, f.while_spans_start, f.while_spans_len)
+    buf_push_str(out, ",\"unsafe_spans\":")
+    ea_write_spans_json(ctx, out, f.unsafe_spans_start, f.unsafe_spans_len)
+    buf_push_str(out, ",\"extern_spans\":")
+    ea_write_spans_json(ctx, out, f.extern_spans_start, f.extern_spans_len)
+    buf_push_str(out, "},\"calls\":[")
+    let mut ci: i64 = 0
+    while ci < f.calls_len {
+        if ci > 0 { buf_push_byte(out, 44) }
+        let c = ctx.calls.index_get(f.calls_start + ci)
+        buf_push_str(out, "{\"callee\":" + ea_json_opt_str(c.callee, c.has_callee) +
+            ",\"link_name\":" + ea_json_opt_str(c.link_name, c.has_callee) +
+            ",\"resolved_pkg\":" + ea_json_opt_str(c.resolved_pkg, c.has_callee) +
+            ",\"dispatch\":" + ea_json_escape(c.dispatch) +
+            ",\"may_suspend\":" + (if c.may_suspend { "true" } else { "false" }) +
+            ",\"span\":" + ea_span_json(c.span) +
+            ",\"term\":" + c.term_json + "}")
+        ci += 1
+    }
+    buf_push_str(out, "],\"kir_body\":" + (if f.has_kir_body { f.kir_body_json } else { "null" }) + "}")
+}
+
+fn ea_ensure_parent_dir(path: String) -> bool {
+    let dir = host_path_dirname(path)
+    if dir == "" || dir == path { return true }
+    if scan_dir_exists(dir) { return true }
+    if !ea_ensure_parent_dir(dir) { return false }
+    let fs = BuildCacheFs.open(host_path_dirname(dir)) catch { return false }
+    defer fs.destroy()
+    fs.mkdir_all(host_path_basename(dir)) catch { return false }
+    return true
+}
+
+fn ea_write_json_file(path: String, text: String) -> Result[void, String] {
+    if !ea_ensure_parent_dir(path) {
+        return Err("cannot create parent directory for --emit-analysis: " + path)
+    }
+    let bytes = DomainBytes.from_str(text) catch {
+        return Err("oom allocating analysis json bytes")
+    }
+    defer bytes.drop()
+    let f = unsafe { fopen(path, "wb") }
+    if f == 0 { return Err("cannot write --emit-analysis output: " + path) }
+    let n = bytes.len()
+    let mut ok = true
+    if n > 0 {
+        let written = unsafe { fwrite(builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())), 1, n, f) }
+        if written != n { ok = false }
+    }
+    if unsafe { fclose(f) } != 0 { ok = false }
+    if !ok { return Err("cannot write --emit-analysis output: " + path) }
+    return Ok(void)
+}
+
+// ── Public Entrypoint ─────────────────────────────────────────────────────────
+
+pub fn kova_emit_analysis_json(
+    db: QueryDb,
+    entry_file: String,
+    project_root: String,
+    user_pkg_ids: DomainVec[u32],
+    target_triple: String,
+    pointer_bytes: i64,
+    out_path: String,
+    filter: String,
+) -> Result[void, String] {
+    let ctx = EaCtx.create(db, entry_file, project_root, target_triple, pointer_bytes, user_pkg_ids)
+    defer ctx.destroy()
+
+    ea_collect_sources(ctx)
+    ea_collect_ast_metadata(ctx)
+    ea_collect_types(ctx)
+    ea_collect_functions(ctx)
+    ea_lower_all_bodies(ctx)
+
+    let keep_struct = DomainVec[bool].new()
+    let keep_enum = DomainVec[bool].new()
+    let keep_fn = DomainVec[bool].new()
+    let keep_sym = DomainVec[bool].new()
+    let keep_pkg = DomainMap[String, bool].new()
+    let keep_src = DomainVec[bool].new()
+    defer keep_struct.destroy()
+    defer keep_enum.destroy()
+    defer keep_fn.destroy()
+    defer keep_sym.destroy()
+    defer keep_pkg.destroy()
+    defer keep_src.destroy()
+
+    ea_compute_retention(ctx, filter, keep_struct, keep_enum, keep_fn, keep_sym, keep_pkg, keep_src)
+
+    let out = buf_new()
+    defer { buf_free(out) }
+
+    buf_push_str(out, "{\"schema\":\"" + ANALYSIS_SCHEMA_V1 + "\",\"compiler_version\":" +
+        ea_json_escape(stage1_version_shared()) +
+        ",\"pointer_bytes\":" + i64_text(pointer_bytes) +
+        ",\"target_triple\":" + ea_json_escape(target_triple) + ",\"sources\":[")
+
+    let mut first = true
+    let mut i: i64 = 0
+    while i < ctx.sources.len() {
+        if keep_src.index_get(i) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            let s = ctx.sources.index_get(i)
+            buf_push_str(out, "{\"id\":" + i64_text(s.id) +
+                ",\"path\":" + ea_json_escape(s.path) +
+                ",\"package\":" + ea_json_escape(s.pkg_name) +
+                ",\"content_sha256\":" + ea_json_escape(s.content_sha256))
+            if s.from_bundled { buf_push_str(out, ",\"from_bundled\":true") }
+            if s.from_dependency { buf_push_str(out, ",\"from_dependency\":true") }
+            buf_push_byte(out, 125)
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "],\"packages\":[")
+    first = true
+    i = 0
+    while i < ctx.user_pkg_ids.len() {
+        let pid = ctx.user_pkg_ids.index_get(i)
+        let pname = db.pkgs.index_get(ea_i64(pid)).pkg_name
+        if keep_pkg.contains(pname) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            let ex = db.pkg_exports.index_get(ea_i64(pid))
+            let digest = if ex.has_exports { ex.exports.exports_digest } else {
+                let he = db.pkg_hirs.index_get(ea_i64(pid))
+                if he.has_hir { he.hir.module.exports_digest } else { 0 }
+            }
+            buf_push_str(out, "{\"name\":" + ea_json_escape(pname) +
+                ",\"bmeta_contract_hash\":" + ea_json_escape(query_u64_hex(digest)) + "}")
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "],\"structs\":[")
+    first = true
+    i = 0
+    while i < ctx.structs.len() {
+        if keep_struct.index_get(i) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            let s = ctx.structs.index_get(i)
+            buf_push_str(out, "{\"name\":" + ea_json_escape(s.name) +
+                ",\"qualified_name\":" + ea_json_escape(s.qualified_name) +
+                ",\"link_name\":" + ea_json_escape(s.link_name) +
+                ",\"type_ref\":" + ea_json_escape(s.type_ref) +
+                ",\"package\":" + ea_json_escape(s.pkg_name) +
+                ",\"pub\":" + (if s.is_pub { "true" } else { "false" }) +
+                ",\"is_generic\":" + (if s.is_generic { "true" } else { "false" }) +
+                ",\"repr\":" + ea_json_escape(s.repr_str) +
+                ",\"align\":" + (if s.has_explicit_align { i64_text(s.explicit_align) } else { "null" }) +
+                ",\"size_bytes\":" + i64_text(s.size_bytes) +
+                ",\"align_bytes\":" + i64_text(s.align_bytes) +
+                ",\"layout_fingerprint\":" + ea_json_escape(s.layout_fingerprint) +
+                ",\"span\":" + ea_span_json(s.span) +
+                ",\"annotations\":")
+            ea_write_anns_json(ctx, out, s.ann_start, s.ann_len)
+            buf_push_str(out, ",\"fields\":[")
+            let mut fi: i64 = 0
+            while fi < s.field_len {
+                if fi > 0 { buf_push_byte(out, 44) }
+                let fld = ctx.struct_fields.index_get(s.field_start + fi)
+                buf_push_str(out, "{\"name\":" + ea_json_escape(fld.name) +
+                    ",\"type\":" + ea_json_escape(fld.type_display) +
+                    ",\"type_ref\":" + ea_json_escape(fld.type_ref) +
+                    ",\"pub\":" + (if fld.is_pub { "true" } else { "false" }) +
+                    ",\"offset_bytes\":" + i64_text(fld.offset_bytes) +
+                    ",\"size_bytes\":" + i64_text(fld.size_bytes) +
+                    ",\"align_bytes\":" + i64_text(fld.align_bytes) +
+                    ",\"has_default\":" + (if fld.has_default { "true" } else { "false" }) +
+                    ",\"default_value\":" + fld.default_value_json +
+                    ",\"default_bytes_hex\":" + ea_json_opt_str(fld.default_bytes_hex, fld.has_default_bytes) +
+                    ",\"default_encoding\":" + (if fld.has_default_bytes { ea_json_escape(fld.default_encoding) } else { "null" }) +
+                    ",\"default_eval_error\":" + ea_json_opt_str(fld.default_eval_error, fld.has_default_error) +
+                    ",\"span\":" + ea_span_json(fld.span) +
+                    ",\"annotations\":")
+                ea_write_anns_json(ctx, out, fld.ann_start, fld.ann_len)
+                buf_push_byte(out, 125)
+                fi += 1
+            }
+            buf_push_str(out, "]}")
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "],\"enums\":[")
+    first = true
+    i = 0
+    while i < ctx.enums.len() {
+        if keep_enum.index_get(i) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            let e = ctx.enums.index_get(i)
+            buf_push_str(out, "{\"name\":" + ea_json_escape(e.name) +
+                ",\"qualified_name\":" + ea_json_escape(e.qualified_name) +
+                ",\"link_name\":" + ea_json_escape(e.link_name) +
+                ",\"type_ref\":" + ea_json_escape(e.type_ref) +
+                ",\"package\":" + ea_json_escape(e.pkg_name) +
+                ",\"pub\":" + (if e.is_pub { "true" } else { "false" }) +
+                ",\"is_generic\":" + (if e.is_generic { "true" } else { "false" }) +
+                ",\"repr\":" + ea_json_escape(e.repr_str) +
+                ",\"align\":" + (if e.has_explicit_align { i64_text(e.explicit_align) } else { "null" }) +
+                ",\"size_bytes\":" + i64_text(e.size_bytes) +
+                ",\"align_bytes\":" + i64_text(e.align_bytes) +
+                ",\"layout_fingerprint\":" + ea_json_escape(e.layout_fingerprint) +
+                ",\"span\":" + ea_span_json(e.span) +
+                ",\"annotations\":")
+            ea_write_anns_json(ctx, out, e.ann_start, e.ann_len)
+            buf_push_str(out, ",\"variants\":[")
+            let mut vi: i64 = 0
+            while vi < e.variant_len {
+                if vi > 0 { buf_push_byte(out, 44) }
+                let v = ctx.enum_variants.index_get(e.variant_start + vi)
+                buf_push_str(out, "{\"name\":" + ea_json_escape(v.name) +
+                    ",\"tag\":" + i64_text(v.tag) +
+                    ",\"span\":" + ea_span_json(v.span) +
+                    ",\"payload_types\":[")
+                let mut pi: i64 = 0
+                while pi < v.payload_len {
+                    if pi > 0 { buf_push_byte(out, 44) }
+                    buf_push_str(out, ea_json_escape(ctx.variant_payloads.index_get(v.payload_start + pi)))
+                    pi += 1
+                }
+                buf_push_str(out, "]}")
+                vi += 1
+            }
+            buf_push_str(out, "]}")
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "],\"functions\":[")
+    first = true
+    i = 0
+    while i < ctx.funcs.len() {
+        if keep_fn.index_get(i) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            ea_write_fn_entry_json(ctx, out, ctx.funcs.index_get(i))
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "],\"symbols\":[")
+    first = true
+    i = 0
+    while i < ctx.funcs.len() {
+        if keep_sym.index_get(i) {
+            if !first { buf_push_byte(out, 44) }
+            first = false
+            ea_write_fn_entry_json(ctx, out, ctx.funcs.index_get(i))
+        }
+        i += 1
+    }
+
+    buf_push_str(out, "]}\n")
+    return ea_write_json_file(out_path, buf_as_str(out))
+}

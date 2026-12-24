@@ -704,7 +704,8 @@ fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                 st = next
                 let actual = hir.exprs.index_get(hir_i64(value)).type_id
                 if !hir.pool.types_compatible(ty, actual) {
-                    hir.diags.error("E0202", arena.node(arg).span, "enum payload type mismatch")
+                    let ecode = if hir.pool.is_callable_effect_mismatch(ty, actual) { "E0729" } else { "E0202" }
+                    hir.diags.error(ecode, arena.node(arg).span, "enum payload type mismatch")
                 }
                 args.push(value)
             }
@@ -825,6 +826,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             let (arg, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
             let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, pay_exp)
+            if pay_exp != HIR_NONE {
+                let actual = hir.exprs.index_get(hir_i64(value)).type_id
+                if hir.pool.is_callable_effect_mismatch(pay_exp, actual) {
+                    hir.diags.error("E0729", arena.node(arg).span, "enum payload callable effect mismatch")
+                }
+            }
             payload = value
             st = next
         } else if a_len > 1 {
@@ -980,6 +987,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     }
                     let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
                     let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, pay_exp)
+                    if pay_exp != HIR_NONE {
+                        let actual = hir.exprs.index_get(hir_i64(e0)).type_id
+                        if hir.pool.is_callable_effect_mismatch(pay_exp, actual) {
+                            hir.diags.error("E0729", arena.node(a0).span, "enum payload callable effect mismatch")
+                        }
+                    }
                     pay_e = e0
                     cur_st = st1
                 }
@@ -1169,6 +1182,55 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
 
         if method_fid != HIR_NONE {
             return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
+        }
+        // Compiler-known MutIsland[Root] activation & frozen-import methods
+        if base_rrow.kind == HIR_TY_STRUCT && str_eq(hir.pool.sym_text(base_rrow.name_sym), "MutIsland") {
+            if str_eq(mname, "with_mut") && a_len == 1 {
+                let root_ty = if base_rrow.extra_len > 0 { hir.pool.extra_at(base_rrow.extra_start) } else { HIR_TID_UNKNOWN }
+                let cb_ps = DomainVec[u32].with_capacity(1)
+                cb_ps.push(hir.pool.intern_ref(root_ty, HIR_REF_MUT))
+                let cb_ret_exp = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+                let cb_exp = hir.pool.intern_fn_type(HIR_FN_KIND_FN, cb_ps, cb_ret_exp)
+                cb_ps.destroy()
+                let (arg0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                cur_st.island_activation_depth += 1
+                let (cb_e, mut st_wm) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg0_ast, cb_exp)
+                st_wm.island_activation_depth -= 1
+                let cb_ty = hir.exprs.index_get(hir_i64(cb_e)).type_id
+                let wm_ret = if hir.pool.is_callable(cb_ty) { hir.pool.type_row(cb_ty).first } else { HIR_TID_VOID }
+                let wm_args = DomainVec[u32].with_capacity(2)
+                defer wm_args.destroy()
+                wm_args.push(recv_e)
+                wm_args.push(cb_e)
+                let wm_as = hir.push_extra_vec(wm_args)
+                let wm_sym = hir.pool.intern_sym("$prim.island_with_mut")
+                let wm_eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, wm_ret, node.span, HIR_NONE, wm_as, 2, wm_sym)
+                return (wm_eid, st_wm)
+            }
+            if str_eq(mname, "import") && a_len == 1 {
+                let (arg0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                let (src_e, st_im) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg0_ast, HIR_NONE)
+                let mut src_ty = hir.exprs.index_get(hir_i64(src_e)).type_id
+                let mut srow = hir.pool.type_row(src_ty)
+                while srow.kind == HIR_TY_PTR || srow.kind == HIR_TY_PTR_MUT || srow.kind == HIR_TY_REF {
+                    src_ty = srow.first
+                    srow = hir.pool.type_row(src_ty)
+                }
+                let inner_ty = if srow.kind == HIR_TY_STRUCT && srow.extra_len > 0 {
+                    hir.pool.extra_at(srow.extra_start)
+                } else {
+                    HIR_TID_UNKNOWN
+                }
+                let frozen_ref_ty = hir.pool.intern_ref(inner_ty, HIR_REF_FROZEN)
+                let im_args = DomainVec[u32].with_capacity(2)
+                defer im_args.destroy()
+                im_args.push(recv_e)
+                im_args.push(src_e)
+                let im_as = hir.push_extra_vec(im_args)
+                let im_sym = hir.pool.intern_sym("$prim.island_import")
+                let im_eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, frozen_ref_ty, node.span, HIR_NONE, im_as, 2, im_sym)
+                return (im_eid, st_im)
+            }
         }
         let args_out = DomainVec[u32].with_capacity(a_len + 1)
         defer args_out.destroy()
@@ -1465,12 +1527,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         }
         let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, inner_exp)
         let vty = hir.exprs.index_get(hir_i64(e0)).type_id
-        let tid = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_RES {
+        let tid = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_RES &&
+                     (inner_exp == HIR_NONE || hir.pool.is_error_or_unknown(inner_exp) ||
+                      hir.pool.type_row(inner_exp).kind == HIR_TY_PARAM ||
+                      hir.pool.types_compatible(inner_exp, vty)) {
             expected
         } else if is_ok {
-            hir.pool.intern_res(vty, HIR_TID_UNKNOWN)
+            hir.pool.intern_res(vty, if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_RES { hir.pool.type_row(expected).second } else { HIR_TID_UNKNOWN })
         } else {
-            hir.pool.intern_res(HIR_TID_UNKNOWN, vty)
+            hir.pool.intern_res(if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_RES { hir.pool.type_row(expected).first } else { HIR_TID_UNKNOWN }, vty)
         }
         let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, tid, node.span, hir.pool.intern_sym(direct_name), e0, 1, 0)
         return (eid, st1)
@@ -1598,6 +1663,43 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
             return res
         }
+        // Compiler-known `freeze(move island)` -> `FrozenIsland[Root]` (only for `MutIsland`)
+        if str_eq(direct_name, "freeze") && a_len == 1 && explicit_targs_ast == AST_NONE &&
+           (ctx.type_by_name.contains("std.mem.MutIsland") || ctx.type_by_name.contains("MutIsland")) {
+            let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+            let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, HIR_NONE)
+            let a0_ty = hir.exprs.index_get(hir_i64(e0)).type_id
+            let a0_row = hir.pool.type_row(a0_ty)
+            if a0_row.kind == HIR_TY_STRUCT && str_eq(hir.pool.sym_text(a0_row.name_sym), "MutIsland") {
+                let mut fr_ty = HIR_TID_UNKNOWN
+                let mut fdef_opt = ctx.type_by_name.get("std.mem.FrozenIsland")
+                if fdef_opt.is_none() { fdef_opt = ctx.type_by_name.get("FrozenIsland") }
+                if let Some(fdef) = fdef_opt {
+                    let fbase = hir.types.index_get(hir_i64(fdef)).type_id
+                    if a0_row.extra_len > 0 {
+                        let ftargs = DomainVec[u32].with_capacity(hir_i64(a0_row.extra_len))
+                        defer ftargs.destroy()
+                        let mut fi: i64 = 0
+                        while fi < hir_i64(a0_row.extra_len) {
+                            ftargs.push(hir.pool.extra_at(a0_row.extra_start + hir_u32(fi)))
+                            fi += 1
+                        }
+                        fr_ty = hir.pool.intern_generic_inst(fbase, ftargs)
+                    } else {
+                        fr_ty = fbase
+                    }
+                }
+                let f_args = DomainVec[u32].with_capacity(1)
+                defer f_args.destroy()
+                f_args.push(e0)
+                let f_as = hir.push_extra_vec(f_args)
+                let f_sym = hir.pool.intern_sym("$prim.island_freeze")
+                let f_eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN, fr_ty, node.span, HIR_NONE, f_as, 1, f_sym)
+                return (f_eid, st1)
+            }
+            hir.diags.error("E0200", callee_ast.span, "unresolved identifier `freeze`")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+        }
     }
 
     // 4. Fallback indirect call (e.g. `(get_fn())(x)`)
@@ -1653,7 +1755,8 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 hir.pool.type_row(p_exp).first
             } else { p_exp }
             if !hir.pool.types_compatible(cmp_exp, aty) {
-                hir.diags.error("E0202", span,
+                let ecode = if hir.pool.is_callable_effect_mismatch(cmp_exp, aty) { "E0729" } else { "E0202" }
+                hir.diags.error(ecode, span,
                     "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " expects `" +
                     hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
             }
@@ -2576,7 +2679,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(p_exp) && !hir.pool.is_error_or_unknown(aty) &&
            hir.pool.type_row(p_exp).kind != HIR_TY_PARAM && !hir.pool.types_compatible(p_exp, aty) {
-            hir.diags.error("E0202", node.span,
+            let ecode = if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" } else { "E0202" }
+            hir.diags.error(ecode, node.span,
                 "argument " + hir_fmt_i64(ai + 1) + " of method `" + mname + "` expects `" +
                 hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
             had_arg_error = true
@@ -2740,7 +2844,8 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
         if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-            hir.diags.error("E0202", node.span,
+            let ecode = if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" } else { "E0202" }
+            hir.diags.error(ecode, node.span,
                 "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
                 hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
             had_arg_error = true

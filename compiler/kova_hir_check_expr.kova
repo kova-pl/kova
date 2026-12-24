@@ -1133,6 +1133,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 hir.diags.error("E0943", node.span,
                     "reentrant access to active exclusive `mut` closure `" + name + "`")
             }
+            if entry.island_depth > 0 && entry.island_depth < st.island_activation_depth &&
+               hir_type_contains_ref_mut(hir, loc.type_id, 0) {
+                hir.diags.error("E0903", node.span,
+                    "cannot use outer island `ref mut` capability `" + name + "` inside nested `with_mut` activation")
+            }
             if entry.closure_level < st.closure_level {
                 st.record_capture(hir, entry, false, false)
             }
@@ -1167,6 +1172,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let mut fkind: u16 = HIR_FN_KIND_FN
             if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { fkind = fkind | HIR_FN_KIND_NO_SUSPEND }
+            if (f.effect_flags & HIR_EFF_PURE) != 0 { fkind = fkind | HIR_FN_KIND_PURE }
+            if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 { fkind = fkind | HIR_FN_KIND_NO_ALLOC }
             let ftid = hir.pool.intern_fn_type(fkind, ps, f.ret_type)
             ps.destroy()
             if expected != HIR_NONE && (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
@@ -1547,6 +1554,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     fty = hir_subst_type_list(hir, fty, ftargs)
                     ftargs.destroy()
                 }
+                if rrow.kind == HIR_TY_REF && rrow.tag_bits == HIR_REF_FROZEN && hir_type_contains_ref_mut(hir, fty, 0) {
+                    hir.diags.error("E0902", node.span,
+                        "cannot project field `" + fname + "` containing `ref mut` through `ref frozen` view")
+                }
                 let eid = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, fty, node.span, recv, fd.name_sym, 0, 0)
                 return (eid, st1)
             }
@@ -1605,8 +1616,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                                     let ty = if enum_targs.len() > 0 { hir_subst_type_list(hir, raw_ty, enum_targs) } else { raw_ty }
                                     let (value, after) = check_expr(arena, stream_opt, hir, ctx, next, field.data1, ty)
                                     next = after
-                                    if !hir.pool.types_compatible(ty, hir.exprs.index_get(hir_i64(value)).type_id) {
-                                        hir.diags.error("E0202", field.span, "enum payload type mismatch")
+                                    let val_ty = hir.exprs.index_get(hir_i64(value)).type_id
+                                    if !hir.pool.types_compatible(ty, val_ty) {
+                                        let ecode = if hir.pool.is_callable_effect_mismatch(ty, val_ty) { "E0729" } else { "E0202" }
+                                        hir.diags.error(ecode, field.span, "enum payload type mismatch")
                                     }
                                     args.push(value)
                                     break
@@ -1761,7 +1774,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
                 if fexp != HIR_NONE && !hir.pool.types_compatible(fexp, vty) &&
                    !(cur_st.is_comptime && hir.pool.is_int(fexp) && hir.pool.is_int(vty)) {
-                    hir.diags.error("E0202", sf.span,
+                    let ecode = if hir.pool.is_callable_effect_mismatch(fexp, vty) { "E0729" } else { "E0202" }
+                    hir.diags.error(ecode, sf.span,
                         "field `" + fname + "` expects `" + hir.pool.canonical_type_key(fexp) +
                         "`, got `" + hir.pool.canonical_type_key(vty) + "`")
                 }
@@ -2067,7 +2081,13 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         let (inner, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data1, HIR_NONE)
         let ity = hir.exprs.index_get(hir_i64(inner)).type_id
-        let rty = hir.pool.intern_ref(ity, HIR_REF_SHARED)
+        let new_ref_kind = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_REF &&
+                              hir.pool.type_row(expected).tag_bits == HIR_REF_MUT {
+            HIR_REF_MUT
+        } else {
+            HIR_REF_SHARED
+        }
+        let rty = hir.pool.intern_ref(ity, new_ref_kind)
         let eid = hir.alloc_expr(HIR_EXPR_NEW, HIR_EFLAG_NONE, rty, node.span, inner, 0, 0, 0)
         return (eid, st2)
     }

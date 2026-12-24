@@ -26,11 +26,17 @@
 #include <vector>
 namespace kova::pir {
 using namespace kova::cbpir;
-llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
+namespace {
+bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u);
+llvm::Value* niche_is_none_depth(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err, unsigned depth) {
+    if (depth > 64u) return nullptr;
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
-    if (t->kind == CBPIR_TY_BOOL) { if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); } if (t->kind == CBPIR_TY_CHAR) { if (value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) value = builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u)); }
+    if (t->kind == CBPIR_TY_BOOL) { if (depth > 0u) return nullptr; if (value->getType()->isIntegerTy(1)) value = builder.CreateZExt(value, llvm::Type::getInt8Ty(builder.getContext())); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 2u)); }
+    if (t->kind == CBPIR_TY_CHAR) { if (value->getType()->isIntegerTy() && value->getType()->getIntegerBitWidth() != 32u) value = builder.CreateIntCast(value, llvm::Type::getInt32Ty(builder.getContext()), false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(value->getType(), 0x110000u)); }
     if (t->kind == CBPIR_TY_ENUM) {
+        if (t->extra_len == 0u || t->extra_len >= 256u) return nullptr;
+        for (uint32_t vi = 0; vi < t->extra_len; ++vi) if (types.view().variants[t->extra_start + vi].params_len != 0u) return nullptr;
         if (value->getType()->isStructTy()) value = builder.CreateExtractValue(value, {0u}); auto* tag_ty = types.get_enum_tag_type(*t); if (value->getType() != tag_ty) value = builder.CreateIntCast(value, tag_ty, false); return builder.CreateICmpEQ(value, llvm::ConstantInt::get(tag_ty, t->extra_len));
     }
     if (t->kind == CBPIR_TY_PTR || t->kind == CBPIR_TY_PTR_MUT) return builder.CreateICmpEQ(value, llvm::ConstantPointerNull::get(types.ptr_type()));
@@ -38,21 +44,19 @@ llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint
     const auto name = types.type_name(type_id);
     for (size_t i = 0; i < fields->fields.size(); ++i) {
         const auto& field = fields->fields[i]; const auto* ft = types.raw_type(field.type_id);
-        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) ||
-            ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
+        const bool named_field = (name.starts_with("ScopeRef") && i == 1u) || ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
         const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 || ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
         const bool selected = named_field && zero_carrier;
-        const bool child = ft && (ft->kind == CBPIR_TY_BOOL || ft->kind == CBPIR_TY_CHAR || ft->kind == CBPIR_TY_ENUM || ft->kind == CBPIR_TY_STRUCT);
-        if (named_field ? !zero_carrier : !child) continue;
+        if (!selected && (named_field || !has_type_niche(types, field.type_id, err, depth + 1u))) continue;
         llvm::SmallVector<unsigned, 2> path; if (field.custom_layout) path.push_back(0u); path.push_back(field.phys_index);
         auto* fv = builder.CreateExtractValue(value, path);
-        if (selected) return fv->getType()->isPointerTy()
-            ? builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(types.ptr_type()))
-            : builder.CreateICmpEQ(fv, llvm::ConstantInt::get(fv->getType(), 0u));
-        if (llvm::Value* res = niche_is_none(builder, types, field.type_id, fv, err)) return res;
+        if (selected) return fv->getType()->isPointerTy() ? builder.CreateICmpEQ(fv, llvm::ConstantPointerNull::get(types.ptr_type())) : builder.CreateICmpEQ(fv, llvm::ConstantInt::get(fv->getType(), 0u));
+        if (llvm::Value* res = niche_is_none_depth(builder, types, field.type_id, fv, err, depth + 1u)) return res;
     }
     return nullptr;
 }
+} // namespace
+llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) { return niche_is_none_depth(builder, types, type_id, value, err, 0u); }
 llvm::Value* niche_payload(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t inner_id,
                            llvm::Value* value, std::string& err) {
     const auto* inner = types.raw_type(inner_id);
@@ -68,13 +72,18 @@ llvm::Value* fail_null(std::string& err, std::string_view op, uint32_t type_id) 
     if (err.empty()) err = "cbpir: " + std::string(op) + " failed for type_id=" + std::to_string(type_id);
     return nullptr;
 }
-bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth = 0u) {
+bool has_type_niche(PirTypeCache& types, uint32_t type_id, std::string& err, unsigned depth) {
     if (depth > 64u) return false;
     const auto* t = types.raw_type(type_id);
     if (!t || (t->flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C | CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) != 0u) return false;
     if (t->kind == CBPIR_TY_BOOL) return depth == 0u;
     if (t->kind == CBPIR_TY_CHAR) return true;
-    if (t->kind == CBPIR_TY_ENUM) return t->extra_len > 0u && t->extra_len < 256u;
+    if (t->kind == CBPIR_TY_ENUM) {
+        if (t->extra_len == 0u || t->extra_len >= 256u) return false;
+        for (uint32_t vi = 0; vi < t->extra_len; ++vi)
+            if (types.view().variants[t->extra_start + vi].params_len != 0u) return false;
+        return true;
+    }
     if (t->kind != CBPIR_TY_STRUCT) return false;
     const auto fields = types.get_struct_fields(type_id, err);
     if (!fields) return false;
@@ -115,7 +124,7 @@ llvm::Value* make_niche_none(llvm::IRBuilder<>& builder, PirTypeCache& types, ui
         const bool named_field = (name.starts_with("ScopeRef") && i == 1u) || ((name.starts_with("NonZeroU32") || name.starts_with("NonZeroU64") || name.starts_with("NonNull")) && i == 0u);
         const bool zero_carrier = ft && (ft->kind == CBPIR_TY_U32 || ft->kind == CBPIR_TY_U64 || ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT);
         const bool selected = named_field && zero_carrier;
-        if (!selected && !named_field && !has_type_niche(types, field.type_id, err, depth + 1u)) continue;
+        if (!selected && (named_field || !has_type_niche(types, field.type_id, err, depth + 1u))) continue;
         llvm::Value* child = selected && ft && (ft->kind == CBPIR_TY_PTR || ft->kind == CBPIR_TY_PTR_MUT)
                                  ? llvm::ConstantPointerNull::get(types.ptr_type())
                                  : make_niche_none(builder, types, field.type_id, err, depth + 1u, false);
