@@ -166,7 +166,7 @@ try {
         TMP = $workDir
         TEMP = $workDir
         KEEL_CGU_COUNT = $cguCount
-        KEEL_KEEP_SELF_LINK_ARCHIVE = '1'
+        KOVA_KEEP_SELF_LINK_ARCHIVE = '1'
         KEEL_CGU_CACHE = '0'
         KEEL_FRONTEND_CACHE = '0'
     }

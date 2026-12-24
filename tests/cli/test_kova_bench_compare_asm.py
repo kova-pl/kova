@@ -203,15 +203,15 @@ fn main() -> i64 {
         self.main.write_text("""package workload
 import std.process.{env_get}
 fn main() -> i64 {
-    for key in ["KEEL_BENCH_COUNTERS_OUT", "KEEL_BENCH_PMU", "KEEL_TRACK_ALLOC", "KOVA_TRACK_ALLOC"] {
+    for key in ["KOVA_BENCH_COUNTERS_OUT", "KOVA_BENCH_PMU", "KOVA_TRACK_ALLOC"] {
         if (env_get(key) ?? { "" }) != "" { return 1 }
     }
     return 0
 }
 """)
         base = self.root / "base.json"
-        inherited = {"KEEL_BENCH_COUNTERS_OUT": str(self.root / "inherited.json"),
-                     "KEEL_BENCH_PMU": "1", "KEEL_TRACK_ALLOC": "1", "KOVA_TRACK_ALLOC": "1"}
+        inherited = {"KOVA_BENCH_COUNTERS_OUT": str(self.root / "inherited.json"),
+                     "KOVA_BENCH_PMU": "1", "KOVA_TRACK_ALLOC": "1"}
         args = ("--runs=1", "--warmup=1")
         with patch.dict(os.environ, inherited):
             self.bench(*args, "--out", base)
@@ -246,7 +246,7 @@ import std.process.{{env_get}}
 extern "C" fn _exit(code: i32) -> void
 
 fn main() -> i64 {{
-    let path = env_get("KEEL_BENCH_COUNTERS_OUT") ?? {{ return 1 }}
+    let path = env_get("KOVA_BENCH_COUNTERS_OUT") ?? {{ return 1 }}
     let marker = {json.dumps(str(marker))}
     let previous = read_to_string(marker) catch {{ "" }}
     write_string(marker, "ran") catch {{ return 1 }}
@@ -793,7 +793,7 @@ fn main() -> i64 {
     return 0
 }
 """)
-        with patch.dict(os.environ, KEEL_BENCH_FILTER="nonexistent"):
+        with patch.dict(os.environ, KOVA_BENCH_FILTER="nonexistent"):
             report = json.loads(self.bench("--runs=1", "--warmup=0", "--json"))
             row, = report["benchmarks"]
             self.assertEqual(row["name"], "alpha")
@@ -871,7 +871,7 @@ fn main() -> i64 {{
         self.main.write_text('''package workload
 import std.process.{env_get}
 fn main() -> i64 {
-    if (env_get("KEEL_BENCH_FILTER") ?? { "" }) != "sum" { return 1 }
+    if (env_get("KOVA_BENCH_FILTER") ?? { "" }) != "sum" { return 1 }
     println("bench sum32: 4 iterations, 200 ns total, 50 ns/op")
     println("bench other: 5 iterations, 500 ns total, 100 ns/op")
     return 0

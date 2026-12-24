@@ -21,13 +21,13 @@ Assertion map (original check -> migrated observable):
    unexecuted.
 3. `external_tool_executable_name("demo") == "keel-demo"` -> a `demo` dispatch
    launches the mock installed only under that derived filename.
-4. `test_tool_path_discovery`: status 37; argv0 is the KEEL_TOOL_PATH mock;
+4. `test_tool_path_discovery`: status 37; argv0 is the KOVA_TOOL_PATH mock;
    argv is `--flag`, `two words`, `--help`; KOVA_BIN is the compiler.
 5. `test_tool_path_lists`: status 0; argv0 is the tool mock; argv contains the
    exact `list-<index>` argument; both ':' and ';' tool-path separators work.
 6. `test_sibling_discovery`: status 23; argv0 is the sibling mock; argv is
    `from-sibling`; KOVA_BIN is the copied compiler, proving sibling precedence
-   over both KEEL_TOOL_PATH and PATH.
+   over both KOVA_TOOL_PATH and PATH.
 7. `test_path_discovery`: status 11; argv0 is the PATH mock; argv is
    `from-path`.
 8. `test_path_directory_with_semicolon`: status 29; argv0 is the mock under a
@@ -174,7 +174,7 @@ class ToolDispatchTests(unittest.TestCase):
         self.mock_module.write_text(MOCK_SOURCE, encoding="utf-8")
         self.base_env = dict(os.environ)
         for name in (
-            "KEEL_TOOL_PATH",
+            "KOVA_TOOL_PATH",
             "KOVA_BIN",
             "KEEL_TOOL_DISPATCH_ACTIVE",
             "KEEL_TOOL_DISPATCH_RECORD",
@@ -299,7 +299,7 @@ class ToolDispatchTests(unittest.TestCase):
                 mock = self.install_mock(valid_tools / f"keel-{name}")
                 record_path = self.work / f"valid-{index}.json"
                 env = self.mock_environment(
-                    record_path, 0, KEEL_TOOL_PATH=str(valid_tools)
+                    record_path, 0, KOVA_TOOL_PATH=str(valid_tools)
                 )
                 result = self.run_cli([name, "valid-marker"], env=env)
                 self.assert_routed(result, record_path, mock, ["valid-marker"], 0)
@@ -310,7 +310,7 @@ class ToolDispatchTests(unittest.TestCase):
                 tools.mkdir()
                 self.install_mock(tools / f"keel-{name}")
                 record_path = self.work / f"invalid-{index}.json"
-                env = self.mock_environment(record_path, 37, KEEL_TOOL_PATH=str(tools))
+                env = self.mock_environment(record_path, 37, KOVA_TOOL_PATH=str(tools))
                 result = self.run_cli([name, "must-not-run"], env=env)
                 self.assert_failure(result, 2, ("unknown command",), record_path)
 
@@ -331,7 +331,7 @@ class ToolDispatchTests(unittest.TestCase):
         path_value = str(path_tools) + (":" + inherited if inherited else "")
         record_path = self.work / "record.json"
         env = self.mock_environment(
-            record_path, 37, KEEL_TOOL_PATH=str(tools), PATH=path_value
+            record_path, 37, KOVA_TOOL_PATH=str(tools), PATH=path_value
         )
         result = self.run_cli(["demo", "--flag", "two words", "--help"], env=env)
         self.assert_routed(
@@ -355,7 +355,7 @@ class ToolDispatchTests(unittest.TestCase):
                 env = self.mock_environment(
                     record_path,
                     0,
-                    KEEL_TOOL_PATH=str(empty) + separator + str(tools),
+                    KOVA_TOOL_PATH=str(empty) + separator + str(tools),
                     PATH=path_value,
                 )
                 result = self.run_cli(["demo", f"list-{index}"], env=env)
@@ -376,7 +376,7 @@ class ToolDispatchTests(unittest.TestCase):
         path_value = str(path_tools) + (":" + inherited if inherited else "")
         record_path = self.work / "record.json"
         env = self.mock_environment(
-            record_path, 23, KEEL_TOOL_PATH=str(env_tools), PATH=path_value
+            record_path, 23, KOVA_TOOL_PATH=str(env_tools), PATH=path_value
         )
         result = self.run_cli(["demo", "from-sibling"], env=env, compiler=compiler_copy)
         self.assert_routed(
@@ -418,7 +418,7 @@ class ToolDispatchTests(unittest.TestCase):
         os.symlink(str(link_target), str(link), target_is_directory=True)
         record_path = base / "record.json"
         env = self.mock_environment(
-            record_path, 37, KEEL_TOOL_PATH=str(link / "..")
+            record_path, 37, KOVA_TOOL_PATH=str(link / "..")
         )
         result = self.run_cli(["demo", "symlink-parent"], env=env)
         self.assert_routed(result, record_path, resolved_mock, ["symlink-parent"], 37)
@@ -428,7 +428,7 @@ class ToolDispatchTests(unittest.TestCase):
         empty_path = self.work / "empty-path"
         empty.mkdir()
         empty_path.mkdir()
-        env = self.environment(KEEL_TOOL_PATH=str(empty), PATH=str(empty_path))
+        env = self.environment(KOVA_TOOL_PATH=str(empty), PATH=str(empty_path))
         result = self.run_cli(["nonexistent"], env=env)
         self.assertEqual(result.returncode, 127, self.transcript(result))
         for fragment in (
@@ -451,7 +451,7 @@ class ToolDispatchTests(unittest.TestCase):
         for index, name in enumerate(UNSAFE_NAMES):
             with self.subTest(name=name):
                 record_path = self.work / f"record-{index}.json"
-                env = self.mock_environment(record_path, 37, KEEL_TOOL_PATH=str(tools))
+                env = self.mock_environment(record_path, 37, KOVA_TOOL_PATH=str(tools))
                 result = self.run_cli([name], env=env)
                 self.assert_failure(result, 2, ("unknown command",), record_path)
 
@@ -460,7 +460,7 @@ class ToolDispatchTests(unittest.TestCase):
         tools = self.work
         self.install_mock(tools / "keel---unknown")
         record_path = self.work / "record.json"
-        env = self.mock_environment(record_path, 37, KEEL_TOOL_PATH=str(tools))
+        env = self.mock_environment(record_path, 37, KOVA_TOOL_PATH=str(tools))
         result = self.run_cli(["--unknown"], env=env)
         self.assert_failure(result, 2, ("unknown command: --unknown",), record_path)
 
@@ -469,7 +469,7 @@ class ToolDispatchTests(unittest.TestCase):
         mock = self.install_mock(tools / "keel-help")
         record_path = self.work / "help-record.json"
         env = self.mock_environment(
-            record_path, 41, KEEL_TOOL_PATH=str(tools), PATH=str(tools)
+            record_path, 41, KOVA_TOOL_PATH=str(tools), PATH=str(tools)
         )
         result = self.run_cli(["help"], env=env, compiler=compiler)
         self.assertEqual(result.returncode, 0, self.transcript(result))

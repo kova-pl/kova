@@ -1051,8 +1051,8 @@ def check_descriptor(
     if target == "wasm32-wasip2":
         findings.require("--no-entry" in required_flags, f"{prefix}: WASI link requires --no-entry")
         findings.require(
-            "--export-if-defined=keel_fn_main" in required_flags,
-            f"{prefix}: WASI link must export keel_fn_main when present",
+            "--export-if-defined=kova_fn_main" in required_flags,
+            f"{prefix}: WASI link must export kova_fn_main when present",
         )
 
     runtime = descriptor.get("runtime", {})
@@ -1182,8 +1182,8 @@ def check_descriptor(
             f"{prefix}: WASI execution must use the checked-in V8 harness",
         )
         findings.require(
-            "keel_fn_main" in execute.get("command", []),
-            f"{prefix}: WASI execution must invoke keel_fn_main",
+            "kova_fn_main" in execute.get("command", []),
+            f"{prefix}: WASI execution must invoke kova_fn_main",
         )
     assertions = gates.get("link", {}).get("assertions", {})
     findings.equal(assertions.get("artifact_kind"), artifact_kind(expected["artifact_format"]), f"{prefix} artifact kind")
@@ -1203,8 +1203,8 @@ def check_descriptor(
         findings.equal(assertions.get("wasm_version"), 1, f"{prefix} WASM version")
         findings.equal(assertions.get("wasm_imports"), "none", f"{prefix} WASM imports")
         findings.require(
-            "keel_fn_main" in assertions.get("wasm_exports_required", []),
-            f"{prefix}: WASM export gate is missing keel_fn_main",
+            "kova_fn_main" in assertions.get("wasm_exports_required", []),
+            f"{prefix}: WASM export gate is missing kova_fn_main",
         )
 
     expected_target = at(expected_fixture, "targets", target, default={})
@@ -1226,7 +1226,7 @@ def check_descriptor(
         execution = expected_target.get("execution", {})
         if target == "wasm32-wasip2":
             findings.equal(execution.get("kind"), "wasm-export", f"{prefix} fixture execution kind")
-            findings.equal(execution.get("export"), "keel_fn_main", f"{prefix} fixture WASM export")
+            findings.equal(execution.get("export"), "kova_fn_main", f"{prefix} fixture WASM export")
             findings.equal(execution.get("return"), 0, f"{prefix} fixture WASM return")
         else:
             findings.equal(execution.get("kind"), "process", f"{prefix} fixture execution kind")

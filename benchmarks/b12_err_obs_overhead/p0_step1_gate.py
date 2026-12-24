@@ -23,7 +23,7 @@ WASM_L0_MAX_BYTES = 8192
 MAX_DEFAULT_OBS_OVERHEAD_PCT = 2.0
 FIXTURES = ROOT / "tests/conformance"
 HOOK = "@keel_obs_record_err_propagation"
-KERNELS = ("keel_fn_p0_step", "keel_fn_p0_ok_path")
+KERNELS = ("kova_fn_p0_step", "kova_fn_p0_ok_path")
 
 
 def compiler_path(argument: str | None) -> Path:
@@ -259,7 +259,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
         const {readFileSync} = require("node:fs");
         const wasm = new WebAssembly.Module(readFileSync(process.argv[1]));
         const {exports} = new WebAssembly.Instance(wasm);
-        require("node:assert/strict").equal(exports.keel_fn_main(), 0n);
+        require("node:assert/strict").equal(exports.kova_fn_main(), 0n);
     """, wasm], work)
     wasm_bytes = wasm.stat().st_size
 

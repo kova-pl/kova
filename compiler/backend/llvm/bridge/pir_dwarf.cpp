@@ -7,7 +7,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace keel::pir {
+namespace kova::pir {
 
 namespace {
 
@@ -173,4 +173,4 @@ void PirDwarfBuilder::finalize() {
     }
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

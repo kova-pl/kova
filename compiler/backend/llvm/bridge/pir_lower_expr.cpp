@@ -26,9 +26,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::pir {
+namespace kova::pir {
 
-using namespace keel::cbpir;
+using namespace kova::cbpir;
 
 namespace {
 
@@ -1709,7 +1709,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
                 err = "cbpir: string constant out of strtab bounds";
                 return false;
             }
-            record_ssa({make_keel_text_constant(raw), tid, 0});
+            record_ssa({make_kova_text_constant(raw), tid, 0});
             return true;
         }
         if (const auto* ctr = types_.raw_type(tid);
@@ -2056,10 +2056,8 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
             uint32_t sym = (ins.opcode == CBPIR_OP_FN_ADDR) ? ins.op1 : ins.op0;
             std::string_view sname = view_.sym_str(sym);
             fn_ptr = mod_.getFunction(llvm::StringRef(sname.data(), sname.size()));
-            if (!fn_ptr) {
-                std::string kname = "keel_fn_" + std::string(sname);
-                fn_ptr = mod_.getFunction(kname);
-            }
+            if (!fn_ptr) fn_ptr = mod_.getFunction("kova_fn_" + std::string(sname));
+            if (!fn_ptr) fn_ptr = mod_.getFunction("keel_fn_" + std::string(sname));
             if (!fn_ptr) fn_ptr = mod_.getNamedGlobal(llvm::StringRef(sname.data(), sname.size()));
             if (!fn_ptr) fn_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
         }
@@ -2128,4 +2126,4 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
     }
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

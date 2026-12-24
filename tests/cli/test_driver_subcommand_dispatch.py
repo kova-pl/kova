@@ -22,7 +22,6 @@ class ExternalDispatchTest(unittest.TestCase):
                 executable.chmod(0o755)
             env = os.environ.copy()
             env["KOVA_TOOL_PATH"] = tmp
-            env.pop("KEEL_TOOL_PATH", None)
             def invoke():
                 return subprocess.run([str(KOVA), "kov1513probe", "two words"],
                                       env=env, text=True, capture_output=True, check=True).stdout
@@ -40,7 +39,6 @@ class ExternalDispatchTest(unittest.TestCase):
                 executable.chmod(0o755)
             env = os.environ.copy()
             env.pop("KOVA_TOOL_PATH", None)
-            env.pop("KEEL_TOOL_PATH", None)
             env["PATH"] = os.pathsep.join(map(str, (first, second)))
             command = [str(KOVA), "kov1513path", "--help"]
             result = subprocess.run(command, env=env, text=True, capture_output=True, check=True)

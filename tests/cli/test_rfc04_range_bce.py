@@ -62,7 +62,7 @@ fn main() -> i64 {
             entry.write_text(source, encoding="utf-8")
             result = self.run_kova(work, "check", "--opt=0", "--emit-llvm", "--prove-stats", entry)
             self.assertIn("traps_eliminated=2 bounds=1 overflow=1", result.stderr)
-            checksum_ir = re.split(r"define [^\n]*i64 @keel_fn_checksum", result.stdout, maxsplit=1)[1].split("\ndefine", 1)[0]
+            checksum_ir = re.split(r"define [^\n]*i64 @kova_fn_checksum", result.stdout, maxsplit=1)[1].split("\ndefine", 1)[0]
             self.assertIn("add nsw", checksum_ir)
             self.assertNotIn("@keel_trap_with_kind(i32 2", checksum_ir)
         result = self.build_and_run(source)
@@ -216,7 +216,7 @@ fn main() -> i64 {
                         ir = self.run_kova(work, "check", "--opt=0", "--emit-llvm", entry).stdout
                         self.assertIn("@keel_trap_with_kind(i32 2", ir)
                         if name == "nested_loop_induction_mutation":
-                            main_ir = re.split(r"define [^\n]*i64 @keel_fn_main", ir, maxsplit=1)[1].split("\ndefine", 1)[0]
+                            main_ir = re.split(r"define [^\n]*i64 @kova_fn_main", ir, maxsplit=1)[1].split("\ndefine", 1)[0]
                             self.assertNotIn("add nsw", main_ir)
                 result = self.build_and_run(source)
                 self.assertNotEqual(result.returncode, 0)

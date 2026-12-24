@@ -273,17 +273,17 @@ NATIVE_DRIVER = """
 
 struct string_value { const char *data; uint64_t owner; uint32_t length, flags; };
 _Static_assert(sizeof(struct string_value) == 24, "Kova String ABI");
-struct string_value keel_fn_message(void);
-int64_t keel_fn_entry(int64_t);
+struct string_value kova_fn_message(void);
+int64_t kova_fn_entry(int64_t);
 struct three_bytes { uint8_t a, b, c; };
 struct float_field { float x; };
-int64_t keel_fn_small_then_int(struct three_bytes, int64_t);
-int64_t keel_fn_int_then_float(int64_t, struct float_field);
-uint8_t keel_fn_saturating_sub_u8(uint8_t, uint8_t);
-uint32_t keel_fn_scalar_char(uint32_t);
-uint64_t keel_fn_negated_f64_bits(double);
-uint64_t keel_fn_to_u64(double);
-int8_t keel_fn_to_i8(float);
+int64_t kova_fn_small_then_int(struct three_bytes, int64_t);
+int64_t kova_fn_int_then_float(int64_t, struct float_field);
+uint8_t kova_fn_saturating_sub_u8(uint8_t, uint8_t);
+uint32_t kova_fn_scalar_char(uint32_t);
+uint64_t kova_fn_negated_f64_bits(double);
+uint64_t kova_fn_to_u64(double);
+int8_t kova_fn_to_i8(float);
 static int expect_trap;
 
 // These are the only runtime hooks used by the fixture.
@@ -301,25 +301,25 @@ void keel_trap_with_kind(int kind, const char *message) {
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (strcmp(argv[1], "sysv-aggregates") == 0) {
-            if (keel_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
-            if (keel_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
+            if (kova_fn_small_then_int((struct three_bytes){1, 2, 3}, 39) != 42) return 2;
+            if (kova_fn_int_then_float(39, (struct float_field){3.0f}) != 42) return 3;
             return 0;
         }
         expect_trap = 1;
-        if (strcmp(argv[1], "surrogate") == 0) keel_fn_scalar_char(0xD800);
-        if (strcmp(argv[1], "unsigned-overflow") == 0) keel_fn_to_u64(0x1p64);
-        if (strcmp(argv[1], "signed-overflow") == 0) keel_fn_to_i8(-129.0f);
+        if (strcmp(argv[1], "surrogate") == 0) kova_fn_scalar_char(0xD800);
+        if (strcmp(argv[1], "unsigned-overflow") == 0) kova_fn_to_u64(0x1p64);
+        if (strcmp(argv[1], "signed-overflow") == 0) kova_fn_to_i8(-129.0f);
         return 1;
     }
-    const struct string_value string = keel_fn_message();
+    const struct string_value string = kova_fn_message();
     if (string.length != 24 || memcmp(string.data, "abcdefghijklmnopqrstuvwx", 24)) return 1;
-    if (keel_fn_saturating_sub_u8(0, 1) != 0) return 4;
-    if (keel_fn_scalar_char(0xD7FF) != 0xD7FF || keel_fn_scalar_char(0xE000) != 0xE000) return 5;
-    if (keel_fn_negated_f64_bits(0.0) != UINT64_C(0x8000000000000000)) return 6;
-    if (keel_fn_to_u64(0x1.8p63) != UINT64_C(0xC000000000000000) ||
-        keel_fn_to_u64(-0.5) != 0 || keel_fn_to_i8(-128.75f) != -128) return 7;
-    printf("%lld %lld %lld\\n", (long long)keel_fn_entry(-1),
-           (long long)keel_fn_entry(7), (long long)keel_fn_entry(3));
+    if (kova_fn_saturating_sub_u8(0, 1) != 0) return 4;
+    if (kova_fn_scalar_char(0xD7FF) != 0xD7FF || kova_fn_scalar_char(0xE000) != 0xE000) return 5;
+    if (kova_fn_negated_f64_bits(0.0) != UINT64_C(0x8000000000000000)) return 6;
+    if (kova_fn_to_u64(0x1.8p63) != UINT64_C(0xC000000000000000) ||
+        kova_fn_to_u64(-0.5) != 0 || kova_fn_to_i8(-128.75f) != -128) return 7;
+    printf("%lld %lld %lld\\n", (long long)kova_fn_entry(-1),
+           (long long)kova_fn_entry(7), (long long)kova_fn_entry(3));
     return 0;
 }
 """
@@ -446,7 +446,7 @@ ENDFN
             self.assertEqual(struct.unpack_from("<HH", header, 16), (1, 62))
         else:
             self.assertEqual(struct.unpack_from("<4I", header), (0xFEEDFACF, 0x01000007, 3, 1))
-        found = set(re.findall(r"\b_?keel_fn_(\w+)\b", disassembly))
+        found = set(re.findall(r"\b_?kova_fn_(\w+)\b", disassembly))
         self.assertLessEqual(set(PUBLIC_FUNCTIONS), found)
         self.assertIn(b"abcdefghijklmnopqrstuvwx", obj.read_bytes())
         self.assertRegex(disassembly, r"\bcallq?\s+\*")
@@ -475,7 +475,7 @@ ENDFN
     def test_sysv_saves_register_arguments_before_copying_aggregates(self):
         obj = self.direct("pir")
         small = self.command(
-            self.objdump, "--disassemble-symbols=keel_fn_small_then_int", obj, read=True,
+            self.objdump, "--disassemble-symbols=kova_fn_small_then_int", obj, read=True,
         )
         spill = re.search(r"\bmovq\s+%rsi,\s*-\w+\(%rbp\)", small)
         copy = re.search(r"\brep\s+movsb\b", small)
@@ -483,7 +483,7 @@ ENDFN
         self.assertIsNotNone(copy, small)
         self.assertLess(spill.start(), copy.start())
         sse = self.command(
-            self.objdump, "--disassemble-symbols=keel_fn_int_then_float", obj, read=True,
+            self.objdump, "--disassemble-symbols=kova_fn_int_then_float", obj, read=True,
         )
         self.assertRegex(sse, r"\bmovss\s+%xmm0,\s*-\w+\(%rbp\)")
 
@@ -497,7 +497,7 @@ ENDFN
             ("to_i8", r"\bjae?\b"),
         ):
             with self.subTest(name=name):
-                code = self.command(self.objdump, f"--disassemble-symbols=keel_fn_{name}", obj, read=True)
+                code = self.command(self.objdump, f"--disassemble-symbols=kova_fn_{name}", obj, read=True)
                 self.assertRegex(code, expected)
 
     def test_mutation_through_prepublication_alias_rejects_both_consumers(self):

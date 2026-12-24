@@ -58,7 +58,7 @@ class DirectArm64Dwarf(unittest.TestCase):
         self.assertNotRegex(output, r"(?i)warning:")
         unwind = self.command(llvm_tool("llvm-objdump"), "--unwind-info", self.obj)
         self.assertIn("__compact_unwind", unwind)
-        self.assertIn("_keel_fn_calculate", unwind)
+        self.assertIn("_kova_fn_calculate", unwind)
         self.assertEqual(re.findall(r"compact encoding:\s+(\w+)", unwind), ["0x04000000"] * 3)
 
     def test_debug_map(self):
@@ -75,13 +75,13 @@ class DirectArm64Dwarf(unittest.TestCase):
             self.assertNotRegex(self.command(dump, "--verify", artifact), r"(?i)error:")
         info = self.command(dump, "--debug-line", "--debug-info", self.obj)
         for expected in ("DWARF32", "version = 0x0005", "DW_TAG_compile_unit", "DW_AT_stmt_list",
-                         "DW_TAG_subprogram", "keel_fn_calculate", "DW_OP_reg29", "frame.kova"):
+                         "DW_TAG_subprogram", "kova_fn_calculate", "DW_OP_reg29", "frame.kova"):
             self.assertIn(expected, info)
         for tag, name, offset in (("formal_parameter", "value", -24), ("variable", "doubled", -16)):
             self.assertRegex(info, rf'DW_TAG_{tag}\s+DW_AT_name\s+\("{name}"\)\s+'
                                    rf'DW_AT_location\s+\(DW_OP_fbreg {offset}\)')
         symbols = self.command("nm", self.exe)
-        entry = int(re.search(r"(?m)^([0-9a-f]+) [tT] _keel_fn_calculate$", symbols)[1], 16)
+        entry = int(re.search(r"(?m)^([0-9a-f]+) [tT] _kova_fn_calculate$", symbols)[1], 16)
         # Convert object row offsets to linked PCs without assuming the image slide.
         rows = re.findall(r"(?m)^(0x[0-9a-f]+)\s+(\d+)\s+.*is_stmt", info)
         self.assertEqual([line for _, line in rows[:3]], ["1", "2", "3"])

@@ -25,9 +25,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::pir {
+namespace kova::pir {
 
-using namespace keel::cbpir;
+using namespace kova::cbpir;
 
 namespace {
 
@@ -1233,4 +1233,4 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
     }
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

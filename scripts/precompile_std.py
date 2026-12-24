@@ -44,12 +44,12 @@ def archive_ir(ir, summary):
             continue
         name = fn["name"]
         symbol = f"$pkg.{len(owner)}_{owner}{len(name)}_{name}" if summary.get("qualified_imports") else name
-        candidates["keel_fn_" + symbol] = symbol
+        candidates["kova_fn_" + symbol] = symbol
     if not summary.get("qualified_imports"):
         for method in summary["methods"]:
             if eligible(method) and not method.get("trait"):
                 symbol = "$method." + method["name"]
-                candidates["keel_fn_" + symbol] = symbol
+                candidates["kova_fn_" + symbol] = symbol
     exports = []
 
     def isolate(match):

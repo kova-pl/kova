@@ -461,7 +461,7 @@ import {pathToFileURL} from "node:url";
 
 const [single, layered] = process.argv.slice(1);
 const {instance} = await WebAssembly.instantiate(await readFile(single));
-assert.equal(instance.exports.keel_fn_main(), 42n);
+assert.equal(instance.exports.kova_fn_main(), 42n);
 const {createLoader} = await import(pathToFileURL(join(layered, "keel-loader.mjs")));
 const fetched = new Set();
 const loader = await createLoader("https://keel.test/importmap.json", {

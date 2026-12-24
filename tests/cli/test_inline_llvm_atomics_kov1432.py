@@ -132,7 +132,7 @@ class InlineLLVMAtomics(unittest.TestCase):
                     for sign, opcode in (("i", op), ("u", "u" + op)):
                         name = f"atomic_fetch_{op}_{sign}{width}"
                         with self.subTest(target=target, function=name):
-                            body = re.search(rf'^define [^\n]*@"?keel_fn_{name}"?\([^\n]*\n(.*?)\n}}', ir, re.M | re.S)
+                            body = re.search(rf'^define [^\n]*@"?kova_fn_{name}"?\([^\n]*\n(.*?)\n}}', ir, re.M | re.S)
                             self.assertIsNotNone(body, name)
                             self.assertEqual(re.findall(r"atomicrmw (\w+)", body[1]), [opcode])
                             self.assertRegex(body[1], rf", i{bits} [^\n]+ acq_rel, align {bits // 8}")

@@ -27,7 +27,7 @@ BRIDGE_DIR = Path("compiler/backend/llvm/bridge")
 ABI_HEADER = BRIDGE_DIR / "llvm_bridge.h"
 HOTPATCH_RELOC_HEADER = Path("runtime/native/hotpatch_reloc_core.h")
 ABI_DEFINE = re.compile(
-    rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
+    rb"[ \t]*#[ \t]*define[ \t]+KOVA_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
 )
 
 CPP_SUFFIXES = frozenset({
@@ -90,7 +90,7 @@ def bridge_cache_key(root: Path, *, target: str, toolchain: dict, build_options:
                     if (match := ABI_DEFINE.fullmatch(line))
                 ]
                 if len(versions) != 1 or int(versions[0]) <= 0:
-                    raise ValueError(f"expected one positive KEEL_LLVM_BRIDGE_ABI_VERSION in {relative}")
+                    raise ValueError(f"expected one positive KOVA_LLVM_BRIDGE_ABI_VERSION in {relative}")
                 abi_version = int(versions[0])
     if abi_version is None:
         raise ValueError(f"missing bridge ABI header: {ABI_HEADER}")

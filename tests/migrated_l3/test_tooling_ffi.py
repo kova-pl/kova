@@ -225,7 +225,7 @@ fn unused() -> i64 { return unsafe { optional_library_function() } }
 fn main() -> i64 { return 0 }
 """)
         ir = self.check("check", source, "--emit-llvm", "-O0")
-        self.assertIn("@keel_fn_unused()", ir)
+        self.assertIn("@kova_fn_unused()", ir)
         self.assertIn("call i64 @optional_library_function()", ir)
         output = self.root / "coff_dead.exe"
         self.check("build", source, "-O0", "-o", output)
@@ -270,7 +270,7 @@ fn main() -> i64 { return 0 }
         self.assertLessEqual({"keel_mul", "keel_point_add", "keel_fib_runtime", "keel_scale_ptr"}, exports)
         self.assertNotIn("main", exports)
         for name in exports:
-            self.assertFalse(name.startswith(("keel_fn_", "keel_arena_", "keel_chunk_")), name)
+            self.assertFalse(name.startswith(("kova_fn_", "keel_arena_", "keel_chunk_")), name)
 
         with_main = self.write("shared_with_main.kova", """@export
 fn shared_value(value: i64) -> i64 { value + 1 }
@@ -784,7 +784,7 @@ fn main() -> i64 { return square(6) + 6 }
             return ir
 
         debug = build("-O0")
-        self.assertIn("call i64 @keel_fn_square", debug)
+        self.assertIn("call i64 @kova_fn_square", debug)
         self.assertEqual(build("-O0", "--release"), debug)
         self.assertIn("ret i64 42", build("-O2"))
         release = build("-O3")

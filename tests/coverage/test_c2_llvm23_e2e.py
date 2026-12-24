@@ -92,16 +92,16 @@ pub fn main() -> i32 {{
 
     let vfiles = Vec[i64].new()
     vfiles.push(0)
-    let rec = cov_build_covfun_record("keel_fn_classify", covmap.filenames_ref, vfiles, plan)
+    let rec = cov_build_covfun_record("kova_fn_classify", covmap.filenames_ref, vfiles, plan)
     let recs = Vec[EncodedCovFunRecord].new()
     recs.push(rec)
 
     let globals_ir = cov_emit_llvm23_coverage_globals_ir("{TARGET_TRIPLE}", covmap, recs)
-    let inc0 = cov_emit_instrprof_increment_ir("keel_fn_classify", fhash, 2, 0)
-    let inc1 = cov_emit_instrprof_increment_ir("keel_fn_classify", fhash, 2, 1)
+    let inc0 = cov_emit_instrprof_increment_ir("kova_fn_classify", fhash, 2, 0)
+    let inc1 = cov_emit_instrprof_increment_ir("kova_fn_classify", fhash, 2, 1)
 
     println(globals_ir)
-    println("define i64 @keel_fn_classify(i64 %x) {{")
+    println("define i64 @kova_fn_classify(i64 %x) {{")
     println("entry:")
     println(inc0)
     println("  %cmp = icmp sgt i64 %x, 0")
@@ -143,29 +143,29 @@ pub fn main() -> i32 {{
             fhash_line = [ln for ln in emitted.splitlines() if ln.startswith("; FHASH=")][0]
             fhash = int(fhash_line.split("=", 1)[1])
 
-            # Append pure LLVM IR harness (0 lines of C/C++!) that executes `keel_fn_classify` 10 times
+            # Append pure LLVM IR harness (0 lines of C/C++!) that executes `kova_fn_classify` 10 times
             # (7 positive, 3 non-positive) and dumps the real hardware `__llvm_prf_cnts` counters to stdout!
             counter_start = (
                 r'@"section$start$__DATA$__llvm_prf_cnts"'
                 if "-apple-" in TARGET_TRIPLE else "@__start___llvm_prf_cnts"
             )
             harness_ir = f"""
-@.fmt_ptxt = private unnamed_addr constant [82 x i8] c"keel_fn_classify\\0A# Func Hash:\\0A%lld\\0A# Num Counters:\\0A2\\0A# Counter Values:\\0A%lld\\0A%lld\\0A\\00"
+@.fmt_ptxt = private unnamed_addr constant [82 x i8] c"kova_fn_classify\\0A# Func Hash:\\0A%lld\\0A# Num Counters:\\0A2\\0A# Counter Values:\\0A%lld\\0A%lld\\0A\\00"
 {counter_start} = external global [2 x i64]
 declare i32 @printf(ptr, ...)
 
 define i32 @main() {{
 entry:
-  %_1 = call i64 @keel_fn_classify(i64 5)
-  %_2 = call i64 @keel_fn_classify(i64 9)
-  %_3 = call i64 @keel_fn_classify(i64 -1)
-  %_4 = call i64 @keel_fn_classify(i64 3)
-  %_5 = call i64 @keel_fn_classify(i64 0)
-  %_6 = call i64 @keel_fn_classify(i64 11)
-  %_7 = call i64 @keel_fn_classify(i64 42)
-  %_8 = call i64 @keel_fn_classify(i64 -7)
-  %_9 = call i64 @keel_fn_classify(i64 8)
-  %_10 = call i64 @keel_fn_classify(i64 1)
+  %_1 = call i64 @kova_fn_classify(i64 5)
+  %_2 = call i64 @kova_fn_classify(i64 9)
+  %_3 = call i64 @kova_fn_classify(i64 -1)
+  %_4 = call i64 @kova_fn_classify(i64 3)
+  %_5 = call i64 @kova_fn_classify(i64 0)
+  %_6 = call i64 @kova_fn_classify(i64 11)
+  %_7 = call i64 @kova_fn_classify(i64 42)
+  %_8 = call i64 @kova_fn_classify(i64 -7)
+  %_9 = call i64 @kova_fn_classify(i64 8)
+  %_10 = call i64 @kova_fn_classify(i64 1)
   %c0 = load i64, ptr {counter_start}, align 8
   %p1 = getelementptr inbounds [2 x i64], ptr {counter_start}, i64 0, i64 1
   %c1 = load i64, ptr %p1, align 8
@@ -195,8 +195,8 @@ entry:
                 check=True,
             ).stdout
 
-            self.assertIn("FN:1,keel_fn_classify", lcov)
-            self.assertIn("FNDA:10,keel_fn_classify", lcov)
+            self.assertIn("FN:1,kova_fn_classify", lcov)
+            self.assertIn("FNDA:10,kova_fn_classify", lcov)
             self.assertIn("DA:3,7", lcov)
             self.assertIn("DA:5,3", lcov)
             self.assertIn("BRDA:2,0,0,7", lcov)

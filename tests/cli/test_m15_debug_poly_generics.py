@@ -136,7 +136,7 @@ class M15DebugPolyGenericsTest(unittest.TestCase):
         bin_poly, out_poly = self._build_and_run(proj, profile="debug", cache_root=proj, out_name="c_poly")
         self.assertEqual(out_poly, expected)
         syms_poly = _nm_symbols(bin_poly)
-        fold_poly = [s for s in syms_poly if "keel_fn_fold" in s]
+        fold_poly = [s for s in syms_poly if "kova_fn_fold" in s]
         self.assertEqual(len(fold_poly), 12, f"expected 12 polymorphic fold bodies, got {len(fold_poly)}: {fold_poly[:10]}")
         self.assertTrue(all("$poly$" in s for s in fold_poly), f"expected $poly$ symbols: {fold_poly}")
         self.assertEqual(sum(1 for s in syms_poly if "$dyn.cleanup" in s), 0)
@@ -148,7 +148,7 @@ class M15DebugPolyGenericsTest(unittest.TestCase):
         )
         self.assertEqual(out_mono, expected)
         syms_mono = _nm_symbols(bin_mono)
-        fold_mono = [s for s in syms_mono if "keel_fn_fold" in s]
+        fold_mono = [s for s in syms_mono if "kova_fn_fold" in s]
         self.assertEqual(len(fold_mono), 384, f"expected 384 monomorphized fold bodies, got {len(fold_mono)}")
         self.assertFalse(any("$poly$" in s for s in fold_mono))
 
@@ -156,7 +156,7 @@ class M15DebugPolyGenericsTest(unittest.TestCase):
         bin_poly2, out_poly2 = self._build_and_run(proj, profile="debug", cache_root=proj, out_name="c_poly")
         self.assertEqual(out_poly2, expected)
         syms_poly2 = _nm_symbols(bin_poly2)
-        fold_poly2 = [s for s in syms_poly2 if "keel_fn_fold" in s]
+        fold_poly2 = [s for s in syms_poly2 if "kova_fn_fold" in s]
         self.assertEqual(len(fold_poly2), 12)
 
         # 4) Release (--release) is 100% untouched (no $poly$ symbols).
@@ -217,8 +217,8 @@ pub fn main() -> i64 {
         self.assertEqual(out_dbg, "442")
         self.assertEqual(out_rel, "442")
         syms = _nm_symbols(bin_dbg)
-        apply_syms = [s for s in syms if "keel_fn_apply_one" in s]
-        combine_syms = [s for s in syms if "keel_fn_combine_two" in s]
+        apply_syms = [s for s in syms if "kova_fn_apply_one" in s]
+        combine_syms = [s for s in syms if "kova_fn_combine_two" in s]
         self.assertEqual(len(apply_syms), 1, f"expected 1 polymorphic apply_one, got {apply_syms}")
         self.assertEqual(len(combine_syms), 1, f"expected 1 polymorphic combine_two, got {combine_syms}")
         self.assertIn("$poly$", apply_syms[0])
@@ -377,19 +377,19 @@ pub fn main() -> i64 {
         syms = _nm_symbols(bin_dbg)
         # Ineligible functions must NOT have $poly$
         for fn_name in ("consume_step", "identity_step", "rebind_step", "run_mut", "with_const", "sized_step", "ct_step", "nosuspend_step", "multi_bound"):
-            fn_syms = [s for s in syms if f"keel_fn_{fn_name}" in s]
+            fn_syms = [s for s in syms if f"kova_fn_{fn_name}" in s]
             self.assertGreaterEqual(len(fn_syms), 2, f"expected monomorphized copies for {fn_name}, got {fn_syms}")
             self.assertFalse(any("$poly$" in s for s in fn_syms), f"{fn_name} must not lower polymorphically: {fn_syms}")
 
         # run_step should have exactly 1 $poly$ body (for PlainA/PlainB in main)
-        run_step_syms = [s for s in syms if "keel_fn_run_step" in s]
+        run_step_syms = [s for s in syms if "kova_fn_run_step" in s]
         self.assertEqual(len(run_step_syms), 1, f"expected 1 $poly$ run_step in {run_step_syms}")
         self.assertIn("$poly$", run_step_syms[0])
         # run_fast should have 1 $poly$ body (for main) plus monomorphized PlainA (for @no_suspend caller)
-        run_fast_syms = [s for s in syms if "keel_fn_run_fast" in s]
+        run_fast_syms = [s for s in syms if "kova_fn_run_fast" in s]
         self.assertTrue(any("$poly$" in s for s in run_fast_syms), f"expected $poly$ run_fast in {run_fast_syms}")
         self.assertTrue(any("PlainA" in s for s in run_fast_syms), f"expected monomorphized PlainA in {run_fast_syms}")
-        consume_syms = [s for s in syms if "keel_fn_consume_step" in s]
+        consume_syms = [s for s in syms if "kova_fn_consume_step" in s]
         self.assertTrue(any("OwnedOp" in s for s in consume_syms), f"expected monomorphized OwnedOp in {consume_syms}")
 
     def test_identical_static_diagnostics_vs_release_and_mono(self):

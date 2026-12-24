@@ -139,12 +139,12 @@ fn main() -> i64 {
 
 def extract_function_ir(ir: str, fn_name: str) -> str:
     pattern = re.compile(
-        rf"define[^\n]*@keel_fn_{re.escape(fn_name)}\b[^\n]*\{{.*?\n\}}",
+        rf"define[^\n]*@kova_fn_{re.escape(fn_name)}\b[^\n]*\{{.*?\n\}}",
         re.DOTALL,
     )
     match = pattern.search(ir)
     if not match:
-        raise AssertionError(f"missing @keel_fn_{fn_name} in emitted LLVM IR")
+        raise AssertionError(f"missing @kova_fn_{fn_name} in emitted LLVM IR")
     return match.group(0)
 
 

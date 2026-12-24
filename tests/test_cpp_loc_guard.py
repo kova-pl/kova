@@ -44,7 +44,7 @@ class CacheKeyTests(GuardTests):
     def setUp(self):
         super().setUp()
         self.inputs = {
-            HEADER: b"#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\r\n",
+            HEADER: b"#define KOVA_LLVM_BRIDGE_ABI_VERSION 1\r\n",
             SOURCE: b'#include "detail/emit.hpp"\nint emit() { return 1; }\n',
             PRIVATE_HEADER: b"int emit();\n",
         }
@@ -135,7 +135,7 @@ class CacheKeyTests(GuardTests):
         for content in (b"// Missing version\n", self.inputs[HEADER] * 2):
             with self.subTest(content=content):
                 self.write(HEADER, content)
-                with self.assertRaisesRegex(ValueError, "KEEL_LLVM_BRIDGE_ABI_VERSION"):
+                with self.assertRaisesRegex(ValueError, "KOVA_LLVM_BRIDGE_ABI_VERSION"):
                     self.key()
 
     def test_cache_key_cli_uses_supplied_configuration(self):
@@ -150,7 +150,7 @@ class CacheKeyTests(GuardTests):
 
 class LocReportTests(GuardTests):
     def test_fixed_scope_and_physical_lines(self):
-        self.write(HEADER, b"#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\r\n")
+        self.write(HEADER, b"#define KOVA_LLVM_BRIDGE_ABI_VERSION 1\r\n")
         self.write(SOURCE, b"// comment\r\n\r\nint emit() {\r\n    return 1;\r\n}")
         self.write("src/build/options.inc", b"int option;\n")
         self.write("include/keel/types.HPP", b"\n")

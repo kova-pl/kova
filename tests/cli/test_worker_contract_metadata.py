@@ -131,7 +131,7 @@ def test_incremental_build_rechecks_unchanged_consumer_on_contract_change(kova, 
     monkeypatch.setenv("KEEL_NO_CACHE", "0")
     monkeypatch.setenv("KEEL_FRONTEND_CACHE", "1")
     monkeypatch.setenv("KEEL_CGU_CACHE", "1")
-    monkeypatch.setenv("KEEL_CGU_MODE", "per-module")
+    monkeypatch.setenv("KOVA_CGU_MODE", "per-module")
     (kova.directory / "project/src").mkdir(parents=True)
     kova.source("project/mod.kova", 'Mod { name: "callbacks", paths: ["src"] }\n')
     kova.source("project/src/main.kova", CONSUMER)

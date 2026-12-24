@@ -849,7 +849,7 @@ static void allocation_audit_json(const keel_test_domain_t* td, char json[audit_
     const size_t length = keel_test_domain_audit_json(td, json, audit_json_capacity); assert(length > 0 && length < audit_json_capacity && json[length - 1] == '}');
 }
 static char* save_track_alloc_env(void) {
-    const char* original = getenv("KEEL_TRACK_ALLOC");
+    const char* original = getenv("KOVA_TRACK_ALLOC");
     if (!original) return NULL;
     const size_t size = strlen(original) + 1; char* saved = malloc(size); assert(saved); memcpy(saved, original, size);
     return saved;
@@ -858,9 +858,9 @@ enum { resource_site_capacity = sizeof("\"resource_id\":,") + 3 * sizeof(uintptr
 static void format_resource_site(char site[resource_site_capacity], const void* resource) { (void)snprintf(site, resource_site_capacity, "\"resource_id\":%" PRIuPTR ",", (uintptr_t)resource); }
 static void set_track_alloc_env(const char* category) {
 #if defined(_WIN32)
-    assert(_putenv_s("KEEL_TRACK_ALLOC", category ? category : "") == 0);
+    assert(_putenv_s("KOVA_TRACK_ALLOC", category ? category : "") == 0);
 #else
-    assert((category ? setenv("KEEL_TRACK_ALLOC", category, 1) : unsetenv("KEEL_TRACK_ALLOC")) == 0);
+    assert((category ? setenv("KOVA_TRACK_ALLOC", category, 1) : unsetenv("KOVA_TRACK_ALLOC")) == 0);
 #endif
 }
 

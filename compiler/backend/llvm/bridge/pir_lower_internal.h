@@ -24,7 +24,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::pir {
+namespace kova::pir {
 
 void apply_kpgo(llvm::Module& module);
 
@@ -348,7 +348,7 @@ private:
                                    bool is_vararg = false);
     llvm::CallInst* create_coerced_call(llvm::Function* fn, llvm::ArrayRef<llvm::Value*> args);
     llvm::GlobalVariable* get_c_string_global(std::string_view bytes);
-    llvm::Constant* make_keel_text_constant(std::string_view raw_bytes);
+    llvm::Constant* make_kova_text_constant(std::string_view raw_bytes);
     llvm::Value* make_zero_value(uint32_t type_id, std::string& err);
     llvm::Type* width_sym_to_type(uint32_t sym_id, uint32_t fallback_type_id, std::string& err);
     bool parse_tagged_args(uint32_t start, uint32_t word_len, std::vector<TaggedArg>& out, std::string& err);
@@ -505,6 +505,6 @@ private:
     llvm::MDNode* md_tbaa_tag_ = nullptr;
 };
 
-} // namespace keel::pir
+} // namespace kova::pir
 
 #endif // KOVA_LLVM_BRIDGE_PIR_LOWER_INTERNAL_H

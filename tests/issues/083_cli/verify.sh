@@ -19,7 +19,7 @@ cp -R "$root/core" "$root/runtime" "$root/std" "$scratch/"
 kova="$scratch/bin/kova"
 export KEEL_INSTALLED_ROOT="$scratch" KEEL_SOURCE_ROOT="$scratch"
 export KEEL_STD_DIR="$scratch/std" KOVA_STD_DIR="$scratch/std"
-unset KEEL_COMPLETE MYAPP_CONFIG PORT
+unset KOVA_COMPLETE MYAPP_CONFIG PORT
 
 expect_output() {
     local expected=$1
@@ -38,12 +38,12 @@ verify_mode() {
     done
     expect_output $'application side effect\n' "$kova" run "$fixtures/completion.kova" "$@" -- s --package done
     expect_output $'packages/api v2\npackages/api-tests\n' \
-        env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
+        env KOVA_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
     expect_output $'--package=packages/api v2\n--package=packages/api-tests\n' \
-        env KEEL_COMPLETE=zsh "$kova" run "$fixtures/completion.kova" "$@" -- s --package=packages/api
+        env KOVA_COMPLETE=zsh "$kova" run "$fixtures/completion.kova" "$@" -- s --package=packages/api
     expect_output $'packages/api v2\tworkspace package\npackages/api-tests\ttests\n' \
-        env KEEL_COMPLETE=fish "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
-    expect_output '' env KEEL_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package missing
+        env KOVA_COMPLETE=fish "$kova" run "$fixtures/completion.kova" "$@" -- s --package packages/api
+    expect_output '' env KOVA_COMPLETE=bash "$kova" run "$fixtures/completion.kova" "$@" -- s --package missing
 }
 
 for fixture in matches tables completion; do

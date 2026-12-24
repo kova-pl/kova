@@ -163,7 +163,7 @@ class CguM14ScalingTests(unittest.TestCase):
                     archive = root / f"app-{requested}.a"
                     env = clean_env(root / f"cache-{requested}")
                     env.update(
-                        KEEL_KEEP_SELF_LINK_ARCHIVE="1",
+                        KOVA_KEEP_SELF_LINK_ARCHIVE="1",
                         KEEL_CGU_CACHE="0",
                         KEEL_FRONTEND_CACHE="0",
                         KEEL_CGU_COUNT=requested,

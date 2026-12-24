@@ -25,7 +25,7 @@ import native_sdk_pack as sdk
 HEADER = """\
 #ifndef LLVM_BRIDGE_H
 #define LLVM_BRIDGE_H
-#define KEEL_LLVM_BRIDGE_ABI_VERSION 7
+#define KOVA_LLVM_BRIDGE_ABI_VERSION 7
 #endif
 """
 

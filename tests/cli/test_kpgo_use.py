@@ -13,7 +13,7 @@ FIXTURE = ROOT / "tests/pgo/use.kova"
 
 
 def function(ir, name):
-    match = re.search(rf"^define .*?@keel_fn_{name}\(.*? #(\d+).*?\n([\s\S]*?)^}}", ir, re.M)
+    match = re.search(rf"^define .*?@kova_fn_{name}\(.*? #(\d+).*?\n([\s\S]*?)^}}", ir, re.M)
     attrs = re.search(rf"^attributes #{match[1]} = (.*)$", ir, re.M)
     return match[2], attrs[1].split(), match.start()
 
@@ -158,7 +158,7 @@ class KpgoUse(unittest.TestCase):
         groups = []
         for obj in objects:
             symbols = subprocess.check_output(["nm", obj], text=True, timeout=240)
-            groups.append(set(re.findall(r" [Tt] _?keel_fn_step([1-4])$", symbols, re.M)))
+            groups.append(set(re.findall(r" [Tt] _?kova_fn_step([1-4])$", symbols, re.M)))
         self.assertIn(set("1234"), groups)
 
 

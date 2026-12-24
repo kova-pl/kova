@@ -422,12 +422,12 @@ def check_arrays(probe, work):
 
     folded = write(work, "folded.kir", CONSTANT_INDEX)
     ir = checked(probe, "llvm", folded, 3).decode()
-    main = function_body(ir, "@keel_fn_main")
+    main = function_body(ir, "@kova_fn_main")
     assert main and "keel_trap" not in main, ir
 
     packed = write(work, "packed-array.kir", PACKED_ARRAY)
     ir = checked(probe, "llvm", packed, 0).decode()
-    main = function_body(ir, "@keel_fn_main")
+    main = function_body(ir, "@kova_fn_main")
     assert re.search(r"\bload i64\b[^\n]*\balign 1\b", main), main
     assert re.search(r"\bstore i64\b[^\n]*\balign 1\b", main), main
 
@@ -483,7 +483,7 @@ def check_release_size_and_strip(probe, work):
 
     if sys.platform == "linux":
         ir = checked(probe, "llvm", hello, 3).decode()
-        main = function_body(ir, "@keel_fn_main")
+        main = function_body(ir, "@kova_fn_main")
         assert "@keel_print_i64(i64 42)" in main, main
         # The externally visible function survives LLVM O3. Section GC must
         # remove it from the executable because nothing references it.
@@ -579,13 +579,13 @@ def check_inline_select(compiler, work):
 def check_invariant_and_context_hoisting(compiler, work):
     source = write(work, "dyn.kova", DYN_CALL)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    body = function_body(ir, "@keel_fn_read")
+    body = function_body(ir, "@kova_fn_read")
     slot = re.search(r"(%[\w.]+) = load ptr, [^\n]*!invariant\.load", body)
     assert slot and re.search(r"call i64 " + re.escape(slot[1]) + r"\(", body), body
 
     source = write(work, "context.kova", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    body = function_body(ir, "@keel_fn_contextual")
+    body = function_body(ir, "@kova_fn_contextual")
     lookup = next((block for block in body.split("\n\n") if "@keel_evidence_manager_get" in block), "")
     assert lookup and "phi " not in lookup, body
     assert body.count("call ptr @keel_evidence_manager_get") == 1, body
@@ -598,7 +598,7 @@ def check_logical_short_circuit(compiler, work):
     source = write(work, "short_circuit.kova", SHORT_CIRCUIT)
     debug = work / ("short-circuit-debug" + EXE)
     ir = build_source(compiler, source, debug, 0)
-    main = function_body(ir, "@keel_fn_main")
+    main = function_body(ir, "@kova_fn_main")
     assert "phi i1" in main, ir
     assert "logic.and.rhs" in main, main
     assert "keel_trap" in main, main
@@ -617,12 +617,12 @@ def check_compact_result_returns(compiler, work):
     assert target, ir
     arch = target[1].split("-")[0]
     if arch in {"aarch64", "arm64"} or (arch == "x86_64" and sys.platform != "win32"):
-        assert "define { i64, i64 } @keel_fn_result_leaf(" in ir, ir
-        assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
+        assert "define { i64, i64 } @kova_fn_result_leaf(" in ir, ir
+        assert "define { i64, i64 } @kova_fn_result_forward(" in ir, ir
         # The optimized caller can resolve the function pointer statically.
         # The callback entry must still use the indirect-call result ABI.
         assert re.search(
-            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
+            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @kova_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,
         ), ir
     assert checked(executable, combined=True) == b"leave forward\n" * 4

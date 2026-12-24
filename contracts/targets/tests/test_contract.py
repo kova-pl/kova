@@ -296,7 +296,7 @@ class ContractTests(unittest.TestCase):
         )
         wasm = contract.expected["targets"]["wasm32-wasip2"]["execution"]
         self.assertEqual(wasm["kind"], "wasm-export")
-        self.assertEqual(wasm["export"], "keel_fn_main")
+        self.assertEqual(wasm["export"], "kova_fn_main")
         self.assertEqual(wasm["return"], 0)
 
     def test_elf_static_gate_inspection(self) -> None:
@@ -324,7 +324,7 @@ class ContractTests(unittest.TestCase):
         target = "wasm32-wasip2"
         descriptor = verify.load_json(ROOT / "targets" / f"{target}.json")
         header = b"\0asm\x01\0\0\0"
-        export = b"\x07\x10\x01\x0ckeel_fn_main"
+        export = b"\x07\x10\x01\x0ckova_fn_main"
         function = bytes.fromhex("0105016000017f 03020100") + export + bytes.fromhex("0000 0a0601040041000b")
         global_value = bytes.fromhex("0606017f0041000b") + export + bytes.fromhex("0300")
         with tempfile.TemporaryDirectory() as name:
@@ -335,8 +335,8 @@ class ContractTests(unittest.TestCase):
                     info = verify.parse_wasm_artifact(data)
                     self.assertEqual(info["version"], 1)
                     self.assertEqual(info["imports"], 0)
-                    self.assertEqual(info["exports"], ["keel_fn_main"])
-                    self.assertEqual(info["export_kinds"], {"keel_fn_main": kind})
+                    self.assertEqual(info["exports"], ["kova_fn_main"])
+                    self.assertEqual(info["export_kinds"], {"kova_fn_main": kind})
                     path.write_bytes(data)
                     findings = verify.Findings()
                     verify.check_artifact(findings, target, descriptor, path)

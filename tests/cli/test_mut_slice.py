@@ -1155,7 +1155,7 @@ fn main() -> i64 {
             res = self.run_kova("check", "--emit-llvm", "-O3", str(p), cwd=work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             ir = res.stdout
-            m = re.search(r"define[^\n]*@keel_fn_vec_add\(([^\n]*)\)[^\n]*\{", ir)
+            m = re.search(r"define[^\n]*@kova_fn_vec_add\(([^\n]*)\)[^\n]*\{", ir)
             self.assertIsNotNone(m, f"vec_add IR signature not found:\n{ir[:2000]}")
             sig = m.group(1)
             self.assertGreaterEqual(

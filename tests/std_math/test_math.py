@@ -80,7 +80,7 @@ def main():
                 run([options.node, "--input-type=module", "-e",
                      'import {readFileSync} from "node:fs"; import assert from "node:assert/strict";'
                      'const {instance} = await WebAssembly.instantiate(readFileSync(process.argv[1]));'
-                     'assert.equal(instance.exports.keel_fn_main(), 0n);', str(artifact)], env, log)
+                     'assert.equal(instance.exports.kova_fn_main(), 0n);', str(artifact)], env, log)
         ir_command = [compiler, "check", str(HERE / "intrinsics.kova"), "--emit-llvm"]
         run([*ir_command, "-O2"], env, log)
         check_intrinsics(log.read_text(), "native")

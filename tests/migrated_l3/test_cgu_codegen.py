@@ -513,7 +513,7 @@ class CguCodegenTests(unittest.TestCase):
         self.command(self.compiler, "check", path)
         llvm = self.source_llvm(path)
         self.assertRegex(
-            llvm, r"@keel_fn_query\(ptr nonnull %a(?:\.\d+)?, ptr nonnull %b(?:\.\d+)?, "
+            llvm, r"@kova_fn_query\(ptr nonnull %a(?:\.\d+)?, ptr nonnull %b(?:\.\d+)?, "
                   r"ptr nonnull %c(?:\.\d+)?, ptr %optional(?:\.\d+)?\)",
         )
         self.assertRegex(llvm, r"load ptr, [^\n]*!nonnull")
@@ -555,7 +555,7 @@ class CguCodegenTests(unittest.TestCase):
             with self.subTest(declarations=declarations):
                 llvm = self.inspect("KIR 2\n" + declarations + CLEANUP_CALLBACKS)
                 self.assertIn("declare void @keel_cleanup_push(i64, i32, i64, i64)", llvm)
-                self.assertIn("ptrtoint (ptr @keel_fn_cleanup to i64)", llvm)
+                self.assertIn("ptrtoint (ptr @kova_fn_cleanup to i64)", llvm)
 
         for body, diagnostic in (
             (CLEANUP_WORD + CLEANUP_WORD, "duplicate function"),
@@ -583,19 +583,19 @@ class CguCodegenTests(unittest.TestCase):
         nm = shutil.which("llvm-nm") or shutil.which("nm")
         if nm is None:
             self.skipTest("Object symbol inspection requires llvm-nm or nm")
-        analyzer = "keel_fn_stage1_analyze_snapshot"
-        probe = "keel_fn_stage1_analyzer_available"
-        formatter = "keel_fn_stage1_format_source"
+        analyzer = "kova_fn_stage1_analyze_snapshot"
+        probe = "kova_fn_stage1_analyzer_available"
+        formatter = "kova_fn_stage1_format_source"
         if sys.platform == "win32":
-            mismatched_expected = {"keel_fn_main", "main"}
+            mismatched_expected = {"kova_fn_main", "main"}
             mismatched_absent = {analyzer, formatter, analyzer + ".value", formatter + ".value"}
         else:
             mismatched_expected = {analyzer, formatter}
             mismatched_absent = {analyzer + ".value", formatter + ".value"}
         llvm = self.inspect(MISMATCHED_HOST_ENTRIES)
         for name in ("stage1_analyze_snapshot", "stage1_format_source"):
-            self.assertRegex(llvm, rf'define [^\n]+ @(?:"keel_fn_{name}"|keel_fn_{name})\(')
-            self.assertNotIn(f'@keel_fn_{name}.value', llvm)
+            self.assertRegex(llvm, rf'define [^\n]+ @(?:"kova_fn_{name}"|kova_fn_{name})\(')
+            self.assertNotIn(f'@kova_fn_{name}.value', llvm)
         for name, kir, expected, absent in (
             ("host-entry", HOST_ENTRIES,
              {analyzer, probe, formatter, analyzer + ".value", formatter + ".value"}, set()),
@@ -634,18 +634,18 @@ ENDFN
                               f"{arch}-pc-windows-msvc", self.work / "coff-release.o")
         self.verify_llvm(result.stdout)
         ir = result.stdout.decode()
-        self.assertIn('define internal void @"keel_fn_unused_optional_feature"(', ir)
+        self.assertIn('define internal void @"kova_fn_unused_optional_feature"(', ir)
         self.assertIn('call void @"unresolved_optional_runtime_feature"(', ir)
         self.assertIn('define i32 @main(', ir)
-        self.assertIn('define i64 @"keel_fn_main"(', ir)
-        self.assertIn('define i64 @"keel_fn_exported"(', ir)
+        self.assertIn('define i64 @"kova_fn_main"(', ir)
+        self.assertIn('define i64 @"kova_fn_exported"(', ir)
         self.assertIn('define dllexport i64 @"coff_public_function"(', ir)
         for name in ("stage1_analyze_snapshot", "stage1_format_source"):
-            self.assertIn(f'define %keel.text @"keel_fn_{name}.value"(', ir)
-            self.assertIn(f'define dllexport ptr @"keel_fn_{name}"(', ir)
+            self.assertIn(f'define %keel.text @"kova_fn_{name}.value"(', ir)
+            self.assertIn(f'define dllexport ptr @"kova_fn_{name}"(', ir)
         for name, return_type in (("stage1_analyzer_available", "i64"),
                                   ("stage1_format_available", "i64"), ("keel_vthread_entry", "void")):
-            self.assertIn(f'define {return_type} @"keel_fn_{name}"(', ir)
+            self.assertIn(f'define {return_type} @"kova_fn_{name}"(', ir)
 
     @unittest.skipUnless(sys.platform == "win32", "requires a native COFF link")
     def test_coff_release_kept_object_links_without_optional_extern(self):
@@ -754,7 +754,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
             with self.subTest(private_trait=private_is_direct):
                 llvm = self.inspect(kir, optimized=True)
                 for name, is_direct in (("private_call", private_is_direct), ("public_call", False)):
-                    (body,) = re.findall(rf"^define [^\n]*@keel_fn_{name}\([^\n]*\n(.*?)^}}",
+                    (body,) = re.findall(rf"^define [^\n]*@kova_fn_{name}\([^\n]*\n(.*?)^}}",
                                          llvm, flags=re.MULTILINE | re.DOTALL)
                     if is_direct:
                         self.assertIn("ret i64 42", body)
@@ -800,11 +800,11 @@ CTX_SLOT other "widget-fp" "widget.slot"
         if sys.platform == "darwin":
             symbols = self.command("nm", "-gU", library).stdout.decode()
             self.assertNotIn("_main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
-            self.assertNotIn("_keel_fn_", symbols)
+            self.assertNotIn("_kova_fn_", symbols)
         elif sys.platform != "win32":
             symbols = self.command("nm", "-D", "--defined-only", library).stdout.decode()
             self.assertNotIn("main", {line.split()[-1] for line in symbols.splitlines() if line.split()})
-            self.assertNotIn("keel_fn_", symbols)
+            self.assertNotIn("kova_fn_", symbols)
 
     def test_default_debug_cache(self):
         kir = synthetic_kir()
@@ -821,7 +821,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
                 self.assertTrue((self.work / obj).is_file(), obj)
 
     def test_retained_self_link_archive_uses_the_cgu_cache(self):
-        self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="",
+        self.env.update(KOVA_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="",
                         KEEL_FRONTEND_CACHE="1", KOVA_CACHE_STATS="1", KEEL_CGU_COUNT="2")
         helper = Path(__file__).resolve().parents[2] / "scripts/ci_cache_helper.py"
         helpers = "".join(f"pub fn helper{i}() -> i64 {{ return {i} }}\n" for i in range(8))

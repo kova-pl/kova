@@ -152,10 +152,10 @@ def function(ir, symbol):
 
 
 def test_param_and_scalar_signature_invariants(debug, optimized):
-    result, params, _ = function(debug, "keel_fn_sync_increment")
+    result, params, _ = function(debug, "kova_fn_sync_increment")
     assert result == "i32" and re.fullmatch(rf"i32 {SSA}", params), (result, params)
 
-    result, params, body = function(debug, "keel_fn_modal_borrows")
+    result, params, body = function(debug, "kova_fn_modal_borrows")
     assert "readonly" not in params.split(", ", 1)[0].split(), params
     packed = params.rsplit(", ", 1)[1]
     assert "align" not in packed.split(), packed
@@ -163,22 +163,22 @@ def test_param_and_scalar_signature_invariants(debug, optimized):
     # C8 rejects returning caller-owned references; inspect a copied scalar.
     assert result == "i64", result
 
-    _, params, _ = function(optimized, "keel_fn_modal_borrows")
+    _, params, _ = function(optimized, "kova_fn_modal_borrows")
     dst, src, _ = re.split(r", (?![^()]*\))", params)
     assert "readonly" not in dst.split(), dst
     assert "readonly" in src.split() and "noalias" not in src.split(), src
 
-    _, params, _ = function(debug, "keel_fn_slice_accepts_empty")
+    _, params, _ = function(debug, "kova_fn_slice_accepts_empty")
     assert re.fullmatch(rf"\{{ ptr, i64 \}} {SSA}", params), params
-    _, _, body = function(debug, "keel_fn_empty_slice")
+    _, _, body = function(debug, "kova_fn_empty_slice")
     assert "store { ptr, i64 } zeroinitializer" in body, body
-    assert "call i64 @keel_fn_slice_accepts_empty({ ptr, i64 }" in body, body
-    _, _, body = function(optimized, "keel_fn_empty_slice")
+    assert "call i64 @kova_fn_slice_accepts_empty({ ptr, i64 }" in body, body
+    _, _, body = function(optimized, "kova_fn_empty_slice")
     assert "ret i64 0" in body, body
 
 
 def test_fresh_unique_return(optimized):
-    result, _, body = function(optimized, "keel_fn_allocate_unique")
+    result, _, body = function(optimized, "kova_fn_allocate_unique")
     assert "noundef" in result.split() and result.endswith(" ptr"), result
     allocated = re.search(rf"^  ({SSA}) = .*call ptr @keel_arena_alloc\(ptr null, i64 32\)", body, re.M)
     assert allocated, body
@@ -228,37 +228,37 @@ def dispatch_slots(body):
 
 
 def test_dyn_vtable_invariant_load_eliminates_reload(debug, optimized):
-    _, _, before = function(debug, "keel_fn_dispatch_twice")
+    _, _, before = function(debug, "kova_fn_dispatch_twice")
     first, second = dispatch_slots(before)
     assert first != second, before
     for slot in (first, second):
         assert re.search(rf"^  {re.escape(slot)} = load ptr, .* !invariant\.load !\d+", before, re.M), before
 
-    _, _, after = function(optimized, "keel_fn_dispatch_twice")
+    _, _, after = function(optimized, "kova_fn_dispatch_twice")
     first, second = dispatch_slots(after)
     assert first == second and re.findall(LOAD, after, re.M) == [first], after
     assert re.search(rf"^  {re.escape(first)} = load ptr, .* !invariant\.load !\d+", after, re.M), after
 
 
 def test_raw_byte_provenance_and_optimization(debug, o2, o3):
-    _, _, copy = function(o2, "keel_fn_copy_wire_view")
+    _, _, copy = function(o2, "kova_fn_copy_wire_view")
     storage = re.search(rf"^  ({SSA}) = alloca \[64 x i8\], align (\d+)$", copy, re.M)
     assert storage, copy
     assert re.search(rf"\bcall void @llvm\.memcpy\.p0\.p0\.i64\(ptr [^,]*\balign {storage[2]} [^,]*"
                      rf"{re.escape(storage[1])}, ptr [^,]*\balign 1 [^,]+, i64 64, i1 false\)", copy), copy
 
-    _, _, guarded = function(debug, "keel_fn_guarded_add")
+    _, _, guarded = function(debug, "kova_fn_guarded_add")
     assert OVERFLOW_I32 in guarded and "@keel_trap" in guarded, guarded
     for ir in (o2, o3):
-        _, _, guarded = function(ir, "keel_fn_guarded_add")
-        _, _, unguarded = function(ir, "keel_fn_sync_increment")
+        _, _, guarded = function(ir, "kova_fn_guarded_add")
+        _, _, unguarded = function(ir, "kova_fn_sync_increment")
         assert OVERFLOW_I32 not in guarded and "@keel_trap" not in guarded, guarded
         assert OVERFLOW_I32 in unguarded and "@keel_trap" in unguarded, unguarded
 
 
 def test_backend_vtable_provenance(debug):
-    _, _, known = function(debug, "keel_fn_known_receiver")
-    _, _, opaque = function(debug, "keel_fn_opaque_receiver")
+    _, _, known = function(debug, "kova_fn_known_receiver")
+    _, _, opaque = function(debug, "kova_fn_opaque_receiver")
     table = re.search(r'\binsertvalue [^\n]+, ptr (@"[^"\n]+"), 1\b', known)
     assert table, known
     assert re.search(rf"^{re.escape(table[1])} = internal unnamed_addr constant ", debug, re.M), table[1]
@@ -363,7 +363,7 @@ fn main() -> void {{
 """)
     (work / "branches.kova").write_text("\n".join(source), encoding="utf-8")
     ir = run(work, compiler, "check", "branches.kova", "-O0", "--emit-llvm", "--verify-llvm")
-    _, _, body = function(ir, "keel_fn_stack_branches")
+    _, _, body = function(ir, "kova_fn_stack_branches")
     slots = {slot for slot, count, bits in re.findall(
         r"^  (%[\w.]+) = alloca \[(\d+) x i(\d+)\]", body, re.M
     ) if int(count) * int(bits) >= elements * 64}
@@ -376,8 +376,8 @@ fn main() -> void {{
             assert f"@llvm.lifetime.end.p0(ptr {slot})" in body, slot
 
     check_lifetimes(body, slots)
-    _, _, calls = function(ir, "keel_fn_verify_calls")
-    assert calls.count("call [4 x i64] @keel_fn_return_array(") == call_branches * 2
+    _, _, calls = function(ir, "kova_fn_verify_calls")
+    assert calls.count("call [4 x i64] @kova_fn_return_array(") == call_branches * 2
     concats = re.findall(r"call void @keel_str_value_concat\(([^\n]*)\)", calls)
     assert len(concats) == call_branches * 2
     results = set()
@@ -387,7 +387,7 @@ fn main() -> void {{
         results.add(addresses[0])
     assert len(results) <= 3, results
     check_lifetimes(calls, results)
-    _, _, loop = function(ir, "keel_fn_verify_loop")
+    _, _, loop = function(ir, "kova_fn_verify_loop")
     arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
     # Deferred bodies are expanded at exits. Their captured aggregate and its
     # initial copy must survive continue, break and suspension without a reuse

@@ -28,7 +28,7 @@ class RealExampleTests(unittest.TestCase):
             # The installed compiler checks private std imports against its distribution root.
             cls.env["KEEL_INSTALLED_ROOT"] = str(std_dir.parent)
         cls.env["KEEL_NO_CACHE"] = "1"
-        cls.env.pop("KEEL_COMPLETE", None)
+        cls.env.pop("KOVA_COMPLETE", None)
 
     def setUp(self):
         work_dir = tempfile.TemporaryDirectory(prefix="kova-example-")

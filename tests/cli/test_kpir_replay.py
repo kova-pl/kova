@@ -189,7 +189,7 @@ fn main() -> i64 {
         def run_build(replay_flag, expected_status):
             out = self.root / "parity"
             out.unlink(missing_ok=True)
-            env = dict(self.compiler_env, KOVA_KPIR_REPLAY=replay_flag, KEEL_CGU_MODE="per-module")
+            env = dict(self.compiler_env, KOVA_KPIR_REPLAY=replay_flag, KOVA_CGU_MODE="per-module")
             proc = subprocess.run(
                 [self.compiler, "build", ".", "--opt=0", "-o", out],
                 cwd=self.root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,

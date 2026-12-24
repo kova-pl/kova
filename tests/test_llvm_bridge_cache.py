@@ -104,7 +104,7 @@ class BridgeCacheTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve() / "checkout"
         (self.root / HEADER).parent.mkdir(parents=True)
-        (self.root / HEADER).write_text("#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        (self.root / HEADER).write_text("#define KOVA_LLVM_BRIDGE_ABI_VERSION 1\n")
         (self.root / SOURCE).write_text("int emit() { return 1; }\n")
         (self.root / RELOCATOR).parent.mkdir(parents=True)
         (self.root / RELOCATOR).write_text("/* shared relocator */\n")
@@ -192,7 +192,7 @@ class BridgeCacheTests(unittest.TestCase):
                 keys.add(key)
         for file, contents in (
             (SOURCE, "int emit() { return 2; }\n"),
-            (HEADER, "#define KEEL_LLVM_BRIDGE_ABI_VERSION 2\n"),
+            (HEADER, "#define KOVA_LLVM_BRIDGE_ABI_VERSION 2\n"),
             (RELOCATOR, "/* updated relocator */\n"),
         ):
             with self.subTest(file=file):

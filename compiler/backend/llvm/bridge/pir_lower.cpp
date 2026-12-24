@@ -30,9 +30,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::pir {
+namespace kova::pir {
 
-using namespace keel::cbpir;
+using namespace kova::cbpir;
 
 // Consume the private annotations from the K1 anchor pass before verification.
 void apply_kpgo(llvm::Module& module) {
@@ -1041,7 +1041,7 @@ bool PirLowerer::emit_globals(std::string& err) {
                 }
             }
             if (cell_name.empty()) {
-                cell_name = "keel_fn_" + std::string(gname) + ".cell";
+                cell_name = "kova_fn_" + std::string(gname) + ".cell";
             }
             llvm::Type* slot_ty = types_.get_type(g.type_id, err);
             if (!slot_ty) return false;
@@ -2417,4 +2417,4 @@ bool lower_cbpir_to_module(const cbpir::CbpirView& view, const PirLowerConfig& c
     return lowerer.run(err);
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

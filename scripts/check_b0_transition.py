@@ -16,7 +16,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROBE = "keel_fn_affine_drop_probe"
+PROBE = "kova_fn_affine_drop_probe"
 
 
 def run(*args, env=None):

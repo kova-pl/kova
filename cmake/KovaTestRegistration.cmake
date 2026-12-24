@@ -152,7 +152,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
             --checkout-imports "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
         ENV
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
+            "KOVA_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KEEL_CGU_JOBS=1"
             "KEEL_INSTALLED_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
             "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"

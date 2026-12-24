@@ -155,7 +155,7 @@ fn main() -> i64 {
 
 def _extract_fn_ir(ir: str, name: str) -> str:
     match = re.search(
-        rf'(?ms)^define [^\n]*@"?(?:keel_fn_)?{re.escape(name)}"?\([^\n]*\n(.*?)^\}}',
+        rf'(?ms)^define [^\n]*@"?(?:kova_fn_)?{re.escape(name)}"?\([^\n]*\n(.*?)^\}}',
         ir,
     )
     if match is None:

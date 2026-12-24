@@ -37,7 +37,7 @@ def verify(bash, adapter, app):
         setup = (
             "set -o emacs; "
             "issue83-cli() { "
-            f'if [[ $KEEL_COMPLETE == bash ]]; then {shlex.quote(app)} "$@"; '
+            f'if [[ $KOVA_COMPLETE == bash ]]; then {shlex.quote(app)} "$@"; '
             """else printf 'ARG=<%s>\\n' "$@"; fi; }; """
             f"source {shlex.quote(adapter)}\n"
         )

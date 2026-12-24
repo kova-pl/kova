@@ -150,7 +150,7 @@ class M17PerfCacheTests(unittest.TestCase):
         )
         self._run_bin(out, expected_rc=0, expected_stdout=str(expected_output("C")))
         syms_first = _nm_symbols(out)
-        fold_syms = [s for s in syms_first if "keel_fn_fold" in s]
+        fold_syms = [s for s in syms_first if "kova_fn_fold" in s]
         self.assertEqual(len(fold_syms), 12, f"expected 12 $poly fold functions, got {len(fold_syms)}")
         self.assertTrue(all("$poly$" in s for s in fold_syms))
 
@@ -183,7 +183,7 @@ class M17PerfCacheTests(unittest.TestCase):
         )
         self._run_bin(out_mono, expected_rc=0, expected_stdout=str(expected_output("C") + 2))
         syms_mono = _nm_symbols(out_mono)
-        fold_mono = [s for s in syms_mono if "keel_fn_fold" in s]
+        fold_mono = [s for s in syms_mono if "kova_fn_fold" in s]
         self.assertEqual(len(fold_mono), 384)
         self.assertFalse(any("$poly$" in s for s in fold_mono))
 

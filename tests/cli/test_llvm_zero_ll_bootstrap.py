@@ -39,9 +39,27 @@ def native_triple():
 
 class LlvmZeroLlBootstrap(CompilerTest):
     def setUp(self):
+        cache_dir = str(self.directory / "cache")
+        self.env = dict(
+            type(self).env,
+            KOVA_CACHE_DIR=cache_dir,
+            KEEL_CACHE_DIR=cache_dir,
+            KOVA_GLOBAL_CACHE_DIR=cache_dir,
+            KEEL_GLOBAL_CACHE_DIR=cache_dir,
+        )
         self.trace = dict(
-            self.env, KOVA_LLVM_IR_TRACE="1", KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0",
-            KEEL_CGU_CACHE="0", KEEL_CACHE_ACCEL="0", KEEL_CGU_COUNT="1",
+            self.env,
+            KOVA_LLVM_IR_TRACE="1",
+            KOVA_NO_CACHE="1",
+            KEEL_NO_CACHE="1",
+            KOVA_FRONTEND_CACHE="0",
+            KEEL_FRONTEND_CACHE="0",
+            KOVA_CGU_CACHE="0",
+            KEEL_CGU_CACHE="0",
+            KOVA_CACHE_ACCEL="0",
+            KEEL_CACHE_ACCEL="0",
+            KOVA_CGU_COUNT="1",
+            KEEL_CGU_COUNT="1",
         )
         self.source = self.directory / "scalar.kova"
         self.source.write_text("""\
@@ -79,10 +97,19 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
             self.assertCountEqual(monolithic, [(index, cgus) for index in range(cgus)])
 
     def test_trace_disables_all_compilation_caches(self):
-        for key in ("KEEL_NO_CACHE", "KEEL_CGU_CACHE", "KEEL_FRONTEND_CACHE", "KEEL_CACHE_ACCEL"):
+        for key in (
+            "KOVA_NO_CACHE", "KEEL_NO_CACHE",
+            "KOVA_CGU_CACHE", "KEEL_CGU_CACHE",
+            "KOVA_FRONTEND_CACHE", "KEEL_FRONTEND_CACHE",
+            "KOVA_CACHE_ACCEL", "KEEL_CACHE_ACCEL",
+        ):
             with self.subTest(key=key):
-                expected = "1" if key == "KEEL_NO_CACHE" else "0"
+                expected = "1" if key.endswith("_NO_CACHE") else "0"
                 self.assertEqual(self.trace[key], expected)
+        expected_cache = str(self.directory / "cache")
+        for key in ("KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KOVA_GLOBAL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
+            with self.subTest(key=key):
+                self.assertEqual(self.trace[key], expected_cache)
 
     def test_debug_parallel_deep_left_operands(self):
         # A Debug compiler used to recurse through lil_expr + lil_operand
@@ -107,7 +134,14 @@ fn main() -> i64 {
     return 0
 }
 """, encoding="utf-8")
-        env = dict(self.trace, KEEL_CGU_MODE="consistent-hash", KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="3")
+        env = dict(
+            self.trace,
+            KOVA_CGU_MODE="consistent-hash",
+            KOVA_CGU_COUNT="4",
+            KEEL_CGU_COUNT="4",
+            KOVA_CGU_JOBS="3",
+            KEEL_CGU_JOBS="3",
+        )
         trace = self.command(self.compiler, "build", source, "--verify-llvm", "-O0", "-o", output,
                              env=env, read=True)
         self.assert_in_memory(trace, cgus=4)
@@ -289,7 +323,7 @@ fn main() -> void { print_i64(caller()) }
                     f"--sanitize={sanitizer}", env=self.trace, read=True,
                 )
                 for part in ("resume", "destroy"):
-                    body = re.search(rf"(?ms)^define [^\n]*@keel_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir)
+                    body = re.search(rf"(?ms)^define [^\n]*@kova_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir)
                     self.assertIsNotNone(body, f"missing coroutine {part} function")
                     self.assertIn(f"__{prefix}_", body[1])
                 self.assert_in_memory(ir)

@@ -89,7 +89,7 @@ pub fn main() -> i32 {{
     let p0 = cov_fn_begin(0, 1, 1, 7, 2)
     let (p1, _t, _f) = cov_emit_if_else(p0, cov_counter_ref(0), 2, 8, 2, 13, 3, 5, 3, 18, true, 5, 5, 5, 18)
     let plan = cov_finalize_fn_plan(p1)
-    let snap = cov_evaluate_fast_fn_snapshot("keel_fn_demo", plan, acc.counts)
+    let snap = cov_evaluate_fast_fn_snapshot("kova_fn_demo", plan, acc.counts)
     let elapsed_ns = started.elapsed_ns()
     println(f"MERGED={{snap.entry_hits}},{{snap.branch_hits.index_get(0).true_hits}},{{snap.branch_hits.index_get(0).false_hits}}")
     println(f"ELAPSED_NS={{elapsed_ns}}")

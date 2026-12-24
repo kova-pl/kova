@@ -655,7 +655,7 @@ async function verifyFixture(work, compiler, name, imports) {
   const wasmPath = join(work, `${name}.wasm`)
   run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", "-o", wasmPath], work)
   const {wasm, state} = await instantiateWasi(await loadModule(wasmPath, imports))
-  assert.equal(wasm.keel_fn_main(), 0n, `${name} fixture`)
+  assert.equal(wasm.kova_fn_main(), 0n, `${name} fixture`)
   return state
 }
 

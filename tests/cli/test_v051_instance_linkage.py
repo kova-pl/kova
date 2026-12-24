@@ -39,7 +39,7 @@ class InstanceLinkage(unittest.TestCase):
         return run.stdout
 
     def symbols(self, path):
-        return Counter(re.findall(r"keel_fn_ident\$[^\s]*\$instance\$[0-9a-f]{64}",
+        return Counter(re.findall(r"kova_fn_ident\$[^\s]*\$instance\$[0-9a-f]{64}",
                                   self.invoke(self.nm, path)))
 
     def build_object(self, name, body, template=TEMPLATE, level=0, decl="", emit=False):
@@ -97,7 +97,7 @@ class InstanceLinkage(unittest.TestCase):
             objects.append(self.build_object(
                 name, "let mut v = Vec[i64].new()\nv.push(21)\nreturn v.index_get(0)",
                 decl="import std.collections.{Vec}"))
-        symbols = [re.findall(r"keel_fn_\$impl\.Vec\.new\$i64\$\$instance\$[0-9a-f]{64}",
+        symbols = [re.findall(r"kova_fn_\$impl\.Vec\.new\$i64\$\$instance\$[0-9a-f]{64}",
                               self.invoke(self.nm, obj)) for obj in objects]
         self.assertEqual(len(symbols[0]), 1)
         self.assertEqual(*symbols)
@@ -111,7 +111,7 @@ class InstanceLinkage(unittest.TestCase):
             objects.append(self.build_object(
                 name, "let x = Row[i64] { value: 21 }\nreturn x.clone().value",
                 template=template, decl="import shared.{Row}"))
-        symbols = [re.findall(r"keel_fn_\$method\.Row\$i64\$\.clone\$instance\$[0-9a-f]{64}",
+        symbols = [re.findall(r"kova_fn_\$method\.Row\$i64\$\.clone\$instance\$[0-9a-f]{64}",
                               self.invoke(self.nm, obj)) for obj in objects]
         self.assertEqual(len(symbols[0]), 1)
         self.assertEqual(*symbols)

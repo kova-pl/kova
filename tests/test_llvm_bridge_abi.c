@@ -9,7 +9,7 @@
 #if defined(__APPLE__)
 #include <mach-o/loader.h>
 #include <stdbool.h>
-extern bool keel_macho_stack(const char *path, const char *const *args, size_t count);
+extern bool kova_macho_stack(const char *path, const char *const *args, size_t count);
 #endif
 #include <errno.h>
 #include <stdio.h>
@@ -460,10 +460,10 @@ static void test_native(const char *directory, const char *sdk)
         "0", "0x2000001", "0x40004000", "0x10000000000000000",
     };
     const char *stack_args[] = {"-stack_size", "0x2000000"};
-    CHECK(keel_macho_stack(output, stack_args, 2));
+    CHECK(kova_macho_stack(output, stack_args, 2));
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         stack_args[1] = invalid[i];
-        CHECK(!keel_macho_stack(output, stack_args, 2));
+        CHECK(!kova_macho_stack(output, stack_args, 2));
     }
 #elif defined(_WIN32)
     test_coff_def_only(directory, output, object);
@@ -1257,7 +1257,7 @@ static void test_pir_unit_aggregate(const char *directory)
     uint32_t pkg = cb_sym(&b, "unit");
     uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
     CHECK(t_void == 0);
-    uint32_t fn = cb_func(&b, "unit", "keel_fn_unit", t_void, 0, 0, 0, TB_NONE);
+    uint32_t fn = cb_func(&b, "unit", "kova_fn_unit", t_void, 0, 0, 0, TB_NONE);
     cb_inst(&b, 15 /*AGGREGATE*/, 0, 0, t_void, 0, 0, 0, TB_NONE);
     cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
     cb_extra(&b, 0);
@@ -1282,7 +1282,7 @@ static void test_pir_unit_aggregate_void_call(const char *directory)
     uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
     CHECK(t_void == 0);
     uint32_t effect = cb_func(&b, "effect", "unit_effect", t_void, 0, 0, 1 /*EXTERN*/, TB_NONE);
-    uint32_t fn = cb_func(&b, "unit_call", "keel_fn_unit_call", t_void, 0, 0, 0, TB_NONE);
+    uint32_t fn = cb_func(&b, "unit_call", "kova_fn_unit_call", t_void, 0, 0, 0, TB_NONE);
 
     /* JUMP selects raw SSA. The aggregate consumes the preceding call's result. */
     cb_inst(&b, 18 /*JUMP*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
@@ -1333,8 +1333,8 @@ static void test_pir_arith_ctrl_main(const char *directory)
     uint32_t t_bool = cb_type(&b, 2 /*BOOL*/, 0, 0, 1, cb_sym(&b, "bool"), TB_NONE, TB_NONE, 0, 0);
 
     uint32_t p0 = cb_field(&b, cb_sym(&b, "n"), t_i64, 8, 0);
-    uint32_t fn_sum = cb_func(&b, "sum_loop", "keel_fn_sum_loop", t_i64, p0, 1, 0, TB_NONE);
-    uint32_t fn_main = cb_func(&b, "main", "keel_fn_main", t_i64, 0, 0, 0, TB_NONE);
+    uint32_t fn_sum = cb_func(&b, "sum_loop", "kova_fn_sum_loop", t_i64, p0, 1, 0, TB_NONE);
+    uint32_t fn_main = cb_func(&b, "main", "kova_fn_main", t_i64, 0, 0, 0, TB_NONE);
 
     /* Pod 0: sum_loop(n) using raw SSA loop + PHI + SWITCH */
     uint32_t c0 = cb_const_int(&b, 0, t_i64);
@@ -1441,10 +1441,10 @@ static void test_pir_structs_sret_closures(const char *directory)
     uint32_t t_clos = cb_type(&b, 35 /*CLOSURE*/, 0, 0, 8, TB_NONE, t_i64, TB_NONE, 0, 0);
 
     uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
-    uint32_t fn_make = cb_func(&b, "make_big", "keel_fn_make_big", t_big, p_x, 1,
+    uint32_t fn_make = cb_func(&b, "make_big", "kova_fn_make_big", t_big, p_x, 1,
                                (1u << 19) /*CBPIR_FN_DPS_SRET*/, TB_NONE);
-    uint32_t fn_inc = cb_func(&b, "inc", "keel_fn_inc", t_i64, p_x, 1, 0, TB_NONE);
-    uint32_t fn_use = cb_func(&b, "use_all", "keel_fn_use_all", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t fn_inc = cb_func(&b, "inc", "kova_fn_inc", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t fn_use = cb_func(&b, "use_all", "kova_fn_use_all", t_i64, p_x, 1, 0, TB_NONE);
 
     uint32_t c1 = cb_const_int(&b, 1, t_i64);
     /* Pod 0: make_big(x) -> BigStruct{x, x, x} */
@@ -1581,12 +1581,12 @@ static void test_pir_poly_tls_atomics(const char *directory)
 
     uint32_t p_self = cb_field(&b, cb_sym(&b, "self"), t_counter, 8, 0);
     uint32_t p_ptr = cb_field(&b, cb_sym(&b, "p"), t_ptr_i64, 8, 0);
-    uint32_t fn_greet = cb_func(&b, "Counter.greet", "keel_fn_Counter.greet", t_i64, p_self, 1,
+    uint32_t fn_greet = cb_func(&b, "Counter.greet", "kova_fn_Counter.greet", t_i64, p_self, 1,
                                 (1u << 4) /*NO_SUSPEND*/, TB_NONE);
-    uint32_t fn_dtor = cb_func(&b, "tls_dtor", "keel_fn_tls_dtor", t_void, p_ptr, 1, 0, TB_NONE);
-    uint32_t fn_tls = cb_func(&b, "$tls.counter", "keel_fn_$tls.counter", t_ptr_i64, 0, 0,
+    uint32_t fn_dtor = cb_func(&b, "tls_dtor", "kova_fn_tls_dtor", t_void, p_ptr, 1, 0, TB_NONE);
+    uint32_t fn_tls = cb_func(&b, "$tls.counter", "kova_fn_$tls.counter", t_ptr_i64, 0, 0,
                               (1u << 0) /*EXTERN*/ | (1u << 18) /*TLS_CELL*/, fn_dtor);
-    uint32_t fn_entry = cb_func(&b, "exercise", "keel_fn_exercise", t_bool, p_self, 1, 0, TB_NONE);
+    uint32_t fn_entry = cb_func(&b, "exercise", "kova_fn_exercise", t_bool, p_self, 1, 0, TB_NONE);
 
     /* VTABLE global (private trait) */
     uint32_t vt_methods = cb_extra(&b, fn_greet);
@@ -1734,8 +1734,8 @@ static void test_pir_sharding_and_threads(const char *directory)
     uint32_t pkg = cb_sym(&b, "shard_demo");
     uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
     uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
-    uint32_t f0 = cb_func(&b, "fn_a", "keel_fn_fn_a", t_i64, p_x, 1, 0, TB_NONE);
-    uint32_t f1 = cb_func(&b, "fn_b", "keel_fn_fn_b", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t f0 = cb_func(&b, "fn_a", "kova_fn_fn_a", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t f1 = cb_func(&b, "fn_b", "kova_fn_fn_b", t_i64, p_x, 1, 0, TB_NONE);
     uint32_t c7 = cb_const_int(&b, 7, t_i64);
 
     /* fn_a(x) -> x + 7 */
@@ -1774,10 +1774,10 @@ static void test_pir_sharding_and_threads(const char *directory)
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
-    CHECK(file_contains(ir_path, "declare noundef i64 @keel_fn_fn_a(i64 noundef)",
-                        strlen("declare noundef i64 @keel_fn_fn_a(i64 noundef)")));
-    CHECK(file_contains(ir_path, "define hidden noundef i64 @keel_fn_fn_b(i64 noundef",
-                        strlen("define hidden noundef i64 @keel_fn_fn_b(i64 noundef")));
+    CHECK(file_contains(ir_path, "declare noundef i64 @kova_fn_fn_a(i64 noundef)",
+                        strlen("declare noundef i64 @kova_fn_fn_a(i64 noundef)")));
+    CHECK(file_contains(ir_path, "define hidden noundef i64 @kova_fn_fn_b(i64 noundef",
+                        strlen("define hidden noundef i64 @kova_fn_fn_b(i64 noundef")));
     CHECK(remove(ir_path) == 0);
     kova_llvm_bridge_cgu_destroy(cgu);
 
@@ -1822,8 +1822,8 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     b.spans[b.span_count++] = (test_cbpir_span){15, 5, 0};
 
     uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
-    uint32_t fn_cleanup = cb_func(&b, "cleanup_noop", "keel_fn_cleanup_noop", t_void, 0, 0, 0, TB_NONE);
-    uint32_t fn_worker = cb_func(&b, "async_worker", "keel_fn_async_worker", t_i64, p_x, 1,
+    uint32_t fn_cleanup = cb_func(&b, "cleanup_noop", "kova_fn_cleanup_noop", t_void, 0, 0, 0, TB_NONE);
+    uint32_t fn_worker = cb_func(&b, "async_worker", "kova_fn_async_worker", t_i64, p_x, 1,
                                  (1u << 3) /*MAY_SUSPEND*/ | (1u << 5) /*HAS_DEFER*/ | (1u << 6) /*PINNED*/,
                                  TB_NONE);
     b.funcs[fn_worker].decl_span = 0;
@@ -1885,7 +1885,7 @@ static void test_pir_dwarf_and_stackless(const char *directory)
     STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
     CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
     CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
-    CHECK(file_contains(ir_path, "keel_fn_async_worker", strlen("keel_fn_async_worker")));
+    CHECK(file_contains(ir_path, "kova_fn_async_worker", strlen("kova_fn_async_worker")));
     CHECK(file_contains(ir_path, "keel_coro_yield", strlen("keel_coro_yield")));
     CHECK(file_contains(ir_path, "keel_cancel_shield_enter", strlen("keel_cancel_shield_enter")));
     CHECK(remove(ir_path) == 0);
@@ -1904,9 +1904,9 @@ static void test_pir_coff_comdat_linkage(const char *directory)
     uint32_t pkg = cb_sym(&b, "rt.coff_comdat_demo");
     uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"),
                               TB_NONE, TB_NONE, 0, 0);
-    uint32_t helper = cb_func(&b, "helper", "keel_fn_coff_helper", t_void,
+    uint32_t helper = cb_func(&b, "helper", "kova_fn_coff_helper", t_void,
                               0, 0, 0, TB_NONE);
-    uint32_t exported = cb_func(&b, "exported", "keel_fn_coff_exported", t_void,
+    uint32_t exported = cb_func(&b, "exported", "kova_fn_coff_exported", t_void,
                                 0, 0, 0, TB_NONE);
     b.funcs[exported].export_sym = cb_sym(&b, "keel_coff_exported");
 
@@ -1953,10 +1953,10 @@ static void test_pir_coff_comdat_linkage(const char *directory)
         STATUS(kova_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, &pir_opts, &error),
                KOVA_LLVM_BRIDGE_OK);
         STATUS(kova_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KOVA_LLVM_BRIDGE_OK);
-        CHECK(file_contains(ir_path, "$keel_fn_coff_helper = comdat any",
-                            strlen("$keel_fn_coff_helper = comdat any")));
-        CHECK(file_contains(ir_path, "define weak_odr hidden void @keel_fn_coff_helper",
-                            strlen("define weak_odr hidden void @keel_fn_coff_helper")));
+        CHECK(file_contains(ir_path, "$kova_fn_coff_helper = comdat any",
+                            strlen("$kova_fn_coff_helper = comdat any")));
+        CHECK(file_contains(ir_path, "define weak_odr hidden void @kova_fn_coff_helper",
+                            strlen("define weak_odr hidden void @kova_fn_coff_helper")));
         CHECK(file_contains(ir_path, "$keel_coff_exported = comdat any",
                             strlen("$keel_coff_exported = comdat any")));
         CHECK(file_contains(ir_path, "define weak_odr void @keel_coff_exported",
@@ -2084,7 +2084,7 @@ static void pir_init_const_fixture(pir_const_fixture *f, int empty_strtab)
         f->t_bytes = cb_type(&f->b, 19 /*BYTES*/, 0, 0, 8, cb_sym(&f->b, "Bytes"), TB_NONE, TB_NONE, 0, 0);
         f->t_ptr_u8 = cb_type(&f->b, 31 /*PTR*/, 0, 0, 8, cb_sym(&f->b, "ptr_u8"), t_u8, TB_NONE, 0, 0);
         f->t_ptr_mut_u8 = cb_type(&f->b, 32 /*PTR_MUT*/, 0, 0, 8, cb_sym(&f->b, "ptr_mut_u8"), t_u8, TB_NONE, 0, 0);
-        uint32_t fn = cb_func(&f->b, "const_fn", "keel_fn_const_fn", f->t_i64, 0, 0, 0, TB_NONE);
+        uint32_t fn = cb_func(&f->b, "const_fn", "kova_fn_const_fn", f->t_i64, 0, 0, 0, TB_NONE);
         CHECK(fn == 0);
         f->b.funcs[0].pod_index = 0;
 
@@ -2249,12 +2249,12 @@ static void test_pir_opt_attributes(const char *directory)
 
     /* Kova dps_sret function make_big(i64) -> Big4 */
     uint32_t pm = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
-    uint32_t fn_make = cb_func(&b, "make_big", "keel_fn_make_big", t_big, pm, 1,
+    uint32_t fn_make = cb_func(&b, "make_big", "kova_fn_make_big", t_big, pm, 1,
                                (1u << 19) /*CBPIR_FN_DPS_SRET*/, TB_NONE);
 
     /* Kova caller calling keel_alloc_slab, keel_str_len, NEW (keel_arena_alloc), and make_big */
     uint32_t pc = cb_field(&b, cb_sym(&b, "n"), t_i64, 8, 0);
-    uint32_t fn_use = cb_func(&b, "use_attrs", "keel_fn_use_attrs", t_i64, pc, 1, 0, TB_NONE);
+    uint32_t fn_use = cb_func(&b, "use_attrs", "kova_fn_use_attrs", t_i64, pc, 1, 0, TB_NONE);
 
     /* Pod 0: make_big(x) -> Big4 { x, x, x, x } */
     uint32_t i0 = b.inst_count, b0 = b.block_count;
@@ -2315,8 +2315,8 @@ static void test_pir_opt_attributes(const char *directory)
     CHECK(file_contains(ir_path, "willreturn", strlen("willreturn")));
     CHECK(file_contains(ir_path, "ptr noalias noundef nonnull writeonly sret(%struct.Big4) align 8",
                         strlen("ptr noalias noundef nonnull writeonly sret(%struct.Big4) align 8")));
-    CHECK(file_contains(ir_path, "define noundef i64 @keel_fn_use_attrs(i64 noundef",
-                        strlen("define noundef i64 @keel_fn_use_attrs(i64 noundef")));
+    CHECK(file_contains(ir_path, "define noundef i64 @kova_fn_use_attrs(i64 noundef",
+                        strlen("define noundef i64 @kova_fn_use_attrs(i64 noundef")));
     CHECK(remove(ir_path) == 0);
     kova_llvm_bridge_cgu_destroy(cgu);
 

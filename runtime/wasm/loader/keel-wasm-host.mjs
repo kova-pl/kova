@@ -112,7 +112,7 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
     },
     async run(id) {
       const entry = await loadChunk(id)
-      if (!entry.keel_wasm_start) return enter(entry.keel_fn_main)
+      if (!entry.keel_wasm_start) return enter(entry.kova_fn_main)
       const slot = entry.keel_wasm_slot_alloc() >>> 0
       if (!slot) throw Error("Wasm call slot allocation failed")
       try {
