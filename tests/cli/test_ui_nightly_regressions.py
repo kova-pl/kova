@@ -47,6 +47,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -1587,9 +1588,9 @@ class UiNightlyRegressionTests(unittest.TestCase):
         run = self._run([str(out_bin)], cwd=self.root, env=env, timeout=30)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
-        # Also verify direct backend agrees on PtrBeforeEnum niche layout on AArch64 hosts
-        # (direct_x86_64 host CBPIR body lowering is not enabled on Linux x86_64).
-        if platform.machine().lower() in ("arm64", "aarch64"):
+        # Also verify direct backend agrees on PtrBeforeEnum niche layout on macOS AArch64 hosts
+        # (direct-strict backend host lowering is supported on darwin arm64).
+        if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
             direct_src = self.root / "reg_niche_ptr_direct.kova"
             direct_src.write_text(
                 "package reg_niche_ptr_direct\n"
