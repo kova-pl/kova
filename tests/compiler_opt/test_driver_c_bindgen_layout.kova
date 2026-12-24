@@ -8,6 +8,7 @@ import std.process.{Cmd}
 import std.text.{contains}
 import std.time.{Duration}
 
+extern "C" fn keel_rt_host_os() -> String
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
 extern "C" fn keel_fs_os_open(path: String) -> i64
@@ -31,7 +32,26 @@ fn destroy_exports(exports: DomainVec[CHeaderExport]) {
     exports.drop()
 }
 
-fn run_c11_syntax_check(header: String) -> Result[i64, String] {
+fn find_c11_compiler() -> Option[String] {
+    let candidates: [3]String = ["cc", "clang", "gcc"]
+    for name in candidates {
+        let mut args = Vec[String].new()
+        defer args.drop()
+        args.push("--version")
+        let cmd = Cmd.new(name) catch { continue }
+        let res = cmd
+            .args(args)
+            .max_output_bytes(4096)
+            .timeout(Duration.from_ms(5000))
+            .output() catch { continue }
+        let ok = res.exit_code == 0
+        res.drop()
+        if ok { return Some(name) }
+    }
+    return None
+}
+
+fn run_c11_syntax_check(compiler: String, header: String) -> Result[i64, String] {
     let dir = unsafe { keel_make_temp_dir("kova-c-bindgen-layout.") }
     if dir == "" { return Err("failed to create temp dir") }
     defer { let _ = unsafe { keel_remove_dir(dir) } }
@@ -53,11 +73,11 @@ fn run_c11_syntax_check(header: String) -> Result[i64, String] {
     args.push("-fsyntax-only")
     args.push(dir + "/check.c")
 
-    let res = (Cmd.new("cc") catch { return Err("cc not available") })
+    let res = (Cmd.new(compiler) catch { return Err(compiler + " not available") })
         .args(args)
         .max_output_bytes(65536)
         .timeout(Duration.from_ms(15000))
-        .output() catch { return Err("cc execution failed") }
+        .output() catch { return Err(compiler + " execution failed") }
     let code = res.exit_code
     res.drop()
     return Ok(code)
@@ -86,11 +106,11 @@ fn test_layout_asserts_missing_size_or_offset() -> Result[void, String] {
         },
     }
 
-    // Missing field.offset (defaults to -1).
+    // Missing field.offset (sentinel -1).
     let recs2 = DomainVec[CHeaderRecord].new()
     defer destroy_records(recs2)
     let f2 = DomainVec[CHeaderField].new()
-    f2.push(CHeaderField { name: "x", type_name: "u32" })
+    f2.push(CHeaderField { name: "x", type_name: "u32", offset: -1 })
     recs2.push(CHeaderRecord { name: "NoOffset", fields: f2, repr_c: true, size: 4 })
     match driver_emit_c_header(recs2, exports, true) {
         Ok(_) => { return Err("expected Err when field.offset is missing") },
@@ -163,10 +183,6 @@ fn test_numeric_layout_asserts_and_c11_compiler_check() -> Result[void, String] 
     assert_msg(contains(header, "_Static_assert(offsetof(AlignedHeader, b) == 8, \"AlignedHeader.b offset\");"), "aligned b offset")
     assert_msg(!contains(header, "sizeof(PackedPacket) == sizeof(struct PackedPacket)"), "no tautological assert")
 
-    // Real C11 compiler must accept valid layout.
-    let ok_code = run_c11_syntax_check(header)?
-    assert_eq(ok_code, 0)
-
     // Tamper val offset by +1 byte (1 -> 2): real C11 compiler MUST fail _Static_assert.
     let bad_records = DomainVec[CHeaderRecord].new()
     defer destroy_records(bad_records)
@@ -174,9 +190,20 @@ fn test_numeric_layout_asserts_and_c11_compiler_check() -> Result[void, String] 
     bpf.push(CHeaderField { name: "tag", type_name: "u8", offset: 0 })
     bpf.push(CHeaderField { name: "val", type_name: "u32", offset: 2 })
     bad_records.push(CHeaderRecord { name: "PackedPacket", fields: bpf, repr_c: true, size: 5, alignment: 1, packed: true })
-
     let bad_header = driver_emit_c_header(bad_records, exports, true)?
-    let bad_code = run_c11_syntax_check(bad_header)?
+
+    let compiler = match find_c11_compiler() {
+        Some(c) => c,
+        None => {
+            if unsafe { keel_rt_host_os() } == "windows" { return Ok(void) }
+            return Err("no C11 compiler (cc/clang/gcc) available")
+        },
+    }
+
+    // Real C11 compiler must accept valid layout and reject tampered offset.
+    let ok_code = run_c11_syntax_check(compiler, header)?
+    assert_eq(ok_code, 0)
+    let bad_code = run_c11_syntax_check(compiler, bad_header)?
     assert_msg(bad_code != 0, "tampered offset must fail C11 _Static_assert")
     return Ok(void)
 }

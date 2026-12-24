@@ -7,6 +7,7 @@ import std.process.{Cmd}
 import std.text.{byte_len, find_byte_offset}
 import std.time.{Duration}
 
+extern "C" fn keel_rt_host_os() -> String
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
 extern "C" fn keel_fs_os_open(path: String) -> i64
@@ -48,14 +49,16 @@ fn chmod_exec(path: String) -> Result[void, String] {
 
 @test("hpb_compile_c caches tool --version and cxx library probes per HpbLink session while keeping -E preprocessing")
 fn test_hpb_session_probe_cache() -> Result[void, String] {
+    let host_os = unsafe { keel_rt_host_os() }
+    if host_os == "windows" { return Ok(void) }
+
     let root = unsafe { keel_make_temp_dir("kova-hpb-probe-cache.") }
     if root == "" { return Err("failed to create temp dir") }
+    defer { let _ = unsafe { keel_remove_dir(root) } }
+
     let fs = unsafe { keel_fs_os_open(root) }
     if fs == 0 { return Err("failed to open temp dir") }
-    defer {
-        unsafe { keel_fs_os_destroy(fs) }
-        let _ = unsafe { keel_remove_dir(root) }
-    }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
 
     assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "cache") }, 0)
     assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "cache/scratch") }, 0)
@@ -65,11 +68,27 @@ fn test_hpb_session_probe_cache() -> Result[void, String] {
     let wrapper_path = root + "/fake_cxx.sh"
     let wrapper = "#!/bin/sh\n" +
         "echo \"$*\" >> \"" + log_path + "\"\n" +
+        "real_cxx=\"\"\n" +
+        "is_clang=0\n" +
+        "if command -v clang++ >/dev/null 2>&1; then\n" +
+        "  real_cxx=\"clang++\"\n" +
+        "  is_clang=1\n" +
+        "elif command -v g++ >/dev/null 2>&1; then\n" +
+        "  real_cxx=\"g++\"\n" +
+        "elif command -v c++ >/dev/null 2>&1; then\n" +
+        "  real_cxx=\"c++\"\n" +
+        "else\n" +
+        "  echo \"no C++ compiler found\" >&2\n" +
+        "  exit 127\n" +
+        "fi\n" +
+        "if [ \"$is_clang\" = \"1\" ]; then\n" +
+        "  exec \"$real_cxx\" \"$@\"\n" +
+        "fi\n" +
         "args=\"\"\n" +
         "for a in \"$@\"; do\n" +
-        "  if [ \"$a\" != \"-Qunused-arguments\" ]; then args=\"$args \'$a\'\"; fi\n" +
+        "  if [ \"$a\" != \"-Qunused-arguments\" ]; then args=\"$args '$a'\"; fi\n" +
         "done\n" +
-        "eval exec g++ $args\n"
+        "eval exec \"$real_cxx\" $args\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "fake_cxx.sh", wrapper) }, 0)
     chmod_exec(wrapper_path)?
 
@@ -112,6 +131,10 @@ fn test_hpb_session_probe_cache() -> Result[void, String] {
     // Session-level probe caching: --version called once (not 5x), -print-file-name= called at most 2x (not 10x).
     assert_eq(version_calls, 1)
     assert_msg(print_file_calls <= 2, f"expected <= 2 library probes, got {print_file_calls}")
+    if host_os == "macos" {
+        let no_typed_probe_calls = count_substr(log_text, "-fno-typed-cxx-new-delete -x c++ -fsyntax-only")
+        assert_msg(no_typed_probe_calls <= 1, f"expected <= 1 no-typed-new-delete probes, got {no_typed_probe_calls}")
+    }
     // Content-addressed preprocessing (-E) MUST still run for every translation unit (Stage 2 red line).
     assert_eq(preprocess_calls, 5)
     assert_eq(compile_calls, 5)
