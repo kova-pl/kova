@@ -289,7 +289,7 @@ fn check_reader_index(pir: PirModule, digest: PirDigest, changed: PirDigest) -> 
         return self.command(
             self.compiler, "build", input_path, "--opt=0", "--timings", "--format=json", "-o", output,
             env=dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
-                     KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1",
+                     KOVA_CGU_MODE="per-module", KOVA_KPIR_TRACE="1",
                      KEEL_GLOBAL_CACHE_DIR=str(output.parent / "cache"), **variables),
             read=True,
         )
@@ -393,7 +393,7 @@ fn check_reader_index(pir: PirModule, digest: PirDigest, changed: PirDigest) -> 
         before_failure = snapshot.read_bytes()
         source.write_text("fn helper() -> i64 { return 1 }\nfn main() -> i64 { return helper() }\n", encoding="utf-8")
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1",
-                   KEEL_CGU_MODE="per-module", KOVA_KPIR_TRACE="1", KOVA_STAGE_MEM_TRACE="1",
+                   KOVA_CGU_MODE="per-module", KOVA_KPIR_TRACE="1", KOVA_STAGE_MEM_TRACE="1",
                    KEEL_GLOBAL_CACHE_DIR=str(output.parent / "cache"))
         result = subprocess.run(
             [str(self.compiler), "build", str(source), "--opt=0",

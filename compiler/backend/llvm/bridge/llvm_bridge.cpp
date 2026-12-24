@@ -110,7 +110,7 @@
 LLD_HAS_DRIVER(wasm)
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
-extern "C" bool keel_macho_stack(const char*, const char* const*, size_t);
+extern "C" bool kova_macho_stack(const char*, const char* const*, size_t);
 #elif defined(_WIN32)
 LLD_HAS_DRIVER(coff)
 // lldCOFF provides this table, but SDKs do not install COFF/Driver.h.
@@ -850,7 +850,7 @@ Status run_linker(const kova_llvm_bridge_link_options& options, lld::Flavor flav
                                    KOVA_LLVM_BRIDGE_LINK_FAILED, error);
 #ifdef __APPLE__
     if (status == KOVA_LLVM_BRIDGE_OK && flavor == lld::Darwin && options.kind == KOVA_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
-        !keel_macho_stack(options.output_path, inputs.data(), inputs.size()))
+        !kova_macho_stack(options.output_path, inputs.data(), inputs.size()))
         return fail(error, KOVA_LLVM_BRIDGE_LINK_FAILED, "cannot set Mach-O main stack size");
 #endif
     if (status != KOVA_LLVM_BRIDGE_OK || !coff)
@@ -979,7 +979,7 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
     }
     const bool remarks = level != llvm::OptimizationLevel::O0 &&
-        keel::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
+        kova::pir::vectorization_remarks_requested(std::getenv("KOVA_OPT_REMARKS"));
     if (!remarks) {
         run_pipeline(*cgu.module, builder, pipeline);
         return;
@@ -1212,7 +1212,7 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        if (bytes.starts_with("; kova.pgo.v1\n")) keel::pir::apply_kpgo(*module);
+        if (bytes.starts_with("; kova.pgo.v1\n")) kova::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KOVA_LLVM_BRIDGE_OK)
             return status;
@@ -1236,12 +1236,12 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
             (options->shard_fn_count > 0 && !options->shard_fn_ids))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
 
-        keel::cbpir::CbpirView view{};
+        kova::cbpir::CbpirView view{};
         const char* parse_err = nullptr;
-        if (!keel::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
+        if (!kova::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
 
-        keel::pir::PirLowerConfig cfg;
+        kova::pir::PirLowerConfig cfg;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1271,7 +1271,7 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
 
         std::string lower_err;
         const auto lower_status = run_with_worker_stack([&] {
-            if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
+            if (!kova::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
                             lower_err.empty() ? "CBPIR lowering failed" : lower_err);
             return verify_loaded_module(*cgu, *module, error);

@@ -95,7 +95,9 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     endforeach()
 endif()
 set(_keel_stage1_bootstrap_env
-    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+    "${CMAKE_COMMAND}" -E env "KOVA_BACKEND_RSP=${_keel_backend_rsp}"
+    "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+    "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
     "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 # Preserve the configure-time KEEL_GLOBAL_CACHE_DIR for builds run from another
 # environment. When unset at configure time, cmake -E env inherits it at build time.
@@ -894,8 +896,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         BACKEND_RSP "${_keel_bootstrap_link_rsp}"
         ENV
             ${_keel_bootstrap_std_env}
+            "KOVA_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
             "KEEL_BACKEND_RSP=${_keel_bootstrap_link_rsp}"
-            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+            "KOVA_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
             "KOVA_NO_CACHE=1"
             "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1"

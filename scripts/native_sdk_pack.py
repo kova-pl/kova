@@ -248,12 +248,12 @@ def manifest_document(
 def bridge_abi_version(header: Path) -> int:
     values = []
     for match in re.finditer(
-        rb"#\s*define\s+KEEL_LLVM_BRIDGE_ABI_VERSION\s+([0-9]+)\b",
+        rb"#\s*define\s+KOVA_LLVM_BRIDGE_ABI_VERSION\s+([0-9]+)\b",
         header.read_bytes(),
     ):
         values.append(int(match.group(1)))
     if len(values) != 1:
-        raise PackError(f"{header} must define KEEL_LLVM_BRIDGE_ABI_VERSION exactly once")
+        raise PackError(f"{header} must define KOVA_LLVM_BRIDGE_ABI_VERSION exactly once")
     return values[0]
 
 

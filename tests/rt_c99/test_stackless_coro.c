@@ -2916,7 +2916,7 @@ static void test_nested_child_cleanup_ir(char* compiler) {
     remove_temp_source(source);
     require(result.status == 0, "nested cleanup IR emission failed:\n%s", result.err);
 
-    const char* destroy = strstr(result.out, "@\"keel_fn_parent$sl_destroy\"(");
+    const char* destroy = strstr(result.out, "@\"kova_fn_parent$sl_destroy\"(");
     require(destroy != NULL, "parent destruction function is missing");
     char* function_end = strstr(destroy, "\n}");
     require(function_end != NULL, "nested child cleanup function is truncated");

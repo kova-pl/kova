@@ -350,18 +350,18 @@ class LlvmContractTests(Case):
             self.assertIn('extractvalue', llvm)
             self.assertEqual('call i64 @keel.foreign.abi.keel_str_byte_len(' in llvm, level == 0, f'O{level} foreign adapter')
             if level == 0:
-                self.assertIn('call i64 @keel_fn_square', llvm)
+                self.assertIn('call i64 @kova_fn_square', llvm)
                 self.assertIn('llvm.smul.with.overflow', llvm)
             else:
-                self.assertNotIn('call i64 @keel_fn_square', llvm)
+                self.assertNotIn('call i64 @kova_fn_square', llvm)
                 self.assertIn('ret i64 42', llvm)
 
     def test_constant_arrays_pool_immutable_storage_and_run(self) -> None:
         source = self.source('constant_arrays.kova', 'fn read_at(i: i64) -> i64 {\n    let table: [4]i64 = [13, 22, 17, 91]\n    return table[i]\n}\nfn write_at(i: i64, value: i64) -> i64 {\n    let mut table: [4]i64 = [13, 22, 17, 91]\n    table[i] = value\n    return table[0] * 100 + table[1]\n}\nfn main() -> i64 {\n    assert_eq(read_at(1), 22)\n    assert_eq(write_at(1, 11), 1311)\n    assert_eq(write_at(0, 77), 7722)\n    assert_eq(read_at(1), 22)\n    return 0\n}\n')
         debug = self.emit_llvm(source, 0)
         release = self.emit_llvm(source, 3)
-        read_debug = self.function_body(debug, 'keel_fn_read_at')
-        read_release = self.function_body(release, 'keel_fn_read_at')
+        read_debug = self.function_body(debug, 'kova_fn_read_at')
+        read_release = self.function_body(release, 'kova_fn_read_at')
         stack = re.search(r'(%[\w.]+) = alloca \[(?:4 x i64|32 x i8)\]', read_debug)
         self.assertIsNotNone(stack, read_debug)
         self.assertIn(
@@ -516,7 +516,7 @@ impl Channel {
                 output = self.work / f'short-circuit-{level}{SUFFIX}'
                 llvm = self.build_verified(source, output, level)
                 if level == 0:
-                    main = function_body(llvm, '@keel_fn_main')
+                    main = function_body(llvm, '@kova_fn_main')
                     for marker in ('phi i1', 'logic.and.rhs', 'keel_trap'):
                         self.assertIn(marker, main)
                 self.assertEqual(self.run_program(output), 'bump\nbump\n')
@@ -531,9 +531,9 @@ impl Channel {
         self.assertIsNotNone(target)
         arch = target[1]
         if arch in ('aarch64', 'arm64') or (arch == 'x86_64' and sys.platform != 'win32'):
-            self.assertIn('define { i64, i64 } @keel_fn_result_leaf(', llvm)
-            self.assertIn('define { i64, i64 } @keel_fn_result_forward(', llvm)
-            self.assertIn('define { i1, i64, %enum.Fault } @keel_fn_result_callback(', llvm)
+            self.assertIn('define { i64, i64 } @kova_fn_result_leaf(', llvm)
+            self.assertIn('define { i64, i64 } @kova_fn_result_forward(', llvm)
+            self.assertIn('define { i1, i64, %enum.Fault } @kova_fn_result_callback(', llvm)
         self.assertEqual(self.run_program(output), 'leave forward\n' * 4)
 
     def test_wasm_layout_and_execution(self) -> None:

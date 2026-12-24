@@ -107,7 +107,7 @@ fn main() -> i64 {
     return 0
 }
 """, encoding="utf-8")
-        env = dict(self.trace, KEEL_CGU_MODE="consistent-hash", KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="3")
+        env = dict(self.trace, KOVA_CGU_MODE="consistent-hash", KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="3")
         trace = self.command(self.compiler, "build", source, "--verify-llvm", "-O0", "-o", output,
                              env=env, read=True)
         self.assert_in_memory(trace, cgus=4)
@@ -289,7 +289,7 @@ fn main() -> void { print_i64(caller()) }
                     f"--sanitize={sanitizer}", env=self.trace, read=True,
                 )
                 for part in ("resume", "destroy"):
-                    body = re.search(rf"(?ms)^define [^\n]*@keel_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir)
+                    body = re.search(rf"(?ms)^define [^\n]*@kova_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir)
                     self.assertIsNotNone(body, f"missing coroutine {part} function")
                     self.assertIn(f"__{prefix}_", body[1])
                 self.assert_in_memory(ir)

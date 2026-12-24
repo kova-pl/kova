@@ -37,13 +37,13 @@ for argument in "$@"; do
     previous="$argument"
 done
 cat > "$output" <<'IR'
-define void @keel_fn_scope_arena_bump() {
+define void @kova_fn_scope_arena_bump() {
   ret void
 }
-define void @keel_fn_scope_arena_bump_typed() {
+define void @kova_fn_scope_arena_bump_typed() {
   ret void
 }
-define void @keel_fn_scope_arena_reset_first_chunk() {
+define void @kova_fn_scope_arena_reset_first_chunk() {
   ret void
 }
 IR
@@ -56,7 +56,7 @@ IR
 class ObservationZeroCostAsmGateTests(unittest.TestCase):
     def test_instruction_counts_ignore_labels_and_comments(self):
         ir = """
-        define i64 @keel_fn_scope_arena_bump(i64 %v) {
+        define i64 @kova_fn_scope_arena_bump(i64 %v) {
         entry:
           %x = add i64 %v, 1
           ret i64 %x
@@ -65,14 +65,14 @@ class ObservationZeroCostAsmGateTests(unittest.TestCase):
         self.assertEqual(gate.instruction_counts(ir, ("scope_arena_bump",)), {"scope_arena_bump": 2})
 
     def test_compare_rejects_an_extra_lite_instruction(self):
-        off = "define void @keel_fn_scope_arena_reset_first_chunk() {\n ret void\n}\n"
-        lite = "define void @keel_fn_scope_arena_reset_first_chunk() {\n %x = alloca i64\n ret void\n}\n"
+        off = "define void @kova_fn_scope_arena_reset_first_chunk() {\n ret void\n}\n"
+        lite = "define void @kova_fn_scope_arena_reset_first_chunk() {\n %x = alloca i64\n ret void\n}\n"
         with self.assertRaisesRegex(gate.GateError, "extra"):
             gate.compare_instruction_counts(off, lite, ("scope_arena_reset_first_chunk",))
 
     def test_compare_accepts_zero_delta_for_all_fast_paths(self):
         functions = "".join(
-            f"define void @keel_fn_{name}() {{\n ret void\n}}\n"
+            f"define void @kova_fn_{name}() {{\n ret void\n}}\n"
             for name in gate.DEFAULT_TARGETS
         )
         report = gate.compare_instruction_counts(functions, functions, gate.DEFAULT_TARGETS)

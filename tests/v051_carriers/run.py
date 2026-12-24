@@ -111,7 +111,7 @@ def compile_case(compiler, case, opt, folder, env):
     require(result.returncode == 0, (command, result.stderr[-4000:]))
     frames = {"timer": ("timed",), "cancel": ("parked",), "cleanup": ("parked", "completed")}
     for frame in frames.get(case, ()):
-        require(f"@keel_fn_{frame}.sl.resume(" in result.stdout, f"no stackless frame for {frame}")
+        require(f"@kova_fn_{frame}.sl.resume(" in result.stdout, f"no stackless frame for {frame}")
     return binary
 
 

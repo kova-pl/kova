@@ -43,7 +43,7 @@ class AggregateCodegen(unittest.TestCase):
 
     def assembly(self, exe, symbol):
         asm = self.command("otool", "-tvV", exe).stdout
-        function = re.search(rf"(?ms)^_keel_fn_{symbol}:\n(.*?)(?=^_|\Z)", asm)
+        function = re.search(rf"(?ms)^_kova_fn_{symbol}:\n(.*?)(?=^_|\Z)", asm)
         self.assertIsNotNone(function)
         return function.group(1)
 

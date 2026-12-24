@@ -26,7 +26,7 @@ def environment(root: Path, directory: Path, jobs: int, disabled=False):
                KEEL_BRIDGE_WORKER_CACHE_DIR=str(cache / "bridge"),
                KEEL_NO_CACHE=str(int(disabled)), KEEL_NOOP_FASTPATH="0",
                KEEL_CGU_CACHE=str(int(not disabled)), KEEL_FRONTEND_CACHE=str(int(not disabled)),
-               KEEL_CGU_COUNT="4", KEEL_CGU_MODE="per-module", KEEL_CGU_JOBS=str(jobs),
+               KEEL_CGU_COUNT="4", KOVA_CGU_MODE="per-module", KEEL_CGU_JOBS=str(jobs),
                KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
     return env
 

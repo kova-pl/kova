@@ -75,7 +75,7 @@ pub fn export_score(index: i64) -> i64 {
     const {instance: {exports: baseline}} = await WebAssembly.instantiate(standalone)
     const scores = phases.map(phase => {
       setPhase(baseline.memory, phase)
-      return baseline.keel_fn_main()
+      return baseline.kova_fn_main()
     })
     assert.deepEqual(scores, [42n, 7n, BigInt(values[137])])
 
@@ -88,11 +88,11 @@ pub fn export_score(index: i64) -> i64 {
       assert.deepEqual(symbols.functions.map(fn => fn.fn_id), symbols.functions.map((_, i) => i))
       const recorder = createTraceRecorder({symbols, now: () => 100})
       const {instance: {exports}} = await WebAssembly.instantiate(await artifact(trace), recorder.imports())
-      assert.equal(exports.keel_fn_main(), 42n)
+      assert.equal(exports.kova_fn_main(), 42n)
       recorder.markPhase("open_editor")
       recorder.markPhase("boot")
       setPhase(exports.memory, 1n)
-      assert.equal(exports.keel_fn_main(), 7n)
+      assert.equal(exports.kova_fn_main(), 7n)
       assert.equal(exports.keel_wasm_trace_overflowed(), 0)
       await writeFile(join(work, `${name}.json`), recorder.exportTrace())
       const report = JSON.parse(cli(["wasm", "analyze-trace", `${name}.json`, "--symbols", symbolsPath,

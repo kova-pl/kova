@@ -24,7 +24,7 @@ def run_and_ir(kova, program, opts=(0,), imports=""):
 
 
 def function(ir, name):
-    match = re.search(rf"^define [^\n]*@keel_fn_{re.escape(name)}\(.*?^\}}", ir, re.M | re.S)
+    match = re.search(rf"^define [^\n]*@kova_fn_{re.escape(name)}\(.*?^\}}", ir, re.M | re.S)
     assert match, name
     return match.group()
 
@@ -59,7 +59,7 @@ fn main() -> i64 {
             assert attr in signature, signature
         for forbidden in ("noalias", "captures(none)"):
             assert forbidden not in signature, signature
-        call = re.search(rf"call i64 @keel_fn_{re.escape(name)}\(ptr (%\w+)\)", loop)
+        call = re.search(rf"call i64 @kova_fn_{re.escape(name)}\(ptr (%\w+)\)", loop)
         assert call, loop
         assert f"{call[1]} = getelementptr inbounds [2 x %struct.BigStruct]" in loop
         assert not re.search(r"(?:alloca|load|store) %struct\.(?:Batch|BigStruct)|memcpy|borrow.tmp|clone",
@@ -79,7 +79,7 @@ fn main() -> i64 {
 """, opts=(0, 2))
     caller = function(ir, "read_field")
     callee = function(ir, "helper")
-    call = re.search(r"call i64 @keel_fn_helper\(ptr (%\w+)\)", caller)
+    call = re.search(r"call i64 @kova_fn_helper\(ptr (%\w+)\)", caller)
     assert call, caller
     assert f"{call[1]} = getelementptr inbounds %struct.Holder" in caller
     assert not re.search(r"(?:alloca|load|store) %struct\.(?:Holder|BigStruct)|memcpy|borrow.tmp|clone",
@@ -199,8 +199,8 @@ fn main() -> i64 {
     return if first + dispatch(reader) == 42 { 0 } else { 1 }
 }
 """)
-    assert "@keel_fn_helper(%struct.BigStruct " in function(ir, "helper")
-    assert "@keel_fn_BigStruct.read(%struct.BigStruct " in function(ir, "BigStruct.read")
+    assert "@kova_fn_helper(%struct.BigStruct " in function(ir, "helper")
+    assert "@kova_fn_BigStruct.read(%struct.BigStruct " in function(ir, "BigStruct.read")
     assert re.search(r"call i64 %\w+\(%struct.BigStruct ", ir)
     assert re.search(r"call i64 %", function(ir, "dispatch"))
 
@@ -222,9 +222,9 @@ fn main() -> i64 {
 }
 """)
     assert "borrow.tmp" in function(ir, "main")
-    assert "@keel_fn_inspect(ptr " in function(ir, "inspect")
-    assert "@keel_fn_small(%struct.Pair " in function(ir, "small")
-    assert "@keel_fn_take(%struct.BigStruct " in function(ir, "take")
+    assert "@kova_fn_inspect(ptr " in function(ir, "inspect")
+    assert "@kova_fn_small(%struct.Pair " in function(ir, "small")
+    assert "@kova_fn_take(%struct.BigStruct " in function(ir, "take")
 
 
 def test_packed_field_borrow_ref_alignment(kova):

@@ -38,8 +38,8 @@ class LlvmStage23Bootstrap(CompilerTest):
         env = dict(
             self.trace, KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0", KEEL_CACHE_ACCEL="0",
             KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
-            KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
-            KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
+            KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KOVA_KEEP_SELF_LINK_ARCHIVE="1",
+            KEEL_CGU_COUNT=str(cgu_count), KOVA_CGU_MODE="consistent-hash", TMPDIR=str(work),
         )
         source = Path("compiler/kova_s1.kova")
         binary = work / ("kova.exe" if os.name == "nt" else "kova")

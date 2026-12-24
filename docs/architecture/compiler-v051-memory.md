@@ -78,8 +78,8 @@ fn main() {
 
 ```sh
 KOVA_BENCH_BUILD=1 build/kova build program.kova --opt=2 -o ./program
-KEEL_BENCH_COUNTERS_OUT="$PWD/program.json" ./program
-KEEL_BENCH_COUNTERS_OUT="$PWD/lint.json" build/kova lint program.kova --format=json
+KOVA_BENCH_COUNTERS_OUT="$PWD/program.json" ./program
+KOVA_BENCH_COUNTERS_OUT="$PWD/lint.json" build/kova lint program.kova --format=json
 KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_arena_retirements.py
 ```
 

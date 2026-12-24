@@ -26,9 +26,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::pir {
+namespace kova::pir {
 
-using namespace keel::cbpir;
+using namespace kova::cbpir;
 
 namespace {
 
@@ -174,7 +174,7 @@ llvm::GlobalVariable* PirLowerer::get_c_string_global(std::string_view bytes) {
     return gv;
 }
 
-llvm::Constant* PirLowerer::make_keel_text_constant(std::string_view raw_bytes) {
+llvm::Constant* PirLowerer::make_kova_text_constant(std::string_view raw_bytes) {
     if (raw_bytes.empty()) {
         return llvm::ConstantAggregateZero::get(types_.text_type());
     }
@@ -1102,9 +1102,11 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 std::string_view s = view_.sym_str(a.payload);
                 std::string s_str(s);
                 sl_init_fn = mod_.getFunction(s_str + "$sl_init");
+                if (!sl_init_fn) sl_init_fn = mod_.getFunction("kova_fn_" + s_str + "$sl_init");
                 if (!sl_init_fn) sl_init_fn = mod_.getFunction("keel_fn_" + s_str + "$sl_init");
                 llvm::Function* f = sl_init_fn;
                 if (!f) f = mod_.getFunction(s_str);
+                if (!f) f = mod_.getFunction("kova_fn_" + s_str);
                 if (!f) f = mod_.getFunction("keel_fn_" + s_str);
                 vals.push_back(f ? static_cast<llvm::Value*>(f)
                                  : llvm::ConstantPointerNull::get(types_.ptr_type()));
@@ -1528,4 +1530,4 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
     }
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

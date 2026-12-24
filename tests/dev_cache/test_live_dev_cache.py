@@ -116,7 +116,7 @@ class LiveDevCache(unittest.TestCase):
 
         def build(output):
             return self.invoke("build", str(app), "--release", "--target=wasm32-unknown-unknown",
-                               "--wasm-chunks=layered", "-o", output, KEEL_DEBUG_WASM_CACHE="1",
+                               "--wasm-chunks=layered", "-o", output, KOVA_DEBUG_WASM_CACHE="1",
                                KEEL_NOOP_FASTPATH="0").stderr.splitlines()
 
         with ThreadPoolExecutor(max_workers=2) as executor:

@@ -76,7 +76,7 @@ class ShareGenerics(unittest.TestCase):
             return total
 
         expected = [str(evaluate(1) + evaluate(2))]
-        pattern = r" [TtWw] _?keel_fn_\w+__mix\d+\$m\$bool$"
+        pattern = r" [TtWw] _?kova_fn_\w+__mix\d+\$m\$bool$"
         for flags in MODES:
             with self.subTest(flags=flags):
                 self.write("main.kova", main)
@@ -92,12 +92,12 @@ class ShareGenerics(unittest.TestCase):
                 self.assertEqual(len(mono), 1, trace)
                 symbols = self.symbols(mono)
                 self.assertEqual(len(re.findall(pattern, symbols, re.M)), count)
-                self.assertIn("keel_fn_provider__mix0$m$bool", symbols)
+                self.assertIn("kova_fn_provider__mix0$m$bool", symbols)
                 ordinary = self.objects("m22-obj")
                 refs = self.symbols(ordinary)
                 self.assertFalse(re.findall(pattern, refs, re.M))
-                self.assertEqual(refs.count(" U _keel_fn_provider__mix0$m$bool") +
-                                 refs.count(" U keel_fn_provider__mix0$m$bool"), 2)
+                self.assertEqual(refs.count(" U _kova_fn_provider__mix0$m$bool") +
+                                 refs.count(" U kova_fn_provider__mix0$m$bool"), 2)
                 after = sum(p.stat().st_size for p in ordinary | mono)
                 print(f"{flags} definitions {2*count}->{count}, object bytes {before}->{after}, "
                       f"executable bytes {binary}->{self.exe.stat().st_size}")
@@ -199,7 +199,7 @@ fn main() { print_i64(provider.warm() + provider.value[i64](8)) }
             self.cache = self.root / f"cas-{prune}"
             self.build(("--backend=llvm",), ["15"], prune=prune)
             self.assertEqual(len(self.objects()), 1)
-            self.assertIn("keel_fn_provider__value$m$i64", self.symbols(self.objects()))
+            self.assertIn("kova_fn_provider__value$m$i64", self.symbols(self.objects()))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 #include <functional>
 #include <limits>
 
-namespace keel::pir {
+namespace kova::pir {
 
 namespace {
 
@@ -83,7 +83,7 @@ PirTypeCache::PirTypeCache(const cbpir::CbpirView& view, const PirLowerConfig& c
         text_ty_->setBody({ptr_ty_, ptr_ty_, i32_ty, pad4, align8_arr}, false);
     }
 
-    dyn_trait_ty_ = llvm::StructType::create(ctx_, "keel.dyn_trait");
+    dyn_trait_ty_ = llvm::StructType::create(ctx_, "kova.dyn_trait");
     dyn_trait_ty_->setBody({ptr_ty_, ptr_ty_}, false);
 }
 
@@ -865,7 +865,7 @@ bool PirTypeCache::emit_debug_type_metadata(std::string& err) {
         stable = fnv1a_64("::", stable);
         stable = fnv1a_64(tname, stable);
 
-        std::string gv_name = "keel_type_meta_";
+        std::string gv_name = "kova_type_meta_";
         gv_name.append(tname.data(), tname.size());
         if (mod_.getNamedGlobal(gv_name)) continue;
 
@@ -881,4 +881,4 @@ bool PirTypeCache::emit_debug_type_metadata(std::string& err) {
     return true;
 }
 
-} // namespace keel::pir
+} // namespace kova::pir

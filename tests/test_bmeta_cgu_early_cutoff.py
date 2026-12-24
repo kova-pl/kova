@@ -42,7 +42,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
             "KEEL_FRONTEND_CACHE": "1",
             "KEEL_CGU_CACHE": "1",
             "KEEL_CGU_COUNT": "auto",
-            "KEEL_CGU_MODE": "auto",
+            "KOVA_CGU_MODE": "auto",
             "KEEL_CGU_JOBS": "1",
         }
         for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_INSTALLED_ROOT",
@@ -139,7 +139,7 @@ pub fn result() -> i64 {
         self.run_command("git", "worktree", "add", "-q", "--detach", other, "HEAD")
 
         self.assertEqual(self.counts(self.build()), (0, 27))
-        self.assertEqual(self.counts(self.build(other, KEEL_CGU_MODE="per-module")), (27, 0))
+        self.assertEqual(self.counts(self.build(other, KOVA_CGU_MODE="per-module")), (27, 0))
         self.run_program(10)
 
         source = other / upstream.relative_to(self.checkout)
@@ -167,7 +167,7 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
 
     def test_consistent_hash_preserves_other_buckets(self):
         _, main = self.graph()
-        options = {"KEEL_CGU_MODE": "consistent-hash", "KEEL_CGU_COUNT": "8"}
+        options = {"KOVA_CGU_MODE": "consistent-hash", "KEEL_CGU_COUNT": "8"}
         self.assertEqual(self.counts(self.build(**options)), (0, 8))
         self.write("src/aaa_added.kova", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n")
         self.write("src/main.kova", "import aaa_added\n" + main)
@@ -473,8 +473,8 @@ pub fn result() -> i64 {
         self.graph()
         for opt in ("--opt=2", "--opt=3"):
             with self.subTest(opt=opt):
-                self.assertEqual(self.counts(self.build(opt=opt, KEEL_CGU_MODE="per-module")), (0, 4))
-                self.assertEqual(self.counts(self.build(opt=opt, KEEL_CGU_MODE="per-module")), (4, 0))
+                self.assertEqual(self.counts(self.build(opt=opt, KOVA_CGU_MODE="per-module")), (0, 4))
+                self.assertEqual(self.counts(self.build(opt=opt, KOVA_CGU_MODE="per-module")), (4, 0))
                 self.assertEqual(self.counts(self.build(opt=opt)), (4, 0))
                 self.run_program(10)
 

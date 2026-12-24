@@ -73,7 +73,7 @@ class G2LoopBceAutovecTests(unittest.TestCase):
 
     def function_ir(self, ir, name):
         definition = re.search(
-            rf"^define [^\n]* @keel_fn_{re.escape(name)}\(.*?^}}",
+            rf"^define [^\n]* @kova_fn_{re.escape(name)}\(.*?^}}",
             ir,
             re.MULTILINE | re.DOTALL,
         )

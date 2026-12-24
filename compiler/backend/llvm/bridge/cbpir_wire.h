@@ -1,5 +1,5 @@
-#ifndef KEEL_CBPIR_WIRE_CONTRACT_H
-#define KEEL_CBPIR_WIRE_CONTRACT_H
+#ifndef KOVA_CBPIR_WIRE_CONTRACT_H
+#define KOVA_CBPIR_WIRE_CONTRACT_H
 // CBPIR v1 — Compact Binary PIR Wire Format Contract Header (C++20 POD Mirror)
 // Byte-identical to compiler/pir/cbpir_format.kova (@repr(.c) tables).
 // Little-endian, 8-byte aligned sections, zero-copy mmap/reinterpret_cast safe.
@@ -9,7 +9,7 @@
 #include <cstring>
 #include <string_view>
 
-namespace keel::cbpir {
+namespace kova::cbpir {
 
 inline constexpr uint32_t CBPIR_MAGIC = 0x52504243u; // "CBPR" little-endian
 inline constexpr uint16_t CBPIR_VERSION = 1u;
@@ -876,6 +876,6 @@ struct CbpirView {
     }
 };
 
-} // namespace keel::cbpir
+} // namespace kova::cbpir
 
-#endif // KEEL_CBPIR_WIRE_CONTRACT_H
+#endif // KOVA_CBPIR_WIRE_CONTRACT_H

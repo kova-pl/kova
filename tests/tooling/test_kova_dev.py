@@ -91,7 +91,7 @@ class Fixture(unittest.TestCase):
 
         self.write("compiler/compiler.kova", "package compiler\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
-        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KOVA_LLVM_BRIDGE_ABI_VERSION 1\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
         self.write("runtime/abi/include/kova/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
@@ -404,7 +404,7 @@ class StatusTests(Fixture):
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write(
             "runtime/abi/include/kova/runtime/llvm_bridge.h",
-            "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n// public\n",
+            "#define KOVA_LLVM_BRIDGE_ABI_VERSION 1\n// public\n",
         )
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
 

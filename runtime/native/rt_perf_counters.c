@@ -142,7 +142,7 @@ int keel_perf_counters_dump_env(void) {
 #if defined(__wasm__)
     return 0;
 #else
-    const char* path = getenv("KEEL_BENCH_COUNTERS_OUT");
+    const char* path = getenv("KOVA_BENCH_COUNTERS_OUT");
     if (!path || !*path) return 0;
 
     keel_perf_counters_t snap;
@@ -194,7 +194,7 @@ static void perf_dump_at_exit(void) { (void)keel_perf_counters_dump_env(); }
 
 void keel_perf_counters_start_from_env(void) {
     static bool started;
-    const char* path = getenv("KEEL_BENCH_COUNTERS_OUT");
+    const char* path = getenv("KOVA_BENCH_COUNTERS_OUT");
     if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
     started = true;
     keel_perf_counters_reset();
@@ -202,7 +202,7 @@ void keel_perf_counters_start_from_env(void) {
     if (keel_bench_native_start) keel_bench_native_start();
     if (keel_bench_profile_start) keel_bench_profile_start();
 #endif
-    const char* pmu = getenv("KEEL_BENCH_PMU");
+    const char* pmu = getenv("KOVA_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {
 #if defined(__linux__)
         perf_pmu_start();

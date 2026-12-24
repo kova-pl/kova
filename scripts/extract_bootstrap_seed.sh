@@ -289,7 +289,7 @@ if (( ${#PACKAGE_LL[@]} == 0 )); then
 fi
 # rt.sync.wait_core_exports intentionally collides with the private C stubs
 # linked by bootstrap/seed_wait_stubs.c. Keep its nine native exports out of
-# the portable seed and let the undefined keel_fn_ audit catch any dependency.
+# the portable seed and let the undefined kova_fn_ audit catch any dependency.
 python3 - "$SEED_LL_DIR" <<'PYTHON'
 from pathlib import Path
 import sys
@@ -343,7 +343,7 @@ with Path(sys.argv[3]).open(encoding="utf-8") as portable:
             sys.exit(f"error: seed retains a target directive: {line}")
         if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):
             sys.exit(f"error: seed retains a native ABI marker: {line}")
-        if re.match(r'^declare .*@keel_fn_', line):
+        if re.match(r'^declare .*@kova_fn_', line):
             sys.exit(f"error: seed retains an undefined Kova function: {line}")
         if line.startswith("declare ") and "@llvm." not in line:
             symbol_match = re.search(r"@([A-Za-z0-9_]+)\(", line)

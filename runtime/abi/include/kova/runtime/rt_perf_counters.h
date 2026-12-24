@@ -35,7 +35,7 @@ extern "C" {
 
 typedef struct {
 #define KEEL_PERF_FIELD(name) uint64_t name;
-    /* Since reset (or process startup with KEEL_BENCH_COUNTERS_OUT set). */
+    /* Since reset (or process startup with KOVA_BENCH_COUNTERS_OUT set). */
     KEEL_PERF_TOTALS(KEEL_PERF_FIELD)
     /* Maximum requested size of a successfully allocated async frame. */
     KEEL_PERF_PEAKS(KEEL_PERF_FIELD)
@@ -52,7 +52,7 @@ void keel_perf_counters_reset(void);
 void keel_perf_counters_snapshot(keel_perf_counters_t* out);
 /* snprintf semantics: returns required length, excluding the terminator. */
 int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap);
-/* Write a snapshot if KEEL_BENCH_COUNTERS_OUT is set. Returns -1 on I/O error. */
+/* Write a snapshot if KOVA_BENCH_COUNTERS_OUT is set. Returns -1 on I/O error. */
 int keel_perf_counters_dump_env(void);
 /* Full native runtime startup enables counters for instrumented fixtures. */
 void keel_perf_counters_start_from_env(void);

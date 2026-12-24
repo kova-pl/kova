@@ -36,7 +36,7 @@ class CompilerOpts(unittest.TestCase):
         return result.stdout
 
     def function_ir(self, ir, name):
-        definition = re.search(rf"^define [^\n]* @keel_fn_{name}\(.*?^}}", ir, re.MULTILINE | re.DOTALL)
+        definition = re.search(rf"^define [^\n]* @kova_fn_{name}\(.*?^}}", ir, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(definition, name)
         return definition[0]
 
@@ -91,10 +91,10 @@ pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
         env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
         ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env, compiler=compiler)
         declaration = next(line for line in ir.splitlines()
-                           if line.startswith("define ") and '@"keel_fn_$export.std.io.eprintln"(' in line)
+                           if line.startswith("define ") and '@"kova_fn_$export.std.io.eprintln"(' in line)
         attributes = declaration.split("#", 1)[1].split()[0]
         self.assertRegex(ir, rf"attributes #{attributes} = .*\bnoinline\b")
-        self.assertNotIn("keel_fn_unrelated", ir)
+        self.assertNotIn("kova_fn_unrelated", ir)
 
     def test_hot_warm_cold_llvm_definition_order(self):
         distribution = self.root / "distribution"
@@ -113,7 +113,7 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
         env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
         ir = self.kova("check", source, "--emit-llvm", "--opt=2", env=env, compiler=compiler)
         definitions = [line for line in ir.splitlines() if line.startswith("define ")]
-        positions = [next(i for i, line in enumerate(definitions) if f"@keel_fn_{name}(" in line)
+        positions = [next(i for i, line in enumerate(definitions) if f"@kova_fn_{name}(" in line)
                      for name in ("fast", "middle", "slow")]
         self.assertEqual(positions, sorted(positions))
 
@@ -135,9 +135,9 @@ fn main() {
 """)
         ir = self.kova("check", self.source, "--emit-llvm", "--opt=2")
         temporary = next(part for part in ir.split("\ndefine ") if
-                         "@keel_fn_field_read(" in part.splitlines()[0])
+                         "@kova_fn_field_read(" in part.splitlines()[0])
         escaping = next(part for part in ir.split("\ndefine ") if
-                        "@keel_fn_reference_return(" in part.splitlines()[0])
+                        "@kova_fn_reference_return(" in part.splitlines()[0])
         self.assertIn("@keel_mem_has_scoped_arena()", temporary)
         self.assertIn("@keel_arena_alloc(", temporary)
         self.assertIn("@keel_arena_alloc(", escaping)

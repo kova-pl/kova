@@ -592,12 +592,12 @@ typedef struct {
     int64_t arg;
 } kova_dispatch_call_t;
 
-extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
+extern void kova_fn_keel_vthread_entry(int64_t entry, int64_t arg);
 
 #if defined(__APPLE__)
-#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "_keel_fn_keel_vthread_entry$sl_init"
+#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "_kova_fn_keel_vthread_entry$sl_init"
 #elif !defined(_MSC_VER)
-#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "keel_fn_keel_vthread_entry$sl_init"
+#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "kova_fn_keel_vthread_entry$sl_init"
 #endif
 
 #if !defined(_MSC_VER)
@@ -609,7 +609,7 @@ keel_coro_frame_hdr_t* kova_vthread_entry_sl_init_fallback(
     keel_task_ctx_t* ctx, int64_t entry, int64_t arg, void* out) {
     (void)ctx;
     (void)out;
-    keel_fn_keel_vthread_entry(entry, arg);
+    kova_fn_keel_vthread_entry(entry, arg);
     return NULL;
 }
 #endif
@@ -625,7 +625,7 @@ static keel_coro_frame_hdr_t* kova_vthread_dispatch_sl_init(
 #else
     (void)ctx;
     (void)out;
-    keel_fn_keel_vthread_entry(entry, carg);
+    kova_fn_keel_vthread_entry(entry, carg);
     return NULL;
 #endif
 }
@@ -746,13 +746,13 @@ void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
     keel_os_mutex_destroy(&gate);
 }
 
-/* Link-time fallback for keel_fn_keel_vthread_entry when app does not define one. */
+/* Link-time fallback for kova_fn_keel_vthread_entry when app does not define one. */
 extern void keel_trap(const char* message);
 #if defined(_MSC_VER)
-#pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
+#pragma comment(linker, "/alternatename:kova_fn_keel_vthread_entry=keel_missing_vthread_entry")
 #define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
 #else
-#define KEEL_ENTRY_FALLBACK keel_fn_keel_vthread_entry
+#define KEEL_ENTRY_FALLBACK kova_fn_keel_vthread_entry
 __attribute__((weak, noinline))
 #endif
 void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {

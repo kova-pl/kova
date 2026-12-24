@@ -316,7 +316,7 @@ fn main() -> i64 {
 """)
         ir = self.run_kova("build", source, "--opt=2", "--emit-llvm", "-o", self.root / "lowering").stdout
         self.assertRegex(ir, r"sret\(")
-        verified = re.search(r"^define [^\n]*@keel_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
+        verified = re.search(r"^define [^\n]*@kova_fn_verified\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S)
         self.assertIsNotNone(verified, "missing verified frame reader in LLVM IR")
         loads = re.findall(r"^.*\bload i64, ptr .*align 8[^\n]*$", verified[1], re.M)
         self.assertTrue(loads, "missing aligned load in verified frame reader")
@@ -379,7 +379,7 @@ fn main() -> i64 {
         # The inspector only needs the KIR above. Its own compiler imports
         # don't need code-generation unit source digests.
         ir = self.run_kova("run", inspect, timeout=270, KEEL_KIR_LOCS="0").stdout
-        loops = dict(re.findall(r'define[^\n]*@"?keel_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
+        loops = dict(re.findall(r'define[^\n]*@"?kova_fn_(read_\w+)"?\([^\n]*\{\n(.*?)\n}', ir, re.S))
         self.assertEqual(set(loops), {"read_pair", "read_overlap", "read_effectful", "read_dynamic"})
         self.assertIn("!llvm.loop", loops["read_pair"])
         for name in ("read_overlap", "read_effectful", "read_dynamic"):
@@ -655,7 +655,7 @@ pub fn first(values: [4]u8) -> u8 { return values[0] }
             result = self.run_kova(
                 "build", project, "--opt=0", "-o", self.root / "program", "--timings", "--format=json",
                 KOVA_CACHE_DIR=str(cache), KEEL_FRONTEND_CACHE="1", KEEL_CGU_CACHE="1",
-                KEEL_CGU_MODE="per-module", KEEL_CGU_JOBS=str(jobs),
+                KOVA_CGU_MODE="per-module", KEEL_CGU_JOBS=str(jobs),
             )
             return json.loads(result.stdout.splitlines()[-1])
 

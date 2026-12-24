@@ -224,7 +224,7 @@ os.execv({str(KOVA)!r}, [{str(KOVA)!r}, *sys.argv[1:]])
     def test_private_edit_can_resolve_language_import_against_cached_definition(self):
         body = READER.replace("return value()", "return value() + 0")
         path = self.project("patch", reader=body)
-        env = dict(self.env, KEEL_FRONTEND_CACHE="1", KEEL_CGU_COUNT="4", KEEL_CGU_MODE="per-module")
+        env = dict(self.env, KEEL_FRONTEND_CACHE="1", KEEL_CGU_COUNT="4", KOVA_CGU_MODE="per-module")
 
         def build(expected):
             output = path / "app"

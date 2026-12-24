@@ -148,7 +148,7 @@ binds `{kova}`, the target, the fixture, and the output. The resulting artifact
 must satisfy the descriptor's `gates.link.assertions`, then the execution gate.
 
 The WASI executable gate uses [run_wasm.mjs](fixtures/run_wasm.mjs), which
-requires zero imports, invokes `keel_fn_main`, and requires the expected return
+requires zero imports, invokes `kova_fn_main`, and requires the expected return
 value. A module with unintended host imports fails before execution.
 
 ## Verification
@@ -184,7 +184,7 @@ WASI). Use `--target <target>` more than once to audit a subset. The inspector
 parses ELF program and dynamic headers, Mach-O load commands, PE32+ headers and
 imports, and WASM import/export sections. The Windows gate requires a dynamic
 UCRT import via `ucrtbase.dll`, `ucrtbased.dll` for debug CRT builds, or an
-`api-ms-win-crt-*.dll` API set. The WASI gate requires `keel_fn_main` to be a
+`api-ms-win-crt-*.dll` API set. The WASI gate requires `kova_fn_main` to be a
 function export.
 
 ```sh
@@ -199,7 +199,7 @@ The WASI artifact can be executed independently with:
 ```sh
 node contracts/targets/fixtures/run_wasm.mjs \
   /path/to/artifacts/wasm32-wasip2/reference.wasm \
-  --export keel_fn_main --expect-return 0
+  --export kova_fn_main --expect-return 0
 ```
 
 A production qualification runner consumes the descriptor rather than

@@ -61,8 +61,8 @@ for (const path of process.argv.slice(2)) {
   const module = await WebAssembly.compile(await readFile(path))
   assert.deepEqual(WebAssembly.Module.imports(module), [])
   const {exports: wasm} = await WebAssembly.instantiate(module)
-  if (wasm.keel_fn_main) {
-    assert.equal(wasm.keel_fn_main(), 0n, path)
+  if (wasm.kova_fn_main) {
+    assert.equal(wasm.kova_fn_main(), 0n, path)
     console.log(`${path}: Kova vectors passed`)
     continue
   }

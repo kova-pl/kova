@@ -380,7 +380,7 @@ fn consume(value: i64) -> i64 { return unsafe { producer(value) } }
                 flag = "--freestanding-archive" if mode == "standalone" else "--freestanding-archive=layered"
                 ir, _ = self.run_command(self.compiler, "check", producer, target, flag, "--emit-llvm", "-O0")
                 self.assertNotIn("wasm-export-name", ir)
-                self.assertRegex(ir, r"define internal [^\n]*@keel_fn_[^\n]*private_helper")
+                self.assertRegex(ir, r"define internal [^\n]*@kova_fn_[^\n]*private_helper")
                 visibility = "hidden " if mode == "standalone" else ""
                 self.assertRegex(ir, rf"define {visibility}i64 @producer\(")
                 objects = []
@@ -451,7 +451,7 @@ fn store(data: *mut i64, value: i64) {
                     self.compiler, "check", source, "--emit-llvm", "-O0", f"--sanitize={sanitizer}",
                 )
                 self.assertIn("disable_sanitizer_instrumentation noinline", ir)
-                body = re.search(r"(?m)^define [^\n]*@keel_fn_[^\n]*store\([^\n]*\n(.*?)^}", ir, re.S)
+                body = re.search(r"(?m)^define [^\n]*@kova_fn_[^\n]*store\([^\n]*\n(.*?)^}", ir, re.S)
                 self.assertIsNotNone(body, ir)
                 self.assertNotRegex(body[1], r"__(?:asan|tsan)_")
 
@@ -467,7 +467,7 @@ fn store(data: *mut i64, value: i64) {
                     )
                     for part in ("resume", "destroy"):
                         body = re.search(
-                            rf"(?m)^define [^\n]*@keel_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir, re.S,
+                            rf"(?m)^define [^\n]*@kova_fn_shared\.sl\.{part}\([^\n]*\n(.*?)^}}", ir, re.S,
                         )
                         self.assertIsNotNone(body, f"missing shared coroutine {part} function")
                         self.assertIn(f"__{symbol}_", body[1])

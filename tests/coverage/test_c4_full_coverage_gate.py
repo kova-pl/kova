@@ -420,16 +420,16 @@ pub fn main() -> i32 {{
     let plan = cov_finalize_fn_plan(p1)
 
     let vf = DomainVec[i64].new(); vf.push(0)
-    let rec = cov_build_covfun_record("keel_fn_decide", covmap.filenames_ref, vf, plan)
+    let rec = cov_build_covfun_record("kova_fn_decide", covmap.filenames_ref, vf, plan)
     let recs = DomainVec[EncodedCovFunRecord].new(); recs.push(rec)
 
     let ir = cov_emit_llvm23_coverage_globals_ir("{TARGET_TRIPLE}", covmap, recs)
-    let inc0 = cov_emit_instrprof_increment_ir("keel_fn_decide", plan.structural_func_hash, 2, 0)
-    let inc1 = cov_emit_instrprof_increment_ir("keel_fn_decide", plan.structural_func_hash, 2, 1)
+    let inc0 = cov_emit_instrprof_increment_ir("kova_fn_decide", plan.structural_func_hash, 2, 0)
+    let inc1 = cov_emit_instrprof_increment_ir("kova_fn_decide", plan.structural_func_hash, 2, 1)
 
     let phys = DomainVec[i64].new(); phys.push(12); phys.push(9)
-    let ptxt = cov_emit_proftext_record("keel_fn_decide", plan.structural_func_hash, phys)
-    let snap = cov_evaluate_fast_fn_snapshot("keel_fn_decide", plan, phys)
+    let ptxt = cov_emit_proftext_record("kova_fn_decide", plan.structural_func_hash, phys)
+    let snap = cov_evaluate_fast_fn_snapshot("kova_fn_decide", plan, phys)
     let snaps = DomainVec[FastFunctionSnapshot].new(); snaps.push(snap)
     let sum = cov_aggregate_file_coverage("{src_keel}", snaps)
     let kovar_lcov = cov_export_lcov_info("", sum)
@@ -437,7 +437,7 @@ pub fn main() -> i32 {{
 
     println("===IR===")
     println(ir)
-    println("define i64 @keel_fn_decide(i64 %x) {{")
+    println("define i64 @kova_fn_decide(i64 %x) {{")
     println("entry:")
     println(inc0)
     println("  %c = icmp sgt i64 %x, 0")
@@ -503,7 +503,7 @@ pub fn main() -> i32 {{
                 check=True,
             ).stdout
 
-            for token in ("FN:1,keel_fn_decide", "FNDA:12,keel_fn_decide", "DA:3,9", "DA:5,3", "BRDA:2,0,0,9", "BRDA:2,0,1,3"):
+            for token in ("FN:1,kova_fn_decide", "FNDA:12,kova_fn_decide", "DA:3,9", "DA:5,3", "BRDA:2,0,0,9", "BRDA:2,0,1,3"):
                 self.assertIn(token, llvm_lcov)
                 self.assertIn(token, klcov_part)
 

@@ -303,7 +303,7 @@ pub trait Pair {
                    ("read_base", "dispatch_no_suspend", ()))
         for slot, (method, caller, argument_types) in enumerate(methods):
             with self.subTest(method=method):
-                impl_name = f"keel_fn_$impl.Calculator.Direct.{method}"
+                impl_name = f"kova_fn_$impl.Calculator.Direct.{method}"
                 impl = f'@"{impl_name}"'
                 thunk = f'@"keel_vthunk_{vtable}_{impl_name}"'
                 entries.append(f"ptr {thunk}")
@@ -333,7 +333,7 @@ pub trait Pair {
                     "}"
                 ))
 
-                dispatch = re.search(rf"(?ms)^define i64 @keel_fn_{caller}\(.*?^\}}", ir)
+                dispatch = re.search(rf"(?ms)^define i64 @kova_fn_{caller}\(.*?^\}}", ir)
                 self.assertIsNotNone(dispatch, f"Missing native definition for {caller}")
                 slot_args = ", ".join(f"{ty} {ssa_value}" for ty in ("ptr", *argument_types))
                 # Only the slot contract authorizes a synchronous call.

@@ -60,7 +60,7 @@ int64_t keel_vthread_offload_cpu(int64_t manager, keel_cpu_entry_fn_t entry, int
 /* Spawn returns a KEEL_SPAWN_* status. The dispatch variant links against
  * one top-level Keel function in the application:
  *     fn keel_vthread_entry(entry: i64, arg: i64) void
- * Both compilers emit keel_fn_keel_vthread_entry for that definition. The
+ * Both compilers emit kova_fn_keel_vthread_entry for that definition. The
  * caller must keep any resources referenced by arg alive until tasks drain. */
 int64_t keel_vthread_spawn_dispatch(int64_t manager, int64_t entry, int64_t arg);
 void keel_vthread_call_entry(int64_t entry, int64_t arg);

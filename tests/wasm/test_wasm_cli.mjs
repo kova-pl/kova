@@ -114,7 +114,7 @@ async function standalone(compiler, work, stage1) {
   const {exports} = await WebAssembly.instantiate(module, {
     [wasiClock]: {now() { assert.fail("unexpected observer clock call") }},
   })
-  assert.equal(exports.keel_fn_main(), 42n)
+  assert.equal(exports.kova_fn_main(), 42n)
 
   const pointer = exports.kova_wasm_alloc_bytes(word(48))
   exports.german_strings(pointer)
@@ -160,7 +160,7 @@ fn main() -> i64 {
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
   const bufferModule = await WebAssembly.compile(await readFile(bufferOutput))
   assert.deepEqual(WebAssembly.Module.imports(bufferModule), [])
-  assert.equal((await WebAssembly.instantiate(bufferModule)).exports.keel_fn_main(), 42n)
+  assert.equal((await WebAssembly.instantiate(bufferModule)).exports.kova_fn_main(), 42n)
 }
 
 async function standaloneBridge(compiler, work) {
@@ -171,11 +171,11 @@ async function standaloneBridge(compiler, work) {
   build(compiler, source, output, work, flags, {KOVA_WASM_BRIDGE: ""})
   const pure = await readFile(output)
   assert.deepEqual(WebAssembly.Module.exports(await WebAssembly.compile(pure)).map(e => e.name).sort(),
-    ["keel_fn_main", "memory"])
+    ["kova_fn_main", "memory"])
   // Reuse the output path to exercise both the no-op and link caches.
   build(compiler, source, output, work, [...flags, "--wasm-bridge=full"])
   const {instance: {exports}} = await WebAssembly.instantiate(await readFile(output))
-  assert.equal(exports.keel_fn_main(), 42n)
+  assert.equal(exports.kova_fn_main(), 42n)
   exports.kova_wasm_wake(0)
   assert.equal(exports.kova_wasm_step(), 0)
   const size = target.startsWith("wasm64-") ? 8n : 8
@@ -197,7 +197,7 @@ async function standalonePruning(compiler, work, t) {
   const module = await WebAssembly.compile(bytes)
   assert.equal(WebAssembly.Module.customSections(module, "name").length, 0)
   const {exports} = await WebAssembly.instantiate(module)
-  assert.equal(exports.keel_fn_main(), 42n)
+  assert.equal(exports.kova_fn_main(), 42n)
   for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
                         "last_trap_kind", "last_trap_message"])
     assert.equal(typeof exports[`kova_wasm_${bridge}`], "function")
@@ -215,8 +215,8 @@ async function standalonePruning(compiler, work, t) {
     `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)
   const trimmedModule = await WebAssembly.compile(trimmedBytes)
   const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
-  assert.deepEqual(exported.sort(), ["keel_fn_main", "memory"])
-  assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
+  assert.deepEqual(exported.sort(), ["kova_fn_main", "memory"])
+  assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.kova_fn_main(), 42n)
   // Pull the arena member out of the archive. Its C ABI must still work
   // without exposing the manager, DMA and island wrappers to JavaScript.
   const arena = join(work, "arena.kova")
@@ -266,7 +266,7 @@ fn main() -> i64 {
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`])
   const {instance} = await WebAssembly.instantiate(await readFile(output))
-  assert.equal(instance.exports.keel_fn_main(), 42n)
+  assert.equal(instance.exports.kova_fn_main(), 42n)
   if (stage1) {
     const removed = join(work, "removed.kova")
     await writeFile(removed, "import std.mem.{LocalGcMgr}\nfn main() { LocalGcMgr.create(1).drop() }\n")
@@ -355,11 +355,11 @@ async function verifyWasip2Stdout(bytes, expected) {
     [error]: {[dropError]: handle => droppedErrors.push(handle)},
   })
   memory = exports.memory
-  assert.equal(exports.keel_fn_main(), 42n)
+  assert.equal(exports.kova_fn_main(), 42n)
   assert.equal(text, expected)
   assert.deepEqual(closed, [7])
   fail = true
-  assert.throws(exports.keel_fn_main, WebAssembly.RuntimeError)
+  assert.throws(exports.kova_fn_main, WebAssembly.RuntimeError)
   assert.deepEqual(closed, [7, 7])
   assert.deepEqual(droppedErrors, [19])
 }
@@ -455,7 +455,7 @@ async function layered(compiler, work, t) {
   const app = join(work, "app")
   await cp(join(fixtures, "layered"), app, {recursive: true})
   const args = [`--target=${browserTarget}`, "--wasm-chunks=layered"]
-  const env = {KEEL_DEBUG_WASM_CACHE: "1"}
+  const env = {KOVA_DEBUG_WASM_CACHE: "1"}
   const out = join(app, "out")
   const firstLog = build(compiler, app, out, work, args, env)
   assert.match(firstLog, /\[wasm-cache\] miss std\.json/)
@@ -541,7 +541,7 @@ async function suppliedManifest(compiler, work) {
   const out = join(work, "external-output")
   args.push(`--wasm-static-manifest=${manifest}`)
   const log = build(compiler, app, out, work, args, {
-    KEEL_DEBUG_WASM_CACHE: "1", KEEL_GLOBAL_CACHE_DIR: join(work, "external-cas"),
+    KOVA_DEBUG_WASM_CACHE: "1", KEEL_GLOBAL_CACHE_DIR: join(work, "external-cas"),
   })
   assert.doesNotMatch(log, /\[wasm-cache\] (?:hit|miss) (?:keel_rt_core|std_core|std\.json)\n/)
   const map = JSON.parse(await readFile(join(out, "importmap.json")))
@@ -573,7 +573,7 @@ async function suppliedManifest(compiler, work) {
       schema: "keel.wasm-static-manifest.v1", target: browserTarget, packages: conflicting,
     }))
     const result = spawnSync(compiler, ["build", app, "--release", "-o", collision, ...args], {
-      cwd: work, encoding: "utf8", env: {...process.env, KEEL_DEBUG_WASM_CACHE: "1"},
+      cwd: work, encoding: "utf8", env: {...process.env, KOVA_DEBUG_WASM_CACHE: "1"},
     })
     assert.ifError(result.error)
     assert.notEqual(result.status, 0)
@@ -628,7 +628,7 @@ async function externalBase(compiler, work, t, stage1) {
   const base = join(work, "base")
   const baseURL = "https://static.example/keel/v1"
   const targetArg = `--target=${browserTarget}`
-  const buildEnv = {KEEL_DEBUG_WASM_CACHE: "1"}
+  const buildEnv = {KOVA_DEBUG_WASM_CACHE: "1"}
   const invalid = spawnSync(compiler, ["wasm", "pack-base", targetArg, "--out", base, "--include=gc"],
     {cwd: work, encoding: "utf8"})
   assert.equal(invalid.status, 1)
@@ -792,12 +792,12 @@ async function nestedEagerImports(compiler, work, stage1) {
 
   const output = join(work, "nested-output")
   const flags = [`--target=${browserTarget}`, "--wasm-chunks=layered", "-Oz"]
-  const env = {KEEL_DEBUG_WASM_CACHE: "1"}
+  const env = {KOVA_DEBUG_WASM_CACHE: "1"}
   build(compiler, input, output, work, flags, env)
   const before = await readBundle(output)
   const routeId = logicalId(before, "first")
   assert.ok(WebAssembly.Module.imports(before.modules[before.map.entry].module)
-    .some(({module, name}) => module === routeId && name === "keel_fn_mount"))
+    .some(({module, name}) => module === routeId && name === "kova_fn_mount"))
 
   await writeFile(first, routeSource.replace("return 41", "return second.resolve() + 1"))
   build(compiler, input, output, work, flags, env)
@@ -808,7 +808,7 @@ async function nestedEagerImports(compiler, work, stage1) {
   assert.notEqual(bundle.map.imports[provider], before.map.imports[routeId])
   assert.deepEqual(JSON.parse(cli(compiler, ["check", input, "--release", ...flags], work).stdout), bundle.map)
   assert.ok(WebAssembly.Module.imports(bundle.modules[provider].module)
-    .some(({module, name}) => module === logicalId(bundle, "second") && name === "keel_fn_resolve"))
+    .some(({module, name}) => module === logicalId(bundle, "second") && name === "kova_fn_resolve"))
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader("https://keel.test/importmap.json", {
     async fetch(url) {
@@ -862,7 +862,7 @@ fn main() -> i64 {
   const bundle = await readBundle(output)
   assert.ok(logicalId(bundle, "std.json"))
   assert.ok(WebAssembly.Module.exports(bundle.modules[bundle.map.entry].module)
-    .some(({name}) => name === "keel_fn_main"), "the entry chunk exports the project main")
+    .some(({name}) => name === "kova_fn_main"), "the entry chunk exports the project main")
   const {createLoader} = await import(pathToFileURL(join(output, "keel-loader.mjs")).href)
   const loader = await createLoader(bundle.map, {
     fetch: async name => new Response(bundle.files[name], {headers: {"Content-Type": "application/wasm"}}),
@@ -989,8 +989,8 @@ fn main() -> i64 {
   const bundle = await readBundle(output)
   const entryImports = WebAssembly.Module.imports(bundle.modules[bundle.map.entry].module)
   const specializations = stage1
-    ? [["generic", "keel_fn_identity$i64$"], ["generic", "keel_fn_identity$N5$Order"]]
-    : [["generic", "keel_fn_identity__i64"], ["orders", "keel_fn_identity__Order"]]
+    ? [["generic", "kova_fn_identity$i64$"], ["generic", "kova_fn_identity$N5$Order"]]
+    : [["generic", "kova_fn_identity__i64"], ["orders", "kova_fn_identity__Order"]]
   for (const [owner, symbol] of specializations) {
     const id = logicalId(bundle, owner)
     const exports = WebAssembly.Module.exports(bundle.modules[id].module)
@@ -1034,8 +1034,8 @@ fn main() -> ${type} { ${body} }
         // The eager entry takes the address of the aggregate return value.
         const output = loader.memory.grow(1) * 65536
         new Uint8Array(loader.memory.buffer, output, 32).fill(0x5a)
-        assert.equal(entry.keel_fn_main.length, 1)
-        assert.equal(entry.keel_fn_main(output), undefined)
+        assert.equal(entry.kova_fn_main.length, 1)
+        assert.equal(entry.kova_fn_main(output), undefined)
         const view = new DataView(loader.memory.buffer, output, 32)
         assert.deepEqual([0, 8, 16].map(offset => view.getBigInt64(offset, true)), expected)
         assert.equal(view.getBigUint64(24, true), 0x5a5a5a5a5a5a5a5an)
@@ -1423,13 +1423,13 @@ fn main() -> i64 {
   const fetch = async file => new Response(bundle.files[file], {headers: {"Content-Type": "application/wasm"}})
   const loader = await createLoader(bundle.map, {fetch})
   assert.equal(await loader.run(), 42n)
-  assert.equal((await loader.loadChunk(bundle.map.entry)).keel_fn_entropy_status(), 1n)
+  assert.equal((await loader.loadChunk(bundle.map.entry)).kova_fn_entropy_status(), 1n)
 
   let called = false
   const withHostEntropy = await createLoader(bundle.map, {fetch, env: {
     keel_crypto_random_buffer: () => { called = true; return -2 },
   }})
-  assert.equal((await withHostEntropy.loadChunk(bundle.map.entry)).keel_fn_entropy_status(), 2n)
+  assert.equal((await withHostEntropy.loadChunk(bundle.map.entry)).kova_fn_entropy_status(), 2n)
   assert.ok(called)
 }
 

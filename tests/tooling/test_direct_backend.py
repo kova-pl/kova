@@ -135,7 +135,7 @@ def verify_native(path):
         end = strings.index(b"\0", name)
         symbols.append((strings[name:end].decode(), info, section, offset, size))
     assert ("w14_answer", 0x12, 1, 0, len(sections[".text"])) in symbols
-    assert ("keel_fn_answer", 0x12, 1, 0, len(sections[".text"])) in symbols
+    assert ("kova_fn_answer", 0x12, 1, 0, len(sections[".text"])) in symbols
     offset, relocation, addend = struct.unpack("<QQq", sections[".rela.text"])
     assert addend == 0 and relocation & 0xFFFFFFFF == 283  # R_AARCH64_CALL26
     assert symbols[relocation >> 32][0:3] == ("adjust", 0x10, 0)
@@ -194,7 +194,7 @@ def verify(fixture):
     direct = fixture.compile("wasm.kova", "direct.wasm", WASM, "direct")
     assert "backend: direct (wasm32)" in direct.stderr, direct.stderr
     wasm_assertions = """
-assert.equal(exp.keel_fn_main(), 42);
+assert.equal(exp.kova_fn_main(), 42);
 assert.equal(exp.wrap32(2147483647), -2147483630);
 assert.equal(exp.wide(1n), -9223372036854775808n);
 """
@@ -215,7 +215,7 @@ assert.equal(exp.wide(1n), -9223372036854775808n);
 
     fallback = fixture.compile("fallback.kova", "fallback.wasm", WASM, "direct")
     assert "backend: direct -> llvm (unsupported KIR" in fallback.stderr, fallback.stderr
-    fixture.wasm("fallback.wasm", "assert.equal(exp.keel_fn_main(), 23); assert.equal(exp.choose(1), 87);")
+    fixture.wasm("fallback.wasm", "assert.equal(exp.kova_fn_main(), 23); assert.equal(exp.choose(1), 87);")
     fallback_wasm = (fixture.root / "fallback.wasm").read_bytes()
     fixture.compile("fallback.kova", "fallback.wasm", WASM, "llvm")
     assert (fixture.root / "fallback.wasm").read_bytes() == fallback_wasm

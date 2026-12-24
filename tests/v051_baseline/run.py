@@ -84,7 +84,7 @@ def verdict(case, rec):
 
 
 def cache_probe(cli, src, env):
-    env = dict(env, KEEL_CGU_CACHE="1", KEEL_CGU_MODE="per-module",
+    env = dict(env, KEEL_CGU_CACHE="1", KOVA_CGU_MODE="per-module",
                KEEL_GLOBAL_CACHE_DIR=str(src.parent / "cache"))
     runs = []
     for state in ("cold", "warm"):

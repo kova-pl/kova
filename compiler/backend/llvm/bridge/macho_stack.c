@@ -75,7 +75,7 @@ static bool write_all(int fd, const uint8_t *buf, size_t size) {
     return true;
 }
 
-bool keel_macho_stack(const char *path, const char *const *args, size_t count) {
+bool kova_macho_stack(const char *path, const char *const *args, size_t count) {
     const char *value = NULL;
     for (size_t i = 0; i + 1 < count; ++i)
         if (!strcmp(args[i], "-stack_size")) value = args[++i];

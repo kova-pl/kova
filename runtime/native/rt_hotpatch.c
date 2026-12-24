@@ -1116,7 +1116,7 @@ void kova_hp_auto_bootstrap(void) {
         const keel_hp_manifest_t *m = hp_auto.manifest;
         for (uint32_t i = 0; i < m->count; ++i) {
             const keel_hp_symbol_t *s = m->symbols + i;
-            if (s->cell && !strcmp(m->pool + s->name, "keel_fn_std_dev_hotreload__is_enabled"))
+            if (s->cell && !strcmp(m->pool + s->name, "kova_fn_std_dev_hotreload__is_enabled"))
                 atomic_store(s->cell, (uintptr_t)hp_enabled);
         }
         atomic_store(&hp_running, true);

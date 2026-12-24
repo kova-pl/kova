@@ -1049,12 +1049,12 @@ class WasmSizeTimingsTests(unittest.TestCase):
             any(name == "keel_wasm_trace_reset" and kind == 0
                 for name, kind, _ in structure["exports"])
         )
-        main = next((item for item in structure["exports"] if item[0] == "keel_fn_main"), None)
+        main = next((item for item in structure["exports"] if item[0] == "kova_fn_main"), None)
         self.assertIsNotNone(main, "missing exported Keel entry")
         self.assertEqual(main[1], 0)
-        self.assertEqual(structure["function_names"].get(main[2]), "keel_fn_main")
+        self.assertEqual(structure["function_names"].get(main[2]), "kova_fn_main")
         self.assertTrue(
-            any(name == "keel_fn_open_editor" and size > 0
+            any(name == "kova_fn_open_editor" and size > 0
                 for _, _, _, size, name in structure["functions"])
         )
         def ranked_functions():

@@ -368,7 +368,7 @@ verify_plain_ref_codegen() {
     local source="$fixtures/pos_v1_plain_ref.kova"
     ((total += 1))
     if "$stage1" check "$source" --emit-llvm >plain-ref.ll 2>plain-ref.stderr &&
-        grep -Eq '^define .*@keel_fn_read_entry\(ptr ' plain-ref.ll &&
+        grep -Eq '^define .*@kova_fn_read_entry\(ptr ' plain-ref.ll &&
         grep -Fq 'load i64' plain-ref.ll &&
         ! grep -Eq '@keel_(borrow_(read|write)_begin|chunk_validate|copy_visit_(enter|leave))' plain-ref.ll; then
         printf 'PASS unguarded ref dereference (%s)\n' "${stage1##*/}"

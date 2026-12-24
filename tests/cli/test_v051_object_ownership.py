@@ -17,7 +17,7 @@ class ObjectOwnership(unittest.TestCase):
 
     def definitions(self, path):
         out = self.t.invoke(self.nm, "-g", path).stdout
-        return re.findall(r"(?m)^[0-9a-fA-F]+\s+\w\s+_?(keel_fn_\S+)$", out)
+        return re.findall(r"(?m)^[0-9a-fA-F]+\s+\w\s+_?(kova_fn_\S+)$", out)
 
     def test_shared_mem_from_metadata_and_independent_objects(self):
         t = self.t
@@ -44,7 +44,7 @@ class ObjectOwnership(unittest.TestCase):
                 t.client.write_text(entry)
                 t.invoke(dyn.KOVA, "build", t.client, "--verify-llvm", "--emit-obj", flag, "-o", client)
                 definitions = self.definitions(provider)
-                self.assertTrue(any(name.startswith("keel_fn_bind$dynabi$") for name in definitions))
+                self.assertTrue(any(name.startswith("kova_fn_bind$dynabi$") for name in definitions))
                 self.assertFalse(any("local_delta" in name or "$pattern." in name for name in definitions))
                 overlap = set(definitions) & set(self.definitions(client))
                 self.assertTrue(overlap)

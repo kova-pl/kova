@@ -10,7 +10,7 @@ import tempfile
 ALLOC_CALL_PATTERN = re.compile(
     r"call [^\n]*@(?:(?:\"[^\"]*(?:try_with_capacity|buffer_destroy)[^\"]*\")|"
     r"(?:keel_arena_alloc|keel_alloc|keel_realloc|keel_calloc|"
-    r"keel_fn_buffer_destroy|malloc|calloc|realloc))\("
+    r"kova_fn_buffer_destroy|malloc|calloc|realloc))\("
 )
 
 
@@ -37,11 +37,11 @@ def main():
             kova, "build", str(root / "tests/std_crypto/zeroize.kova"), "-O3",
             "--emit-llvm", "--emit-obj", "-o", str(directory / "caller.o"),
         ], directory / "kova.log")
-        dead_buffer = ir_function(ir, "keel_fn_wipe_dead_buffer")
-        zeroize_fn = ir_function(ir, "keel_fn_zeroize")
+        dead_buffer = ir_function(ir, "kova_fn_wipe_dead_buffer")
+        zeroize_fn = ir_function(ir, "kova_fn_zeroize")
         runtime_call = r"call void @keel_rt_crypto_zeroize\("
         if not re.search(runtime_call, dead_buffer):
-            if not re.search(r"call void @keel_fn_zeroize\(", dead_buffer):
+            if not re.search(r"call void @kova_fn_zeroize\(", dead_buffer):
                 raise SystemExit("optimized Kova IR lost the wipe of the dead buffer")
             if not re.search(runtime_call, zeroize_fn):
                 raise SystemExit("optimized Kova zeroize lost the runtime call")

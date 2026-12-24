@@ -27,7 +27,7 @@ fn main() -> i64 {
 def measure(directory, *command):
     output = directory / "counters.json"
     output.unlink(missing_ok=True)
-    env = dict(os.environ, KEEL_BENCH_COUNTERS_OUT=str(output), KOVA_ARENA_WARN_BYTES="1",
+    env = dict(os.environ, KOVA_BENCH_COUNTERS_OUT=str(output), KOVA_ARENA_WARN_BYTES="1",
                KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0", KEEL_NOOP_FASTPATH="0")
     result = subprocess.run(command, cwd=directory, env=env, capture_output=True,
                             text=True, check=True, timeout=90)

@@ -24,8 +24,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-namespace keel::pir {
-using namespace keel::cbpir;
+namespace kova::pir {
+using namespace kova::cbpir;
 llvm::Value* niche_is_none(llvm::IRBuilder<>& builder, PirTypeCache& types, uint32_t type_id, llvm::Value* value, std::string& err) {
     const auto* t = types.raw_type(type_id);
     if (!t) return nullptr;
@@ -1256,10 +1256,8 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         } else {
             std::string_view ename = view_.sym_str(ins.op2);
             fn_ptr = mod_.getFunction(llvm::StringRef(ename.data(), ename.size()));
-            if (!fn_ptr) {
-                std::string kname = "keel_fn_" + std::string(ename);
-                fn_ptr = mod_.getFunction(kname);
-            }
+            if (!fn_ptr) fn_ptr = mod_.getFunction("kova_fn_" + std::string(ename));
+            if (!fn_ptr) fn_ptr = mod_.getFunction("keel_fn_" + std::string(ename));
             if (!fn_ptr) {
                 fn_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
             }
@@ -1749,4 +1747,4 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         return true;
     }
 }
-} // namespace keel::pir
+} // namespace kova::pir

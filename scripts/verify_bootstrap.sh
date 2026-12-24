@@ -259,7 +259,7 @@ link_archive="$BUILD_DIR/stage3.a"
 build_stage() {
     local compiler="$1" stage="$2"
     local report="$WORK_DIR/$stage.jsonl"
-    (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+    (cd "$ROOT_DIR" && KOVA_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
         "$compiler" build "$source" \
         -o "$link_output" \
         --emit-cbpir="$WORK_DIR/bootstrap.cbpir" \
