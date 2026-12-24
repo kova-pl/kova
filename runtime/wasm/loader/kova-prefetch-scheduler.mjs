@@ -371,23 +371,75 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
       return { ...SHARED_COMPILED_CACHE.get(cacheKey), fetchMs: 0, compileMs: 0, fromCache: true };
     }
 
+    const attachWaiter = (record) => {
+      if (!isPrefetch) {
+        record.promoteToDemand();
+        return record.promise;
+      }
+      record.activePrefetchWaiters += 1;
+      if (!signal) {
+        return record.promise;
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          signal.removeEventListener("abort", onLocalAbort);
+        };
+        const onLocalAbort = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          record.activePrefetchWaiters = Math.max(0, record.activePrefetchWaiters - 1);
+          if (record.activePrefetchWaiters === 0 && !record.promotedToDemand) {
+            record.controller?.abort();
+          }
+          telemetry.abortedPrefetches += 1;
+          reject(
+            new KovaPrefetchLoadError(
+              "KW_P2_ROUTE_PREFETCH_ABORTED",
+              partitionId,
+              "aborted by route change"
+            )
+          );
+        };
+        if (signal.aborted) {
+          onLocalAbort();
+          return;
+        }
+        signal.addEventListener("abort", onLocalAbort, { once: true });
+        record.promise.then(
+          (val) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(val);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          }
+        );
+      });
+    };
+
     // If a foreground demand arrives while a prefetch singleflight is running or queued,
     // join and promote it if not aborted.
     if (SHARED_SINGLEFLIGHT_COMPILE.has(cacheKey)) {
       const existing = SHARED_SINGLEFLIGHT_COMPILE.get(cacheKey);
       if (!existing.signal?.aborted) {
-        if (!isPrefetch) {
-          existing.promoteToDemand();
-        }
         telemetry.coalescedSingleflightHits += 1;
-        return existing.promise;
+        return attachWaiter(existing);
       }
     }
 
-    const controller = signal ? new AbortController() : null;
+    const controller = isPrefetch && signal ? new AbortController() : null;
     const flightRecord = {
-      signal: controller?.signal,
+      controller,
+      signal: controller?.signal ?? null,
       promotedToDemand: !isPrefetch,
+      activePrefetchWaiters: 0,
       waitEntry: null,
       promise: null,
       promoteToDemand() {
@@ -398,10 +450,6 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
         }
       },
     };
-    const onAbort = () => {
-      if (!flightRecord.promotedToDemand) controller.abort();
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
     const runFetchCompile = async () => {
       let attempt = 0;
       const maxAttempts = 1 + budget.maxTransientRetries;
@@ -499,7 +547,9 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
         } catch (err) {
           flightRecord.waitEntry = null;
           if (err?.name === "AbortError" || err?.code === "KW_P2_ROUTE_PREFETCH_ABORTED") {
-            telemetry.abortedPrefetches += 1;
+            if (!controller?.signal?.aborted) {
+              telemetry.abortedPrefetches += 1;
+            }
             throw new KovaPrefetchLoadError("KW_P2_ROUTE_PREFETCH_ABORTED", partitionId, err.message || "aborted");
           }
           throw err;
@@ -513,13 +563,12 @@ export function createDependencyAwarePrefetchRuntime(manifest, options = {}) {
     };
 
     flightRecord.promise = runFetchCompile().finally(() => {
-      signal?.removeEventListener("abort", onAbort);
       if (SHARED_SINGLEFLIGHT_COMPILE.get(cacheKey) === flightRecord) {
         SHARED_SINGLEFLIGHT_COMPILE.delete(cacheKey);
       }
     });
     SHARED_SINGLEFLIGHT_COMPILE.set(cacheKey, flightRecord);
-    return flightRecord.promise;
+    return attachWaiter(flightRecord);
   }
 
   async function importPartitionModule(spec, bytes) {

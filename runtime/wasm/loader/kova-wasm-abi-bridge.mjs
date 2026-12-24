@@ -103,15 +103,37 @@ export class HandleScope {
     this._committed = true;
     this._table.commitScope(this.scopeId);
     this._table._activeScopes.delete(this);
+    this._table._flushPendingRevisionIfIdle(this.revision);
   }
 
   rollback() {
     if (this._disposed) return;
     this._disposed = true;
+    let hasPrimaryErr = false;
+    let primaryErr;
     try {
       this._table.disposeScope(this.scopeId, { uncommittedOnly: true });
-    } finally {
-      this._table._activeScopes.delete(this);
+    } catch (err) {
+      hasPrimaryErr = true;
+      primaryErr = err;
+    }
+    this._table._activeScopes.delete(this);
+    let hasFlushErr = false;
+    let flushErr;
+    try {
+      this._table._flushPendingRevisionIfIdle(this.revision);
+    } catch (err) {
+      hasFlushErr = true;
+      flushErr = err;
+    }
+    if (hasPrimaryErr && hasFlushErr) {
+      throw combinePrimaryAndCleanupError(primaryErr, flushErr);
+    }
+    if (hasPrimaryErr) {
+      throw primaryErr;
+    }
+    if (hasFlushErr) {
+      throw flushErr;
     }
   }
 }
@@ -127,7 +149,18 @@ export class GenerationHandleTable {
     this.nextScopeId = 1;
     this.currentRevision = initialRevision;
     this._activeScopes = new Set();
+    this._pendingDisposeRevisions = new Set();
     this._syncScopeStack = [];
+  }
+
+  _flushPendingRevisionIfIdle(revision) {
+    if (
+      this._pendingDisposeRevisions.has(revision) &&
+      ![...this._activeScopes].some((scope) => scope.revision === revision)
+    ) {
+      this._pendingDisposeRevisions.delete(revision);
+      this.disposeRevision(revision, { uncommittedOnly: false });
+    }
   }
 
   createScope(revision = this.currentRevision) {
@@ -373,6 +406,7 @@ export class GenerationHandleTable {
   }
 
   disposeAll() {
+    this._pendingDisposeRevisions.clear();
     this.callbacks.clear();
     this.callbackMeta.clear();
     const disposers = [];
@@ -505,7 +539,9 @@ export class RevisionFencedBridge {
     const previousRevision = this.currentRevision;
     this.currentRevision += 1;
     this.handles.currentRevision = this.currentRevision;
-    if (![...this.handles._activeScopes].some((scope) => scope.revision === previousRevision)) {
+    if ([...this.handles._activeScopes].some((scope) => scope.revision === previousRevision)) {
+      this.handles._pendingDisposeRevisions.add(previousRevision);
+    } else {
       this.handles.disposeRevision(previousRevision, { uncommittedOnly: false });
     }
     return this.currentRevision;

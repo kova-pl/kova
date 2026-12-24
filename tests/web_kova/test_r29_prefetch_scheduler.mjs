@@ -607,3 +607,178 @@ test("aborted_partition_can_retry", async () => {
   assert.equal(rt.getDiagnosticSummary().usedPrefetchGzipBytes, 180);
   assert.equal(fetcher.counts["partP.mjs"], 2);
 });
+
+test("shared_singleflight_isolates_route_abort_across_runtimes", async () => {
+  resetSharedCompiledCacheForTests();
+  const shared = makeJsAsset("SHARED");
+  const manifest = makeManifest("r29-shared-abort-iso", {
+    pShared: makePartitionSpec("pShared", shared),
+  });
+
+  const fetcherA = makeControlledFetcher({ "pShared.mjs": shared });
+  const gate = fetcherA.hold("pShared.mjs");
+  const fetcherB = makeControlledFetcher({ "pShared.mjs": shared });
+
+  const rtA = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-A",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcherA.fetchResource,
+  });
+  const rtB = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-B",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcherB.fetchResource,
+  });
+
+  const prefA = rtA.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+  await fetcherA.waitStarted("pShared.mjs");
+  const prefB = rtB.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+
+  // Only rtA navigates: rtA must abort immediately, while rtB continues and completes on the shared fetch.
+  rtA.advanceRouteEpoch(2);
+  const resA = await prefA;
+  assert.equal(resA.admitted, false);
+  assert.equal(resA.reason, "aborted_by_route_change");
+  assert.equal(rtA.telemetry.abortedPrefetches, 1);
+
+  gate.resolve();
+  const resB = await prefB;
+  assert.equal(resB.admitted, true);
+  assert.equal(rtB.telemetry.abortedPrefetches, 0);
+  assert.equal(fetcherA.counts["pShared.mjs"], 1);
+  assert.equal(fetcherB.counts["pShared.mjs"] || 0, 0);
+});
+
+test("shared_singleflight_aborts_underlying_fetch_when_all_waiters_navigate", async () => {
+  resetSharedCompiledCacheForTests();
+  const shared = makeJsAsset("SHARED2");
+  const manifest = makeManifest("r29-shared-abort-all", {
+    pShared: makePartitionSpec("pShared", shared),
+  });
+
+  let capturedSignal = null;
+  let fetchCount = 0;
+  let startedResolve = null;
+  const started = new Promise((r) => { startedResolve = r; });
+
+  const fetchResource = async (relPath, opts) => {
+    fetchCount += 1;
+    capturedSignal = opts.signal;
+    startedResolve();
+    return new Promise((resolve, reject) => {
+      opts.signal.addEventListener("abort", () => {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        reject(err);
+      }, { once: true });
+    });
+  };
+
+  const rtA = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-A",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource,
+  });
+  const rtB = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-B",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource,
+  });
+
+  const prefA = rtA.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+  await started;
+  const prefB = rtB.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+
+  rtA.advanceRouteEpoch(2);
+  assert.equal((await prefA).reason, "aborted_by_route_change");
+  assert.equal(capturedSignal.aborted, false, "underlying fetch must stay alive while rtB is waiting");
+
+  rtB.advanceRouteEpoch(2);
+  assert.equal((await prefB).reason, "aborted_by_route_change");
+  assert.equal(capturedSignal.aborted, true, "underlying fetch must abort once last prefetch waiter leaves");
+  assert.equal(fetchCount, 1);
+  assert.equal(rtA.telemetry.abortedPrefetches, 1);
+  assert.equal(rtB.telemetry.abortedPrefetches, 1);
+});
+
+test("shared_singleflight_secondary_waiter_abort_leaves_initiator_intact", async () => {
+  resetSharedCompiledCacheForTests();
+  const shared = makeJsAsset("SHARED3");
+  const manifest = makeManifest("r29-shared-abort-secondary", {
+    pShared: makePartitionSpec("pShared", shared),
+  });
+
+  const fetcher = makeControlledFetcher({ "pShared.mjs": shared });
+  const gate = fetcher.hold("pShared.mjs");
+
+  const rtA = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-A",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+  });
+  const rtB = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-B",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+  });
+
+  const prefA = rtA.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+  await fetcher.waitStarted("pShared.mjs");
+  const prefB = rtB.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+
+  rtB.advanceRouteEpoch(2);
+  const resB = await prefB;
+  assert.equal(resB.admitted, false);
+  assert.equal(resB.reason, "aborted_by_route_change");
+  assert.equal(rtB.telemetry.abortedPrefetches, 1);
+
+  gate.resolve();
+  const resA = await prefA;
+  assert.equal(resA.admitted, true);
+  assert.equal(rtA.telemetry.abortedPrefetches, 0);
+  assert.equal(fetcher.counts["pShared.mjs"], 1);
+});
+
+test("shared_singleflight_promoted_demand_blocks_abort_from_other_runtime", async () => {
+  resetSharedCompiledCacheForTests();
+  const shared = makeJsAsset("SHARED4");
+  const manifest = makeManifest("r29-shared-promote-abort", {
+    pShared: makePartitionSpec("pShared", shared),
+  });
+
+  const fetcher = makeControlledFetcher({ "pShared.mjs": shared });
+  const gate = fetcher.hold("pShared.mjs");
+
+  const rtA = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-A",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+  });
+  const rtB = createDependencyAwarePrefetchRuntime(manifest, {
+    instanceId: "rt-B",
+    initialLcpSettled: true,
+    initialRouteEpoch: 1,
+    fetchResource: fetcher.fetchResource,
+  });
+
+  const prefA = rtA.schedulePrefetch("pShared", { trigger: "intent", routeEpoch: 1 });
+  await fetcher.waitStarted("pShared.mjs");
+  const demandB = rtB.instantiatePartition("pShared");
+
+  rtA.advanceRouteEpoch(2);
+  assert.equal((await prefA).reason, "aborted_by_route_change");
+  assert.equal(rtA.telemetry.abortedPrefetches, 1);
+
+  gate.resolve();
+  const modB = await demandB;
+  assert.equal(modB.exports.tag(), "SHARED4");
+  assert.equal(rtB.telemetry.abortedPrefetches, 0);
+  assert.equal(fetcher.counts["pShared.mjs"], 1);
+});

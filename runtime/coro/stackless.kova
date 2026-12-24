@@ -301,10 +301,13 @@ fn sl_pin_current() {
 // Called under the scheduler lock. Never remove or requeue a peer's task.
 fn sl_ready_pop(sched: usize) -> usize {
     let mut previous: usize = 0
+    let mut self_tls: usize = 0
     let mut task = sl_read[usize](sched, S_READY_HEAD)
     while task != 0 {
         let pin = sl_read[usize](task, T_PIN)
-        if pin == 0 || pin == unsafe { sl_ffi_kova_sl_tls() } { break }
+        if pin == 0 { break }
+        if self_tls == 0 { self_tls = unsafe { sl_ffi_kova_sl_tls() } }
+        if pin == self_tls { break }
         previous = task
         task = sl_read[usize](task, T_NEXT_READY)
     }
@@ -637,25 +640,34 @@ fn sl_run(task: usize) {
     let park_kind = unsafe { sl_ffi_kova_sl_task_park_kind(task) }
     let mut kova_obs_reason = park_kind
     let park_deadline = unsafe { sl_ffi_kova_sl_task_park_deadline(task) }
+    let mut need_signal = false
     if sl_read[bool](task, T_REARM) {
         sl_write[bool](task, T_REARM, false)
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
+        need_signal = true
     } else if park_kind == 1 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
+        need_signal = true
     } else if park_kind == 2 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_write[i32](task, T_STATE, PARKED)
-        unsafe { sl_ffi_kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, park_deadline) }
+        let timers = sl_read[usize](sched, S_TIMERS)
+        let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
+        unsafe { sl_ffi_kova_timer_insert(timers, task, park_deadline) }
+        if prev_next == 0 || park_deadline < prev_next { need_signal = true }
     } else if park_kind == 3 || park_kind == 4 || park_kind == 5 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_write[i32](task, T_STATE, PARKED)
         sl_wait_link(sched, task)
         if park_deadline != 0 {
-            unsafe { sl_ffi_kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, park_deadline) }
+            let timers = sl_read[usize](sched, S_TIMERS)
+            let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
+            unsafe { sl_ffi_kova_timer_insert(timers, task, park_deadline) }
+            if prev_next == 0 || park_deadline < prev_next { need_signal = true }
         }
     } else if sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED) {
         kova_obs_reason = 3
@@ -665,10 +677,15 @@ fn sl_run(task: usize) {
         kova_obs_reason = 2
         sl_write[bool](task, T_TIMER_ARMED, false)
         sl_write[i32](task, T_STATE, PARKED)
-        unsafe { sl_ffi_kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, sl_read[u64](task, T_DEADLINE)) }
+        let timers = sl_read[usize](sched, S_TIMERS)
+        let deadline = sl_read[u64](task, T_DEADLINE)
+        let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
+        unsafe { sl_ffi_kova_timer_insert(timers, task, deadline) }
+        if prev_next == 0 || deadline < prev_next { need_signal = true }
     } else {
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
+        need_signal = true
     }
     if sl_read[i32](task, T_STATE) == PARKED {
         let gen = sl_read[u32](task, KOVA_OBS_WAIT_GEN).wrapping_add(1)
@@ -681,7 +698,7 @@ fn sl_run(task: usize) {
             kova_obs_park(kova_obs_id, obj, gen as u64, builtin.lossy_to[u8](kova_obs_reason))
         }
     }
-    sl_signal(sched)
+    if need_signal || sl_read[bool](sched, S_SHUTDOWN) { sl_signal(sched) }
     sl_unlock(sched)
 }
 
