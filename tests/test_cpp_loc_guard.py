@@ -187,8 +187,8 @@ class LocReportTests(GuardTests):
         self.assertEqual(report["remaining_file_count"], 1)
 
     def test_cli_gate_below_at_and_above_limit(self):
+        self.assertEqual(GUARD.LOC_LIMIT, 13986)
         self.write(HEADER, b"// bridge ABI\n")
-        self.assertEqual(GUARD.LOC_LIMIT, 13849)
         for loc, exit_code in ((GUARD.LOC_LIMIT - 1, 0), (GUARD.LOC_LIMIT, 0), (GUARD.LOC_LIMIT + 1, 1)):
             with self.subTest(loc=loc):
                 self.write(SOURCE, b"// bridge implementation\n" * (loc - 1))

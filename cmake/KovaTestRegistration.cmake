@@ -20,6 +20,9 @@ if(TARGET keel_llvm_bridge)
 
     set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
     file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
+    target_compile_definitions(kova_llvm_bridge_abi_tests PRIVATE
+        KEEL_ABI_TEST_DIR="${_keel_llvm_bridge_test_dir}"
+        KEEL_ABI_TEST_SDK="${_keel_macos_sdk}")
     add_test(NAME kova_llvm_bridge_abi_tests
         COMMAND kova_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}" ${_keel_macos_sdk})
     add_test(NAME kova_llvm_bridge_worker_cache
