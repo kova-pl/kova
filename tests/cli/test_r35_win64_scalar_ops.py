@@ -301,6 +301,12 @@ class Win64ScalarOpsTest(unittest.TestCase):
                     trap_substr=b"invalid unicode scalar value in char cast",
                 )
 
+    def test_packed16_niche_option_zero_bytes_preserves_adjacent_sentinel(self) -> None:
+        self._compare(WIN64_NICHE_ZERO_BYTES_STRUCT_SOURCE, 0, b"win64-packed16-ok\n")
+
+    def test_array16_option_bool_zero_bytes_preserves_adjacent_sentinel(self) -> None:
+        self._compare(WIN64_NICHE_ZERO_BYTES_ARRAY_SOURCE, 0, b"win64-opt-array-ok\n")
+
     def test_unimplemented_intop_rejects_direct_strict_without_silent_degradation(self) -> None:
         cases = [
             (
@@ -350,6 +356,115 @@ class Win64ScalarOpsTest(unittest.TestCase):
                         outputs[backend] = run.returncode
                     self.assertEqual(outputs["llvm"], expected_exit)
                     self.assertEqual(outputs["direct"], outputs["llvm"])
+
+
+
+WIN64_NICHE_ZERO_BYTES_STRUCT_SOURCE = """\
+struct Packed16 {
+    a: i64,
+    b: i32,
+    c: u16,
+    d: u8,
+    opt: Option[bool],
+}
+
+fn check_packed16(x: i64) -> i64 {
+    let sentinel: u64 = 0x1122334455667788
+    let p = Packed16 { a: x, b: 2, c: 3, d: 4, opt: None }
+    let sentinel2: u64 = 0x1122334455667788
+    if sentinel != 0x1122334455667788 { return 1 }
+    if sentinel2 != 0x1122334455667788 { return 2 }
+    if p.opt.is_some() { return 3 }
+    if p.a != x || p.b != 2 || p.c != 3 || p.d != 4 { return 4 }
+    return 0
+}
+
+fn main() -> i64 {
+    let rc = check_packed16(42)
+    if rc != 0 { return rc }
+    print("win64-packed16-ok")
+    return 0
+}
+"""
+
+WIN64_NICHE_ZERO_BYTES_ARRAY_SOURCE = """\
+fn check_opt_bool_array() -> i64 {
+    let sentinel: u64 = 0x1122334455667788
+    let arr: [16]Option[bool] = [
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+    ]
+    let sentinel2: u64 = 0x1122334455667788
+    if sentinel != 0x1122334455667788 { return 1 }
+    if sentinel2 != 0x1122334455667788 { return 2 }
+    let mut i: i64 = 0
+    while i < 16 {
+        if arr[i].is_some() { return 3 + i }
+        i += 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let rc = check_opt_bool_array()
+    if rc != 0 { return rc }
+    print("win64-opt-array-ok")
+    return 0
+}
+"""
+
+
+class R35Win64NicheZeroBytesCrossTests(unittest.TestCase):
+    def test_narrow_option_bool_zeroing_uses_byte_store_not_qword(self) -> None:
+        import shutil
+        objdump = shutil.which("objdump")
+        for label, source in [
+            ("packed16", WIN64_NICHE_ZERO_BYTES_STRUCT_SOURCE),
+            ("array16", WIN64_NICHE_ZERO_BYTES_ARRAY_SOURCE),
+        ]:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"r35-win64-zbytes-{label}-") as td:
+                    work = Path(td)
+                    src = work / "main.kova"
+                    obj = work / "main.obj"
+                    src.write_text(source, encoding="utf-8")
+                    env = dict(os.environ, KOVA_NO_CACHE="1")
+                    build = subprocess.run(
+                        [
+                            str(KOVA),
+                            "build",
+                            "--opt=0",
+                            "--emit-obj",
+                            "--backend=direct-strict",
+                            "--target=x86_64-pc-windows-msvc",
+                            str(src),
+                            "-o",
+                            str(obj),
+                        ],
+                        cwd=work,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=180,
+                    )
+                    self.assertEqual(build.returncode, 0, build.stderr)
+                    self.assertTrue(obj.is_file() and obj.stat().st_size > 0)
+                    if objdump:
+                        dis = subprocess.run(
+                            [objdump, "-d", "-M", "intel", str(obj)],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                        )
+                        self.assertEqual(dis.returncode, 0, dis.stderr)
+                        # Narrow 1-byte Option[bool] field/elements must zero with BYTE PTR, never unaligned QWORD PTR.
+                        self.assertIn("BYTE PTR [rsp+", dis.stdout)
+                        if label == "packed16":
+                            # No unaligned qword store at offset % 8 != 0 (such as +0xf for field `opt`).
+                            import re
+                            for m in re.finditer(r"mov\s+QWORD PTR \[rsp\+0x([0-9a-fA-F]+)\],rax", dis.stdout):
+                                off = int(m.group(1), 16)
+                                self.assertEqual(off % 8, 0, f"unaligned qword zero store at rsp+0x{off:x}")
 
 
 if __name__ == "__main__":
