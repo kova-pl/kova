@@ -40,7 +40,7 @@ class BootstrapGateTests(unittest.TestCase):
                      and node.name == "CompilerAndLintMemoryBudgetTests")
         expected = {node.name for node in suite.body if isinstance(node, ast.FunctionDef)
                     and node.name.startswith("test_")}
-        cmake = (ROOT / "CMakeLists.txt").read_text()
+        cmake = (ROOT / "cmake/KovaTestRegistration.cmake").read_text()
         section = cmake.split("# Each RSS fixture has its own compiler invocation budget.", 1)[1]
         section = section.split("set_tests_properties(kova_progressive_lint_phase2_cfg", 1)[0]
         listed = re.findall(r"\$\{_keel_memory_test_class\}\.(test_\w+)", section)
@@ -48,6 +48,21 @@ class BootstrapGateTests(unittest.TestCase):
         listed.extend("test_" + name for name in cases.split())
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), expected)
+
+    def test_release_bootstrap_tests_are_active_in_zerokir_ctests(self):
+        reg = (ROOT / "cmake/KovaTestRegistration.cmake").read_text()
+        suites = (ROOT / "cmake/KovaTestSuites.cmake").read_text()
+        active_block = suites.split("set(_kova_zerokir_active_ctests", 1)[1].split(")", 1)[0]
+        active = set(active_block.split())
+        labeled = set(re.findall(
+            r"set_tests_properties\(\s*(\S+)\s+PROPERTIES[^)]*LABELS[^)]*release_bootstrap",
+            reg,
+        ))
+        self.assertTrue(labeled, "expected at least one release_bootstrap-labeled CTest")
+        self.assertTrue(
+            labeled.issubset(active),
+            f"release_bootstrap CTests missing from _kova_zerokir_active_ctests: {sorted(labeled - active)}",
+        )
 
     def test_cost_balanced_shard_excludes_release_label(self):
         with tempfile.TemporaryDirectory() as tmp:

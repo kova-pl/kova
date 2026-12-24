@@ -180,7 +180,7 @@ void keel_mem_lock_chunks(void) {
     keel_os_mutex_lock(&chunk_gate);
 }
 #else
-static keel_os_mutex_t chunk_gate = PTHREAD_MUTEX_INITIALIZER;
+static keel_os_mutex_t chunk_gate = KEEL_OS_MUTEX_INITIALIZER;
 
 void keel_mem_lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
 #endif

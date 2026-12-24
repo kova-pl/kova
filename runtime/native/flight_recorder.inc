@@ -33,8 +33,19 @@ typedef struct flight_writer {
 /* A lookup epoch protects the list until a publisher pins its chosen writer.
  * Serialize epoch advances so closes can drain the old lookup slot before
  * reusing it. Publication holds only the chosen writer's pin. */
-static pthread_mutex_t flight_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t flight_retire_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Pad static mutex storage to 64 bytes so a musl-compiled libkeel_rt.a
+ * (40-byte pthread_mutex_t on aarch64) linked against glibc (48 bytes) never
+ * overflows adjacent static storage. */
+typedef union {
+    pthread_mutex_t native;
+    uint64_t _abi_pad[8];
+} flight_os_mutex_t;
+_Static_assert(sizeof(flight_os_mutex_t) >= 48,
+               "flight_os_mutex_t must fit both musl and glibc pthread_mutex_t on Linux");
+static flight_os_mutex_t flight_lock_storage = { .native = PTHREAD_MUTEX_INITIALIZER };
+static flight_os_mutex_t flight_retire_lock_storage = { .native = PTHREAD_MUTEX_INITIALIZER };
+#define flight_lock (flight_lock_storage.native)
+#define flight_retire_lock (flight_retire_lock_storage.native)
 static atomic_flag flight_fatal_busy = ATOMIC_FLAG_INIT;
 static atomic_flag flight_process_fatal_busy = ATOMIC_FLAG_INIT;
 static _Atomic(keel_obs_shm_header_t*) flight_process_fatal_mapping;

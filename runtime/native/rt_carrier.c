@@ -152,27 +152,36 @@ void keel_os_thread_join(keel_os_thread_t thread) {
 static keel_os_thread_id_t raw_os_thread_id(void) { return GetCurrentThreadId(); }
 static bool raw_os_thread_equal(keel_os_thread_id_t a, keel_os_thread_id_t b) { return a == b; }
 #else
-bool keel_os_mutex_init(keel_os_mutex_t* mutex) { return pthread_mutex_init(mutex, NULL) == 0; }
-void keel_os_mutex_destroy(keel_os_mutex_t* mutex) { if (pthread_mutex_destroy(mutex)) abort(); }
-void keel_os_mutex_lock(keel_os_mutex_t* mutex) { if (pthread_mutex_lock(mutex)) abort(); }
-void keel_os_mutex_unlock(keel_os_mutex_t* mutex) { if (pthread_mutex_unlock(mutex)) abort(); }
-bool keel_os_mutex_trylock(keel_os_mutex_t* mutex) { return pthread_mutex_trylock(mutex) == 0; }
+bool keel_os_mutex_init(keel_os_mutex_t* mutex) { return pthread_mutex_init(keel_os_mutex_native(mutex), NULL) == 0; }
+void keel_os_mutex_destroy(keel_os_mutex_t* mutex) { if (pthread_mutex_destroy(keel_os_mutex_native(mutex))) abort(); }
+void keel_os_mutex_lock(keel_os_mutex_t* mutex) { if (pthread_mutex_lock(keel_os_mutex_native(mutex))) abort(); }
+void keel_os_mutex_unlock(keel_os_mutex_t* mutex) { if (pthread_mutex_unlock(keel_os_mutex_native(mutex))) abort(); }
+bool keel_os_mutex_trylock(keel_os_mutex_t* mutex) { return pthread_mutex_trylock(keel_os_mutex_native(mutex)) == 0; }
 
 bool keel_os_cond_init(keel_os_cond_t* cond) {
 #if defined(__APPLE__)
-    return pthread_cond_init(cond, NULL) == 0;
+    return pthread_cond_init(keel_os_cond_native(cond), NULL) == 0;
 #else
-    pthread_condattr_t attr;
-    if (pthread_condattr_init(&attr)) return false;
-    int err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    if (!err) err = pthread_cond_init(cond, &attr);
-    pthread_condattr_destroy(&attr);
+    /* Pad pthread_condattr_t on Linux: musl uses 4 bytes vs glibc aarch64 8 bytes. */
+    union {
+        pthread_condattr_t native;
+        uint64_t _abi_pad[2];
+    } attr_storage;
+#if defined(__linux__)
+    _Static_assert(sizeof(attr_storage) >= 8,
+                   "pthread_condattr_t storage must fit both musl and glibc on Linux");
+#endif
+    pthread_condattr_t* attr = &attr_storage.native;
+    if (pthread_condattr_init(attr)) return false;
+    int err = pthread_condattr_setclock(attr, CLOCK_MONOTONIC);
+    if (!err) err = pthread_cond_init(keel_os_cond_native(cond), attr);
+    pthread_condattr_destroy(attr);
     return err == 0;
 #endif
 }
-void keel_os_cond_destroy(keel_os_cond_t* cond) { if (pthread_cond_destroy(cond)) abort(); }
-void keel_os_cond_signal(keel_os_cond_t* cond) { if (pthread_cond_signal(cond)) abort(); }
-void keel_os_cond_broadcast(keel_os_cond_t* cond) { if (pthread_cond_broadcast(cond)) abort(); }
+void keel_os_cond_destroy(keel_os_cond_t* cond) { if (pthread_cond_destroy(keel_os_cond_native(cond))) abort(); }
+void keel_os_cond_signal(keel_os_cond_t* cond) { if (pthread_cond_signal(keel_os_cond_native(cond))) abort(); }
+void keel_os_cond_broadcast(keel_os_cond_t* cond) { if (pthread_cond_broadcast(keel_os_cond_native(cond))) abort(); }
 
 uint64_t keel_monotonic_now_ns(void) {
     struct timespec ts;
@@ -183,7 +192,7 @@ uint64_t keel_monotonic_now_ns(void) {
 bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns) {
     int err;
     if (!deadline_ns) {
-        err = pthread_cond_wait(cond, mutex);
+        err = pthread_cond_wait(keel_os_cond_native(cond), keel_os_mutex_native(mutex));
     } else {
         uint64_t ns = deadline_ns;
 #if defined(__APPLE__)
@@ -193,9 +202,11 @@ bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t de
 #endif
         struct timespec ts = {(time_t)(ns / NS_PER_SEC), (long)(ns % NS_PER_SEC)};
 #if defined(__APPLE__)
-        err = pthread_cond_timedwait_relative_np(cond, mutex, &ts);
+        err = pthread_cond_timedwait_relative_np(keel_os_cond_native(cond),
+                                                 keel_os_mutex_native(mutex), &ts);
 #else
-        err = pthread_cond_timedwait(cond, mutex, &ts);
+        err = pthread_cond_timedwait(keel_os_cond_native(cond),
+                                     keel_os_mutex_native(mutex), &ts);
 #endif
     }
     if (err && err != ETIMEDOUT) abort();
@@ -216,11 +227,20 @@ static void* thread_entry(void* arg) {
 static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg,
                          bool worker) {
     size_t stack_bytes = worker ? WORKER_STACK_BYTES : 0;
-    pthread_attr_t attrs;
+    /* Pad pthread_attr_t on Linux: musl uses 56 bytes vs glibc aarch64 64 bytes. */
+    union {
+        pthread_attr_t native;
+        uint64_t _abi_pad[10];
+    } attrs_storage;
+#if defined(__linux__)
+    _Static_assert(sizeof(attrs_storage) >= 64,
+                   "pthread_attr_t storage must fit both musl and glibc on Linux");
+#endif
+    pthread_attr_t* attrs = &attrs_storage.native;
     if (stack_bytes) {
-        if (pthread_attr_init(&attrs)) return false;
-        if (pthread_attr_setstacksize(&attrs, stack_bytes)) {
-            pthread_attr_destroy(&attrs);
+        if (pthread_attr_init(attrs)) return false;
+        if (pthread_attr_setstacksize(attrs, stack_bytes)) {
+            pthread_attr_destroy(attrs);
             return false;
         }
     }
@@ -228,10 +248,10 @@ static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void*
     bool started = false;
     if (start) {
         *start = (thread_start_t){fn, arg, worker};
-        started = pthread_create(thread, stack_bytes ? &attrs : NULL, thread_entry, start) == 0;
+        started = pthread_create(thread, stack_bytes ? attrs : NULL, thread_entry, start) == 0;
         if (!started) free(start);
     }
-    if (stack_bytes) pthread_attr_destroy(&attrs);
+    if (stack_bytes) pthread_attr_destroy(attrs);
     return started;
 }
 void keel_os_thread_join(keel_os_thread_t thread) { if (pthread_join(thread, NULL)) abort(); }
