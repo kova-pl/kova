@@ -17,10 +17,18 @@ RELEASE_VERSION = re.compile(
 )
 
 
+def _find_rt_lib(prefix: Path) -> Path | None:
+    for name in ("libkova_rt.a", "libkeel_rt.a"):
+        candidate = prefix / "lib" / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def main() -> None:
     setup_kova = Path(os.environ["SETUP_KOVA_PATH"])
     prefix = setup_kova.parent.parent if setup_kova.parent.name == "bin" else setup_kova.parent
-    if not (prefix / "std").is_dir() or not (prefix / "lib/libkova_rt.a").is_file():
+    if not (prefix / "std").is_dir() or _find_rt_lib(prefix) is None:
         version = os.environ["SETUP_KOVA_VERSION"]
         target = os.environ["SETUP_KOVA_TARGET"]
         digest = os.environ["SETUP_KOVA_DIGEST"]
@@ -45,7 +53,8 @@ def main() -> None:
             shutil.unpack_archive(archive, destination, filter="data")
 
     kova = prefix / "bin" / ("kova" + setup_kova.suffix)
-    if not kova.is_file() or not (prefix / "std").is_dir() or not (prefix / "lib/libkova_rt.a").is_file():
+    rt_lib = _find_rt_lib(prefix)
+    if not kova.is_file() or not (prefix / "std").is_dir() or rt_lib is None:
         raise SystemExit(f"Incomplete Kova SDK at {prefix}")
     subprocess.run([kova, "--version"], check=True)
     # --version skips LLVM initialization, which can abort on newer macOS hosts.
@@ -54,7 +63,7 @@ def main() -> None:
         source.write_text("package probe\n\npub fn main() -> i64 {\n    return 0\n}\n", encoding="utf-8")
         executable = Path(tmp) / ("probe" + kova.suffix)
         env = dict(os.environ, KEEL_STD_DIR=str(prefix / "std"), KOVA_STD_DIR=str(prefix / "std"),
-                   KEEL_RT_LIB=str(prefix / "lib/libkova_rt.a"), KEEL_NO_CACHE="1",
+                   KOVA_RT_LIB=str(rt_lib), KEEL_RT_LIB=str(rt_lib), KEEL_NO_CACHE="1",
                    KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0")
         try:
             subprocess.run([kova, "build", source, "-o", executable], env=env, check=True)

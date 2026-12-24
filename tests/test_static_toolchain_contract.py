@@ -194,7 +194,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         for archive in ("libssl.a", "libcrypto.a"):
             self.assertEqual(cmake.count(f"find_file(_keel_static_{archive[3:-2]} {archive}"), 1)
         runtime_sources = re.search(
-            r"add_library\(kova_rt_sys_objects OBJECT\n(.*?)\n\)",
+            r"add_library\(keel_rt_sys_objects OBJECT\n(.*?)\n\)",
             cmake,
             re.DOTALL,
         )
@@ -231,7 +231,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("add_library(kova_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
         self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt', crypto.group(1))
         self.assertIn(
-            '${_kova_rt_system_libraries} kova_crypto_rt)',
+            '${_keel_rt_system_libraries} kova_crypto_rt)',
             cmake,
         )
         self.assertNotIn(

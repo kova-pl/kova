@@ -163,6 +163,7 @@ try {
         KEEL_INSTALLED_ROOT = $rootDir
         KOVA_STD_DIR = Join-Path $rootDir 'std'
         KEEL_STD_DIR = Join-Path $rootDir 'std'
+        KOVA_RT_LIB = $rtLib
         KEEL_RT_LIB = $rtLib
         KEEL_BACKEND_RSP = $backend
         TMP = $workDir

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.23)
-if(NOT TARGET keel_rt_core_objects OR NOT TARGET kova_rt_sys_objects)
+if(NOT TARGET keel_rt_core_objects OR NOT TARGET keel_rt_sys_objects)
     message(FATAL_ERROR "Add sdk/runtime after the native runtime object targets, or use sdk/runtime/register.cmake")
 endif()
 
@@ -20,7 +20,7 @@ set(_keel_sdk_cmake_dir "${CMAKE_INSTALL_LIBDIR}/cmake/KeelRuntime")
 # link keel_rt as well: it contains the same objects.
 add_library(keel_runtime_sdk STATIC "${_keel_sdk_source}/abi.c"
     $<TARGET_OBJECTS:keel_rt_core_objects>
-    $<TARGET_OBJECTS:kova_rt_sys_objects>)
+    $<TARGET_OBJECTS:keel_rt_sys_objects>)
 add_library(KeelRuntime::Runtime ALIAS keel_runtime_sdk)
 set_target_properties(keel_runtime_sdk PROPERTIES
     OUTPUT_NAME keel_runtime EXPORT_NAME Runtime POSITION_INDEPENDENT_CODE ON

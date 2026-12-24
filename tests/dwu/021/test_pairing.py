@@ -35,7 +35,7 @@ cmake_minimum_required(VERSION 3.23)
 project(pairing_regression LANGUAGES C)
 enable_testing()
 add_library(keel_rt_core_objects OBJECT empty.c)
-add_library(kova_rt_sys_objects OBJECT empty.c)
+add_library(keel_rt_sys_objects OBJECT empty.c)
 add_subdirectory(sdk/runtime)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive-$<CONFIG>.txt"
     CONTENT "$<TARGET_FILE:keel_runtime_sdk>")
@@ -94,9 +94,10 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
             header.write(b"\n/* source edit after archive build */\n")
     prefix = install("stale-source")
     for relative, original in originals.items():
-        installed = prefix / "sdk-headers/keel" / relative.name
-        if relative != headers[0]:
-            installed = installed.parent / "runtime" / installed.name
+        if relative == headers[0]:
+            installed = prefix / "sdk-headers/keel" / relative.name
+        else:
+            installed = prefix / "sdk-headers/kova/runtime" / relative.name
         check(installed.read_bytes() == original, f"Installed unbuilt source header: {relative}")
     archive = consume(prefix)
     check("_sdk" in archive.name, f"Wrong Release archive: {archive}")

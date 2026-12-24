@@ -796,17 +796,61 @@ endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
+set(_kova_bootstrap_compat_deps)
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
-    if(KEEL_BOOTSTRAP_FROM_SEED)
-        # The Dec-21 portable seed resolves legacy libkeel_rt* archive names in its own directory.
-        list(APPEND _keel_bootstrap_std_env
-            "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>"
-            "KEEL_RT_LIB=${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    else()
-        list(APPEND _keel_bootstrap_std_env
-            "KOVA_RT_LIB=$<TARGET_FILE:kova_rt>"
-            "KEEL_RT_LIB=$<TARGET_FILE:kova_rt>")
+    set(_kova_bootstrap_compat_keel_rt
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_kova_rt
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_outputs
+        "${_kova_bootstrap_compat_keel_rt}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_kova_bootstrap_compat_kova_rt}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(_kova_bootstrap_compat_commands
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_kova_bootstrap_compat_keel_rt}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_kova_bootstrap_compat_kova_rt}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>"
+            "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}kova_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    if(NOT ("${CMAKE_STATIC_LIBRARY_PREFIX}" STREQUAL "lib" AND "${CMAKE_STATIC_LIBRARY_SUFFIX}" STREQUAL ".a"))
+        list(APPEND _kova_bootstrap_compat_outputs
+            "${_keel_seed_dir}/libkeel_rt.a"
+            "${_keel_seed_dir}/libkeel_crypto_rt.a"
+            "${_keel_seed_dir}/libkeel_rt_compact.a"
+            "${_keel_seed_dir}/libkova_rt.a"
+            "${_keel_seed_dir}/libkova_crypto_rt.a"
+            "${_keel_seed_dir}/libkova_rt_compact.a")
+        list(APPEND _kova_bootstrap_compat_commands
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_keel_seed_dir}/libkeel_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_dir}/libkeel_crypto_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>" "${_keel_seed_dir}/libkeel_rt_compact.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_keel_seed_dir}/libkova_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_dir}/libkova_crypto_rt.a"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>" "${_keel_seed_dir}/libkova_rt_compact.a")
     endif()
+    add_custom_command(
+        OUTPUT ${_kova_bootstrap_compat_outputs}
+        ${_kova_bootstrap_compat_commands}
+        DEPENDS kova_rt kova_crypto_rt kova_rt_compact
+        VERBATIM
+        COMMENT "Staging Stage-0 bootstrap runtime compatibility archives"
+    )
+    set(_kova_bootstrap_compat_deps ${_kova_bootstrap_compat_outputs})
+    # Stage both legacy and renamed runtime archives in _keel_seed_dir so Dec-21
+    # seed/prebuilt compilers and pre-/post-ZK1 cached compilers all find their
+    # expected sibling archives during Stage-0 --self-link.
+    list(APPEND _keel_bootstrap_std_env
+        "KOVA_RT_LIB=${_kova_bootstrap_compat_kova_rt}"
+        "KEEL_RT_LIB=${_kova_bootstrap_compat_keel_rt}")
 endif()
 if(KEEL_BOOTSTRAP_FROM_SEED)
     if(UNIX)
@@ -816,16 +860,10 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
     endif()
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     set(_keel_verified_seed "${_keel_seed_dir}/verified-seed.bc")
-    set(_keel_seed_compat_rt "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    set(_keel_seed_compat_crypto "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
-    set(_keel_seed_compat_compact "${_keel_seed_dir}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_rt_compact${CMAKE_STATIC_LIBRARY_SUFFIX}")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
-        BYPRODUCTS "${_keel_seed_obj}" "${_keel_seed_compat_rt}" "${_keel_seed_compat_crypto}" "${_keel_seed_compat_compact}"
+        BYPRODUCTS "${_keel_seed_obj}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt>" "${_keel_seed_compat_rt}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_crypto_rt>" "${_keel_seed_compat_crypto}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:kova_rt_compact>" "${_keel_seed_compat_compact}"
         COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}" --manifest "${KOVA_BOOTSTRAP_SEED_MANIFEST}"
                 --verify-file "${KEEL_BOOTSTRAP_SEED}" --output "${_keel_verified_seed}"
         # O2 stack-slot coloring keeps the seed compiler within worker-stack bounds
@@ -867,7 +905,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib} ${_keel_seed_fs_cache_inputs}
             "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
-                ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
+                ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -886,7 +924,7 @@ add_custom_command(
     ${_keel_bootstrap_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_stage1_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${_keel_bootstrap_std_dep} ${_kova_bootstrap_compat_deps} ${_keel_seed_context_lib} ${_keel_seed_rt_core_lib}
     ${_keel_bootstrap_depfile_keyword}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
