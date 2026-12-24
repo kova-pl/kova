@@ -297,7 +297,7 @@ void keel_trap_info_clear(keel_isolation_state_t* state) {
 }
 
 bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
-bool keel_trap_unwinding(void) { return current_isolation_state()->unwinding_trap; }
+bool keel_trap_unwinding(void) { const keel_isolation_state_t* s = current_isolation_state(); return s->unwinding_trap || (s->isolation_top && s->isolation_top->trapped); }
 
 #if defined(_WIN32)
 #if defined(_MSC_VER)
@@ -476,7 +476,7 @@ static keel_trap_decision_t decide_trap(keel_isolation_state_t* state,
 static _Noreturn void raise_trap_info(keel_trap_info_t info) {
     keel_isolation_state_t* state = current_isolation_state();
     keel_fatal_trap_summary_t summary = {0};
-    if (state->in_trap_handler || state->unwinding_trap) {
+    if (state->in_trap_handler || state->unwinding_trap || (state->isolation_top && state->isolation_top->trapped)) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, info.kind, info.holding_shared_lock);

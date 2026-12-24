@@ -1738,6 +1738,84 @@ static void test_json_string_runs(void) {
     memset(text, 'a', sizeof(text)); assert(keel_json_scan_string_run(address, ARRAY_COUNT(text), 0) == -1);
 }
 
+typedef struct {
+    atomic_bool stop;
+} TrackStressControl;
+
+static void track_stress_releaser(void* arg) {
+    TrackStressControl* ctrl = arg;
+    uint64_t seq = 1;
+    while (!atomic_load_explicit(&ctrl->stop, memory_order_acquire)) {
+        keel_alloc_track_domain_release((const void*)(uintptr_t)(0x1000u + (seq & 63u)), KEEL_ALLOC_TRACK_CHUNK);
+        seq += 1;
+    }
+}
+
+static void track_stress_transferer(void* arg) {
+    TrackStressControl* ctrl = arg;
+    uint64_t seq = 1;
+    while (!atomic_load_explicit(&ctrl->stop, memory_order_acquire)) {
+        keel_alloc_track_domain_transfer((const void*)(uintptr_t)(0x1000u + (seq & 63u)), KEEL_ALLOC_TRACK_CHUNK);
+        seq += 1;
+    }
+}
+
+static void test_domain_allocation_tracker_concurrent_destroy(void) {
+    set_track_alloc_env("all");
+    TrackStressControl ctrl = {.stop = false};
+    keel_os_thread_t workers[2];
+    workers[0] = start_thread(track_stress_releaser, &ctrl);
+    workers[1] = start_thread(track_stress_transferer, &ctrl);
+    for (int i = 0; i < 1200; ++i) {
+        int64_t td = keel_std_test_domain_create((uint64_t)(i + 1));
+        assert(td != 0);
+        const void* res = (const void*)(uintptr_t)(0x1000u + ((uint64_t)i & 63u));
+        keel_alloc_track_domain_record(res, KEEL_ALLOC_TRACK_CHUNK, 64);
+        keel_alloc_track_domain_release(res, KEEL_ALLOC_TRACK_CHUNK);
+        keel_std_test_domain_destroy(td);
+    }
+    atomic_store_explicit(&ctrl.stop, true, memory_order_release);
+    join_threads(workers, ARRAY_COUNT(workers));
+    set_track_alloc_env(NULL);
+    keel_alloc_track_disable();
+    keel_alloc_track_reset();
+}
+
+typedef struct {
+    int64_t budget;
+    int64_t size;
+    int64_t alignment;
+} IslandRootArgs;
+
+extern uintptr_t keel_island_create_root(int64_t budget, int64_t size, int64_t alignment);
+
+static int64_t call_island_create_root(void* arg) {
+    const IslandRootArgs* a = arg;
+    return (int64_t)keel_island_create_root(a->budget, a->size, a->alignment);
+}
+
+static void test_island_create_root_invalid_args_no_leak(void) {
+    const size_t baseline_chunks = checked_out_chunks();
+    const struct {
+        IslandRootArgs args;
+        const char* expected_msg;
+    } cases[] = {
+        {{65536, 64, 3}, "invalid scoped allocation alignment"},
+        {{65536, 64, 0}, "island root allocation failed"},
+        {{65536, -1, 8}, "island root allocation failed"},
+    };
+    for (int round = 0; round < 16; ++round) {
+        for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
+            IslandRootArgs args = cases[i].args;
+            keel_trap_info_t trap = {0};
+            bool ok = keel_rt_isolate_call(call_island_create_root, &args, NULL, NULL, NULL, &trap);
+            assert(!ok);
+            assert(trap.message != NULL && strcmp(trap.message, cases[i].expected_msg) == 0);
+        }
+    }
+    assert(checked_out_chunks() == baseline_chunks);
+}
+
 int main(void) {
     static void (*const tests[])(void) = {
         test_runtime_core_native_layout,
@@ -1766,6 +1844,7 @@ int main(void) {
         test_suspend_inside_isolation_succeeds, test_custom_mem_manager, test_custom_mem_collection_routing,
         test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,
         test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
+        test_domain_allocation_tracker_concurrent_destroy, test_island_create_root_invalid_args_no_leak,
     };
     for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();
     return 0;
