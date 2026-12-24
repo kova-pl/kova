@@ -2,7 +2,7 @@
 # the native runtime object targets and CTest have been configured.
 include_guard(GLOBAL)
 
-function(keel_add_sanitizer_runtime)
+function(kova_add_sanitizer_runtime)
     if(NOT UNIX OR CMAKE_CROSSCOMPILING OR
        NOT CMAKE_C_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
         message(FATAL_ERROR "Runtime sanitizer presets require a native Unix Clang or GCC toolchain")
@@ -34,31 +34,31 @@ function(keel_add_sanitizer_runtime)
     # Recompile the real native C sources instead of reusing uninstrumented
     # objects. This archive is only for the smoke executable: the compiler's
     # embedded linker and the separately built Wasm archives keep their runtime.
-    add_library(keel_rt_sanitizer STATIC)
-    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+    add_library(kova_rt_sanitizer STATIC)
+    foreach(objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects)
         get_target_property(sources ${objects} SOURCES)
-        target_sources(keel_rt_sanitizer PRIVATE ${sources})
-        target_include_directories(keel_rt_sanitizer PRIVATE
+        target_sources(kova_rt_sanitizer PRIVATE ${sources})
+        target_include_directories(kova_rt_sanitizer PRIVATE
             "$<TARGET_PROPERTY:${objects},INCLUDE_DIRECTORIES>")
-        target_compile_definitions(keel_rt_sanitizer PRIVATE
+        target_compile_definitions(kova_rt_sanitizer PRIVATE
             "$<TARGET_PROPERTY:${objects},COMPILE_DEFINITIONS>")
-        target_compile_options(keel_rt_sanitizer PRIVATE
+        target_compile_options(kova_rt_sanitizer PRIVATE
             "$<TARGET_PROPERTY:${objects},COMPILE_OPTIONS>")
     endforeach()
     if(KEEL_RUNTIME_SANITIZER STREQUAL "address,undefined")
-        target_compile_definitions(keel_rt_sanitizer PRIVATE KEEL_ASAN_FIBERS=1)
+        target_compile_definitions(kova_rt_sanitizer PRIVATE KEEL_ASAN_FIBERS=1)
     endif()
-    set_target_properties(keel_rt_sanitizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(keel_rt_sanitizer PUBLIC "${CMAKE_SOURCE_DIR}/runtime/abi/include")
-    target_compile_options(keel_rt_sanitizer PUBLIC
+    set_target_properties(kova_rt_sanitizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(kova_rt_sanitizer PUBLIC "${CMAKE_SOURCE_DIR}/runtime/abi/include")
+    target_compile_options(kova_rt_sanitizer PUBLIC
         "-fsanitize=${KEEL_RUNTIME_SANITIZER}" -fno-omit-frame-pointer -g)
-    target_compile_options(keel_rt_sanitizer PRIVATE -fno-sanitize-recover=all)
-    target_link_options(keel_rt_sanitizer INTERFACE "-fsanitize=${KEEL_RUNTIME_SANITIZER}")
-    target_link_libraries(keel_rt_sanitizer PUBLIC ${_keel_rt_system_libraries})
+    target_compile_options(kova_rt_sanitizer PRIVATE -fno-sanitize-recover=all)
+    target_link_options(kova_rt_sanitizer INTERFACE "-fsanitize=${KEEL_RUNTIME_SANITIZER}")
+    target_link_libraries(kova_rt_sanitizer PUBLIC ${_keel_rt_system_libraries})
 
     add_executable(kova_runtime_sanitizer_smoke "${CMAKE_SOURCE_DIR}/tests/dwu/027/runtime_smoke.c")
     target_compile_definitions(kova_runtime_sanitizer_smoke PRIVATE ${expect_sanitizer})
-    target_link_libraries(kova_runtime_sanitizer_smoke PRIVATE keel_rt_sanitizer)
+    target_link_libraries(kova_runtime_sanitizer_smoke PRIVATE kova_rt_sanitizer)
     add_test(NAME kova_runtime_sanitizer_smoke COMMAND kova_runtime_sanitizer_smoke)
     set_tests_properties(kova_runtime_sanitizer_smoke PROPERTIES
         LABELS "runtime;sanitizer;dwu-027"
@@ -66,4 +66,4 @@ function(keel_add_sanitizer_runtime)
         ENVIRONMENT "${sanitizer_environment}")
 endfunction()
 
-cmake_language(DEFER CALL keel_add_sanitizer_runtime)
+cmake_language(DEFER CALL kova_add_sanitizer_runtime)

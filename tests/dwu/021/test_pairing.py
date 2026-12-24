@@ -34,8 +34,8 @@ def exercise(args, root, generator):
 cmake_minimum_required(VERSION 3.23)
 project(pairing_regression LANGUAGES C)
 enable_testing()
-add_library(keel_rt_core_objects OBJECT empty.c)
-add_library(keel_rt_sys_objects OBJECT empty.c)
+add_library(kova_rt_core_objects OBJECT empty.c)
+add_library(kova_rt_sys_objects OBJECT empty.c)
 add_subdirectory(sdk/runtime)
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive-$<CONFIG>.txt"
     CONTENT "$<TARGET_FILE:keel_runtime_sdk>")

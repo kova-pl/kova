@@ -139,7 +139,7 @@ class GateTests(unittest.TestCase):
             code, report = self.run_gate()
         self.assertEqual(code, 1)
         self.assertEqual(report["checks_run"], ["hygiene", "wasm_l0"])
-        self.assertIn("--target kova keel_rt_wasm", report["failures"][0])
+        self.assertIn("--target kova kova_rt_wasm", report["failures"][0])
 
     def test_invalid_template_source_does_not_skip_hygiene(self) -> None:
         self.put("bootstrap.lock", '{"stage0_version": "v0.4.5"}\n')

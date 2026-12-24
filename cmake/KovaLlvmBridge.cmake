@@ -161,7 +161,7 @@ if(KEEL_SHARED_LLVM_BRIDGE)
     endif()
 endif()
 if(_keel_development_config AND NOT _keel_compiler_only AND NOT _keel_prebuilt_shared_bridge)
-    keel_toolchain_sdk_inputs(_keel_bridge_sdk_inputs ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
+    kova_toolchain_sdk_inputs(_keel_bridge_sdk_inputs ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
 endif()
 if(_keel_bridge_sdk_inputs)
     file(GLOB_RECURSE _keel_bridge_sources CONFIGURE_DEPENDS
@@ -173,7 +173,7 @@ if(_keel_bridge_sdk_inputs)
         set(_keel_bridge_filename "${CMAKE_STATIC_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_STATIC_LIBRARY_SUFFIX}")
         set(_keel_bridge_cache_mode FINGERPRINT_ONLY)
     endif()
-    keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX ${_keel_bridge_cache_mode}
+    kova_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX ${_keel_bridge_cache_mode}
         INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
             ${KEEL_PREBUILT_LLVM_BRIDGE}
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KovaSharedLlvmBridge.cmake"
@@ -288,7 +288,7 @@ else()
         keel_configure_shared_llvm_bridge()
         if(_keel_selected_bridge_dir)
             set_target_properties(kova_llvm_bridge PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_keel_selected_bridge_dir}")
-            keel_publish_toolchain_cache(kova_llvm_bridge llvm-bridge)
+            kova_publish_toolchain_cache(kova_llvm_bridge llvm-bridge)
         endif()
     endif()
 endif()

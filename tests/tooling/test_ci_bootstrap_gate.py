@@ -43,8 +43,8 @@ class BootstrapGateTests(unittest.TestCase):
         cmake = (ROOT / "cmake/KovaTestRegistration.cmake").read_text()
         section = cmake.split("# Each RSS fixture has its own compiler invocation budget.", 1)[1]
         section = section.split("set_tests_properties(kova_progressive_lint_phase2_cfg", 1)[0]
-        listed = re.findall(r"\$\{_keel_memory_test_class\}\.(test_\w+)", section)
-        cases, = re.findall(r"foreach\(_keel_memory_case IN ITEMS ([^)]+)\)", section)
+        listed = re.findall(r"\$\{_kova_memory_test_class\}\.(test_\w+)", section)
+        cases, = re.findall(r"foreach\(_kova_memory_case IN ITEMS ([^)]+)\)", section)
         listed.extend("test_" + name for name in cases.split())
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(set(listed), expected)

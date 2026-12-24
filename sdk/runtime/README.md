@@ -26,7 +26,7 @@ cmake --install "$build" --prefix "$prefix" --component RuntimeSDK
 The SDK installs the allocator, memory, value and collection headers from the
 same checkout used to compile the runtime. Internal, scheduler and platform
 headers are outside this SDK surface. Link this archive once; it already
-contains the native runtime objects also found in `keel_rt`.
+contains the native runtime objects also found in `kova_rt`.
 
 A consuming CMake project uses:
 

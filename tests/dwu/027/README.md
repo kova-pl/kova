@@ -23,8 +23,8 @@ and frame pointers. Configuration checks both C instrumentation and linking
 the selected sanitizer runtime; unsupported toolchains fail configuration.
 
 The build presets build `kova_runtime_sanitizer_smoke`. Its dependency,
-`keel_rt_sanitizer`, recompiles the actual sources of `keel_rt_core_objects`
-and `keel_rt_sys_objects` with either `-fsanitize=address,undefined` or
+`kova_rt_sanitizer`, recompiles the actual sources of `kova_rt_core_objects`
+and `kova_rt_sys_objects` with either `-fsanitize=address,undefined` or
 `-fsanitize=thread`. The archive propagates instrumentation to its caller and
 the sanitizer link option to the final C executable. It retains the native
 runtime's include paths, definitions, compile options and system libraries.
@@ -38,7 +38,7 @@ Sanitizer findings terminate the test with a failure; none are suppressed.
 
 For instrumentation evidence, inspect `compile_commands.json` in each build
 directory, and build with `--verbose` to inspect the final link command.
-The `rt_bytes.c.o` member under `CMakeFiles/keel_rt_sanitizer.dir/runtime/native/`
+The `rt_bytes.c.o` member under `CMakeFiles/kova_rt_sanitizer.dir/runtime/native/`
 must reference `__asan_*` and `__ubsan_*` symbols in the ASan+UBSan build, or
 `__tsan_*` symbols in the TSan build (`nm -u` can show these references).
 
