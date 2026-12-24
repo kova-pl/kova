@@ -220,6 +220,91 @@ fn main() {
             self.assertNotEqual(trapped.returncode, 0)
             self.assertIn(diagnostic, trapped.stderr)
 
+    def test_mixed_shift_counts(self):
+        self.source.write_text("""
+extern "C" fn keel_argc() -> i64
+fn left(count: u64) -> u8 { return 1u8 << count }
+fn right(count: i64) -> u8 { return 128u8 >> count }
+fn main() {
+    let argc = unsafe { keel_argc() }
+    if argc == 1 { assert_eq(left(256u64), 1u8) }
+    else { assert_eq(right(-256), 128u8) }
+}
+""")
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        for args in ([], ["negative"]):
+            trapped = subprocess.run([output, *args], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(trapped.returncode, 0)
+            self.assertIn("shift count out of bounds", trapped.stderr)
+
+    def test_integer_literal_diagnostics(self):
+        for expr in ("256u8", "128i8", "-129i8", "0x10000000000000000u64", "0x80000000000000000000000000000000i128"):
+            with self.subTest(expr=expr):
+                self.source.write_text(f"fn main() {{ let n = {expr} }}\n")
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer literal out of range", result.stdout + result.stderr)
+
+    def test_integer_pattern_diagnostics(self):
+        for pattern, diagnostic in (
+            ("3u7", "invalid integer suffix `u7`"),
+            ("-3i7", "invalid integer suffix `i7`"),
+            ("256u8", "integer literal out of range"),
+            ("-129i8", "integer literal out of range"),
+            ("-1u8", "integer literal out of range"),
+        ):
+            with self.subTest(pattern=pattern):
+                self.source.write_text(
+                    f"fn main() {{ let n = match 3 {{ {pattern} => 1, _ => 0 }} }}\n"
+                )
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stdout + result.stderr)
+
+    def test_contextual_integer_diagnostics(self):
+        for expr in ("255 + 1", "(255 + 1) - 1", "0 + (255 + 1)"):
+            with self.subTest(expr=expr):
+                self.source.write_text(f"const X: u8 = {expr}\nfn main() {{}}\n")
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("integer overflow in constant addition", result.stdout + result.stderr)
+
+    def test_boolean_complement_diagnostics(self):
+        for operand in ("true", "false", "(1 == 1)", "!false", "FLAG"):
+            for body in ("fn main() { let x = ~%s }", "const X = ~%s\nfn main() {}",
+                         "fn main() { let a: [(~%s & 3u8)]i64 = [1, 2] }"):
+                with self.subTest(operand=operand, body=body):
+                    self.source.write_text("const FLAG = true\n" + body % operand + "\n")
+                    result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                            capture_output=True, text=True, timeout=120)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("bitwise complement requires an integer operand", result.stdout + result.stderr)
+
+    def test_constant_integer_diagnostics(self):
+        for expr, diagnostic in (
+            ("(255u8 + 1u8) - 255u8", "integer overflow in constant addition"),
+            ("(0u8 - 1u8) + 2u8", "integer overflow in constant subtraction"),
+            ("(64i8 * 2i8) - 127i8", "integer overflow in constant multiplication"),
+            ("(-128i8 / -1i8) - 127i8", "integer overflow in constant division"),
+            ("256u8", "integer literal out of range"),
+            ("128i8", "integer literal out of range"),
+            ("(1u8 + 2u16)", "incompatible integer types"),
+            ("(1u8 & 1u16)", "incompatible integer types"),
+            ("(1i8 == 1u8)", "incompatible integer types"),
+            ("3u7", "invalid integer suffix `u7`"),
+            ("(3u7)", "invalid integer suffix `u7`"),
+        ):
+            with self.subTest(expr=expr):
+                self.source.write_text(f"fn main() {{ let a: [{expr}]i64 = [1] }}\n")
+                result = subprocess.run([KOVA, "check", self.source], cwd=self.root,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stdout + result.stderr)
+
     def test_counted_loops_elide_checks_for_fixed_arrays_and_slices(self):
         self.source.write_text("""
 fn fixed(data: [4]u64) -> u64 {

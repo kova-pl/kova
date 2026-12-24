@@ -1,0 +1,143 @@
+//! Shared ownership of an immutable value.
+package std.sync.arc
+
+import core.atomic.{atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered,
+    atomic_cmpxchg_i64_relaxed_failure}
+import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.meta
+
+// Places one atomic reference-count word before an aligned payload slot.
+// All operations are package-private; ownership transfers consume the slot.
+@unique
+struct SyncSlot[T] {
+    base: i64,
+    address: i64,
+}
+
+impl[T] SyncSlot[T] {
+    fn allocate(initial: i64) -> SyncSlot[T] {
+        let align = builtin.align_of[T]()
+        let base = __alloc_state(8 + align + builtin.size_of[T]())
+        assert_msg(base != 0, "std.sync: out of memory")
+        atomic_store_i64(builtin.lossy_to[usize](base), initial, .Relaxed)
+        return SyncSlot[T] { base: base, address: (base + 8 + align - 1) & -align }
+    }
+
+    fn word(self) -> usize { return builtin.lossy_to[usize](self.base) }
+
+    fn pointer(self) -> *mut T {
+        return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
+    }
+
+    fn write(self, move value: T) {
+        let storage = self.pointer()
+        unsafe { *storage = move value }
+    }
+
+    fn read_owned(move self) -> T {
+        atomic_store_i64(self.word(), 0, .Release)
+        defer __free_state(self.base)
+        let storage = self.pointer()
+        return unsafe { *storage }
+    }
+
+    fn destroy(move self, initialized: bool) {
+        atomic_store_i64(self.word(), 0, .Release)
+        defer __free_state(self.base)
+        if initialized {
+            let storage = self.pointer()
+            unsafe { builtin.drop_in_place[T](*storage) }
+        }
+    }
+}
+
+@trusted_sync
+@unique
+pub struct Arc[T] {
+    slot: SyncSlot[T],
+}
+
+impl[T] Arc[T] {
+    pub fn new(move value: T) -> Arc[T] {
+        let slot = SyncSlot[T].allocate(1)
+        slot.write(move value)
+        return Arc[T] { slot: move slot }
+    }
+
+    pub fn clone(self) -> Arc[T] {
+        let refs = self.slot.word()
+        while true {
+            let n = atomic_load_i64(refs, .Relaxed)
+            assert_msg(n > 0 && n < 9223372036854775807, "Arc reference overflow")
+            if atomic_cmpxchg_i64_relaxed_failure(refs, n, n + 1, 0, .Relaxed) {
+                return Arc[T] { slot: SyncSlot[T] { base: self.slot.base, address: self.slot.address } }
+            }
+        }
+    }
+
+    /// A snapshot only. Other owners may be cloned or dropped concurrently.
+    pub fn strong_count(self) -> i64 {
+        return atomic_load_i64(self.slot.word(), .Acquire)
+    }
+
+    /// Keeps an Arc reference alive while borrowing the payload for `f`.
+    /// Requires `R: BitwiseCopy` so payload-derived slices and references cannot escape.
+    @effects_of(f)
+    pub fn with_ref[R: BitwiseCopy](self, f: fn(T) -> R) -> R {
+        let keep = self.clone()
+        defer keep.drop()
+        let storage = self.slot.pointer()
+        return unsafe { f(*storage) }
+    }
+
+    // A count of one excludes all other owners.
+    fn take_unique(move self) -> T {
+        return self.slot.read_owned()
+    }
+
+    pub fn try_unwrap(move self) -> Result[T, Arc[T]] {
+        if self.strong_count() != 1 { return Err(move self) }
+        return Ok(self.take_unique())
+    }
+}
+
+impl[T: Clone] Arc[T] {
+    /// Returns a cloned copy of the payload.
+    pub fn read(self) -> T {
+        let keep = self.clone()
+        defer keep.drop()
+        let storage = self.slot.pointer()
+        return clone_payload[T](unsafe { *storage })
+    }
+
+    pub fn unwrap_or_clone(move self) -> T {
+        if self.strong_count() == 1 { return self.take_unique() }
+        defer self.drop()
+        let storage = self.slot.pointer()
+        return clone_payload[T](unsafe { *storage })
+    }
+}
+
+impl[T] Drop for Arc[T] {
+    fn drop(move self) {
+        let previous = atomic_fetch_add_i64_ordered(self.slot.word(), -1, .AcqRel)
+        if previous == 1 {
+            self.slot.destroy(true)
+        }
+    }
+}
+
+// The bootstrap compiler cannot resolve .clone() on primitive receivers.
+// Specialize those copies at compile time and dispatch user clone methods
+// on a borrow, so the original never leaves its slot.
+struct Payload[T] { value: T }
+
+fn clone_payload[T: Clone](value: T) -> T {
+    comptime for field in meta.fields(comptime Payload[T]) {
+        comptime if field.is_int { return value }
+        else comptime if field.is_string { return value }
+        else comptime if field.is_bool { return value }
+        else comptime if field.is_float { return value }
+        else { return value.clone() }
+    }
+}

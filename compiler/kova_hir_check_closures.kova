@@ -1096,9 +1096,12 @@ fn analyze_closure_body_expr(hir: TypedHir, mut frame: ClosureCaptureFrame, expr
     }
 
     if e.kind == HIR_EXPR_ENUM_CTOR {
-        if e.data1 != 0 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
             let tag_str = hir.pool.sym_text(e.data0)
-            if e.data2 != 0 || str_eq(tag_str, "Some") || str_eq(tag_str, "Ok") || str_eq(tag_str, "Err") {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let is_builtin_payload = (ek == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+            if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
                 return analyze_closure_body_expr(hir, frame, e.data1, true)
             }
         }
@@ -1728,7 +1731,7 @@ pub fn cur_frames_ref(frames: DomainVec[ClosureCaptureFrame]) -> DomainVec[Closu
 
 // ── Pattern & Statement & Block Checking ──────────────────────────────────────
 
-fn hir_fmt_u64_pat(v: u64) -> String {
+fn hir_fmt_u128_pat(v: u128) -> String {
     if v == 0 { return "0" }
     let mut n = v
     let mut out = ""
@@ -1760,7 +1763,7 @@ fn hir_try_resolve_const_int_pat(hir: TypedHir, ctx: HirResolveContext, name: St
     if let Some(gid) = ctx.global_by_name.get(name) {
         if hir_i64(gid) < hir.globals.len() {
             let g = hir.globals.index_get(hir_i64(gid))
-            if g.is_const && g.has_const_int && !g.is_tls {
+            if g.is_const && (g.has_const_int || g.wide_mag != 0) && !g.is_tls {
                 let pat_ty = if g.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(g.type_id) {
                     g.type_id
                 } else {
@@ -1773,18 +1776,20 @@ fn hir_try_resolve_const_int_pat(hir: TypedHir, ctx: HirResolveContext, name: St
                         hir.pool.canonical_type_key(pat_ty) + "`, expected `" +
                         hir.pool.canonical_type_key(eff_exp) + "`")
                 }
-                if !hir_const_int_fits_type(hir, pat_ty, g.const_int, g.is_unsigned_hi) {
+                if g.has_const_int && !hir_const_int_fits_type(hir, pat_ty, g.const_int, g.is_unsigned_hi) {
                     hir.diags.error("E0202", span,
                         "match pattern constant `" + name + "` value out of range for type `" +
                         hir.pool.canonical_type_key(pat_ty) + "`")
                 }
-                let lit_str = if g.is_unsigned_hi {
-                    hir_fmt_u64_pat(builtin.bitcast[u64](g.const_int))
+                let lit_str = if g.wide_mag != 0 {
+                    hir_fmt_u128_pat(g.wide_mag)
+                } else if g.is_unsigned_hi {
+                    hir_fmt_u128_pat(builtin.to[u128](builtin.bitcast[u64](g.const_int)))
                 } else {
                     hir_fmt_i64(g.const_int)
                 }
                 let lit_sym = hir.pool.intern_sym(lit_str)
-                return Some(hir.alloc_pat(HIR_PAT_LIT, 0, pat_ty, HIR_NONE, span, hir_u32(TOK_INT), lit_sym))
+                return Some(hir.alloc_pat(HIR_PAT_LIT, if g.wide_neg { 1 } else { 0 }, pat_ty, HIR_NONE, span, hir_u32(TOK_INT), lit_sym))
             }
         }
     }
@@ -2289,6 +2294,21 @@ fn check_pattern_with_ctx(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirRes
     }
     if pn.kind == AST_PAT_LIT {
         let raw_lit = arena.str_at(pn.data1)
+        if hir_i64(pn.data0) == TOK_INT && pn.data2 != 0 {
+            let suffix = arena.str_at(pn.data2 - 1)
+            let tid = hir_int_suffix_type(suffix)
+            if tid == HIR_NONE {
+                hir.diags.error("E0202", pn.span, "invalid integer suffix `" + suffix + "`")
+            } else {
+                let target = if let Some(ctx) = ctx_opt { ctx.target } else { HirTargetLayout.host_default() }
+                let parsed = hir_parse_int_literal_128(raw_lit)
+                let mag = hir_literal_magnitude(parsed)
+                let negative = (pn.flags & 1) != 0
+                if !parsed.ok || !hir_integer_fits(mag, negative, tid, target) {
+                    hir.diags.error("E0202", pn.span, "integer literal out of range for its suffix")
+                }
+            }
+        }
         let lit_str = if hir_i64(pn.data0) == TOK_STR { hir_unescape_str(raw_lit) } else { raw_lit }
         let lit_sym = hir.pool.intern_sym(lit_str)
         return (hir.alloc_pat(HIR_PAT_LIT, pn.flags, eff_exp, HIR_NONE, pn.span, pn.data0, lit_sym), st)

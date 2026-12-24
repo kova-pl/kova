@@ -1,0 +1,194 @@
+package main
+
+import std.cmp.{Ordering, Eq, Ord, PartialOrd}
+import std.hash.{Hasher, BuildHasher, DefaultHasher, XxHash3Builder, xxh3_64, xxh3_64_with_seed}
+import std.encoding.{ByteString, u64_encode_le}
+import std.iter.generic.{Iterator, range, from_slice, from_vec}
+import std.collections.{Vec, HashMap, Map}
+
+fn greater() -> Ordering { return Ordering.Greater }
+
+fn unexpected() -> Ordering {
+    assert_msg(false, "then_with must skip the callback for unequal keys")
+    return Ordering.Equal
+}
+
+@test("ordering predicates, reversal and lazy tie breaking")
+fn ordering_methods() -> void {
+    let lt = Ordering.Less
+    let eq = Ordering.Equal
+    let gt = Ordering.Greater
+    assert(lt.is_lt() && lt.is_le() && lt.is_ne())
+    assert(!lt.is_gt() && !lt.is_ge() && !lt.is_eq())
+    assert(eq.is_eq() && eq.is_ge() && eq.is_le())
+    assert(!eq.is_ne() && !eq.is_gt() && !eq.is_lt())
+    assert(gt.is_gt() && gt.is_ge() && gt.is_ne())
+    assert(!gt.is_lt() && !gt.is_le() && !gt.is_eq())
+    assert(lt.reverse() == gt && gt.reverse() == lt && eq.reverse() == eq)
+    assert(lt.then(gt) == lt && gt.then(lt) == gt && eq.then(lt) == lt)
+    assert(lt.then_with(unexpected) == lt)
+    assert(gt.then_with(unexpected) == gt)
+    assert(eq.then_with(greater) == gt)
+}
+
+fn check_pair[T: Eq + Ord + PartialOrd](a: T, b: T) -> void {
+    assert(a.eq(a) && !a.ne(a))
+    assert(!a.eq(b) && a.ne(b))
+    assert(a.cmp(b).is_lt() && b.cmp(a).is_gt() && a.cmp(a).is_eq())
+    assert(a.partial_cmp(b) == Some(Ordering.Less))
+    assert(b.partial_cmp(a) == Some(Ordering.Greater))
+    assert(a.partial_cmp(a) == Some(Ordering.Equal))
+}
+
+@test("all primitive implementations agree on equality and order")
+fn primitive_comparisons() -> void {
+    check_pair[i8](-1, 1)
+    check_pair[i16](-1, 1)
+    check_pair[i32](-1, 1)
+    check_pair[i64](-1, 1)
+    check_pair[i128](-1, 1)
+    check_pair[isize](-1, 1)
+    check_pair[u8](0, 1)
+    check_pair[u16](0, 1)
+    check_pair[u32](0, 1)
+    check_pair[u64](0, 1)
+    check_pair[u128](0, 1)
+    check_pair[usize](0, 1)
+    check_pair[bool](false, true)
+    check_pair[String]("", "a")
+    check_pair[String]("ab", "abc")
+    check_pair[String]("z", "é")
+    check_pair[u64](1, 18446744073709551615)
+}
+
+fn exact(hint: (i64, Option[i64]), expected: i64) -> void {
+    let (lower, upper) = hint
+    assert_eq(lower, expected)
+    assert(upper == Some(expected))
+}
+
+@test("slice and moved vector report unconsumed elements")
+fn collection_hints() -> void {
+    let mut slice = from_slice[i64]([4, 5])
+    exact(slice.size_hint(), 2)
+    assert(slice.next() == Some(4))
+    exact(slice.size_hint(), 1)
+    assert(slice.next() == Some(5))
+    exact(slice.size_hint(), 0)
+    assert(slice.next() == None)
+    exact(slice.size_hint(), 0)
+
+    let mut values = Vec[i64].new()
+    values.push(8)
+    values.push(9)
+    let mut owned = from_vec[i64](move values)
+    exact(owned.size_hint(), 2)
+    assert(owned.next() == Some(8))
+    exact(owned.size_hint(), 1)
+    assert(owned.next() == Some(9))
+    exact(owned.size_hint(), 0)
+}
+
+@test("range hints handle exhaustion, reversed bounds and overflow")
+fn range_hints() -> void {
+    exact(range(3, 2).size_hint(), 0)
+    let mut r = range(-1, 1)
+    exact(r.size_hint(), 2)
+    assert(r.next() == Some(-1))
+    exact(r.size_hint(), 1)
+    assert(r.next() == Some(0))
+    assert(r.next() == None)
+    exact(r.size_hint(), 0)
+    let mut large = range(-1, 9223372036854775807)
+    let (lo, hi) = large.size_hint()
+    assert_eq(lo, 9223372036854775807)
+    assert(hi == None)
+    assert(large.next() == Some(-1))
+    exact(large.size_hint(), 9223372036854775807)
+}
+
+@test("streaming hash agrees with one-shot XXH3 across writes and finishes")
+fn hash_streams() -> void {
+    let mut h = DefaultHasher.new()
+    assert_eq(h.finish(), xxh3_64(ByteString.from_str("")))
+    h.write("abc".as_bytes())
+    assert_eq(h.finish(), xxh3_64(ByteString.from_str("abc")))
+    h.write("defghijklmnopqrstuvwxyz".as_bytes())
+    assert_eq(h.finish(), xxh3_64(ByteString.from_str("abcdefghijklmnopqrstuvwxyz")))
+}
+
+@test("builders start independent streams and encode u64 little-endian")
+fn seeded_hash() -> void {
+    let builder = XxHash3Builder.with_seed(51)
+    assert_eq(builder.hash_u64(13), xxh3_64_with_seed(u64_encode_le(13), 51))
+    let mut h = builder.build_hasher()
+    let v: u64 = 0xff00010203040506
+    h.write_u64(v)
+    assert_eq(h.finish(), xxh3_64_with_seed(u64_encode_le(v), 51))
+    let fresh = builder.build_hasher()
+    assert_eq(fresh.finish(), xxh3_64_with_seed(ByteString.from_str(""), 51))
+}
+
+@test("map supports replacement, mutable lookup and removal")
+fn map_builder() -> void {
+    let mut m = Map[String, i64, XxHash3Builder].with_hasher(XxHash3Builder.new())
+    assert(m.is_empty())
+    assert(m.insert("k", 4) == None)
+    assert(m.contains("k"))
+    assert(m.insert("k", 7) == Some(4))
+    assert_eq(m.len(), 1)
+    let Some(view) = m.get("k") else { assert(false); return }
+    assert_eq(view[0], 7)
+    let Some(slot) = m.get_mut("k") else { assert(false); return }
+    slot[0] = 12
+    assert(m.remove("k") == Some(12))
+    assert(!m.contains("k"))
+    assert(m.remove("k") == None)
+}
+
+struct ConstantBuilder { calls: []mut i64 }
+struct ConstantHasher { digest: u64 }
+
+impl Hasher for ConstantHasher {
+    pub fn write(mut self, bytes: []u8) -> void {}
+    pub fn write_u64(mut self, v: u64) -> void {}
+    pub fn finish(self) -> u64 { return self.digest }
+}
+
+impl BuildHasher for ConstantBuilder {
+    type H = ConstantHasher
+    pub fn build_hasher(self) -> ConstantHasher {
+        self.calls[0] += 1
+        return ConstantHasher { digest: 9 }
+    }
+
+    pub fn hash_u64(self, v: u64) -> u64 {
+        let mut stream = self.build_hasher()
+        stream.write_u64(v)
+        return stream.finish()
+    }
+}
+
+@test("colliding keys remain distinct through growth and deletion")
+fn map_collisions() -> void {
+    let calls: []mut i64 = [0]
+    let mut m = Map[i64, i64, ConstantBuilder].new(ConstantBuilder { calls: calls })
+    for i in 0..64 { assert(m.insert(i, i + 1) == None) }
+    for i in 0..32 { assert(m.remove(i) == Some(i + 1)) }
+    assert_eq(m.len(), 32)
+    for i in 32..64 {
+        let Some(view) = m.get(i) else { assert(false); return }
+        assert_eq(view[0], i + 1)
+    }
+    assert_eq(calls[0], 128)
+}
+
+@test("two-parameter HashMap remains usable")
+fn original_hashmap() -> void {
+    let mut m = HashMap[i64, i64].new()
+    assert(m.insert(-1, 1) == None)
+    assert(m.contains(-1))
+    assert(m.insert(-1, 2) == Some(1))
+    assert(m.remove(-1) == Some(2))
+    assert(m.is_empty())
+}
