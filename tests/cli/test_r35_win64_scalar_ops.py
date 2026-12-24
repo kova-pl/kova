@@ -396,7 +396,7 @@ fn check_packed16(x: i64) -> i64 {
 fn main() -> i64 {
     let rc = check_packed16(42)
     if rc != 0 { return rc }
-    print("win64-packed16-ok")
+    println("win64-packed16-ok")
     return 0
 }
 """
@@ -431,7 +431,7 @@ fn check_opt_bool_array() -> i64 {
 fn main() -> i64 {
     let rc = check_opt_bool_array()
     if rc != 0 { return rc }
-    print("win64-opt-array-ok")
+    println("win64-opt-array-ok")
     return 0
 }
 """
