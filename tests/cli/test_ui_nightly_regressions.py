@@ -1,0 +1,1096 @@
+"""Standalone CLI regressions for the 6 UI nightly compiler bugs (Bugs 1-6)
+and the 4 additional compiler bugs fixed alongside them.
+
+Covers:
+1. Bug 1: Importing both `std.mem.{ObjectPool}` and `std.http.{HttpClientConn}`
+   without `PoolErr` alias shadowing (`[E0201] unknown enum variant ... on enum PoolError`).
+2. Bug 2: Cross-package struct field default initializers (non-zero enum variant
+   and string literal defaults, across cold and warm `.exports` hydration).
+3. Bug 3: Cross-package named enum payload construction and matching (including
+   non-positional field order and warm `.exports` hydration).
+4. Bug 4a & Bug 5: Cross-package generic enum match payload type substitution and
+   CBPIR lowering (`[E0202]` / `cbpir: FIELD base is not a struct`).
+5. Bug 4b: Cross-package private `@unique` generic `Drop` execution at scope exit
+   (observable drop counter + reentry guard across scopes).
+6. Bug 6: Shared `KOVA_CACHE_DIR` library `kova build` followed by
+   `kova test src/lib.kova` without `undefined symbol: _main`.
+7. Struct update (`..spread`) preserving omitted fields (including non-zero enum
+   and nested struct fields) instead of zeroing or applying defaults.
+8. Escaping closure environment (closure returned from function / stored in
+   struct, invoked after outer frame returns and stack is clobbered).
+9. Cross-package generic `HIR_EFLAG_DYN_SYNC` + `HIR_EXPR_FN_REF` `$env` param +
+   `Some(closure)` expected type preservation.
+10. Cross-package `pub` return-type callback suspend-ABI symmetry (library
+    returning a struct with a `fn(f32) -> f32` field consumed by `main`).
+11. R1 Finding #1: `..spread` on structs with `@unique` (`Vec[i64]` and `Drop`
+    fields) runs cleanly without leak/UAF, and `..spread` on structs with
+    custom `impl Drop` is rejected by `kova check`.
+12. R1 Finding #2: Generic struct update `Envelope { item: ..., ..env_base }`
+    with explicit field before `..spread` infers `T` / contextual types and
+    rejects wrong field types (`Envelope { item: 123, ..point_env }`).
+13. R1 Finding #3: Cross-package struct field defaults (`Availability.Unsupported`)
+    remain isolated from caller local (`let Availability = 99`) and imported
+    (`import pkg_b.{Availability}`) shadowing across cold and warm builds.
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+
+
+def _clean_env(cache_dir: Path, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KOVA_")}
+    env.update(
+        KOVA_CACHE_DIR=str(cache_dir),
+        KOVA_SOURCE_ROOT=str(ROOT),
+        KOVA_INSTALLED_ROOT=str(ROOT),
+        KOVA_STD_DIR=str(ROOT / "std"),
+        KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
+    )
+    env.update(extra)
+    return env
+
+
+def _exe_name(stem: str) -> str:
+    return f"{stem}.exe" if os.name == "nt" else stem
+
+
+class UiNightlyRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="kova-ui-nightly-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.cache = self.root / "cache"
+        self.cache.mkdir()
+
+    def _run(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout: int = 120,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    def _write_two_pkg_project(
+        self,
+        name: str,
+        pkg_a_src: str,
+        main_src: str,
+    ) -> Path:
+        proj = self.root / name
+        (proj / "src" / "pkg_a").mkdir(parents=True)
+        (proj / "mod.kova").write_text(
+            f'Mod {{\n    name: "{name}",\n    version: "0.1.0",\n    paths: ["src", "mod.kova"],\n}}\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "pkg_a" / "pkg_a.kova").write_text(pkg_a_src, encoding="utf-8")
+        (proj / "src" / "main.kova").write_text(main_src, encoding="utf-8")
+        return proj
+
+    def _build_and_run(
+        self,
+        target: Path,
+        out_bin: Path,
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        expected_exit: int = 0,
+    ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+        build = self._run(
+            [str(KOVA), "build", str(target), "-o", str(out_bin)],
+            cwd=cwd,
+            env=env,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        self.assertTrue(out_bin.exists(), f"missing built binary {out_bin}")
+        run = self._run([str(out_bin)], cwd=cwd, env=env, timeout=30)
+        self.assertEqual(run.returncode, expected_exit, run.stdout + run.stderr)
+        return build, run
+
+    def test_bug1_std_mem_object_pool_and_std_http_client_conn_no_pool_err_shadowing(self):
+        src = self.root / "bug1_pool_err.kova"
+        src.write_text(
+            "package bug1_pool_err\n"
+            "\n"
+            "import std.mem.{ObjectPool}\n"
+            "import std.http.{HttpClientConn}\n"
+            "\n"
+            "fn keep_http(move _c: Option[HttpClientConn]) -> i64 {\n"
+            "    return 0\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let mut pool = ObjectPool[i64].new()\n"
+            "    let h = pool.insert(42)\n"
+            "    let _ = keep_http(None)\n"
+            "    if let Some(slot) = pool.get(h) {\n"
+            "        return slot[0]\n"
+            "    }\n"
+            "    return 1\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        check = self._run([str(KOVA), "check", str(src)], cwd=self.root, env=env)
+        combined = check.stdout + check.stderr
+        self.assertEqual(check.returncode, 0, combined)
+        self.assertNotIn("E0201", combined)
+        self.assertNotIn("unknown enum variant", combined)
+
+        out_bin = self.root / _exe_name("bug1_app")
+        build, _ = self._build_and_run(src, out_bin, cwd=self.root, env=env, expected_exit=42)
+        self.assertNotIn("E0201", build.stdout + build.stderr)
+
+    def test_bug2_cross_package_struct_default_non_zero_enum_and_string(self):
+        pkg_a = (
+            "package bug2.pkg_a\n"
+            "\n"
+            "pub enum Availability {\n"
+            "    Available,\n"
+            "    Unsupported,\n"
+            "}\n"
+            "\n"
+            "pub struct HostReport {\n"
+            "    pub present: Availability = Availability.Unsupported,\n"
+            '    pub label: String = "ok",\n'
+            "}\n"
+        )
+        main_src = (
+            "package bug2.app\n"
+            "\n"
+            "import pkg_a.{Availability, HostReport}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let report = HostReport {}\n"
+            "    assert(report.present == Availability.Unsupported)\n"
+            "    assert(report.present != Availability.Available)\n"
+            '    assert(report.label == "ok")\n'
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("bug2_defaults", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: pkg_a hydrates from cached `.exports` sidecar.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_bug3_cross_package_named_enum_payload(self):
+        pkg_a = (
+            "package bug3.pkg_a\n"
+            "\n"
+            "pub enum BindingSource {\n"
+            "    Selected { selector: i64, key: i64 },\n"
+            "}\n"
+        )
+        main_src = (
+            "package bug3.app\n"
+            "\n"
+            "import pkg_a.{BindingSource}\n"
+            "\n"
+            "fn decode_source(src: BindingSource) -> i64 {\n"
+            "    return match src {\n"
+            "        .Selected(sel, key) => sel * 100 + key,\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let a = BindingSource.Selected { selector: 7, key: 42 }\n"
+            "    let b = BindingSource.Selected { key: 42, selector: 7 }\n"
+            "    assert(decode_source(a) == 742)\n"
+            "    assert(decode_source(b) == 742)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("bug3_named_enum", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: verify `is_struct_payload` + field names survive sidecar hydration.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_bug4a_and_bug5_cross_package_generic_enum_match_and_cbpir_lowering(self):
+        pkg_a = (
+            "package bug4a5.pkg_a\n"
+            "\n"
+            "import std.collections.{Vec}\n"
+            "\n"
+            "pub struct DeltaEnvelope[D] {\n"
+            "    pub delta: D,\n"
+            "}\n"
+            "\n"
+            "pub enum PullFrame[S, D] {\n"
+            "    Unchanged(i64, S),\n"
+            "    Incremental(i64, S, Vec[DeltaEnvelope[D]], i64),\n"
+            "}\n"
+        )
+        main_src = (
+            "package bug4a5.app\n"
+            "\n"
+            "import std.collections.{Vec}\n"
+            "import pkg_a.{DeltaEnvelope, PullFrame}\n"
+            "\n"
+            "struct Snap {\n"
+            "    pub tag: i64,\n"
+            "    pub value: i64,\n"
+            "}\n"
+            "\n"
+            "struct Delta {\n"
+            "    pub step: i64,\n"
+            "}\n"
+            "\n"
+            "fn inspect_frame(frame: PullFrame[Snap, Delta]) -> i64 {\n"
+            "    let mut out: i64 = 0\n"
+            "    match frame {\n"
+            "        .Unchanged(_, s) => {\n"
+            "            out = s.value\n"
+            "        },\n"
+            "        .Incremental(ep, s, deltas, total_b) => {\n"
+            "            let n = deltas.len()\n"
+            "            let d0 = if n > 0 { deltas.index_get(0).delta.step } else { 0 }\n"
+            "            out = ep + s.value + n * 10 + d0 + total_b\n"
+            "        },\n"
+            "    }\n"
+            "    return out\n"
+            "}\n"
+            "\n"
+            "fn extract_via_closure(frame: PullFrame[Snap, Delta]) -> i64 {\n"
+            "    let reader = |pull: PullFrame[Snap, Delta]| -> i64 {\n"
+            "        return match pull {\n"
+            "            .Unchanged(_, s) => s.value,\n"
+            "            .Incremental(_, s, _, _) => s.value,\n"
+            "        }\n"
+            "    }\n"
+            "    return reader(frame)\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let f1 = PullFrame[Snap, Delta].Unchanged(1, Snap { tag: 9, value: 42 })\n"
+            "    assert(inspect_frame(f1) == 42)\n"
+            "    assert(extract_via_closure(f1) == 42)\n"
+            "\n"
+            "    let mut env_vec = Vec[DeltaEnvelope[Delta]].new()\n"
+            "    env_vec.push(DeltaEnvelope[Delta] { delta: Delta { step: 5 } })\n"
+            "    env_vec.push(DeltaEnvelope[Delta] { delta: Delta { step: 8 } })\n"
+            "    let f2 = PullFrame[Snap, Delta].Incremental(3, Snap { tag: 1, value: 10 }, move env_vec, 4)\n"
+            "    assert(inspect_frame(f2) == 42)\n"
+            "    assert(extract_via_closure(f2) == 10)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("bug4a5_generic_enum", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        build, _ = self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+        combined = build.stdout + build.stderr
+        self.assertNotIn("E0202", combined)
+        self.assertNotIn("FIELD base is not a struct", combined)
+
+        # Warm-cache rebuild: verify cached generic enum metadata stays intact.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_bug4b_cross_package_private_generic_unique_drop(self):
+        pkg_a = (
+            "package bug4b.pkg_a\n"
+            "\n"
+            "import std.mem.{UnsafeCell}\n"
+            "\n"
+            "@unique\n"
+            "struct QueueLease[T] {\n"
+            "    busy: UnsafeCell[bool],\n"
+            "    drops: UnsafeCell[i64],\n"
+            "    slot: UnsafeCell[T],\n"
+            "}\n"
+            "\n"
+            "impl[T] Drop for QueueLease[T] {\n"
+            "    fn drop(move self) -> void {\n"
+            "        self.busy.set(false)\n"
+            "        self.drops.set(self.drops.get() + 1)\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "pub struct Queue[T] {\n"
+            "    busy: UnsafeCell[bool],\n"
+            "    drops: UnsafeCell[i64],\n"
+            "    slot: UnsafeCell[T],\n"
+            "}\n"
+            "\n"
+            "impl[T] Queue[T] {\n"
+            "    pub fn create(initial: T) -> Queue[T] {\n"
+            "        return Queue[T] {\n"
+            "            busy: UnsafeCell[bool].new(false),\n"
+            "            drops: UnsafeCell[i64].new(0),\n"
+            "            slot: UnsafeCell[T].new(initial),\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    fn borrow(self) -> QueueLease[T] {\n"
+            '        assert_msg(!self.busy.get(), "queue reentry")\n'
+            "        self.busy.set(true)\n"
+            "        return QueueLease[T] {\n"
+            "            busy: self.busy,\n"
+            "            drops: self.drops,\n"
+            "            slot: self.slot,\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    pub fn update(self, value: T) -> void {\n"
+            "        let lease = self.borrow()\n"
+            "        lease.slot.set(value)\n"
+            "    }\n"
+            "\n"
+            "    pub fn current(self) -> T {\n"
+            "        let lease = self.borrow()\n"
+            "        return lease.slot.get()\n"
+            "    }\n"
+            "\n"
+            "    pub fn drop_count(self) -> i64 {\n"
+            "        return self.drops.get()\n"
+            "    }\n"
+            "\n"
+            "    pub fn is_busy(self) -> bool {\n"
+            "        return self.busy.get()\n"
+            "    }\n"
+            "}\n"
+        )
+        main_src = (
+            "package bug4b.app\n"
+            "\n"
+            "import pkg_a.{Queue}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let q = Queue[i64].create(10)\n"
+            "    assert(!q.is_busy())\n"
+            "    assert(q.drop_count() == 0)\n"
+            "    {\n"
+            "        q.update(21)\n"
+            "    }\n"
+            "    assert(!q.is_busy())\n"
+            "    assert(q.drop_count() == 1)\n"
+            "    {\n"
+            "        q.update(42)\n"
+            "    }\n"
+            "    assert(!q.is_busy())\n"
+            "    assert(q.drop_count() == 2)\n"
+            "    let v = q.current()\n"
+            "    assert(v == 42)\n"
+            "    assert(!q.is_busy())\n"
+            "    assert(q.drop_count() == 3)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("bug4b_generic_drop", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: verify private Drop impl survives `.exports` sidecar hydration.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_bug6_shared_cache_lib_build_then_kova_test_no_undefined_main(self):
+        proj = self.root / "bug6_lib"
+        (proj / "src").mkdir(parents=True)
+        (proj / "mod.kova").write_text(
+            'Mod {\n'
+            '    name: "bug6_lib",\n'
+            '    version: "0.1.0",\n'
+            '    paths: ["mod.kova", "src/lib.kova"],\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "lib.kova").write_text(
+            "package bug6_lib\n"
+            "\n"
+            "pub fn answer() -> i64 {\n"
+            "    return 42\n"
+            "}\n"
+            "\n"
+            '@test("bug6 library test runs after library build in shared cache")\n'
+            "fn test_bug6_answer() -> void {\n"
+            "    assert(answer() == 42)\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        env = _clean_env(self.cache)
+
+        # 1. Populate the shared cache with a non-test library build.
+        lib_build = self._run([str(KOVA), "build", "src/lib.kova", "--emit-obj", "-o", str(proj / "bug6.o")], cwd=proj, env=env)
+        self.assertEqual(lib_build.returncode, 0, lib_build.stdout + lib_build.stderr)
+
+        # 2. Run `kova test src/lib.kova` against the exact same shared cache.
+        first_test = self._run([str(KOVA), "test", "src/lib.kova"], cwd=proj, env=env)
+        first_out = first_test.stdout + first_test.stderr
+        self.assertEqual(first_test.returncode, 0, first_out)
+        self.assertNotIn("undefined symbol: _main", first_out)
+        self.assertIn("[PASS] test_bug6_answer", first_out)
+
+        # 3. Repeat `kova test src/lib.kova` to confirm warm test-cache hydration succeeds.
+        second_test = self._run([str(KOVA), "test", "src/lib.kova"], cwd=proj, env=env)
+        second_out = second_test.stdout + second_test.stderr
+        self.assertEqual(second_test.returncode, 0, second_out)
+        self.assertNotIn("undefined symbol: _main", second_out)
+        self.assertIn("[PASS] test_bug6_answer", second_out)
+
+    def test_struct_update_spread_preserves_omitted_fields(self):
+        src = self.root / "reg_struct_spread.kova"
+        src.write_text(
+            "package reg_struct_spread\n"
+            "\n"
+            "import std.mem.{UnsafeCell}\n"
+            "\n"
+            "enum Mode {\n"
+            "    Off,\n"
+            "    Standby,\n"
+            "    Active,\n"
+            "}\n"
+            "\n"
+            "struct Point {\n"
+            "    pub x: i64,\n"
+            "    pub y: i64,\n"
+            "}\n"
+            "\n"
+            "struct Config {\n"
+            "    pub count: i64 = 99,\n"
+            "    pub mode: Mode = Mode.Standby,\n"
+            "    pub origin: Point,\n"
+            '    pub label: String = "default",\n'
+            "}\n"
+            "\n"
+            "struct Envelope[T] {\n"
+            "    pub tag: i64 = 1,\n"
+            "    pub mode: Mode = Mode.Off,\n"
+            "    pub item: T,\n"
+            "}\n"
+            "\n"
+            "fn make_base(calls: UnsafeCell[i64]) -> Config {\n"
+            "    calls.set(calls.get() + 1)\n"
+            "    return Config {\n"
+            "        count: 7,\n"
+            "        mode: Mode.Active,\n"
+            "        origin: Point { x: 11, y: 22 },\n"
+            '        label: "custom",\n'
+            "    }\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let calls = UnsafeCell[i64].new(0)\n"
+            "    let updated = Config {\n"
+            "        count: 42,\n"
+            "        ..make_base(calls)\n"
+            "    }\n"
+            "    assert(calls.get() == 1)\n"
+            "    assert(updated.count == 42)\n"
+            "    assert(updated.mode == Mode.Active)\n"
+            "    assert(updated.mode != Mode.Off)\n"
+            "    assert(updated.mode != Mode.Standby)\n"
+            "    assert(updated.origin.x == 11)\n"
+            "    assert(updated.origin.y == 22)\n"
+            '    assert(updated.label == "custom")\n'
+            "\n"
+            "    let env_base = Envelope[Point] {\n"
+            "        tag: 3,\n"
+            "        mode: Mode.Active,\n"
+            "        item: Point { x: 5, y: 9 },\n"
+            "    }\n"
+            "    let env_upd = Envelope {\n"
+            "        tag: 10,\n"
+            "        ..env_base\n"
+            "    }\n"
+            "    assert(env_upd.tag == 10)\n"
+            "    assert(env_upd.mode == Mode.Active)\n"
+            "    assert(env_upd.item.x == 5)\n"
+            "    assert(env_upd.item.y == 9)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_struct_spread")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+    def test_escaping_closure_environment_survives_outer_frame_return(self):
+        src = self.root / "reg_escaping_closure.kova"
+        src.write_text(
+            "package reg_escaping_closure\n"
+            "\n"
+            "import std.mem.{UnsafeCell}\n"
+            "\n"
+            "struct CallbackBox {\n"
+            "    pub tag: i64,\n"
+            "    pub apply: fn(i64) -> i64,\n"
+            "}\n"
+            "\n"
+            "fn make_affine(scale: i64, bias: i64) -> fn(i64) -> i64 {\n"
+            "    return |x: i64| -> i64 { return x * scale + bias }\n"
+            "}\n"
+            "\n"
+            "fn make_box(tag: i64, factor: i64, offset: i64, log: UnsafeCell[i64]) -> CallbackBox {\n"
+            "    let cb = |x: i64| -> i64 {\n"
+            "        let v = x * factor + offset + tag\n"
+            "        log.set(log.get() + v)\n"
+            "        return v\n"
+            "    }\n"
+            "    return CallbackBox { tag: tag, apply: cb }\n"
+            "}\n"
+            "\n"
+            "fn clobber_stack(depth: i64, seed: i64) -> i64 {\n"
+            "    let mut buf: [32]i64 = [seed; 32]\n"
+            "    let mut acc: i64 = 0\n"
+            "    let mut i: i64 = 0\n"
+            "    while i < 32 {\n"
+            "        buf[i] = seed + i * 17\n"
+            "        acc += buf[i]\n"
+            "        i += 1\n"
+            "    }\n"
+            "    if depth > 0 {\n"
+            "        return acc + clobber_stack(depth - 1, seed + 13)\n"
+            "    }\n"
+            "    return acc\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let log = UnsafeCell[i64].new(0)\n"
+            "    let affine = make_affine(7, 5)\n"
+            "    let boxed = make_box(3, 10, 4, log)\n"
+            "    let junk = clobber_stack(8, 12345)\n"
+            "    assert(junk != 0)\n"
+            "    assert(affine(6) == 47)\n"
+            "    assert(boxed.tag == 3)\n"
+            "    let g = boxed.apply\n"
+            "    assert(g(8) == 87)\n"
+            "    assert(g(2) == 27)\n"
+            "    assert(log.get() == 114)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_escaping_closure")
+        self._build_and_run(src, out_bin, cwd=self.root, env=env)
+
+    def test_cross_package_generic_dyn_sync_fn_ref_env_and_some_closure(self):
+        pkg_a = (
+            "package reg_xpkg_cb.pkg_a\n"
+            "\n"
+            "pub fn run_pipeline[T](initial: T, step: fn(T) -> T, on_done: Option[fn(T) -> T]) -> T {\n"
+            "    let mid = step(initial)\n"
+            "    if let Some(cb) = on_done {\n"
+            "        return cb(mid)\n"
+            "    }\n"
+            "    return mid\n"
+            "}\n"
+            "\n"
+            "pub fn call_unary[A, R](arg: A, f: fn(A) -> R) -> R {\n"
+            "    return f(arg)\n"
+            "}\n"
+        )
+        main_src = (
+            "package reg_xpkg_cb.app\n"
+            "\n"
+            "import std.mem.{UnsafeCell}\n"
+            "import pkg_a.{run_pipeline, call_unary}\n"
+            "\n"
+            "struct Pair {\n"
+            "    pub a: i64,\n"
+            "    pub b: i64,\n"
+            "}\n"
+            "\n"
+            "fn susp_step(p: Pair) -> Pair {\n"
+            "    let delta = select { tick_ns(0) => 10 }\n"
+            "    return Pair { a: p.a + delta, b: p.b + 20 }\n"
+            "}\n"
+            "\n"
+            "fn susp_read_ptr(ptr: *const i64) -> i64 {\n"
+            "    let extra = select { tick_ns(0) => 5 }\n"
+            "    let v = unsafe { *ptr }\n"
+            "    return v + extra\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let seen = UnsafeCell[i64].new(0)\n"
+            "    let bias: i64 = 1\n"
+            "    let res = run_pipeline[Pair](\n"
+            "        Pair { a: 3, b: 4 },\n"
+            "        susp_step,\n"
+            "        Some(|p: Pair| -> Pair {\n"
+            "            seen.set(p.a * 100 + p.b)\n"
+            "            return Pair { a: p.a + bias, b: p.b + 2 }\n"
+            "        }),\n"
+            "    )\n"
+            "    assert(seen.get() == 1324)\n"
+            "    assert(res.a == 14)\n"
+            "    assert(res.b == 26)\n"
+            "\n"
+            "    let res_none = run_pipeline[Pair](Pair { a: 1, b: 2 }, susp_step, None)\n"
+            "    assert(res_none.a == 11)\n"
+            "    assert(res_none.b == 22)\n"
+            "\n"
+            "    let target: i64 = 37\n"
+            "    let ptr: *const i64 = &target\n"
+            "    let got = call_unary[*const i64, i64](ptr, susp_read_ptr)\n"
+            "    assert(got == 42)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("reg_xpkg_cb", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: verify cached generic metadata preserves suspend-ABI re-evaluation.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_cross_package_pub_return_type_callback_suspend_abi_symmetry(self):
+        pkg_a = (
+            "package reg_ret_cb.pkg_a\n"
+            "\n"
+            "fn scale_f32(v: f32) -> f32 {\n"
+            "    return v * 2.0 + 1.0\n"
+            "}\n"
+            "\n"
+            "pub struct Curve {\n"
+            "    pub transform: fn(f32) -> f32,\n"
+            "    pub offset: f32,\n"
+            "}\n"
+            "\n"
+            "pub struct Anim[T] {\n"
+            "    pub to_f32: fn(T) -> f32,\n"
+            "    pub scale: f32,\n"
+            "}\n"
+            "\n"
+            "impl[T] Anim[T] {\n"
+            "    pub fn eval(self, v: T) -> f32 {\n"
+            "        let f = self.to_f32\n"
+            "        return f(v) * self.scale\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "pub fn make_curve(offset: f32) -> Curve {\n"
+            "    return Curve { transform: scale_f32, offset: offset }\n"
+            "}\n"
+            "\n"
+            "pub fn eval_default_curve(v: f32) -> f32 {\n"
+            "    let c = make_curve(4.0)\n"
+            "    let f = c.transform\n"
+            "    return f(v) + c.offset\n"
+            "}\n"
+            "\n"
+            "pub fn make_anim(scale: f32) -> Anim[f32] {\n"
+            "    return Anim[f32] { to_f32: scale_f32, scale: scale }\n"
+            "}\n"
+        )
+        main_src = (
+            "package reg_ret_cb.app\n"
+            "\n"
+            "import pkg_a.{Anim, Curve, eval_default_curve, make_anim, make_curve}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let a = make_anim(2.0)\n"
+            "    assert(a.eval(16.0) == 66.0)\n"
+            "    let af = a.to_f32\n"
+            "    assert(af(5.0) == 11.0)\n"
+            "\n"
+            "    assert(eval_default_curve(16.0) == 37.0)\n"
+            "    let c = make_curve(4.0)\n"
+            "    let tf = c.transform\n"
+            "    assert(tf(16.0) + c.offset == 37.0)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self._write_two_pkg_project("reg_ret_cb", pkg_a, main_src)
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: verify producer/consumer suspend-ABI symmetry survives cache hydration.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+    def test_struct_update_spread_unique_fields_and_drop_rejection(self):
+        unique_src = self.root / "reg_spread_unique_fields.kova"
+        unique_src.write_text(
+            "package reg_spread_unique_fields\n"
+            "\n"
+            "import std.collections.{Vec}\n"
+            "import std.mem.{UnsafeCell}\n"
+            "\n"
+            "struct VecBundle {\n"
+            "    pub overridden: Vec[i64],\n"
+            "    pub kept_a: Vec[i64],\n"
+            "    pub kept_b: Vec[i64],\n"
+            "    pub tag: i64,\n"
+            "}\n"
+            "\n"
+            "@unique\n"
+            "struct TrackedToken {\n"
+            "    pub drops: UnsafeCell[i64],\n"
+            "}\n"
+            "\n"
+            "impl Drop for TrackedToken {\n"
+            "    fn drop(move self) -> void {\n"
+            "        self.drops.set(self.drops.get() + 1)\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "struct TrackedBundle {\n"
+            "    pub first: TrackedToken,\n"
+            "    pub second: TrackedToken,\n"
+            "    pub third: TrackedToken,\n"
+            "    pub tag: i64,\n"
+            "}\n"
+            "\n"
+            "fn make_vec_bundle(seed: i64) -> VecBundle {\n"
+            "    let mut overridden = Vec[i64].new()\n"
+            "    overridden.push(seed + 1)\n"
+            "    overridden.push(seed + 2)\n"
+            "    let mut kept_a = Vec[i64].new()\n"
+            "    kept_a.push(seed + 10)\n"
+            "    kept_a.push(seed + 11)\n"
+            "    let mut kept_b = Vec[i64].new()\n"
+            "    kept_b.push(seed + 20)\n"
+            "    kept_b.push(seed + 21)\n"
+            "    return VecBundle {\n"
+            "        overridden: overridden,\n"
+            "        kept_a: kept_a,\n"
+            "        kept_b: kept_b,\n"
+            "        tag: seed,\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    {\n"
+            "        let base = make_vec_bundle(10)\n"
+            "        let mut replacement = Vec[i64].new()\n"
+            "        replacement.push(70)\n"
+            "        replacement.push(80)\n"
+            "        replacement.push(90)\n"
+            "        let mut upd = VecBundle {\n"
+            "            overridden: replacement,\n"
+            "            tag: 42,\n"
+            "            ..base\n"
+            "        }\n"
+            "        upd.kept_a.push(99)\n"
+            "        upd.kept_b.push(100)\n"
+            "        assert(upd.tag == 42)\n"
+            "        assert(upd.overridden.len() == 3)\n"
+            "        assert(upd.overridden.index_get(0) == 70)\n"
+            "        assert(upd.overridden.index_get(2) == 90)\n"
+            "        assert(upd.kept_a.len() == 3)\n"
+            "        assert(upd.kept_a.index_get(0) == 20)\n"
+            "        assert(upd.kept_a.index_get(2) == 99)\n"
+            "        assert(upd.kept_b.len() == 3)\n"
+            "        assert(upd.kept_b.index_get(0) == 30)\n"
+            "        assert(upd.kept_b.index_get(2) == 100)\n"
+            "    }\n"
+            "\n"
+            "    {\n"
+            "        let mut replacement2 = Vec[i64].new()\n"
+            "        replacement2.push(55)\n"
+            "        let upd2 = VecBundle {\n"
+            "            overridden: replacement2,\n"
+            "            ..make_vec_bundle(100)\n"
+            "        }\n"
+            "        assert(upd2.tag == 100)\n"
+            "        assert(upd2.overridden.len() == 1)\n"
+            "        assert(upd2.overridden.index_get(0) == 55)\n"
+            "        assert(upd2.kept_a.index_get(0) == 110)\n"
+            "        assert(upd2.kept_b.index_get(0) == 120)\n"
+            "    }\n"
+            "\n"
+            "    let d1 = UnsafeCell[i64].new(0)\n"
+            "    let d2 = UnsafeCell[i64].new(0)\n"
+            "    let d3 = UnsafeCell[i64].new(0)\n"
+            "    {\n"
+            "        let base = TrackedBundle {\n"
+            "            first: TrackedToken { drops: d1 },\n"
+            "            second: TrackedToken { drops: d2 },\n"
+            "            third: TrackedToken { drops: d3 },\n"
+            "            tag: 1,\n"
+            "        }\n"
+            "        let upd = TrackedBundle {\n"
+            "            first: TrackedToken { drops: d1 },\n"
+            "            tag: 2,\n"
+            "            ..base\n"
+            "        }\n"
+            "        assert(d1.get() == 1)\n"
+            "        assert(d2.get() == 0)\n"
+            "        assert(d3.get() == 0)\n"
+            "        assert(upd.tag == 2)\n"
+            "    }\n"
+            "    assert(d1.get() == 2)\n"
+            "    assert(d2.get() == 1)\n"
+            "    assert(d3.get() == 1)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_spread_unique_fields")
+        self._build_and_run(unique_src, out_bin, cwd=self.root, env=env)
+
+        drop_reject_src = self.root / "reg_spread_drop_reject.kova"
+        drop_reject_src.write_text(
+            "package reg_spread_drop_reject\n"
+            "\n"
+            "@unique\n"
+            "struct DropHandle {\n"
+            "    pub tag: i64,\n"
+            "    pub raw: i64,\n"
+            "}\n"
+            "\n"
+            "impl Drop for DropHandle {\n"
+            "    fn drop(move self) -> void {\n"
+            "        let _ = self.raw\n"
+            "    }\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let base = DropHandle { tag: 1, raw: 42 }\n"
+            "    let updated = DropHandle {\n"
+            "        tag: 2,\n"
+            "        ..base\n"
+            "    }\n"
+            "    return updated.tag\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        check = self._run([str(KOVA), "check", str(drop_reject_src)], cwd=self.root, env=env)
+        combined = check.stdout + check.stderr
+        self.assertNotEqual(check.returncode, 0, f"expected Drop struct spread to be rejected:\n{combined}")
+        self.assertIn("E02", combined)
+        self.assertIn("drop", combined.lower())
+
+    def test_struct_update_spread_generic_explicit_field_before_spread(self):
+        ok_src = self.root / "reg_spread_generic_infer.kova"
+        ok_src.write_text(
+            "package reg_spread_generic_infer\n"
+            "\n"
+            "enum Mode {\n"
+            "    Off,\n"
+            "    Standby,\n"
+            "    Active,\n"
+            "}\n"
+            "\n"
+            "struct Point {\n"
+            "    pub x: i64,\n"
+            "    pub y: i64,\n"
+            "}\n"
+            "\n"
+            "struct Envelope[T] {\n"
+            "    pub tag: i64 = 1,\n"
+            "    pub mode: Mode = Mode.Off,\n"
+            "    pub item: T,\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let point_env = Envelope[Point] {\n"
+            "        tag: 3,\n"
+            "        mode: Mode.Active,\n"
+            "        item: Point { x: 5, y: 9 },\n"
+            "    }\n"
+            "    let upd_point = Envelope {\n"
+            "        item: Point { x: 40, y: 2 },\n"
+            "        ..point_env\n"
+            "    }\n"
+            "    assert(upd_point.tag == 3)\n"
+            "    assert(upd_point.mode == Mode.Active)\n"
+            "    assert(upd_point.item.x == 40)\n"
+            "    assert(upd_point.item.y == 2)\n"
+            "\n"
+            "    let mode_env = Envelope[Mode] {\n"
+            "        tag: 7,\n"
+            "        mode: Mode.Standby,\n"
+            "        item: Mode.Off,\n"
+            "    }\n"
+            "    let upd_mode = Envelope {\n"
+            "        item: .Active,\n"
+            "        ..mode_env\n"
+            "    }\n"
+            "    assert(upd_mode.tag == 7)\n"
+            "    assert(upd_mode.mode == Mode.Standby)\n"
+            "    assert(upd_mode.item == Mode.Active)\n"
+            "\n"
+            "    let byte_env = Envelope[u8] {\n"
+            "        tag: 9,\n"
+            "        mode: Mode.Active,\n"
+            "        item: 1,\n"
+            "    }\n"
+            "    let upd_byte = Envelope {\n"
+            "        item: 42,\n"
+            "        ..byte_env\n"
+            "    }\n"
+            "    assert(upd_byte.tag == 9)\n"
+            "    assert(upd_byte.mode == Mode.Active)\n"
+            "    assert(upd_byte.item == 42)\n"
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        env = _clean_env(self.cache)
+        out_bin = self.root / _exe_name("reg_spread_generic_infer")
+        self._build_and_run(ok_src, out_bin, cwd=self.root, env=env)
+
+        bad_src = self.root / "reg_spread_generic_wrong_type.kova"
+        bad_src.write_text(
+            "package reg_spread_generic_wrong_type\n"
+            "\n"
+            "struct Point {\n"
+            "    pub x: i64,\n"
+            "    pub y: i64,\n"
+            "}\n"
+            "\n"
+            "struct Envelope[T] {\n"
+            "    pub tag: i64 = 1,\n"
+            "    pub item: T,\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let point_env = Envelope[Point] {\n"
+            "        tag: 3,\n"
+            "        item: Point { x: 5, y: 9 },\n"
+            "    }\n"
+            "    let bad = Envelope {\n"
+            "        item: 123,\n"
+            "        ..point_env\n"
+            "    }\n"
+            "    return bad.tag\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        check = self._run([str(KOVA), "check", str(bad_src)], cwd=self.root, env=env)
+        combined = check.stdout + check.stderr
+        self.assertNotEqual(check.returncode, 0, f"expected mismatched generic spread field to fail:\n{combined}")
+        self.assertIn("E0202", combined)
+
+    def test_bug2_cross_package_struct_default_caller_shadowing(self):
+        pkg_a = (
+            "package bug2_shadow.pkg_a\n"
+            "\n"
+            "pub enum Availability {\n"
+            "    Available,\n"
+            "    Unsupported,\n"
+            "}\n"
+            "\n"
+            "pub struct HostReport {\n"
+            "    pub present: Availability = Availability.Unsupported,\n"
+            '    pub label: String = "ok",\n'
+            "}\n"
+            "\n"
+            "pub fn is_unsupported(report: HostReport) -> bool {\n"
+            "    return report.present == Availability.Unsupported\n"
+            "}\n"
+            "\n"
+            "pub fn is_available(report: HostReport) -> bool {\n"
+            "    return report.present == Availability.Available\n"
+            "}\n"
+        )
+        pkg_b = (
+            "package bug2_shadow.pkg_b\n"
+            "\n"
+            "pub enum Availability {\n"
+            "    Online,\n"
+            "    Offline,\n"
+            "}\n"
+        )
+        main_src = (
+            "package bug2_shadow.app\n"
+            "\n"
+            "import pkg_a.{HostReport, is_available, is_unsupported}\n"
+            "import pkg_b.{Availability}\n"
+            "\n"
+            "fn check_imported_shadow() -> i64 {\n"
+            "    let other = Availability.Online\n"
+            "    assert(other == Availability.Online)\n"
+            "    let report = HostReport {}\n"
+            "    assert(is_unsupported(report))\n"
+            "    assert(!is_available(report))\n"
+            '    assert(report.label == "ok")\n'
+            "    return 0\n"
+            "}\n"
+            "\n"
+            "fn check_local_and_imported_shadow() -> i64 {\n"
+            "    let Availability = 99\n"
+            "    assert(Availability == 99)\n"
+            "    let report = HostReport {}\n"
+            "    assert(is_unsupported(report))\n"
+            "    assert(!is_available(report))\n"
+            '    assert(report.label == "ok")\n'
+            "    return 0\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    assert(check_imported_shadow() == 0)\n"
+            "    assert(check_local_and_imported_shadow() == 0)\n"
+            "    return 0\n"
+            "}\n"
+        )
+        proj = self.root / "bug2_default_shadow_import"
+        (proj / "src" / "pkg_a").mkdir(parents=True)
+        (proj / "src" / "pkg_b").mkdir(parents=True)
+        (proj / "mod.kova").write_text(
+            'Mod {\n    name: "bug2_default_shadow_import",\n    version: "0.1.0",\n    paths: ["src", "mod.kova"],\n}\n',
+            encoding="utf-8",
+        )
+        (proj / "src" / "pkg_a" / "pkg_a.kova").write_text(pkg_a, encoding="utf-8")
+        (proj / "src" / "pkg_b" / "pkg_b.kova").write_text(pkg_b, encoding="utf-8")
+        (proj / "src" / "main.kova").write_text(main_src, encoding="utf-8")
+
+        env = _clean_env(self.cache)
+        out_bin = proj / _exe_name("app")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Warm-cache rebuild: verify isolated default resolution survives `.exports` hydration.
+        (proj / "src" / "main.kova").write_text(main_src + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(proj, out_bin, cwd=self.root, env=env)
+
+        # Local-only shadowing (caller imports pkg_a.Availability, then shadows it with a local).
+        local_only_main = (
+            "package bug2_shadow_local.app\n"
+            "\n"
+            "import pkg_a.{Availability, HostReport}\n"
+            "\n"
+            "fn build_under_local_shadow() -> HostReport {\n"
+            "    let Availability = 99\n"
+            "    assert(Availability == 99)\n"
+            "    return HostReport {}\n"
+            "}\n"
+            "\n"
+            "fn main() -> i64 {\n"
+            "    let report = build_under_local_shadow()\n"
+            "    assert(report.present == Availability.Unsupported)\n"
+            "    assert(report.present != Availability.Available)\n"
+            '    assert(report.label == "ok")\n'
+            "    return 0\n"
+            "}\n"
+        )
+        local_proj = self._write_two_pkg_project("bug2_default_shadow_local", pkg_a, local_only_main)
+        local_bin = local_proj / _exe_name("app")
+        self._build_and_run(local_proj, local_bin, cwd=self.root, env=env)
+        (local_proj / "src" / "main.kova").write_text(local_only_main + "// warm rebuild\n", encoding="utf-8")
+        self._build_and_run(local_proj, local_bin, cwd=self.root, env=env)
+
+
+if __name__ == "__main__":
+    unittest.main()

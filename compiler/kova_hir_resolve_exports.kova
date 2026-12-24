@@ -2025,6 +2025,8 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
     // Pass A: Register imported types first so fields/funcs can refer to them
     let imported_def_ids = DomainVec[u32].with_capacity(imports.types.len() + 1)
     defer imported_def_ids.destroy()
+    let last_nom_idx = DomainMap[String, i64].with_capacity(imports.types.len())
+    defer last_nom_idx.destroy()
     let mut i: i64 = 0
     while i < imports.types.len() {
         let et = imports.types.index_get(i)
@@ -2058,14 +2060,22 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         })
         imported_def_ids.push(def_id)
         if !str_eq(et.pkg_name, "") {
-            let _old2 = ctx.type_by_name.insert(et.pkg_name + "." + et.name, def_id)
+            let qname = et.pkg_name + "." + et.name
+            let _old2 = ctx.type_by_name.insert(qname, def_id)
+            let _ = ctx.alias_by_name.remove(qname)
+            let _ = last_nom_idx.insert(qname, i)
         }
         if is_pub_t {
             let _old1 = ctx.type_by_name.insert(et.name, def_id)
+            let _ = ctx.alias_by_name.remove(et.name)
+            let _ = last_nom_idx.insert(et.name, i)
             if !str_eq(et.pkg_name, "") {
                 let short_pkg = hir_last_dot_segment(et.pkg_name)
                 if !str_eq(short_pkg, et.pkg_name) {
-                    let _old3 = ctx.type_by_name.insert(short_pkg + "." + et.name, def_id)
+                    let sqname = short_pkg + "." + et.name
+                    let _old3 = ctx.type_by_name.insert(sqname, def_id)
+                    let _ = ctx.alias_by_name.remove(sqname)
+                    let _ = last_nom_idx.insert(sqname, i)
                 }
             }
         }
@@ -2082,14 +2092,28 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 let aty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
                 let is_pub_a = (et.sema_flags & 1073741824) == 0
                 if !str_eq(et.pkg_name, "") {
-                    let _oa2 = ctx.alias_by_name.insert(et.pkg_name + "." + et.name, aty)
+                    let qname = et.pkg_name + "." + et.name
+                    let qnom_idx = last_nom_idx.get(qname) ?? -1
+                    if i > qnom_idx {
+                        let _oa2 = ctx.alias_by_name.insert(qname, aty)
+                        let _ = ctx.type_by_name.remove(qname)
+                    }
                 }
                 if is_pub_a {
-                    let _oa1 = ctx.alias_by_name.insert(et.name, aty)
+                    let nom_idx = last_nom_idx.get(et.name) ?? -1
+                    if i > nom_idx {
+                        let _oa1 = ctx.alias_by_name.insert(et.name, aty)
+                        let _ = ctx.type_by_name.remove(et.name)
+                    }
                     if !str_eq(et.pkg_name, "") {
                         let short_pkg = hir_last_dot_segment(et.pkg_name)
                         if !str_eq(short_pkg, et.pkg_name) {
-                            let _oa3 = ctx.alias_by_name.insert(short_pkg + "." + et.name, aty)
+                            let sqname = short_pkg + "." + et.name
+                            let snom_idx = last_nom_idx.get(sqname) ?? -1
+                            if i > snom_idx {
+                                let _oa3 = ctx.alias_by_name.insert(sqname, aty)
+                                let _ = ctx.type_by_name.remove(sqname)
+                            }
                         }
                     }
                 }
@@ -2103,8 +2127,12 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let mut j: i64 = 0
         while j < hir_i64(et.field_len) {
             let ef = imports.fields.index_get(hir_i64(et.field_start) + j)
+            let fprefix = hir_attr_prefix(hir, td, ef.name)
             if let Some(raw) = ef.literal_default {
-                let _ = hir.attributes.insert(hir_attr_prefix(hir, td, ef.name) + "=default", raw)
+                let _ = hir.attributes.insert(fprefix + "=default", raw)
+            }
+            if let Some(raw) = ef.expr_default {
+                let _ = hir.attributes.insert(fprefix + "=expr", raw)
             }
             let fty = hir_resolve_type_key_str(hir, ctx, ef.type_key)
             hir.fields.push(HirFieldDef {
@@ -2113,7 +2141,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 is_pub: ef.is_pub,
                 align: ef.align,
                 cbpir_flags: 0,
-                has_default: ef.literal_default.is_some(),
+                has_default: ef.literal_default.is_some() || ef.expr_default.is_some(),
                 span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
             })
             j += 1
@@ -2128,6 +2156,18 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 let pkey = imports.str_pool.index_get(hir_i64(ev.payload_start) + k)
                 payloads.push(hir_resolve_type_key_str(hir, ctx, pkey))
                 k += 1
+            }
+            if ev.is_struct_payload {
+                let vprefix = hir_attr_prefix(hir, td, ev.name) + "=payload."
+                k = 0
+                while k < hir_i64(ev.payload_len) {
+                    let fidx = hir_i64(ev.payload_start) + hir_i64(ev.payload_len) + k
+                    if fidx < imports.str_pool.len() {
+                        let fname = imports.str_pool.index_get(fidx)
+                        let _ = hir.attributes.insert(vprefix + hir_fmt_i64(k), fname)
+                    }
+                    k += 1
+                }
             }
             let ps = hir.push_extra_vec(payloads)
             payloads.destroy()

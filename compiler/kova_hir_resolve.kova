@@ -1359,6 +1359,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     span: decl.span,
                 })
                 let _old = ctx.type_by_name.insert(sname, def_id)
+                let _ = ctx.alias_by_name.remove(sname)
+                if !str_eq(hir.module.pkg_name, "") {
+                    let qname = hir.module.pkg_name + "." + sname
+                    let _ = ctx.type_by_name.insert(qname, def_id)
+                    let _ = ctx.alias_by_name.remove(qname)
+                }
                 if hir_e0204_watch(sname) {
                     hir_e0204_trace("[E0204-p1] pkg=" + hir.module.pkg_name +
                         " struct=" + sname + " def_id=" + i64_text(hir_i64(def_id)) +
@@ -1421,6 +1427,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     span: decl.span,
                 })
                 let _old = ctx.type_by_name.insert(ename, def_id)
+                let _ = ctx.alias_by_name.remove(ename)
+                if !str_eq(hir.module.pkg_name, "") {
+                    let qname = hir.module.pkg_name + "." + ename
+                    let _ = ctx.type_by_name.insert(qname, def_id)
+                    let _ = ctx.alias_by_name.remove(qname)
+                }
                 let mut di_etr: i64 = 0
                 while di_etr < ann.derived_traits.len() {
                     let tr_name = ann.derived_traits.index_get(di_etr)
@@ -1501,6 +1513,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let target_tid = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, HIR_NONE, decl.data1)
                 tmap.destroy()
                 let _old = ctx.alias_by_name.insert(aname, target_tid)
+                let _ = ctx.type_by_name.remove(aname)
+                if !str_eq(hir.module.pkg_name, "") {
+                    let qname = hir.module.pkg_name + "." + aname
+                    let _ = ctx.alias_by_name.insert(qname, target_tid)
+                    let _ = ctx.type_by_name.remove(qname)
+                }
                 let alias_def_id = hir_u32(hir.types.len())
                 hir.types.push(HirTypeDef {
                     def_id: alias_def_id,
@@ -2396,7 +2414,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             let mut f_len = td.field_len
             if td.kind == 255 {
                 exp.fields.push(ExportedField {
-                    name: "$alias", literal_default: None,
+                    name: "$alias", literal_default: None, expr_default: None,
                     type_key: hir.pool.canonical_type_key(td.type_id),
                     is_pub: td.is_pub,
                     align: 0,
@@ -2406,9 +2424,12 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 let mut j: i64 = 0
                 while j < hir_i64(td.field_len) {
                     let fd = hir.fields.index_get(hir_i64(td.field_start) + j)
+                    let fname = hir.pool.sym_text(fd.name_sym)
+                    let fprefix = hir_attr_prefix(hir, td, fname)
                     exp.fields.push(ExportedField {
-                        literal_default: hir.attributes.get(hir_attr_prefix(hir, td, hir.pool.sym_text(fd.name_sym)) + "=default"),
-                        name: hir.pool.sym_text(fd.name_sym),
+                        literal_default: hir.attributes.get(fprefix + "=default"),
+                        expr_default: hir.attributes.get(fprefix + "=expr"),
+                        name: fname,
                         type_key: hir.pool.canonical_type_key(fd.type_id),
                         is_pub: fd.is_pub,
                         align: fd.align,
@@ -2420,6 +2441,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             let mut j: i64 = 0
             while j < hir_i64(td.variant_len) {
                 let vd = hir.variants.index_get(hir_i64(td.variant_start) + j)
+                let vname = hir.pool.sym_text(vd.name_sym)
                 let p_start = hir_u32(exp.str_pool.len())
                 let vname = hir.pool.sym_text(vd.name_sym)
                 let mut k: i64 = 0
@@ -2559,25 +2581,27 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         i += 1
     }
 
-    // 4. Export impls for pub types
+    // 4. Export impls for pub types (and Drop impls for all local types so
+    // cross-package monomorphized generics can drop private @unique helpers).
     i = 0
     while i < hir.impls.len() {
         let im = hir.impls.index_get(i)
+        let exp_trait_name = if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(im.def_id)) {
+            if rtid != HIR_NONE && hir_i64(rtid) < hir.traits.len() {
+                hir.pool.sym_text(hir.traits.index_get(hir_i64(rtid)).name_sym)
+            } else { hir.pool.sym_text(im.trait_sym) }
+        } else { hir.pool.sym_text(im.trait_sym) }
+        let is_drop = str_eq(exp_trait_name, "Drop") || str_eq(hir_last_dot_segment(exp_trait_name), "Drop")
         let tr_row = hir.pool.type_row(im.target_type_id)
         let mut target_is_pub = false
         if tr_row.def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(tr_row.def_id))
-            target_is_pub = td.is_pub && !im.is_imported
+            target_is_pub = (td.is_pub || is_drop) && !im.is_imported
         } else if !hir.pool.is_error_or_unknown(im.target_type_id) && (im.span.tok_start != 0 || im.span.tok_end != 0) {
             target_is_pub = true
         }
         if target_is_pub {
             let exp_target_tid = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
-            let exp_trait_name = if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(im.def_id)) {
-                if rtid != HIR_NONE && hir_i64(rtid) < hir.traits.len() {
-                    hir.pool.sym_text(hir.traits.index_get(hir_i64(rtid)).name_sym)
-                } else { hir.pool.sym_text(im.trait_sym) }
-            } else { hir.pool.sym_text(im.trait_sym) }
             exp.impls.push(ExportedImpl {
                 pkg_name: hir.module.pkg_name,
                 trait_name: exp_trait_name,

@@ -533,10 +533,13 @@ pub fn h2c_suspend_opcode(name: String) -> u16 {
 // ── Step 1: Emit Types, Traits, Functions, VTables & Globals ──────────────────
 
 pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
-    // Resolve complete field types before reserving CBPIR IDs. Substitution
-    // can intern more structs, including nested arrays such as [8]Option[T].
+    // Resolve complete field and enum variant payload types before reserving CBPIR IDs.
+    // Substitution can intern more structs/enums, including nested arrays or generics
+    // such as [8]Option[T] or Vec[DeltaEnvelope[D]].
     let field_types = DomainVec[u32].with_capacity(ctx.hir.fields.len())
     defer field_types.destroy()
+    let variant_payload_types = DomainVec[u32].with_capacity(ctx.hir.variants.len())
+    defer variant_payload_types.destroy()
     let mut next_type: i64 = 0
     let mut depth: i64 = 0
     while next_type < ctx.hir.pool.types.len() {
@@ -546,20 +549,31 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         while next_type < end {
             let row = ctx.hir.pool.types.index_get(next_type)
             next_type += 1
-            if row.kind != HIR_TY_STRUCT || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
+            if (row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM) || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
             let td = ctx.hir.types.index_get(hir_i64(row.def_id))
             let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
             defer args.destroy()
             for ai in 0..hir_i64(row.extra_len) {
                 args.push(ctx.hir.pool.extra_at(row.extra_start + h2c_u32(ai)))
             }
-            for fi in 0..hir_i64(td.field_len) {
-                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
-                field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
+            if row.kind == HIR_TY_STRUCT {
+                for fi in 0..hir_i64(td.field_len) {
+                    let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
+                }
+            } else {
+                for vi in 0..hir_i64(td.variant_len) {
+                    let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                    for pi in 0..hir_i64(vd.payload_len) {
+                        let ptid = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                        variant_payload_types.push(hir_subst_type_list(ctx.hir, ptid, args))
+                    }
+                }
             }
         }
     }
     let mut field_index: i64 = 0
+    let mut variant_payload_index: i64 = 0
     let n_hir = ctx.hir.pool.types.len()
     let placeholder = CbpirType {
         kind: CBPIR_TY_UNKNOWN,
@@ -668,7 +682,8 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                     let pstart = h2c_u32(ctx.pool.fields.len())
                     let mut pi: i64 = 0
                     while pi < hir_i64(vd.payload_len) {
-                        let ptid = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                        let ptid = variant_payload_types.index_get(variant_payload_index)
+                        variant_payload_index += 1
                         let psym = ctx.pool.intern_sym("p" + hir_fmt_i64(pi))?
                         ctx.pool.fields.try_push(CbpirField {
                             name_sym: psym,
@@ -794,7 +809,7 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
 
         let final_name_sym = if row.kind == HIR_TY_TUPLE && name_sym == CBPIR_NONE {
             ctx.pool.intern_sym("$tuple_" + hir_fmt_i64(i))?
-        } else if row.kind == HIR_TY_STRUCT && row.extra_len > 0 && name_str != "" {
+        } else if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.extra_len > 0 && name_str != "" {
             let mut iname = name_str + "$"
             let mut ai: i64 = 0
             while ai < hir_i64(row.extra_len) {
@@ -1186,6 +1201,7 @@ fn h2c_has_env_or_self_param0(ctx: H2cCtx, orig: CbpirFuncDecl, is_vtable_method
     if is_vtable_method { return orig.params_len > 0 }
     if orig.params_len == 0 { return false }
     let p0 = ctx.pool.fields.index_get(h2c_i64(orig.params_start))
+    if p0.name_sym == CBPIR_NONE || ctx.pool.sym_str(p0.name_sym) != "$env" { return false }
     if p0.type_id == CBPIR_NONE || h2c_i64(p0.type_id) >= ctx.pool.types.len() { return false }
     let k = ctx.pool.types.index_get(h2c_i64(p0.type_id)).kind
     return k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF
@@ -1244,7 +1260,9 @@ fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: b
 pub fn h2c_get_or_emit_sl_vinit_decl(mut ctx: H2cCtx, susp_cb_fid: u32, is_vtable_method: bool) -> Result[u32, String] {
     let key = (h2c_i64(susp_cb_fid) << 1) | (if is_vtable_method { 1 } else { 0 })
     if let Some(existing) = ctx.sl_vinit_cache.get(key) { return Ok(existing) }
-    let suffix = if is_vtable_method { "$sl_vinit" } else { "$sl_init" }
+    let orig = ctx.pool.funcs.index_get(h2c_i64(susp_cb_fid))
+    let has_env = h2c_has_env_or_self_param0(ctx, orig, false)
+    let suffix = if is_vtable_method || !has_env { "$sl_vinit" } else { "$sl_init" }
     let r = h2c_emit_sl_entry_decl(mut ctx, susp_cb_fid, is_vtable_method, suffix, 0)?
     let _ = ctx.sl_vinit_cache.insert(key, r.0)
     return Ok(r.0)

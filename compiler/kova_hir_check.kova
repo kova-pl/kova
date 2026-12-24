@@ -1600,13 +1600,24 @@ fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
     }
 }
 
-fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_owner: DomainVec[i64]) -> void {
-    if root_block == HIR_NONE || hir_i64(root_block) >= hir.blocks.len() { return }
+fn hir_func_is_generic_template(hir: TypedHir, fn_idx: i64) -> bool {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(fn_idx)
+    return f.is_generic && f.type_param_len > 0
+}
+
+fn record_owners_from(hir: TypedHir, fn_idx: i64, root_block: u32, root_expr: u32,
+                      expr_owner: DomainVec[i64], walk_closures: bool) -> void {
     let block_work = DomainVec[u32].with_capacity(8)
     let expr_work = DomainVec[u32].with_capacity(16)
     defer block_work.destroy()
     defer expr_work.destroy()
-    block_work.push(root_block)
+    if root_block != HIR_NONE && hir_i64(root_block) < hir.blocks.len() {
+        block_work.push(root_block)
+    }
+    if root_expr != HIR_NONE && hir_i64(root_expr) < hir.exprs.len() {
+        expr_work.push(root_expr)
+    }
     while block_work.len() > 0 || expr_work.len() > 0 {
         while let Some(bid) = block_work.pop() {
             if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
@@ -1743,9 +1754,15 @@ fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_own
                     if body_e != HIR_NONE { expr_work.push(body_e) }
                     k += 1
                 }
+            } else if walk_closures && e.kind == HIR_EXPR_CLOSURE {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
             }
         }
     }
+}
+
+fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_owner: DomainVec[i64]) -> void {
+    record_owners_from(hir, fn_idx, root_block, HIR_NONE, expr_owner, false)
 }
 
 fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
@@ -1961,7 +1978,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 pi += 1
             }
         }
-        if is_called_imp && fc.ret_type != HIR_NONE {
+        if (check_pub || is_called_imp) && fc.ret_type != HIR_NONE {
             collect_susp_callbacks_from_type(hir, fc.ret_type, susp_sigs, visited_tys)
         }
         fi_chk += 1
@@ -2155,18 +2172,41 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             cls.index_set(ci_cl, cl)
             ci_cl += 1
         }
+        // Propagate generic-template ownership into nested closure bodies so we never stamp
+        // `HIR_EFLAG_DYN_SYNC` onto indirect calls inside uninstantiated generic templates.
+        let mut gcl_i: i64 = 0
+        while gcl_i < hir.exprs.len() {
+            let gex = hir.exprs.index_get(gcl_i)
+            if gex.kind == HIR_EXPR_CLOSURE && gex.data1 != HIR_NONE {
+                let mut g_owner = expr_owner.index_get(gcl_i)
+                if !hir_func_is_generic_template(hir, g_owner) &&
+                   gex.data0 != HIR_NONE && hir_i64(gex.data0) < hir.closures.len() {
+                    let cl_own = hir_i64(hir.closures.index_get(hir_i64(gex.data0)).owner_fn_id)
+                    if hir_func_is_generic_template(hir, cl_own) {
+                        g_owner = cl_own
+                    }
+                }
+                if hir_func_is_generic_template(hir, g_owner) {
+                    record_owners_from(hir, g_owner, HIR_NONE, gex.data1, expr_owner, true)
+                }
+            }
+            gcl_i += 1
+        }
         let mut ex_cl: i64 = 0
         while ex_cl < hir.exprs.len() {
             let mut ex = hir.exprs.index_get(ex_cl)
             if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.exprs.len() {
-                let cty = hir.exprs.index_get(hir_i64(ex.data0)).type_id
-                let crow = hir.pool.type_row(cty)
-                if crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE {
-                    let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
-                    if (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 || !susp_sigs.contains(skey) {
-                        ex.flags = ex.flags | HIR_EFLAG_DYN_SYNC
-                        let mut es = hir.exprs
-                        es.index_set(ex_cl, ex)
+                let owner_f = expr_owner.index_get(ex_cl)
+                if !hir_func_is_generic_template(hir, owner_f) {
+                    let cty = hir.exprs.index_get(hir_i64(ex.data0)).type_id
+                    let crow = hir.pool.type_row(cty)
+                    if crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE {
+                        let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
+                        if (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 || !susp_sigs.contains(skey) {
+                            ex.flags = ex.flags | HIR_EFLAG_DYN_SYNC
+                            let mut es = hir.exprs
+                            es.index_set(ex_cl, ex)
+                        }
                     }
                 }
             }
