@@ -205,7 +205,7 @@ class PirVerifyOnlyFastpath(CompilerTest):
                 None,
             ),
         )
-        env = dict(self.env, KEEL_NO_CACHE="1", KEEL_FRONTEND_CACHE="0")
+        env = dict(self.env, KOVA_NO_CACHE="1", KOVA_FRONTEND_CACHE="0")
         for name, text, diagnostic in cases:
             with self.subTest(name=name):
                 source = self.directory / name

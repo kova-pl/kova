@@ -13,8 +13,8 @@ FIXTURES = ROOT / "tests/fixtures/m7"
 class SubmissionTests(unittest.TestCase):
     def invoke(self, *args, error=None):
         result = subprocess.run([KOVA, *args], text=True, capture_output=True, cwd=ROOT,
-                                env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"),
-                                         KOVA_STD_DIR=str(ROOT / "std"), KEEL_FRONTEND_CACHE="0"), timeout=180)
+                                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                                         KOVA_STD_DIR=str(ROOT / "std"), KOVA_FRONTEND_CACHE="0"), timeout=180)
         diagnostic = result.stdout + result.stderr
         if error is None:
             self.assertEqual(result.returncode, 0, diagnostic)

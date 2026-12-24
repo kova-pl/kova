@@ -1,5 +1,5 @@
-#ifndef KEEL_RT_SCHED_PARK_H
-#define KEEL_RT_SCHED_PARK_H
+#ifndef KOVA_RT_SCHED_PARK_H
+#define KOVA_RT_SCHED_PARK_H
 
 #include <stdatomic.h>
 #include <stddef.h>

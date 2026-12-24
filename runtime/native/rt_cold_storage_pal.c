@@ -17,13 +17,13 @@ typedef struct {
 static kova_cold_store_t kova_cold_store;
 static uint64_t kova_cold_oom[32]; /* Ready flag followed by the Kova packet. */
 
-_Static_assert(256 % KEEL_MALLOC_ALIGNMENT == 0, "cold slabs must align every cell");
+_Static_assert(256 % KOVA_MALLOC_ALIGNMENT == 0, "cold slabs must align every cell");
 _Static_assert(offsetof(kova_cold_store_t, available) == sizeof(kova_cold_store.counters),
                "cold slab list follows the counter array");
 
 uintptr_t kova_cold_store_address(void) { return (uintptr_t)&kova_cold_store; }
 uintptr_t kova_cold_oom_address(void) { return (uintptr_t)kova_cold_oom; }
-size_t kova_cold_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
+size_t kova_cold_malloc_alignment(void) { return KOVA_MALLOC_ALIGNMENT; }
 
 #if defined(__wasm__)
 static keel_wasm_lock_t kova_cold_gate;

@@ -11,7 +11,7 @@ Only explicit local/parameter types, default numeric literals, homogeneous
 primitive expressions and earlier casts establish types. Calls, fields, aliases,
 pattern/closure bindings and generic scopes require manual review. Rewrites use
 qualified builtins, retain trivia and evaluate the original operand once. This
-is intentionally a recognizer, not a replacement for Keel's type checker.
+is intentionally a recognizer, not a replacement for Kova's type checker.
 """
 
 import argparse

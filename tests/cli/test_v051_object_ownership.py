@@ -36,7 +36,7 @@ class ObjectOwnership(unittest.TestCase):
         for level in (0, 2):
             with self.subTest(opt=level):
                 flag = f"--opt={level}"
-                t.env["KEEL_FRONTEND_CACHE"] = "1" if level == 0 else "0"
+                t.env["KOVA_FRONTEND_CACHE"] = "1" if level == 0 else "0"
                 t.provider.write_text(source)
                 t.metadata.write_text(t.invoke(dyn.KOVA, "check", t.provider, "--emit-bmeta").stdout)
                 t.invoke(dyn.KOVA, "build", t.provider, "--verify-llvm", "--emit-obj", flag, "-o", provider)

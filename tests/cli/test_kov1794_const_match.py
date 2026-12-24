@@ -20,11 +20,11 @@ class ConstMatchPatternDiagnosticTests(unittest.TestCase):
         self.tmp = Path(self._tmpdir.name).resolve()
         self.env = dict(
             os.environ,
-            KEEL_INSTALLED_ROOT=str(ROOT),
-            KEEL_SOURCE_ROOT=str(ROOT),
+            KOVA_INSTALLED_ROOT=str(ROOT),
+            KOVA_SOURCE_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"),
-            KEEL_FRONTEND_CACHE="0",
-            KEEL_NO_CACHE="1",
+            KOVA_FRONTEND_CACHE="0",
+            KOVA_NO_CACHE="1",
         )
 
     def _run_check(self, name: str, content: str) -> subprocess.CompletedProcess:

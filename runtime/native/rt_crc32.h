@@ -5,7 +5,7 @@
 
 /* IEEE CRC-32 remainder, before the final complement. The small read-only
  * table is also safe on the crash capture path. */
-static inline uint32_t keel_crc32_update(uint32_t crc, const void* data, size_t size) {
+static inline uint32_t kova_crc32_update(uint32_t crc, const void* data, size_t size) {
     static const uint32_t nibble[] = {
         0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
         0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
@@ -21,6 +21,6 @@ static inline uint32_t keel_crc32_update(uint32_t crc, const void* data, size_t 
     return crc;
 }
 
-static inline uint32_t keel_crc32(const void* data, size_t size) {
-    return ~keel_crc32_update(UINT32_MAX, data, size);
+static inline uint32_t kova_crc32(const void* data, size_t size) {
+    return ~kova_crc32_update(UINT32_MAX, data, size);
 }

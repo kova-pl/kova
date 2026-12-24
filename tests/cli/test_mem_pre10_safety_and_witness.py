@@ -25,7 +25,7 @@ class MemPre10SafetyAndWitnessTests(unittest.TestCase):
             result = subprocess.run(
                 [self.compiler, command, source],
                 cwd=self.directory,
-                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT)},
+                env={**os.environ, "KOVA_SOURCE_ROOT": str(ROOT)},
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 timeout=120,

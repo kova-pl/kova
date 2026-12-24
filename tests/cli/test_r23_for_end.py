@@ -171,8 +171,8 @@ class R23ForEndSignednessTests(unittest.TestCase):
         self.env = {
             **os.environ,
             "KOVA_NO_CACHE": "1",
-            "KEEL_FRONTEND_CACHE": "0",
-            "KEEL_CGU_COUNT": "1",
+            "KOVA_FRONTEND_CACHE": "0",
+            "KOVA_CGU_COUNT": "1",
         }
 
     def _write_source(self, name: str, content: str) -> Path:

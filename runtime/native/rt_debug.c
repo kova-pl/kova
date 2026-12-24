@@ -198,7 +198,7 @@ void keel_debug_capture_packet_v2(keel_crash_packet_v2_t* out, const char* kind,
     kova_debug_expand_packet(out, &base);
 }
 
-_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(int, ATOMIC_INT_LOCK_FREE),
+_Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(int, ATOMIC_INT_LOCK_FREE),
                "signal capture requires lock-free integer atomics");
 #if defined(_WIN32)
 static atomic_int crash_fd = -1;

@@ -17,8 +17,8 @@ class VecInferenceTests(unittest.TestCase):
         return subprocess.run(
             [COMPILER, "build", source, "--release", "--obs=off", "-o", output],
             cwd=ROOT, timeout=280, capture_output=True, text=True,
-            env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT),
-                     KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std")),
+            env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                     KOVA_STD_DIR=str(ROOT / "std")),
         )
 
     def test_inferred_element_types(self):

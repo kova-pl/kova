@@ -292,15 +292,13 @@ class DirectAarch64PtrIndex(unittest.TestCase):
                 cache = str(root / f"cache_{backend}")
                 env = dict(
                     os.environ,
-                    KEEL_SOURCE_ROOT=str(ROOT),
+                    KOVA_SOURCE_ROOT=str(ROOT),
                     KOVA_STD_DIR=str(ROOT / "std"),
-                    KEEL_STD_DIR=str(ROOT / "std"),
                     KOVA_DIRECT_TRACE="1",
                     KOVA_GLOBAL_CACHE_DIR=cache,
-                    KEEL_GLOBAL_CACHE_DIR=cache,
                 )
                 if rt_lib:
-                    env["KEEL_RT_LIB"] = rt_lib
+                    env["KOVA_RT_LIB"] = rt_lib
                 build = subprocess.run(
                     [str(kova), "build", f"--backend={backend}", str(src), "-o", str(exe)],
                     env=env,

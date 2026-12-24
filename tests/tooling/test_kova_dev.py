@@ -227,18 +227,18 @@ class LockTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads((ROOT / "bootstrap.lock").read_text())
         stage0_version = document["stage0_version"]
-        self.assertEqual(stage0_version, "v0.0.0-nightly.202612210524")
+        self.assertEqual(stage0_version, "v0.0.0-nightly.202612240824")
         self.assertEqual(document["channel"], "preview")
         self.assertEqual(document["release_tag"], stage0_version)
         self.assertEqual(
-            document["commit"], "7ac44dc744988dfb1c2f9b0f338b9c8707c9b26e"
+            document["commit"], "daf1a9dcf87307c885e9e0155c759569ddfc8eb6"
         )
         self.assertTrue(document["linux_static_bootstrap_compatible"])
         expected_digests = {
-            "macos-arm64": "34244e697ef8753c7621ef086940aca2ddd98e812752e6b69b7e006d2f86e3bb",
-            "linux-x86_64": "df0592d085753898b7072b7f873fcafc1cb0672082a3ac2865ec93cd954c07b7",
-            "linux-aarch64": "c9290e7cd1ede4c0b1d3070fbcb4deeadfed83df403e6b4b3323f2cb618318e3",
-            "windows-x86_64": "8cfb2f023cba485dcb6fba4e986093a9bbdc47fefd427ab562a7df50b6acef6d",
+            "macos-arm64": "a9a7efd6d0798a5db64cc8cc884768225a1211e5b4d2a3048c45d499737f53a6",
+            "linux-x86_64": "da74784a912b25e789288b2d98d6851aa701d0f5209fbb1d70e801aa0ebf7345",
+            "linux-aarch64": "150d059b47f20523b2524a09afd33a1e3e49f51e47cc826ebdbee9921093c87e",
+            "windows-x86_64": "60befee69eb180f85234b3ad528c7c05e45ee82c748282ce15023d74d7eae95f",
         }
         for target, digest in expected_digests.items():
             self.assertRegex(document["artifacts"][target]["sha256"], r"^[0-9a-f]{64}$")

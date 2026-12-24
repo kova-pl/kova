@@ -24,10 +24,10 @@ class RealExampleTests(unittest.TestCase):
         cls.env = os.environ.copy()
         std_dir = Path(cls.env.get("KOVA_STD_DIR", ROOT / "std")).resolve()
         cls.env["KOVA_STD_DIR"] = str(std_dir)
-        if "KEEL_INSTALLED_ROOT" not in cls.env:
+        if "KOVA_INSTALLED_ROOT" not in cls.env:
             # The installed compiler checks private std imports against its distribution root.
-            cls.env["KEEL_INSTALLED_ROOT"] = str(std_dir.parent)
-        cls.env["KEEL_NO_CACHE"] = "1"
+            cls.env["KOVA_INSTALLED_ROOT"] = str(std_dir.parent)
+        cls.env["KOVA_NO_CACHE"] = "1"
         cls.env.pop("KOVA_COMPLETE", None)
 
     def setUp(self):

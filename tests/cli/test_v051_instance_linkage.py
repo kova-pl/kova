@@ -25,8 +25,8 @@ class InstanceLinkage(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.env = dict(os.environ, KEEL_GLOBAL_CACHE_DIR=str(self.root / "cache"),
-                        KEEL_CGU_COUNT="1", KEEL_CGU_JOBS="1")
+        self.env = dict(os.environ, KOVA_GLOBAL_CACHE_DIR=str(self.root / "cache"),
+                        KOVA_CGU_COUNT="1", KOVA_CGU_JOBS="1")
         self.runner = self.root / "runner.kova"
         self.runner.write_text(RUNNER)
         self.nm = shutil.which("llvm-nm") or shutil.which("nm")

@@ -10,8 +10,8 @@ import pytest
 def compile_v2(tmp_path):
     compiler = Path(os.environ.get("KOVA_BIN", "build/kova")).resolve()
     env = dict(os.environ, KOVA_PIR_PIPELINE="1", KOVA_STAGE_MEM_TRACE="1",
-               KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="1", KEEL_NO_CACHE="0",
-               KEEL_GLOBAL_CACHE_DIR=str(tmp_path / "cache"),
+               KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="1", KOVA_NO_CACHE="0",
+               KOVA_GLOBAL_CACHE_DIR=str(tmp_path / "cache"),
                KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
     source = tmp_path / "main.kova"
     output = tmp_path / "out"

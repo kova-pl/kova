@@ -81,8 +81,8 @@ const keel_obs_tier0_site_t keel_obs_tier0_sites[KEEL_OBS_TIER0_COUNT] = {
 };
 #undef SITE
 
-_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE) &&
-               KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE),
+_Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE) &&
+               KOVA_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE),
                "worker publication and ring indexes must be lock-free");
 _Static_assert(sizeof(keel_obs_tier0_site_t) == 8, "manifest site layout");
 _Static_assert(offsetof(keel_obs_open_req_t, plan) == 96, "open lease prefix layout");

@@ -23,15 +23,14 @@ class FrontendParityTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
         self.compiler = KOVA
-        self.env = {**os.environ, "KEEL_CACHE_DIR": str(self.directory / "cache")}
+        self.env = {**os.environ, "KOVA_CACHE_DIR": str(self.directory / "cache")}
 
     def use_bundled_copy_budget(self):
         distribution = self.directory / "distribution"
         self.compiler = stage_distribution_compiler(KOVA, distribution)
         self.directory = distribution / "std"
         self.directory.mkdir()
-        self.env.update(KEEL_INSTALLED_ROOT=str(distribution),
-                        KEEL_STD_DIR=str(self.directory), KOVA_STD_DIR=str(self.directory))
+        self.env.update(KOVA_INSTALLED_ROOT=str(distribution), KOVA_STD_DIR=str(self.directory))
 
     def source(self, code, name="main.kova"):
         path = self.directory / name

@@ -58,8 +58,8 @@ class CrossModuleInline(unittest.TestCase):
                         for i in range(16)))
             result = subprocess.run(
                 [KOVA, "test", entry, "--backend=llvm", f"--global-cache-dir={root / 'cache'}"],
-                cwd=root, env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT),
-                                   KOVA_STD_DIR=str(ROOT / "std"), KEEL_CGU_COUNT="4"),
+                cwd=root, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
+                                   KOVA_STD_DIR=str(ROOT / "std"), KOVA_CGU_COUNT="4"),
                 text=True, capture_output=True, timeout=240)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -81,7 +81,7 @@ class CrossModuleInline(unittest.TestCase):
             build = subprocess.run(
                 [KOVA, "build", root / "main.kova", "--backend=llvm", "--release",
                  "--obs=off", f"--global-cache-dir={root / 'cache'}", "-o", app],
-                env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")),
+                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")),
                 text=True, capture_output=True, timeout=240)
             self.assertEqual(build.returncode, 0, build.stderr)
             output = subprocess.check_output([app], text=True, timeout=240)

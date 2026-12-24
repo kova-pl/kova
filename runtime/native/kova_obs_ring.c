@@ -25,8 +25,8 @@
 #include <unistd.h>
 #endif
 
-_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE) &&
-               KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
+_Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE) &&
+               KOVA_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
                "lock-free ring counters required");
 enum { MAX_TOTAL_BYTES = KOVA_OBS_RING_MAX_TOTAL_BYTES };
 _Static_assert(MAX_TOTAL_BYTES == 4u * 1024u * 1024u,

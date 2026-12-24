@@ -44,8 +44,7 @@ function(kova_read_bootstrap_backend rsp inputs error)
                 # stays libkova_rt_core.a even when MSVC builds kova_rt.lib.
                 get_filename_component(archive_name "${path}" NAME)
                 string(TOLOWER "${archive_name}" archive_name)
-                if(archive_name STREQUAL "libkova_rt.a" OR archive_name STREQUAL "kova_rt.lib"
-                   OR archive_name STREQUAL "libkeel_rt.a" OR archive_name STREQUAL "keel_rt.lib")
+                if(archive_name STREQUAL "libkova_rt.a" OR archive_name STREQUAL "kova_rt.lib")
                     get_filename_component(runtime_dir "${path}" DIRECTORY)
                     if(EXISTS "${runtime_dir}/libkova_rt_core.a")
                         list(APPEND paths "${runtime_dir}/libkova_rt_core.a")

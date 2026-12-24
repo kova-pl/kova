@@ -67,10 +67,9 @@ class Instances(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.work = Path(directory.name)
-        self.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
-                        KEEL_STD_DIR=str(ROOT / "std"), KOVA_STD_DIR=str(ROOT / "std"),
-                        KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0",
-                        KEEL_GLOBAL_CACHE_DIR=str(self.work / "cache"))
+        self.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_INSTALLED_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                        KOVA_CGU_CACHE="0", KOVA_FRONTEND_CACHE="0",
+                        KOVA_GLOBAL_CACHE_DIR=str(self.work / "cache"))
         self.source = self.work / "main.kova"
         self.exe = self.work / "app"
 

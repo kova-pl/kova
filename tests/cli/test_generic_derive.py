@@ -140,8 +140,8 @@ fn main() {
                 **os.environ,
                 **overrides,
                 "KOVA_BIN": str(binary),
-                "KEEL_NO_CACHE": "1",
-                "KEEL_GLOBAL_CACHE_DIR": str(root / "cache"),
+                "KOVA_NO_CACHE": "1",
+                "KOVA_GLOBAL_CACHE_DIR": str(root / "cache"),
             }
             source = root / "consumer.kova"
             source.write_text(

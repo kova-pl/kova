@@ -17,7 +17,7 @@ class ComptimeDeriveTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory(prefix="kova-derive-")
         self.addCleanup(work.cleanup)
         self.work = Path(work.name)
-        self.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT))
+        self.env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT))
         self.env.setdefault("KOVA_CACHE_DIR", str(self.work / "cache"))
 
     def invoke(self, command, path, status=0):

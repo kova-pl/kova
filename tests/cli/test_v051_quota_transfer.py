@@ -77,7 +77,7 @@ def test_trusted_sdk_layout_change_revokes_send(kova, tmp_path):
     # address lets clients forge a pool, invalidating the audited contract.
     compiler, std, env = stage_sdk(kova.executable, tmp_path)
     source = evidence(kova, "PermitPool", "Send")
-    config = dict(os.environ, **env, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
+    config = dict(os.environ, **env, KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0")
 
     def check():
         result = subprocess.run([compiler, "check", "--format=json", source], cwd=tmp_path,

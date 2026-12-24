@@ -35,9 +35,10 @@ def resolve_kova_bin() -> Path:
 
 
 def resolve_rt_lib() -> str:
-    env_rt = os.environ.get("KEEL_RT_LIB", "")
-    if env_rt and Path(env_rt).exists():
-        return env_rt
+    for key in ("KOVA_RT_LIB", "KEEL_RT_LIB"):
+        env_rt = os.environ.get(key, "")
+        if env_rt and Path(env_rt).exists():
+            return env_rt
     for cand in (
         ROOT / "build" / "libkova_rt.a",
         ROOT.parent / "keel-wt-m20-cutover" / "build" / "libkova_rt.a",

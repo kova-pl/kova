@@ -14,7 +14,7 @@ def consumers(kova, tmp_path, monkeypatch):
     root = std.parent
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("KEEL_FRONTEND_CACHE", "0")
+    monkeypatch.setenv("KOVA_FRONTEND_CACHE", "0")
     for directory in (root / "compiler", root / "app"):
         directory.mkdir()
     return Compiler(binary, root / "compiler"), Compiler(binary, root / "app")

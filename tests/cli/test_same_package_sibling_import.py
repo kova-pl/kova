@@ -29,8 +29,7 @@ class SamePackageSiblingImportTests(unittest.TestCase):
                 env={
                     **os.environ,
                     "KOVA_STD_DIR": str(Path(__file__).resolve().parents[2] / "std"),
-                    "KEEL_STD_DIR": str(Path(__file__).resolve().parents[2] / "std"),
-                    "KEEL_SOURCE_ROOT": str(Path(__file__).resolve().parents[2]),
+                    "KOVA_SOURCE_ROOT": str(Path(__file__).resolve().parents[2]),
                 },
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

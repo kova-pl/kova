@@ -12,7 +12,7 @@ import unittest
 COMPILER = Path(sys.argv.pop(1)).resolve()
 FIXTURES = Path(__file__).resolve().parent
 ROOT = FIXTURES.parents[1]
-ENV = {**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "0"}
+ENV = {**os.environ, "KOVA_SOURCE_ROOT": str(ROOT), "KOVA_FRONTEND_CACHE": "0"}
 
 
 class EffectPolarity(unittest.TestCase):

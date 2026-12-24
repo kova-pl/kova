@@ -40,8 +40,8 @@ CHANNEL = """import std.sync.{Channel}
 
 
 def invoke(cwd, *args):
-    env = dict(os.environ, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
-               KEEL_GLOBAL_CACHE_DIR=str(cwd / "cache"))
+    env = dict(os.environ, KOVA_FRONTEND_CACHE="0", KOVA_CGU_CACHE="0",
+               KOVA_GLOBAL_CACHE_DIR=str(cwd / "cache"))
     env.pop("KOVA_PIR_PIPELINE", None)
     return subprocess.run([KOVA, *args], cwd=cwd, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, timeout=120, env=env)

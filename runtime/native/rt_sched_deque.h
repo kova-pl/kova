@@ -1,5 +1,5 @@
-#ifndef KEEL_RT_SCHED_DEQUE_H
-#define KEEL_RT_SCHED_DEQUE_H
+#ifndef KOVA_RT_SCHED_DEQUE_H
+#define KOVA_RT_SCHED_DEQUE_H
 
 #include <stdbool.h>
 #include <stddef.h>

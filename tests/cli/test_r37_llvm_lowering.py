@@ -289,7 +289,7 @@ class R37LlvmLoweringTests(unittest.TestCase):
         env = os.environ.copy()
         env["KOVA_NO_DAEMON"] = "1"
         env["KOVA_NO_CACHE"] = "1"
-        env["KEEL_GLOBAL_CACHE_DIR"] = str(self.tmp / "cache")
+        env["KOVA_GLOBAL_CACHE_DIR"] = str(self.tmp / "cache")
         return env
 
     def build(self, source: str, flags: tuple[str, ...], name: str) -> Path:

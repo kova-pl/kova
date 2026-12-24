@@ -70,8 +70,8 @@ class InlineLLVMAtomics(unittest.TestCase):
         with stdout.open("wb") as output, stderr.open("wb") as errors:
             result = subprocess.run(
                 [compiler, *args], cwd=self.directory, stdout=output, stderr=errors,
-                env={**os.environ, "KEEL_SOURCE_ROOT": str(source_root),
-                     "KEEL_INSTALLED_ROOT": str(source_root)},
+                env={**os.environ, "KOVA_SOURCE_ROOT": str(source_root),
+                     "KOVA_INSTALLED_ROOT": str(source_root)},
                 timeout=120, check=False,
             )
         if diagnostic is not None or result.returncode:

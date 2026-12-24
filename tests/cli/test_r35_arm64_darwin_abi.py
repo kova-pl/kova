@@ -45,7 +45,7 @@ def resolve_kova_bin() -> Path | None:
 
 
 def resolve_rt_lib() -> str:
-    env_rt = os.environ.get("KEEL_RT_LIB", "")
+    env_rt = os.environ.get("KOVA_RT_LIB", "")
     if env_rt and Path(env_rt).exists():
         return env_rt
     cand = ROOT / "build" / "libkova_rt.a"
@@ -57,18 +57,15 @@ def resolve_rt_lib() -> str:
 def make_env(cache_dir: Path, rt_lib: str = "") -> dict[str, str]:
     env = {
         **os.environ,
-        "KEEL_SOURCE_ROOT": str(ROOT),
+        "KOVA_SOURCE_ROOT": str(ROOT),
         "KOVA_STD_DIR": str(ROOT / "std"),
-        "KEEL_STD_DIR": str(ROOT / "std"),
         "KOVA_NO_CACHE": "1",
         "KOVA_DIRECT_TRACE": "1",
         "KOVA_GLOBAL_CACHE_DIR": str(cache_dir / "global"),
-        "KEEL_GLOBAL_CACHE_DIR": str(cache_dir / "global"),
         "KOVA_LOCAL_CACHE_DIR": str(cache_dir / "local"),
-        "KEEL_LOCAL_CACHE_DIR": str(cache_dir / "local"),
     }
     if rt_lib:
-        env["KEEL_RT_LIB"] = rt_lib
+        env["KOVA_RT_LIB"] = rt_lib
     return env
 
 

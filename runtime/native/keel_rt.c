@@ -674,7 +674,7 @@ static void unlock_custom_mem(void) { atomic_flag_clear_explicit(&g_custom_mem_g
 
 static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
     const uintptr_t bits = (uintptr_t)handle;
-    if ((bits & KEEL_CUSTOM_MEM_TAG) == 0) return false;
+    if ((bits & KOVA_CUSTOM_MEM_TAG) == 0) return false;
     const size_t index = (size_t)((bits >> 1) & KEEL_CUSTOM_MEM_INDEX_MASK);
     const uint64_t generation = (uint64_t)bits >> KEEL_CUSTOM_MEM_GEN_SHIFT;
     if (index >= KEEL_CUSTOM_MEM_SLOTS) return false;
@@ -720,7 +720,7 @@ int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
     atomic_store_explicit(&slot->published_generation, slot->generation, memory_order_release);
     ++g_custom_mem_live;
     const uint64_t handle = (slot->generation << KEEL_CUSTOM_MEM_GEN_SHIFT) |
-                            ((uint64_t)index << 1) | KEEL_CUSTOM_MEM_TAG;
+                            ((uint64_t)index << 1) | KOVA_CUSTOM_MEM_TAG;
     unlock_custom_mem();
     return (int64_t)handle;
 }
@@ -1238,7 +1238,7 @@ void* keel_arena_create(int64_t capacity) {
 }
 
 void keel_arena_destroy(void* mgr) {
-    if (keel_mem_handle_is_custom(mgr)) {
+    if (kova_mem_handle_is_custom(mgr)) {
         keel_custom_mem_mgr_destroy((int64_t)(uintptr_t)mgr);
         return;
     }
@@ -1246,12 +1246,12 @@ void keel_arena_destroy(void* mgr) {
 }
 
 int64_t keel_arena_used(void* mgr) {
-    if (keel_mem_handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
+    if (kova_mem_handle_is_custom(mgr)) return keel_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
     return keel_chunk_mgr_stats(mgr).used_bytes;
 }
 
 int64_t keel_arena_live(void* mgr) {
-    if (keel_mem_handle_is_custom(mgr)) return 0;
+    if (kova_mem_handle_is_custom(mgr)) return 0;
     return keel_chunk_mgr_stats(mgr).live_objects;
 }
 
@@ -1321,7 +1321,7 @@ void keel_mem_pop(void) {
 void* keel_arena_alloc(void* mgr, int64_t size) {
     void* target = mgr ? mgr : keel_mem_current();
     if (size <= 0) size = 8;
-    if (keel_mem_handle_is_custom(target)) {
+    if (kova_mem_handle_is_custom(target)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(target);
         if (!custom) keel_trap("invalid custom MemManager handle");
         void* ptr = custom_mem_alloc(custom, size);
@@ -1345,7 +1345,7 @@ void* keel_mem_scoped_alloc(void* arena, size_t size, size_t align) {
     if ((align & (align - 1)) != 0) {
         keel_trap("invalid scoped allocation alignment");
     }
-    if (keel_mem_handle_is_custom(arena)) {
+    if (kova_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         if (!custom_mem_size_representable(size) || !custom_mem_size_representable(align)) {
@@ -1368,7 +1368,7 @@ char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
     void* arena = keel_mem_scoped_arena();
     if (!arena) return malloc(len + 1);
-    if (keel_mem_handle_is_custom(arena)) {
+    if (kova_mem_handle_is_custom(arena)) {
         keel_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
         if (!custom) keel_trap("invalid custom MemManager handle");
         if (!custom_mem_size_representable(len + 1)) return NULL;
