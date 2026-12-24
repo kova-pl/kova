@@ -1,0 +1,255 @@
+//! RFC 9106 Argon2d / Argon2i / Argon2id test vectors, verification, and error handling.
+
+import std.bytes.{Bytes}
+import std.crypto.kdf.{
+    Argon2Params,
+    Argon2Variant,
+    KdfErr,
+    argon2_hash,
+    argon2_hash_into,
+    argon2_hash_with_context,
+    argon2_hash_with_context_into,
+    argon2_verify,
+    argon2_verify_with_context,
+}
+import std.encoding.{ByteString, hex_encode_bytes}
+
+fn hex(bytes: []u8) -> String {
+    return hex_encode_bytes(ByteString.from_slice(bytes))
+}
+
+@test("RFC 9106 Section 5 official test vectors for Argon2d, Argon2i, and Argon2id")
+fn rfc9106_official_vectors() {
+    let password: [32]u8 = [0x01; 32]
+    let salt: [16]u8 = [0x02; 16]
+    let secret: [8]u8 = [0x03; 8]
+    let ad: [12]u8 = [0x04; 12]
+
+    // Section 5.1: Argon2d (t=3, m=32 KiB, p=4, T=32)
+    let params_d = Argon2Params {
+        variant: Argon2Variant.Argon2d,
+        memory_kib: 32,
+        iterations: 3,
+        parallelism: 4,
+        output_len: 32,
+    }
+    let tag_d = argon2_hash_with_context(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], params_d,
+    ) catch { assert(false); return }
+    defer tag_d.drop()
+    assert_eq(
+        hex(tag_d.as_slice()),
+        "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb",
+    )
+
+    // Section 5.2: Argon2i (t=3, m=32 KiB, p=4, T=32)
+    let params_i = Argon2Params {
+        variant: Argon2Variant.Argon2i,
+        memory_kib: 32,
+        iterations: 3,
+        parallelism: 4,
+        output_len: 32,
+    }
+    let tag_i = argon2_hash_with_context(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], params_i,
+    ) catch { assert(false); return }
+    defer tag_i.drop()
+    assert_eq(
+        hex(tag_i.as_slice()),
+        "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8",
+    )
+
+    // Section 5.3: Argon2id (t=3, m=32 KiB, p=4, T=32)
+    let params_id = Argon2Params {
+        variant: Argon2Variant.Argon2id,
+        memory_kib: 32,
+        iterations: 3,
+        parallelism: 4,
+        output_len: 32,
+    }
+    let tag_id = argon2_hash_with_context(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], params_id,
+    ) catch { assert(false); return }
+    defer tag_id.drop()
+    assert_eq(
+        hex(tag_id.as_slice()),
+        "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+    )
+
+    // Verify argon2_hash_with_context_into & argon2_verify_with_context
+    let mut into_buf: [32]u8 = [0; 32]
+    argon2_hash_with_context_into(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], params_id, into_buf.as_mut_slice(),
+    ) catch { assert(false); return }
+    assert_eq(hex(into_buf[0..32]), hex(tag_id.as_slice()))
+
+    let ok = argon2_verify_with_context(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], into_buf[0..32], params_id,
+    ) catch { assert(false); return }
+    assert(ok)
+
+    // Flip 1 bit and verify rejection
+    into_buf[31] ^= 1
+    let bad = argon2_verify_with_context(
+        password[0..32], salt[0..16], secret[0..8], ad[0..12], into_buf[0..32], params_id,
+    ) catch { assert(false); return }
+    assert(!bad)
+}
+
+@test("Argon2 standard hash, hash_into, long output H', and constant-time verify")
+fn argon2_standard_api_and_verify() {
+    let pw = "correct-horse-battery-staple".as_bytes()
+    let salt = "somesalt12345678".as_bytes()
+    let params = Argon2Params {
+        variant: Argon2Variant.Argon2id,
+        memory_kib: 64,
+        iterations: 2,
+        parallelism: 2,
+        output_len: 32,
+    }
+
+    let derived = argon2_hash(pw, salt, params) catch { assert(false); return }
+    defer derived.drop()
+    assert_eq(derived.len(), 32)
+
+    let mut out_into: [32]u8 = [0; 32]
+    argon2_hash_into(pw, salt, params, out_into.as_mut_slice()) catch { assert(false); return }
+    assert_eq(hex(derived.as_slice()), hex(out_into[0..32]))
+
+    // Verify true match
+    let matched = argon2_verify(pw, salt, derived.as_slice(), params) catch { assert(false); return }
+    assert(matched)
+
+    // Verify wrong password fails
+    let wrong_pw = "correct-horse-battery-staplE".as_bytes()
+    let wrong_match = argon2_verify(wrong_pw, salt, derived.as_slice(), params) catch {
+        assert(false)
+        return
+    }
+    assert(!wrong_match)
+
+    // Verify flipped first byte fails
+    out_into[0] ^= 0x80
+    let flipped = argon2_verify(pw, salt, out_into[0..32], params) catch { assert(false); return }
+    assert(!flipped)
+
+    // Verify length mismatch returns Ok(false)
+    let short_expected: [16]u8 = [0; 16]
+    let len_mismatch = argon2_verify(pw, salt, short_expected[0..16], params) catch {
+        assert(false)
+        return
+    }
+    assert(!len_mismatch)
+
+    // Exercise variable-length H' > 64 bytes (96-byte output)
+    let params_96 = Argon2Params {
+        variant: Argon2Variant.Argon2id,
+        memory_kib: 32,
+        iterations: 1,
+        parallelism: 1,
+        output_len: 96,
+    }
+    let long_tag = argon2_hash(pw, salt, params_96) catch { assert(false); return }
+    defer long_tag.drop()
+    assert_eq(long_tag.len(), 96)
+    let long_ok = argon2_verify(pw, salt, long_tag.as_slice(), params_96) catch {
+        assert(false)
+        return
+    }
+    assert(long_ok)
+
+    // Exercise segment_length > 128 (m=600 KiB, p=1 => segment_length=150) for multi-block next_addresses
+    let seg_pw = "segment-boundary-password".as_bytes()
+    let seg_salt = "salt1234567890ab".as_bytes()
+    let p_seg_i = Argon2Params {
+        variant: Argon2Variant.Argon2i,
+        memory_kib: 600,
+        iterations: 2,
+        parallelism: 1,
+        output_len: 32,
+    }
+    let seg_tag_i = argon2_hash(seg_pw, seg_salt, p_seg_i) catch { assert(false); return }
+    defer seg_tag_i.drop()
+    assert_eq(
+        hex(seg_tag_i.as_slice()),
+        "f0fe7c540e415b66def3ccd77bf747ec7a4f8024180cea707c8660a458bb21de",
+    )
+
+    let p_seg_id = Argon2Params {
+        variant: Argon2Variant.Argon2id,
+        memory_kib: 600,
+        iterations: 2,
+        parallelism: 1,
+        output_len: 32,
+    }
+    let seg_tag_id = argon2_hash(seg_pw, seg_salt, p_seg_id) catch { assert(false); return }
+    defer seg_tag_id.drop()
+    assert_eq(
+        hex(seg_tag_id.as_slice()),
+        "8f00d0be621afc77b154569ece8fbf960997caf21f5d04f4543f9e093aea7c32",
+    )
+}
+
+@test("Argon2 parameter validation errors")
+fn argon2_validation_errors() {
+    let pw = "password".as_bytes()
+    let salt = "12345678".as_bytes()
+    let short_salt = "1234567".as_bytes()
+
+    // Default struct check
+    let def = Argon2Params.default()
+    assert_eq(def.variant, Argon2Variant.Argon2id)
+    assert_eq(def.memory_kib, 65536)
+    assert_eq(def.iterations, 3)
+    assert_eq(def.parallelism, 1)
+    assert_eq(def.output_len, 32)
+
+    // Salt too short
+    let p_ok = Argon2Params { memory_kib: 32, iterations: 1, parallelism: 1, output_len: 32 }
+    match argon2_hash(pw, short_salt, p_ok) {
+        Ok(move b) => { b.drop(); assert(false) },
+        Err(err) => assert_eq(err, KdfErr.InvalidSalt),
+    }
+
+    // Zero iterations
+    let p_zero_t = Argon2Params { memory_kib: 32, iterations: 0, parallelism: 1, output_len: 32 }
+    match argon2_hash(pw, salt, p_zero_t) {
+        Ok(move b) => { b.drop(); assert(false) },
+        Err(err) => assert_eq(err, KdfErr.InvalidParams),
+    }
+
+    // Zero parallelism
+    let p_zero_p = Argon2Params { memory_kib: 32, iterations: 1, parallelism: 0, output_len: 32 }
+    match argon2_hash(pw, salt, p_zero_p) {
+        Ok(move b) => { b.drop(); assert(false) },
+        Err(err) => assert_eq(err, KdfErr.InvalidParams),
+    }
+
+    // Memory < 8 * parallelism
+    let p_low_mem = Argon2Params { memory_kib: 16, iterations: 1, parallelism: 4, output_len: 32 }
+    match argon2_hash(pw, salt, p_low_mem) {
+        Ok(move b) => { b.drop(); assert(false) },
+        Err(err) => assert_eq(err, KdfErr.InvalidParams),
+    }
+
+    // Output length < 4
+    let p_short_out = Argon2Params { memory_kib: 32, iterations: 1, parallelism: 1, output_len: 3 }
+    match argon2_hash(pw, salt, p_short_out) {
+        Ok(move b) => { b.drop(); assert(false) },
+        Err(err) => assert_eq(err, KdfErr.InvalidOutputLen),
+    }
+
+    // Mismatched output slice length in argon2_hash_into
+    let mut wrong_buf: [16]u8 = [0; 16]
+    match argon2_hash_into(pw, salt, p_ok, wrong_buf.as_mut_slice()) {
+        Ok(_) => assert(false),
+        Err(err) => assert_eq(err, KdfErr.InvalidOutputLen),
+    }
+}
+
+fn main() -> i64 {
+    rfc9106_official_vectors()
+    argon2_standard_api_and_verify()
+    argon2_validation_errors()
+    return 0
+}

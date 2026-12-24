@@ -1,0 +1,300 @@
+//! Password hashing and memory-hard key derivation (RFC 9106 Argon2d, Argon2i, Argon2id).
+//!
+//! Provides backend-agnostic key derivation and constant-time verification
+//! over byte slices and `Bytes` buffers. All temporary key buffers are zeroized
+//! before release.
+
+@experimental(reason: "Cryptographic interfaces are under review")
+package std.crypto.kdf
+
+import std.bytes.{Bytes}
+
+extern "C" fn kova_rt_argon2_hash(
+    variant: u32,
+    memory_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+    password: *const u8,
+    password_len: usize,
+    salt: *const u8,
+    salt_len: usize,
+    secret: *const u8,
+    secret_len: usize,
+    ad: *const u8,
+    ad_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32
+
+extern "C" fn kova_rt_argon2_available() -> i32
+extern "C" fn kova_rt_kdf_ct_eq(a: *const u8, b: *const u8, len: usize) -> i32
+extern "C" fn kova_rt_kdf_zeroize(data: *mut u8, len: usize) -> void
+
+/// RFC 9106 Argon2 algorithm variant.
+@derive(Eq, Clone, Debug)
+pub enum Argon2Variant {
+    /// Data-dependent memory access (maximizes GPU cracking resistance).
+    Argon2d,
+    /// Data-independent memory access (resists side-channel attacks).
+    Argon2i,
+    /// Hybrid mode (recommended default for password hashing and key derivation).
+    Argon2id,
+}
+
+/// Errors returned by key derivation and password verification functions.
+@derive(Eq, Clone, Debug)
+pub enum KdfErr {
+    /// One or more derivation parameters are invalid (e.g. zero iterations/parallelism, or memory < 8 * parallelism KiB).
+    InvalidParams,
+    /// Salt is shorter than the minimum required length (8 bytes).
+    InvalidSalt,
+    /// Output buffer length is smaller than 4 bytes or does not match `params.output_len`.
+    InvalidOutputLen,
+    /// Memory allocation for the derivation matrix failed.
+    OutOfMemory,
+    /// Native KDF backend is unavailable on this target.
+    BackendUnavailable,
+    /// Internal runtime failure.
+    InternalError,
+}
+
+/// Tunable RFC 9106 Argon2 cost parameters.
+///
+/// Defaults follow RFC 9106 / OWASP guidance: Argon2id, 64 MiB memory,
+/// 3 iterations, 1 lane, 32-byte output.
+@derive(Eq, Clone, Debug)
+pub struct Argon2Params {
+    pub variant: Argon2Variant = Argon2Variant.Argon2id,
+    pub memory_kib: u32 = 65536,
+    pub iterations: u32 = 3,
+    pub parallelism: u32 = 1,
+    pub output_len: i64 = 32,
+}
+
+impl Argon2Params {
+    /// Return the recommended default parameters (Argon2id, 64 MiB, 3 iterations, 1 lane, 32-byte tag).
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default() -> Argon2Params {
+        return Argon2Params {
+            variant: Argon2Variant.Argon2id,
+            memory_kib: 65536,
+            iterations: 3,
+            parallelism: 1,
+            output_len: 32,
+        }
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn variant_code(v: Argon2Variant) -> u32 {
+    return match v {
+        Argon2Variant.Argon2d => 0,
+        Argon2Variant.Argon2i => 1,
+        Argon2Variant.Argon2id => 2,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn map_argon2_status(status: i32) -> KdfErr {
+    return match status {
+        -1 => KdfErr.InvalidParams,
+        -2 => KdfErr.InvalidSalt,
+        -3 => KdfErr.BackendUnavailable,
+        -4 => KdfErr.InvalidOutputLen,
+        -5 => KdfErr.OutOfMemory,
+        _ => KdfErr.InternalError,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn validate_argon2_params(salt_len: i64, params: Argon2Params) -> Result[void, KdfErr] {
+    if params.parallelism == 0 || params.parallelism > 0x00ffffff {
+        return Err(KdfErr.InvalidParams)
+    }
+    if params.iterations == 0 {
+        return Err(KdfErr.InvalidParams)
+    }
+    let min_mem: u64 = builtin.to[u64](params.parallelism) * 8
+    if builtin.to[u64](params.memory_kib) < min_mem {
+        return Err(KdfErr.InvalidParams)
+    }
+    if salt_len < 8 {
+        return Err(KdfErr.InvalidSalt)
+    }
+    if params.output_len < 4 || params.output_len > 0xffffffff {
+        return Err(KdfErr.InvalidOutputLen)
+    }
+    return Ok(void)
+}
+
+fn ct_eq_slices(a: []u8, b: []u8) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let status = unsafe {
+        kova_rt_kdf_ct_eq(a.as_ptr(), b.as_ptr(), builtin.lossy_to[usize](a.len()))
+    }
+    if status >= 0 {
+        return status == 1
+    }
+    let mut diff: u32 = 0
+    for i in 0..a.len() {
+        diff |= builtin.to[u32](a[i] ^ b[i])
+    }
+    return diff == 0
+}
+
+fn zeroize_mut_slice(buf: []mut u8) -> void {
+    if buf.len() == 0 {
+        return
+    }
+    unsafe {
+        kova_rt_kdf_zeroize(buf.as_mut_ptr(), builtin.lossy_to[usize](buf.len()))
+    }
+}
+
+/// Derive a key into a caller-supplied mutable byte slice using Argon2 with
+/// optional secret key and associated data (RFC 9106).
+pub fn argon2_hash_with_context_into(
+    password: []u8,
+    salt: []u8,
+    secret: []u8,
+    associated_data: []u8,
+    params: Argon2Params,
+    out: []mut u8,
+) -> Result[void, KdfErr] {
+    validate_argon2_params(salt.len(), params)?
+    if out.len() != params.output_len {
+        return Err(KdfErr.InvalidOutputLen)
+    }
+    let status = unsafe {
+        kova_rt_argon2_hash(
+            variant_code(params.variant),
+            params.memory_kib,
+            params.iterations,
+            params.parallelism,
+            password.as_ptr(),
+            builtin.lossy_to[usize](password.len()),
+            salt.as_ptr(),
+            builtin.lossy_to[usize](salt.len()),
+            secret.as_ptr(),
+            builtin.lossy_to[usize](secret.len()),
+            associated_data.as_ptr(),
+            builtin.lossy_to[usize](associated_data.len()),
+            out.as_mut_ptr(),
+            builtin.lossy_to[usize](out.len()),
+        )
+    }
+    if status != 0 {
+        zeroize_mut_slice(out)
+        return Err(map_argon2_status(status))
+    }
+    return Ok(void)
+}
+
+/// Derive a newly allocated `Bytes` key using Argon2 with optional secret key
+/// and associated data (RFC 9106).
+pub fn argon2_hash_with_context(
+    password: []u8,
+    salt: []u8,
+    secret: []u8,
+    associated_data: []u8,
+    params: Argon2Params,
+) -> Result[Bytes, KdfErr] {
+    validate_argon2_params(salt.len(), params)?
+    if unsafe { kova_rt_argon2_available() } == 0 {
+        return Err(KdfErr.BackendUnavailable)
+    }
+    let mut buf = Bytes.try_with_capacity(params.output_len) catch {
+        return Err(KdfErr.OutOfMemory)
+    }
+    buf.set_len(params.output_len)
+    let res = argon2_hash_with_context_into(
+        password,
+        salt,
+        secret,
+        associated_data,
+        params,
+        buf.as_mut_slice(),
+    )
+    match res {
+        Ok(_) => return Ok(buf),
+        Err(err) => {
+            zeroize_mut_slice(buf.as_mut_slice())
+            buf.drop()
+            return Err(err)
+        },
+    }
+}
+
+/// Verify `password` against `expected` in constant time using Argon2 with
+/// optional secret key and associated data.
+pub fn argon2_verify_with_context(
+    password: []u8,
+    salt: []u8,
+    secret: []u8,
+    associated_data: []u8,
+    expected: []u8,
+    params: Argon2Params,
+) -> Result[bool, KdfErr] {
+    validate_argon2_params(salt.len(), params)?
+    if unsafe { kova_rt_argon2_available() } == 0 {
+        return Err(KdfErr.BackendUnavailable)
+    }
+    if expected.len() != params.output_len {
+        return Ok(false)
+    }
+    let mut derived = argon2_hash_with_context(
+        password,
+        salt,
+        secret,
+        associated_data,
+        params,
+    )?
+    let matched = ct_eq_slices(derived.as_slice(), expected)
+    zeroize_mut_slice(derived.as_mut_slice())
+    derived.drop()
+    return Ok(matched)
+}
+
+/// Derive a newly allocated `Bytes` key from `password` and `salt` using RFC 9106 Argon2.
+pub fn argon2_hash(
+    password: []u8,
+    salt: []u8,
+    params: Argon2Params,
+) -> Result[Bytes, KdfErr] {
+    let empty: [1]u8 = [0]
+    return argon2_hash_with_context(password, salt, empty[0..0], empty[0..0], params)
+}
+
+/// Derive an Argon2 key directly into caller-supplied mutable output slice `out`.
+///
+/// `out.len()` must equal `params.output_len`.
+pub fn argon2_hash_into(
+    password: []u8,
+    salt: []u8,
+    params: Argon2Params,
+    out: []mut u8,
+) -> Result[void, KdfErr] {
+    let empty: [1]u8 = [0]
+    return argon2_hash_with_context_into(password, salt, empty[0..0], empty[0..0], params, out)
+}
+
+/// Verify `password` and `salt` against `expected` using constant-time comparison.
+pub fn argon2_verify(
+    password: []u8,
+    salt: []u8,
+    expected: []u8,
+    params: Argon2Params,
+) -> Result[bool, KdfErr] {
+    let empty: [1]u8 = [0]
+    return argon2_verify_with_context(password, salt, empty[0..0], empty[0..0], expected, params)
+}

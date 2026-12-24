@@ -1,0 +1,814 @@
+//! Cryptographic BLAKE3 hashing, keyed MAC, key derivation, and XOF streaming.
+//!
+//! Provides one-shot and incremental streaming APIs over byte slices and
+//! `Bytes` buffers. On native targets this package uses hardware-accelerated
+//! runtime dispatch; on Wasm and freestanding targets it falls back seamlessly
+//! to a pure-Kova implementation with identical outputs.
+
+package std.hash.blake3
+
+import std.bytes.{Bytes}
+
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_hash(data: *const u8, len: usize, out: *mut u8) -> i32
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_keyed(key: *const u8, data: *const u8, len: usize, out: *mut u8) -> i32
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_derive_key(
+    ctx_ptr: *const u8,
+    ctx_len: usize,
+    key_material: *const u8,
+    key_material_len: usize,
+    out: *mut u8,
+) -> i32
+
+@no_suspend
+extern "C" fn kova_rt_blake3_new() -> u64
+@no_suspend
+extern "C" fn kova_rt_blake3_new_keyed(key: *const u8) -> u64
+@no_suspend
+extern "C" fn kova_rt_blake3_new_derive_key(ctx_ptr: *const u8, ctx_len: usize) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_update(handle: u64, data: *const u8, len: usize) -> void
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_finalize(handle: u64, out: *mut u8) -> void
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_finalize_xof(handle: u64, seek: u64, out: *mut u8, out_len: usize) -> void
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_reset(handle: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_blake3_free(handle: u64) -> void
+
+// ============================================================================
+// Pure-Kova BLAKE3 Fallback (Wasm / Freestanding / Portable)
+// ============================================================================
+
+const B3_BLOCK_LEN: i64 = 64
+const B3_CHUNK_LEN: i64 = 1024
+// 32 chaining values supports up to 2^31 chunks (2 TiB) with a compact Wasm32-safe stack frame.
+const B3_STACK_DEPTH: i64 = 32
+const B3_STACK_WORDS: i64 = 256
+
+const B3_FLAG_CHUNK_START: u32 = 1
+const B3_FLAG_CHUNK_END: u32 = 2
+const B3_FLAG_PARENT: u32 = 4
+const B3_FLAG_ROOT: u32 = 8
+const B3_FLAG_KEYED_HASH: u32 = 16
+const B3_FLAG_DERIVE_KEY_CONTEXT: u32 = 32
+const B3_FLAG_DERIVE_KEY_MATERIAL: u32 = 64
+
+const B3_IV: [8]u32 = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]
+
+const B3_MSG_PERM: [16]i64 = [
+    2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8,
+]
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (builtin.truncate[u32](32) - n))
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_load_le32(buf: []u8, offset: i64) -> u32 {
+    let b0 = builtin.to[u32](buf[offset])
+    let b1 = builtin.to[u32](buf[offset + 1]) << 8
+    let b2 = builtin.to[u32](buf[offset + 2]) << 16
+    let b3 = builtin.to[u32](buf[offset + 3]) << 24
+    return b0 | b1 | b2 | b3
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_key_words(key: [32]u8) -> [8]u32 {
+    let mut words: [8]u32 = [0; 8]
+    let slice: []u8 = key[0..32]
+    for i in 0..8 {
+        words[i] = b3_load_le32(slice, i * 4)
+    }
+    return words
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_block_words(block: [64]u8) -> [16]u32 {
+    let mut words: [16]u32 = [0; 16]
+    let slice: []u8 = block[0..64]
+    for i in 0..16 {
+        words[i] = b3_load_le32(slice, i * 4)
+    }
+    return words
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_compress(
+    cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [16]u32 {
+    let mut s: [16]u32 = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        builtin.truncate[u32](counter),
+        builtin.truncate[u32](counter >> 32),
+        block_len,
+        flags,
+    ]
+    let mut m = block_words
+    for round in 0..7 {
+        // Column step
+        s[0] = s[0].wrapping_add(s[4]).wrapping_add(m[0])
+        s[12] = b3_rotr32(s[12] ^ s[0], 16)
+        s[8] = s[8].wrapping_add(s[12])
+        s[4] = b3_rotr32(s[4] ^ s[8], 12)
+        s[0] = s[0].wrapping_add(s[4]).wrapping_add(m[1])
+        s[12] = b3_rotr32(s[12] ^ s[0], 8)
+        s[8] = s[8].wrapping_add(s[12])
+        s[4] = b3_rotr32(s[4] ^ s[8], 7)
+
+        s[1] = s[1].wrapping_add(s[5]).wrapping_add(m[2])
+        s[13] = b3_rotr32(s[13] ^ s[1], 16)
+        s[9] = s[9].wrapping_add(s[13])
+        s[5] = b3_rotr32(s[5] ^ s[9], 12)
+        s[1] = s[1].wrapping_add(s[5]).wrapping_add(m[3])
+        s[13] = b3_rotr32(s[13] ^ s[1], 8)
+        s[9] = s[9].wrapping_add(s[13])
+        s[5] = b3_rotr32(s[5] ^ s[9], 7)
+
+        s[2] = s[2].wrapping_add(s[6]).wrapping_add(m[4])
+        s[14] = b3_rotr32(s[14] ^ s[2], 16)
+        s[10] = s[10].wrapping_add(s[14])
+        s[6] = b3_rotr32(s[6] ^ s[10], 12)
+        s[2] = s[2].wrapping_add(s[6]).wrapping_add(m[5])
+        s[14] = b3_rotr32(s[14] ^ s[2], 8)
+        s[10] = s[10].wrapping_add(s[14])
+        s[6] = b3_rotr32(s[6] ^ s[10], 7)
+
+        s[3] = s[3].wrapping_add(s[7]).wrapping_add(m[6])
+        s[15] = b3_rotr32(s[15] ^ s[3], 16)
+        s[11] = s[11].wrapping_add(s[15])
+        s[7] = b3_rotr32(s[7] ^ s[11], 12)
+        s[3] = s[3].wrapping_add(s[7]).wrapping_add(m[7])
+        s[15] = b3_rotr32(s[15] ^ s[3], 8)
+        s[11] = s[11].wrapping_add(s[15])
+        s[7] = b3_rotr32(s[7] ^ s[11], 7)
+
+        // Diagonal step
+        s[0] = s[0].wrapping_add(s[5]).wrapping_add(m[8])
+        s[15] = b3_rotr32(s[15] ^ s[0], 16)
+        s[10] = s[10].wrapping_add(s[15])
+        s[5] = b3_rotr32(s[5] ^ s[10], 12)
+        s[0] = s[0].wrapping_add(s[5]).wrapping_add(m[9])
+        s[15] = b3_rotr32(s[15] ^ s[0], 8)
+        s[10] = s[10].wrapping_add(s[15])
+        s[5] = b3_rotr32(s[5] ^ s[10], 7)
+
+        s[1] = s[1].wrapping_add(s[6]).wrapping_add(m[10])
+        s[12] = b3_rotr32(s[12] ^ s[1], 16)
+        s[11] = s[11].wrapping_add(s[12])
+        s[6] = b3_rotr32(s[6] ^ s[11], 12)
+        s[1] = s[1].wrapping_add(s[6]).wrapping_add(m[11])
+        s[12] = b3_rotr32(s[12] ^ s[1], 8)
+        s[11] = s[11].wrapping_add(s[12])
+        s[6] = b3_rotr32(s[6] ^ s[11], 7)
+
+        s[2] = s[2].wrapping_add(s[7]).wrapping_add(m[12])
+        s[13] = b3_rotr32(s[13] ^ s[2], 16)
+        s[8] = s[8].wrapping_add(s[13])
+        s[7] = b3_rotr32(s[7] ^ s[8], 12)
+        s[2] = s[2].wrapping_add(s[7]).wrapping_add(m[13])
+        s[13] = b3_rotr32(s[13] ^ s[2], 8)
+        s[8] = s[8].wrapping_add(s[13])
+        s[7] = b3_rotr32(s[7] ^ s[8], 7)
+
+        s[3] = s[3].wrapping_add(s[4]).wrapping_add(m[14])
+        s[14] = b3_rotr32(s[14] ^ s[3], 16)
+        s[9] = s[9].wrapping_add(s[14])
+        s[4] = b3_rotr32(s[4] ^ s[9], 12)
+        s[3] = s[3].wrapping_add(s[4]).wrapping_add(m[15])
+        s[14] = b3_rotr32(s[14] ^ s[3], 8)
+        s[9] = s[9].wrapping_add(s[14])
+        s[4] = b3_rotr32(s[4] ^ s[9], 7)
+
+        if round < 6 {
+            let mut next_m: [16]u32 = [0; 16]
+            for i in 0..16 {
+                next_m[i] = m[B3_MSG_PERM[i]]
+            }
+            m = next_m
+        }
+    }
+    for i in 0..8 {
+        s[i] = s[i] ^ s[i + 8]
+        s[i + 8] = s[i + 8] ^ cv[i]
+    }
+    return s
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_first8(words: [16]u32) -> [8]u32 {
+    return [
+        words[0], words[1], words[2], words[3],
+        words[4], words[5], words[6], words[7],
+    ]
+}
+
+struct B3Output {
+    input_cv: [8]u32,
+    block_words: [16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_output_cv(out_node: B3Output) -> [8]u32 {
+    return b3_first8(b3_compress(
+        out_node.input_cv,
+        out_node.block_words,
+        out_node.counter,
+        out_node.block_len,
+        out_node.flags,
+    ))
+}
+
+@no_alloc
+@no_suspend
+fn b3_output_root_bytes(out_node: B3Output, seek: u64, out: []mut u8) -> void {
+    let mut out_pos: i64 = 0
+    let total = out.len()
+    let mut block_counter: u64 = seek / 64
+    let mut byte_in_block: i64 = builtin.bitcast[i64](seek & 63)
+    while out_pos < total {
+        let words = b3_compress(
+            out_node.input_cv,
+            out_node.block_words,
+            block_counter,
+            out_node.block_len,
+            out_node.flags | B3_FLAG_ROOT,
+        )
+        while byte_in_block < 64 && out_pos < total {
+            let word = words[byte_in_block / 4]
+            let shift = builtin.truncate[u32]((byte_in_block & 3) * 8)
+            out[out_pos] = builtin.truncate[u8](word >> shift)
+            out_pos += 1
+            byte_in_block += 1
+        }
+        block_counter += 1
+        byte_in_block = 0
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_chunk_output_raw(
+    cv: [8]u32,
+    buf: [64]u8,
+    buf_len: i64,
+    blocks_compressed: i64,
+    chunk_counter: u64,
+    flags: u32,
+) -> B3Output {
+    let mut padded: [64]u8 = [0; 64]
+    for i in 0..buf_len {
+        padded[i] = buf[i]
+    }
+    let start_flag: u32 = if blocks_compressed == 0 { B3_FLAG_CHUNK_START } else { 0 }
+    return B3Output {
+        input_cv: cv,
+        block_words: b3_block_words(padded),
+        counter: chunk_counter,
+        block_len: builtin.truncate[u32](buf_len),
+        flags: flags | start_flag | B3_FLAG_CHUNK_END,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn b3_parent_output(
+    left_cv: [8]u32,
+    right_cv: [8]u32,
+    key: [8]u32,
+    flags: u32,
+) -> B3Output {
+    let words: [16]u32 = [
+        left_cv[0], left_cv[1], left_cv[2], left_cv[3],
+        left_cv[4], left_cv[5], left_cv[6], left_cv[7],
+        right_cv[0], right_cv[1], right_cv[2], right_cv[3],
+        right_cv[4], right_cv[5], right_cv[6], right_cv[7],
+    ]
+    return B3Output {
+        input_cv: key,
+        block_words: words,
+        counter: 0,
+        block_len: 64,
+        flags: flags | B3_FLAG_PARENT,
+    }
+}
+
+struct B3FallbackState {
+    key: [8]u32,
+    cv: [8]u32,
+    chunk_counter: u64,
+    buf: [64]u8,
+    buf_len: i64,
+    blocks_compressed: i64,
+    flags: u32,
+    cv_stack: [256]u32,
+    cv_stack_len: i64,
+}
+
+impl B3FallbackState {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn empty_unused() -> B3FallbackState {
+        return B3FallbackState {
+            key: [0; 8],
+            cv: [0; 8],
+            chunk_counter: 0,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks_compressed: 0,
+            flags: 0,
+            cv_stack: [0; 256],
+            cv_stack_len: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn new_internal(key: [8]u32, flags: u32) -> B3FallbackState {
+        return B3FallbackState {
+            key: key,
+            cv: key,
+            chunk_counter: 0,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks_compressed: 0,
+            flags: flags,
+            cv_stack: [0; 256],
+            cv_stack_len: 0,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn update(mut self, data: []u8) -> void {
+        let mut pos: i64 = 0
+        let total = data.len()
+        while pos < total {
+            let chunk_bytes = self.blocks_compressed * B3_BLOCK_LEN + self.buf_len
+            if chunk_bytes == B3_CHUNK_LEN {
+                let finished_cv = b3_output_cv(b3_chunk_output_raw(
+                    self.cv,
+                    self.buf,
+                    self.buf_len,
+                    self.blocks_compressed,
+                    self.chunk_counter,
+                    self.flags,
+                ))
+                let total_chunks = self.chunk_counter + 1
+                let mut merged_cv = finished_cv
+                let mut count = total_chunks
+                while (count & 1) == 0 && self.cv_stack_len > 0 {
+                    self.cv_stack_len -= 1
+                    let base = self.cv_stack_len * 8
+                    let left: [8]u32 = [
+                        self.cv_stack[base], self.cv_stack[base + 1],
+                        self.cv_stack[base + 2], self.cv_stack[base + 3],
+                        self.cv_stack[base + 4], self.cv_stack[base + 5],
+                        self.cv_stack[base + 6], self.cv_stack[base + 7],
+                    ]
+                    merged_cv = b3_output_cv(b3_parent_output(left, merged_cv, self.key, self.flags))
+                    count >>= 1
+                }
+                if self.cv_stack_len < B3_STACK_DEPTH {
+                    let base = self.cv_stack_len * 8
+                    for i in 0..8 {
+                        self.cv_stack[base + i] = merged_cv[i]
+                    }
+                    self.cv_stack_len += 1
+                }
+                self.cv = self.key
+                self.chunk_counter = total_chunks
+                for i in 0..64 {
+                    self.buf[i] = 0
+                }
+                self.buf_len = 0
+                self.blocks_compressed = 0
+            }
+            if self.buf_len == B3_BLOCK_LEN {
+                let words = b3_block_words(self.buf)
+                let start_flag: u32 = if self.blocks_compressed == 0 { B3_FLAG_CHUNK_START } else { 0 }
+                self.cv = b3_first8(b3_compress(
+                    self.cv,
+                    words,
+                    self.chunk_counter,
+                    64,
+                    self.flags | start_flag,
+                ))
+                self.blocks_compressed += 1
+                for i in 0..64 {
+                    self.buf[i] = 0
+                }
+                self.buf_len = 0
+            }
+            let cur_chunk_bytes = self.blocks_compressed * B3_BLOCK_LEN + self.buf_len
+            let want_chunk = B3_CHUNK_LEN - cur_chunk_bytes
+            let want_block = B3_BLOCK_LEN - self.buf_len
+            let rem = total - pos
+            let mut take = if want_chunk < want_block { want_chunk } else { want_block }
+            if rem < take {
+                take = rem
+            }
+            for i in 0..take {
+                self.buf[self.buf_len + i] = data[pos + i]
+            }
+            self.buf_len += take
+            pos += take
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn finalize_xof_seek(self, seek: u64, out: []mut u8) -> void {
+        let mut output = b3_chunk_output_raw(
+            self.cv,
+            self.buf,
+            self.buf_len,
+            self.blocks_compressed,
+            self.chunk_counter,
+            self.flags,
+        )
+        let mut idx = self.cv_stack_len
+        while idx > 0 {
+            idx -= 1
+            let base = idx * 8
+            let left: [8]u32 = [
+                self.cv_stack[base], self.cv_stack[base + 1],
+                self.cv_stack[base + 2], self.cv_stack[base + 3],
+                self.cv_stack[base + 4], self.cv_stack[base + 5],
+                self.cv_stack[base + 6], self.cv_stack[base + 7],
+            ]
+            output = b3_parent_output(left, b3_output_cv(output), self.key, self.flags)
+        }
+        b3_output_root_bytes(output, seek, out)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn reset(mut self) -> void {
+        self.cv = self.key
+        self.chunk_counter = 0
+        for i in 0..64 {
+            self.buf[i] = 0
+        }
+        for i in 0..B3_STACK_WORDS {
+            self.cv_stack[i] = 0
+        }
+        self.buf_len = 0
+        self.blocks_compressed = 0
+        self.cv_stack_len = 0
+    }
+
+    @no_alloc
+    @no_suspend
+    fn zeroize(mut self) -> void {
+        for i in 0..8 {
+            self.key[i] = 0
+            self.cv[i] = 0
+        }
+        self.chunk_counter = 0
+        for i in 0..64 {
+            self.buf[i] = 0
+        }
+        for i in 0..B3_STACK_WORDS {
+            self.cv_stack[i] = 0
+        }
+        self.buf_len = 0
+        self.blocks_compressed = 0
+        self.flags = 0
+        self.cv_stack_len = 0
+    }
+}
+
+@no_alloc
+@no_suspend
+fn b3_derive_context_key_pure(ctx_bytes: []u8) -> [8]u32 {
+    let mut ctx_hasher = B3FallbackState.new_internal(B3_IV, B3_FLAG_DERIVE_KEY_CONTEXT)
+    ctx_hasher.update(ctx_bytes)
+    let mut key_bytes: [32]u8 = [0; 32]
+    ctx_hasher.finalize_xof_seek(0, key_bytes.as_mut_slice())
+    ctx_hasher.zeroize()
+    let words = b3_key_words(key_bytes)
+    for i in 0..32 {
+        key_bytes[i] = 0
+    }
+    return words
+}
+
+@no_alloc
+@no_suspend
+fn b3_hash_pure(data: []u8) -> [32]u8 {
+    let mut state = B3FallbackState.new_internal(B3_IV, 0)
+    state.update(data)
+    let mut out: [32]u8 = [0; 32]
+    state.finalize_xof_seek(0, out.as_mut_slice())
+    state.zeroize()
+    return out
+}
+
+@no_alloc
+@no_suspend
+fn b3_keyed_pure(key: [32]u8, data: []u8) -> [32]u8 {
+    let mut state = B3FallbackState.new_internal(b3_key_words(key), B3_FLAG_KEYED_HASH)
+    state.update(data)
+    let mut out: [32]u8 = [0; 32]
+    state.finalize_xof_seek(0, out.as_mut_slice())
+    state.zeroize()
+    return out
+}
+
+@no_alloc
+@no_suspend
+fn b3_derive_key_pure(ctx_bytes: []u8, key_material: []u8) -> [32]u8 {
+    let context_key = b3_derive_context_key_pure(ctx_bytes)
+    let mut state = B3FallbackState.new_internal(context_key, B3_FLAG_DERIVE_KEY_MATERIAL)
+    state.update(key_material)
+    let mut out: [32]u8 = [0; 32]
+    state.finalize_xof_seek(0, out.as_mut_slice())
+    state.zeroize()
+    return out
+}
+
+// ============================================================================
+// Public Backend-Agnostic BLAKE3 API
+// ============================================================================
+
+/// Compute the 32-byte BLAKE3 cryptographic hash of a byte slice.
+@no_alloc
+@no_suspend
+pub fn blake3(data: []u8) -> [32]u8 {
+    let mut out: [32]u8 = [0; 32]
+    let status = unsafe {
+        kova_rt_blake3_hash(
+            data.as_ptr(),
+            builtin.lossy_to[usize](data.len()),
+            builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return b3_hash_pure(data)
+}
+
+/// Compute the 32-byte BLAKE3 cryptographic hash of a `Bytes` buffer.
+@no_alloc
+@no_suspend
+pub fn blake3_bytes(data: Bytes) -> [32]u8 {
+    return blake3(data.as_slice())
+}
+
+/// Compute the 32-byte BLAKE3 keyed hash (MAC) using a 32-byte key.
+@no_alloc
+@no_suspend
+pub fn blake3_keyed(key: [32]u8, data: []u8) -> [32]u8 {
+    let mut out: [32]u8 = [0; 32]
+    let key_slice: []u8 = key[0..32]
+    let status = unsafe {
+        kova_rt_blake3_keyed(
+            key_slice.as_ptr(),
+            data.as_ptr(),
+            builtin.lossy_to[usize](data.len()),
+            builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return b3_keyed_pure(key, data)
+}
+
+@no_alloc
+@no_suspend
+fn blake3_derive_key_slice(ctx: []u8, key_material: []u8) -> [32]u8 {
+    let mut out: [32]u8 = [0; 32]
+    let status = unsafe {
+        kova_rt_blake3_derive_key(
+            ctx.as_ptr(),
+            builtin.lossy_to[usize](ctx.len()),
+            key_material.as_ptr(),
+            builtin.lossy_to[usize](key_material.len()),
+            builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return b3_derive_key_pure(ctx, key_material)
+}
+
+/// Derive a 32-byte key using BLAKE3 key derivation mode with a domain-separation context string.
+@no_alloc
+@no_suspend
+pub fn blake3_derive_key(context_str: String, key_material: []u8) -> [32]u8 {
+    return blake3_derive_key_slice(context_str.as_bytes(), key_material)
+}
+
+/// Incremental streaming BLAKE3 hasher supporting standard hashing, keyed MAC,
+/// key derivation, and extendable output (XOF).
+///
+/// Finalization reads a non-destructive snapshot, allowing additional calls to
+/// `update` after `finalize` or `finalize_xof`. Resources are released and
+/// zeroized automatically on drop.
+@unique
+pub struct Blake3Hasher {
+    handle: u64,
+    fallback: B3FallbackState,
+}
+
+impl Blake3Hasher {
+    /// Construct a new BLAKE3 hasher in standard hashing mode.
+    pub fn new() -> Blake3Hasher {
+        let handle = unsafe { kova_rt_blake3_new() }
+        if handle != 0 {
+            return Blake3Hasher {
+                handle: handle,
+                fallback: B3FallbackState.empty_unused(),
+            }
+        }
+        return Blake3Hasher {
+            handle: 0,
+            fallback: B3FallbackState.new_internal(B3_IV, 0),
+        }
+    }
+
+    /// Construct a new BLAKE3 hasher in keyed MAC mode.
+    pub fn new_keyed(key: [32]u8) -> Blake3Hasher {
+        let key_slice: []u8 = key[0..32]
+        let handle = unsafe {
+            kova_rt_blake3_new_keyed(key_slice.as_ptr())
+        }
+        if handle != 0 {
+            return Blake3Hasher {
+                handle: handle,
+                fallback: B3FallbackState.empty_unused(),
+            }
+        }
+        return Blake3Hasher {
+            handle: 0,
+            fallback: B3FallbackState.new_internal(b3_key_words(key), B3_FLAG_KEYED_HASH),
+        }
+    }
+
+    fn new_derive_key_slice(ctx: []u8) -> Blake3Hasher {
+        let handle = unsafe {
+            kova_rt_blake3_new_derive_key(ctx.as_ptr(), builtin.lossy_to[usize](ctx.len()))
+        }
+        if handle != 0 {
+            return Blake3Hasher {
+                handle: handle,
+                fallback: B3FallbackState.empty_unused(),
+            }
+        }
+        return Blake3Hasher {
+            handle: 0,
+            fallback: B3FallbackState.new_internal(
+                b3_derive_context_key_pure(ctx),
+                B3_FLAG_DERIVE_KEY_MATERIAL,
+            ),
+        }
+    }
+
+    /// Construct a new BLAKE3 hasher in key-derivation mode for the given context string.
+    pub fn new_derive_key(context_str: String) -> Blake3Hasher {
+        return Blake3Hasher.new_derive_key_slice(context_str.as_bytes())
+    }
+
+    /// Absorb a byte slice into the hasher state without allocating.
+    @no_alloc
+    @no_suspend
+    pub fn update(mut self, data: []u8) -> void {
+        if data.len() == 0 {
+            return
+        }
+        if self.handle != 0 {
+            unsafe {
+                kova_rt_blake3_update(
+                    self.handle,
+                    data.as_ptr(),
+                    builtin.lossy_to[usize](data.len()),
+                )
+            }
+            return
+        }
+        self.fallback.update(data)
+    }
+
+    /// Absorb a `Bytes` buffer into the hasher state without allocating.
+    @no_alloc
+    @no_suspend
+    pub fn update_bytes(mut self, data: Bytes) -> void {
+        self.update(data.as_slice())
+    }
+
+    /// Finalize and return the 32-byte digest without mutating the hasher state.
+    @no_alloc
+    @no_suspend
+    pub fn finalize(self) -> [32]u8 {
+        let mut out: [32]u8 = [0; 32]
+        if self.handle != 0 {
+            unsafe {
+                kova_rt_blake3_finalize(
+                    self.handle,
+                    builtin.ptr_cast[*mut u8](builtin.stack_addr(out)),
+                )
+            }
+            return out
+        }
+        self.fallback.finalize_xof_seek(0, out.as_mut_slice())
+        return out
+    }
+
+    /// Fill `out` with arbitrary-length extendable output (XOF) bytes without
+    /// mutating the hasher state.
+    @no_alloc
+    @no_suspend
+    pub fn finalize_xof(self, out: []mut u8) -> void {
+        self.finalize_xof_seek(0, out)
+    }
+
+    /// Fill `out` with extendable output (XOF) bytes starting at byte offset `seek`
+    /// without mutating the hasher state.
+    @no_alloc
+    @no_suspend
+    pub fn finalize_xof_seek(self, seek: u64, out: []mut u8) -> void {
+        if out.len() == 0 {
+            return
+        }
+        if self.handle != 0 {
+            unsafe {
+                kova_rt_blake3_finalize_xof(
+                    self.handle,
+                    seek,
+                    out.as_mut_ptr(),
+                    builtin.lossy_to[usize](out.len()),
+                )
+            }
+            return
+        }
+        self.fallback.finalize_xof_seek(seek, out)
+    }
+
+    /// Reset the hasher to its initial empty state while preserving its mode and key.
+    @no_alloc
+    @no_suspend
+    pub fn reset(mut self) -> void {
+        if self.handle != 0 {
+            unsafe { kova_rt_blake3_reset(self.handle) }
+            return
+        }
+        self.fallback.reset()
+    }
+}
+
+impl Drop for Blake3Hasher {
+    fn drop(move self) -> void {
+        let Blake3Hasher { handle: handle, fallback: mut fb } = move self
+        if handle != 0 {
+            unsafe { kova_rt_blake3_free(handle) }
+        } else {
+            fb.zeroize()
+        }
+    }
+}

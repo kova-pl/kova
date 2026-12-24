@@ -1,0 +1,119 @@
+//! Hardware-accelerated CRC-32C and CRC-32/IEEE slice, alignment, stripe, and streaming tests.
+
+import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.hash.{
+    Crc32IeeeState,
+    Crc32cState,
+    crc32_ieee,
+    crc32_ieee_bytes,
+    crc32c,
+    crc32c_bytes,
+}
+import std.mem
+
+fn ref_crc32_bytewise(data: []u8, poly: u32) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    for i in 0..data.len() {
+        crc ^= builtin.to[u32](data[i])
+        for b in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ poly } else { crc >> 1 }
+        }
+    }
+    return builtin.to[u32](~crc)
+}
+
+@test("CRC-32C and CRC-32/IEEE standard check values")
+fn crc_standard_vectors() {
+    let check = "123456789".as_bytes()
+    assert_eq(crc32_ieee_bytes(check), 0xcbf43926)
+    assert_eq(crc32c_bytes(check), 0xe3069283)
+    assert_eq(crc32_ieee(ByteString.from_str("123456789")), 0xcbf43926)
+    assert_eq(crc32c(ByteString.from_str("123456789")), 0xe3069283)
+
+    let empty = "".as_bytes()
+    assert_eq(crc32_ieee_bytes(empty), 0)
+    assert_eq(crc32c_bytes(empty), 0)
+}
+
+@test("CRC-32 HW matches bit-exact reference across unaligned offsets and 3-way stripe boundaries")
+fn crc_stripe_and_alignment_equivalence() {
+    let total: i64 = 12345
+    let mut buf = Bytes.try_with_capacity(total) catch { assert(false); return }
+    defer buf.drop()
+    for i in 0..total {
+        buf.push_byte(builtin.truncate[u8]((i * 73 + 19) & 255)) catch { assert(false); return }
+    }
+    let full = buf.as_slice()
+
+    // Test every length around small, 16B, 64B, 1024B, 3072B, and 6144B boundaries
+    let lengths: [20]i64 = [
+        0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 63, 64, 65, 127, 128,
+        3071, 3072, 3073, 6145, 12340,
+    ]
+    for idx in 0..20 {
+        let len = lengths[idx]
+        for offset in 0..4 {
+            let sub = full[offset..(offset + len)]
+            let exp_ieee = ref_crc32_bytewise(sub, 0xedb88320)
+            let exp_crc32c = ref_crc32_bytewise(sub, 0x82f63b78)
+            assert_eq(crc32_ieee_bytes(sub), exp_ieee)
+            assert_eq(crc32c_bytes(sub), exp_crc32c)
+        }
+    }
+}
+
+@test("CRC-32 streaming state equivalence, reset, and zero-alloc slice updates")
+fn crc_streaming_and_zero_alloc() {
+    let total: i64 = 9500
+    let mut buf = Bytes.try_with_capacity(total) catch { assert(false); return }
+    defer buf.drop()
+    for i in 0..total {
+        buf.push_byte(builtin.truncate[u8]((i * 131 + 7) & 255)) catch { assert(false); return }
+    }
+    let slice = buf.as_slice()
+    let expected_ieee = crc32_ieee_bytes(slice)
+    let expected_crc32c = crc32c_bytes(slice)
+
+    for step in [1, 7, 64, 1000, 3071, 3072, 4096] {
+        let mut s_ieee = Crc32IeeeState.new()
+        let mut s_c = Crc32cState.new()
+        let mut pos: i64 = 0
+        while pos < total {
+            let end = if pos + step < total { pos + step } else { total }
+            s_ieee.update_bytes(slice[pos..end])
+            s_c.update_bytes(slice[pos..end])
+            pos = end
+        }
+        assert_eq(s_ieee.digest(), expected_ieee)
+        assert_eq(s_c.digest(), expected_crc32c)
+
+        // Reset and verify reuse
+        s_ieee.reset()
+        s_c.reset()
+        s_ieee.update_bytes(slice)
+        s_c.update_bytes(slice)
+        assert_eq(s_ieee.digest(), expected_ieee)
+        assert_eq(s_c.digest(), expected_crc32c)
+    }
+
+    // Zero arena allocation verification
+    let arena = ArenaMgr.new(ByteSize.b(262144))
+    defer arena.destroy()
+    with (mem: arena) {
+        let before = arena.used()
+        let _ = crc32c_bytes(slice)
+        let _ = crc32_ieee_bytes(slice)
+        let mut st = Crc32cState.new()
+        st.update_bytes(slice)
+        let _ = st.digest()
+        assert_eq(arena.used(), before)
+    }
+}
+
+fn main() -> i64 {
+    crc_standard_vectors()
+    crc_stripe_and_alignment_equivalence()
+    crc_streaming_and_zero_alloc()
+    return 0
+}

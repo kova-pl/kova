@@ -27,6 +27,7 @@ DEFAULT_SUITES = (
     "tests/dwu/044",
     "x/cache/s3fifo",
     "tests/std_compress",
+    "tests/std_hash",
     "tests/std_units",
     "tests/rfc0018",
     "tests/workspace",

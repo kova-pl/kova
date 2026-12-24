@@ -8,13 +8,19 @@
 
 package std.hash
 
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
-const CRC32_IEEE_POLYNOMIAL: u32 = 0xedb88320
-const CRC32C_POLYNOMIAL: u32 = 0x82f63b78
 const CRC32_INITIAL_REMAINDER: u32 = 0xffffffff
 
-// Precomputed reflected CRC-32 lookup tables (emitted directly into .rodata).
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_crc32_ieee_update(remainder: u32, data: *const u8, len: usize, out: *mut u32) -> i32
+@no_alloc
+@no_suspend
+extern "C" fn kova_rt_crc32c_update(remainder: u32, data: *const u8, len: usize, out: *mut u32) -> i32
+
+// Precomputed reflected CRC-32 lookup tables for pure-Kova / Wasm fallback.
 const CRC32_IEEE_TABLE: [256]u32 = [
     0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
     0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
@@ -89,7 +95,7 @@ const CRC32C_TABLE: [256]u32 = [
 @pure
 @no_alloc
 @no_suspend
-fn crc32_ieee_update_slice(remainder: u32, data: []u8) -> u32 {
+fn crc32_ieee_update_slice_pure(remainder: u32, data: []u8) -> u32 {
     let mut value = remainder
     let n = data.len()
     let mut i: i64 = 0
@@ -105,7 +111,7 @@ fn crc32_ieee_update_slice(remainder: u32, data: []u8) -> u32 {
 @pure
 @no_alloc
 @no_suspend
-fn crc32c_update_slice(remainder: u32, data: []u8) -> u32 {
+fn crc32c_update_slice_pure(remainder: u32, data: []u8) -> u32 {
     let mut value = remainder
     let n = data.len()
     let mut i: i64 = 0
@@ -117,7 +123,58 @@ fn crc32c_update_slice(remainder: u32, data: []u8) -> u32 {
     return value
 }
 
+@no_alloc
+@no_suspend
+fn crc32_ieee_update_slice(remainder: u32, data: []u8) -> u32 {
+    if data.len() == 0 {
+        return remainder
+    }
+    let mut out: u32 = remainder
+    let status = unsafe {
+        kova_rt_crc32_ieee_update(
+            remainder,
+            data.as_ptr(),
+            builtin.lossy_to[usize](data.len()),
+            builtin.ptr_cast[*mut u32](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return crc32_ieee_update_slice_pure(remainder, data)
+}
+
+@no_alloc
+@no_suspend
+fn crc32c_update_slice(remainder: u32, data: []u8) -> u32 {
+    if data.len() == 0 {
+        return remainder
+    }
+    let mut out: u32 = remainder
+    let status = unsafe {
+        kova_rt_crc32c_update(
+            remainder,
+            data.as_ptr(),
+            builtin.lossy_to[usize](data.len()),
+            builtin.ptr_cast[*mut u32](builtin.stack_addr(out)),
+        )
+    }
+    if status == 0 {
+        return out
+    }
+    return crc32c_update_slice_pure(remainder, data)
+}
+
 fn crc32_ieee_update(remainder: u32, input: ByteString) -> u32 {
+    if input.len() >= 1024 {
+        match input.to_bytes() {
+            Ok(move buf) => {
+                defer buf.drop()
+                return crc32_ieee_update_slice(remainder, buf.as_slice())
+            },
+            Err(_) => {},
+        }
+    }
     let mut value = remainder
     let mut cursor = input.reader()
     while cursor.remaining() > 0 {
@@ -129,6 +186,15 @@ fn crc32_ieee_update(remainder: u32, input: ByteString) -> u32 {
 }
 
 fn crc32c_update(remainder: u32, input: ByteString) -> u32 {
+    if input.len() >= 1024 {
+        match input.to_bytes() {
+            Ok(move buf) => {
+                defer buf.drop()
+                return crc32c_update_slice(remainder, buf.as_slice())
+            },
+            Err(_) => {},
+        }
+    }
     let mut value = remainder
     let mut cursor = input.reader()
     while cursor.remaining() > 0 {
@@ -140,7 +206,6 @@ fn crc32c_update(remainder: u32, input: ByteString) -> u32 {
 }
 
 // Standard CRC-32/IEEE (ISO-HDLC) over a raw byte slice, check value 0xcbf43926 for "123456789".
-@pure
 @no_alloc
 @no_suspend
 pub fn crc32_ieee_bytes(data: []u8) -> u32 {
@@ -148,7 +213,6 @@ pub fn crc32_ieee_bytes(data: []u8) -> u32 {
 }
 
 // Standard CRC-32C (Castagnoli) over a raw byte slice, check value 0xe3069283 for "123456789".
-@pure
 @no_alloc
 @no_suspend
 pub fn crc32c_bytes(data: []u8) -> u32 {
@@ -176,6 +240,9 @@ pub struct Crc32IeeeState {
 }
 
 impl Crc32IeeeState {
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn new() -> Crc32IeeeState {
         return Crc32IeeeState { remainder: CRC32_INITIAL_REMAINDER }
     }
@@ -190,6 +257,15 @@ impl Crc32IeeeState {
         self.remainder = crc32_ieee_update_slice(self.remainder, data)
     }
 
+    @no_alloc
+    @no_suspend
+    pub fn reset(mut self) -> void {
+        self.remainder = CRC32_INITIAL_REMAINDER
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn digest(self) -> u32 {
         return builtin.to[u32](~self.remainder)
     }
@@ -202,6 +278,9 @@ pub struct Crc32cState {
 }
 
 impl Crc32cState {
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn new() -> Crc32cState {
         return Crc32cState { remainder: CRC32_INITIAL_REMAINDER }
     }
@@ -216,6 +295,15 @@ impl Crc32cState {
         self.remainder = crc32c_update_slice(self.remainder, data)
     }
 
+    @no_alloc
+    @no_suspend
+    pub fn reset(mut self) -> void {
+        self.remainder = CRC32_INITIAL_REMAINDER
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn digest(self) -> u32 {
         return builtin.to[u32](~self.remainder)
     }

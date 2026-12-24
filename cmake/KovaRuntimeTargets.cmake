@@ -113,6 +113,14 @@ set(_keel_wasm_crypto_headers
 
 set(_keel_http_sources runtime/native/rt_http2_sansio.c runtime/native/rt_quic_sansio.c)
 set(_keel_http_headers runtime/native/rt_http2_sansio.h runtime/native/rt_quic_sansio.h)
+set(_kova_hash_kdf_sources
+    runtime/native/rt_blake3.c
+    runtime/native/rt_crc_hw.c
+    runtime/native/rt_argon2.c)
+set(_kova_hash_kdf_headers
+    runtime/native/rt_blake3.h
+    runtime/native/rt_crc_hw.h
+    runtime/native/rt_argon2.h)
 if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_import_runtime_archives()
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
@@ -143,8 +151,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 SOURCES runtime/native/rt_wasip2.c runtime/core/cpu_features.c
                         ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
                         runtime/native/rt_compress_native.c ${_keel_http_sources}
+                        ${_kova_hash_kdf_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
-                              runtime/native/rt_compress_native.h ${_keel_http_headers})
+                              runtime/native/rt_compress_native.h ${_keel_http_headers}
+                              ${_kova_hash_kdf_headers})
             kova_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -224,14 +234,17 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         endforeach()
         set(math_sources runtime/native/rt_wasm_math.c
             ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-            runtime/native/rt_compress_native.c ${_keel_http_sources})
+            runtime/native/rt_compress_native.c ${_keel_http_sources}
+            ${_kova_hash_kdf_sources})
         kova_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers}
+                          ${_kova_hash_kdf_headers})
         kova_add_wasm_archive("math_${arch}" ${math_objects})
         kova_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers}
+                          ${_kova_hash_kdf_headers})
         kova_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -303,9 +316,94 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
     runtime/native/rt_compress_native.c
+    ${_kova_hash_kdf_sources}
+    runtime/native/blake3/blake3.c
+    runtime/native/blake3/blake3_dispatch.c
+    runtime/native/blake3/blake3_portable.c
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+set(_kova_blake3_core_sources
+    runtime/native/rt_blake3.c
+    runtime/native/blake3/blake3.c
+    runtime/native/blake3/blake3_dispatch.c
+    runtime/native/blake3/blake3_portable.c)
+set(_kova_blake3_defs "")
+if(NOT MSVC)
+    list(APPEND _kova_blake3_defs
+        "BLAKE3_API=__attribute__((visibility(\"hidden\")))"
+        "BLAKE3_PRIVATE=__attribute__((visibility(\"hidden\")))")
+endif()
+set(_kova_blake3_asm_objects "")
+set(_kova_target_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _kova_osx_arch_count)
+    if(_kova_osx_arch_count EQUAL 1)
+        set(_kova_target_arch "${CMAKE_OSX_ARCHITECTURES}")
+    endif()
+elseif(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID)
+    set(_kova_target_arch "${CMAKE_C_COMPILER_ARCHITECTURE_ID}")
+endif()
+if(_kova_target_arch MATCHES "^(aarch64|arm64|AArch64|ARM64)$")
+    target_sources(kova_rt_sys_objects PRIVATE runtime/native/blake3/blake3_neon.c)
+    list(APPEND _kova_blake3_core_sources runtime/native/blake3/blake3_neon.c)
+    list(APPEND _kova_blake3_defs "BLAKE3_USE_NEON=1")
+elseif(UNIX AND _kova_target_arch MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_kova_blake3_asm_flags -fPIC)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _keel_musl_triple)
+            list(APPEND _kova_blake3_asm_flags "--target=${_keel_musl_triple}")
+        elseif(CMAKE_C_COMPILER_TARGET)
+            list(APPEND _kova_blake3_asm_flags "--target=${CMAKE_C_COMPILER_TARGET}")
+        endif()
+    endif()
+    if(APPLE)
+        foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            list(APPEND _kova_blake3_asm_flags -arch "${arch}")
+        endforeach()
+        if(CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND _kova_blake3_asm_flags "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        else()
+            list(APPEND _kova_blake3_asm_flags -mmacosx-version-min=14.0)
+        endif()
+    endif()
+    foreach(_b3_asm IN ITEMS blake3_sse2_x86-64_unix blake3_sse41_x86-64_unix blake3_avx2_x86-64_unix blake3_avx512_x86-64_unix)
+        set(_b3_src "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/blake3/${_b3_asm}.S")
+        set(_b3_obj "${CMAKE_CURRENT_BINARY_DIR}/${_b3_asm}.o")
+        add_custom_command(OUTPUT "${_b3_obj}"
+            COMMAND "${CMAKE_C_COMPILER}" ${_kova_blake3_asm_flags} -c "${_b3_src}" -o "${_b3_obj}"
+            DEPENDS "${_b3_src}"
+            VERBATIM)
+        list(APPEND _kova_blake3_asm_objects "${_b3_obj}")
+    endforeach()
+elseif(WIN32 AND _kova_target_arch MATCHES "^([Xx]64|x86_64|AMD64|amd64)$")
+    target_sources(kova_rt_sys_objects PRIVATE
+        runtime/native/blake3/blake3_sse2.c
+        runtime/native/blake3/blake3_avx2.c
+        runtime/native/blake3/blake3_avx512.c)
+    list(APPEND _kova_blake3_core_sources
+        runtime/native/blake3/blake3_sse2.c
+        runtime/native/blake3/blake3_avx2.c
+        runtime/native/blake3/blake3_avx512.c)
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang" OR NOT MSVC)
+        target_sources(kova_rt_sys_objects PRIVATE runtime/native/blake3/blake3_sse41.c)
+        list(APPEND _kova_blake3_core_sources runtime/native/blake3/blake3_sse41.c)
+        set_property(SOURCE runtime/native/blake3/blake3_sse2.c APPEND PROPERTY COMPILE_OPTIONS -msse2)
+        set_property(SOURCE runtime/native/blake3/blake3_sse41.c APPEND PROPERTY COMPILE_OPTIONS -msse4.1)
+        set_property(SOURCE runtime/native/blake3/blake3_avx2.c APPEND PROPERTY COMPILE_OPTIONS -mavx2)
+        set_property(SOURCE runtime/native/blake3/blake3_avx512.c APPEND PROPERTY COMPILE_OPTIONS -mavx512f -mavx512vl)
+    else()
+        list(APPEND _kova_blake3_defs BLAKE3_NO_SSE41)
+        set_property(SOURCE runtime/native/blake3/blake3_avx2.c APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)
+        set_property(SOURCE runtime/native/blake3/blake3_avx512.c APPEND PROPERTY COMPILE_OPTIONS /arch:AVX512)
+    endif()
+else()
+    list(APPEND _kova_blake3_defs BLAKE3_USE_NEON=0 BLAKE3_NO_SSE2 BLAKE3_NO_SSE41 BLAKE3_NO_AVX2 BLAKE3_NO_AVX512)
+endif()
+if(_kova_blake3_defs)
+    set_source_files_properties(${_kova_blake3_core_sources}
+        PROPERTIES COMPILE_DEFINITIONS "${_kova_blake3_defs}")
+endif()
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(kova_rt_sys_objects PRIVATE runtime/native/rt_bench_native.c runtime/native/rt_bench_profile.c)
 endif()
@@ -421,6 +519,10 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
         VERBATIM)
     target_sources(kova_rt PRIVATE "${_keel_rt_arch_object}")
     target_sources(kova_rt_sys PRIVATE "${_keel_rt_arch_object}")
+endif()
+if(_kova_blake3_asm_objects)
+    target_sources(kova_rt PRIVATE ${_kova_blake3_asm_objects})
+    target_sources(kova_rt_sys PRIVATE ${_kova_blake3_asm_objects})
 endif()
 if(_keel_static_crypto AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The native driver links libkova_rt followed by libkova_crypto_rt.
