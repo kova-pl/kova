@@ -1,0 +1,106 @@
+package tests.std_units.task
+
+import std.sync.{Channel}
+import std.task.{LimitMgr, SpawnErr, TaskMgr}
+import std.time.{Deadline}
+
+@test
+fn test_limit_mgr_destroy_and_scope_drop() -> void {
+    // Immediate destroy on isolated TaskMgr
+    let iso1 = TaskMgr.isolated(1, 4)
+    let lim_iso1 = LimitMgr.new(iso1, 2)
+    lim_iso1.destroy()
+
+    // Scope-exit auto-drop on isolated TaskMgr
+    {
+        let iso2 = TaskMgr.isolated(1, 4)
+        let _lim_iso2 = LimitMgr.new(iso2, 2)
+    }
+
+    // Immediate destroy on local TaskMgr
+    let loc1 = TaskMgr.local(4)
+    let lim_loc1 = LimitMgr.new(loc1, 2)
+    lim_loc1.destroy()
+
+    // Scope-exit auto-drop on local TaskMgr
+    {
+        let loc2 = TaskMgr.local(4)
+        let _lim_loc2 = LimitMgr.new(loc2, 2)
+    }
+}
+
+@test
+fn test_limit_mgr_inner_with_inflight_local_and_isolated() -> void {
+    // TaskMgr.local with in-flight task: inner() must not busy-wait deadlock,
+    // and deferred free_on_zero must release state once the task finishes.
+    let local_out = Channel[i64].create(4)
+    defer local_out.destroy()
+    let local_mgr = TaskMgr.local(4)
+    let lim_local = LimitMgr.new(local_mgr, 2)
+    lim_local.spawn(move || {
+        local_out.send(77) catch { assert_msg(false, "send local inflight") }
+    }) catch {
+        assert_msg(false, "spawn on local LimitMgr")
+    }
+    let unwrapped_local = lim_local.inner()
+    assert_msg(unwrapped_local.join(Deadline.none()), "unwrapped local manager drains")
+    assert_eq(local_out.try_recv() ?? 0, 77)
+    unwrapped_local.destroy()
+
+    // TaskMgr.isolated with in-flight task
+    let gate = Channel[i64].create(4)
+    defer gate.destroy()
+    let iso_out = Channel[i64].create(4)
+    defer iso_out.destroy()
+    let iso_mgr = TaskMgr.isolated(1, 4)
+    let lim_iso = LimitMgr.new(iso_mgr, 2)
+    lim_iso.spawn(move || {
+        let v = gate.recv() catch { 0 }
+        iso_out.send(v + 1) catch { assert_msg(false, "send isolated inflight") }
+    }) catch {
+        assert_msg(false, "spawn on isolated LimitMgr")
+    }
+    let unwrapped_iso = lim_iso.inner()
+    gate.send(41) catch { assert_msg(false, "release isolated gate") }
+    assert_msg(unwrapped_iso.join(Deadline.none()), "unwrapped isolated manager drains")
+    assert_eq(iso_out.try_recv() ?? 0, 42)
+    unwrapped_iso.destroy()
+}
+
+@test
+fn test_limit_mgr_spawn_shutting_down_maps_error_and_destroys() -> void {
+    let inner = TaskMgr.isolated(1, 1)
+    inner.close()
+    let lim = LimitMgr.new(inner, 4)
+    let res = lim.spawn(move || {})
+    let is_shutting_down = match res {
+        Err(SpawnErr.ShuttingDown) => true,
+        _ => false,
+    }
+    assert_msg(is_shutting_down, "closed inner TaskMgr must report SpawnErr.ShuttingDown")
+    assert_eq(lim.active_count(), 0)
+    lim.destroy()
+}
+
+@test
+fn test_limit_mgr_spawn_overloaded_releases_lease_and_destroys() -> void {
+    let done = Channel[i64].create(4)
+    defer done.destroy()
+    let inner = TaskMgr.local(1)
+    // Fill the single slot on the underlying local manager directly.
+    inner.spawn(move || {
+        done.send(1) catch {}
+    }) catch {
+        assert_msg(false, "fill inner local slot")
+    }
+    let lim = LimitMgr.new(inner, 4)
+    let res = lim.spawn(move || {})
+    let is_overloaded = match res {
+        Err(SpawnErr.Overloaded) => true,
+        _ => false,
+    }
+    assert_msg(is_overloaded, "full inner TaskMgr must report SpawnErr.Overloaded")
+    assert_eq(lim.active_count(), 0)
+    lim.destroy()
+    assert_eq(done.try_recv() ?? 0, 1)
+}

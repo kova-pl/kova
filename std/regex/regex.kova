@@ -40,20 +40,10 @@ fn slice_text_bytes(base: i64, size: i64, start: i64, end: i64) -> String {
     return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
 }
 
-fn reset_state_seen(mut set: RxStateSet) -> void {
-    let mut index = 0
-    while index < set.size {
-        set.seen[index] = 0
-        index += 1
-    }
-}
-
 struct RxStepResult {
     best_start: i64,
     best_end: i64,
     start_more: bool,
-    current_max: i64,
-    next_max: i64,
     done: bool,
 }
 
@@ -61,8 +51,6 @@ struct RxSpanSearch {
     found: bool,
     start: i64,
     end: i64,
-    first_max: i64,
-    second_max: i64,
 }
 
 pub struct Match {
@@ -132,20 +120,13 @@ impl Regex {
         best_start_in: i64,
         best_end_in: i64,
         start_more_in: bool,
-        current_max_in: i64,
-        next_max_in: i64,
     ) -> RxStepResult {
         let mut best_start = best_start_in
         let mut best_end = best_end_in
         let mut start_more = start_more_in
-        let mut current_max = current_max_in
-        let mut next_max = next_max_in
         let program = self.program.as_slice()
         if start_more {
             current.add(program, self.start, pos, pos, size)
-            if pos + 1 > current_max {
-                current_max = pos + 1
-            }
         }
         next_states.clear()
         let mut index = 0
@@ -167,9 +148,6 @@ impl Regex {
                 let target = self.program[state * 3 + 2]
                 let next_pos = pos + scalar.width
                 next_states.add(program, target, origin, next_pos, size)
-                if next_pos + 1 > next_max {
-                    next_max = next_pos + 1
-                }
             }
             index += 1
         }
@@ -178,8 +156,6 @@ impl Regex {
             best_start: best_start,
             best_end: best_end,
             start_more: start_more,
-            current_max: current_max,
-            next_max: next_max,
             done: done,
         }
     }
@@ -195,8 +171,6 @@ impl Regex {
         from: i64,
         mut first: RxStateSet,
         mut second: RxStateSet,
-        first_max_in: i64,
-        second_max_in: i64,
     ) -> RxSpanSearch {
         let mut start_at = if from < 0 { 0 } else if from > size { size } else { from }
         // A byte offset inside a multibyte scalar is advanced to the next
@@ -208,22 +182,9 @@ impl Regex {
             }
             start_at += 1
         }
-        reset_state_seen(mut first)
-        reset_state_seen(mut second)
         first.clear()
         second.clear()
-        let mut first_max = 0
-        let mut second_max = 0
-        let first_needed = start_at + 1
-        let second_needed = start_at + 2
         let mut use_first = true
-        if first_max < first_needed && second_max < second_needed {
-            use_first = true
-        } else if second_max < first_needed && first_max < second_needed {
-            use_first = false
-        } else {
-            use_first = true
-        }
         let mut best_start = -1
         let mut best_end = -1
         let mut start_more = true
@@ -234,25 +195,16 @@ impl Regex {
                 self.step_states(
                     mut first, mut second, pos, size, scalar,
                     best_start, best_end, start_more,
-                    first_max, second_max,
                 )
             } else {
                 self.step_states(
                     mut second, mut first, pos, size, scalar,
                     best_start, best_end, start_more,
-                    second_max, first_max,
                 )
             }
             best_start = step.best_start
             best_end = step.best_end
             start_more = step.start_more
-            if use_first {
-                first_max = step.current_max
-                second_max = step.next_max
-            } else {
-                second_max = step.current_max
-                first_max = step.next_max
-            }
             if step.done || pos == size {
                 break
             }
@@ -263,8 +215,6 @@ impl Regex {
             found: best_start >= 0,
             start: best_start,
             end: best_end,
-            first_max: first_max,
-            second_max: second_max,
         }
     }
 
@@ -276,7 +226,7 @@ impl Regex {
         let mut second = RxStateSet.create(self.size)
         defer first.drop()
         defer second.drop()
-        let search = self.find_span_with_sets(base, size, from, mut first, mut second, 0, 0)
+        let search = self.find_span_with_sets(base, size, from, mut first, mut second)
         if !search.found {
             return None
         }
@@ -291,7 +241,7 @@ impl Regex {
         let mut second = RxStateSet.create(self.size)
         defer first.drop()
         defer second.drop()
-        let search = self.find_span_with_sets(base, size, from, mut first, mut second, 0, 0)
+        let search = self.find_span_with_sets(base, size, from, mut first, mut second)
         if !search.found {
             return None
         }
@@ -311,15 +261,11 @@ impl Regex {
         let mut second = RxStateSet.create(self.size)
         defer first.drop()
         defer second.drop()
-        let mut first_max = 0
-        let mut second_max = 0
         let mut pos = 0
         while pos <= size {
             let search = self.find_span_with_sets(
-                base, size, pos, mut first, mut second, first_max, second_max,
+                base, size, pos, mut first, mut second,
             )
-            first_max = search.first_max
-            second_max = search.second_max
             if !search.found {
                 break
             }

@@ -1,0 +1,76 @@
+package tests.std_units.text
+
+import std.text.{byte_slice}
+import std.unicode.text.{
+    NfcLimits, UnicodeTextError, default_nfc_limits, encode_scalar_utf8, nfc, nfd,
+}
+
+@test
+fn test_unicode_ascii_fast_path_identity_and_limits() -> void {
+    let limits = default_nfc_limits()
+    let ascii = "Hello, Kova 0123456789! ASCII fast path."
+    let c = nfc(ascii, limits) catch {
+        assert_msg(false, "nfc pure ASCII should succeed")
+        return
+    }
+    let d = nfd(ascii, limits) catch {
+        assert_msg(false, "nfd pure ASCII should succeed")
+        return
+    }
+    assert_eq(c, ascii)
+    assert_eq(d, ascii)
+
+    // Pure ASCII exceeding max_output_scalars returns LimitExceeded.
+    let tight = NfcLimits {
+        max_input_bytes: 64,
+        max_output_scalars: 4,
+        max_combining_run: 30,
+    }
+    let is_limit_nfc = match nfc("abcdef", tight) {
+        Err(UnicodeTextError.LimitExceeded) => true,
+        _ => false,
+    }
+    assert_msg(is_limit_nfc, "pure ASCII > max_output_scalars must return LimitExceeded for nfc")
+    let is_limit_nfd = match nfd("abcdef", tight) {
+        Err(UnicodeTextError.LimitExceeded) => true,
+        _ => false,
+    }
+    assert_msg(is_limit_nfd, "pure ASCII > max_output_scalars must return LimitExceeded for nfd")
+}
+
+@test
+fn test_unicode_ascii_prefix_invalid_utf8_precedes_limit_exceeded() -> void {
+    // Construct an invalid UTF-8 byte (0xC3 alone, truncated 2-byte sequence)
+    // by slicing the first byte of "é" (0xC3 0xA9).
+    let invalid_byte = byte_slice("é", 0, 1)
+    let input = "ab" + invalid_byte + "cdefghij"
+    // Total length is 11 > max_output_scalars (5), but the invalid UTF-8 byte
+    // appears at index 2 (< 5), so InvalidUtf8 must take precedence.
+    let tight = NfcLimits {
+        max_input_bytes: 64,
+        max_output_scalars: 5,
+        max_combining_run: 30,
+    }
+    let is_invalid_nfc = match nfc(input, tight) {
+        Err(UnicodeTextError.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(is_invalid_nfc, "ASCII prefix + invalid UTF-8 must still return InvalidUtf8 in nfc")
+    let is_invalid_nfd = match nfd(input, tight) {
+        Err(UnicodeTextError.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert_msg(is_invalid_nfd, "ASCII prefix + invalid UTF-8 must still return InvalidUtf8 in nfd")
+}
+
+@test
+fn test_unicode_ascii_starter_composes_with_combining_mark() -> void {
+    let limits = default_nfc_limits()
+    let Some(acute) = encode_scalar_utf8(0x0301) else { assert_msg(false, "encode U+0301"); return }
+    let decomposed = "e" + acute
+    let composed = nfc(decomposed, limits) catch {
+        assert_msg(false, "nfc e + combining acute should succeed")
+        return
+    }
+    assert_eq(composed, "é")
+}
