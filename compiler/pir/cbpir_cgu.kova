@@ -1206,10 +1206,18 @@ pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
     })
 }
 
-// Match the internal-linkage branch in PirLowerer::predeclare_functions.
+const CBPIR_CGU_FN_SHARED_MONO: u32 = 0x00400000
+
+// Match functions eligible for per-CGU replication: imported @inline(always)
+// bodies (internal linkage) and same-module @inline(always) bodies (weak_odr
+// linkage), excluding extern, imported-decl, shared-mono, and suspending fns.
 pub fn cbpir_is_local_inline(flags: u32) -> bool {
-    return (flags & CBPIR_FN_ALWAYSINLINE) != 0 &&
-           (flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN)) == 0
+    if (flags & CBPIR_FN_ALWAYSINLINE) == 0 { return false }
+    if (flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_CGU_FN_SHARED_MONO | CBPIR_FN_MAY_SUSPEND)) != 0 {
+        return false
+    }
+    return (flags & CBPIR_FN_WEAK_ODR) != 0 ||
+           (flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI)) == 0
 }
 
 fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
@@ -1249,7 +1257,8 @@ fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: Cbp
                 let pod = cbpir_read_pod(blob, fd.pod_index)?
                 let name = cbpir_read_sym_str(blob, fd.name_sym)?
                 if name != "" { let _ = defined_names.insert(name, true) }
-                if cbpir_is_local_inline(fd.flags) && fid != hdr.entry_fn_id && name != "main" {
+                if cbpir_is_local_inline(fd.flags) && fid != hdr.entry_fn_id && name != "main" &&
+                   name != "keel_vthread_entry" && fd.export_sym == CBPIR_NONE {
                     local_inline.push(fid)
                     inline_weight += builtin.to[i64](pod.insts_len) + 1
                     i += 1
@@ -1434,7 +1443,7 @@ pub fn cbpir_cluster_hot(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
             let fd = cbpir_read_func(blob, fid)?
             let link = if fd.link_sym == CBPIR_NONE { "" } else { cbpir_read_sym_str(blob, fd.link_sym)? }
             let name = if link == "" { cbpir_read_sym_str(blob, fd.name_sym)? } else { link }
-            if hot.contains(name) {
+            if hot.contains(name) && !cbpir_is_local_inline(fd.flags) {
                 let pod = cbpir_read_pod(blob, fd.pod_index)?
                 let weight = builtin.to[i64](pod.insts_len) + 1
                 first.inst_weight += weight
