@@ -23,6 +23,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER,
     HIR_STMT_DROP, HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR,
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
+    hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
@@ -662,6 +663,15 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         let fstart = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data1) } else { hir_i64(e.data0) }
         let flen = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data2) } else { hir_i64(e.data1) }
         let agg_trow = ctx.hir.pool.type_row(e.type_id)
+        let agg_targs = DomainVec[u32].with_capacity(if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(agg_trow.extra_len) } else { 0 })
+        defer agg_targs.drop()
+        if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.extra_len > 0 {
+            let mut tai: i64 = 0
+            while tai < hir_i64(agg_trow.extra_len) {
+                agg_targs.push(ctx.hir.pool.extra_at(agg_trow.extra_start + h2c_u32(tai)))
+                tai += 1
+            }
+        }
         let vals = DomainVec[u32].with_capacity(flen + 1)
         defer vals.drop()
         let mut unreach_hit = CBPIR_NONE
@@ -675,7 +685,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
                     let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
                     if fi < hir_i64(td.field_len) {
-                        f_hir_ty = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).type_id
+                        let raw_f_ty = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).type_id
+                        f_hir_ty = if agg_targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_f_ty, agg_targs) } else { raw_f_ty }
                     }
                 } else if e.kind == HIR_EXPR_TUPLE_LIT && agg_trow.kind == HIR_TY_TUPLE && fi < hir_i64(agg_trow.extra_len) {
                     f_hir_ty = ctx.hir.pool.extra_at(agg_trow.extra_start + h2c_u32(fi))
@@ -800,19 +811,63 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 }
             }
             // Lower nested expressions before appending the contiguous tagged operands.
+            let enum_trow = ctx.hir.pool.type_row(e.type_id)
+            let enum_targs = DomainVec[u32].with_capacity(hir_i64(enum_trow.extra_len))
+            defer enum_targs.drop()
+            if enum_trow.extra_len > 0 {
+                let mut tai: i64 = 0
+                while tai < hir_i64(enum_trow.extra_len) {
+                    enum_targs.push(ctx.hir.pool.extra_at(enum_trow.extra_start + h2c_u32(tai)))
+                    tai += 1
+                }
+            }
+            let mut hir_vidx: i64 = -1
+            if enum_trow.def_id != HIR_NONE && hir_i64(enum_trow.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(enum_trow.def_id))
+                let mut hvi: i64 = 0
+                while hvi < hir_i64(td.variant_len) {
+                    let vidx = hir_i64(td.variant_start) + hvi
+                    if vidx >= ctx.hir.variants.len() { break }
+                    let hv = ctx.hir.variants.index_get(vidx)
+                    if ctx.hir.pool.sym_text(hv.name_sym) == vname {
+                        hir_vidx = vidx
+                        break
+                    }
+                    hvi += 1
+                }
+            }
             let payloads = DomainVec[u32].with_capacity(hir_i64(e.data2))
             defer payloads.drop()
             let mut unreach_hit = CBPIR_NONE
             for pi in 0..hir_i64(e.data2) {
                 let arg = if e.data2 == 1 { e.data1 } else { ctx.hir.extra_u32.index_get(hir_i64(e.data1) + pi) }
                 if arg == HIR_NONE { continue }
-                let rp = h2c_lower_expr(mut ctx, pb, arg)?
+                let mut pay_hir_ty: TypeId = HIR_NONE
+                if hir_vidx >= 0 {
+                    let hv = ctx.hir.variants.index_get(hir_vidx)
+                    if pi < hir_i64(hv.payload_len) {
+                        let pidx = hir_i64(hv.payload_start) + pi
+                        if pidx < ctx.hir.extra_u32.len() {
+                            let raw_pty = ctx.hir.extra_u32.index_get(pidx)
+                            pay_hir_ty = if enum_targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_pty, enum_targs) } else { raw_pty }
+                        }
+                    }
+                }
+                let rp = h2c_lower_expr_with_expected(mut ctx, pb, arg, pay_hir_ty)?
+                let mut pval = rp.0
                 pb = rp.1
-                if h2c_is_unreachable_inst(ctx, pb, rp.0) {
-                    unreach_hit = rp.0
+                if h2c_is_unreachable_inst(ctx, pb, pval) {
+                    unreach_hit = pval
                     break
                 }
-                payloads.push(rp.0)
+                if pay_hir_ty != HIR_NONE {
+                    let dst_cb_ty = h2c_map_ty(ctx, pay_hir_ty)
+                    let src_cb_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(arg)).type_id)
+                    let dr = h2c_maybe_coerce_dyn(mut ctx, pb, pval, src_cb_ty, dst_cb_ty, e.span)?
+                    pval = dr.0
+                    pb = dr.1
+                }
+                payloads.push(pval)
             }
             if unreach_hit != CBPIR_NONE {
                 let ru = h2c_seq_before_unreachable(mut ctx, pb, payloads, unreach_hit, cb_ty, e.span)?

@@ -134,6 +134,7 @@ struct QbuildBackendConfig {
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     wasm_layered: bool, wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
+    is_test: bool,
     env: BackendEnvOptions,
 }
 
@@ -269,9 +270,10 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
                               shard_fn_digest: u64, is_pruned: bool) -> String {
     let split_dwarf = qbuild_want_split_dwarf(cfg)
     return blake3_hex(
-        "kova-m31-obj-v9\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
+        "kova-m31-obj-v10\n" + cfg.codegen_mode + "\n" + pkg_name + "\n" + digest +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
+        "\ntest=" + (if cfg.is_test { "1" } else { "0" }) +
         (if is_entry && cfg.obs_mode == "train" { "\nkpgo=" + cfg.pgo_build_id } else { "" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
         "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
@@ -3287,6 +3289,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
         "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
+    let is_test_cmd = plan.command == "test"
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
         pgo_use: pgo_use,
@@ -3294,6 +3297,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+        is_test: is_test_cmd,
         env: backend_env,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
@@ -3342,6 +3346,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let db = QueryDb.new(); defer db.destroy()
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
+
+    if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name) } }
+    defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
 
     // Semantic JSON needs the typed HIR even when the package cache has a
     // verified export/CBPIR pair. Invalidate the entry export marker so the
@@ -3400,10 +3407,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let _ = unsafe { keel_remove_dir(fallback_obj_dir) }
         }
     }
-
-    let is_test_cmd = plan.command == "test"
-    if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name) } }
-    defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
 
     let emit_llvm = driver_has_option(plan, "--emit-llvm")
     let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata

@@ -3,6 +3,7 @@
 package std.json
 
 import std.internal.rt
+import std.mem.{ArenaMgr}
 import builder
 import document
 import cursor
@@ -278,6 +279,11 @@ fn json_lookup_pointer(source: String, root: JsonData, path: String) -> Result[O
     return Ok(None)
 }
 
+struct JsonFound {
+    span: JsonSpan,
+    kind: JsonKind,
+}
+
 fn json_get_data(text: String, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
     let root = json_document(text) catch error {
         return Err(json_decode_from_path(error))
@@ -292,50 +298,63 @@ fn json_get_data(text: String, path: String) -> Result[Option[JsonData], JsonDec
     return json_lookup_dot(text, root, path)
 }
 
-pub fn json_get_raw(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
+fn json_get_found_in_current(text: String, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
     let found = json_get_data(text, path)?
+    let Some(data) = found else { return Ok(None) }
+    return Ok(Some(JsonFound { span: data.span, kind: data.kind }))
+}
+
+fn json_get_found(text: String, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
+    let scratch = ArenaMgr.unbounded()
+    defer scratch.destroy()
+    return with (mem: scratch) { json_get_found_in_current(text, path) }
+}
+
+pub fn json_get_raw(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
+    let found = json_get_found(text, path)?
     let Some(data) = found else { return Ok(None) }
     return Ok(Some(json_span_text(text, data.span)))
 }
 
-fn json_get_node(text: String, path: String) -> Result[Option[JsonNode], JsonDecodeErr] {
-    let found = json_get_data(text, path)?
-    let Some(data) = found else { return Ok(None) }
-    return Ok(Some(JsonNode { source: text, data: data, path: path }))
-}
-
 pub fn json_get_string(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
-    let found = json_get_node(text, path)?
-    let Some(node) = found else { return Ok(None) }
-    if node.is_null() {
+    let found = json_get_found(text, path)?
+    let Some(data) = found else { return Ok(None) }
+    if data.kind == JsonKind.Null {
         return Ok(None)
     }
-    let value = node.as_string() catch {
+    if data.kind != JsonKind.String {
         return Err(JsonDecodeErr.TypeMismatch)
     }
-    return Ok(Some(value))
+    let decoded = json_decode_string(JsonInput.open(text), text, data.span.start)
+    if decoded.end != data.span.end {
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+    return Ok(Some(decoded.value))
 }
 
 pub fn json_get_i64(text: String, path: String) -> Result[Option[i64], JsonDecodeErr] {
-    let found = json_get_node(text, path)?
-    let Some(node) = found else { return Ok(None) }
-    if node.is_null() {
+    let found = json_get_found(text, path)?
+    let Some(data) = found else { return Ok(None) }
+    if data.kind == JsonKind.Null {
         return Ok(None)
     }
-    let value = node.as_i64() catch {
+    if data.kind != JsonKind.Integer {
+        return Err(JsonDecodeErr.TypeMismatch)
+    }
+    let value = json_integer(JsonInput.open(text), data.span.start, data.span.end) catch {
         return Err(JsonDecodeErr.TypeMismatch)
     }
     return Ok(Some(value))
 }
 
 pub fn json_get_bool(text: String, path: String) -> Result[Option[bool], JsonDecodeErr] {
-    let found = json_get_node(text, path)?
-    let Some(node) = found else { return Ok(None) }
-    if node.is_null() {
+    let found = json_get_found(text, path)?
+    let Some(data) = found else { return Ok(None) }
+    if data.kind == JsonKind.Null {
         return Ok(None)
     }
-    let value = node.as_bool() catch {
+    if data.kind != JsonKind.Bool {
         return Err(JsonDecodeErr.TypeMismatch)
     }
-    return Ok(Some(value))
+    return Ok(Some(json_byte(text, data.span.start) == 116))
 }

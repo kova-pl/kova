@@ -9,8 +9,7 @@ import stage1.kova_hir_model.{
     HIR_INVOKE_ONCE, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE,
-    HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_FNPTR, hir_fmt_u32, hir_i64,
+    HIR_NONE, hir_fmt_u32, hir_i64,
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
@@ -35,7 +34,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_lower_block}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_lower_block, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool}
 import stage1.pir.pir_range_bce.{pir_range_bce_pool}
 import stage1.pir.multiversion.{pir_multiversion_pool}
@@ -129,7 +128,12 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
             // helpers) to replicate cleanly across CGUs with weak_odr linkage.
             flags = flags | CBPIR_FN_WEAK_ODR
         }
-        if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
+        let is_generic_tmpl = f.is_generic && f.type_param_len > 0
+        let is_tmpl_lifted = i < ctx.lifted_in_template.len() && ctx.lifted_in_template.index_get(i)
+        let is_tmpl_decl = is_generic_tmpl || is_tmpl_lifted
+        if is_tmpl_decl {
+            flags = flags & ~(CBPIR_FN_MAY_SUSPEND | CBPIR_FN_HAS_DEFER)
+        } else if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
             flags = flags | CBPIR_FN_MAY_SUSPEND
             if !f.is_imported {
                 ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
@@ -149,10 +153,10 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         }
         if f.body_id != HIR_NONE && hir_i64(f.body_id) < ctx.hir.bodies.len() {
             let b = ctx.hir.bodies.index_get(hir_i64(f.body_id))
-            if b.has_defer || b.has_errdefer || b.drop_len > 0 {
+            if !is_tmpl_decl && (b.has_defer || b.has_errdefer || b.drop_len > 0) {
                 flags = flags | CBPIR_FN_HAS_DEFER
             }
-            if b.may_suspend {
+            if !f.is_imported && !is_tmpl_decl && b.may_suspend {
                 flags = flags | CBPIR_FN_MAY_SUSPEND
                 ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
             }
@@ -651,6 +655,10 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
     // 2. Emit pods for all synthesized lifted closure functions (`$closure_fn_N`)!
     let mut ci: i64 = 0
     while ci < ctx.hir.closures.len() {
+        if ci < ctx.closure_in_template.len() && ctx.closure_in_template.index_get(ci) {
+            ci += 1
+            continue
+        }
         let cl = ctx.hir.closures.index_get(ci)
         if cl.owner_fn_id != HIR_NONE && hir_i64(cl.owner_fn_id) < ctx.hir.funcs.len() {
             let ofn = ctx.hir.funcs.index_get(hir_i64(cl.owner_fn_id))
@@ -743,29 +751,36 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
 // ── Public Entry Points ───────────────────────────────────────────────────────
 
 fn h2c_compute_uses_suspend_closures(ctx: H2cCtx) -> bool {
-    if (ctx.mod_flags & CBPIR_MOD_HAS_CORO) == 0 {
-        return false
-    }
-    let mut ci: i64 = 0
-    while ci < ctx.hir.closures.len() {
-        if ctx.hir.closures.index_get(ci).may_suspend {
-            return true
-        }
-        ci += 1
-    }
-    let mut ei: i64 = 0
-    while ei < ctx.hir.exprs.len() {
-        let ex = ctx.hir.exprs.index_get(ei)
-        if ex.kind == HIR_EXPR_INDIRECT_CALL && (ex.flags & HIR_EFLAG_DYN_SYNC) == 0 {
-            return true
-        }
-        if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < ctx.fn_map.len() {
-            let cb_fid = ctx.fn_map.index_get(hir_i64(ex.data0))
-            if (ctx.pool.funcs.index_get(h2c_i64(cb_fid)).flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+    if (ctx.mod_flags & CBPIR_MOD_HAS_CORO) != 0 {
+        let mut ci: i64 = 0
+        while ci < ctx.hir.closures.len() {
+            if ci < ctx.closure_in_template.len() && ctx.closure_in_template.index_get(ci) {
+                ci += 1
+                continue
+            }
+            if ctx.hir.closures.index_get(ci).may_suspend {
                 return true
             }
+            ci += 1
         }
-        ei += 1
+        let mut ei: i64 = 0
+        while ei < ctx.hir.exprs.len() {
+            if ei < ctx.expr_in_template.len() && ctx.expr_in_template.index_get(ei) {
+                ei += 1
+                continue
+            }
+            let ex = ctx.hir.exprs.index_get(ei)
+            if ex.kind == HIR_EXPR_INDIRECT_CALL && (ex.flags & HIR_EFLAG_DYN_SYNC) == 0 {
+                return true
+            }
+            if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < ctx.fn_map.len() {
+                let cb_fid = ctx.fn_map.index_get(hir_i64(ex.data0))
+                if (ctx.pool.funcs.index_get(h2c_i64(cb_fid)).flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                    return true
+                }
+            }
+            ei += 1
+        }
     }
     let is_rt_mod = starts_with(ctx.hir.module.pkg_name, "rt.") || starts_with(ctx.hir.module.pkg_name, "runtime.") ||
         starts_with(ctx.hir.module.pkg_name, "stage1.")
@@ -788,6 +803,19 @@ fn h2c_compute_uses_suspend_closures(ctx: H2cCtx) -> bool {
         }
         cei += 1
     }
+    let mut fri: i64 = 0
+    while fri < ctx.hir.exprs.len() {
+        if fri < ctx.expr_in_template.len() && ctx.expr_in_template.index_get(fri) {
+            fri += 1
+            continue
+        }
+        let ex = ctx.hir.exprs.index_get(fri)
+        if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < nf {
+            let mut icm = imp_called
+            icm.index_set(hir_i64(ex.data0), true)
+        }
+        fri += 1
+    }
     let mut fi: i64 = 0
     while fi < nf {
         let f = ctx.hir.funcs.index_get(fi)
@@ -795,20 +823,25 @@ fn h2c_compute_uses_suspend_closures(ctx: H2cCtx) -> bool {
             has_main = true
         }
         let check_pub = f.is_pub && !f.is_imported && !f.is_extern && !(f.is_generic && f.type_param_len > 0)
-        let check_imp = f.is_imported && !f.is_extern && imp_called.index_get(fi) && (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
-        if check_pub || check_imp {
+        let is_called_imp = f.is_imported && !f.is_extern && imp_called.index_get(fi)
+        let check_imp_params = is_called_imp &&
+            ((f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0)
+        if check_pub || check_imp_params {
             let mut pi: i64 = 0
             while pi < hir_i64(f.param_len) {
                 let pm = ctx.hir.params.index_get(hir_i64(f.param_start) + pi)
-                let pr = ctx.hir.pool.type_row(pm.type_id)
-                if pr.kind == HIR_TY_DYN ||
-                   ((pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE) &&
-                    (pr.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0) {
-                    if check_imp { return true }
+                if h2c_type_contains_any_suspend_cb(ctx, pm.type_id, 0) {
+                    if check_imp_params { return true }
                     has_pub_cb = true
                     break
                 }
                 pi += 1
+            }
+        }
+        if (check_pub || is_called_imp) && f.ret_type != HIR_NONE {
+            if h2c_type_contains_any_suspend_cb(ctx, f.ret_type, 0) {
+                if is_called_imp { return true }
+                has_pub_cb = true
             }
         }
         fi += 1
@@ -834,6 +867,9 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         vtable_by_key: DomainMap[String, u32].with_capacity(hir.impls.len() + 4),
         global_map: DomainVec[u32].with_capacity(hir.globals.len() + 4),
         closure_body_exprs: DomainMap[i64, u32].with_capacity(hir.closures.len() + 4),
+        expr_in_template: DomainVec[bool].with_capacity(hir.exprs.len() + 1),
+        closure_in_template: DomainVec[bool].with_capacity(hir.closures.len() + 1),
+        lifted_in_template: DomainVec[bool].with_capacity(hir.funcs.len() + 1),
         sl_thunk_cache: DomainMap[i64, u32].with_capacity(8),
         sl_vinit_cache: DomainMap[i64, u32].with_capacity(8),
         ptr_mut_void_tid: CBPIR_NONE,
@@ -855,11 +891,15 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         ctx.vtable_by_key.drop()
         ctx.global_map.drop()
         ctx.closure_body_exprs.drop()
+        ctx.expr_in_template.drop()
+        ctx.closure_in_template.drop()
+        ctx.lifted_in_template.drop()
         ctx.sl_thunk_cache.drop()
         ctx.sl_vinit_cache.drop()
     }
 
     let pkg_name_sym = ctx.pool.intern_sym_opt(hir.module.pkg_name)?
+    h2c_precompute_template_masks(ctx)
     h2c_emit_types_and_traits(mut ctx)?
     let entry_fn_id = h2c_emit_func_decls(mut ctx)?
     ctx.uses_suspend_closures = h2c_compute_uses_suspend_closures(ctx)

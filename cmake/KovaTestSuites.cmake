@@ -1076,6 +1076,13 @@ set_tests_properties(kova_m22_zero_kir_build PROPERTIES
     ENVIRONMENT "KOVA_BIN=${CMAKE_CURRENT_BINARY_DIR}/kova"
     TIMEOUT 180)
 
+add_test(NAME kova_ui_nightly_regressions
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_ui_nightly_regressions.py)
+set_tests_properties(kova_ui_nightly_regressions PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 180)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1104,6 +1111,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
         kova_m22_zero_kir_build
+        kova_ui_nightly_regressions
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_web_sqlite_service_e2e
