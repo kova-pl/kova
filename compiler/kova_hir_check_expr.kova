@@ -140,8 +140,9 @@ fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprI
     if raw == "None" && hir.pool.type_row(tid).kind == HIR_TY_OPT {
         return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, tid, span, hir.pool.intern_sym("None"), 0, 0, 0)
     }
-    if hir.pool.is_int(tid) && str_len(raw) > 1 && str_at(raw, 0) == 45 {
-        let magnitude = hir.alloc_expr(HIR_EXPR_INT, 0, tid, span, hir.pool.intern_sym(str_slice(raw, 1, str_len(raw))), 0, 0, 0)
+    if (hir.pool.is_int(tid) || hir.pool.is_float(tid)) && str_len(raw) > 1 && str_at(raw, 0) == 45 {
+        let mag_kind = if hir.pool.is_float(tid) { HIR_EXPR_FLOAT } else { HIR_EXPR_INT }
+        let magnitude = hir.alloc_expr(mag_kind, 0, tid, span, hir.pool.intern_sym(str_slice(raw, 1, str_len(raw))), 0, 0, 0)
         return hir.alloc_expr(HIR_EXPR_UNARY, 0, tid, span, hir_u32(TOK_MINUS), magnitude, 0, 0)
     }
     if tid == HIR_TID_BOOL {
@@ -154,6 +155,47 @@ fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprI
     }
     hir.diags.error("E0202", span, "unsupported reflection literal for " + hir_meta_name(hir, tid))
     return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+}
+
+fn hir_synthesize_default_field_expr(hir: TypedHir, ty: TypeId, raw: String, span: AstSpan, depth: i64) -> ExprId {
+    if ty == HIR_TID_STRING || ty == HIR_TID_BOOL || hir.pool.is_int(ty) || hir.pool.is_float(ty) ||
+       (raw == "None" && hir.pool.type_row(ty).kind == HIR_TY_OPT) {
+        return meta_literal(hir, ty, raw, span)
+    }
+    if raw == "{}" && depth < 16 {
+        let nested_def = hir_base_type_def_id(hir, ty)
+        if nested_def != HIR_NONE && hir_i64(nested_def) < hir.types.len() {
+            let ntd = hir.types.index_get(hir_i64(nested_def))
+            if ntd.kind == HIR_TY_STRUCT {
+                let ntargs = DomainVec[u32].with_capacity(4)
+                defer ntargs.destroy()
+                let nrow = hir.pool.type_row(ty)
+                if nrow.extra_len > 0 {
+                    for ti in 0..hir_i64(nrow.extra_len) {
+                        ntargs.push(hir.pool.extra_at(nrow.extra_start + hir_u32(ti)))
+                    }
+                }
+                let nlen = hir_i64(ntd.field_len)
+                let nvals = DomainVec[u32].with_capacity(nlen)
+                defer nvals.destroy()
+                for k in 0..nlen {
+                    let nf = hir.fields.index_get(hir_i64(ntd.field_start) + k)
+                    let mut nfe: ExprId = HIR_NONE
+                    if nf.has_default {
+                        let nkey = hir_attr_prefix(hir, ntd, hir.pool.sym_text(nf.name_sym))
+                        if let Some(nraw) = hir.attributes.get(nkey + "=default") {
+                            let nfty = hir_subst_type_list(hir, nf.type_id, ntargs)
+                            nfe = hir_synthesize_default_field_expr(hir, nfty, nraw, span, depth + 1)
+                        }
+                    }
+                    nvals.push(nfe)
+                }
+                let nfv_start = hir.push_extra_vec(nvals)
+                return hir.alloc_expr(HIR_EXPR_STRUCT_LIT, HIR_EFLAG_NONE, ty, span, nested_def, nfv_start, hir_u32(nvals.len()), 0)
+            }
+        }
+    }
+    return HIR_NONE
 }
 
 fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
@@ -969,7 +1011,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let eid = hir.alloc_expr(HIR_EXPR_LOCAL, eflags, loc.type_id, node.span, entry.local_id, 0, 0, 0)
             return (eid, st)
         }
-        if let Some(gid) = ctx.global_by_name.get(name) {
+        if let Some(gid) = ctx.lookup_global(arena.file_id, name) {
             let g = hir.globals.index_get(hir_i64(gid))
             if g.rodata_id == HIR_NONE && g.is_const && g.init_expr != HIR_NONE && hir_literal_record(hir, g.init_expr) { return (g.init_expr, st) }
             if g.rodata_id == HIR_NONE && g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls {
@@ -1392,9 +1434,14 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let f_len = hir_i64(node.data2)
         // Enum.Variant { ... } uses the same ordered payload as a tuple constructor.
         if target_node.kind == AST_EXPR_FIELD && arena.node(target_node.data0).kind == AST_EXPR_IDENT {
-            let owner = arena.str_at(arena.node(target_node.data0).data0)
+            let raw_owner = arena.str_at(arena.node(target_node.data0).data0)
+            let resolved_owner = ctx.resolve_import_alias(arena.file_id, raw_owner)
             let variant = arena.str_at(target_node.data1)
-            if let Some(did) = ctx.type_by_name.get(owner) {
+            let owner_did = match ctx.type_by_name.get(resolved_owner) {
+                Some(d) => Some(d),
+                None => ctx.type_by_name.get(raw_owner),
+            }
+            if let Some(did) = owner_did {
                 let td = hir.types.index_get(hir_i64(did))
                 if td.kind == HIR_TY_ENUM {
                     for vi in 0..hir_i64(td.variant_len) {
@@ -1533,10 +1580,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let key = hir_attr_prefix(hir, td, hir.pool.sym_text(f.name_sym))
                 if let Some(raw) = hir.attributes.get(key + "=default") {
                     let ty = hir_subst_type_list(hir, f.type_id, st_targs)
-                    if ty == HIR_TID_STRING || ty == HIR_TID_BOOL || hir.pool.is_int(ty) || hir.pool.is_float(ty) ||
-                       (raw == "None" && hir.pool.type_row(ty).kind == HIR_TY_OPT) {
+                    let synth = hir_synthesize_default_field_expr(hir, ty, raw, node.span, 0)
+                    if synth != HIR_NONE {
                         let mut values = field_vals
-                        values.index_set(j, meta_literal(hir, ty, raw, node.span))
+                        values.index_set(j, synth)
                     }
                 }
             }
