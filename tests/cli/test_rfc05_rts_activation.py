@@ -61,6 +61,21 @@ class Rfc05RtsActivationTests(unittest.TestCase):
             report = self.run_kova(root, "test", source, "--affected", "--dry-run", "--json")
             self.assertEqual(report["predicted_skip_count"], 1)
 
+    def test_warm_shadow_gate_recovers_only_entry_sidecar(self):
+        with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-deps-") as directory:
+            root = Path(directory)
+            source = ROOT / "tests/conformance/rts_tia_shadow_gate_test.kova"
+            cache = root / "cache"
+            self.run_kova(root, "test", source, "--json")
+            self.assertGreater(len(list(cache.rglob("*.bpir"))), 1)
+            self.assertFalse(list(cache.rglob("pkg-nodes/*.hex")))
+
+            verify = self.run_kova(root, "test", source, "--affected", "--verify-rts", "--json")
+            self.assertEqual(verify["total_tests"], 6)
+            self.assertEqual(verify["false_negatives"], 0)
+            self.assertTrue(verify["gate_passed"])
+            self.assertEqual(len(list(cache.rglob("pkg-nodes/*.hex"))), 1)
+
     def test_untouched_pure_test_hits_cas_and_skips(self):
         with tempfile.TemporaryDirectory(prefix="kova-rfc05-rts-pure-") as directory:
             root = Path(directory)
