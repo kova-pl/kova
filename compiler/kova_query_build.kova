@@ -45,9 +45,10 @@ import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
-import stage1.rts.sidecars.{RtsNodeDigest}
+import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
+import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
-import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id}
+import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
@@ -66,6 +67,7 @@ import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
 import std.collections.{Vec}
+import std.fmt.{fmt_u64}
 import std.crypto.{sha256_hex_bytes, blake3_hex, blake3_hex_bytes}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.mem.{ArenaMgr}
@@ -613,7 +615,8 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
         let _ = qbuild_batch_monos(cbpir_bytes, shards, owners)?
     }
 
-    let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
+    let handles = DomainVec[CguObjectHandle].new()
+    handles.reserve(shards.len())
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
@@ -737,7 +740,8 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     // Evacuate surviving CGU handles & error string to outer worker arena before destroying `lower_arena`
     if ok {
         out.cgu_handles.destroy()
-        let evac = DomainVec[CguObjectHandle].with_capacity(tmp_handles.len())
+        let evac = DomainVec[CguObjectHandle].new()
+        evac.reserve(tmp_handles.len())
         let mut ci: i64 = 0
         while ci < tmp_handles.len() {
             let h = tmp_handles.index_get(ci)
@@ -776,9 +780,11 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
 
 fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     let n = db.pkgs.len()
-    let in_deg = DomainVec[i64].with_capacity(n)
+    let in_deg = DomainVec[i64].new()
+    in_deg.reserve(n)
     defer in_deg.destroy()
-    let ready = DomainVec[u32].with_capacity(n)
+    let ready = DomainVec[u32].new()
+    ready.reserve(n)
     defer ready.destroy()
     let mut i: i64 = 0
     while i < n {
@@ -789,7 +795,8 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     }
     qscan_sort_u32_vec(ready)
     let mut idm = in_deg
-    let topo = DomainVec[u32].with_capacity(n)
+    let topo = DomainVec[u32].new()
+    topo.reserve(n)
     let mut head: i64 = 0
     while head < ready.len() {
         let pid = ready.index_get(head)
@@ -808,7 +815,8 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     }
     if topo.len() == n { return Ok(topo) }
     topo.destroy()
-    let active = DomainVec[bool].with_capacity(n)
+    let active = DomainVec[bool].new()
+    active.reserve(n)
     defer active.destroy()
     i = 0
     while i < n { active.push(in_deg.index_get(i) > 0); i += 1 }
@@ -842,7 +850,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
     }
 
-    let queue = DomainVec[String].with_capacity(16); defer queue.destroy()
+    let queue = DomainVec[String].new()
+    queue.reserve(16); defer queue.destroy()
     let visited = DomainMap[String, bool].with_capacity(16); defer visited.destroy()
     let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16); defer scanned_pkg_dirs.destroy()
     let import_file_map = DomainMap[String, String].with_capacity(16); defer import_file_map.destroy()
@@ -850,7 +859,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     let std_prune_enabled = !str_eq(roots.std_dir, "") && session.opts.std_prune
     let std_demand = StdDemandState.new(roots.std_dir, include_tests); defer std_demand.destroy()
     queue.push(entry_abs); let _ = visited.insert(entry_abs, true)
-    let discovered = DomainVec[QbuildDiscoveredPkg].with_capacity(8); defer qbuild_destroy_discovered(discovered)
+    let discovered = DomainVec[QbuildDiscoveredPkg].new()
+    discovered.reserve(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
 
     let mut entry_pkg_name = ""
@@ -868,7 +878,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         if !ends_with(cur_path, ".bmeta") && !str_eq(hdr.pkg_name, "") {
             let cur_dir_sib = scan_path_dirname(cur_path)
             if std_prune_enabled && starts_with(pname, "std.") {
-                let sibs = DomainVec[String].with_capacity(8)
+                let sibs = DomainVec[String].new()
+                sibs.reserve(8)
                 defer sibs.destroy()
                 if q_head == 1 {
                     std_demand.request_full(cur_dir_sib, pname, sibs)
@@ -885,7 +896,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 let dir_key = copy_string(cur_dir_sib + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
-                    let sibs = DomainVec[String].with_capacity(8)
+                    let sibs = DomainVec[String].new()
+                    sibs.reserve(8)
                     defer sibs.destroy()
                     scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
                     let mut si: i64 = 0
@@ -901,7 +913,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let d_idx = if let Some(ex) = disc_by_name.get(pname) { ex } else {
             let idx = discovered.len()
             discovered.push(QbuildDiscoveredPkg {
-                pkg_name: pname, file_ids: DomainVec[u32].with_capacity(4), imports: DomainVec[String].with_capacity(8),
+                pkg_name: pname, file_ids: DomainVec[u32].new(), imports: DomainVec[String].new(),
             })
             let _ = disc_by_name.insert(pname, idx)
             idx
@@ -916,7 +928,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             ii += 1
             if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
-            let mut resolved_files = DomainVec[String].with_capacity(4)
+            let mut resolved_files = DomainVec[String].new()
+            resolved_files.reserve(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
             let same_package = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
@@ -947,7 +960,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                             // Same-package sibling import inside `std.*`: handled soundly
                             // by intra-package demand closure (`on_file_active`).
                         } else {
-                            let demanded = DomainVec[String].with_capacity(4)
+                            let demanded = DomainVec[String].new()
+                            demanded.reserve(4)
                             defer demanded.destroy()
                             if spec.is_selective && spec.symbols.len() > 0 {
                                 std_demand.request_symbols(target_dir, target_pkg, spec.symbols, demanded)
@@ -992,7 +1006,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         hdr.destroy()
     }
 
-    let order = DomainVec[i64].with_capacity(discovered.len())
+    let order = DomainVec[i64].new()
+    order.reserve(discovered.len())
     defer order.destroy()
     let mut i: i64 = 0
     while i < discovered.len() { order.push(i); i += 1 }
@@ -1013,7 +1028,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
     let alias_to_pid = DomainMap[String, u32].with_capacity(discovered.len() + 8); defer alias_to_pid.destroy()
     let alias_ambig = DomainMap[String, bool].with_capacity(8); defer alias_ambig.destroy()
-    let user_pkg_ids = DomainVec[u32].with_capacity(discovered.len())
+    let user_pkg_ids = DomainVec[u32].new()
+    user_pkg_ids.reserve(discovered.len())
 
     i = 0
     while i < discovered.len() {
@@ -1028,7 +1044,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     while i < discovered.len() {
         let dp = discovered.index_get(order.index_get(i))
         let my_pid = db.pkg_by_name.get(dp.pkg_name) ?? { 0 }
-        let dep_pids = DomainVec[u32].with_capacity(dp.imports.len())
+        let dep_pids = DomainVec[u32].new()
+        dep_pids.reserve(dp.imports.len())
         let mut k: i64 = 0
         while k < dp.imports.len() {
             let imp = dp.imports.index_get(k); k += 1
@@ -1102,7 +1119,8 @@ fn qbuild_try_jit_run(objects: DomainVec[String], roots: LilRoots, entry_file: S
 
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let argv = DomainVec[String].with_capacity(program_args.len() + 1)
+    let argv = DomainVec[String].new()
+    argv.reserve(program_args.len() + 1)
     defer argv.destroy()
     argv.push(if !str_eq(entry_file, "") { entry_file } else { "program" })
     let mut i: i64 = 0
@@ -1172,7 +1190,8 @@ pub fn qbuild_link_identity_from_digests(content_digests: DomainVec[String], tar
 
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
                            direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> String {
-    let digests = DomainVec[String].with_capacity(objects.len())
+    let digests = DomainVec[String].new()
+    digests.reserve(objects.len())
     defer digests.drop()
     let mut i: i64 = 0
     while i < objects.len() {
@@ -1438,17 +1457,22 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
 
     let dir_seen = DomainMap[String, bool].with_capacity(32)
     defer dir_seen.destroy()
-    let dir_paths = DomainVec[String].with_capacity(32)
+    let dir_paths = DomainVec[String].new()
+    dir_paths.reserve(32)
     defer dir_paths.destroy()
     let file_seen = DomainMap[String, bool].with_capacity(db.files.len() + 4)
     defer file_seen.destroy()
-    let file_paths = DomainVec[String].with_capacity(db.files.len() + 4)
+    let file_paths = DomainVec[String].new()
+    file_paths.reserve(db.files.len() + 4)
     defer file_paths.destroy()
-    let file_sizes = DomainVec[i64].with_capacity(db.files.len() + 4)
+    let file_sizes = DomainVec[i64].new()
+    file_sizes.reserve(db.files.len() + 4)
     defer file_sizes.destroy()
-    let file_mtimes = DomainVec[i64].with_capacity(db.files.len() + 4)
+    let file_mtimes = DomainVec[i64].new()
+    file_mtimes.reserve(db.files.len() + 4)
     defer file_mtimes.destroy()
-    let file_hashes = DomainVec[u64].with_capacity(db.files.len() + 4)
+    let file_hashes = DomainVec[u64].new()
+    file_hashes.reserve(db.files.len() + 4)
     defer file_hashes.destroy()
 
     let mut i: i64 = 0
@@ -1497,9 +1521,11 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     if !qnoop_put_u64(bytes, builtin.bitcast[u64](total_hits)) { return }
 
     // Filter to existing dirs so stat checks are deterministic
-    let valid_dirs = DomainVec[String].with_capacity(dir_paths.len())
+    let valid_dirs = DomainVec[String].new()
+    valid_dirs.reserve(dir_paths.len())
     defer valid_dirs.destroy()
-    let valid_dmts = DomainVec[i64].with_capacity(dir_paths.len())
+    let valid_dmts = DomainVec[i64].new()
+    valid_dmts.reserve(dir_paths.len())
     defer valid_dmts.destroy()
     i = 0
     while i < dir_paths.len() {
@@ -1542,7 +1568,8 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
     let is_wasm = str_starts_with(target_triple, "wasm")
-    let args = DomainVec[String].with_capacity(objects.len() + 8)
+    let args = DomainVec[String].new()
+    args.reserve(objects.len() + 8)
     defer args.destroy()
     let win_wasm = is_wasm && host_os() == "windows"
     if is_wasm && !win_wasm { args.push("wasm-ld") }
@@ -2462,7 +2489,8 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
                                  qdb_cache_dir: String, is_test_cmd: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
                                  out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
-    let pkgs = DomainVec[QbuildPrunedPkg].with_capacity(graph.topo_order.len())
+    let pkgs = DomainVec[QbuildPrunedPkg].new()
+    pkgs.reserve(graph.topo_order.len())
     defer {
         let mut pi: i64 = 0
         while pi < pkgs.len() {
@@ -2472,9 +2500,11 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         }
         pkgs.destroy()
     }
-    let blobs = DomainVec[DomainBytes].with_capacity(graph.topo_order.len())
+    let blobs = DomainVec[DomainBytes].new()
+    blobs.reserve(graph.topo_order.len())
     defer blobs.drop()
-    let is_entries = DomainVec[bool].with_capacity(graph.topo_order.len())
+    let is_entries = DomainVec[bool].new()
+    is_entries.reserve(graph.topo_order.len())
     defer is_entries.drop()
 
     let mut i: i64 = 0
@@ -2521,9 +2551,11 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     }
 
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
-    let mut all_paths = DomainVec[String].with_capacity(pkgs.len() * 2 + 8)
+    let mut all_paths = DomainVec[String].new()
+    all_paths.reserve(pkgs.len() * 2 + 8)
     defer all_paths.destroy()
-    let mut miss_tasks = DomainVec[QbuildShardTask].with_capacity(pkgs.len() * 2 + 8)
+    let mut miss_tasks = DomainVec[QbuildShardTask].new()
+    miss_tasks.reserve(pkgs.len() * 2 + 8)
     defer {
         let mut ti: i64 = 0
         while ti < miss_tasks.len() {
@@ -2759,6 +2791,19 @@ fn qbuild_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
     return driver_test_program_args(plan)
 }
 
+fn qbuild_test_program_args_with_filters(plan: DriverCommandPlan, filters: DomainVec[String]) -> DomainVec[String] {
+    let out = qbuild_test_program_args(plan)
+    let mut selected = ""
+    let mut i: i64 = 0
+    while i < filters.len() {
+        if selected != "" { selected = selected + "," }
+        selected = selected + filters.index_get(i)
+        i += 1
+    }
+    if selected != "" { out.push("--rts-filter=" + selected) }
+    return out
+}
+
 fn qbuild_output_path(plan: DriverCommandPlan) -> String {
     let raw = if plan.output_specified { driver_output_path(plan) } else { "a.out" }
     return qbuild_session_path(plan, raw)
@@ -2847,61 +2892,150 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     println(buf_as_str(out))
 }
 
-fn qbuild_rts_cli_plan(plan: DriverCommandPlan, db: QueryDb, graph: QbuildGraphInfo) -> Result[RtsCliResult, String] {
-    let opts = rts_parse_test_cli_domain_args(plan.program_args)?
-    let mut entry_pid = qdb_i64(graph.entry_pkg_id)
-    if !db.pkg_hirs.index_get(entry_pid).has_hir {
-        let mut pi: i64 = 0
-        while pi < graph.user_pkg_ids.len() {
-            let candidate = qdb_i64(graph.user_pkg_ids.index_get(pi))
-            if db.pkg_hirs.index_get(candidate).has_hir {
-                entry_pid = candidate
-                break
-            }
-            pi += 1
+fn qbuild_rts_workspace_fingerprint(db: QueryDb, graph: QbuildGraphInfo) -> String {
+    // Hash the workspace once so each node consumes a fixed-size dependency.
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "kova.rts.workspace.v1")
+    for pid in graph.topo_order {
+        if qbuild_is_sysroot_pkg(db, pid) { continue }
+        let idx = qdb_i64(pid)
+        let rec = db.pkgs.index_get(idx)
+        buf_push_str(out, "|pkg:" + rec.pkg_name + "|decl:" + fmt_u64(db.pkg_decl_indexes.index_get(idx).digest))
+        let bodies = db.pkg_body_hashes.index_get(idx)
+        for body in bodies.items {
+            buf_push_str(out, "|body:" + body.fn_name + ":" + fmt_u64(body.digest))
         }
     }
-    let entry = db.pkg_hirs.index_get(entry_pid)
-    if !entry.has_hir { return Err("missing Zero-KIR HIR for RTS analysis") }
+    return blake3_hex(buf_as_str(out))
+}
+
+// Cache the package analysis before applying the current workspace fingerprint.
+fn qbuild_package_rts(db: QueryDb, pid: u32, cache_dir: String) -> Result[RtsSidecarV1, String] {
+    let pkg_name = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    let input_digest = compute_pkg_cache_input_digest(db, pid) ?? {
+        return Err("missing RTS package inputs for " + pkg_name)
+    }
+    let stem = cache_pkg_stem(pkg_name, input_digest)
+    let he = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !he.has_hir {
+        if let Some(cached) = load_package_rts(cache_dir, stem, pkg_name) {
+            return Ok(cached)
+        }
+        // Ordinary builds can populate the package cache without RTS sidecars.
+        // Recover test symbols and taint without invalidating the CBPIR needed for linking.
+        let hir = db.lower_pkg_hir_for_analysis(pid)
+        defer hir.destroy()
+        if hir.error_count() != 0 {
+            return Err("failed to lower TypedHir for RTS analysis of " + pkg_name)
+        }
+        return qbuild_analyze_package_rts(db, pid, cache_dir, stem, hir)
+    }
+    return qbuild_analyze_package_rts(db, pid, cache_dir, stem, he.hir)
+}
+
+fn qbuild_analyze_package_rts(db: QueryDb, pid: u32, cache_dir: String, stem: String, hir: TypedHir) -> Result[RtsSidecarV1, String] {
+    let pkg_name = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+    let mut hashes = DomainVec[RtsBodyHash].new()
+    defer hashes.destroy()
+    let body_hashes = db.pkg_body_hashes.index_get(qdb_i64(pid))
+    for body in body_hashes.items {
+        hashes.push(RtsBodyHash {
+            symbol: hir.module.pkg_name + "::" + body.fn_name,
+            digest: body.digest,
+        })
+    }
+    let analyzed = rts_analyze_hir_with_body_hashes(hir, hashes) catch {
+        return Err("failed to analyze TypedHir for RTS graph")
+    }
+    analyzed.symbols.symbols.destroy()
+    let sidecar = analyzed.rts
+    if cache_dir != "" && !persist_package_rts(cache_dir, stem, sidecar) {
+        sidecar.nodes.drop()
+        sidecar.edges.destroy()
+        return Err("failed to persist RTS analysis for " + pkg_name)
+    }
+    return Ok(sidecar)
+}
+
+fn qbuild_rts_cli_plan(
+    plan: DriverCommandPlan,
+    db: QueryDb,
+    graph: QbuildGraphInfo,
+    qdb_cache_dir: String,
+    execution_status: i64,
+    runner_output: String,
+) -> Result[RtsCliResult, String] {
+    let opts = rts_parse_test_cli_domain_args(plan.program_args)?
     let mut nodes = Vec[RtsNodeDigest].new()
     defer nodes.drop()
-
+    let mut test_symbols = Vec[String].new()
+    defer test_symbols.drop()
     let mut outcomes = Vec[ShadowTestOutcome].new()
     defer outcomes.drop()
-    for func in entry.hir.funcs {
-        if func.is_imported { continue }
-        let symbol = entry.hir.pool.sym_text(func.name_sym)
-        let digest = rts_pir_body_digest(symbol, "zero-kir-hir-body") catch {
-            return Err("failed to hash Zero-KIR HIR test graph")
+    let rts_cache_dir = if qdb_cache_dir == "" { "" } else { host_path_join(qdb_cache_dir, "rts-v1") }
+    if rts_cache_dir != "" { let _ = qbuild_ensure_dir(rts_cache_dir) }
+    let workspace_fingerprint = qbuild_rts_workspace_fingerprint(db, graph)
+    // Only the entry package runs in test mode. Dependency bodies already
+    // contribute to the workspace fingerprint, even on a CBPIR cache hit.
+    let sidecar = qbuild_package_rts(db, graph.entry_pkg_id, rts_cache_dir)?
+    defer sidecar.nodes.drop()
+    defer sidecar.edges.destroy()
+    if sidecar.nodes.len() == 0 { return Err("TypedHir produced no RTS nodes") }
+    for node in sidecar.nodes.as_slice() {
+        if !node.is_test { continue }
+        let h_trans = rts_pir_body_digest(
+            node.symbol,
+            digest_to_hex(node.h_trans) + "|workspace:" + workspace_fingerprint,
+        ) catch {
+            return Err("failed to hash transitive RTS dependency graph")
         }
-        let is_test = starts_with(symbol, "test_") || starts_with(symbol, "test.")
-        nodes.push(RtsNodeDigest {
-            symbol: symbol,
-            scc_id: 0,
-            is_test: is_test,
-            body_digest: digest,
-            h_trans: digest,
-            taint_flags: 0,
-        })
-        if is_test {
-            outcomes.push(ShadowTestOutcome { test_symbol: symbol, actual_passed: true })
+        let adjusted = RtsNodeDigest {
+            symbol: node.symbol,
+            scc_id: node.scc_id,
+            is_test: node.is_test,
+            body_digest: node.body_digest,
+            h_trans: h_trans,
+            taint_flags: node.taint_flags,
         }
+        test_symbols.push(adjusted.symbol + "")
+        if runner_output == "" && (opts.dry_run || execution_status >= 0) {
+            outcomes.push(ShadowTestOutcome {
+                test_symbol: adjusted.symbol,
+                actual_passed: if opts.dry_run { true } else { execution_status == 0 },
+            })
+        }
+        nodes.push(adjusted)
     }
-    if nodes.len() == 0 { return Err("Zero-KIR HIR produced no RTS nodes") }
+    if runner_output != "" {
+        let parsed = parse_shadow_test_outcomes(runner_output, nodes.as_slice(), execution_status)
+        let mut parsed_i: i64 = 0
+        while parsed_i < parsed.len() {
+            outcomes.push(parsed.index_get(parsed_i))
+            parsed_i += 1
+        }
+        parsed.drop()
+    }
     let io_digests = Vec[IoManifestDigestEntry].new()
     defer io_digests.drop()
-    let cas = TestCasStore.new()
+    let mut cas = TestCasStore.with_persistence(
+        db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name + "",
+        rts_cache_dir + "",
+    )
+    cas.load_receipts(test_symbols.as_slice())
+    let counters = load_shadow_counters(rts_cache_dir)
     return rts_execute_cli_plan(
         opts,
-        entry.hir.module.pkg_name,
+        db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name,
         nodes.as_slice(),
         cas,
         io_digests.as_slice(),
         hash_toolchain_id("kova-zero-kir-hir"),
         outcomes.as_slice(),
-        0,
-        0,
-        0,
+        counters.change_groups_verified,
+        counters.cumulative_verified_skips,
+        counters.cumulative_false_negatives,
+        execution_status,
     )
 }
 
@@ -3011,6 +3145,9 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
+    let mut affected_test_filters = DomainVec[String].new()
+    affected_test_filters.reserve(4)
+    defer affected_test_filters.drop()
     let target_raw = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let target = if plan.session.cwd != "" && !path_is_abs(target_raw) {
         scan_path_join(plan.session.cwd, target_raw)
@@ -3387,11 +3524,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     if plan.command == "test" &&
        (driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")) {
-        let rts_result = qbuild_rts_cli_plan(plan, db, graph) catch error {
+        let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, -1, "") catch error {
             return qbuild_err(error)
         }
-        println(rts_result.output)
-        return rts_result.exit_code
+        if driver_has_option(plan, "--dry-run") {
+            println(rts_result.output)
+            return rts_result.exit_code
+        }
+        if driver_has_option(plan, "--affected") && !driver_has_option(plan, "--verify-rts") {
+            for selected in rts_result.selected_runs.as_slice() {
+                affected_test_filters.push(selected + "")
+            }
+        }
+        if driver_has_option(plan, "--affected") && !driver_has_option(plan, "--verify-rts") && !rts_result.run_required {
+            println(rts_result.output)
+            return 0
+        }
     }
     if driver_has_option(plan, "--emit-sema-json") {
         qbuild_sema_json(db, graph, input)
@@ -3463,7 +3611,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         return 0
     }
 
-    let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
+    let objects = DomainVec[String].new()
+    objects.reserve(graph.user_pkg_ids.len() + 2); defer objects.destroy()
     let packages = DomainVec[QbuildWasmPackage].new(); defer packages.drop()
     let lower_start_ns = unsafe { keel_monotonic_now_ns() }
     let (extra_hits, extra_misses) = if whole_program_prune {
@@ -3508,7 +3657,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
         let replay = driver_option(plan, "--replay") ?? { "" }
         let test_json = driver_has_option(plan, "--json")
-        if is_test_cmd && (test_json || replay != "") {
+        let test_rts = driver_has_option(plan, "--affected") || driver_has_option(plan, "--verify-rts")
+        let capture_output = test_json || test_rts
+        if is_test_cmd && (capture_output || replay != "") {
             let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
             let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
             let track = driver_option(plan, "--track-alloc") ?? { "" }
@@ -3519,10 +3670,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let test_cmd = if replay == "" { configured } else {
                 configured.env("KOVA_TEST_REPLAY", replay).env("KOVA_TEST_REPLAY_ACK", ack)
             }
-            let test_args = qbuild_test_program_args(plan)
+            let test_args = qbuild_test_program_args_with_filters(plan, affected_test_filters)
             defer test_args.drop()
             let mut command = domain_command(test_cmd, test_args).max_output_bytes(9223372036854775807)
-            if !test_json {
+            if !capture_output {
                 command.stdout_inherit()
                 command.stderr_inherit()
             }
@@ -3546,12 +3697,21 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     }
                 }
             }
-            if !test_json {
+            if !capture_output {
                 if diagnostic != "" { let _ = stage1_stderr(diagnostic) }
                 return status
             }
             let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
             let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
+            if test_rts {
+                let rts_result = qbuild_rts_cli_plan(plan, db, graph, qdb_cache_dir, status, stdout + "\n" + stderr) catch error {
+                    return qbuild_err(error)
+                }
+                if diagnostic != "" { let _ = stage1_stderr(diagnostic) }
+                println(rts_result.output)
+                if status != 0 { return status }
+                return rts_result.exit_code
+            }
             println("{\"success\":" + (if status == 0 { "true" } else { "false" }) +
                 ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr + diagnostic) + "}}")
             return status

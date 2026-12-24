@@ -1180,15 +1180,81 @@ impl QueryDb {
             return he.error_count == 0
         }
 
-        // RED: parse any dirty files + lower to TypedHir
-        let upstream = self.collect_upstream_packages(pkg_id)
-        defer upstream.destroy()
-        let asts = DomainVec[AstArena].with_capacity(rec.file_ids.len())
-        defer asts.destroy()
         let ast_digests = DomainVec[u64].with_capacity(rec.file_ids.len())
         defer ast_digests.destroy()
         let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + upstream.len())
 
+        let hir = self.lower_pkg_hir(pkg_id, upstream, ast_digests, deps)
+        let hir_digest = query_compute_hir_digest(hir, ast_digests)
+        let exp_clone = query_clone_pkg_exports(hir.exports)
+        let new_exp_digest = exp_clone.exports_digest
+        let err_cnt = hir.error_count()
+
+        // Update PkgExports with Red-Green Early Cutoff comparison!
+        let mut ee = self.pkg_exports.index_get(idx)
+        let exp_unchanged = ee.has_exports && ee.meta.value_digest == new_exp_digest
+        let prev_exp_rev = ee.meta.revision
+        if ee.has_exports { ee.exports.destroy() }
+        ee.meta.destroy()
+        ee.has_exports = true
+        ee.exports = exp_clone
+        ee.meta = QueryMeta {
+            revision: if exp_unchanged && prev_exp_rev != 0 { prev_exp_rev } else { rev },
+            verified_at: rev,
+            value_digest: new_exp_digest,
+            deps: query_clone_deps(deps),
+            last_access: self.next_access_tick(),
+            approx_bytes: 512 + exp_clone.funcs.len() * 64 + exp_clone.types.len() * 64,
+        }
+        let mut em = self.pkg_exports
+        em.index_set(idx, ee)
+
+        // Update PkgHir
+        let approx_hir = 1024 + hir.exprs.len() * 32 + hir.stmts.len() * 32 + hir.funcs.len() * 96
+        let hir_unchanged = he.meta.value_digest == hir_digest
+        let prev_hir_rev = he.meta.revision
+        if he.has_hir { he.hir.destroy() }
+        he.meta.destroy()
+        he.has_hir = true
+        he.hir = hir
+        he.error_count = err_cnt
+        he.meta = QueryMeta {
+            revision: if hir_unchanged && prev_hir_rev != 0 { prev_hir_rev } else { rev },
+            verified_at: rev,
+            value_digest: hir_digest,
+            deps: deps,
+            last_access: self.next_access_tick(),
+            approx_bytes: approx_hir,
+        }
+        let mut hm = self.pkg_hirs
+        hm.index_set(idx, he)
+        self.clear_pkg_artifact(idx)
+
+        if exp_unchanged {
+            self.add_stats(0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0)
+        } else {
+            self.add_stats(0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0)
+        }
+        self.evict_lru_if_needed()
+        return err_cnt == 0
+    }
+
+    // Lower against verified exports without replacing the package's cached artifacts.
+    pub fn lower_pkg_hir_for_analysis(self, pkg_id: u32) -> TypedHir {
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let ast_digests = DomainVec[u64].new()
+        defer ast_digests.destroy()
+        let deps = DomainVec[QueryDep].new()
+        defer deps.destroy()
+        return self.lower_pkg_hir(pkg_id, upstream, ast_digests, deps)
+    }
+
+    fn lower_pkg_hir(self, pkg_id: u32, upstream: DomainVec[u32],
+                     ast_digests: DomainVec[u64], deps: DomainVec[QueryDep]) -> TypedHir {
+        let rec = self.pkgs.index_get(qdb_i64(pkg_id))
+        let asts = DomainVec[AstArena].with_capacity(rec.file_ids.len())
+        defer asts.destroy()
         // Pin all ASTs for this package across collection and HIR lowering so
         // LRU eviction during `query_file_ast` cannot free an `AstArena` still
         // borrowed by `asts`.
@@ -1243,60 +1309,7 @@ impl QueryDb {
             }
         }
 
-        let hir = lower_ast_to_hir(asts, merged_deps, self.config().target)
-        self.release_pinned_file_asts(pinned_fids)
-        let hir_digest = query_compute_hir_digest(hir, ast_digests)
-        let exp_clone = query_clone_pkg_exports(hir.exports)
-        let new_exp_digest = exp_clone.exports_digest
-        let err_cnt = hir.error_count()
-
-        // Update PkgExports with Red-Green Early Cutoff comparison!
-        let mut ee = self.pkg_exports.index_get(idx)
-        let exp_unchanged = ee.has_exports && ee.meta.value_digest == new_exp_digest
-        let prev_exp_rev = ee.meta.revision
-        if ee.has_exports { ee.exports.destroy() }
-        ee.meta.destroy()
-        ee.has_exports = true
-        ee.exports = exp_clone
-        ee.meta = QueryMeta {
-            revision: if exp_unchanged && prev_exp_rev != 0 { prev_exp_rev } else { rev },
-            verified_at: rev,
-            value_digest: new_exp_digest,
-            deps: query_clone_deps(deps),
-            last_access: self.next_access_tick(),
-            approx_bytes: 512 + exp_clone.funcs.len() * 64 + exp_clone.types.len() * 64,
-        }
-        let mut em = self.pkg_exports
-        em.index_set(idx, ee)
-
-        // Update PkgHir
-        let approx_hir = 1024 + hir.exprs.len() * 32 + hir.stmts.len() * 32 + hir.funcs.len() * 96
-        let hir_unchanged = he.meta.value_digest == hir_digest
-        let prev_hir_rev = he.meta.revision
-        if he.has_hir { he.hir.destroy() }
-        he.meta.destroy()
-        he.has_hir = true
-        he.hir = hir
-        he.error_count = err_cnt
-        he.meta = QueryMeta {
-            revision: if hir_unchanged && prev_hir_rev != 0 { prev_hir_rev } else { rev },
-            verified_at: rev,
-            value_digest: hir_digest,
-            deps: deps,
-            last_access: self.next_access_tick(),
-            approx_bytes: approx_hir,
-        }
-        let mut hm = self.pkg_hirs
-        hm.index_set(idx, he)
-        self.clear_pkg_artifact(idx)
-
-        if exp_unchanged {
-            self.add_stats(0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0)
-        } else {
-            self.add_stats(0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0)
-        }
-        self.evict_lru_if_needed()
-        return err_cnt == 0
+        return lower_ast_to_hir(asts, merged_deps, self.config().target)
     }
 
     pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {
