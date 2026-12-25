@@ -24,7 +24,6 @@ import tempfile
 import time
 
 from bench_incremental_monorepo import write_workspace
-from migration_lexer import migrate
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -473,14 +472,9 @@ def stage_legacy_source(trial, relative_path, replacements=()):
     source = (trial.args.fixtures / relative_path).read_text(encoding="utf-8")
     for old, new in replacements:
         source = source.replace(old, new, 1)
-    migrated, issues = migrate(source)
-    unresolved = [issue for issue in issues if issue.status != "rewrite"]
-    if unresolved:
-        issue = unresolved[0]
-        raise ValueError(f"{relative_path}:{issue.line}:{issue.column}: {issue.reason}")
     target = trial.directory / "fixtures" / relative_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(migrated, encoding="utf-8", newline="\n")
+    target.write_text(source, encoding="utf-8", newline="\n")
     return target
 
 

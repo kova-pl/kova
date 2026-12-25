@@ -346,11 +346,8 @@ def percent_delta(profile, baseline):
 
 
 def build_error_programs(kova, work, env):
-    # Stage the legacy fixture with the same migration used by the Windows benchmarks.
     keel_source = work / "main.kova"
     shutil.copyfile(SUITE_PATH / "err_path/main.kova", keel_source)
-    command([sys.executable, ROOT / "scripts/migrate_v05_wave.py", "--write", keel_source],
-            env=env, cwd=work)
     binaries = {
         "keel-o3": work / "err-keel-o3",
         "rust-release": work / "err-rust-release",

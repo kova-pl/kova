@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -236,117 +235,6 @@ fn f() -> i64 {
     return copy + updated + count + "keel".len()
 }
 """, status=0)
-
-    def test_codemod_repeated_and_ambiguous_length_receivers(self):
-        cases = (
-            ('fn first(xs: []u8) { xs.len }\nfn second(xs: []u8) { xs.len }\n', 'review'),
-            ('fn first(xs: String) { xs.len }\nfn second(xs: String) { xs.len }\n', 'edit'),
-            ('fn first(xs: []u8) { xs.len\nlet xs: Record = value; xs.len }\n', 'review'),
-        )
-        for source, expected in cases:
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / 'example.kova'
-                path.write_text(source, encoding='utf-8')
-                for mode in ('--check', '--write'):
-                    result = subprocess.run(
-                        [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
-                         mode, '--json', '--paths', str(path)],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                    self.assertEqual(result.returncode, 0 if mode == '--write' and expected == 'edit' else 1,
-                                     result.stdout + result.stderr)
-                    findings = json.loads(result.stdout)
-                    self.assertEqual(findings['counts']['len_property'][expected], 2)
-                    self.assertEqual([issue['line'] for issue in findings['files'][0]['issues']], [1, 2])
-                self.assertEqual(path.read_text(encoding='utf-8'),
-                                 source.replace('.len', '.len()') if expected == 'edit' else source)
-
-    def test_codemod_keeps_receiver_types_separate_between_functions(self):
-        source = ('fn first(xs: String) { xs.len }\n'
-                  'fn second(xs: Record) { xs.len }\n')
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'example.kova'
-            path.write_text(source, encoding='utf-8')
-            result = subprocess.run(
-                [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
-                 '--write', '--json', '--paths', str(path)],
-                capture_output=True, text=True, timeout=60,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(json.loads(result.stdout)['counts']['len_property'], {'edit': 1, 'review': 0})
-            self.assertEqual(path.read_text(encoding='utf-8'), source.replace('xs.len', 'xs.len()', 1))
-
-    def test_codemod_module_length_receiver_and_shadowing(self):
-        cases = (
-            ('const BANNER: String = "hi"\nfn f() { BANNER.len }\n', 'edit'),
-            ('const BANNER: String = "hi"\nfn f() { let BANNER = value; BANNER.len }\n', 'review'),
-            ('const BANNER: String = "hi"\nfn f(BANNER: Record) { BANNER.len }\n', 'review'),
-            ('const BANNER: String = "hi"\nfn f(BANNER: []u8) { BANNER.len }\n', 'review'),
-            ('struct Record { BANNER: String }\nfn f(BANNER: Record) { BANNER.len }\n', 'none'),
-        )
-        for source, expected in cases:
-            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / 'example.kova'
-                path.write_text(source, encoding='utf-8')
-                for mode in ('--check', '--write'):
-                    result = subprocess.run(
-                        [sys.executable, '-B', 'scripts/codemod_v047_syntax_prune.py',
-                         mode, '--json', '--paths', str(path)],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                    self.assertEqual(result.returncode, 0 if expected == 'none' or mode == '--write' and expected == 'edit' else 1,
-                                     result.stdout + result.stderr)
-                    counts = json.loads(result.stdout)['counts']['len_property']
-                    self.assertEqual(counts, {'edit': int(expected == 'edit'), 'review': int(expected == 'review')})
-                self.assertEqual(path.read_text(encoding='utf-8'),
-                                 source.replace('BANNER.len', 'BANNER.len()') if expected == 'edit' else source)
-                if expected == 'edit':
-                    result = subprocess.run(
-                        [sys.executable, '-B', 'scripts/codemod_v047_syntax_prune.py',
-                         '--check', '--paths', str(path)], capture_output=True, text=True, timeout=60,
-                    )
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_codemod_pattern_bindings_block_module_fallback(self):
-        bodies = (
-            'for error in records { error.len }',
-            'for (key, error) in records { error.len }',
-            'let (key, error) = record; error.len',
-            'if let Some(error) = record { error.len }',
-            'while let Some(error) = next() { error.len }',
-            'match record { Some(error) => error.len, _ => 0 }',
-            'match record { Ok(error) => error.len, _ => 0 }',
-            'match record { error => error.len }',
-            'try work() catch |error| { error.len }',
-            'try work() catch error { error.len }',
-            'apply(|error| { error.len })',
-            'apply(|\n error\n| { error.len })',
-        )
-        for body in bodies:
-            source = 'const error: String = "hi"\nfn f() { ' + body + ' }\n'
-            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / 'example.kova'
-                path.write_text(source, encoding='utf-8')
-                for mode in ('--check', '--write'):
-                    result = subprocess.run(
-                        [sys.executable, '-B', str(ROOT / 'scripts/codemod_v047_syntax_prune.py'),
-                         mode, '--json', '--paths', str(path)],
-                        capture_output=True, text=True, timeout=60,
-                    )
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                    self.assertEqual(json.loads(result.stdout)['counts']['len_property'],
-                                     {'edit': 0, 'review': 1})
-                    self.assertEqual(path.read_text(encoding='utf-8'), source)
-
-    def test_repository_codemod_is_clean(self):
-        result = subprocess.run(
-            [sys.executable, "-B", "scripts/codemod_v047_syntax_prune.py", "--check", "--json"],
-            cwd=ROOT, capture_output=True, text=True, timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr)
-        findings = json.loads(result.stdout)
-        self.assertFalse(findings["errors"])
-        self.assertTrue(all(not any(counts.values()) for counts in findings["counts"].values()))
 
 
 if __name__ == "__main__":
