@@ -236,6 +236,32 @@ fn propagate_field_edges(
     }
 }
 
+fn propagate_materialized_field_addresses(
+    allocations: DomainVec[ModalAllocation],
+    edges: DomainVec[FieldEdge],
+) -> bool {
+    let mut changed = false
+    let mut e = 0
+    while e < edges.len() {
+        let edge = edges.index_get(e)
+        let dst_alloc = allocations.index_get(edge.dst_slot)
+        if dst_alloc.lowering == ModalLowering.PromoteToStackAlloca ||
+           dst_alloc.lowering == ModalLowering.KeepHeapArena {
+            let mut src_alloc = allocations.index_get(edge.src_slot)
+            if !src_alloc.requires_address {
+                src_alloc.requires_address = true
+                let _set = allocations.set(edge.src_slot, src_alloc)
+                changed = true
+            }
+        }
+        e += 1
+    }
+    if changed {
+        propagate_field_edges(allocations, edges)
+    }
+    return changed
+}
+
 // The input is an ordered, single-definition modal HIR trace. A caller with
 // control flow must account for every possible use and suspension in the trace.
 pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
@@ -560,6 +586,9 @@ pub fn analyze_modal_escape(instructions: DomainVec[ModalInst]) -> ModalReport {
                 break
             }
             i += 1
+        }
+        if budget_settled && propagate_materialized_field_addresses(allocations, edges) {
+            budget_settled = false
         }
     }
 
