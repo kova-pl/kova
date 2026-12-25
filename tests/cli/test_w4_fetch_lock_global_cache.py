@@ -337,6 +337,15 @@ def _create_git_subdir_pkg(repo: Path, subdir: str, pkg_name: str, ret_val: int)
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _symlink_dir_or_skip(target: Path, link_path: Path) -> None:
+    try:
+        os.symlink(str(target), str(link_path), target_is_directory=True)
+    except OSError as exc:
+        if os.name == "nt":
+            pytest.skip(f"directory symlink unavailable on Windows host: {exc}")
+        raise
+
+
 def test_global_cache_subdir_symlink_to_valid_package_rejected(tmp_path: Path):
     repo = tmp_path / "subdir_repo"
     rev = _create_git_subdir_pkg(repo, "pkgs/sub", "sublib", 11)
@@ -362,7 +371,7 @@ def test_global_cache_subdir_symlink_to_valid_package_rejected(tmp_path: Path):
     # Replace cached subdir package with a symlink to a valid external copy
     escaped_dir = tmp_path / "external_valid_pkg"
     shutil.move(str(pkg_dir), str(escaped_dir))
-    os.symlink(str(escaped_dir), str(pkg_dir))
+    _symlink_dir_or_skip(escaped_dir, pkg_dir)
 
     offline = _run_kova(app, "fetch", "--offline", env_extra=env_cas)
     assert offline.returncode != 0, "symlink in global CAS must be rejected"
@@ -397,7 +406,7 @@ def test_global_cache_subdir_dangling_symlink_rejected(tmp_path: Path):
         if p.is_file():
             os.chmod(p, 0o600)
     shutil.rmtree(pkg_dir)
-    os.symlink(str(tmp_path / "nonexistent_target"), str(pkg_dir))
+    _symlink_dir_or_skip(tmp_path / "nonexistent_target", pkg_dir)
 
     offline = _run_kova(app, "fetch", "--offline", env_extra=env_cas)
     assert offline.returncode != 0, "dangling symlink in global CAS must be rejected"
