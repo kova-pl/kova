@@ -4,6 +4,7 @@
 
 #if !defined(__wasm__)
 #include "kova/runtime/rt_internal.h"
+#include "rt_mem_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #endif
@@ -51,6 +52,9 @@ KEEL_WASM_ABI void keel_async_slab_destroy(keel_async_slab_t* slab) {
     while (chunk) {
         keel_async_slab_chunk_t* prev = chunk->prev;
         sl_global_frame_sub(chunk->capacity);
+#if !defined(__wasm__)
+        if (keel_mem_asan_active()) keel_mem_asan_unpoison(slab_chunk_data(chunk), chunk->capacity);
+#endif
         free(chunk);
         chunk = prev;
     }
@@ -78,6 +82,9 @@ KEEL_WASM_ABI void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes)
         keel_async_slab_chunk_t* next = malloc(SLAB_HEADER_SIZE + capacity);
         if (!next) keel_rt_fatal_trap("async frame alloc failed");
         *next = (keel_async_slab_chunk_t){.prev = chunk, .capacity = capacity, .used = 0, .reserved = 0};
+#if !defined(__wasm__)
+        if (keel_mem_asan_active()) keel_mem_asan_poison(slab_chunk_data(next), capacity);
+#endif
         slab->current = chunk = next;
         slab->live += capacity;
         if (slab->live > slab->peak) slab->peak = slab->live;
@@ -85,6 +92,9 @@ KEEL_WASM_ABI void* keel_async_slab_alloc(keel_async_slab_t* slab, size_t bytes)
     }
     void* result = slab_chunk_data(chunk) + chunk->used;
     chunk->used += need;
+#if !defined(__wasm__)
+    if (keel_mem_asan_active()) keel_mem_asan_unpoison(result, need);
+#endif
     return result;
 }
 
@@ -100,11 +110,17 @@ KEEL_WASM_ABI void keel_async_slab_free(keel_async_slab_t* slab, void* ptr, size
     if (!chunk || chunk->used < need) return;
     if ((uint8_t*)ptr != slab_chunk_data(chunk) + (chunk->used - need)) return;
     chunk->used -= need;
+#if !defined(__wasm__)
+    if (keel_mem_asan_active()) keel_mem_asan_poison(ptr, need);
+#endif
     while (chunk->used == 0 && chunk->prev) {
         keel_async_slab_chunk_t* prev = chunk->prev;
         slab->current = prev;
         slab->live -= chunk->capacity;
         sl_global_frame_sub(chunk->capacity);
+#if !defined(__wasm__)
+        if (keel_mem_asan_active()) keel_mem_asan_unpoison(slab_chunk_data(chunk), chunk->capacity);
+#endif
         free(chunk);
         chunk = prev;
     }

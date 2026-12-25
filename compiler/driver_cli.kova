@@ -349,6 +349,61 @@ fn driver_opt_remarks_valid(value: String) -> bool {
     return count > 0
 }
 
+pub struct DriverSanitizeFlags {
+    pub valid: bool = false,
+    pub address: bool = false,
+    pub leak: bool = false,
+    pub thread: bool = false,
+    pub mem: bool = false,
+    pub quarantine: bool = false,
+}
+
+pub fn driver_parse_sanitize(value: String) -> DriverSanitizeFlags {
+    let mut flags = DriverSanitizeFlags {}
+    let n = byte_len(value)
+    if n == 0 { return flags }
+    let mut start: i64 = 0
+    let mut pos: i64 = 0
+    while pos <= n {
+        if pos == n || byte_at(value, pos) == 44 {
+            if pos == start { return DriverSanitizeFlags {} }
+            let token = byte_slice(value, start, pos)
+            if token == "address" {
+                if flags.address { return DriverSanitizeFlags {} }
+                flags.address = true
+            } else if token == "leak" {
+                if flags.leak { return DriverSanitizeFlags {} }
+                flags.leak = true
+            } else if token == "thread" {
+                if flags.thread { return DriverSanitizeFlags {} }
+                flags.thread = true
+            } else if token == "mem" {
+                if flags.mem { return DriverSanitizeFlags {} }
+                flags.mem = true
+            } else if token == "quarantine" {
+                if flags.quarantine { return DriverSanitizeFlags {} }
+                flags.quarantine = true
+            } else {
+                return DriverSanitizeFlags {}
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    flags.valid = true
+    return flags
+}
+
+fn driver_valid_value_sanitize(command: String, value: String) -> bool {
+    let f = driver_parse_sanitize(value)
+    if !f.valid { return false }
+    if f.quarantine && (!f.mem || command != "test") { return false }
+    if f.thread && (f.address || f.leak || f.mem || f.quarantine) { return false }
+    if f.thread && command != "build" && command != "check" { return false }
+    if f.mem && command == "check" { return false }
+    return command == "build" || command == "run" || command == "test" || command == "check"
+}
+
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
     if name == "--format" {
@@ -378,9 +433,7 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if name == "--freestanding-archive" { return value == "standalone" || value == "layered" }
     if name == "--libc" { return value == "musl" || value == "gnu" || value == "system" }
     if name == "--sanitize" {
-        if command == "build" || command == "check" { return value == "address" || value == "thread" }
-        return ((command == "run" || command == "test") && value == "mem") ||
-            (command == "test" && value == "mem,quarantine")
+        return driver_valid_value_sanitize(command, value)
     }
     if name == "--emit-mgr-graph" { return value == "json" || value == "dot" || value == "mermaid" }
     if name == "--compiler-dev" {
@@ -449,11 +502,35 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         driver_bad(plan, -1, "check --shared requires --emit-llvm")
     }
     let sanitizer = driver_option(plan, "--sanitize") ?? { "" }
-    if sanitizer == "address" || sanitizer == "thread" {
-        if wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" ||
-            (plan.command == "build" && !driver_has_option(plan, "--emit-obj")) ||
-            (plan.command == "check" && !driver_has_option(plan, "--emit-llvm")) {
-            driver_bad(plan, -1, "address and thread sanitizers require native LLVM build --emit-obj or check --emit-llvm")
+    if sanitizer != "" {
+        let sf = driver_parse_sanitize(sanitizer)
+        let native_san = sf.address || sf.leak || sf.thread
+        if sf.mem && (wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm") {
+            driver_bad(plan, -1, "--sanitize=" + sanitizer + " requires a native LLVM target and --backend=llvm")
+        } else if native_san {
+            if wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" {
+                driver_bad(plan, -1, "--sanitize=" + sanitizer + " requires a native LLVM target and --backend=llvm")
+            } else if sf.thread &&
+                ((plan.command == "build" && !driver_has_option(plan, "--emit-obj")) ||
+                 (plan.command == "check" && !driver_has_option(plan, "--emit-llvm"))) {
+                driver_bad(plan, -1, "thread sanitizer requires native LLVM build --emit-obj or check --emit-llvm")
+            } else if plan.command == "check" && !driver_has_option(plan, "--emit-llvm") {
+                driver_bad(plan, -1, "check with --sanitize=" + sanitizer + " requires --emit-llvm")
+            } else {
+                let libc = driver_option(plan, "--libc") ?? { "" }
+                let mut static_flag = false
+                for opt in plan.options {
+                    if opt.name == "--link-lib" &&
+                       (opt.value == "-static" || opt.value == "-Bstatic" ||
+                        opt.value == "-Wl,-static" || opt.value == "-Wl,-Bstatic") {
+                        static_flag = true
+                    }
+                }
+                if libc == "musl" || contains(target, "-musl") || ends_with(target, "musl") || static_flag {
+                    driver_bad(plan, -1, "--sanitize=" + sanitizer +
+                        " cannot be combined with static musl linking (sanitizer runtimes require dynamic libc/pthread interposition); pass --libc=gnu or --libc=system, or remove --sanitize")
+                }
+            }
         }
     }
     if driver_has_option(plan, "--freestanding-archive") {

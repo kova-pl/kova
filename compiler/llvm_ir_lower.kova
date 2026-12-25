@@ -34,6 +34,8 @@ pub struct LilLowerOptions {
     pub cpu: String = "generic",
     pub entry: bool,
     pub line_tables: bool,
+    pub sanitizer: u32 = 0,
+    pub coro_mode: String = "",
     pub optimized: bool,
     pub size_level: i64 = 0,
     pub split_dwarf_name: String,
@@ -77,6 +79,7 @@ pub struct LilBackendOptions {
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
     pub sanitizer: u32 = 0,
+    pub sanitize_mem: bool = false,
     pub obs_mode: String = "lite",
     pub inspect_shared: bool = false,
     pub freestanding_archive: String = "",
@@ -205,6 +208,7 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
         obs_mode: options.obs_mode, target: options.target.triple,
         cpu: options.cpu,
         opt_level: if options.optimized { if options.size_level >= 2 { options.size_level } else { 2 } } else { 0 },
+        sanitizer: options.sanitizer,
         split_dwarf_name: options.split_dwarf_name,
         export_only: options.export_only,
         package_object: options.package_object,
@@ -216,15 +220,15 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
         return LilLowerResult { ll: "", diagnostic: message }
     }
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
-    let coro = backend_opts.session.coro_mode
+    let coro = if options.coro_mode != "" { options.coro_mode } else { backend_opts.session.coro_mode }
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, backend_opts.opt_level, false)
     let blob_addr = lil_bytes_addr(blob)
     let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob.len(), options, backend_opts,
         false, legacy_spawn, true, None) catch message {
         return LilLowerResult { ll: "", diagnostic: message }
     }
-    if need_opt && options.optimized {
-        lil_cgu_optimize(cgu, backend_opts.opt_level, 0) catch message {
+    if need_opt && (options.optimized || options.sanitizer != 0 || legacy_spawn) {
+        lil_cgu_optimize(cgu, backend_opts.opt_level, options.sanitizer) catch message {
             return LilLowerResult { ll: "", diagnostic: message }
         }
     }

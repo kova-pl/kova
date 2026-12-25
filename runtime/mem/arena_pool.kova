@@ -52,6 +52,9 @@ extern "C" fn keel_mem_page_alloc(bytes: usize) -> usize
 extern "C" fn keel_mem_page_free(base: usize)
 extern "C" fn keel_mem_page_reclaim(base: usize) -> bool
 extern "C" fn keel_mem_page_protect(base: usize, protect: bool) -> bool
+extern "C" fn keel_mem_asan_active() -> bool
+extern "C" fn keel_mem_asan_poison(addr: usize, size: usize)
+extern "C" fn keel_mem_asan_unpoison(addr: usize, size: usize)
 extern "C" fn keel_mem_resident_bytes() -> u64
 extern "C" fn getenv(name: String) -> usize
 pub extern "C" fn keel_alloc_track_domain_record(base: usize, category: u32, bytes: usize)
@@ -122,10 +125,11 @@ fn set_sanitize(enabled: bool) {
     atomic_store_i32(unsafe { builtin.addr(storage()) + POOL_STORAGE_SANITIZE_OFFSET }, if enabled { 2 } else { 1 }, .Relaxed)
 }
 
-fn env_flag(slot: usize, name: String, strict: bool) -> bool {
+fn env_flag_dual(slot: usize, primary: String, fallback: String, strict: bool) -> bool {
     let mut value = atomic_load_i32(slot, .Relaxed)
     if value == 0 {
-        let text = unsafe { getenv(name) }
+        let mut text = unsafe { getenv(primary) }
+        if text == 0 { text = unsafe { getenv(fallback) } }
         let mut enabled = false
         if text != 0 {
             let first = unsafe { *at[u8](text) }
@@ -142,12 +146,29 @@ fn env_flag(slot: usize, name: String, strict: bool) -> bool {
 @export("keel_mem_sanitize_enabled")
 @io
 pub fn sanitize_enabled() -> bool {
-    return env_flag(unsafe { builtin.addr(storage()) + POOL_STORAGE_SANITIZE_OFFSET }, "KEEL_SANITIZE_MEM", false)
+    return env_flag_dual(unsafe { builtin.addr(storage()) + POOL_STORAGE_SANITIZE_OFFSET }, "KOVA_SANITIZE_MEM", "KEEL_SANITIZE_MEM", false)
 }
+
+@export("kova_mem_sanitize_enabled")
+@io
+fn kova_sanitize_enabled() -> bool { return sanitize_enabled() }
 
 @io
 pub fn quarantine_enabled() -> bool {
-    return env_flag(unsafe { builtin.addr(storage()) + POOL_STORAGE_QUARANTINE_OFFSET }, "KEEL_SANITIZE_QUARANTINE", true)
+    return env_flag_dual(unsafe { builtin.addr(storage()) + POOL_STORAGE_QUARANTINE_OFFSET }, "KOVA_SANITIZE_QUARANTINE", "KEEL_SANITIZE_QUARANTINE", true)
+}
+
+@io
+pub fn asan_active() -> bool { return unsafe { keel_mem_asan_active() } }
+
+@io
+pub fn asan_poison(addr: usize, size: usize) {
+    if addr != 0 && size != 0 { unsafe { keel_mem_asan_poison(addr, size) } }
+}
+
+@io
+pub fn asan_unpoison(addr: usize, size: usize) {
+    if addr != 0 && size != 0 { unsafe { keel_mem_asan_unpoison(addr, size) } }
 }
 
 @export("keel_mem_next_id")
@@ -371,7 +392,10 @@ fn detach_chunk(address: usize) {
 @io
 pub fn delete_chunk(address: usize) {
     unsafe {
-        let base = (*at[ChunkRecord](address)).base
+        let entry = at[ChunkRecord](address)
+        let base = (*entry).base
+        let span = (*entry).span_bytes
+        if asan_active() { asan_unpoison(base, span) }
         detach_chunk(address)
         keel_mem_page_free(base)
     }
@@ -389,9 +413,20 @@ pub fn delete_first_chunk(chain: usize) {
 
 @export("keel_mem_drain_shared_cache")
 fn drain_shared_cache() {
-    unsafe { keel_mem_lock_chunks() }
-    while unsafe { (*at[Chain](cached_chain())).first != 0 } { delete_first_chunk(cached_chain()) }
-    unsafe { keel_mem_unlock_chunks() }
+    unsafe {
+        keel_mem_lock_chunks()
+        while (*at[Chain](cached_chain())).first != 0 { delete_first_chunk(cached_chain()) }
+        for i in 0..8 {
+            let base = (*storage()).quarantined[i]
+            if base != 0 {
+                store[usize](builtin.addr(storage()) + POOL_STORAGE_QUARANTINED_OFFSET + (i as usize) * builtin.size_of[usize]() as usize, 0)
+                let _ = keel_mem_page_protect(base, false)
+                if asan_active() { asan_unpoison(base, CHUNK_BYTES) }
+                keel_mem_page_free(base)
+            }
+        }
+        keel_mem_unlock_chunks()
+    }
 }
 
 fn allocate_chunk(pool: *mut ChunkPool, bytes: usize) -> usize {
@@ -454,12 +489,33 @@ pub fn acquire_chunk(pool: *mut ChunkPool) -> usize {
             store[u64](builtin.addr(pool) + CHUNK_POOL_TOTAL_ALLOCATED_OFFSET, (*pool).total_allocated.wrapping_add(1))
         }
         let entry = at[ChunkRecord](address)
+        if asan_active() { asan_unpoison((*entry).base, (*entry).span_bytes) }
         store[u32](builtin.addr(entry) + CHUNK_RECORD_KIND_OFFSET, RAW)
         store[u32](builtin.addr(entry) + CHUNK_RECORD_STATE_OFFSET, LEASED)
         store[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET, *at[usize](builtin.addr(pool) + CHUNK_POOL_CHECKED_OUT_OFFSET) + (1))
     }
     track_acquire(address, CHUNK_BYTES)
     return address
+}
+
+@export("kova_mem_acquire_raw_chunk")
+@io
+fn kova_acquire_raw_chunk() -> usize {
+    unsafe { keel_mem_lock_chunks() }
+    let entry = acquire_chunk(pool_global())
+    unsafe { keel_mem_unlock_chunks() }
+    if entry == 0 { return 0 }
+    return unsafe { (*at[ChunkRecord](entry)).base }
+}
+
+@export("kova_mem_release_raw_chunk")
+@io
+fn kova_release_raw_chunk(base: usize) {
+    if base == 0 { return }
+    unsafe { keel_mem_lock_chunks() }
+    let entry = find_chunk(base)
+    if entry != 0 { release_chunk(entry, false) }
+    unsafe { keel_mem_unlock_chunks() }
 }
 
 @io
@@ -479,15 +535,18 @@ pub fn acquire_arena_chunk(kind: u32, bytes: usize) -> usize {
 @io
 pub fn quarantine_chunk(address: usize) {
     unsafe {
+        let _ = keel_mem_current_cache()
         let base = (*at[ChunkRecord](address)).base
         detach_chunk(address)
         if !keel_mem_page_protect(base, true) {
+            if asan_active() { asan_unpoison(base, CHUNK_BYTES) }
             keel_mem_page_free(base)
             return
         }
         let evicted = (*storage()).quarantined[(*storage()).quarantine_next as i64]
         if evicted != 0 {
             if !keel_mem_page_protect(evicted, false) { abort() }
+            if asan_active() { asan_unpoison(evicted, CHUNK_BYTES) }
             keel_mem_page_free(evicted)
         }
         store[usize](builtin.addr(storage()) + POOL_STORAGE_QUARANTINED_OFFSET + ((*storage()).quarantine_next) as usize * builtin.size_of[usize]() as usize, base)
@@ -508,6 +567,7 @@ fn release_chunk(address: usize, reclaim: bool) {
             return
         }
         if sanitize_enabled() {
+            if asan_active() { asan_unpoison(base, CHUNK_BYTES) }
             let _ = memset(base, POISON, CHUNK_BYTES)
             if quarantine_enabled() { quarantine_chunk(address); return }
         }
@@ -519,6 +579,7 @@ fn release_chunk(address: usize, reclaim: bool) {
         if (reclaim || count >= RECLAIM_WATERMARK) && keel_mem_page_reclaim(base) {
             store[u64](builtin.addr(pool) + CHUNK_POOL_LAZY_RECLAIMS_OFFSET, (*pool).lazy_reclaims.wrapping_add(1))
         }
+        if asan_active() { asan_poison(base + 64, CHUNK_BYTES - 64) }
         store[u32](builtin.addr(entry) + CHUNK_RECORD_KIND_OFFSET, RAW)
         store[u32](builtin.addr(entry) + CHUNK_RECORD_STATE_OFFSET, CACHED)
         store[usize](builtin.addr(pool) + (count) as usize * builtin.size_of[usize]() as usize, base)

@@ -151,7 +151,9 @@ typedef struct kova_llvm_bridge_link_options {
 enum {
     KOVA_LLVM_BRIDGE_SANITIZER_NONE = 0,
     KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS = 1,
-    KOVA_LLVM_BRIDGE_SANITIZER_THREAD = 2
+    KOVA_LLVM_BRIDGE_SANITIZER_THREAD = 2,
+    KOVA_LLVM_BRIDGE_SANITIZER_LEAK = 3,
+    KOVA_LLVM_BRIDGE_SANITIZER_ADDRESS_LEAK = 4
 };
 
 enum {
@@ -166,7 +168,8 @@ enum {
     KOVA_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN    = 1u << 8,
     KOVA_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM    = 1u << 9,
     KOVA_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES = 1u << 10,
-    KOVA_OBS_PIR_FLAG_OFF                     = 1u << 11
+    KOVA_OBS_PIR_FLAG_OFF                     = 1u << 11,
+    KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM    = 1u << 12
 };
 
 typedef struct kova_llvm_bridge_pir_options {

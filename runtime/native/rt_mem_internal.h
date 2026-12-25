@@ -53,5 +53,8 @@ typedef struct {
 
 void keel_mem_drain_shared_cache(void);
 void kova_mem_destroy_thread_cache(arena_cache_t* cache);
+bool keel_mem_asan_active(void);
+void keel_mem_asan_poison(void* addr, size_t size);
+void keel_mem_asan_unpoison(void* addr, size_t size);
 #endif
 #endif /* !__cplusplus */
