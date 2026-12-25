@@ -1,0 +1,180 @@
+//! Exact SerdePathError.path regression tests verifying bottom-up Err path
+//! assembly matches the canonical "$" root / ".field" / "[index]" format.
+
+import std.collections.{Vec}
+import std.serde.{
+    serde,
+    SerdePathError,
+    Encoder,
+    Decoder,
+    Serialize,
+    Deserialize,
+    JsonEncoder,
+    JsonDecoder,
+    serialize_value,
+    deserialize_value,
+    failure,
+}
+
+@serde(deny_unknown_fields: true)
+pub struct LeafMeta {
+    @serde(rename: "wire_name")
+    pub name: String,
+    pub count: i64,
+    pub tags: Vec[String],
+}
+
+pub struct Entry {
+    pub id: i64,
+    pub meta: LeafMeta,
+    @serde(skip: true)
+    pub ignored: i64,
+}
+
+pub struct Envelope {
+    pub items: Vec[Entry],
+}
+
+@serde(custom: true)
+pub struct AlwaysFailRelCodec {
+    pub v: i64,
+}
+
+impl Serialize for AlwaysFailRelCodec {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        return Err(failure("$.inner_sub", "rel serialize fail"))
+    }
+}
+
+impl Deserialize for AlwaysFailRelCodec {
+    pub fn deserialize[D: Decoder](dec: D) -> Result[AlwaysFailRelCodec, SerdePathError] {
+        let _ = dec
+        return Err(failure("$.inner_sub", "rel deserialize fail"))
+    }
+}
+
+@serde(custom: true)
+pub struct AlwaysFailBareCodec {
+    pub v: i64,
+}
+
+impl Serialize for AlwaysFailBareCodec {
+    pub fn serialize[E: Encoder](self, mut enc: E) -> Result[void, SerdePathError] {
+        return Err(failure("ignored_label", "bare serialize fail"))
+    }
+}
+
+impl Deserialize for AlwaysFailBareCodec {
+    pub fn deserialize[D: Decoder](dec: D) -> Result[AlwaysFailBareCodec, SerdePathError] {
+        let _ = dec
+        return Err(failure("ignored_label", "bare deserialize fail"))
+    }
+}
+
+pub struct CustomHost {
+    pub rel_list: Vec[AlwaysFailRelCodec],
+    pub bare: AlwaysFailBareCodec,
+}
+
+pub struct BareHost {
+    pub bare: AlwaysFailBareCodec,
+}
+
+@test
+fn nested_array_and_renamed_field_error_paths_exact() {
+    // Type mismatch inside $.items[1].meta.tags[2]
+    let raw = "{\"items\":[{\"id\":1,\"meta\":{\"wire_name\":\"ok\",\"count\":2,\"tags\":[\"a\"]}},{\"id\":2,\"meta\":{\"wire_name\":\"ok2\",\"count\":3,\"tags\":[\"x\",\"y\",123]}}]}"
+    let dec = JsonDecoder.open(raw)
+    match deserialize_value[Envelope, JsonDecoder](dec) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.items[1].meta.tags[2]")
+            assert_eq(err.message, "expected string")
+        },
+    }
+
+    // Missing required renamed field -> $.items[0].meta.wire_name
+    let raw_missing = "{\"items\":[{\"id\":1,\"meta\":{\"count\":2,\"tags\":[]}}]}"
+    match deserialize_value[Envelope, JsonDecoder](JsonDecoder.open(raw_missing)) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.items[0].meta.wire_name")
+            assert_eq(err.message, "missing field")
+        },
+    }
+
+    // Duplicate field -> $.items[0].meta.count
+    let raw_dup = "{\"items\":[{\"id\":1,\"meta\":{\"wire_name\":\"a\",\"count\":1,\"count\":2,\"tags\":[]}}]}"
+    match deserialize_value[Envelope, JsonDecoder](JsonDecoder.open(raw_dup)) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.items[0].meta.count")
+            assert_eq(err.message, "duplicate field")
+        },
+    }
+
+    // Unknown field under deny_unknown_fields -> $.items[0].meta.extra
+    let raw_unk = "{\"items\":[{\"id\":1,\"meta\":{\"wire_name\":\"a\",\"count\":1,\"tags\":[],\"extra\":true}}]}"
+    match deserialize_value[Envelope, JsonDecoder](JsonDecoder.open(raw_unk)) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.items[0].meta.extra")
+            assert_eq(err.message, "unknown field")
+        },
+    }
+
+    // Invalid skipped field value -> $.ignored
+    let raw_skip = "{\"id\":1,\"ignored\":not_json,\"meta\":{\"wire_name\":\"a\",\"count\":1,\"tags\":[]}}"
+    match deserialize_value[Entry, JsonDecoder](JsonDecoder.open(raw_skip)) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.ignored")
+            assert_eq(err.message, "invalid skipped value")
+        },
+    }
+}
+
+@test
+fn custom_codec_relative_and_bare_paths_exact() {
+    // Serialize relative '$' error inside Vec field -> $.rel_list[0].inner_sub
+    let mut rels = Vec[AlwaysFailRelCodec].new()
+    rels.push(AlwaysFailRelCodec { v: 1 })
+    let host = CustomHost { rel_list: move rels, bare: AlwaysFailBareCodec { v: 2 } }
+    let mut enc = JsonEncoder.new()
+    match serialize_value[CustomHost, JsonEncoder](move host, mut enc) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.rel_list[0].inner_sub")
+            assert_eq(err.message, "rel serialize fail")
+        },
+    }
+
+    // Serialize bare (non-'$') error -> $.bare
+    let bhost = BareHost { bare: AlwaysFailBareCodec { v: 2 } }
+    let mut enc2 = JsonEncoder.new()
+    match serialize_value[BareHost, JsonEncoder](move bhost, mut enc2) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.bare")
+            assert_eq(err.message, "bare serialize fail")
+        },
+    }
+
+    // Deserialize relative '$' error -> $.rel_list[0].inner_sub
+    match deserialize_value[CustomHost, JsonDecoder](JsonDecoder.open("{\"rel_list\":[1],\"bare\":2}")) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.rel_list[0].inner_sub")
+            assert_eq(err.message, "rel deserialize fail")
+        },
+    }
+
+    // Deserialize bare (non-'$') error -> $.bare
+    match deserialize_value[BareHost, JsonDecoder](JsonDecoder.open("{\"bare\":2}")) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.path, "$.bare")
+            assert_eq(err.message, "bare deserialize fail")
+        },
+    }
+}

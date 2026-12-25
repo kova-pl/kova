@@ -87,59 +87,76 @@ fn wire_name(name: String, rule: serde) -> String {
 }
 
 // Custom codecs report paths relative to their own root.
-fn at_path(path: String, err: SerdePathError) -> SerdePathError {
+// Strip any leading '$' so paths can be assembled bottom-up only on Err unwinding.
+fn normalize_rel(err: SerdePathError) -> SerdePathError {
     if err.path.len() > 0 && err.path[0] == 36 {
-        return failure(path + err.path[1..err.path.len()], err.message)
+        return failure(err.path[1..err.path.len()], err.message)
     }
-    return failure(path, err.message)
+    return failure("", err.message)
 }
 
-fn send[E: Encoder](mut enc: E, event: Event, path: String) -> Result[void, SerdePathError] {
-    enc.emit(event) catch { return Err(failure(path, "encoder rejected event")) }
+fn prepend_field(key: String, err: SerdePathError) -> SerdePathError {
+    return failure("." + key + err.path, err.message)
+}
+
+fn prepend_index(idx: i64, err: SerdePathError) -> SerdePathError {
+    return failure(f"[{idx}]" + err.path, err.message)
+}
+
+fn with_root(err: SerdePathError) -> SerdePathError {
+    if err.path.len() > 0 && err.path[0] == 36 {
+        return err
+    }
+    return failure("$" + err.path, err.message)
+}
+
+fn send[E: Encoder](mut enc: E, event: Event) -> Result[void, SerdePathError] {
+    enc.emit(event) catch { return Err(failure("", "encoder rejected event")) }
     return Ok(void)
 }
 
 pub fn serialize_value[T, E: Encoder](move val: T, mut enc: E) -> Result[void, SerdePathError] {
-    return write_value[T, E](move val, mut enc, "$", 0)
+    write_value[T, E](move val, mut enc, 0) catch err { return Err(with_root(err)) }
+    return Ok(void)
 }
 
-fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
-    if depth > 32 { return Err(failure(path, "depth limit")) }
+fn write_value[T, E: Encoder](move val: T, mut enc: E, depth: i64) -> Result[void, SerdePathError] {
+    if depth > 32 { return Err(failure("", "depth limit")) }
     comptime for slot in meta.fields(comptime SerdeSlot[T]) {
         comptime if slot.is_string {
-            return send[E](mut enc, Event.Text(val), path)
+            return send[E](mut enc, Event.Text(val))
         } else comptime if slot.is_bool {
-            return send[E](mut enc, Event.Boolean(val), path)
+            return send[E](mut enc, Event.Boolean(val))
         } else comptime if slot.is_int {
             comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled && slot.type_name == "i64" {
-                enc.signed_integer(val) catch err { return Err(at_path(path, err)) }
+                enc.signed_integer(val) catch err { return Err(normalize_rel(err)) }
                 return Ok(void)
             } else comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled && slot.type_name == "u64" {
-                enc.unsigned_integer(val) catch err { return Err(at_path(path, err)) }
+                enc.unsigned_integer(val) catch err { return Err(normalize_rel(err)) }
                 return Ok(void)
             } else {
-                return send[E](mut enc, Event.Integer(f"{val}"), path)
+                return send[E](mut enc, Event.Integer(f"{val}"))
             }
         } else comptime if slot.is_float {
-            return send[E](mut enc, Event.Float(builtin.lossy_to[f64](val)), path)
+            return send[E](mut enc, Event.Float(builtin.lossy_to[f64](val)))
         } else comptime if slot.is_optional {
             if let Some(move item) = val {
-                send[E](mut enc, Event.Present, path)?
-                return write_value(move item, mut enc, path, depth + 1)
+                send[E](mut enc, Event.Present)?
+                return write_value(move item, mut enc, depth + 1)
             }
-            return send[E](mut enc, Event.Null, path)
+            return send[E](mut enc, Event.Null)
         } else comptime if slot.is_vec {
-            return write_seq(move val, mut enc, path, depth)
+            return write_seq(move val, mut enc, depth)
         } else comptime if slot.is_struct {
             comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
-                val.serialize[E](mut enc) catch err { return Err(at_path(path, err)) }
+                val.serialize[E](mut enc) catch err { return Err(normalize_rel(err)) }
                 return Ok(void)
             } else {
                 comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled {
-                    enc.begin_record() catch err { return Err(at_path(path, err)) }
+                    enc.begin_record() catch err { return Err(normalize_rel(err)) }
                 } else {
                     let policy = meta.attr[T, serde]() ?? EMPTY
-                    send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+                    send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)))?
                 }
                 comptime for field in meta.fields(comptime T) {
                     let rule = comptime (field.attr[serde]() ?? EMPTY)
@@ -155,63 +172,67 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
                         // Keep the event protocol for custom encoders and compound values.
                         comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled &&
                             (field.is_string || field.is_bool || field.type_name == "i64" || field.type_name == "u64") {
-                            if depth >= 32 { return Err(failure(path + "." + key, "depth limit")) }
-                            let child = path + "." + key
+                            if depth >= 32 { return Err(failure("." + key, "depth limit")) }
                             comptime if field.is_string {
-                                enc.field_str(key, field.get(val)) catch err { return Err(at_path(child, err)) }
+                                enc.field_str(key, field.get(val)) catch err { return Err(prepend_field(key, normalize_rel(err))) }
                             } else comptime if field.is_bool {
-                                enc.field_bool(key, field.get(val)) catch err { return Err(at_path(child, err)) }
+                                enc.field_bool(key, field.get(val)) catch err { return Err(prepend_field(key, normalize_rel(err))) }
                             } else comptime if field.type_name == "u64" {
-                                enc.field_u64(key, field.get(val)) catch err { return Err(at_path(child, err)) }
+                                enc.field_u64(key, field.get(val)) catch err { return Err(prepend_field(key, normalize_rel(err))) }
                             } else {
-                                enc.field_i64(key, field.get(val)) catch err { return Err(at_path(child, err)) }
+                                enc.field_i64(key, field.get(val)) catch err { return Err(prepend_field(key, normalize_rel(err))) }
                             }
                         } else {
-                            send[E](mut enc, Event.Field(key), path)?
-                            let child = path + "." + key
+                            send[E](mut enc, Event.Field(key))?
                             comptime if field.is_vec {
-                                if depth >= 32 { return Err(failure(child, "depth limit")) }
-                                send[E](mut enc, Event.BeginSeq, child)?
+                                if depth >= 32 { return Err(failure("." + key, "depth limit")) }
+                                send[E](mut enc, Event.BeginSeq) catch err { return Err(prepend_field(key, err)) }
                                 let mut j: i64 = 0
                                 while j < field.get(val).len() {
-                                    write_value(field.get(val).index_get(j), mut enc, child + f"[{j}]", depth + 2)?
+                                    write_value(field.get(val).index_get(j), mut enc, depth + 2) catch err {
+                                        return Err(prepend_field(key, prepend_index(j, err)))
+                                    }
                                     j += 1
                                 }
-                                send[E](mut enc, Event.EndSeq, child)?
+                                send[E](mut enc, Event.EndSeq) catch err { return Err(prepend_field(key, err)) }
                             } else {
                                 let member = field.get(val)
-                                write_value(move member, mut enc, child, depth + 1)?
+                                write_value(move member, mut enc, depth + 1) catch err {
+                                    return Err(prepend_field(key, err))
+                                }
                             }
                         }
                     }
                 }
                 comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled {
-                    enc.end_record() catch err { return Err(at_path(path, err)) }
+                    enc.end_record() catch err { return Err(normalize_rel(err)) }
                     return Ok(void)
                 } else {
-                    return send[E](mut enc, Event.EndStruct, path)
+                    return send[E](mut enc, Event.EndStruct)
                 }
             }
         } else {
             comptime for variant in meta.variants[T]() {
                 comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
                 if (val).ordinal() == variant.index {
-                    return send[E](mut enc, Event.Variant(wire_name(variant.name, comptime (variant.attr[serde]() ?? EMPTY))), path)
+                    return send[E](mut enc, Event.Variant(wire_name(variant.name, comptime (variant.attr[serde]() ?? EMPTY))))
                 }
             }
-            return Err(failure(path, "invalid ordinal"))
+            return Err(failure("", "invalid ordinal"))
         }
     }
 }
 
-fn write_seq[U, E: Encoder](move values: Vec[U], mut enc: E, path: String, depth: i64) -> Result[void, SerdePathError] {
-    send[E](mut enc, Event.BeginSeq, path)?
+fn write_seq[U, E: Encoder](move values: Vec[U], mut enc: E, depth: i64) -> Result[void, SerdePathError] {
+    send[E](mut enc, Event.BeginSeq)?
     let mut i: i64 = 0
     while i < values.len() {
-        write_value(values.index_get(i), mut enc, path + f"[{i}]", depth + 1)?
+        write_value(values.index_get(i), mut enc, depth + 1) catch err {
+            return Err(prepend_index(i, err))
+        }
         i += 1
     }
-    return send[E](mut enc, Event.EndSeq, path)
+    return send[E](mut enc, Event.EndSeq)
 }
 
 // Private marker for the built-in JSON adapters during specialization.
