@@ -1189,22 +1189,37 @@ pub fn h2c_clear_move_flags(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span:
     if lid != HIR_NONE {
         let syms_to_clear = DomainVec[u32].with_capacity(4)
         defer syms_to_clear.drop()
-        if let Some(fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
+        if let Some(_fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
             let pfi = h2c_find_partial_move_field_idx(ctx, lid, span)
+            let df_keys = pb.drop_field_flag_syms.keys()
+            defer df_keys.drop()
             if pfi >= 0 {
-                if let Some(fdf_sym) = pb.drop_field_flag_syms.get(h2c_field_df_key(lid, pfi)) {
-                    syms_to_clear.push(fdf_sym)
+                let fkey = h2c_field_df_key(lid, pfi)
+                let fsub = fkey + "."
+                let mut ki: i64 = 0
+                while ki < df_keys.len() {
+                    let dk = df_keys.index_get(ki)
+                    if dk == fkey || starts_with(dk, fsub) {
+                        if let Some(fdf_sym) = pb.drop_field_flag_syms.get(dk) {
+                            syms_to_clear.push(fdf_sym)
+                        }
+                    }
+                    ki += 1
                 }
             } else {
                 if let Some(wdf_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
                     syms_to_clear.push(wdf_sym)
                 }
-                let mut fi: i64 = 0
-                while fi < hir_i64(fcnt_u32) {
-                    if let Some(fdf_sym) = pb.drop_field_flag_syms.get(h2c_field_df_key(lid, fi)) {
-                        syms_to_clear.push(fdf_sym)
+                let lsub = h2c_drop_field_key(lid, ".")
+                let mut ki: i64 = 0
+                while ki < df_keys.len() {
+                    let dk = df_keys.index_get(ki)
+                    if starts_with(dk, lsub) {
+                        if let Some(fdf_sym) = pb.drop_field_flag_syms.get(dk) {
+                            syms_to_clear.push(fdf_sym)
+                        }
                     }
-                    fi += 1
+                    ki += 1
                 }
             }
         } else if let Some(df_sym) = pb.drop_flag_syms.get(hir_i64(lid)) {
@@ -2376,9 +2391,9 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                             while fi > 0 {
                                 fi -= 1
                                 let fkey = h2c_field_df_key(lid, fi)
+                                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                                 if let Some(fdf_sym) = pb.drop_field_flag_syms.get(fkey) {
-                                    let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
-                                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                                     let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
                                     let fname = ctx.hir.pool.sym_text(fd.name_sym)
                                     let phys_fi = h2c_resolve_struct_field_idx(ctx, lhs_cb_ty, fname)
@@ -2394,6 +2409,34 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                                         let br = h2c_emit_guarded_drop_branch(mut ctx, pb, fdf_sym, old_drops, st.span)?
                                         stmt_insts.push(br.0)
                                         pb = br.1
+                                    }
+                                } else {
+                                    let fsub = fkey + "."
+                                    let mut has_nested = false
+                                    let df_keys = pb.drop_field_flag_syms.keys()
+                                    defer df_keys.drop()
+                                    let mut ki: i64 = 0
+                                    while ki < df_keys.len() {
+                                        if starts_with(df_keys.index_get(ki), fsub) {
+                                            has_nested = true
+                                            break
+                                        }
+                                        ki += 1
+                                    }
+                                    if has_nested {
+                                        let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
+                                        let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                                        let phys_fi = h2c_resolve_struct_field_idx(ctx, lhs_cb_ty, fname)
+                                        if phys_fi != CBPIR_NONE {
+                                            let fsym = ctx.pool.intern_sym(fname)?
+                                            let fcb_ty = h2c_map_ty(ctx, ftid)
+                                            let old_val = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+                                            let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, old_val, phys_fi, fsym, st.span)
+                                            pb = h2c_emit_guarded_drop_insts(
+                                                mut ctx, pb, fval, ftid, lid,
+                                                "." + hir_fmt_i64(fi), stmt_insts, st.span, stmt_insts,
+                                            )?
+                                        }
                                     }
                                 }
                             }
@@ -2543,15 +2586,20 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                 pb = sr_t.1
             }
             if reactivate_field_lid != HIR_NONE {
-                let mut fi: i64 = 0
-                while fi < reactivate_field_cnt {
-                    let fkey = h2c_field_df_key(reactivate_field_lid, fi)
-                    if let Some(fdf_sym) = pb.drop_field_flag_syms.get(fkey) {
-                        let sr_t = h2c_emit_set_bool_sym(mut ctx, pb, fdf_sym, true, st.span)?
-                        stmt_insts.push(sr_t.0)
-                        pb = sr_t.1
+                let lsub = h2c_drop_field_key(reactivate_field_lid, ".")
+                let df_keys = pb.drop_field_flag_syms.keys()
+                defer df_keys.drop()
+                let mut ki: i64 = 0
+                while ki < df_keys.len() {
+                    let dk = df_keys.index_get(ki)
+                    if starts_with(dk, lsub) {
+                        if let Some(fdf_sym) = pb.drop_field_flag_syms.get(dk) {
+                            let sr_t = h2c_emit_set_bool_sym(mut ctx, pb, fdf_sym, true, st.span)?
+                            stmt_insts.push(sr_t.0)
+                            pb = sr_t.1
+                        }
                     }
-                    fi += 1
+                    ki += 1
                 }
             }
         } else {

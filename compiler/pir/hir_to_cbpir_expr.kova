@@ -254,15 +254,40 @@ fn h2c_field_drop_key(ctx: H2cCtx, expr_id: u32) -> String {
 fn h2c_mark_consumed_field(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, key: String,
                            cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     if key == "" { return Ok((val_id, pb)) }
-    if let Some(df_sym) = pb.drop_field_flag_syms.get(key) {
+    let sub = key + "."
+    let syms = DomainVec[u32].with_capacity(4)
+    defer syms.drop()
+    let df_keys = pb.drop_field_flag_syms.keys()
+    defer df_keys.drop()
+    let mut ki: i64 = 0
+    while ki < df_keys.len() {
+        let dk = df_keys.index_get(ki)
+        if dk == key || starts_with(dk, sub) {
+            if let Some(df_sym) = pb.drop_field_flag_syms.get(dk) {
+                syms.push(df_sym)
+            }
+        }
+        ki += 1
+    }
+    if syms.len() > 0 {
         let bid = pb.reserve_block(0)
-        let sr = h2c_emit_set_bool_sym(mut ctx, pb, df_sym, false, span)?
-        let set_false = sr.0
-        pb = sr.1
+        let set_insts = DomainVec[u32].with_capacity(syms.len())
+        defer set_insts.drop()
+        let mut si: i64 = 0
+        while si < syms.len() {
+            let sr = h2c_emit_set_bool_sym(mut ctx, pb, syms.index_get(si), false, span)?
+            set_insts.push(sr.0)
+            pb = sr.1
+            si += 1
+        }
         let start = h2c_u32(ctx.pool.extra_u32.len())
-        let _ = ctx.pool.push_extra(set_false)?
+        si = 0
+        while si < set_insts.len() {
+            let _ = ctx.pool.push_extra(set_insts.index_get(si))?
+            si += 1
+        }
         pb.patch_block(bid, CbpirBlock {
-            insts_start: start, insts_len: 1, tail_inst: val_id,
+            insts_start: start, insts_len: h2c_u32(set_insts.len()), tail_inst: val_id,
             cleanups_start: 0, cleanups_len: 0, flags: 0,
         })
         let estart = h2c_u32(ctx.pool.extra_u32.len())
