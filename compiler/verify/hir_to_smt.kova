@@ -1,0 +1,2706 @@
+//! Direct In-Compiler `TypedHir -> SMT-LIB2` Verification Condition Generator.
+//!
+//! Translates real compiler `TypedHir` (`HirFunc`, `HirBody`, `HirBlock`,
+//! `HirStmt`, `HirExpr`, `HirPattern`, `HirTypeDef`, `HirInternPool`) plus
+//! `HirContract` (`@requires`, `@ensures`, `@invariant`, `@loop_invariant`)
+//! directly into exact two's-complement `QF_BV` / `QF_ABV` verification
+//! conditions with ZERO intermediate JSON and ZERO regex source parsing.
+package stage1.verify.hir_to_smt
+
+import stage1.kova_hir_model.{
+    HirBlock, HirContract, HirExpr, HirFunc, HirParam, HirPattern, HirStmt,
+    HirTypeDef, TypedHir,
+    HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
+    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
+    HIR_EFLAG_SUBSLICE,
+    HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
+    HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CHAR, HIR_EXPR_ENUM_CTOR,
+    HIR_EXPR_FIELD, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL,
+    HIR_EXPR_ORELSE, HIR_EXPR_STRUCT_LIT, HIR_EXPR_TUPLE_LIT,
+    HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
+    HIR_PAT_BIND, HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE,
+    HIR_PAT_VARIANT, HIR_PAT_WILDCARD,
+    HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
+    HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
+    HIR_STMT_RETURN, HIR_STMT_WHILE,
+}
+import stage1.kova_hir_pool.{
+    HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
+    HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_OPT, HIR_TY_PTR_MUT, HIR_TY_REF,
+    HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
+    ExprId, TypeId, hir_i64,
+}
+import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{
+    SmtParamInfo, SmtScript, SmtType,
+    smt_and, smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
+    smt_cast_bv, smt_implies, smt_ite, smt_no_overflow_add,
+    smt_no_overflow_mul, smt_no_overflow_neg, smt_no_overflow_sub,
+    smt_not, smt_or, smt_safe_div, smt_safe_index, smt_safe_shift,
+    smt_sanitize_ident, smt_saturating_add, smt_saturating_mul,
+    smt_saturating_sub, smt_scalar_sort, smt_sort, smt_type_bool,
+    smt_type_bv, smt_type_from_hir, smt_type_unsupported, smt_type_void,
+    smt_unwrap_ref, smt_zero,
+}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, starts_with}
+
+// Verifier-specific loop invariant contract kind (extends HIR_CONTRACT_{REQUIRES=1,ENSURES=2,INVARIANT=3}
+// imported directly from `stage1.kova_hir_model` / `TypedHir.contracts`).
+pub const HIR_CONTRACT_LOOP_INVARIANT: u32 = 4
+
+// Token operator codes (matching compiler/kinds.kova)
+const V_TOK_EQEQ: i64 = 11
+const V_TOK_NE: i64 = 12
+const V_TOK_LE: i64 = 13
+const V_TOK_GE: i64 = 14
+const V_TOK_ANDAND: i64 = 15
+const V_TOK_OROR: i64 = 16
+const V_TOK_PLUS_EQ: i64 = 18
+const V_TOK_MINUS_EQ: i64 = 19
+const V_TOK_BANG: i64 = 33
+const V_TOK_PERCENT: i64 = 37
+const V_TOK_AMP: i64 = 38
+const V_TOK_STAR: i64 = 42
+const V_TOK_PLUS: i64 = 43
+const V_TOK_MINUS: i64 = 45
+const V_TOK_SLASH: i64 = 47
+const V_TOK_LT: i64 = 60
+const V_TOK_EQ: i64 = 61
+const V_TOK_GT: i64 = 62
+const V_TOK_CARET: i64 = 94
+const V_TOK_PIPE: i64 = 124
+const V_TOK_TILDE: i64 = 126
+const V_TOK_SHL: i64 = 256
+const V_TOK_SHR: i64 = 257
+const V_TOK_MUL_EQ: i64 = 258
+const V_TOK_DIV_EQ: i64 = 259
+const V_TOK_MOD_EQ: i64 = 260
+const V_TOK_AND_EQ: i64 = 261
+const V_TOK_OR_EQ: i64 = 262
+const V_TOK_XOR_EQ: i64 = 263
+const V_TOK_SHL_EQ: i64 = 264
+const V_TOK_SHR_EQ: i64 = 265
+
+// ── Verification Condition Output Model ───────────────────────────────────────
+
+pub struct VerifyVcGoal {
+    pub fn_name: String,
+    pub goal_name: String,
+    pub kind: String,
+    pub proof_mode: String,
+    pub detail: String,
+    pub span: AstSpan,
+    pub smt2: String,
+    pub value_smt2: String,
+    pub params: DomainVec[SmtParamInfo],
+}
+
+impl VerifyVcGoal {
+    pub fn destroy(self) -> void {
+        self.params.destroy()
+    }
+}
+
+pub struct FnVerifyBundle {
+    pub fn_name: String,
+    pub proof_mode: String,
+    pub unsupported_reason: String,
+    pub span: AstSpan,
+    pub goals: DomainVec[VerifyVcGoal],
+}
+
+impl FnVerifyBundle {
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.goals.len() {
+            self.goals.index_get(i).destroy()
+            i += 1
+        }
+        self.goals.destroy()
+    }
+}
+
+// ── Symbolic Value & SSA Execution State ──────────────────────────────────────
+
+struct SymVal {
+    expr: String,
+    len_expr: String,
+    prefix: String,
+    ty: SmtType,
+    hir_tid: TypeId,
+}
+
+fn sym_void() -> SymVal {
+    return SymVal {
+        expr: "true",
+        len_expr: "",
+        prefix: "",
+        ty: smt_type_void(),
+        hir_tid: HIR_TID_VOID,
+    }
+}
+
+fn sym_bool(expr: String) -> SymVal {
+    return SymVal {
+        expr: expr,
+        len_expr: "",
+        prefix: "",
+        ty: smt_type_bool(),
+        hir_tid: HIR_TID_BOOL,
+    }
+}
+
+fn sym_scalar(expr: String, ty: SmtType, tid: TypeId) -> SymVal {
+    return SymVal {
+        expr: expr,
+        len_expr: "",
+        prefix: "",
+        ty: ty,
+        hir_tid: tid,
+    }
+}
+
+struct PendingVc {
+    name: String,
+    kind: String,
+    detail: String,
+    span: AstSpan,
+    goal_expr: String,
+}
+
+struct SymState {
+    keys: DomainVec[String],
+    vals: DomainVec[SymVal],
+    path_cond: String,
+    returned: String,
+    broken: String,
+    continued: String,
+    has_ret: bool,
+    ret_val: SymVal,
+}
+
+impl SymState {
+    fn new() -> SymState {
+        return SymState {
+            keys: DomainVec[String].with_capacity(32),
+            vals: DomainVec[SymVal].with_capacity(32),
+            path_cond: "true",
+            returned: "false",
+            broken: "false",
+            continued: "false",
+            has_ret: false,
+            ret_val: sym_void(),
+        }
+    }
+
+    fn clone_state(self) -> SymState {
+        let ks = DomainVec[String].with_capacity(self.keys.len() + 8)
+        let vs = DomainVec[SymVal].with_capacity(self.vals.len() + 8)
+        let mut i: i64 = 0
+        while i < self.keys.len() {
+            ks.push(self.keys.index_get(i))
+            vs.push(self.vals.index_get(i))
+            i += 1
+        }
+        return SymState {
+            keys: ks,
+            vals: vs,
+            path_cond: self.path_cond,
+            returned: self.returned,
+            broken: self.broken,
+            continued: self.continued,
+            has_ret: self.has_ret,
+            ret_val: self.ret_val,
+        }
+    }
+
+    fn destroy(self) -> void {
+        self.keys.destroy()
+        self.vals.destroy()
+    }
+
+    fn set(self, key: String, val: SymVal) -> void {
+        let mut i: i64 = 0
+        while i < self.keys.len() {
+            if self.keys.index_get(i) == key {
+                let mut mv = self.vals
+                mv.index_set(i, val)
+                return
+            }
+            i += 1
+        }
+        self.keys.push(key)
+        self.vals.push(val)
+    }
+
+    fn get(self, key: String) -> Option[SymVal] {
+        let mut i: i64 = 0
+        while i < self.keys.len() {
+            if self.keys.index_get(i) == key {
+                return Some(self.vals.index_get(i))
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn active(self) -> String {
+        return smt_and(
+            self.path_cond,
+            smt_and(smt_not(self.returned), smt_and(smt_not(self.broken), smt_not(self.continued))),
+        )
+    }
+}
+
+fn copy_state_into(mut dst: SymState, src: SymState) -> void {
+    dst.keys.clear()
+    dst.vals.clear()
+    let mut i: i64 = 0
+    while i < src.keys.len() {
+        dst.keys.push(src.keys.index_get(i))
+        dst.vals.push(src.vals.index_get(i))
+        i += 1
+    }
+    dst.returned = src.returned
+    dst.broken = src.broken
+    dst.continued = src.continued
+    dst.has_ret = src.has_ret
+    dst.ret_val = src.ret_val
+}
+
+struct VerifyCtx {
+    hir: TypedHir,
+    contracts: DomainVec[HirContract],
+    script: SmtScript,
+    vcs: DomainVec[PendingVc],
+    ssa_counter: i64,
+    unroll_bound: i64,
+    inline_depth: i64,
+    in_contract_eval: bool,
+    proof_mode: String,
+    unsupported: String,
+    call_stack: DomainVec[u32],
+    param_result_local: u32,
+    param_result_val: SymVal,
+    has_param_result: bool,
+    self_override_local: u32,
+    self_override_val: SymVal,
+    has_self_override: bool,
+}
+
+impl VerifyCtx {
+    fn fresh_name(mut self, prefix: String) -> (String, VerifyCtx) {
+        self.ssa_counter += 1
+        return (smt_sanitize_ident(prefix) + "_" + fmt_i64(self.ssa_counter), self)
+    }
+
+    fn fresh_const(mut self, prefix: String, sort: String) -> (String, VerifyCtx) {
+        let (name, next) = self.fresh_name(prefix)
+        self = next
+        self.script.add_decl(name, sort)
+        return (name, self)
+    }
+
+    fn bind_ssa(mut self, prefix: String, sort: String, expr: String) -> (String, VerifyCtx) {
+        let (name, next) = self.fresh_const(prefix, sort)
+        self = next
+        self.script.add_assert("(= " + name + " " + expr + ")")
+        return (name, self)
+    }
+
+    fn add_vc(self, name: String, kind: String, detail: String, span: AstSpan, goal_expr: String) -> void {
+        if goal_expr == "true" { return }
+        self.vcs.push(PendingVc {
+            name: name,
+            kind: kind,
+            detail: detail,
+            span: span,
+            goal_expr: goal_expr,
+        })
+    }
+
+    fn fail_unsupported(mut self, reason: String) -> VerifyCtx {
+        if self.unsupported == "" {
+            self.unsupported = reason
+        }
+        return self
+    }
+
+    fn in_call_stack(self, fn_id: u32) -> bool {
+        let mut i: i64 = 0
+        while i < self.call_stack.len() {
+            if self.call_stack.index_get(i) == fn_id { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn local_key(local_id: u32) -> String {
+    return "L" + fmt_i64(hir_i64(local_id))
+}
+
+fn field_key(prefix: String, fname: String) -> String {
+    return prefix + ".f." + fname
+}
+
+fn tuple_key(prefix: String, idx: i64) -> String {
+    return prefix + ".t." + fmt_i64(idx)
+}
+
+fn copy_aggregate_fields_between(dst_st: SymState, dst_prefix: String,
+                                 src_st: SymState, src_prefix: String) -> void {
+    if src_prefix == "" || dst_prefix == "" { return }
+    let tag = src_prefix + "."
+    let tag_len = byte_len(tag)
+    let n = src_st.keys.len()
+    let mut i: i64 = 0
+    while i < n {
+        let k = src_st.keys.index_get(i)
+        if starts_with(k, tag) {
+            let suffix = byte_slice(k, tag_len, byte_len(k))
+            let val = src_st.vals.index_get(i)
+            dst_st.set(dst_prefix + "." + suffix, val)
+        }
+        i += 1
+    }
+}
+
+fn copy_aggregate_fields(st: SymState, dst_prefix: String, src_prefix: String) -> void {
+    if src_prefix == dst_prefix { return }
+    copy_aggregate_fields_between(st, dst_prefix, st, src_prefix)
+}
+
+fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
+                          store_key: String, raw_tid: TypeId, record_param: bool,
+                          kova_name: String, depth: i64) -> (SymVal, VerifyCtx) {
+    if depth > 6 {
+        return (sym_void(), ctx.fail_unsupported("recursive aggregate depth exceeded for `" + kova_name + "`"))
+    }
+    let tid = smt_unwrap_ref(ctx.hir, raw_tid)
+    let ty = smt_type_from_hir(ctx.hir, tid)
+    if !ty.supported {
+        return (sym_void(), ctx.fail_unsupported("unsupported type `" + ty.type_name + "` for `" + kova_name + "`"))
+    }
+    if ty.is_void {
+        let v = sym_void()
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    if ty.is_bool || (!ty.is_array && !ty.is_struct && !ty.is_tuple && !ty.is_option && !ty.is_result) {
+        let sort = smt_sort(ty)
+        let (sym, next) = ctx.fresh_const(base_name, sort)
+        ctx = next
+        if record_param {
+            ctx.script.add_param(SmtParamInfo {
+                smt_name: sym,
+                kova_name: kova_name,
+                kova_type: ty.type_name,
+                bits: ty.bits,
+                signed: ty.signed,
+                is_bool: ty.is_bool,
+            })
+        }
+        if ty.is_enum {
+            // Constrain enum discriminant to valid variant tags.
+            let trow = ctx.hir.pool.type_row(tid)
+            if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+                if td.variant_len > 0 {
+                    let mut tag_disj = "false"
+                    let mut vi: i64 = 0
+                    while vi < hir_i64(td.variant_len) {
+                        let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                        let eq = "(= " + sym + " " + smt_bv_u64(builtin.to[u64](vd.tag), 64) + ")"
+                        tag_disj = smt_or(tag_disj, eq)
+                        vi += 1
+                    }
+                    ctx.script.add_assert(tag_disj)
+                }
+            }
+        }
+        let v = sym_scalar(sym, ty, tid)
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    if ty.is_array {
+        ctx.script.uses_arrays = true
+        let arr_sort = smt_array_sort(ty.elem_bits, ty.elem_is_bool)
+        let (arr_sym, n1) = ctx.fresh_const(base_name + "_data", arr_sort)
+        ctx = n1
+        let mut len_sym = ""
+        if ty.fixed_len >= 0 {
+            len_sym = smt_bv_i64(ty.fixed_len, 64)
+        } else {
+            let (ls, n2) = ctx.fresh_const(base_name + "_len", "(_ BitVec 64)")
+            ctx = n2
+            len_sym = ls
+            ctx.script.add_assert("(bvsge " + len_sym + " (_ bv0 64))")
+            if record_param {
+                ctx.script.add_param(SmtParamInfo {
+                    smt_name: len_sym,
+                    kova_name: kova_name + ".len",
+                    kova_type: "i64",
+                    bits: 64,
+                    signed: true,
+                    is_bool: false,
+                })
+            }
+        }
+        let v = SymVal { expr: arr_sym, len_expr: len_sym, prefix: store_key, ty: ty, hir_tid: tid }
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    if ty.is_struct {
+        let trow = ctx.hir.pool.type_row(tid)
+        if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
+            return (sym_void(), ctx.fail_unsupported("missing struct definition for `" + ty.type_name + "`"))
+        }
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fname = ctx.hir.pool.sym_text(fd.name_sym)
+            let fk = field_key(store_key, fname)
+            let (_fv, nc) = declare_symbolic_value(
+                ctx, st, base_name + "_" + fname, fk, fd.type_id,
+                record_param, kova_name + "." + fname, depth + 1,
+            )
+            ctx = nc
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            fi += 1
+        }
+        let v = SymVal { expr: store_key, len_expr: "", prefix: store_key, ty: ty, hir_tid: tid }
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    if ty.is_tuple {
+        let trow = ctx.hir.pool.type_row(tid)
+        let mut ti: i64 = 0
+        while ti < hir_i64(trow.extra_len) {
+            let etid = ctx.hir.pool.extra_at(trow.extra_start + builtin.truncate[u32](ti))
+            let tk = tuple_key(store_key, ti)
+            let (_ev, nc) = declare_symbolic_value(
+                ctx, st, base_name + "_t" + fmt_i64(ti), tk, etid,
+                record_param, kova_name + "." + fmt_i64(ti), depth + 1,
+            )
+            ctx = nc
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            ti += 1
+        }
+        let v = SymVal { expr: store_key, len_expr: "", prefix: store_key, ty: ty, hir_tid: tid }
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    if ty.is_option || ty.is_result {
+        let trow = ctx.hir.pool.type_row(tid)
+        let (tag_sym, n1) = ctx.fresh_const(base_name + "_tag", "Bool")
+        ctx = n1
+        st.set(store_key + ".tag", sym_bool(tag_sym))
+        if record_param {
+            ctx.script.add_param(SmtParamInfo {
+                smt_name: tag_sym,
+                kova_name: kova_name + (if ty.is_option { ".is_some" } else { ".is_ok" }),
+                kova_type: "bool",
+                bits: 1,
+                signed: false,
+                is_bool: true,
+            })
+        }
+        let ok_ty = trow.first
+        if ok_ty != HIR_NONE && ok_ty != HIR_TID_VOID {
+            let (_ov, n2) = declare_symbolic_value(
+                ctx, st, base_name + "_val", store_key + ".val", ok_ty,
+                record_param, kova_name + ".val", depth + 1,
+            )
+            ctx = n2
+        }
+        if ty.is_result && trow.second != HIR_NONE && trow.second != HIR_TID_VOID {
+            let (_ev, n3) = declare_symbolic_value(
+                ctx, st, base_name + "_err", store_key + ".err", trow.second,
+                record_param, kova_name + ".err", depth + 1,
+            )
+            ctx = n3
+        }
+        let v = SymVal { expr: tag_sym, len_expr: "", prefix: store_key, ty: ty, hir_tid: tid }
+        st.set(store_key, v)
+        return (v, ctx)
+    }
+    return (sym_void(), ctx.fail_unsupported("unsupported symbolic type `" + ty.type_name + "`"))
+}
+
+fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
+                 st_a: SymState, st_b: SymState, dst_st: SymState,
+                 dst_prefix: String) -> (SymVal, VerifyCtx) {
+    if a.ty.is_void && b.ty.is_void { return (sym_void(), ctx) }
+    if a.ty.is_struct || a.ty.is_tuple || a.ty.is_option || a.ty.is_result {
+        let mut pfx = dst_prefix
+        if pfx == "" {
+            let (fnm, n0) = ctx.fresh_name("agg_phi")
+            ctx = n0
+            pfx = fnm
+        }
+        // Merge every field under a.prefix and b.prefix.
+        let mut i: i64 = 0
+        while i < st_a.keys.len() {
+            let ka = st_a.keys.index_get(i)
+            let tag_a = a.prefix + "."
+            if a.prefix != "" && starts_with(ka, tag_a) {
+                let suf = byte_slice(ka, byte_len(tag_a), byte_len(ka))
+                let va = st_a.vals.index_get(i)
+                if let Some(vb) = st_b.get(b.prefix + "." + suf) {
+                    let (mv, nc) = merge_sym_val(ctx, cond, va, vb, st_a, st_b, dst_st, pfx + "." + suf)
+                    ctx = nc
+                    dst_st.set(pfx + "." + suf, mv)
+                } else {
+                    dst_st.set(pfx + "." + suf, va)
+                }
+            }
+            i += 1
+        }
+        if b.prefix != "" {
+            let tag_b = b.prefix + "."
+            i = 0
+            while i < st_b.keys.len() {
+                let kb = st_b.keys.index_get(i)
+                if starts_with(kb, tag_b) {
+                    let suf = byte_slice(kb, byte_len(tag_b), byte_len(kb))
+                    if dst_st.get(pfx + "." + suf).is_none() {
+                        dst_st.set(pfx + "." + suf, st_b.vals.index_get(i))
+                    }
+                }
+                i += 1
+            }
+        }
+        if a.ty.is_option || a.ty.is_result {
+            let te = smt_ite(cond, a.expr, b.expr)
+            let (ts, nc) = ctx.bind_ssa("phi_tag", "Bool", te)
+            ctx = nc
+            dst_st.set(pfx + ".tag", sym_bool(ts))
+            return (SymVal { expr: ts, len_expr: "", prefix: pfx, ty: a.ty, hir_tid: a.hir_tid }, ctx)
+        }
+        return (SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: a.ty, hir_tid: a.hir_tid }, ctx)
+    }
+    if a.ty.is_array {
+        let arr_sort = smt_array_sort(a.ty.elem_bits, a.ty.elem_is_bool)
+        let ae = if a.expr == b.expr { a.expr } else {
+            let (s, nc) = ctx.bind_ssa("phi_arr", arr_sort, smt_ite(cond, a.expr, b.expr))
+            ctx = nc
+            s
+        }
+        let le = if a.len_expr == b.len_expr { a.len_expr } else {
+            let (s, nc) = ctx.bind_ssa("phi_len", "(_ BitVec 64)", smt_ite(cond, a.len_expr, b.len_expr))
+            ctx = nc
+            s
+        }
+        return (SymVal { expr: ae, len_expr: le, prefix: dst_prefix, ty: a.ty, hir_tid: a.hir_tid }, ctx)
+    }
+    if a.expr == b.expr { return (a, ctx) }
+    let sort = smt_sort(a.ty)
+    let (phi, nc) = ctx.bind_ssa("phi", sort, smt_ite(cond, a.expr, b.expr))
+    ctx = nc
+    return (sym_scalar(phi, a.ty, a.hir_tid), ctx)
+}
+
+fn merge_states(mut ctx: VerifyCtx, cond: String, then_st: SymState, else_st: SymState,
+                base_path: String) -> (SymState, VerifyCtx) {
+    let mut out = SymState.new()
+    out.path_cond = base_path
+    let ret_e = smt_ite(cond, then_st.returned, else_st.returned)
+    let (ret_s, n1) = if ret_e == "true" || ret_e == "false" { (ret_e, ctx) } else { ctx.bind_ssa("ret_flag", "Bool", ret_e) }
+    ctx = n1
+    out.returned = ret_s
+    let brk_e = smt_ite(cond, then_st.broken, else_st.broken)
+    let (brk_s, n2) = if brk_e == "true" || brk_e == "false" { (brk_e, ctx) } else { ctx.bind_ssa("brk_flag", "Bool", brk_e) }
+    ctx = n2
+    out.broken = brk_s
+    let cnt_e = smt_ite(cond, then_st.continued, else_st.continued)
+    let (cnt_s, n2b) = if cnt_e == "true" || cnt_e == "false" { (cnt_e, ctx) } else { ctx.bind_ssa("cnt_flag", "Bool", cnt_e) }
+    ctx = n2b
+    out.continued = cnt_s
+
+    // Merge all variables present in then_st and else_st.
+    let mut i: i64 = 0
+    while i < then_st.keys.len() {
+        let k = then_st.keys.index_get(i)
+        let vt = then_st.vals.index_get(i)
+        if let Some(ve) = else_st.get(k) {
+            if vt.ty.is_struct || vt.ty.is_tuple {
+                out.set(k, SymVal { expr: k, len_expr: "", prefix: k, ty: vt.ty, hir_tid: vt.hir_tid })
+            } else {
+                let (mv, nc) = merge_sym_val(ctx, cond, vt, ve, then_st, else_st, out, k)
+                ctx = nc
+                out.set(k, mv)
+            }
+        } else {
+            out.set(k, vt)
+        }
+        i += 1
+    }
+    i = 0
+    while i < else_st.keys.len() {
+        let k = else_st.keys.index_get(i)
+        if out.get(k).is_none() {
+            out.set(k, else_st.vals.index_get(i))
+        }
+        i += 1
+    }
+
+    // Merge return values across branches.
+    if then_st.has_ret && else_st.has_ret {
+        out.has_ret = true
+        let (rv, nc) = merge_sym_val(ctx, cond, then_st.ret_val, else_st.ret_val, then_st, else_st, out, "RET")
+        ctx = nc
+        out.ret_val = rv
+    } else if then_st.has_ret {
+        out.has_ret = true
+        let mut rv = then_st.ret_val
+        if rv.prefix != "" {
+            copy_aggregate_fields_between(out, "RET", then_st, rv.prefix)
+            rv.prefix = "RET"
+        }
+        out.ret_val = rv
+    } else if else_st.has_ret {
+        out.has_ret = true
+        let mut rv = else_st.ret_val
+        if rv.prefix != "" {
+            copy_aggregate_fields_between(out, "RET", else_st, rv.prefix)
+            rv.prefix = "RET"
+        }
+        out.ret_val = rv
+    }
+    return (out, ctx)
+}
+
+fn assign_sym_val_guarded(mut ctx: VerifyCtx, mut st: SymState, key: String,
+                          new_val: SymVal, hint_name: String) -> VerifyCtx {
+    let active = st.active()
+    if active == "false" { return ctx }
+    if active == "true" || st.get(key).is_none() {
+        if new_val.ty.is_struct || new_val.ty.is_tuple || new_val.ty.is_option || new_val.ty.is_result {
+            copy_aggregate_fields(st, key, new_val.prefix)
+            let mut bound = new_val
+            bound.prefix = key
+            st.set(key, bound)
+        } else if new_val.ty.is_array || new_val.ty.is_void {
+            st.set(key, new_val)
+        } else {
+            let (ssa, ns) = ctx.bind_ssa(hint_name, smt_sort(new_val.ty), new_val.expr)
+            ctx = ns
+            st.set(key, sym_scalar(ssa, new_val.ty, new_val.hir_tid))
+        }
+        return ctx
+    }
+    if let Some(old_val) = st.get(key) {
+        if new_val.ty.is_struct || new_val.ty.is_tuple || new_val.ty.is_option || new_val.ty.is_result {
+            let new_snap = st.clone_state()
+            let old_snap = st.clone_state()
+            defer new_snap.destroy()
+            defer old_snap.destroy()
+            let (mv, nm) = merge_sym_val(ctx, active, new_val, old_val, new_snap, old_snap, st, key)
+            ctx = nm
+            st.set(key, mv)
+        } else if new_val.ty.is_array {
+            let (mv, nm) = merge_sym_val(ctx, active, new_val, old_val, st, st, st, key)
+            ctx = nm
+            st.set(key, mv)
+        } else if !new_val.ty.is_void {
+            let merged_expr = smt_ite(active, new_val.expr, old_val.expr)
+            let (ssa, ns) = ctx.bind_ssa(hint_name, smt_sort(new_val.ty), merged_expr)
+            ctx = ns
+            st.set(key, sym_scalar(ssa, new_val.ty, new_val.hir_tid))
+        }
+    }
+    return ctx
+}
+
+fn eval_structural_eq(mut ctx: VerifyCtx, st: SymState, lv: SymVal, rv: SymVal) -> (String, VerifyCtx) {
+    if lv.ty.is_array || rv.ty.is_array {
+        return ("false", ctx.fail_unsupported("equality comparison on slice/array `" + lv.ty.type_name + "` is not yet supported"))
+    }
+    if lv.ty.is_option {
+        let ltag = st.get(lv.prefix + ".tag") ?? { sym_bool(lv.expr) }
+        let rtag = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
+        let same_tag = "(= " + ltag.expr + " " + rtag.expr + ")"
+        let lval_opt = st.get(lv.prefix + ".val")
+        let rval_opt = st.get(rv.prefix + ".val")
+        if let Some(lval) = lval_opt {
+            if let Some(rval) = rval_opt {
+                let (veq, nc) = eval_structural_eq(ctx, st, lval, rval)
+                ctx = nc
+                return (smt_and(same_tag, smt_implies(ltag.expr, veq)), ctx)
+            }
+            if rtag.expr == "false" { return (same_tag, ctx) }
+            return ("false", ctx.fail_unsupported("missing Option payload in equality comparison"))
+        }
+        if let Some(_rval) = rval_opt {
+            if ltag.expr == "false" { return (same_tag, ctx) }
+            return ("false", ctx.fail_unsupported("missing Option payload in equality comparison"))
+        }
+        return (same_tag, ctx)
+    }
+    if lv.ty.is_result {
+        let ltag = st.get(lv.prefix + ".tag") ?? { sym_bool(lv.expr) }
+        let rtag = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
+        let mut eq = "(= " + ltag.expr + " " + rtag.expr + ")"
+        let lval_opt = st.get(lv.prefix + ".val")
+        let rval_opt = st.get(rv.prefix + ".val")
+        if let Some(lval) = lval_opt {
+            if let Some(rval) = rval_opt {
+                let (veq, nc) = eval_structural_eq(ctx, st, lval, rval)
+                ctx = nc
+                eq = smt_and(eq, smt_implies(ltag.expr, veq))
+            } else if rtag.expr != "false" {
+                return ("false", ctx.fail_unsupported("missing Result Ok payload in equality comparison"))
+            }
+        } else if rval_opt.is_some() && ltag.expr != "false" {
+            return ("false", ctx.fail_unsupported("missing Result Ok payload in equality comparison"))
+        }
+        let lerr_opt = st.get(lv.prefix + ".err")
+        let rerr_opt = st.get(rv.prefix + ".err")
+        if let Some(lerr) = lerr_opt {
+            if let Some(rerr) = rerr_opt {
+                let (eeq, nc) = eval_structural_eq(ctx, st, lerr, rerr)
+                ctx = nc
+                eq = smt_and(eq, smt_implies(smt_not(ltag.expr), eeq))
+            } else if rtag.expr != "true" {
+                return ("false", ctx.fail_unsupported("missing Result Err payload in equality comparison"))
+            }
+        } else if rerr_opt.is_some() && ltag.expr != "true" {
+            return ("false", ctx.fail_unsupported("missing Result Err payload in equality comparison"))
+        }
+        return (eq, ctx)
+    }
+    if lv.ty.is_struct {
+        let trow = ctx.hir.pool.type_row(smt_unwrap_ref(ctx.hir, lv.hir_tid))
+        if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
+            return ("false", ctx.fail_unsupported("missing struct definition for equality comparison"))
+        }
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let mut conj = "true"
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fname = ctx.hir.pool.sym_text(fd.name_sym)
+            let Some(lf) = st.get(field_key(lv.prefix, fname)) else {
+                return ("false", ctx.fail_unsupported("missing struct field `" + fname + "` in equality comparison"))
+            }
+            let Some(rf) = st.get(field_key(rv.prefix, fname)) else {
+                return ("false", ctx.fail_unsupported("missing struct field `" + fname + "` in equality comparison"))
+            }
+            let (feq, nc) = eval_structural_eq(ctx, st, lf, rf)
+            ctx = nc
+            if ctx.unsupported != "" { return ("false", ctx) }
+            conj = smt_and(conj, feq)
+            fi += 1
+        }
+        return (conj, ctx)
+    }
+    if lv.ty.is_tuple {
+        let trow = ctx.hir.pool.type_row(smt_unwrap_ref(ctx.hir, lv.hir_tid))
+        let mut conj = "true"
+        let mut ti: i64 = 0
+        while ti < hir_i64(trow.extra_len) {
+            let Some(lt) = st.get(tuple_key(lv.prefix, ti)) else {
+                return ("false", ctx.fail_unsupported("missing tuple element in equality comparison"))
+            }
+            let Some(rt) = st.get(tuple_key(rv.prefix, ti)) else {
+                return ("false", ctx.fail_unsupported("missing tuple element in equality comparison"))
+            }
+            let (teq, nc) = eval_structural_eq(ctx, st, lt, rt)
+            ctx = nc
+            if ctx.unsupported != "" { return ("false", ctx) }
+            conj = smt_and(conj, teq)
+            ti += 1
+        }
+        return (conj, ctx)
+    }
+    return ("(= " + lv.expr + " " + rv.expr + ")", ctx)
+}
+
+// ── Pattern Matching Helper ───────────────────────────────────────────────────
+
+fn eval_pattern_match(mut ctx: VerifyCtx, mut st: SymState, pat_id: u32,
+                      scrut: SymVal) -> (String, VerifyCtx) {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= ctx.hir.pats.len() {
+        return ("true", ctx)
+    }
+    let p = ctx.hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_WILDCARD {
+        return ("true", ctx)
+    }
+    if p.kind == HIR_PAT_BIND {
+        if p.local_id != HIR_NONE {
+            let lk = local_key(p.local_id)
+            st.set(lk, scrut)
+            if scrut.prefix != "" && scrut.prefix != lk {
+                copy_aggregate_fields(st, lk, scrut.prefix)
+            }
+        }
+        return ("true", ctx)
+    }
+    if p.kind == HIR_PAT_LIT {
+        let (lv, nc) = eval_expr(ctx, mut st, p.data0)
+        ctx = nc
+        if ctx.unsupported != "" { return ("false", ctx) }
+        return ("(= " + scrut.expr + " " + lv.expr + ")", ctx)
+    }
+    if p.kind == HIR_PAT_OR {
+        let pstart = hir_i64(p.data0)
+        let plen = hir_i64(p.data1)
+        let mut disj = "false"
+        let mut oi: i64 = 0
+        while oi < plen {
+            let sub_pid = ctx.hir.extra_u32.index_get(pstart + oi)
+            let (sc, nc) = eval_pattern_match(ctx, mut st, sub_pid, scrut)
+            ctx = nc
+            disj = smt_or(disj, sc)
+            oi += 1
+        }
+        return (disj, ctx)
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let vname = ctx.hir.pool.sym_text(p.data0)
+        if scrut.ty.is_option {
+            let tag_v = st.get(scrut.prefix + ".tag") ?? { sym_bool(scrut.expr) }
+            if vname == "Some" {
+                let mut cond = tag_v.expr
+                if p.data1 != HIR_NONE && hir_i64(p.data1) < ctx.hir.extra_u32.len() && p.flags > 0 {
+                    let sub_pid = ctx.hir.extra_u32.index_get(hir_i64(p.data1))
+                    if let Some(pay) = st.get(scrut.prefix + ".val") {
+                        let (pc, nc) = eval_pattern_match(ctx, mut st, sub_pid, pay)
+                        ctx = nc
+                        cond = smt_and(cond, pc)
+                    } else if tag_v.expr != "false" {
+                        return ("false", ctx.fail_unsupported("missing Option payload in `Some` pattern"))
+                    }
+                }
+                return (cond, ctx)
+            }
+            if vname == "None" {
+                return (smt_not(tag_v.expr), ctx)
+            }
+            return ("false", ctx.fail_unsupported("unknown Option variant `" + vname + "` in pattern"))
+        }
+        if scrut.ty.is_result {
+            let tag_v = st.get(scrut.prefix + ".tag") ?? { sym_bool(scrut.expr) }
+            if vname == "Ok" {
+                let mut cond = tag_v.expr
+                if p.flags > 0 && hir_i64(p.data1) < ctx.hir.extra_u32.len() {
+                    let sub_pid = ctx.hir.extra_u32.index_get(hir_i64(p.data1))
+                    if let Some(pay) = st.get(scrut.prefix + ".val") {
+                        let (pc, nc) = eval_pattern_match(ctx, mut st, sub_pid, pay)
+                        ctx = nc
+                        cond = smt_and(cond, pc)
+                    } else if tag_v.expr != "false" {
+                        return ("false", ctx.fail_unsupported("missing Result payload in `Ok` pattern"))
+                    }
+                }
+                return (cond, ctx)
+            }
+            if vname == "Err" {
+                let mut cond = smt_not(tag_v.expr)
+                if p.flags > 0 && hir_i64(p.data1) < ctx.hir.extra_u32.len() {
+                    let sub_pid = ctx.hir.extra_u32.index_get(hir_i64(p.data1))
+                    if let Some(pay) = st.get(scrut.prefix + ".err") {
+                        let (pc, nc) = eval_pattern_match(ctx, mut st, sub_pid, pay)
+                        ctx = nc
+                        cond = smt_and(cond, pc)
+                    } else if tag_v.expr != "true" {
+                        return ("false", ctx.fail_unsupported("missing Result error payload in `Err` pattern"))
+                    }
+                }
+                return (cond, ctx)
+            }
+            return ("false", ctx.fail_unsupported("unknown Result variant `" + vname + "` in pattern"))
+        }
+        // User-defined fieldless enum: match discriminant tag.
+        let trow = ctx.hir.pool.type_row(scrut.hir_tid)
+        if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+            let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if ctx.hir.pool.sym_text(vd.name_sym) == vname {
+                    if vd.payload_len > 0 || p.flags > 0 {
+                        return ("false", ctx.fail_unsupported("enum variant `" + vname + "` with payload is not yet supported"))
+                    }
+                    return ("(= " + scrut.expr + " " + smt_bv_u64(builtin.to[u64](vd.tag), 64) + ")", ctx)
+                }
+                vi += 1
+            }
+        }
+        return ("false", ctx.fail_unsupported("unresolved enum variant `" + vname + "` in pattern"))
+    }
+    if p.kind == HIR_PAT_TUPLE {
+        let pstart = hir_i64(p.data0)
+        let plen = hir_i64(p.data1)
+        let mut cond = "true"
+        let mut ti: i64 = 0
+        while ti < plen {
+            let sub_pid = ctx.hir.extra_u32.index_get(pstart + ti)
+            let Some(ev) = st.get(tuple_key(scrut.prefix, ti)) else {
+                return ("false", ctx.fail_unsupported("missing tuple element " + fmt_i64(ti) + " in pattern"))
+            }
+            let (pc, nc) = eval_pattern_match(ctx, mut st, sub_pid, ev)
+            ctx = nc
+            if ctx.unsupported != "" { return ("false", ctx) }
+            cond = smt_and(cond, pc)
+            ti += 1
+        }
+        return (cond, ctx)
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pstart = hir_i64(p.data0)
+        let pair_cnt = builtin.to[i64](p.flags)
+        let mut cond = "true"
+        let mut fi: i64 = 0
+        while fi < pair_cnt {
+            let fname = ctx.hir.pool.sym_text(ctx.hir.extra_u32.index_get(pstart + fi * 2))
+            let sub_pid = ctx.hir.extra_u32.index_get(pstart + fi * 2 + 1)
+            let Some(fv) = st.get(field_key(scrut.prefix, fname)) else {
+                return ("false", ctx.fail_unsupported("missing struct field `" + fname + "` in pattern"))
+            }
+            let (pc, nc) = eval_pattern_match(ctx, mut st, sub_pid, fv)
+            ctx = nc
+            if ctx.unsupported != "" { return ("false", ctx) }
+            cond = smt_and(cond, pc)
+            fi += 1
+        }
+        return (cond, ctx)
+    }
+    return ("false", ctx.fail_unsupported("unsupported match pattern kind"))
+}
+
+// ── Expression Evaluator (`HirExpr -> SymVal`) ────────────────────────────────
+
+fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv: SymVal,
+                  res_tid: TypeId, span: AstSpan) -> (SymVal, VerifyCtx) {
+    let active = st.active()
+    if op == V_TOK_ANDAND {
+        return (sym_bool(smt_and(lv.expr, rv.expr)), ctx)
+    }
+    if op == V_TOK_OROR {
+        return (sym_bool(smt_or(lv.expr, rv.expr)), ctx)
+    }
+    if op == V_TOK_EQEQ {
+        let (eq, nc) = eval_structural_eq(ctx, st, lv, rv)
+        return (sym_bool(eq), nc)
+    }
+    if op == V_TOK_NE {
+        let (eq, nc) = eval_structural_eq(ctx, st, lv, rv)
+        return (sym_bool(smt_not(eq)), nc)
+    }
+    let bits = lv.ty.bits
+    let signed = lv.ty.signed
+    if op == V_TOK_LT || op == V_TOK_LE || op == V_TOK_GT || op == V_TOK_GE {
+        let cmp = if op == V_TOK_LT { if signed { "bvslt" } else { "bvult" } }
+            else if op == V_TOK_LE { if signed { "bvsle" } else { "bvule" } }
+            else if op == V_TOK_GT { if signed { "bvsgt" } else { "bvugt" } }
+            else { if signed { "bvsge" } else { "bvuge" } }
+        return (sym_bool("(" + cmp + " " + lv.expr + " " + rv.expr + ")"), ctx)
+    }
+
+    let rty = smt_type_from_hir(ctx.hir, res_tid)
+    let rhs_aligned = if rv.ty.bits == bits { rv.expr } else {
+        smt_cast_bv(rv.expr, rv.ty.bits, rv.ty.signed, rv.ty.is_bool, bits, false)
+    }
+    if op == V_TOK_PLUS {
+        if !ctx.in_contract_eval {
+            let safe = smt_no_overflow_add(lv.expr, rhs_aligned, bits, signed)
+            ctx.add_vc("overflow_add", "safety", "integer addition overflow check", span, smt_implies(active, safe))
+        }
+        return (sym_scalar("(bvadd " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_MINUS {
+        if !ctx.in_contract_eval {
+            let safe = smt_no_overflow_sub(lv.expr, rhs_aligned, bits, signed)
+            ctx.add_vc("overflow_sub", "safety", "integer subtraction overflow check", span, smt_implies(active, safe))
+        }
+        return (sym_scalar("(bvsub " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_STAR {
+        if !ctx.in_contract_eval {
+            let safe = smt_no_overflow_mul(lv.expr, rhs_aligned, bits, signed)
+            ctx.add_vc("overflow_mul", "safety", "integer multiplication overflow check", span, smt_implies(active, safe))
+        }
+        return (sym_scalar("(bvmul " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_SLASH {
+        if !ctx.in_contract_eval {
+            let safe = smt_safe_div(lv.expr, rhs_aligned, bits, signed)
+            ctx.add_vc("div_by_zero", "safety", "division by zero / signed min overflow check", span, smt_implies(active, safe))
+        }
+        let sop = if signed { "bvsdiv" } else { "bvudiv" }
+        return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_PERCENT {
+        if !ctx.in_contract_eval {
+            let safe = smt_safe_div(lv.expr, rhs_aligned, bits, signed)
+            ctx.add_vc("rem_by_zero", "safety", "remainder by zero / signed min overflow check", span, smt_implies(active, safe))
+        }
+        let sop = if signed { "bvsrem" } else { "bvurem" }
+        return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_AMP {
+        if lv.ty.is_bool { return (sym_bool(smt_and(lv.expr, rv.expr)), ctx) }
+        return (sym_scalar("(bvand " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_PIPE {
+        if lv.ty.is_bool { return (sym_bool(smt_or(lv.expr, rv.expr)), ctx) }
+        return (sym_scalar("(bvor " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_CARET {
+        if lv.ty.is_bool { return (sym_bool("(xor " + lv.expr + " " + rv.expr + ")"), ctx) }
+        return (sym_scalar("(bvxor " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    if op == V_TOK_SHL || op == V_TOK_SHR {
+        if !ctx.in_contract_eval {
+            let safe = smt_safe_shift(rv.expr, bits, rv.ty.bits, rv.ty.signed)
+            ctx.add_vc("shift_bounds", "safety", "shift count bounds check", span, smt_implies(active, safe))
+        }
+        let sop = if op == V_TOK_SHL { "bvshl" } else if signed { "bvashr" } else { "bvlshr" }
+        return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+    }
+    return (sym_void(), ctx.fail_unsupported("unsupported binary operator code " + fmt_i64(op)))
+}
+
+fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVal, VerifyCtx) {
+    let bname = ctx.hir.pool.sym_text(e.data3)
+    let astart = hir_i64(e.data1)
+    let alen = hir_i64(e.data2)
+    let active = st.active()
+
+    if bname == "builtin.assume" && alen == 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported == "" {
+            ctx.script.add_assert(smt_implies(active, av.expr))
+        }
+        return (sym_void(), ctx)
+    }
+    if (bname == "builtin.likely" || bname == "builtin.unlikely") && alen == 1 {
+        return eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+    }
+    if bname == "assert" && alen >= 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported == "" {
+            ctx.add_vc("assert", "safety", "runtime assert must hold", e.span, smt_implies(active, av.expr))
+        }
+        return (sym_void(), ctx)
+    }
+    if bname == "trap" || bname == "panic" || bname == "builtin.panic" ||
+       bname == "unreachable" || bname == "builtin.unreachable" || bname == "todo" {
+        if !ctx.in_contract_eval {
+            ctx.add_vc("unreachable_" + bname, "safety", bname + " must be unreachable", e.span, smt_not(active))
+        }
+        return (sym_void(), ctx)
+    }
+    if bname == "$prim.len" && alen >= 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if av.len_expr != "" {
+            return (sym_scalar(av.len_expr, smt_type_bv(64, true, "i64"), HIR_TID_I64), ctx)
+        }
+        return (sym_void(), ctx.fail_unsupported("$prim.len on non-slice/array value"))
+    }
+    if bname == "$prim.is_empty" && alen >= 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if av.len_expr != "" {
+            return (sym_bool("(= " + av.len_expr + " (_ bv0 64))"), ctx)
+        }
+        return (sym_void(), ctx.fail_unsupported("$prim.is_empty on non-slice/array value"))
+    }
+    if bname == "$prim.slice_get" && alen >= 2 {
+        let (sv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = n1
+        let (iv, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let idx64 = smt_cast_bv(iv.expr, iv.ty.bits, iv.ty.signed, false, 64, false)
+        let inb = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, sv.len_expr)
+        let elem_ty = smt_type_bv(sv.ty.elem_bits, sv.ty.elem_signed, "elem")
+        let elem_v = if sv.ty.elem_is_bool {
+            sym_bool("(select " + sv.expr + " " + idx64 + ")")
+        } else {
+            sym_scalar("(select " + sv.expr + " " + idx64 + ")", elem_ty, HIR_NONE)
+        }
+        let (pfx, n3) = ctx.fresh_name("opt_get")
+        ctx = n3
+        st.set(pfx + ".tag", sym_bool(inb))
+        st.set(pfx + ".val", elem_v)
+        let rty = smt_type_from_hir(ctx.hir, e.type_id)
+        return (SymVal { expr: inb, len_expr: "", prefix: pfx, ty: rty, hir_tid: e.type_id }, ctx)
+    }
+    if (bname == "$prim.opt_is_some" || bname == "$prim.opt_is_none" ||
+        bname == "$prim.res_is_ok" || bname == "$prim.res_is_err") && alen >= 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let tag_v = st.get(av.prefix + ".tag") ?? { sym_bool(av.expr) }
+        if bname == "$prim.opt_is_none" || bname == "$prim.res_is_err" {
+            return (sym_bool(smt_not(tag_v.expr)), ctx)
+        }
+        return (tag_v, ctx)
+    }
+    if (bname == "builtin.to" || bname == "builtin.truncate" || bname == "builtin.lossy_to" || bname == "builtin.bitcast") && alen == 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let dst_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if !dst_ty.supported || dst_ty.is_struct || dst_ty.is_array {
+            return (sym_void(), ctx.fail_unsupported("unsupported cast target `" + dst_ty.type_name + "`"))
+        }
+        let casted = smt_cast_bv(av.expr, av.ty.bits, av.ty.signed, av.ty.is_bool, dst_ty.bits, dst_ty.is_bool)
+        if dst_ty.is_bool { return (sym_bool(casted), ctx) }
+        return (sym_scalar(casted, dst_ty, e.type_id), ctx)
+    }
+    if (bname == "$intop.wrapping_add" || bname == "$intop.wrapping_sub" || bname == "$intop.wrapping_mul" ||
+        bname == "$intop.saturating_add" || bname == "$intop.saturating_sub" || bname == "$intop.saturating_mul" ||
+        bname == "builtin.saturating_add" || bname == "builtin.saturating_sub" || bname == "builtin.saturating_mul" ||
+        bname == "$intop.checked_add" || bname == "$intop.checked_sub" || bname == "$intop.checked_mul" ||
+        bname == "builtin.checked_add" || bname == "builtin.checked_sub" || bname == "builtin.checked_mul") && alen == 2 {
+        let (lv, n1) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = n1
+        let (rv, n2) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + 1))
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let bits = lv.ty.bits
+        let signed = lv.ty.signed
+        let rty = smt_type_from_hir(ctx.hir, e.type_id)
+        if bname == "$intop.wrapping_add" { return (sym_scalar("(bvadd " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.wrapping_sub" { return (sym_scalar("(bvsub " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.wrapping_mul" { return (sym_scalar("(bvmul " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.saturating_add" || bname == "builtin.saturating_add" {
+            return (sym_scalar(smt_saturating_add(lv.expr, rv.expr, bits, signed), rty, e.type_id), ctx)
+        }
+        if bname == "$intop.saturating_sub" || bname == "builtin.saturating_sub" {
+            return (sym_scalar(smt_saturating_sub(lv.expr, rv.expr, bits, signed), rty, e.type_id), ctx)
+        }
+        if bname == "$intop.saturating_mul" || bname == "builtin.saturating_mul" {
+            return (sym_scalar(smt_saturating_mul(lv.expr, rv.expr, bits, signed), rty, e.type_id), ctx)
+        }
+        // Checked ops return Option[T]: tag = no_overflow, val = raw_op.
+        let is_add = bname == "$intop.checked_add" || bname == "builtin.checked_add"
+        let is_sub = bname == "$intop.checked_sub" || bname == "builtin.checked_sub"
+        let ok = if is_add { smt_no_overflow_add(lv.expr, rv.expr, bits, signed) }
+            else if is_sub { smt_no_overflow_sub(lv.expr, rv.expr, bits, signed) }
+            else { smt_no_overflow_mul(lv.expr, rv.expr, bits, signed) }
+        let raw = if is_add { "(bvadd " + lv.expr + " " + rv.expr + ")" }
+            else if is_sub { "(bvsub " + lv.expr + " " + rv.expr + ")" }
+            else { "(bvmul " + lv.expr + " " + rv.expr + ")" }
+        let (pfx, n3) = ctx.fresh_name("opt_chk")
+        ctx = n3
+        st.set(pfx + ".tag", sym_bool(ok))
+        st.set(pfx + ".val", sym_scalar(raw, lv.ty, lv.hir_tid))
+        return (SymVal { expr: ok, len_expr: "", prefix: pfx, ty: rty, hir_tid: e.type_id }, ctx)
+    }
+    return (sym_void(), ctx.fail_unsupported("unsupported builtin call `" + bname + "`"))
+}
+
+fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
+                    astart: i64, alen: i64) -> (SymVal, VerifyCtx) {
+    if callee_id == HIR_NONE || hir_i64(callee_id) >= ctx.hir.funcs.len() {
+        return (sym_void(), ctx.fail_unsupported("unresolved function call"))
+    }
+    let callee = ctx.hir.funcs.index_get(hir_i64(callee_id))
+    let cname = ctx.hir.pool.sym_text(callee.name_sym)
+    if callee.is_extern || callee.body_id == HIR_NONE || hir_i64(callee.body_id) >= ctx.hir.bodies.len() {
+        return (sym_void(), ctx.fail_unsupported("cannot verify call to extern/bodyless function `" + cname + "`"))
+    }
+    if ctx.inline_depth >= 6 || ctx.in_call_stack(callee_id) {
+        return (sym_void(), ctx.fail_unsupported("recursive or deeply nested call to `" + cname + "` exceeds inline limit"))
+    }
+    // Reject inlining calls that mutate caller state via `mut` / `[]mut` / `&mut` / `*mut` parameters.
+    let mut chk_pi: i64 = 0
+    while chk_pi < hir_i64(callee.param_len) {
+        let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + chk_pi)
+        let prow = ctx.hir.pool.type_row(pm.type_id)
+        if pm.is_mut || prow.kind == HIR_TY_SLICE_MUT || prow.kind == HIR_TY_PTR_MUT ||
+           (prow.kind == HIR_TY_REF && prow.second != 0) {
+            return (sym_void(), ctx.fail_unsupported("inlining call to `" + cname + "` with mutable slice/reference parameter is not yet supported"))
+        }
+        chk_pi += 1
+    }
+    let arg_vals = DomainVec[SymVal].with_capacity(alen)
+    defer arg_vals.destroy()
+    let mut ai: i64 = 0
+    while ai < alen {
+        let arg_eid = ctx.hir.extra_u32.index_get(astart + ai)
+        if arg_eid != HIR_NONE && hir_i64(arg_eid) < ctx.hir.exprs.len() {
+            let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
+            if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 {
+                return (sym_void(), ctx.fail_unsupported("inlining call to `" + cname + "` with `mut` argument is not yet supported"))
+            }
+        }
+        let (av, nc) = eval_expr(ctx, mut caller_st, arg_eid)
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        arg_vals.push(av)
+        ai += 1
+    }
+
+    let mut callee_st = SymState.new()
+    defer callee_st.destroy()
+    callee_st.path_cond = caller_st.active()
+    let mut pi: i64 = 0
+    while pi < hir_i64(callee.param_len) && pi < arg_vals.len() {
+        let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + pi)
+        let av = arg_vals.index_get(pi)
+        let lk = local_key(pm.local_id)
+        let mut bound = av
+        if av.prefix != "" {
+            copy_aggregate_fields_between(callee_st, lk, caller_st, av.prefix)
+            bound.prefix = lk
+        }
+        callee_st.set(lk, bound)
+        pi += 1
+    }
+    // Isolate callee evaluation from any caller contract `self` / `result` overrides.
+    let saved_self_ov = ctx.has_self_override
+    let saved_res_ov = ctx.has_param_result
+    ctx.has_self_override = false
+    ctx.has_param_result = false
+
+    // Check callee's `@requires` contracts at the call site!
+    let mut ci: i64 = 0
+    while ci < ctx.contracts.len() {
+        let c = ctx.contracts.index_get(ci)
+        ci += 1
+        if c.kind == HIR_CONTRACT_REQUIRES && c.owner_id == callee_id {
+            let saved_in = ctx.in_contract_eval
+            ctx.in_contract_eval = true
+            let (cv, nc) = eval_expr(ctx, mut callee_st, c.expr_id)
+            ctx = nc
+            ctx.in_contract_eval = saved_in
+            if ctx.unsupported != "" {
+                ctx.has_self_override = saved_self_ov
+                ctx.has_param_result = saved_res_ov
+                return (sym_void(), ctx)
+            }
+            ctx.add_vc(
+                "call_requires_" + cname,
+                "safety",
+                "callee precondition `@requires(" + c.source_text + ")` for `" + cname + "`",
+                c.span,
+                smt_implies(callee_st.path_cond, cv.expr),
+            )
+        }
+    }
+
+    ctx.inline_depth += 1
+    ctx.call_stack.push(callee_id)
+    let body = ctx.hir.bodies.index_get(hir_i64(callee.body_id))
+    let (bval, end_st, nc) = eval_block(ctx, callee_st.clone_state(), body.root_block)
+    ctx = nc
+    let _ = ctx.call_stack.pop()
+    ctx.inline_depth -= 1
+    ctx.has_self_override = saved_self_ov
+    ctx.has_param_result = saved_res_ov
+    defer end_st.destroy()
+    if ctx.unsupported != "" { return (sym_void(), ctx) }
+
+    let ret_ty = smt_type_from_hir(ctx.hir, callee.ret_type)
+    if ret_ty.is_void { return (sym_void(), ctx) }
+    let mut final_val = bval
+    if end_st.has_ret {
+        if end_st.returned == "true" || bval.ty.is_void {
+            final_val = end_st.ret_val
+        } else if end_st.returned != "false" {
+            let (mv, nm) = merge_sym_val(ctx, end_st.returned, end_st.ret_val, bval, end_st, end_st, caller_st, "")
+            ctx = nm
+            final_val = mv
+        }
+    }
+    if final_val.prefix != "" {
+        let (npfx, n0) = ctx.fresh_name("call_ret")
+        ctx = n0
+        copy_aggregate_fields_between(caller_st, npfx, end_st, final_val.prefix)
+        final_val.prefix = npfx
+    }
+    return (final_val, ctx)
+}
+
+fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
+        return (sym_void(), ctx)
+    }
+    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+
+    if e.kind == HIR_EXPR_VOID { return (sym_void(), ctx) }
+    if e.kind == HIR_EXPR_BOOL { return (sym_bool(if e.data0 != 0 { "true" } else { "false" }), ctx) }
+    if e.kind == HIR_EXPR_INT {
+        let ty = smt_type_from_hir(ctx.hir, e.type_id)
+        let bits = if ty.bits > 0 { ty.bits } else { 64 }
+        let raw = ctx.hir.pool.sym_text(e.data0)
+        let Some(lit) = smt_bv_from_lit(raw, bits) else {
+            return (sym_void(), ctx.fail_unsupported("cannot parse integer literal `" + raw + "`"))
+        }
+        return (sym_scalar(lit, ty, e.type_id), ctx)
+    }
+    if e.kind == HIR_EXPR_CHAR {
+        let ty = smt_type_bv(32, false, "char")
+        let raw = ctx.hir.pool.sym_text(e.data0)
+        let code: u64 = if byte_len(raw) > 0 { builtin.lossy_to[u64](byte_at(raw, 0)) } else { 0 }
+        return (sym_scalar(smt_bv_u64(code, 32), ty, e.type_id), ctx)
+    }
+    if e.kind == HIR_EXPR_LOCAL {
+        if ctx.has_param_result && e.data0 == ctx.param_result_local {
+            return (ctx.param_result_val, ctx)
+        }
+        if ctx.has_self_override {
+            if ctx.self_override_local != HIR_NONE && e.data0 == ctx.self_override_local {
+                return (ctx.self_override_val, ctx)
+            }
+            if ctx.self_override_local == HIR_NONE && hir_i64(e.data0) < ctx.hir.locals.len() {
+                let sloc = ctx.hir.locals.index_get(hir_i64(e.data0))
+                if sloc.is_param && ctx.hir.pool.sym_text(sloc.name_sym) == "self" {
+                    return (ctx.self_override_val, ctx)
+                }
+            }
+        }
+        let lk = local_key(e.data0)
+        if let Some(v) = st.get(lk) {
+            return (v, ctx)
+        }
+        return (sym_void(), ctx.fail_unsupported("unbound local id " + fmt_i64(hir_i64(e.data0))))
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.globals.len() {
+            let g = ctx.hir.globals.index_get(hir_i64(e.data0))
+            if g.is_const && g.has_const_int {
+                let ty = smt_type_from_hir(ctx.hir, e.type_id)
+                let bits = if ty.bits > 0 { ty.bits } else { 64 }
+                return (sym_scalar(smt_bv_i64(g.const_int, bits), ty, e.type_id), ctx)
+            }
+        }
+        return (sym_void(), ctx.fail_unsupported("non-constant global variable is unsupported in pure verification"))
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        let op = hir_i64(e.data0)
+        // Handle negative integer literal directly so `-2147483648` / `i64::MIN` never spuriously overflows.
+        if op == V_TOK_MINUS && e.data1 != HIR_NONE && hir_i64(e.data1) < ctx.hir.exprs.len() {
+            let inner = ctx.hir.exprs.index_get(hir_i64(e.data1))
+            if inner.kind == HIR_EXPR_INT {
+                let ty = smt_type_from_hir(ctx.hir, e.type_id)
+                let bits = if ty.bits > 0 { ty.bits } else { 64 }
+                let raw = "-" + ctx.hir.pool.sym_text(inner.data0)
+                if let Some(lit) = smt_bv_from_lit(raw, bits) {
+                    return (sym_scalar(lit, ty, e.type_id), ctx)
+                }
+            }
+        }
+        let (v1, nc) = eval_expr(ctx, mut st, e.data1)
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if op == V_TOK_BANG { return (sym_bool(smt_not(v1.expr)), ctx) }
+        if op == V_TOK_TILDE { return (sym_scalar("(bvnot " + v1.expr + ")", v1.ty, e.type_id), ctx) }
+        if op == V_TOK_MINUS {
+            if !ctx.in_contract_eval {
+                let safe = smt_no_overflow_neg(v1.expr, v1.ty.bits, v1.ty.signed)
+                ctx.add_vc("overflow_neg", "safety", "integer negation overflow check", e.span, smt_implies(st.active(), safe))
+            }
+            return (sym_scalar("(bvneg " + v1.expr + ")", v1.ty, e.type_id), ctx)
+        }
+        return (sym_void(), ctx.fail_unsupported("unsupported unary operator " + fmt_i64(op)))
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        // Short-circuit `&&` and `||`: guard RHS safety VCs by LHS truth value and merge any RHS state effects.
+        if op == V_TOK_ANDAND || op == V_TOK_OROR {
+            let (lv, n1) = eval_expr(ctx, mut st, e.data1)
+            ctx = n1
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            let rhs_cond = if op == V_TOK_ANDAND { lv.expr } else { smt_not(lv.expr) }
+            let mut rhs_st = st.clone_state()
+            defer rhs_st.destroy()
+            rhs_st.path_cond = smt_and(st.path_cond, rhs_cond)
+            let (rv, n2) = eval_expr(ctx, mut rhs_st, e.data2)
+            ctx = n2
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            let (merged, n3) = merge_states(ctx, rhs_cond, rhs_st, st, st.path_cond)
+            ctx = n3
+            copy_state_into(mut st, merged)
+            merged.destroy()
+            if op == V_TOK_ANDAND { return (sym_bool(smt_and(lv.expr, rv.expr)), ctx) }
+            return (sym_bool(smt_or(lv.expr, rv.expr)), ctx)
+        }
+        let (lv, n1) = eval_expr(ctx, mut st, e.data1)
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let (rv, n2) = eval_expr(ctx, mut st, e.data2)
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        return eval_binary_op(ctx, mut st, op, lv, rv, e.type_id, e.span)
+    }
+    if e.kind == HIR_EXPR_CAST {
+        let (sv, nc) = eval_expr(ctx, mut st, e.data0)
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let dst_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if !dst_ty.supported || dst_ty.is_struct || dst_ty.is_array {
+            return (sym_void(), ctx.fail_unsupported("unsupported cast target `" + dst_ty.type_name + "`"))
+        }
+        let casted = smt_cast_bv(sv.expr, sv.ty.bits, sv.ty.signed, sv.ty.is_bool, dst_ty.bits, dst_ty.is_bool)
+        if dst_ty.is_bool { return (sym_bool(casted), ctx) }
+        return (sym_scalar(casted, dst_ty, e.type_id), ctx)
+    }
+    if e.kind == HIR_EXPR_FIELD {
+        let (rv, nc) = eval_expr(ctx, mut st, e.data0)
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let fname = ctx.hir.pool.sym_text(e.data1)
+        if rv.ty.is_tuple {
+            let tk = tuple_key(rv.prefix, hir_i64(e.data2))
+            if let Some(fv) = st.get(tk) { return (fv, ctx) }
+        }
+        let fk = field_key(rv.prefix, fname)
+        if let Some(fv) = st.get(fk) { return (fv, ctx) }
+        return (sym_void(), ctx.fail_unsupported("unresolved field `" + fname + "` on `" + rv.ty.type_name + "`"))
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return (sym_void(), ctx.fail_unsupported("subslice expression not yet supported in verifier"))
+        }
+        let (bv, n1) = eval_expr(ctx, mut st, e.data0)
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let (iv, n2) = eval_expr(ctx, mut st, e.data1)
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if !bv.ty.is_array {
+            return (sym_void(), ctx.fail_unsupported("indexing unsupported type `" + bv.ty.type_name + "`"))
+        }
+        if !ctx.in_contract_eval {
+            let safe = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, bv.len_expr)
+            ctx.add_vc("index_bounds", "safety", "slice/array index bounds check", e.span, smt_implies(st.active(), safe))
+        }
+        let idx64 = smt_cast_bv(iv.expr, iv.ty.bits, iv.ty.signed, false, 64, false)
+        let elem_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        let sel = "(select " + bv.expr + " " + idx64 + ")"
+        if elem_ty.is_bool { return (sym_bool(sel), ctx) }
+        return (sym_scalar(sel, elem_ty, e.type_id), ctx)
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT {
+        let fstart = hir_i64(e.data1)
+        let flen = hir_i64(e.data2)
+        let tid = smt_unwrap_ref(ctx.hir, e.type_id)
+        let trow = ctx.hir.pool.type_row(tid)
+        if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
+            return (sym_void(), ctx.fail_unsupported("missing struct def for struct literal"))
+        }
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let (pfx, n0) = ctx.fresh_name("struct")
+        ctx = n0
+        let mut fi: i64 = 0
+        while fi < flen && fi < hir_i64(td.field_len) {
+            let feid = ctx.hir.extra_u32.index_get(fstart + fi)
+            let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fname = ctx.hir.pool.sym_text(fd.name_sym)
+            let (fv, nc) = eval_expr(ctx, mut st, feid)
+            ctx = nc
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            let fk = field_key(pfx, fname)
+            st.set(fk, fv)
+            if fv.prefix != "" { copy_aggregate_fields(st, fk, fv.prefix) }
+            fi += 1
+        }
+        let ty = smt_type_from_hir(ctx.hir, tid)
+        return (SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ty, hir_tid: tid }, ctx)
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        let fstart = hir_i64(e.data0)
+        let flen = hir_i64(e.data1)
+        let (pfx, n0) = ctx.fresh_name("tuple")
+        ctx = n0
+        let mut ti: i64 = 0
+        while ti < flen {
+            let feid = ctx.hir.extra_u32.index_get(fstart + ti)
+            let (fv, nc) = eval_expr(ctx, mut st, feid)
+            ctx = nc
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            let tk = tuple_key(pfx, ti)
+            st.set(tk, fv)
+            if fv.prefix != "" { copy_aggregate_fields(st, tk, fv.prefix) }
+            ti += 1
+        }
+        let ty = smt_type_from_hir(ctx.hir, e.type_id)
+        return (SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ty, hir_tid: e.type_id }, ctx)
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        let ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if !ty.is_array {
+            return (sym_void(), ctx.fail_unsupported("unsupported array literal element type"))
+        }
+        ctx.script.uses_arrays = true
+        let arr_sort = smt_array_sort(ty.elem_bits, ty.elem_is_bool)
+        let (base_sym, n0) = ctx.fresh_const("arr_lit", arr_sort)
+        ctx = n0
+        let mut cur = base_sym
+        let mut out_len: i64 = 0
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            let rep_count = hir_i64(e.data1)
+            if rep_count < 0 || rep_count > 64 {
+                return (sym_void(), ctx.fail_unsupported("array repeat literal length " + fmt_i64(rep_count) + " exceeds verifier limit 64"))
+            }
+            let (ev, nc) = eval_expr(ctx, mut st, e.data2)
+            ctx = nc
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            let mut ai: i64 = 0
+            while ai < rep_count {
+                cur = "(store " + cur + " " + smt_bv_i64(ai, 64) + " " + ev.expr + ")"
+                ai += 1
+            }
+            out_len = rep_count
+        } else {
+            let astart = hir_i64(e.data0)
+            let alen = hir_i64(e.data1)
+            let mut ai: i64 = 0
+            while ai < alen {
+                let (ev, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart + ai))
+                ctx = nc
+                if ctx.unsupported != "" { return (sym_void(), ctx) }
+                cur = "(store " + cur + " " + smt_bv_i64(ai, 64) + " " + ev.expr + ")"
+                ai += 1
+            }
+            out_len = alen
+        }
+        let (arr_s, n1) = ctx.bind_ssa("arr_val", arr_sort, cur)
+        ctx = n1
+        return (SymVal { expr: arr_s, len_expr: smt_bv_i64(out_len, 64), prefix: "", ty: ty, hir_tid: e.type_id }, ctx)
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        let vname = ctx.hir.pool.sym_text(e.data0)
+        let ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if ty.is_option || ty.is_result {
+            let (pfx, n0) = ctx.fresh_name("wrap")
+            ctx = n0
+            let is_ok = vname == "Some" || vname == "Ok"
+            let tag_s = if is_ok { "true" } else { "false" }
+            st.set(pfx + ".tag", sym_bool(tag_s))
+            if vname != "None" && e.data1 != HIR_NONE && hir_i64(e.data1) < ctx.hir.exprs.len() {
+                let (pv, nc) = eval_expr(ctx, mut st, e.data1)
+                ctx = nc
+                if ctx.unsupported != "" { return (sym_void(), ctx) }
+                let sub_k = if vname == "Err" { pfx + ".err" } else { pfx + ".val" }
+                st.set(sub_k, pv)
+                if pv.prefix != "" { copy_aggregate_fields(st, sub_k, pv.prefix) }
+            }
+            return (SymVal { expr: tag_s, len_expr: "", prefix: pfx, ty: ty, hir_tid: e.type_id }, ctx)
+        }
+        let trow = ctx.hir.pool.type_row(e.type_id)
+        if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+            let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if ctx.hir.pool.sym_text(vd.name_sym) == vname {
+                    if vd.payload_len > 0 {
+                        return (sym_void(), ctx.fail_unsupported("enum constructor `" + vname + "` with payload is not yet supported"))
+                    }
+                    return (sym_scalar(smt_bv_u64(builtin.to[u64](vd.tag), 64), ty, e.type_id), ctx)
+                }
+                vi += 1
+            }
+        }
+        return (sym_void(), ctx.fail_unsupported("unresolved enum variant `" + vname + "`"))
+    }
+    if e.kind == HIR_EXPR_ORELSE {
+        let (ov, n1) = eval_expr(ctx, mut st, e.data0)
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let tag_v = st.get(ov.prefix + ".tag") ?? { sym_bool(ov.expr) }
+        let some_val = st.get(ov.prefix + ".val") ?? { sym_void() }
+        let mut fb_st = st.clone_state()
+        defer fb_st.destroy()
+        fb_st.path_cond = smt_and(st.path_cond, smt_not(tag_v.expr))
+        let (fb_val, n2) = eval_expr(ctx, mut fb_st, e.data1)
+        ctx = n2
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let (merged, n3) = merge_states(ctx, tag_v.expr, st, fb_st, st.path_cond)
+        ctx = n3
+        let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        let mut out_val = sym_void()
+        if !res_ty.is_void {
+            if tag_v.expr == "false" || some_val.ty.is_void {
+                out_val = fb_val
+                if out_val.prefix != "" {
+                    copy_aggregate_fields_between(merged, out_val.prefix, fb_st, out_val.prefix)
+                }
+            } else if fb_val.ty.is_void || fb_st.returned == "true" || fb_st.broken == "true" || fb_st.continued == "true" {
+                out_val = some_val
+                if out_val.prefix != "" {
+                    copy_aggregate_fields_between(merged, out_val.prefix, st, out_val.prefix)
+                }
+            } else {
+                let (mv, n4) = merge_sym_val(ctx, tag_v.expr, some_val, fb_val, st, fb_st, merged, "")
+                ctx = n4
+                out_val = mv
+            }
+        }
+        copy_state_into(mut st, merged)
+        merged.destroy()
+        return (out_val, ctx)
+    }
+    if e.kind == HIR_EXPR_IF {
+        let is_let_form = (e.flags & AST_FLAG_LET_FORM) != 0 && e.data3 != HIR_NONE
+        let (cv, n1) = eval_expr(ctx, mut st, e.data0)
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let mut then_st = st.clone_state()
+        let mut else_st = st.clone_state()
+        let mut cond_expr = cv.expr
+        if is_let_form {
+            let (pc, np) = eval_pattern_match(ctx, mut then_st, e.data3, cv)
+            ctx = np
+            if ctx.unsupported != "" {
+                then_st.destroy()
+                else_st.destroy()
+                return (sym_void(), ctx)
+            }
+            cond_expr = pc
+        }
+        then_st.path_cond = smt_and(st.path_cond, cond_expr)
+        else_st.path_cond = smt_and(st.path_cond, smt_not(cond_expr))
+        let (tval, t_end, n2) = eval_block(ctx, then_st, e.data1)
+        ctx = n2
+        if ctx.unsupported != "" {
+            t_end.destroy()
+            else_st.destroy()
+            return (sym_void(), ctx)
+        }
+        let mut eval_v = sym_void()
+        let mut e_end = else_st
+        if e.data2 != HIR_NONE && hir_i64(e.data2) < ctx.hir.exprs.len() {
+            let ee = ctx.hir.exprs.index_get(hir_i64(e.data2))
+            if ee.kind == HIR_EXPR_BLOCK {
+                let (ev, es, n3) = eval_block(ctx, e_end, ee.data0)
+                eval_v = ev
+                e_end = es
+                ctx = n3
+            } else {
+                let (ev, n3) = eval_expr(ctx, mut e_end, e.data2)
+                eval_v = ev
+                ctx = n3
+            }
+        }
+        if ctx.unsupported != "" {
+            t_end.destroy()
+            e_end.destroy()
+            return (sym_void(), ctx)
+        }
+        let (merged, n4) = merge_states(ctx, cond_expr, t_end, e_end, st.path_cond)
+        ctx = n4
+        let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        let mut out_val = sym_void()
+        if !res_ty.is_void {
+            let (mv, n5) = merge_sym_val(ctx, cond_expr, tval, eval_v, t_end, e_end, merged, "")
+            ctx = n5
+            out_val = mv
+        }
+        // Copy merged back into caller `st`.
+        copy_state_into(mut st, merged)
+        t_end.destroy()
+        e_end.destroy()
+        merged.destroy()
+        return (out_val, ctx)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let (sv, n1) = eval_expr(ctx, mut st, e.data0)
+        ctx = n1
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        if alen <= 0 { return (sym_void(), ctx) }
+        let mut remaining = st.path_cond
+        let mut acc_st = st.clone_state()
+        let mut acc_val = sym_void()
+        let mut has_acc = false
+        let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        let mut ai: i64 = 0
+        while ai < alen {
+            let pat_id = ctx.hir.extra_u32.index_get(astart + ai * 3)
+            let guard_id = ctx.hir.extra_u32.index_get(astart + ai * 3 + 1)
+            let body_eid = ctx.hir.extra_u32.index_get(astart + ai * 3 + 2)
+            let mut arm_st = st.clone_state()
+            let (pcond, np) = eval_pattern_match(ctx, mut arm_st, pat_id, sv)
+            ctx = np
+            if ctx.unsupported != "" {
+                arm_st.destroy()
+                acc_st.destroy()
+                return (sym_void(), ctx)
+            }
+            let mut full_cond = pcond
+            if guard_id != HIR_NONE {
+                arm_st.path_cond = smt_and(remaining, pcond)
+                let (gv, ng) = eval_expr(ctx, mut arm_st, guard_id)
+                ctx = ng
+                if ctx.unsupported != "" {
+                    arm_st.destroy()
+                    acc_st.destroy()
+                    return (sym_void(), ctx)
+                }
+                full_cond = smt_and(pcond, gv.expr)
+            }
+            let arm_taken = smt_and(remaining, full_cond)
+            arm_st.path_cond = arm_taken
+            let (aval, nb) = eval_expr(ctx, mut arm_st, body_eid)
+            ctx = nb
+            if ctx.unsupported != "" {
+                arm_st.destroy()
+                acc_st.destroy()
+                return (sym_void(), ctx)
+            }
+            if !has_acc {
+                acc_st.destroy()
+                acc_st = arm_st
+                acc_val = aval
+                has_acc = true
+            } else {
+                let (m_st, nm) = merge_states(ctx, arm_taken, arm_st, acc_st, st.path_cond)
+                ctx = nm
+                if !res_ty.is_void {
+                    let (mv, nv) = merge_sym_val(ctx, arm_taken, aval, acc_val, arm_st, acc_st, m_st, "")
+                    ctx = nv
+                    acc_val = mv
+                }
+                arm_st.destroy()
+                acc_st.destroy()
+                acc_st = m_st
+            }
+            remaining = smt_and(remaining, smt_not(full_cond))
+            ai += 1
+        }
+        copy_state_into(mut st, acc_st)
+        acc_st.destroy()
+        return (acc_val, ctx)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE {
+        let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
+        ctx = nc
+        copy_state_into(mut st, end_st)
+        end_st.destroy()
+        return (bv, ctx)
+    }
+    if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        return eval_builtin_call(ctx, mut st, e)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        return eval_inline_call(ctx, mut st, e.data0, hir_i64(e.data1), hir_i64(e.data2))
+    }
+    return (sym_void(), ctx.fail_unsupported("unsupported HIR expression kind " + fmt_i64(builtin.to[i64](e.kind))))
+}
+
+// ── Statement & Loop Evaluators ───────────────────────────────────────────────
+
+fn push_unique_local(out: DomainVec[u32], lid: u32) -> void {
+    if lid == HIR_NONE { return }
+    let mut i: i64 = 0
+    while i < out.len() {
+        if out.index_get(i) == lid { return }
+        i += 1
+    }
+    out.push(lid)
+}
+
+fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32], depth: i64) -> void {
+    if depth > 64 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    let ex = hir.exprs.index_get(hir_i64(expr_id))
+    if ex.kind == HIR_EXPR_IF {
+        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_block_rec(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_WITH || ex.kind == HIR_EXPR_UNSAFE {
+        collect_modified_locals_block_rec(hir, ex.data0, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_MATCH {
+        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        let astart = hir_i64(ex.data1)
+        let alen = hir_i64(ex.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            let guard_id = hir.extra_u32.index_get(astart + ai * 3 + 1)
+            let body_eid = hir.extra_u32.index_get(astart + ai * 3 + 2)
+            collect_modified_locals_expr(hir, guard_id, out, depth + 1)
+            collect_modified_locals_expr(hir, body_eid, out, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if ex.kind == HIR_EXPR_ORELSE || ex.kind == HIR_EXPR_INDEX {
+        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_BINARY {
+        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_UNARY || ex.kind == HIR_EXPR_ENUM_CTOR {
+        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
+        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        return
+    }
+    if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
+        let astart = hir_i64(ex.data1)
+        let alen = hir_i64(ex.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if ex.kind == HIR_EXPR_TUPLE_LIT {
+        let astart = hir_i64(ex.data0)
+        let alen = hir_i64(ex.data1)
+        let mut ai: i64 = 0
+        while ai < alen {
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if ex.kind == HIR_EXPR_ARRAY_LIT {
+        if (ex.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        } else {
+            let astart = hir_i64(ex.data0)
+            let alen = hir_i64(ex.data1)
+            let mut ai: i64 = 0
+            while ai < alen {
+                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+                ai += 1
+            }
+        }
+    }
+}
+
+fn collect_modified_locals_block_rec(hir: TypedHir, blk_id: u32, out: DomainVec[u32], depth: i64) -> void {
+    if depth > 64 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
+        si += 1
+        if hir_i64(sid) >= hir.stmts.len() { continue }
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_ASSIGN {
+            if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+                let mut target = hir.exprs.index_get(hir_i64(st.data1))
+                let mut d: i64 = 0
+                while d < 16 && (target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX) &&
+                      target.data0 != HIR_NONE && hir_i64(target.data0) < hir.exprs.len() {
+                    target = hir.exprs.index_get(hir_i64(target.data0))
+                    d += 1
+                }
+                if target.kind == HIR_EXPR_LOCAL {
+                    push_unique_local(out, target.data0)
+                }
+            }
+            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
+        } else if st.kind == HIR_STMT_LET {
+            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
+            if st.data3 != HIR_NONE {
+                collect_modified_locals_block_rec(hir, st.data3, out, depth + 1)
+            }
+        } else if st.kind == HIR_STMT_WHILE {
+            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
+            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+        } else if st.kind == HIR_STMT_FOR {
+            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
+            push_unique_local(out, st.data3)
+            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
+            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
+        }
+    }
+    collect_modified_locals_expr(hir, blk.tail_expr, out, depth + 1)
+}
+
+fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32]) -> void {
+    collect_modified_locals_block_rec(hir, blk_id, out, 0)
+}
+
+fn compound_assign_binop(op: i64) -> i64 {
+    if op == V_TOK_PLUS_EQ { return V_TOK_PLUS }
+    if op == V_TOK_MINUS_EQ { return V_TOK_MINUS }
+    if op == V_TOK_MUL_EQ { return V_TOK_STAR }
+    if op == V_TOK_DIV_EQ { return V_TOK_SLASH }
+    if op == V_TOK_MOD_EQ { return V_TOK_PERCENT }
+    if op == V_TOK_AND_EQ { return V_TOK_AMP }
+    if op == V_TOK_OR_EQ { return V_TOK_PIPE }
+    if op == V_TOK_XOR_EQ { return V_TOK_CARET }
+    if op == V_TOK_SHL_EQ { return V_TOK_SHL }
+    if op == V_TOK_SHR_EQ { return V_TOK_SHR }
+    return -1
+}
+
+fn eval_loop_invariants_conj(mut ctx: VerifyCtx, mut st: SymState, inv_indices: DomainVec[i64]) -> (String, VerifyCtx) {
+    let saved_in = ctx.in_contract_eval
+    ctx.in_contract_eval = true
+    let mut conj = "true"
+    let mut i: i64 = 0
+    while i < inv_indices.len() {
+        let c = ctx.contracts.index_get(inv_indices.index_get(i))
+        let (iv, nc) = eval_expr(ctx, mut st, c.expr_id)
+        ctx = nc
+        if ctx.unsupported != "" {
+            ctx.in_contract_eval = saved_in
+            return ("false", ctx)
+        }
+        conj = smt_and(conj, iv.expr)
+        i += 1
+    }
+    ctx.in_contract_eval = saved_in
+    return (conj, ctx)
+}
+
+fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt) -> (SymState, VerifyCtx) {
+    if (s.flags & AST_FLAG_LET_FORM) != 0 {
+        return (st, ctx.fail_unsupported("`while let` loops are not yet supported in verifier"))
+    }
+    // Check if loop invariants are attached to this while statement.
+    let inv_indices = DomainVec[i64].with_capacity(4)
+    defer inv_indices.destroy()
+    let mut ci: i64 = 0
+    while ci < ctx.contracts.len() {
+        let c = ctx.contracts.index_get(ci)
+        if c.kind == HIR_CONTRACT_LOOP_INVARIANT && c.owner_id == stmt_id {
+            inv_indices.push(ci)
+        }
+        ci += 1
+    }
+
+    if inv_indices.len() > 0 {
+        // Sound inductive verification: Base case + Inductive step + Havoc exit.
+        if ctx.proof_mode == "exact" { ctx.proof_mode = "inductive" }
+        let active = st.active()
+        let (inv_base, n0) = eval_loop_invariants_conj(ctx, mut st, inv_indices)
+        ctx = n0
+        if ctx.unsupported != "" { return (st, ctx) }
+        ctx.add_vc("loop_invariant_base", "loop_invariant_base",
+            "loop invariant must hold on loop entry", s.span, smt_implies(active, inv_base))
+
+        let mod_locals = DomainVec[u32].with_capacity(8)
+        defer mod_locals.destroy()
+        collect_modified_locals_expr(ctx.hir, s.data0, mod_locals, 0)
+        collect_modified_locals_block(ctx.hir, s.data1, mod_locals)
+
+        // Inductive step: havoc modified locals, assume invariant && guard, run body, prove invariant'.
+        let mut step_st = st.clone_state()
+        let mut mi: i64 = 0
+        while mi < mod_locals.len() {
+            let lid = mod_locals.index_get(mi)
+            mi += 1
+            let loc = ctx.hir.locals.index_get(hir_i64(lid))
+            let lname = ctx.hir.pool.sym_text(loc.name_sym)
+            let (_hv, nh) = declare_symbolic_value(ctx, step_st, "step_" + lname, local_key(lid), loc.type_id, false, lname, 0)
+            ctx = nh
+            if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
+        }
+        let (inv_pre, n1) = eval_loop_invariants_conj(ctx, mut step_st, inv_indices)
+        ctx = n1
+        let (cond_pre, n2) = eval_expr(ctx, mut step_st, s.data0)
+        ctx = n2
+        if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
+        let step_path = smt_and(active, smt_and(inv_pre, cond_pre.expr))
+        step_st.path_cond = step_path
+        step_st.returned = "false"
+        step_st.broken = "false"
+        step_st.continued = "false"
+        let (_bv, mut body_end, n3) = eval_block(ctx, step_st, s.data1)
+        ctx = n3
+        if ctx.unsupported != "" { body_end.destroy(); return (st, ctx) }
+        if body_end.returned != "false" || body_end.broken != "false" {
+            body_end.destroy()
+            return (st, ctx.fail_unsupported("early `return` or `break` inside an inductive `@loop_invariant` while loop is not supported"))
+        }
+        body_end.continued = "false"
+        let (inv_post, n4) = eval_loop_invariants_conj(ctx, mut body_end, inv_indices)
+        ctx = n4
+        ctx.add_vc("loop_invariant_step", "loop_invariant_step",
+            "loop invariant must be preserved by loop body", s.span, smt_implies(step_path, inv_post))
+        body_end.destroy()
+
+        // Post-loop state: havoc modified locals, assume invariant && !cond.
+        mi = 0
+        while mi < mod_locals.len() {
+            let lid = mod_locals.index_get(mi)
+            mi += 1
+            let loc = ctx.hir.locals.index_get(hir_i64(lid))
+            let lname = ctx.hir.pool.sym_text(loc.name_sym)
+            let (_hv, nh) = declare_symbolic_value(ctx, st, "post_" + lname, local_key(lid), loc.type_id, false, lname, 0)
+            ctx = nh
+            if ctx.unsupported != "" { return (st, ctx) }
+        }
+        let (inv_exit, n5) = eval_loop_invariants_conj(ctx, mut st, inv_indices)
+        ctx = n5
+        let (cond_exit, n6) = eval_expr(ctx, mut st, s.data0)
+        ctx = n6
+        if ctx.unsupported != "" { return (st, ctx) }
+        ctx.script.add_assert(smt_implies(active, smt_and(inv_exit, smt_not(cond_exit.expr))))
+        return (st, ctx)
+    }
+
+    // Bounded unrolling mode (explicitly labeled as bounded — never claims unbounded proof!).
+    ctx.proof_mode = "bounded"
+    let outer_path = st.path_cond
+    let outer_broken = st.broken
+    let outer_continued = st.continued
+    let mut cur_st = st
+    cur_st.path_cond = cur_st.active()
+    cur_st.broken = "false"
+    cur_st.continued = "false"
+    let mut iter: i64 = 0
+    while iter < ctx.unroll_bound {
+        let (cv, n1) = eval_expr(ctx, mut cur_st, s.data0)
+        ctx = n1
+        if ctx.unsupported != "" { return (cur_st, ctx) }
+        let guard = smt_and(cur_st.active(), cv.expr)
+        let mut body_in = cur_st.clone_state()
+        body_in.path_cond = guard
+        body_in.continued = "false"
+        let (_bv, mut body_out, n2) = eval_block(ctx, body_in, s.data1)
+        ctx = n2
+        if ctx.unsupported != "" { body_out.destroy(); return (cur_st, ctx) }
+        body_out.continued = "false"
+        let (merged, n3) = merge_states(ctx, guard, body_out, cur_st, cur_st.path_cond)
+        ctx = n3
+        body_out.destroy()
+        cur_st.destroy()
+        cur_st = merged
+        iter += 1
+    }
+    // Check whether the loop can still continue beyond `unroll_bound`!
+    let (after_c, n4) = eval_expr(ctx, mut cur_st, s.data0)
+    ctx = n4
+    if ctx.unsupported != "" { return (cur_st, ctx) }
+    ctx.add_vc(
+        "bounded_unroll_limit",
+        "bounded_check",
+        "while loop without @loop_invariant must terminate within " + fmt_i64(ctx.unroll_bound) + " iterations (add @loop_invariant for full inductive proof)",
+        s.span,
+        smt_implies(cur_st.active(), smt_not(after_c.expr)),
+    )
+    cur_st.path_cond = outer_path
+    cur_st.broken = outer_broken
+    cur_st.continued = outer_continued
+    return (cur_st, ctx)
+}
+
+fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, s: HirStmt) -> (SymState, VerifyCtx) {
+    if s.data2 == HIR_NONE {
+        return (st, ctx.fail_unsupported("collection `for-in` loop not yet supported; use indexed range `for i in 0..n`"))
+    }
+    ctx.proof_mode = "bounded"
+    let (sv, n1) = eval_expr(ctx, mut st, s.data0)
+    ctx = n1
+    let (ev, n2) = eval_expr(ctx, mut st, s.data2)
+    ctx = n2
+    if ctx.unsupported != "" { return (st, ctx) }
+    let inclusive = (s.flags & AST_FLAG_INCLUSIVE) != 0
+    let bits = sv.ty.bits
+    let signed = sv.ty.signed
+    let cmp_op = if inclusive { if signed { "bvsle" } else { "bvule" } }
+        else { if signed { "bvslt" } else { "bvult" } }
+    let iv_key = if s.data3 != HIR_NONE { local_key(s.data3) } else { "for_idx" }
+    let (init_s, n3) = ctx.bind_ssa("for_i", smt_sort(sv.ty), sv.expr)
+    ctx = n3
+    st.set(iv_key, sym_scalar(init_s, sv.ty, sv.hir_tid))
+    let outer_path = st.path_cond
+    let outer_broken = st.broken
+    let outer_continued = st.continued
+    let mut cur_st = st
+    cur_st.path_cond = cur_st.active()
+    cur_st.broken = "false"
+    cur_st.continued = "false"
+    let mut iter: i64 = 0
+    while iter < ctx.unroll_bound {
+        let cur_i = cur_st.get(iv_key) ?? { sym_scalar(init_s, sv.ty, sv.hir_tid) }
+        let cond = "(" + cmp_op + " " + cur_i.expr + " " + ev.expr + ")"
+        let guard = smt_and(cur_st.active(), cond)
+        let mut body_in = cur_st.clone_state()
+        body_in.path_cond = guard
+        body_in.continued = "false"
+        let (_bv, mut body_out, nb) = eval_block(ctx, body_in, s.data1)
+        ctx = nb
+        if ctx.unsupported != "" { body_out.destroy(); return (cur_st, ctx) }
+        body_out.continued = "false"
+        let next_i_expr = "(bvadd " + cur_i.expr + " (_ bv1 " + fmt_i64(bits) + "))"
+        let (next_i_s, ni) = ctx.bind_ssa("for_i", smt_sort(sv.ty), next_i_expr)
+        ctx = ni
+        body_out.set(iv_key, sym_scalar(next_i_s, sv.ty, sv.hir_tid))
+        let (merged, nm) = merge_states(ctx, guard, body_out, cur_st, cur_st.path_cond)
+        ctx = nm
+        body_out.destroy()
+        cur_st.destroy()
+        cur_st = merged
+        iter += 1
+    }
+    let final_i = cur_st.get(iv_key) ?? { sym_scalar(init_s, sv.ty, sv.hir_tid) }
+    let after_cond = "(" + cmp_op + " " + final_i.expr + " " + ev.expr + ")"
+    ctx.add_vc(
+        "bounded_for_limit",
+        "bounded_check",
+        "for loop exceeds bounded unroll limit (" + fmt_i64(ctx.unroll_bound) + " iterations)",
+        s.span,
+        smt_implies(cur_st.active(), smt_not(after_cond)),
+    )
+    cur_st.path_cond = outer_path
+    cur_st.broken = outer_broken
+    cur_st.continued = outer_continued
+    return (cur_st, ctx)
+}
+
+fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, VerifyCtx) {
+    if stmt_id == HIR_NONE || hir_i64(stmt_id) >= ctx.hir.stmts.len() {
+        return (st, ctx)
+    }
+    let s = ctx.hir.stmts.index_get(hir_i64(stmt_id))
+    if s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_ERROR { return (st, ctx) }
+
+    if s.kind == HIR_STMT_LET {
+        let (iv, nc) = eval_expr(ctx, mut st, s.data1)
+        ctx = nc
+        if ctx.unsupported != "" { return (st, ctx) }
+        // Handle `let Pat = init else { else_blk }` soundly!
+        if s.data3 != HIR_NONE {
+            let mut match_st = st.clone_state()
+            let mut else_st = st.clone_state()
+            let (pcond, np) = eval_pattern_match(ctx, mut match_st, s.data0, iv)
+            ctx = np
+            if ctx.unsupported != "" {
+                match_st.destroy()
+                else_st.destroy()
+                return (st, ctx)
+            }
+            else_st.path_cond = smt_and(st.path_cond, smt_not(pcond))
+            let (_ev, else_end, ne) = eval_block(ctx, else_st, s.data3)
+            ctx = ne
+            if ctx.unsupported != "" {
+                match_st.destroy()
+                else_end.destroy()
+                return (st, ctx)
+            }
+            let (merged, nm) = merge_states(ctx, pcond, match_st, else_end, st.path_cond)
+            ctx = nm
+            match_st.destroy()
+            else_end.destroy()
+            st.destroy()
+            return (merged, ctx)
+        }
+        if s.data0 != HIR_NONE && hir_i64(s.data0) < ctx.hir.pats.len() {
+            let p = ctx.hir.pats.index_get(hir_i64(s.data0))
+            if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_STRUCT {
+                let active = st.active()
+                if active == "true" {
+                    let (_pc, np) = eval_pattern_match(ctx, mut st, s.data0, iv)
+                    return (st, np)
+                }
+                let mut bind_st = st.clone_state()
+                let (_pc, np) = eval_pattern_match(ctx, mut bind_st, s.data0, iv)
+                ctx = np
+                if ctx.unsupported != "" { bind_st.destroy(); return (st, ctx) }
+                let (merged, nm) = merge_states(ctx, active, bind_st, st, st.path_cond)
+                ctx = nm
+                bind_st.destroy()
+                st.destroy()
+                return (merged, ctx)
+            }
+        }
+        if s.data2 != HIR_NONE {
+            let lk = local_key(s.data2)
+            let loc = ctx.hir.locals.index_get(hir_i64(s.data2))
+            let lname = ctx.hir.pool.sym_text(loc.name_sym)
+            ctx = assign_sym_val_guarded(ctx, mut st, lk, iv, lname)
+        }
+        return (st, ctx)
+    }
+
+    if s.kind == HIR_STMT_ASSIGN {
+        let op = hir_i64(s.data0)
+        let lhs_e = ctx.hir.exprs.index_get(hir_i64(s.data1))
+        let (rv, n1) = eval_expr(ctx, mut st, s.data2)
+        ctx = n1
+        if ctx.unsupported != "" { return (st, ctx) }
+        let mut new_val = rv
+        if op != V_TOK_EQ {
+            let bin = compound_assign_binop(op)
+            if bin < 0 {
+                return (st, ctx.fail_unsupported("unsupported compound assign operator"))
+            }
+            let (cur_lhs, nl) = eval_expr(ctx, mut st, s.data1)
+            ctx = nl
+            if ctx.unsupported != "" { return (st, ctx) }
+            let (comp, nb) = eval_binary_op(ctx, mut st, bin, cur_lhs, rv, lhs_e.type_id, s.span)
+            ctx = nb
+            if ctx.unsupported != "" { return (st, ctx) }
+            new_val = comp
+        }
+        if lhs_e.kind == HIR_EXPR_LOCAL {
+            let lk = local_key(lhs_e.data0)
+            let loc = ctx.hir.locals.index_get(hir_i64(lhs_e.data0))
+            let lname = ctx.hir.pool.sym_text(loc.name_sym)
+            ctx = assign_sym_val_guarded(ctx, mut st, lk, new_val, lname)
+            return (st, ctx)
+        }
+        if lhs_e.kind == HIR_EXPR_FIELD {
+            let (base_v, nb) = eval_expr(ctx, mut st, lhs_e.data0)
+            ctx = nb
+            if ctx.unsupported != "" { return (st, ctx) }
+            let fname = ctx.hir.pool.sym_text(lhs_e.data1)
+            let fk = field_key(base_v.prefix, fname)
+            ctx = assign_sym_val_guarded(ctx, mut st, fk, new_val, fname)
+            return (st, ctx)
+        }
+        if lhs_e.kind == HIR_EXPR_INDEX {
+            let base_e = ctx.hir.exprs.index_get(hir_i64(lhs_e.data0))
+            if base_e.kind != HIR_EXPR_LOCAL {
+                return (st, ctx.fail_unsupported("nested array/slice index assignment is not yet supported"))
+            }
+            let lk = local_key(base_e.data0)
+            let Some(arr_v) = st.get(lk) else {
+                return (st, ctx.fail_unsupported("unbound array/slice local in index assignment"))
+            }
+            let (iv, ni) = eval_expr(ctx, mut st, lhs_e.data1)
+            ctx = ni
+            if ctx.unsupported != "" { return (st, ctx) }
+            let active = st.active()
+            let safe = smt_safe_index(iv.expr, iv.ty.bits, iv.ty.signed, arr_v.len_expr)
+            ctx.add_vc("index_bounds_store", "safety", "slice/array write index bounds check", s.span, smt_implies(active, safe))
+            if active != "false" {
+                let idx64 = smt_cast_bv(iv.expr, iv.ty.bits, iv.ty.signed, false, 64, false)
+                let arr_sort = smt_array_sort(arr_v.ty.elem_bits, arr_v.ty.elem_is_bool)
+                let stored = "(store " + arr_v.expr + " " + idx64 + " " + new_val.expr + ")"
+                let guarded_arr = smt_ite(active, stored, arr_v.expr)
+                let (ssa_arr, ns) = ctx.bind_ssa("arr_upd", arr_sort, guarded_arr)
+                ctx = ns
+                let mut upd = arr_v
+                upd.expr = ssa_arr
+                st.set(lk, upd)
+            }
+            return (st, ctx)
+        }
+        return (st, ctx.fail_unsupported("unsupported assignment target"))
+    }
+
+    if s.kind == HIR_STMT_EXPR {
+        let (_v, nc) = eval_expr(ctx, mut st, s.data0)
+        return (st, nc)
+    }
+
+    if s.kind == HIR_STMT_RETURN {
+        let active = st.active()
+        if active == "false" { return (st, ctx) }
+        if s.data0 != HIR_NONE {
+            let (rv, nc) = eval_expr(ctx, mut st, s.data0)
+            ctx = nc
+            if ctx.unsupported != "" { return (st, ctx) }
+            if !st.has_ret {
+                st.has_ret = true
+                if rv.prefix != "" {
+                    copy_aggregate_fields(st, "RET", rv.prefix)
+                    let mut bound = rv
+                    bound.prefix = "RET"
+                    st.ret_val = bound
+                } else {
+                    st.ret_val = rv
+                }
+            } else {
+                let (mv, nm) = merge_sym_val(ctx, active, rv, st.ret_val, st, st, st, "RET")
+                ctx = nm
+                st.ret_val = mv
+            }
+        } else {
+            st.has_ret = true
+            st.ret_val = sym_void()
+        }
+        st.returned = smt_or(st.returned, active)
+        return (st, ctx)
+    }
+
+    if s.kind == HIR_STMT_BREAK {
+        st.broken = smt_or(st.broken, st.active())
+        return (st, ctx)
+    }
+
+    if s.kind == HIR_STMT_CONTINUE {
+        st.continued = smt_or(st.continued, st.active())
+        return (st, ctx)
+    }
+
+    if s.kind == HIR_STMT_WHILE {
+        return eval_while_stmt(ctx, st, stmt_id, s)
+    }
+
+    if s.kind == HIR_STMT_FOR {
+        return eval_for_stmt(ctx, st, s)
+    }
+
+    return (st, ctx.fail_unsupported("unsupported HIR statement kind " + fmt_i64(builtin.to[i64](s.kind))))
+}
+
+fn eval_block(mut ctx: VerifyCtx, mut st: SymState, blk_id: u32) -> (SymVal, SymState, VerifyCtx) {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= ctx.hir.blocks.len() {
+        return (sym_void(), st, ctx)
+    }
+    let blk = ctx.hir.blocks.index_get(hir_i64(blk_id))
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sid = ctx.hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
+        let (nst, nc) = eval_stmt(ctx, st, sid)
+        st = nst
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), st, ctx) }
+        si += 1
+    }
+    if blk.tail_expr != HIR_NONE {
+        let (tv, nc) = eval_expr(ctx, mut st, blk.tail_expr)
+        return (tv, st, nc)
+    }
+    return (sym_void(), st, ctx)
+}
+
+// ── Top-Level Function Verification Condition Builder ─────────────────────────
+
+fn clone_params(src: DomainVec[SmtParamInfo]) -> DomainVec[SmtParamInfo] {
+    let dst = DomainVec[SmtParamInfo].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        dst.push(src.index_get(i))
+        i += 1
+    }
+    return dst
+}
+
+fn find_struct_invariants(contracts: DomainVec[HirContract], type_def_id: u32) -> DomainVec[i64] {
+    let out = DomainVec[i64].with_capacity(2)
+    let mut i: i64 = 0
+    while i < contracts.len() {
+        let c = contracts.index_get(i)
+        if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == type_def_id {
+            out.push(i)
+        }
+        i += 1
+    }
+    return out
+}
+
+pub fn hir_fn_has_contracts(contracts: DomainVec[HirContract], fn_id: u32, hir: TypedHir) -> bool {
+    let mut i: i64 = 0
+    while i < contracts.len() {
+        let c = contracts.index_get(i)
+        if (c.kind == HIR_CONTRACT_REQUIRES || c.kind == HIR_CONTRACT_ENSURES) && c.owner_id == fn_id {
+            return true
+        }
+        i += 1
+    }
+    // Also verify functions whose return type or params carry a struct `@invariant`.
+    if hir_i64(fn_id) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(fn_id))
+        let rtid = smt_unwrap_ref(hir, f.ret_type)
+        if rtid != HIR_NONE && hir_i64(rtid) < hir.pool.types.len() {
+            let rrow = hir.pool.type_row(rtid)
+            if rrow.kind == HIR_TY_STRUCT && rrow.def_id != HIR_NONE {
+                let invs = find_struct_invariants(contracts, rrow.def_id)
+                let has = invs.len() > 0
+                invs.destroy()
+                if has { return true }
+            }
+        }
+    }
+    return false
+}
+
+pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32,
+                        file_path: String, unroll_bound: i64) -> FnVerifyBundle {
+    let f = hir.funcs.index_get(hir_i64(fn_id))
+    let fn_name = hir.pool.sym_text(f.name_sym)
+    let goals = DomainVec[VerifyVcGoal].with_capacity(8)
+
+    if f.is_extern || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() {
+        return FnVerifyBundle {
+            fn_name: fn_name,
+            proof_mode: "exact",
+            unsupported_reason: "function `" + fn_name + "` has no body to verify",
+            span: f.span,
+            goals: goals,
+        }
+    }
+
+    let mut ctx = VerifyCtx {
+        hir: hir,
+        contracts: contracts,
+        script: SmtScript.new(),
+        vcs: DomainVec[PendingVc].with_capacity(8),
+        ssa_counter: 0,
+        unroll_bound: if unroll_bound > 0 { unroll_bound } else { 8 },
+        inline_depth: 0,
+        in_contract_eval: false,
+        proof_mode: "exact",
+        unsupported: "",
+        call_stack: DomainVec[u32].with_capacity(8),
+        param_result_local: HIR_NONE,
+        param_result_val: sym_void(),
+        has_param_result: false,
+        self_override_local: HIR_NONE,
+        self_override_val: sym_void(),
+        has_self_override: false,
+    }
+    ctx.call_stack.push(fn_id)
+
+    let mut st = SymState.new()
+
+    // 1. Declare symbolic parameters.
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        let pname = hir.pool.sym_text(pm.name_sym)
+        let (_pv, nc) = declare_symbolic_value(ctx, st, "p_" + pname, local_key(pm.local_id), pm.type_id, true, pname, 0)
+        ctx = nc
+        if ctx.unsupported != "" {
+            let reason = ctx.unsupported
+            st.destroy()
+            ctx.script.destroy()
+            ctx.vcs.destroy()
+            ctx.call_stack.destroy()
+            return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+        }
+        // Assume struct `@invariant` for struct parameters.
+        let ptid = smt_unwrap_ref(hir, pm.type_id)
+        let prow = hir.pool.type_row(ptid)
+        if prow.kind == HIR_TY_STRUCT && prow.def_id != HIR_NONE {
+            let invs = find_struct_invariants(contracts, prow.def_id)
+            let mut ii: i64 = 0
+            while ii < invs.len() {
+                let ic = contracts.index_get(invs.index_get(ii))
+                if let Some(pval) = st.get(local_key(pm.local_id)) {
+                    ctx.in_contract_eval = true
+                    ctx.has_self_override = true
+                    ctx.self_override_local = ic.result_local
+                    ctx.self_override_val = pval
+                    let (iv, n2) = eval_expr(ctx, mut st, ic.expr_id)
+                    ctx = n2
+                    ctx.has_self_override = false
+                    ctx.in_contract_eval = false
+                    if ctx.unsupported != "" {
+                        let reason = ctx.unsupported
+                        invs.destroy()
+                        st.destroy()
+                        ctx.script.destroy()
+                        ctx.vcs.destroy()
+                        ctx.call_stack.destroy()
+                        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+                    }
+                    ctx.script.add_assert(iv.expr)
+                }
+                ii += 1
+            }
+            invs.destroy()
+        }
+        pi += 1
+    }
+
+    // 2. Assume `@requires` preconditions on entry.
+    let mut ci: i64 = 0
+    while ci < contracts.len() {
+        let c = contracts.index_get(ci)
+        ci += 1
+        if c.kind == HIR_CONTRACT_REQUIRES && c.owner_id == fn_id {
+            ctx.in_contract_eval = true
+            let (rv, nc) = eval_expr(ctx, mut st, c.expr_id)
+            ctx = nc
+            ctx.in_contract_eval = false
+            if ctx.unsupported != "" {
+                let reason = ctx.unsupported
+                st.destroy()
+                ctx.script.destroy()
+                ctx.vcs.destroy()
+                ctx.call_stack.destroy()
+                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+            }
+            ctx.script.add_assert(rv.expr)
+        }
+    }
+
+    // 3. Symbolically execute the function body!
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    let (tail_val, mut end_st, nb) = eval_block(ctx, st, body.root_block)
+    ctx = nb
+    if ctx.unsupported != "" {
+        let reason = ctx.unsupported
+        end_st.destroy()
+        ctx.script.destroy()
+        ctx.vcs.destroy()
+        ctx.call_stack.destroy()
+        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+    }
+
+    // Determine final return value (`ret_val` from explicit returns merged with tail_expr).
+    let ret_ty = smt_type_from_hir(hir, f.ret_type)
+    let mut final_ret = tail_val
+    if !ret_ty.is_void {
+        if end_st.has_ret {
+            if end_st.returned == "true" || tail_val.ty.is_void {
+                final_ret = end_st.ret_val
+            } else if end_st.returned != "false" {
+                let (mv, nm) = merge_sym_val(ctx, end_st.returned, end_st.ret_val, tail_val, end_st, end_st, end_st, "RET")
+                ctx = nm
+                final_ret = mv
+            }
+        }
+        // Bind `result` to a named SMT constant so counterexamples print `result = ...`!
+        if !ret_ty.is_struct && !ret_ty.is_tuple && !ret_ty.is_array && !ret_ty.is_option && !ret_ty.is_result {
+            let (res_sym, nr) = ctx.bind_ssa("result", smt_sort(ret_ty), final_ret.expr)
+            ctx = nr
+            final_ret = sym_scalar(res_sym, ret_ty, f.ret_type)
+            ctx.script.add_param(SmtParamInfo {
+                smt_name: res_sym,
+                kova_name: "result",
+                kova_type: ret_ty.type_name,
+                bits: ret_ty.bits,
+                signed: ret_ty.signed,
+                is_bool: ret_ty.is_bool,
+            })
+        } else if final_ret.prefix != "" && final_ret.prefix != "RET" {
+            copy_aggregate_fields(end_st, "RET", final_ret.prefix)
+            final_ret.prefix = "RET"
+        }
+    }
+
+    // Reset control-flow exit flags before evaluating post-body contracts (`@ensures` / return `@invariant`)
+    // so pure helper calls inside contracts execute with `end_st.active() == "true"`.
+    end_st.path_cond = "true"
+    end_st.returned = "false"
+    end_st.broken = "false"
+    end_st.continued = "false"
+
+    // 4. Emit `@ensures` postcondition VCs.
+    ci = 0
+    let mut ensures_idx: i64 = 0
+    while ci < contracts.len() {
+        let c = contracts.index_get(ci)
+        ci += 1
+        if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == fn_id {
+            ensures_idx += 1
+            ctx.in_contract_eval = true
+            ctx.has_param_result = c.result_local != HIR_NONE
+            ctx.param_result_local = c.result_local
+            ctx.param_result_val = final_ret
+            let (ev, nc) = eval_expr(ctx, mut end_st, c.expr_id)
+            ctx = nc
+            ctx.has_param_result = false
+            ctx.in_contract_eval = false
+            if ctx.unsupported != "" {
+                let reason = ctx.unsupported
+                end_st.destroy()
+                ctx.script.destroy()
+                ctx.vcs.destroy()
+                ctx.call_stack.destroy()
+                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+            }
+            ctx.add_vc(
+                "ensures_" + fmt_i64(ensures_idx),
+                "ensures",
+                "@ensures(" + c.source_text + ")",
+                c.span,
+                ev.expr,
+            )
+        }
+    }
+
+    // 5. Emit return-type struct `@invariant` VCs.
+    let rtid = smt_unwrap_ref(hir, f.ret_type)
+    if rtid != HIR_NONE && hir_i64(rtid) < hir.pool.types.len() {
+        let rrow = hir.pool.type_row(rtid)
+        if rrow.kind == HIR_TY_STRUCT && rrow.def_id != HIR_NONE {
+            let invs = find_struct_invariants(contracts, rrow.def_id)
+            let mut ii: i64 = 0
+            while ii < invs.len() {
+                let ic = contracts.index_get(invs.index_get(ii))
+                ctx.in_contract_eval = true
+                ctx.has_self_override = true
+                ctx.self_override_local = ic.result_local
+                ctx.self_override_val = final_ret
+                let (iv, n2) = eval_expr(ctx, mut end_st, ic.expr_id)
+                ctx = n2
+                ctx.has_self_override = false
+                ctx.in_contract_eval = false
+                if ctx.unsupported != "" {
+                    let reason = ctx.unsupported
+                    invs.destroy()
+                    end_st.destroy()
+                    ctx.script.destroy()
+                    ctx.vcs.destroy()
+                    ctx.call_stack.destroy()
+                    return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, span: f.span, goals: goals }
+                }
+                ctx.add_vc(
+                    "struct_invariant_" + fmt_i64(ii + 1),
+                    "struct_invariant",
+                    "@invariant(" + ic.source_text + ")",
+                    ic.span,
+                    iv.expr,
+                )
+                ii += 1
+            }
+            invs.destroy()
+        }
+    }
+
+    // 6. Render deterministic standalone `.smt2` script for each VC goal.
+    let mut vi: i64 = 0
+    while vi < ctx.vcs.len() {
+        let vc = ctx.vcs.index_get(vi)
+        ctx.script.comments.clear()
+        ctx.script.add_comment("kova verify VC: " + fn_name + "::" + vc.name)
+        ctx.script.add_comment("source: " + file_path + ":" + fmt_i64(builtin.to[i64](vc.span.line)) + ":" + fmt_i64(builtin.to[i64](vc.span.col)))
+        ctx.script.add_comment("kind: " + vc.kind + " | proof_mode: " + ctx.proof_mode)
+        ctx.script.add_comment("detail: " + vc.detail)
+        let smt2 = ctx.script.render_base(vc.goal_expr)
+        let val_smt2 = ctx.script.render_with_get_value(vc.goal_expr)
+        goals.push(VerifyVcGoal {
+            fn_name: fn_name,
+            goal_name: vc.name,
+            kind: vc.kind,
+            proof_mode: ctx.proof_mode,
+            detail: vc.detail,
+            span: vc.span,
+            smt2: smt2,
+            value_smt2: val_smt2,
+            params: clone_params(ctx.script.params),
+        })
+        vi += 1
+    }
+
+    let final_mode = ctx.proof_mode
+    end_st.destroy()
+    ctx.script.destroy()
+    ctx.vcs.destroy()
+    ctx.call_stack.destroy()
+    return FnVerifyBundle {
+        fn_name: fn_name,
+        proof_mode: final_mode,
+        unsupported_reason: "",
+        span: f.span,
+        goals: goals,
+    }
+}

@@ -1,51 +1,667 @@
+//! Native `kova verify` CLI Driver (`TypedHir -> SMT-LIB2 -> Z3`).
+//!
+//! Compiles target `.kova` file(s) or directories through the real stage1
+//! frontend (`kova_syntax -> kova_hir`) into `TypedHir`, typechecks contract
+//! annotations (`@requires`, `@ensures`, `@invariant`, `@loop_invariant`)
+//! directly into `HirContract` nodes on `TypedHir.exprs`, emits exact `QF_BV` /
+//! `QF_ABV` verification conditions via `stage1.verify.hir_to_smt`, and runs Z3
+//! via `stage1.verify.verify_driver`.
 package kova_stage1
 
-// FV2-03 (KOV-892): Invocation policy for a verifier driver.
+import driver_check.{driver_discover_sources, driver_sources_destroy}
+import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
+import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory}
+import kinds.{TOK_IDENT, TOK_STR}
+import kova_hir_borrow.{hir_run_borrow_pass_for_target}
+import kova_hir_check.{hir_run_check_pass_with_templates}
+import kova_hir_check_closures.{FnCheckState}
+import kova_hir_check_expr.{check_expr}
+import kova_hir_derive.{hir_run_derive_pass}
+import kova_hir_model.{
+    HirContract, HirFunc, HirStmt, TypedHir,
+    HIR_STMT_WHILE,
+}
+import kova_hir_mono.{hir_run_monomorphize_with_templates}
+import kova_hir_pool.{
+    HIR_NONE, HIR_TID_BOOL, HirTargetLayout, PkgExports,
+    hir_i64, hir_u32,
+}
+import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
+import kova_query_dag.{DagExecOptions, execute_dag_incremental}
+import kova_query_model.{QueryDb, QueryDbConfig, qdb_i64}
+import kova_query_scan.{
+    scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
+    scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
+    scan_resolve_import_files_from, scan_resolve_same_package_import,
+}
+import kova_syntax_arena.{
+    AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE,
+    AstArena, AstNode, AstSpan, SyntaxTokenStream, lex_syntax_source,
+}
+import kova_syntax_decl.{parse_syntax_tokens, syn_parse_block}
+import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
+import runtime_abi.{host_path_dirname}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.verify.verify_driver.{
+    VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_USAGE,
+    VerifyOptions, VerifyReport, verify_format_human, verify_format_json,
+    verify_run_hir,
+}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, copy_string, ends_with, starts_with}
 
-const DRIVER_VERIFY_MODE_BUILD_OR_CHECK: i64 = 0
-const DRIVER_VERIFY_MODE_LIST_GOALS: i64 = 1
-const DRIVER_VERIFY_MODE_VERIFY_ALL: i64 = 2
-const DRIVER_VERIFY_MODE_REPLAY_RECEIPTS: i64 = 3
-const DRIVER_VERIFY_MODE_EMIT_TYPED_HIR: i64 = 4
-
-const DRIVER_VERIFY_EXIT_OK: i64 = 0
-const DRIVER_VERIFY_EXIT_USAGE_ERR: i64 = 2
-const DRIVER_VERIFY_EXIT_VERIFICATION_FAILED: i64 = 10
-
-struct DriverVerifyInvocation {
-    mode: i64
-    json_output: bool
-    worktree_isolated: bool
-    goals_total: i64
-    goals_proved: i64
-    goals_failed: i64
+pub fn driver_verify_usage() -> String {
+    return "Usage: kova verify [options] <file|dir>...\n\n" +
+        "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
+        "and arithmetic/bounds safety directly from compiler TypedHir using Z3 (QF_BV/QF_ABV).\n\n" +
+        "Options:\n" +
+        "  --json                 Emit structured JSON report (schema: kova.verify.v1)\n" +
+        "  --emit-smt2 <dir>      Write deterministic .smt2 VC scripts into <dir> (works even without z3)\n" +
+        "  --solver <path>        Path to z3 binary (overrides Z3_BIN and PATH)\n" +
+        "  --timeout-ms <ms>      Per-VC solver timeout in milliseconds (default: 10000)\n" +
+        "  --fn <name>            Verify only the named function\n" +
+        "  --unroll <k>           Bounded unroll limit for unannotated loops (default: 8)\n" +
+        "  -h, --help             Show this help message\n\n" +
+        "Exit codes:\n" +
+        "  0   All verification conditions proved (or emitted via --emit-smt2 without z3)\n" +
+        "  10  Verification failed (counterexample found), unknown, timeout, or unsupported construct\n" +
+        "  2   Invalid usage, compile/contract error, or missing z3 solver\n"
 }
 
-fn driver_verify_spawns_external_prover(mode: i64) -> bool {
-    if mode == DRIVER_VERIFY_MODE_BUILD_OR_CHECK {
-        return false
+// ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
+// Function `@requires`/`@ensures` and struct `@invariant` contracts are already
+// parsed, typechecked, purity-checked, and stored in `TypedHir.contracts` by
+// `kova_hir_contracts`. Here we only typecheck `@loop_invariant` annotations on
+// `while` statements into `HIR_CONTRACT_LOOP_INVARIANT` entries.
+
+fn verify_tokens_source_text(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
+    let mut out = ""
+    let mut i = start
+    while i < end && i < stream.len() {
+        if i > start { out = out + " " }
+        out = out + stream.texts.index_get(i)
+        i += 1
     }
-    if mode == DRIVER_VERIFY_MODE_LIST_GOALS || mode == DRIVER_VERIFY_MODE_EMIT_TYPED_HIR {
-        return false
-    }
-    return mode == DRIVER_VERIFY_MODE_VERIFY_ALL || mode == DRIVER_VERIFY_MODE_REPLAY_RECEIPTS
+    return out
 }
 
-fn driver_verify_compute_exit_code(inv: DriverVerifyInvocation) -> i64 {
-    if inv.mode < DRIVER_VERIFY_MODE_BUILD_OR_CHECK || inv.mode > DRIVER_VERIFY_MODE_EMIT_TYPED_HIR {
-        return DRIVER_VERIFY_EXIT_USAGE_ERR
+fn verify_is_legacy_string_contract(stream: SyntaxTokenStream, start: i64, end: i64) -> bool {
+    if start >= end || end > stream.len() { return false }
+    if end - start == 1 && stream.kinds.index_get(start) == TOK_STR { return true }
+    if end - start == 3 &&
+       stream.texts.index_get(start) == "expr" &&
+       stream.texts.index_get(start + 1) == ":" &&
+       stream.kinds.index_get(start + 2) == TOK_STR {
+        return true
     }
-    if !inv.worktree_isolated {
-        return DRIVER_VERIFY_EXIT_USAGE_ERR
+    return false
+}
+
+fn verify_parse_and_check_contract_expr(stream: SyntaxTokenStream, start: i64, end: i64,
+                                        ann_name: String, span: AstSpan, hir: TypedHir,
+                                        ctx: HirResolveContext, mut st: FnCheckState,
+                                        errors: DomainVec[String], file_path: String) -> (u32, FnCheckState) {
+    if start >= end || end > stream.len() {
+        errors.push(file_path + ":" + fmt_i64(builtin.to[i64](span.line)) + ":" + fmt_i64(builtin.to[i64](span.col)) +
+            ": error: empty @" + ann_name + "(...) contract expression")
+        return (HIR_NONE, st)
     }
-    if inv.goals_proved < 0 || inv.goals_failed < 0 || inv.goals_total < 0 {
-        return DRIVER_VERIFY_EXIT_USAGE_ERR
+    let mut parser = syntax_parser_from_stream(stream, start, span.file_id)
+    defer parser.destroy_state()
+    defer parser.arena.destroy()
+    parser.block_hook = Some(syn_parse_block)
+    parser.expr_hook = Some(parse_expr)
+    let ast_id = parse_expr(parser, 1, false, false)
+    if parser.pos() != end || parser.arena.error_count() != 0 {
+        errors.push(file_path + ":" + fmt_i64(builtin.to[i64](span.line)) + ":" + fmt_i64(builtin.to[i64](span.col)) +
+            ": error: syntax error in @" + ann_name + "(" + verify_tokens_source_text(stream, start, end) + ")")
+        return (HIR_NONE, st)
     }
-    if driver_verify_spawns_external_prover(inv.mode) && inv.goals_total == 0 {
-        return DRIVER_VERIFY_EXIT_VERIFICATION_FAILED
+    let before = hir.error_count()
+    let (eid, next_st) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast_id, HIR_TID_BOOL)
+    st = next_st
+    if hir.error_count() != before {
+        errors.push(file_path + ":" + fmt_i64(builtin.to[i64](span.line)) + ":" + fmt_i64(builtin.to[i64](span.col)) +
+            ": error: typecheck error in @" + ann_name + "(" + verify_tokens_source_text(stream, start, end) + ")")
+        return (HIR_NONE, st)
     }
-    if inv.goals_failed > 0 || inv.goals_proved != inv.goals_total {
-        return DRIVER_VERIFY_EXIT_VERIFICATION_FAILED
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() || hir.exprs.index_get(hir_i64(eid)).type_id != HIR_TID_BOOL {
+        errors.push(file_path + ":" + fmt_i64(builtin.to[i64](span.line)) + ":" + fmt_i64(builtin.to[i64](span.col)) +
+            ": error: @" + ann_name + " contract expression must have type `bool`")
+        return (HIR_NONE, st)
     }
-    return DRIVER_VERIFY_EXIT_OK
+    return (eid, st)
+}
+
+fn verify_find_fn_by_span_or_name(hir: TypedHir, fname: String, span: AstSpan) -> u32 {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !f.is_imported && f.span.file_id == span.file_id && f.span.line == span.line &&
+           hir.pool.sym_text(f.name_sym) == fname {
+            return f.def_id
+        }
+        i += 1
+    }
+    return hir.find_func_by_name(fname)
+}
+
+fn verify_find_while_stmt_by_span(hir: TypedHir, span: AstSpan) -> u32 {
+    let mut i: i64 = 0
+    while i < hir.stmts.len() {
+        let s = hir.stmts.index_get(i)
+        if s.kind == HIR_STMT_WHILE && s.span.file_id == span.file_id && s.span.tok_start == span.tok_start {
+            return hir_u32(i)
+        }
+        i += 1
+    }
+    return HIR_NONE
+}
+
+fn verify_extract_while_invariants_in_arena(arena: AstArena, stream: SyntaxTokenStream,
+                                            hir: TypedHir, ctx: HirResolveContext,
+                                            fid: u32, f: HirFunc, file_path: String,
+                                            contracts: DomainVec[HirContract],
+                                            errors: DomainVec[String]) -> void {
+    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+    let mut ni: i64 = 0
+    while ni < arena.nodes.len() {
+        let node = arena.node(hir_u32(ni))
+        ni += 1
+        if node.kind != AST_STMT_WHILE || node.data3 == AST_NONE { continue }
+        if node.span.tok_start < f.span.tok_start || node.span.tok_end > f.span.tok_end { continue }
+        let stmt_id = verify_find_while_stmt_by_span(hir, node.span)
+        if stmt_id == HIR_NONE { continue }
+        let ann_list = arena.node(node.data3)
+        let mut ai: i64 = 0
+        while ai < hir_i64(ann_list.data1) {
+            let ann = arena.node(arena.extra_at(ann_list.data0 + hir_u32(ai)))
+            ai += 1
+            if ann.kind != AST_ANNOTATION || ann.flags == 0 { continue }
+            let aname = arena.str_at(ann.data0)
+            if aname != "loop_invariant" && aname != "invariant" { continue }
+            let start = hir_i64(ann.data1)
+            let end = hir_i64(ann.data2)
+            if verify_is_legacy_string_contract(stream, start, end) {
+                errors.push(file_path + ":" + fmt_i64(builtin.to[i64](ann.span.line)) + ":" + fmt_i64(builtin.to[i64](ann.span.col)) +
+                    ": error: legacy string @" + aname + " is not supported; pass a typed Kova bool expression")
+                continue
+            }
+            let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
+            let mut li: i64 = 0
+            while li < hir_i64(body.local_len) {
+                let lid = body.local_start + hir_u32(li)
+                if hir_i64(lid) < hir.locals.len() {
+                    let loc = hir.locals.index_get(hir_i64(lid))
+                    st.bind_local(hir.pool.sym_text(loc.name_sym), lid)
+                }
+                li += 1
+            }
+            let (eid, done_st) = verify_parse_and_check_contract_expr(
+                stream, start, end, aname, ann.span, hir, ctx, st, errors, file_path,
+            )
+            done_st.destroy()
+            if eid != HIR_NONE {
+                contracts.push(HirContract {
+                    kind: HIR_CONTRACT_LOOP_INVARIANT,
+                    owner_id: stmt_id,
+                    expr_id: eid,
+                    result_local: HIR_NONE,
+                    span: ann.span,
+                    source_text: verify_tokens_source_text(stream, start, end),
+                })
+            }
+        }
+    }
+}
+
+fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                  file_paths: DomainVec[String], hir: TypedHir,
+                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract],
+                                  errors: DomainVec[String]) -> void {
+    let mut fi: i64 = 0
+    while fi < asts.len() && fi < streams.len() {
+        let arena = asts.index_get(fi)
+        let stream = streams.index_get(fi)
+        let fpath = if fi < file_paths.len() { file_paths.index_get(fi) } else { "<input>" }
+        let mut ni: i64 = 0
+        while ni < arena.nodes.len() {
+            let node = arena.node(hir_u32(ni))
+            ni += 1
+            if node.kind == AST_FN_DECL {
+                let fname = arena.str_at(node.data0)
+                let fid = verify_find_fn_by_span_or_name(hir, fname, node.span)
+                if fid != HIR_NONE && hir_i64(fid) < hir.funcs.len() {
+                    let f = hir.funcs.index_get(hir_i64(fid))
+                    verify_extract_while_invariants_in_arena(arena, stream, hir, ctx, fid, f, fpath, loop_contracts, errors)
+                }
+            }
+        }
+        fi += 1
+    }
+}
+
+// ── Frontend Compilation of Target File to Real TypedHir ──────────────────────
+
+fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
+                               opts: VerifyOptions, mut report: VerifyReport) -> VerifyReport {
+    let norm = scan_normalize_path(target_file)
+    let src = driver_tool_read(norm) catch err {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = "cannot read `" + target_file + "`: " + err
+        return report
+    }
+
+    // Check if the target file imports upstream packages; if so, compile upstream via QueryDb.
+    let hdr = scan_package_imports_detailed(src)
+    defer hdr.destroy()
+    let merged_exports = PkgExports.new("")
+    defer merged_exports.destroy()
+    let upstream_hirs = DomainVec[TypedHir].new()
+    defer upstream_hirs.destroy()
+
+    let db = QueryDb.with_config(QueryDbConfig.default_config())
+    defer db.destroy()
+    if hdr.imports.len() > 0 {
+        let roots = scan_discover_search_roots(norm, compiler_exe)
+        defer roots.destroy()
+        let cur_dir = scan_path_dirname(norm)
+        let include_tests = ends_with(norm, "_test.kova")
+        let queue = DomainVec[String].new()
+        defer queue.destroy()
+        let visited = DomainMap[String, bool].with_capacity(16)
+        defer visited.destroy()
+        let _ = visited.insert(norm, true)
+        let mut ii: i64 = 0
+        while ii < hdr.imports.len() {
+            let spec = hdr.imports.index_get(ii)
+            ii += 1
+            let resolved = DomainVec[String].new()
+            defer resolved.destroy()
+            let same = scan_resolve_same_package_import(spec.path, cur_dir, hdr.pkg_name, include_tests, resolved)
+            let ok = same || scan_resolve_import_files_from(spec.path, cur_dir, roots, include_tests, resolved)
+            if ok {
+                let mut ri: i64 = 0
+                while ri < resolved.len() {
+                    let rp = scan_normalize_path(resolved.index_get(ri))
+                    ri += 1
+                    if !visited.contains(rp) {
+                        let _ = visited.insert(rp, true)
+                        queue.push(rp)
+                    }
+                }
+            }
+        }
+        // Register upstream packages in QueryDb and run frontend-only DAG.
+        let pkg_files = DomainMap[String, DomainVec[u32]].with_capacity(8)
+        let pkg_dep_names = DomainMap[String, DomainVec[String]].with_capacity(8)
+        let pkg_names = DomainVec[String].new()
+        defer pkg_names.destroy()
+        let mut qi: i64 = 0
+        while qi < queue.len() {
+            let up_path = queue.index_get(qi)
+            qi += 1
+            let up_src = driver_tool_read(up_path) catch { continue }
+            let up_hdr = scan_package_imports_detailed(up_src)
+            defer up_hdr.destroy()
+            let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
+            let fid = db.register_file(up_path, up_src, 0, byte_len(up_src))
+            if let Some(fvec) = pkg_files.get(up_pkg) {
+                fvec.push(fid)
+            } else {
+                let fvec = DomainVec[u32].new()
+                fvec.push(fid)
+                let _ = pkg_files.insert(up_pkg, fvec)
+                let _ = pkg_dep_names.insert(up_pkg, DomainVec[String].new())
+                pkg_names.push(up_pkg)
+            }
+            // Queue transitive imports and record package dependency edges.
+            let up_dir = scan_path_dirname(up_path)
+            let mut uii: i64 = 0
+            while uii < up_hdr.imports.len() {
+                let uspec = up_hdr.imports.index_get(uii)
+                uii += 1
+                let ures = DomainVec[String].new()
+                defer ures.destroy()
+                let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
+                let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
+                if uok {
+                    if let Some(dvec) = pkg_dep_names.get(up_pkg) {
+                        if uspec.path != "" && uspec.path != up_pkg {
+                            dvec.push(uspec.path)
+                        }
+                    }
+                    let mut uri: i64 = 0
+                    while uri < ures.len() {
+                        let urp = scan_normalize_path(ures.index_get(uri))
+                        uri += 1
+                        if !visited.contains(urp) {
+                            let _ = visited.insert(urp, true)
+                            queue.push(urp)
+                        }
+                    }
+                }
+            }
+        }
+        // Register in reverse BFS order (leaves first) with resolved dependency PkgIds.
+        let pkg_ids = DomainMap[String, u32].with_capacity(8)
+        defer pkg_ids.destroy()
+        let mut pi: i64 = pkg_names.len() - 1
+        while pi >= 0 {
+            let pn = pkg_names.index_get(pi)
+            pi -= 1
+            if let Some(fvec) = pkg_files.get(pn) {
+                let deps = DomainVec[u32].new()
+                if let Some(dnames) = pkg_dep_names.get(pn) {
+                    let mut di: i64 = 0
+                    while di < dnames.len() {
+                        if let Some(dpid) = pkg_ids.get(dnames.index_get(di)) {
+                            deps.push(dpid)
+                        }
+                        di += 1
+                    }
+                }
+                let pid = db.register_package(pn, fvec, deps)
+                let _ = pkg_ids.insert(pn, pid)
+                deps.destroy()
+            }
+        }
+        if db.pkgs.len() > 0 {
+            let mut exec_opts = DagExecOptions.parallel(1)
+            exec_opts.emit_artifacts = false
+            if let Ok(dag_rep) = execute_dag_incremental(db, exec_opts) {
+                dag_rep.destroy()
+                let mut hi: i64 = 0
+                while hi < db.pkg_exports.len() {
+                    let pe = db.pkg_exports.index_get(hi)
+                    if pe.has_exports { merged_exports.merge_from(pe.exports) }
+                    hi += 1
+                }
+                hi = 0
+                while hi < db.pkg_hirs.len() {
+                    let he = db.pkg_hirs.index_get(hi)
+                    if he.has_hir { upstream_hirs.push(he.hir) }
+                    hi += 1
+                }
+            }
+        }
+        let mut ci: i64 = 0
+        while ci < pkg_names.len() {
+            let pn = pkg_names.index_get(ci)
+            ci += 1
+            if let Some(fvec) = pkg_files.get(pn) { fvec.destroy() }
+            if let Some(dvec) = pkg_dep_names.get(pn) { dvec.destroy() }
+        }
+        pkg_files.destroy()
+        pkg_dep_names.destroy()
+    }
+
+    // Parse and compile entry target file directly into real TypedHir + HirContract!
+    let file_paths = DomainVec[String].with_capacity(2)
+    defer file_paths.destroy()
+    file_paths.push(norm)
+
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let stream = lex_syntax_source(src, norm, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    streams.push(stream)
+    asts.push(arena)
+    defer {
+        arena.destroy()
+        stream.destroy()
+        asts.destroy()
+        streams.destroy()
+    }
+
+    if arena.error_count() > 0 {
+        let mut msg = "syntax error(s) in `" + target_file + "`"
+        if arena.diagnostics.len() > 0 {
+            let d = arena.diagnostics.index_get(0)
+            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                ": error[" + d.code + "]: " + d.msg
+        }
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = msg
+        return report
+    }
+
+    let target = HirTargetLayout.host_default()
+    let mut hir = TypedHir.new("")
+    let ctx = HirResolveContext.new(target)
+    hir = hir_run_resolve_passes(asts, streams, hir, ctx, merged_exports)
+    let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
+    hir = hir2
+    if let Some(syn_arena) = syn_arena_opt {
+        let work_asts = DomainVec[AstArena].with_capacity(2)
+        work_asts.push(arena)
+        work_asts.push(syn_arena)
+        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(2)
+        work_streams.push(stream)
+        if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
+        hir = hir_run_check_pass_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
+        work_asts.destroy()
+        work_streams.destroy()
+        syn_arena.destroy()
+        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
+    } else {
+        hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    }
+
+    let loop_contracts = DomainVec[HirContract].with_capacity(8)
+    defer loop_contracts.destroy()
+    let contract_errors = DomainVec[String].with_capacity(4)
+    defer contract_errors.destroy()
+    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, contract_errors)
+    ctx.destroy()
+
+    hir = hir_run_borrow_pass_for_target(hir, target)
+    hir = hir_run_monomorphize_with_templates(hir, upstream_hirs)
+    defer hir.destroy()
+
+    // Merge real compiler `TypedHir.contracts` (`@requires`, `@ensures`, `@invariant`)
+    // with verifier `@loop_invariant` entries.
+    let contracts = DomainVec[HirContract].with_capacity(hir.contracts.len() + loop_contracts.len())
+    defer contracts.destroy()
+    let mut hci: i64 = 0
+    while hci < hir.contracts.len() {
+        contracts.push(hir.contracts.index_get(hci))
+        hci += 1
+    }
+    hci = 0
+    while hci < loop_contracts.len() {
+        contracts.push(loop_contracts.index_get(hci))
+        hci += 1
+    }
+
+    if hir.error_count() > 0 {
+        let mut msg = "compile error(s) in `" + target_file + "`"
+        let mut di: i64 = 0
+        while di < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(di)
+            if d.severity == 1 {
+                msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                    ": error[" + d.code + "]: " + d.msg
+                break
+            }
+            di += 1
+        }
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = msg
+        return report
+    }
+
+    if contract_errors.len() > 0 {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = contract_errors.index_get(0)
+        return report
+    }
+
+    if opts.emit_smt2_dir != "" {
+        if !hps_create_directory(opts.emit_smt2_dir) {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "cannot create --emit-smt2 directory `" + opts.emit_smt2_dir + "`"
+            return report
+        }
+    }
+
+    return verify_run_hir(hir, contracts, file_paths, opts, |path: String, text: String| -> Result[void, String] {
+        return driver_tool_write(path, text)
+    }, report)
+}
+
+// ── CLI Entrypoint (`kova verify ...`) ────────────────────────────────────────
+
+pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
+                         out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut opts = VerifyOptions {
+        json_output: false,
+        emit_smt2_dir: "",
+        solver_path: "",
+        timeout_ms: 10000,
+        fn_filter: "",
+        unroll_bound: 8,
+    }
+    let inputs = DomainVec[String].with_capacity(4)
+    defer inputs.destroy()
+
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(driver_verify_usage(), out, DRIVER_SUCCESS)
+        }
+        if arg == "--json" {
+            opts.json_output = true
+            continue
+        }
+        if arg == "--emit-smt2" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing directory for --emit-smt2\n", err, DRIVER_USAGE)
+            }
+            opts.emit_smt2_dir = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--emit-smt2=") {
+            let val = byte_slice(arg, 12, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing directory for --emit-smt2\n", err, DRIVER_USAGE)
+            }
+            opts.emit_smt2_dir = val
+            continue
+        }
+        if arg == "--solver" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing path for --solver\n", err, DRIVER_USAGE)
+            }
+            opts.solver_path = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--solver=") {
+            let val = byte_slice(arg, 9, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing path for --solver\n", err, DRIVER_USAGE)
+            }
+            opts.solver_path = val
+            continue
+        }
+        if arg == "--fn" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing function name for --fn\n", err, DRIVER_USAGE)
+            }
+            opts.fn_filter = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--fn=") {
+            let val = byte_slice(arg, 5, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing function name for --fn\n", err, DRIVER_USAGE)
+            }
+            opts.fn_filter = val
+            continue
+        }
+        if arg == "--timeout-ms" || starts_with(arg, "--timeout-ms=") {
+            let val = if arg == "--timeout-ms" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: error: missing value for --timeout-ms\n", err, DRIVER_USAGE)
+                }
+                let v = argv.index_get(i)
+                i += 1
+                v
+            } else {
+                byte_slice(arg, 13, byte_len(arg))
+            }
+            let Some(ms) = driver_unsigned(val) else {
+                return driver_write("kova verify: error: invalid --timeout-ms value: " + val + "\n", err, DRIVER_USAGE)
+            }
+            if ms == 0 || ms > 600000 {
+                return driver_write("kova verify: error: --timeout-ms must be between 1 and 600000\n", err, DRIVER_USAGE)
+            }
+            opts.timeout_ms = builtin.lossy_to[i64](ms)
+            continue
+        }
+        if arg == "--unroll" || starts_with(arg, "--unroll=") {
+            let val = if arg == "--unroll" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: error: missing value for --unroll\n", err, DRIVER_USAGE)
+                }
+                let v = argv.index_get(i)
+                i += 1
+                v
+            } else {
+                byte_slice(arg, 9, byte_len(arg))
+            }
+            let Some(k) = driver_unsigned(val) else {
+                return driver_write("kova verify: error: invalid --unroll value: " + val + "\n", err, DRIVER_USAGE)
+            }
+            if k == 0 || k > 64 {
+                return driver_write("kova verify: error: --unroll must be between 1 and 64\n", err, DRIVER_USAGE)
+            }
+            opts.unroll_bound = builtin.lossy_to[i64](k)
+            continue
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova verify: error: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
+        }
+        inputs.push(arg)
+    }
+
+    if inputs.is_empty() {
+        return driver_write("kova verify: error: expected at least one <file|dir> target\n" + driver_verify_usage(), err, DRIVER_USAGE)
+    }
+
+    let sources = driver_discover_sources(inputs) catch msg {
+        return driver_write("kova verify: error: " + msg + "\n", err, DRIVER_USAGE)
+    }
+    defer driver_sources_destroy(sources)
+
+    let mut report = VerifyReport.new()
+    defer report.destroy()
+    let mut si: i64 = 0
+    while si < sources.files.len() {
+        let fpath = sources.files.index_get(si)
+        si += 1
+        report = verify_compile_and_run_file(fpath, compiler_exe, opts, report)
+        if report.error_message != "" { break }
+    }
+
+    if opts.fn_filter != "" && report.functions_checked == 0 && report.error_message == "" {
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = "no function matching `--fn " + opts.fn_filter + "` found in target"
+    }
+
+    if opts.json_output {
+        return driver_write(verify_format_json(report), out, report.exit_code)
+    }
+    if report.error_message != "" {
+        return driver_write(verify_format_human(report), err, report.exit_code)
+    }
+    return driver_write(verify_format_human(report), out, report.exit_code)
 }

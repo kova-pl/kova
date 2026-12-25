@@ -1,0 +1,594 @@
+//! Pure-Kova SMT-LIB2 BitVector & Array Emitter (`QF_BV` / `QF_ABV`).
+//!
+//! Emits exact two's-complement bitvector arithmetic, overflow/division/shift/bounds
+//! safety predicates, width casts, and deterministic `.smt2` scripts directly from
+//! `TypedHir` types without any external parser or regex shell.
+package stage1.verify.smt_emit
+
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_pool.{
+    HIR_NONE, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_CHAR, HIR_TY_ENUM,
+    HIR_TY_I16, HIR_TY_I32, HIR_TY_I64, HIR_TY_I8, HIR_TY_ISIZE,
+    HIR_TY_OPT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
+    HIR_TY_STRUCT, HIR_TY_TUPLE, HIR_TY_U16, HIR_TY_U32, HIR_TY_U64,
+    HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID, TypeId, hir_i64,
+}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
+
+pub struct SmtType {
+    pub bits: i64,
+    pub signed: bool,
+    pub is_bool: bool,
+    pub is_void: bool,
+    pub is_array: bool,
+    pub is_slice: bool,
+    pub is_struct: bool,
+    pub is_enum: bool,
+    pub is_tuple: bool,
+    pub is_option: bool,
+    pub is_result: bool,
+    pub fixed_len: i64,
+    pub elem_bits: i64,
+    pub elem_signed: bool,
+    pub elem_is_bool: bool,
+    pub type_name: String,
+    pub supported: bool,
+}
+
+pub fn smt_type_unsupported(name: String) -> SmtType {
+    return SmtType {
+        bits: 0,
+        signed: false,
+        is_bool: false,
+        is_void: false,
+        is_array: false,
+        is_slice: false,
+        is_struct: false,
+        is_enum: false,
+        is_tuple: false,
+        is_option: false,
+        is_result: false,
+        fixed_len: -1,
+        elem_bits: 0,
+        elem_signed: false,
+        elem_is_bool: false,
+        type_name: name,
+        supported: false,
+    }
+}
+
+pub fn smt_type_bool() -> SmtType {
+    let mut t = smt_type_unsupported("bool")
+    t.bits = 1
+    t.is_bool = true
+    t.supported = true
+    return t
+}
+
+pub fn smt_type_bv(bits: i64, signed: bool, name: String) -> SmtType {
+    let mut t = smt_type_unsupported(name)
+    t.bits = bits
+    t.signed = signed
+    t.supported = true
+    return t
+}
+
+pub fn smt_type_void() -> SmtType {
+    let mut t = smt_type_unsupported("void")
+    t.is_void = true
+    t.supported = true
+    return t
+}
+
+pub fn smt_unwrap_ref(hir: TypedHir, tid: TypeId) -> TypeId {
+    let mut cur = tid
+    let mut depth: i64 = 0
+    while depth < 4 && cur != HIR_NONE && hir_i64(cur) < hir.pool.types.len() {
+        let row = hir.pool.type_row(cur)
+        if row.kind == HIR_TY_REF && row.first != HIR_NONE {
+            cur = row.first
+            depth += 1
+        } else {
+            break
+        }
+    }
+    return cur
+}
+
+pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
+    let tid = smt_unwrap_ref(hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() {
+        return smt_type_unsupported("unknown")
+    }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_VOID { return smt_type_void() }
+    if row.kind == HIR_TY_BOOL { return smt_type_bool() }
+    if row.kind == HIR_TY_I8 { return smt_type_bv(8, true, "i8") }
+    if row.kind == HIR_TY_I16 { return smt_type_bv(16, true, "i16") }
+    if row.kind == HIR_TY_I32 { return smt_type_bv(32, true, "i32") }
+    if row.kind == HIR_TY_I64 { return smt_type_bv(64, true, "i64") }
+    if row.kind == HIR_TY_ISIZE { return smt_type_bv(64, true, "isize") }
+    if row.kind == HIR_TY_U8 { return smt_type_bv(8, false, "u8") }
+    if row.kind == HIR_TY_U16 { return smt_type_bv(16, false, "u16") }
+    if row.kind == HIR_TY_U32 { return smt_type_bv(32, false, "u32") }
+    if row.kind == HIR_TY_U64 { return smt_type_bv(64, false, "u64") }
+    if row.kind == HIR_TY_USIZE { return smt_type_bv(64, false, "usize") }
+    if row.kind == HIR_TY_CHAR { return smt_type_bv(32, false, "char") }
+    if row.kind == HIR_TY_ENUM {
+        let ename = hir.pool.sym_text(row.name_sym)
+        if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(row.def_id))
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                if vd.payload_len > 0 {
+                    return smt_type_unsupported("enum `" + ename + "` with payload variants")
+                }
+                vi += 1
+            }
+        }
+        let mut t = smt_type_bv(64, true, ename)
+        t.is_enum = true
+        return t
+    }
+    if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT {
+        let elem = smt_type_from_hir(hir, row.first)
+        if elem.supported && (elem.is_bool || elem.bits > 0) && !elem.is_struct && !elem.is_array {
+            let mut t = smt_type_unsupported("[]" + elem.type_name)
+            t.is_array = true
+            t.is_slice = true
+            t.elem_bits = elem.bits
+            t.elem_signed = elem.signed
+            t.elem_is_bool = elem.is_bool
+            t.supported = true
+            return t
+        }
+        return smt_type_unsupported("[]unsupported")
+    }
+    if row.kind == HIR_TY_ARRAY {
+        let elem = smt_type_from_hir(hir, row.first)
+        if elem.supported && (elem.is_bool || elem.bits > 0) && !elem.is_struct && !elem.is_array {
+            let flen = if (row.second & 3221225472) == 0 { hir_i64(row.second) } else { -1 }
+            let mut t = smt_type_unsupported("[" + fmt_i64(flen) + "]" + elem.type_name)
+            t.is_array = true
+            t.fixed_len = flen
+            t.elem_bits = elem.bits
+            t.elem_signed = elem.signed
+            t.elem_is_bool = elem.is_bool
+            t.supported = true
+            return t
+        }
+        return smt_type_unsupported("array_unsupported")
+    }
+    if row.kind == HIR_TY_STRUCT {
+        let mut t = smt_type_unsupported(hir.pool.sym_text(row.name_sym))
+        t.is_struct = true
+        t.supported = true
+        return t
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let mut t = smt_type_unsupported("tuple")
+        t.is_tuple = true
+        t.supported = true
+        return t
+    }
+    if row.kind == HIR_TY_OPT {
+        let mut t = smt_type_unsupported("Option")
+        t.is_option = true
+        t.supported = true
+        return t
+    }
+    if row.kind == HIR_TY_RES {
+        let mut t = smt_type_unsupported("Result")
+        t.is_result = true
+        t.supported = true
+        return t
+    }
+    return smt_type_unsupported(hir.pool.sym_text(row.name_sym))
+}
+
+pub fn smt_scalar_sort(bits: i64, is_bool: bool) -> String {
+    if is_bool { return "Bool" }
+    return "(_ BitVec " + fmt_i64(bits) + ")"
+}
+
+pub fn smt_array_sort(elem_bits: i64, elem_is_bool: bool) -> String {
+    return "(Array (_ BitVec 64) " + smt_scalar_sort(elem_bits, elem_is_bool) + ")"
+}
+
+pub fn smt_sort(ty: SmtType) -> String {
+    if ty.is_bool { return "Bool" }
+    if ty.is_array { return smt_array_sort(ty.elem_bits, ty.elem_is_bool) }
+    return "(_ BitVec " + fmt_i64(ty.bits) + ")"
+}
+
+pub fn smt_sanitize_ident(raw: String) -> String {
+    let n = byte_len(raw)
+    if n == 0 { return "v_anon" }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(raw, i)
+        let ok = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) ||
+                 (ch >= 48 && ch <= 57) || ch == 95
+        if ok {
+            out = out + byte_slice(raw, i, i + 1)
+        } else {
+            out = out + "_"
+        }
+        i += 1
+    }
+    let first = byte_at(out, 0)
+    if first >= 48 && first <= 57 {
+        return "v_" + out
+    }
+    return out
+}
+
+pub fn smt_bv_u64(val: u64, bits: i64) -> String {
+    let masked = if bits == 8 { val & 255 }
+        else if bits == 16 { val & 65535 }
+        else if bits == 32 { val & 4294967295 }
+        else { val }
+    return "(_ bv" + fmt_u64(masked) + " " + fmt_i64(bits) + ")"
+}
+
+pub fn smt_bv_i64(val: i64, bits: i64) -> String {
+    if val < 0 {
+        if val == -9223372036854775807 - 1 {
+            if bits == 64 {
+                return "(_ bv9223372036854775808 64)"
+            }
+            return smt_signed_min(bits)
+        }
+        let mag = builtin.bitcast[u64](-val)
+        return "(bvneg " + smt_bv_u64(mag, bits) + ")"
+    }
+    return smt_bv_u64(builtin.bitcast[u64](val), bits)
+}
+
+pub fn smt_parse_int_literal_u64(raw: String) -> Option[u64] {
+    let s = trim(raw)
+    let n = byte_len(s)
+    if n == 0 { return None }
+    let mut i: i64 = 0
+    let mut base: u64 = 10
+    if n >= 2 && byte_at(s, 0) == 48 {
+        let c1 = byte_at(s, 1)
+        if c1 == 120 || c1 == 88 { base = 16; i = 2 }
+        else if c1 == 98 || c1 == 66 { base = 2; i = 2 }
+        else if c1 == 111 || c1 == 79 { base = 8; i = 2 }
+    }
+    let mut acc: u64 = 0
+    let mut saw_digit = false
+    while i < n {
+        let c = byte_at(s, i)
+        if c == 95 { i += 1; continue }
+        // Stop at optional Kova numeric suffix (e.g. `10i32`, `0u64`, `8usize`)
+        if (c == 105 || c == 117) && base != 16 { break }
+        if (c == 105 || c == 117) && base == 16 { break }
+        let mut d: i64 = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if base == 16 && c >= 97 && c <= 102 { d = 10 + (c - 97) }
+        else if base == 16 && c >= 65 && c <= 70 { d = 10 + (c - 65) }
+        if d < 0 || builtin.lossy_to[u64](d) >= base { return None }
+        acc = acc * base + builtin.lossy_to[u64](d)
+        saw_digit = true
+        i += 1
+    }
+    if !saw_digit { return None }
+    return Some(acc)
+}
+
+pub fn smt_bv_from_lit(raw: String, bits: i64) -> Option[String] {
+    let s = trim(raw)
+    if byte_len(s) == 0 { return None }
+    if starts_with(s, "-") {
+        let rest = byte_slice(s, 1, byte_len(s))
+        let Some(mag) = smt_parse_int_literal_u64(rest) else { return None }
+        return Some("(bvneg " + smt_bv_u64(mag, bits) + ")")
+    }
+    let Some(val) = smt_parse_int_literal_u64(s) else { return None }
+    return Some(smt_bv_u64(val, bits))
+}
+
+pub fn smt_signed_min(bits: i64) -> String {
+    if bits == 8 { return "(_ bv128 8)" }
+    if bits == 16 { return "(_ bv32768 16)" }
+    if bits == 32 { return "(_ bv2147483648 32)" }
+    return "(_ bv9223372036854775808 64)"
+}
+
+pub fn smt_signed_max(bits: i64) -> String {
+    if bits == 8 { return "(_ bv127 8)" }
+    if bits == 16 { return "(_ bv32767 16)" }
+    if bits == 32 { return "(_ bv2147483647 32)" }
+    return "(_ bv9223372036854775807 64)"
+}
+
+pub fn smt_unsigned_max(bits: i64) -> String {
+    if bits == 8 { return "(_ bv255 8)" }
+    if bits == 16 { return "(_ bv65535 16)" }
+    if bits == 32 { return "(_ bv4294967295 32)" }
+    return "(_ bv18446744073709551615 64)"
+}
+
+pub fn smt_zero(bits: i64) -> String {
+    return "(_ bv0 " + fmt_i64(bits) + ")"
+}
+
+pub fn smt_all_ones(bits: i64) -> String {
+    return "(bvnot " + smt_zero(bits) + ")"
+}
+
+pub fn smt_and(a: String, b: String) -> String {
+    if a == "true" { return b }
+    if b == "true" { return a }
+    if a == "false" || b == "false" { return "false" }
+    return "(and " + a + " " + b + ")"
+}
+
+pub fn smt_or(a: String, b: String) -> String {
+    if a == "false" { return b }
+    if b == "false" { return a }
+    if a == "true" || b == "true" { return "true" }
+    return "(or " + a + " " + b + ")"
+}
+
+pub fn smt_not(a: String) -> String {
+    if a == "true" { return "false" }
+    if a == "false" { return "true" }
+    return "(not " + a + ")"
+}
+
+pub fn smt_implies(a: String, b: String) -> String {
+    if a == "true" { return b }
+    if a == "false" || b == "true" { return "true" }
+    return "(=> " + a + " " + b + ")"
+}
+
+pub fn smt_ite(cond: String, t: String, e: String) -> String {
+    if cond == "true" { return t }
+    if cond == "false" { return e }
+    if t == e { return t }
+    return "(ite " + cond + " " + t + " " + e + ")"
+}
+
+pub fn smt_cast_bv(expr: String, src_bits: i64, src_signed: bool, src_is_bool: bool,
+                   dst_bits: i64, dst_is_bool: bool) -> String {
+    if src_is_bool && dst_is_bool { return expr }
+    if src_is_bool {
+        return "(ite " + expr + " (_ bv1 " + fmt_i64(dst_bits) + ") (_ bv0 " + fmt_i64(dst_bits) + "))"
+    }
+    if dst_is_bool {
+        return "(not (= " + expr + " " + smt_zero(src_bits) + "))"
+    }
+    if src_bits == dst_bits { return expr }
+    if dst_bits > src_bits {
+        let diff = dst_bits - src_bits
+        let ext = if src_signed { "sign_extend" } else { "zero_extend" }
+        return "((_ " + ext + " " + fmt_i64(diff) + ") " + expr + ")"
+    }
+    return "((_ extract " + fmt_i64(dst_bits - 1) + " 0) " + expr + ")"
+}
+
+// ── Exact BitVector Safety (Well-Definedness) Predicates ──────────────────────
+
+pub fn smt_no_overflow_add(a: String, b: String, bits: i64, signed: bool) -> String {
+    if signed {
+        let sum = "(bvadd ((_ sign_extend 1) " + a + ") ((_ sign_extend 1) " + b + "))"
+        let top = "((_ extract " + fmt_i64(bits) + " " + fmt_i64(bits) + ") " + sum + ")"
+        let sgn = "((_ extract " + fmt_i64(bits - 1) + " " + fmt_i64(bits - 1) + ") " + sum + ")"
+        return "(= " + top + " " + sgn + ")"
+    }
+    let sum = "(bvadd ((_ zero_extend 1) " + a + ") ((_ zero_extend 1) " + b + "))"
+    return "(= ((_ extract " + fmt_i64(bits) + " " + fmt_i64(bits) + ") " + sum + ") #b0)"
+}
+
+pub fn smt_no_overflow_sub(a: String, b: String, bits: i64, signed: bool) -> String {
+    if signed {
+        let diff = "(bvsub ((_ sign_extend 1) " + a + ") ((_ sign_extend 1) " + b + "))"
+        let top = "((_ extract " + fmt_i64(bits) + " " + fmt_i64(bits) + ") " + diff + ")"
+        let sgn = "((_ extract " + fmt_i64(bits - 1) + " " + fmt_i64(bits - 1) + ") " + diff + ")"
+        return "(= " + top + " " + sgn + ")"
+    }
+    return "(bvuge " + a + " " + b + ")"
+}
+
+pub fn smt_no_overflow_mul(a: String, b: String, bits: i64, signed: bool) -> String {
+    if signed {
+        let ext = fmt_i64(bits)
+        let wide_prod = "(bvmul ((_ sign_extend " + ext + ") " + a + ") ((_ sign_extend " + ext + ") " + b + "))"
+        let narrow_ext = "((_ sign_extend " + ext + ") (bvmul " + a + " " + b + "))"
+        return "(= " + narrow_ext + " " + wide_prod + ")"
+    }
+    let ext = fmt_i64(bits)
+    let wide_prod = "(bvmul ((_ zero_extend " + ext + ") " + a + ") ((_ zero_extend " + ext + ") " + b + "))"
+    let hi = "((_ extract " + fmt_i64(bits * 2 - 1) + " " + fmt_i64(bits) + ") " + wide_prod + ")"
+    return "(= " + hi + " " + smt_zero(bits) + ")"
+}
+
+pub fn smt_no_overflow_neg(a: String, bits: i64, signed: bool) -> String {
+    if !signed { return "(= " + a + " " + smt_zero(bits) + ")" }
+    return "(not (= " + a + " " + smt_signed_min(bits) + "))"
+}
+
+pub fn smt_safe_div(a: String, b: String, bits: i64, signed: bool) -> String {
+    let nz = "(not (= " + b + " " + smt_zero(bits) + "))"
+    if !signed { return nz }
+    let no_min_div = "(not (and (= " + a + " " + smt_signed_min(bits) + ") (= " + b + " " + smt_all_ones(bits) + ")))"
+    return smt_and(nz, no_min_div)
+}
+
+pub fn smt_safe_shift(rhs: String, lhs_bits: i64, rhs_bits: i64, rhs_signed: bool) -> String {
+    let limit = smt_bv_u64(builtin.lossy_to[u64](lhs_bits), rhs_bits)
+    if rhs_signed {
+        return smt_and("(bvsge " + rhs + " " + smt_zero(rhs_bits) + ")", "(bvslt " + rhs + " " + limit + ")")
+    }
+    return "(bvult " + rhs + " " + limit + ")"
+}
+
+pub fn smt_safe_index(idx: String, idx_bits: i64, idx_signed: bool, len_expr: String) -> String {
+    let idx64 = smt_cast_bv(idx, idx_bits, idx_signed, false, 64, false)
+    if idx_signed {
+        return smt_and("(bvsge " + idx64 + " (_ bv0 64))", "(bvslt " + idx64 + " " + len_expr + ")")
+    }
+    return "(bvult " + idx64 + " " + len_expr + ")"
+}
+
+// ── Saturating Arithmetic Helpers ─────────────────────────────────────────────
+
+pub fn smt_saturating_add(a: String, b: String, bits: i64, signed: bool) -> String {
+    let ok = smt_no_overflow_add(a, b, bits, signed)
+    let raw = "(bvadd " + a + " " + b + ")"
+    if !signed {
+        return smt_ite(ok, raw, smt_unsigned_max(bits))
+    }
+    let pos_ovf = "(bvsge " + a + " " + smt_zero(bits) + ")"
+    let clamped = smt_ite(pos_ovf, smt_signed_max(bits), smt_signed_min(bits))
+    return smt_ite(ok, raw, clamped)
+}
+
+pub fn smt_saturating_sub(a: String, b: String, bits: i64, signed: bool) -> String {
+    let ok = smt_no_overflow_sub(a, b, bits, signed)
+    let raw = "(bvsub " + a + " " + b + ")"
+    if !signed {
+        return smt_ite(ok, raw, smt_zero(bits))
+    }
+    let pos_ovf = "(bvsge " + a + " " + smt_zero(bits) + ")"
+    let clamped = smt_ite(pos_ovf, smt_signed_max(bits), smt_signed_min(bits))
+    return smt_ite(ok, raw, clamped)
+}
+
+pub fn smt_saturating_mul(a: String, b: String, bits: i64, signed: bool) -> String {
+    let ok = smt_no_overflow_mul(a, b, bits, signed)
+    let raw = "(bvmul " + a + " " + b + ")"
+    if !signed {
+        return smt_ite(ok, raw, smt_unsigned_max(bits))
+    }
+    let same_sign = "(= (bvsge " + a + " " + smt_zero(bits) + ") (bvsge " + b + " " + smt_zero(bits) + "))"
+    let clamped = smt_ite(same_sign, smt_signed_max(bits), smt_signed_min(bits))
+    return smt_ite(ok, raw, clamped)
+}
+
+// ── SMT-LIB2 Script Builder & Parameter Metadata ──────────────────────────────
+
+pub struct SmtParamInfo {
+    pub smt_name: String,
+    pub kova_name: String,
+    pub kova_type: String,
+    pub bits: i64,
+    pub signed: bool,
+    pub is_bool: bool,
+}
+
+pub struct SmtDecl {
+    pub name: String,
+    pub sort: String,
+}
+
+pub struct SmtScript {
+    pub uses_arrays: bool,
+    pub comments: DomainVec[String],
+    pub decls: DomainVec[SmtDecl],
+    pub asserts: DomainVec[String],
+    pub params: DomainVec[SmtParamInfo],
+}
+
+impl SmtScript {
+    pub fn new() -> SmtScript {
+        return SmtScript {
+            uses_arrays: false,
+            comments: DomainVec[String].with_capacity(8),
+            decls: DomainVec[SmtDecl].with_capacity(32),
+            asserts: DomainVec[String].with_capacity(32),
+            params: DomainVec[SmtParamInfo].with_capacity(8),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.comments.destroy()
+        self.decls.destroy()
+        self.asserts.destroy()
+        self.params.destroy()
+    }
+
+    pub fn add_comment(self, line: String) -> void {
+        self.comments.push(line)
+    }
+
+    pub fn add_decl(self, name: String, sort: String) -> void {
+        let mut i: i64 = 0
+        while i < self.decls.len() {
+            if self.decls.index_get(i).name == name { return }
+            i += 1
+        }
+        self.decls.push(SmtDecl { name: name, sort: sort })
+    }
+
+    pub fn add_assert(self, expr: String) -> void {
+        if expr == "true" { return }
+        self.asserts.push(expr)
+    }
+
+    pub fn add_param(self, info: SmtParamInfo) -> void {
+        let mut i: i64 = 0
+        while i < self.params.len() {
+            if self.params.index_get(i).smt_name == info.smt_name { return }
+            i += 1
+        }
+        self.params.push(info)
+    }
+
+    pub fn render_base(self, goal_expr: String) -> String {
+        let mut out = ""
+        let mut i: i64 = 0
+        while i < self.comments.len() {
+            out = out + "; " + self.comments.index_get(i) + "\n"
+            i += 1
+        }
+        let mut needs_abv = self.uses_arrays
+        i = 0
+        while i < self.decls.len() {
+            if contains(self.decls.index_get(i).sort, "(Array ") {
+                needs_abv = true
+                break
+            }
+            i += 1
+        }
+        out = out + "(set-logic " + (if needs_abv { "QF_ABV" } else { "QF_BV" }) + ")\n"
+        out = out + "(set-option :produce-models true)\n"
+        i = 0
+        while i < self.decls.len() {
+            let d = self.decls.index_get(i)
+            out = out + "(declare-const " + d.name + " " + d.sort + ")\n"
+            i += 1
+        }
+        i = 0
+        while i < self.asserts.len() {
+            out = out + "(assert " + self.asserts.index_get(i) + ")\n"
+            i += 1
+        }
+        out = out + "; Verification condition (unsat => proved, sat => counterexample)\n"
+        out = out + "(assert (not " + goal_expr + "))\n"
+        out = out + "(check-sat)\n"
+        return out
+    }
+
+    pub fn render_with_get_value(self, goal_expr: String) -> String {
+        let base = self.render_base(goal_expr)
+        if self.params.len() == 0 {
+            return base + "(get-model)\n"
+        }
+        let mut vars = ""
+        let mut i: i64 = 0
+        while i < self.params.len() {
+            if i > 0 { vars = vars + " " }
+            vars = vars + self.params.index_get(i).smt_name
+            i += 1
+        }
+        return base + "(get-value (" + vars + "))\n"
+    }
+}

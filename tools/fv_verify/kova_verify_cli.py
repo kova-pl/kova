@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline source-contract verifier for .kova files.
+"""DEPRECATED — Offline Python regex source-contract CLI shell for .kova files.
 
-Supports `.kova` source files, Typed-HIR JSON emission (`--emit-typed-hir`),
-goal discovery (`--list-goals`), and full Z3 Proof DAG + Lean 4.14.0 small-kernel verification.
+SUPERSEDED BY: native in-compiler `kova verify` (`compiler/verify/` + `compiler/driver_verify.kova`),
+which operates directly on real compiler `TypedHir` + `HirContract` with Z3 (`QF_BV`/`QF_ABV`).
+Retained temporarily only for legacy unit-test compatibility.
 """
 
 from __future__ import annotations

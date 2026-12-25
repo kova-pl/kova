@@ -1,0 +1,341 @@
+//! Native Z3 Subprocess Runner & Counterexample Model Decoder.
+//!
+//! Invokes Z3 over stdin (`z3 -smt2 -in -t:<ms>`) via `std.process.Cmd`,
+//! classifies `unsat` / `sat` / `unknown` / timeout cleanly, and on `sat`
+//! extracts concrete Kova parameter values (exact signed/unsigned decimal or bool).
+package stage1.verify.z3_runner
+
+import runtime_abi.{canonical_file, host_path_join}
+import stage1.storage.text.{domain_split}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.process.{Cmd, ProcessErr, env_get}
+import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
+import std.time.{Duration, unix_now_ms}
+
+pub const VERIFY_STATUS_PROVED: i64 = 0
+pub const VERIFY_STATUS_FAILED: i64 = 1
+pub const VERIFY_STATUS_UNKNOWN: i64 = 2
+pub const VERIFY_STATUS_MISSING_SOLVER: i64 = 3
+pub const VERIFY_STATUS_SOLVER_ERROR: i64 = 4
+pub const VERIFY_STATUS_EMITTED: i64 = 5
+
+pub struct CounterexampleBinding {
+    pub name: String,
+    pub kova_type: String,
+    pub value: String,
+}
+
+pub struct Z3RunResult {
+    pub status: i64,
+    pub raw_output: String,
+    pub error_msg: String,
+    pub elapsed_ms: i64,
+    pub counterexample: DomainVec[CounterexampleBinding],
+}
+
+impl Z3RunResult {
+    pub fn destroy(self) -> void {
+        self.counterexample.destroy()
+    }
+}
+
+pub fn z3_status_name(status: i64) -> String {
+    if status == VERIFY_STATUS_PROVED { return "proved" }
+    if status == VERIFY_STATUS_FAILED { return "failed" }
+    if status == VERIFY_STATUS_UNKNOWN { return "unknown" }
+    if status == VERIFY_STATUS_MISSING_SOLVER { return "missing_solver" }
+    if status == VERIFY_STATUS_EMITTED { return "emitted" }
+    return "solver_error"
+}
+
+fn z3_find_on_path(binary_name: String) -> Option[String] {
+    let path_val = env_get("PATH") ?? { "" }
+    if path_val == "" { return None }
+    let is_win = env_get("PATHEXT").is_some()
+    let suffix = if is_win { ".exe" } else { "" }
+    let sep = if is_win { ";" } else { ":" }
+    let dirs = domain_split(path_val, sep)
+    defer dirs.drop()
+    let mut i: i64 = 0
+    while i < dirs.len() {
+        let dir = dirs.index_get(i)
+        i += 1
+        let base = if dir == "" { "." } else { dir }
+        let cand = host_path_join(base, binary_name)
+        let resolved_s = canonical_file(cand + suffix)
+        if resolved_s != "" { return Some(resolved_s) }
+        let resolved = canonical_file(cand)
+        if resolved != "" { return Some(resolved) }
+    }
+    return None
+}
+
+pub fn z3_resolve_solver(explicit_solver: String) -> Option[String] {
+    if explicit_solver != "" {
+        if contains(explicit_solver, "/") || contains(explicit_solver, "\\") {
+            let c = canonical_file(explicit_solver)
+            if c != "" { return Some(c) }
+            return None
+        }
+        return z3_find_on_path(explicit_solver)
+    }
+    let env_bin = env_get("Z3_BIN") ?? { "" }
+    if env_bin != "" {
+        if contains(env_bin, "/") || contains(env_bin, "\\") {
+            let c = canonical_file(env_bin)
+            if c != "" { return Some(c) }
+            return None
+        }
+        return z3_find_on_path(env_bin)
+    }
+    return z3_find_on_path("z3")
+}
+
+pub fn z3_missing_solver_hint() -> String {
+    return "z3 SMT solver not found (searched --solver, Z3_BIN, PATH). " +
+        "Install z3 (`brew install z3` on macOS, `apt-get install z3` on Linux), " +
+        "pass `--solver <path>`, set `Z3_BIN`, or use `--emit-smt2 <dir>` to emit .smt2 files without running z3."
+}
+
+fn z3_exec_stdin(solver: String, smt2: String, timeout_ms: i64) -> Result[(i64, String, String, bool), String] {
+    let mut cmd = Cmd.new(solver) catch {
+        return Err("failed to create command for solver: " + solver)
+    }
+    cmd.push_arg("-smt2")
+    cmd.push_arg("-in")
+    if timeout_ms > 0 {
+        cmd.push_arg("-t:" + fmt_i64(timeout_ms))
+        let hard_ms = timeout_ms + 5000
+        cmd.set_timeout(Duration.from_millis(hard_ms))
+    }
+    cmd.set_max_output_bytes(4194304)
+    cmd.stdin_str(smt2)
+    let out = (move cmd).output() catch err {
+        if err == ProcessErr.TimedOut {
+            return Ok((124, "", "timeout", true))
+        }
+        return Err("failed to execute z3 solver `" + solver + "`")
+    }
+    let stdout_s = out.stdout_str() catch { "" }
+    let stderr_s = out.stderr_str() catch { "" }
+    let code = out.exit_code
+    let timed = out.timed_out
+    return Ok((code, stdout_s, stderr_s, timed))
+}
+
+fn z3_first_verdict_token(stdout_s: String) -> String {
+    let lines = domain_split(stdout_s, "\n")
+    defer lines.drop()
+    let mut i: i64 = 0
+    while i < lines.len() {
+        let line = trim(lines.index_get(i))
+        i += 1
+        if line == "" || starts_with(line, ";") { continue }
+        return line
+    }
+    return ""
+}
+
+fn z3_parse_hex_u64(hex: String) -> Option[u64] {
+    let n = byte_len(hex)
+    if n == 0 { return None }
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(hex, i)
+        let mut d: i64 = -1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        else if c >= 97 && c <= 102 { d = 10 + (c - 97) }
+        else if c >= 65 && c <= 70 { d = 10 + (c - 65) }
+        else { return None }
+        acc = (acc << 4) | builtin.lossy_to[u64](d)
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn z3_parse_bin_u64(bin: String) -> Option[u64] {
+    let n = byte_len(bin)
+    if n == 0 { return None }
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(bin, i)
+        if c == 48 { acc = acc << 1 }
+        else if c == 49 { acc = (acc << 1) | 1 }
+        else { return None }
+        i += 1
+    }
+    return Some(acc)
+}
+
+pub fn z3_decode_bv_value(raw_val: String, bits: i64, signed: bool, is_bool: bool) -> String {
+    let t = trim(raw_val)
+    if is_bool {
+        if t == "true" || t == "false" { return t }
+        return t
+    }
+    let mut uval: u64 = 0
+    let mut parsed = false
+    if starts_with(t, "#x") {
+        if let Some(v) = z3_parse_hex_u64(byte_slice(t, 2, byte_len(t))) {
+            uval = v
+            parsed = true
+        }
+    } else if starts_with(t, "#b") {
+        if let Some(v) = z3_parse_bin_u64(byte_slice(t, 2, byte_len(t))) {
+            uval = v
+            parsed = true
+        }
+    }
+    if !parsed { return t }
+    if !signed {
+        return fmt_u64(uval)
+    }
+    if bits == 8 {
+        if uval >= 128 {
+            return "-" + fmt_u64(256 - (uval & 255))
+        }
+        return fmt_u64(uval & 255)
+    }
+    if bits == 16 {
+        if uval >= 32768 {
+            return "-" + fmt_u64(65536 - (uval & 65535))
+        }
+        return fmt_u64(uval & 65535)
+    }
+    if bits == 32 {
+        if uval >= 2147483648 {
+            return "-" + fmt_u64(4294967296 - (uval & 4294967295))
+        }
+        return fmt_u64(uval & 4294967295)
+    }
+    let sval: i64 = builtin.bitcast[i64](uval)
+    return fmt_i64(sval)
+}
+
+fn z3_is_ws(c: i64) -> bool {
+    return c == 32 || c == 10 || c == 13 || c == 9
+}
+
+fn z3_extract_value_for_symbol(model_text: String, sym: String) -> Option[String] {
+    // `(get-value (...))` emits pairs like `(sym #x0000000000000001)` or `(sym\n  #x...)`
+    let needle = "(" + sym
+    let nlen = byte_len(needle)
+    let mlen = byte_len(model_text)
+    let mut i: i64 = 0
+    while i + nlen < mlen {
+        if byte_slice(model_text, i, i + nlen) == needle && z3_is_ws(byte_at(model_text, i + nlen)) {
+            let mut j = i + nlen + 1
+            while j < mlen && z3_is_ws(byte_at(model_text, j)) {
+                j += 1
+            }
+            let val_start = j
+            let mut depth: i64 = 0
+            while j < mlen {
+                let c = byte_at(model_text, j)
+                if c == 40 { depth += 1 }
+                else if c == 41 {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                j += 1
+            }
+            if j > val_start {
+                return Some(trim(byte_slice(model_text, val_start, j)))
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
+                   params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
+    let t0 = unix_now_ms()
+    let ce = DomainVec[CounterexampleBinding].with_capacity(4)
+    let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, timeout_ms) catch err {
+        return Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_output: "",
+            error_msg: err,
+            elapsed_ms: unix_now_ms() - t0,
+            counterexample: ce,
+        }
+    }
+    let elapsed = unix_now_ms() - t0
+    if timed_out {
+        return Z3RunResult {
+            status: VERIFY_STATUS_UNKNOWN,
+            raw_output: stdout_s,
+            error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
+            elapsed_ms: elapsed,
+            counterexample: ce,
+        }
+    }
+    let verdict = z3_first_verdict_token(stdout_s)
+    if verdict == "unsat" {
+        if code != 0 {
+            return Z3RunResult {
+                status: VERIFY_STATUS_SOLVER_ERROR,
+                raw_output: stdout_s,
+                error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unsat output",
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
+        return Z3RunResult {
+            status: VERIFY_STATUS_PROVED,
+            raw_output: stdout_s,
+            error_msg: "",
+            elapsed_ms: elapsed,
+            counterexample: ce,
+        }
+    }
+    if verdict == "sat" {
+        // Run concrete counterexample extraction via `(get-value (...))`.
+        if params.len() > 0 && value_smt2 != "" {
+            if let Ok((_c2, model_out, _e2, _to2)) = z3_exec_stdin(solver, value_smt2, timeout_ms) {
+                let mut pi: i64 = 0
+                while pi < params.len() {
+                    let p = params.index_get(pi)
+                    pi += 1
+                    if let Some(raw_val) = z3_extract_value_for_symbol(model_out, p.smt_name) {
+                        let decoded = z3_decode_bv_value(raw_val, p.bits, p.signed, p.is_bool)
+                        ce.push(CounterexampleBinding {
+                            name: p.kova_name,
+                            kova_type: p.kova_type,
+                            value: decoded,
+                        })
+                    }
+                }
+            }
+        }
+        return Z3RunResult {
+            status: VERIFY_STATUS_FAILED,
+            raw_output: stdout_s,
+            error_msg: "",
+            elapsed_ms: unix_now_ms() - t0,
+            counterexample: ce,
+        }
+    }
+    if verdict == "unknown" || verdict == "timeout" {
+        return Z3RunResult {
+            status: VERIFY_STATUS_UNKNOWN,
+            raw_output: stdout_s,
+            error_msg: if stderr_s != "" { trim(stderr_s) } else { "solver returned unknown" },
+            elapsed_ms: elapsed,
+            counterexample: ce,
+        }
+    }
+    let detail = if stderr_s != "" { trim(stderr_s) } else if stdout_s != "" { trim(stdout_s) } else { "empty solver output" }
+    return Z3RunResult {
+        status: VERIFY_STATUS_SOLVER_ERROR,
+        raw_output: stdout_s,
+        error_msg: detail,
+        elapsed_ms: elapsed,
+        counterexample: ce,
+    }
+}
