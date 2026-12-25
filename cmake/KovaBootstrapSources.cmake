@@ -28,7 +28,6 @@ foreach(path IN LISTS _keel_tier0_paths)
         list(APPEND _keel_tier0_sources "${path}")
     endif()
 endforeach()
-file(GLOB_RECURSE _keel_shared_core_sources CONFIGURE_DEPENDS "core/*.kova")
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
 file(GLOB_RECURSE _keel_extension_sources CONFIGURE_DEPENDS "x/*.kova")
@@ -40,7 +39,7 @@ set(_keel_tier0_source_list "${CMAKE_CURRENT_BINARY_DIR}/kova_tier0_sources.txt"
 list(JOIN _keel_tier0_sources "\n" _keel_tier0_sources_text)
 file(CONFIGURE OUTPUT "${_keel_tier0_source_list}" CONTENT "@_keel_tier0_sources_text@\n" @ONLY)
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_tier0_sources}
-    ${_keel_shared_core_sources} "${_keel_stage1_source_manifest}"
+    "${_keel_stage1_source_manifest}"
     "${_keel_tier0_manifest}" "${_keel_tier0_source_list}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
@@ -733,7 +732,6 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
     set(_keel_bootstrap_seed_outputs)
     if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_LESS "0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
-        list(APPEND _keel_bootstrap_seed_outputs "${_keel_bootstrap_inputs}/core/atomic.kova")
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")

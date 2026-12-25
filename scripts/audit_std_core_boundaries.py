@@ -693,11 +693,6 @@ def audit(root: Path, manifest_path: Path) -> dict:
                     )
         compiler_ok = compiler_ok and not compiler_imports
 
-    allowed_opaque = opaque_allowlist(manifest) if manifest else {}
-    allowed_opaque_files = {
-        path for paths in allowed_opaque.values() for path in paths
-    }
-    opaque_imports = []
     scan_trees = [
         (tree, root / tree) for tree in PACKAGE_TREES if (root / tree).is_dir()
     ]
@@ -705,6 +700,47 @@ def audit(root: Path, manifest_path: Path) -> dict:
         scan_trees.append((name, root / name))
     for name in runtime_names:
         scan_trees.append((name, root / name))
+
+    core_imports = []
+    if (root / "core").exists():
+        violations.append(
+            Violation(
+                "legacy_core_root",
+                "top-level core/ directory is retired; use std.* or runtime/ (rt.*)",
+                path="core",
+            )
+        )
+    for tree_name, tree_root in scan_trees:
+        for path in keel_files(tree_root):
+            rel = relative_posix(path, root)
+            package = (
+                package_for_file(path, root, tree_name)
+                if tree_name in PACKAGE_TREES
+                else None
+            )
+            for module in keel_imports(path.read_text(encoding="utf-8")):
+                if module.startswith("core.") or (
+                    module == "core" and not (path.parent / "core.kova").is_file()
+                ):
+                    core_imports.append(
+                        {"path": rel, "package": package, "imported": module}
+                    )
+                    violations.append(
+                        Violation(
+                            "legacy_core_import",
+                            f"imports retired core namespace `{module}`; use std.* or rt.*",
+                            path=rel,
+                            package=package,
+                            imported=module,
+                        )
+                    )
+    core_ok = not (root / "core").exists() and not core_imports
+
+    allowed_opaque = opaque_allowlist(manifest) if manifest else {}
+    allowed_opaque_files = {
+        path for paths in allowed_opaque.values() for path in paths
+    }
+    opaque_imports = []
     for tree_name, tree_root in scan_trees:
         for path in keel_files(tree_root):
             if not has_opaque_import(path):
@@ -801,6 +837,10 @@ def audit(root: Path, manifest_path: Path) -> dict:
         "internal_opaque": {
             "ok": opaque_ok,
             "imports": opaque_imports,
+        },
+        "core_retirement": {
+            "ok": core_ok,
+            "imports": core_imports,
         },
         "package_cycles": {
             "ok": cycles_ok,

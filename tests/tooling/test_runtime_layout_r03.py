@@ -78,7 +78,7 @@ class RuntimeLayoutTests(unittest.TestCase):
         self.assertIn("compiler/backend/llvm/bridge", cmake)
         self.assertIn("compiler/backend/llvm/bridge", guard)
         self.assertIn('Path("compiler")', depfile)
-        self.assertIn('("std", "runtime", "x", "core")', harness)
+        self.assertIn('("std", "runtime", "x")', harness)
         for stale in (
             "src/runtime/",
             "native/llvm_bridge/",

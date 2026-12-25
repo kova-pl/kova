@@ -30,7 +30,7 @@ def check_archive_precedence(root, compiler, std, fixture, archives):
     relocated = Path(shutil.copy2(compiler, bin_dir))
     stage_shared_bridge(compiler, relocated)
     shutil.copytree(std, root / "std")
-    shutil.copytree(std.parent / "core", root / "core")
+    shutil.copytree(std.parent / "runtime", root / "runtime")
     source = Path(shutil.copy2(fixture, root))
     names = ("libkova_rt.a", "libkova_crypto_rt.a", "libkova_rt_compact.a", "libkova_rt_core.a")
     adjacent_paths = tuple(bin_dir / name for name in names)

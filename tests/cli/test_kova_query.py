@@ -94,7 +94,7 @@ class QueryIndexTests(unittest.TestCase):
             self.assertIn("index", directories.split())
         self.assertIn("'.mjs'", (scripts / "package_release.ps1").read_text())
         self.assertIn("-name '*.mjs'", (scripts / "package_release.sh").read_text())
-        self.assertIn("'runtime', 'core', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
+        self.assertIn("'runtime', 'std', 'x', 'index'", (scripts / "install.ps1").read_text())
 
     def test_surface_filter_handles_attributes_ffi_and_private_owners(self):
         source = """

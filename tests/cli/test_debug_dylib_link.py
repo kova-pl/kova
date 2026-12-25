@@ -170,7 +170,7 @@ class DebugDylibLinkTest(unittest.TestCase):
         isolated_lib = isolated_root / "lib"
         isolated_bin.mkdir(parents=True)
         isolated_lib.mkdir(parents=True)
-        for tree in ("std", "core", "runtime"):
+        for tree in ("std", "runtime"):
             shutil.copytree(ROOT / tree, isolated_root / tree)
         compiler_copy = isolated_bin / "kova"
         shutil.copy2(self.compiler, compiler_copy)

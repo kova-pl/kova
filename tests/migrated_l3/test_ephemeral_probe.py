@@ -206,7 +206,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         cls.addClassCleanup(scratch.cleanup)
         cls.distribution = Path(scratch.name) / "distribution"
         cls.compiler = stage_distribution_compiler(compiler, cls.distribution)
-        for directory in ("std", "core", "runtime"):
+        for directory in ("std", "runtime"):
             shutil.copytree(ROOT / directory, cls.distribution / directory, symlinks=True)
         cls.runtime = compiler.with_name("libkova_rt.a")
         if not cls.runtime.is_file():

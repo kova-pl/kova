@@ -29,10 +29,10 @@ The root build owner must register `sdk/runtime` (see its README). Within the
 DWU write set, the hook provides an isolated verification command:
 
 ```sh
-cmake --preset macos-arm64-release -B /tmp/keel-dwu021 \
+cmake --preset macos-arm64-release -B /tmp/kova-dwu021 \
   -DCMAKE_PROJECT_kova_INCLUDE="$PWD/sdk/runtime/register.cmake"
-cmake --build /tmp/keel-dwu021 --target keel_runtime_sdk
-ctest --test-dir /tmp/keel-dwu021 \
+cmake --build /tmp/kova-dwu021 --target kova_runtime_sdk
+ctest --test-dir /tmp/kova-dwu021 \
   -R '^kova_runtime_sdk_(installed|pairing)$' --output-on-failure --no-tests=error
 ```
 

@@ -567,6 +567,24 @@ class StdCoreBoundaryTests(unittest.TestCase):
             report["checks"]["package_cycles"]["new"], [["std.bar", "std.foo"]]
         )
 
+    def test_retired_core_root_and_imports_fail(self):
+        self.write_manifest()
+        self.write("std/text/text.kova", "package std.text\nimport core.obs.events\n")
+        self.write("std/iter/generic/core.kova", "package std.iter.generic\n")
+        self.write("std/iter/generic/adapters.kova", "package std.iter.generic\nimport core\n")
+        self.write("core/legacy.kova", "package core.legacy\n")
+        self.write("runtime/boot.kova", "package rt\n")
+        self.write("compiler/main.kova", "package kova_stage1\n")
+
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_violation(report, "legacy_core_root")
+        self.assert_violation(report, "legacy_core_import")
+        self.assertEqual(
+            report["checks"]["core_retirement"]["imports"],
+            [{"path": "std/text/text.kova", "package": "std.text", "imported": "core.obs.events"}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

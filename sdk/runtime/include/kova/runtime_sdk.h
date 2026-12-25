@@ -1,5 +1,5 @@
-#ifndef KEEL_RUNTIME_SDK_H
-#define KEEL_RUNTIME_SDK_H
+#ifndef KOVA_RUNTIME_SDK_H
+#define KOVA_RUNTIME_SDK_H
 
 #include <stdint.h>
 #include "kova/runtime/rt_alloc.h"
@@ -7,7 +7,7 @@
 #include "kova/runtime/rt_types.h"
 
 /* Native C SDK revision, independent of the compiler/KIR format versions. */
-#define KEEL_RUNTIME_SDK_ABI_VERSION 1u
+#define KOVA_RUNTIME_SDK_ABI_VERSION 1u
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,15 +31,11 @@ typedef struct {
     uint32_t allocator_align;
     uint32_t managed_ref_size;
     uint32_t managed_ref_generation_offset;
-    uint32_t vec_i64_size;
-    uint32_t vec_i64_len_offset;
-    uint32_t map_i64_size;
-    uint32_t map_i64_seed_offset;
-} keel_runtime_sdk_abi_t;
+} kova_runtime_sdk_abi_t;
 
 /* Borrowed immutable process-lifetime storage. Never free this pointer.
  * Check abi_version and descriptor_size before reading the other fields. */
-const keel_runtime_sdk_abi_t* keel_runtime_sdk_abi(void);
+const kova_runtime_sdk_abi_t* kova_runtime_sdk_abi(void);
 
 #ifdef __cplusplus
 }

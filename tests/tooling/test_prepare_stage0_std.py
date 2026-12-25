@@ -51,11 +51,12 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert "scratch.evacuate(bmeta_merge_root_digest" not in digest
     assert "return bmeta_merge_root_digest(input_scope, root, root_digest, deps)" in digest
     assert "scratch.evacuate(bmeta_merge_root_digest" in (root / "compiler/bmeta_emit.kova").read_text()
-    core_atomic = (staged / "core/atomic.kova").read_text(encoding="utf-8")
-    assert "package core.atomic" in core_atomic
+    assert not (staged / "core").exists()
+    expected_atomic = (root / "bootstrap/stage0_atomic.kova").read_text(encoding="utf-8")
+    assert "package rt.atomic" in expected_atomic
     for layout in ("runtime", "rt"):
         atomic = (staged / layout / "atomic.kova").read_text(encoding="utf-8")
-        assert atomic == core_atomic.replace("package core.atomic", "package rt.atomic")
+        assert atomic == expected_atomic
     for layout in ("stage1", "compiler"):
         assert (staged / layout / "kova_s1.kova").is_file()
         contracts = (staged / layout / "hir_contracts.kova").read_text(encoding="utf-8")

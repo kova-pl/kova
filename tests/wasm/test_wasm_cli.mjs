@@ -882,7 +882,7 @@ async function incompleteModularRuntime(compiler, work) {
   const bin = join(isolated, "bin")
   await mkdir(bin, {recursive: true})
   const checkout = fileURLToPath(new URL("../../", import.meta.url))
-  for (const tree of ["std", "core", "runtime"])
+  for (const tree of ["std", "runtime"])
     await cp(join(checkout, tree), join(isolated, tree), {recursive: true})
   const executable = join(bin, basename(compiler))
   await cp(compiler, executable, {dereference: true})

@@ -569,13 +569,42 @@ def resolves_to_stage1(source, name, root):
     return resolved is not None and module_in_stage1(resolved, root)
 
 
+STD_ALLOWED_RT_IMPORTS = frozenset({
+    "rt.atomic",
+    "rt.obs.event_ring",
+    "rt.obs.events",
+    "rt.obs.incident_sink",
+    "rt.obs.ledger",
+    "rt.obs.log_anchor",
+    "rt.obs.log_export",
+    "rt.obs.task_context",
+})
+
+
 def layering_violations(root):
     violations = []
     manifest = root / "contracts/std_core_manifest.json"
     packages = json.loads(manifest.read_text())["packages"] if manifest.exists() else {}
+    core_root = root / "core"
+    core_files = keel_files(core_root)
+    for path in core_files:
+        violations.append({
+            "layer": "core",
+            "module": path.relative_to(root).as_posix(),
+            "import": "",
+            "line": 1,
+            "reason": "retired core/ top-level directory must not exist",
+        })
+    if core_root.exists() and not core_files:
+        violations.append({
+            "layer": "core",
+            "module": "core",
+            "import": "",
+            "line": 1,
+            "reason": "retired core/ top-level directory must not exist",
+        })
     source_layers = (
         ("x", root / "x"),
-        ("core", root / "core"),
         ("std", root / "std"),
         ("rt", root / "runtime"),
         ("rt", root / "rt"),
@@ -585,14 +614,16 @@ def layering_violations(root):
             for name, line in import_records(path):
                 reason = None
                 package = ".".join(name.split(".")[:2])
-                if packages and package.startswith(("std.", "x.")) and package not in packages:
+                if name.startswith("core.") or (
+                    name == "core" and not (path.parent / "core.kova").is_file()
+                ):
+                    reason = "imports retired core namespace"
+                elif packages and package.startswith(("std.", "x.")) and package not in packages:
                     reason = "unclassified package"
                 elif layer == "std" and in_namespace(name, "x"):
                     reason = "standard library imports extension"
-                elif layer == "std" and in_namespace(name, "rt"):
+                elif layer == "std" and in_namespace(name, "rt") and name not in STD_ALLOWED_RT_IMPORTS:
                     reason = "imports rt namespace"
-                elif layer == "core" and not in_namespace(name, "core"):
-                    reason = "shared core imports outside core namespace"
                 elif in_namespace(name, "stage1"):
                     reason = "imports stage1 namespace"
                 elif resolves_to_stage1(path, name, root):

@@ -13,7 +13,7 @@ PRIVATE_STD = re.compile(r"\b(?:" + "|".join(map(re.escape, INTERNAL_ONLY)) + r"
 def compiler_policy():
     # Keep installed compilers independent of the source checkout.
     terms = [f'name == "{name}" || starts_with(name, "{name}.")'
-             for name in [*INTERNAL_ONLY, "core"]]
+             for name in INTERNAL_ONLY]
     return "fn internal_module_name(name: String) -> bool {\n    return " + " ||\n        ".join(terms) + "\n}"
 
 

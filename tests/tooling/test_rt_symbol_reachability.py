@@ -77,7 +77,7 @@ class ReachabilityTests(AuditFixture):
                 unsafe { keel_sched_idle_suffix() }
             }
         """)
-        self.write("core/obs/use.kova", "fn use() -> void { unsafe { keel_sched_new() } }")
+        self.write("runtime/obs/use.kova", "fn use() -> void { unsafe { keel_sched_new() } }")
         self.write("tests/runtime/symbols.kova", "fn test() -> void { let read = epoch }")
         self.write("compiler/lowering.kova", 'const CALL: String = "call void @borrow_ref("')
         seed = self.write("seed.txt", """

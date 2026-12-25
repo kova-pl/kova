@@ -133,8 +133,6 @@ if(KEEL_WASM_AR AND KEEL_WASM_CLANG AND _kova_std_targets)
     install(DIRECTORY "${_kova_std_sdk}/std/cache/" DESTINATION std/cache OPTIONAL
         PATTERN ".*.lock" EXCLUDE)
 endif()
-install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
-install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/kova/runtime DESTINATION include/kova)

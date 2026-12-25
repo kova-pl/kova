@@ -74,7 +74,7 @@ class Case(unittest.TestCase):
             self.env.setdefault('KEEL_RT_LIB', str(runtime))
         self.executable = stage_distribution_compiler(self.executable, distribution)
         self.source_dir = distribution / 'std'
-        for tree in ('std', 'core', 'runtime'):
+        for tree in ('std', 'runtime'):
             shutil.copytree(ROOT / tree, distribution / tree)
         self.env.update(KEEL_INSTALLED_ROOT=str(distribution), KEEL_STD_DIR=str(self.source_dir),
                         KOVA_STD_DIR=str(self.source_dir))

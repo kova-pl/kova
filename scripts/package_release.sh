@@ -114,7 +114,7 @@ if [[ -d "$build/sysroot" ]]; then
 elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
-cp -R "$root/core" "$root/std" "$root/x" "$package/"
+cp -R "$root/std" "$root/x" "$package/"
 # Keep the same runtime source surface as the CMake SDK install.
 while IFS= read -r -d '' source; do
     relative=${source#"$root/"}

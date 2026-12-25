@@ -85,7 +85,7 @@ try {
         & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
         if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
     }
-    foreach ($asset in @('core', 'std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+    foreach ($asset in @('std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse

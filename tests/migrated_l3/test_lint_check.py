@@ -270,7 +270,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         """C++ 349-395: relocated compiler and split stdlib import usage."""
         distribution = self.path('split-distribution')
         relocated = stage_distribution_compiler(Path(COMPILER), distribution)
-        for tree in ('std', 'core', 'runtime'):
+        for tree in ('std', 'runtime'):
             shutil.copytree(ROOT / tree, distribution / tree)
         main = self.write('main.kova', 'package split_lint\n\nimport std.collections.{HashMap}\n\n@io\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
@@ -318,7 +318,6 @@ class LintCheckMigrationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, f'std.{package} must resolve: {diagnostics}')
         installed_std = self.fixture / 'install/std'
         shutil.copytree(ROOT / 'std', installed_std)
-        shutil.copytree(ROOT / 'core', self.fixture / 'install/core')
         shutil.copytree(ROOT / 'runtime', self.fixture / 'install/runtime')
         verify(self.env(KEEL_STD_DIR='', KEEL_INSTALLED_ROOT=None), relocated)
         shutil.rmtree(installed_std)
@@ -326,7 +325,6 @@ class LintCheckMigrationTests(unittest.TestCase):
         configured = configured_root / 'std/override'
         shutil.copytree(ROOT / 'std', configured)
         self.write('root_probe.kova', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n', base=configured)
-        shutil.copytree(ROOT / 'core', configured_root / 'core')
         shutil.copytree(ROOT / 'runtime', configured_root / 'runtime')
         configured_compiler = stage_distribution_compiler(Path(COMPILER), configured_root)
         configured_env = self.env(KEEL_STD_DIR=configured, KEEL_INSTALLED_ROOT=configured_root)

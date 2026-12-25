@@ -11,7 +11,7 @@ def stage_sdk(compiler, directory):
     root = Path(__file__).resolve().parents[2]
     distribution = directory / "distribution"
     binary = stage_distribution_compiler(compiler, distribution)
-    for tree in ("std", "core", "runtime"):
+    for tree in ("std", "runtime"):
         shutil.copytree(root / tree, distribution / tree)
     std = distribution / "std"
     env = dict(KOVA_INSTALLED_ROOT=str(distribution), KOVA_SOURCE_ROOT=str(distribution),

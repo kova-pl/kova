@@ -36,9 +36,9 @@ def stage_distribution(work):
     write(distribution, "compiler/cutover_compiler.kova",
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",
-          "package std.cutover_std\nimport core.cutover_core.{core_value}\npub fn std_value() -> i64 { 19 }\npub fn bundled_core_value() -> i64 { core_value() }\n")
-    write(distribution, "core/cutover_core.kova",
-          "package core.cutover_core\npub fn core_value() -> i64 { 3 }\n")
+          "package std.cutover_std\nimport std.core.cutover_core.{core_value}\npub fn std_value() -> i64 { 19 }\npub fn bundled_core_value() -> i64 { core_value() }\n")
+    write(distribution, "std/core/cutover_core.kova",
+          "package std.core.cutover_core\npub fn core_value() -> i64 { 3 }\n")
     write(distribution, "x/cutover_x.kova",
           "package x.cutover_x\npub fn extension_value() -> i64 { 5 }\n")
     write(distribution, "runtime/cutover_runtime.kova",
