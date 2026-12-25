@@ -128,6 +128,7 @@ pub struct BuildManifest {
     pub allow_experimental: Vec[String],
     pub has_allow_unsafe: bool = false,
     pub allow_unsafe: Vec[String],
+    pub trusted_pure_ffi: Vec[String],
     pub grants: Vec[ManifestGrant],
     pub lint: Option[ManifestLint] = None,
     pub has_explicit_version: bool = false,
@@ -617,7 +618,7 @@ fn manifest_dependencies(mut r: ManifestReader, id: i64, refs: i64) -> Result[Ve
 }
 pub fn manifest_new() -> BuildManifest {
     return BuildManifest { name: "", version: "0.1.0", fingerprint: 0, min_keel_version: "0.1.0", paths: Vec[String].new(),
-        allow_experimental: Vec[String].new(), has_allow_unsafe: false, allow_unsafe: Vec[String].new(), grants: Vec[ManifestGrant].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
+        allow_experimental: Vec[String].new(), has_allow_unsafe: false, allow_unsafe: Vec[String].new(), trusted_pure_ffi: Vec[String].new(), grants: Vec[ManifestGrant].new(), capabilities: Vec[String].new(), dependencies: Vec[String].new(), links_native: "", deps: Vec[ManifestDependency].new(),
         build_deps: Vec[ManifestDependency].new(), dev_deps: Vec[ManifestDependency].new() }
 }
 pub fn build_manifest_destroy(move _manifest: BuildManifest) -> void {}
@@ -733,6 +734,20 @@ fn manifest_settings(mut r: ManifestReader, id: i64) -> Result[void, String] {
     return Ok(void)
 }
 
+fn manifest_ffi_symbol_valid(sym: String) -> bool {
+    let n = build_text_len(sym)
+    if n == 0 || n > 256 { return false }
+    let mut i = 0
+    while i < n {
+        let c = build_text_at(sym, i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36
+        if !ok { return false }
+        i += 1
+    }
+    return true
+}
+
 pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[BuildManifest, String] {
     let n = manifest_require(mut r, id, 0, "package record")?; let mut m = manifest_new()
     m.record_start = n.offset
@@ -763,6 +778,25 @@ pub fn manifest_package(mut r: ManifestReader, id: i64, refs: i64) -> Result[Bui
             m.allow_experimental = move modules
             for module in m.allow_experimental.as_slice() {
                 if !manifest_experimental_module(module) { return Err(manifest_error(r.source, r.file, n.offset, "invalid experimental module " + module)) }
+            }
+        }
+        else if key == "trusted_pure_ffi" {
+            let list = manifest_require(mut r, child, 1, "trusted_pure_ffi array")?
+            let mut j = 0
+            while j < list.children.len() {
+                let item = manifest_snapshot(r.nodes.as_slice(), list.children.index_get(j))
+                if item.kind != 2 || !manifest_ffi_symbol_valid(item.text) {
+                    return Err(manifest_error(r.source, r.file, item.offset, "invalid trusted_pure_ffi symbol `" + item.text + "`: expected ASCII C symbol identifier"))
+                }
+                let mut k = 0
+                while k < m.trusted_pure_ffi.len() {
+                    if m.trusted_pure_ffi.index_get(k) == item.text {
+                        return Err(manifest_error(r.source, r.file, item.offset, "duplicate trusted_pure_ffi symbol `" + item.text + "`"))
+                    }
+                    k += 1
+                }
+                m.trusted_pure_ffi.push(item.text)
+                j += 1
             }
         }
         else if key == "allow_unsafe" {

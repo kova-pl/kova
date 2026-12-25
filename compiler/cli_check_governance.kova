@@ -5,6 +5,7 @@ import diagnostics.registry.{diagnostic_reason}
 import build_fetch
 import host_platform
 import kinds
+import kova_query_scan.{scan_parse_mod_kova}
 import kova_syntax_arena
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
@@ -129,11 +130,20 @@ fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBa
 }
 
 struct GovContract { path: String, subject: String, annotation: String, predicate: String, legacy: bool, }
+struct GovPublicEffect {
+    path: String,
+    subject: String,
+    guarantee_mask: i64,
+    positive_mask: i64,
+    effects_of: String,
+    abi_sig: String,
+}
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
 struct GovTest { todo: bool, targets: DomainSet[String], }
 struct GovRevision {
     functions: DomainSet[String],
     contracts: DomainVec[GovContract],
+    public_effects: DomainVec[GovPublicEffect],
     approved: DomainSet[String],
 }
 struct GovSource {
@@ -145,15 +155,22 @@ struct GovSource {
 }
 
 fn gov_revision() -> GovRevision {
-    return GovRevision { functions: DomainSet[String].create(), contracts: DomainVec[GovContract].new(), approved: DomainSet[String].create() }
+    return GovRevision {
+        functions: DomainSet[String].create(),
+        contracts: DomainVec[GovContract].new(),
+        public_effects: DomainVec[GovPublicEffect].new(),
+        approved: DomainSet[String].create(),
+    }
 }
 
 fn gov_revision_destroy(revision: GovRevision) {
     let functions = revision.functions
     let contracts = revision.contracts
+    let public_effects = revision.public_effects
     let approved = revision.approved
     functions.drop()
     contracts.drop()
+    public_effects.drop()
     approved.drop()
 }
 
@@ -304,7 +321,222 @@ fn gov_test_is_todo(stream: SyntaxTokenStream, entry: GovAnnRecord) -> bool {
     return false
 }
 
-fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject: String, fn_decl: bool, records: DomainVec[GovAnnRecord]) {
+fn gov_extract_effect_masks(stream: SyntaxTokenStream, records: DomainVec[GovAnnRecord]) -> (i64, i64, String, bool) {
+    let mut g_mask: i64 = 0
+    let mut p_mask: i64 = 0
+    let mut eff_of = ""
+    let mut is_test = false
+    for entry in records {
+        if entry.name == "no_suspend" { g_mask = g_mask | 1 }
+        else if entry.name == "no_alloc" { g_mask = g_mask | 2 }
+        else if entry.name == "pure" { g_mask = g_mask | 4 }
+        else if entry.name == "no_io" { g_mask = g_mask | 8 }
+        else if entry.name == "no_panic" { g_mask = g_mask | 16 }
+        else if entry.name == "io" { p_mask = p_mask | 1 }
+        else if entry.name == "mut_global" { p_mask = p_mask | 2 }
+        else if entry.name == "test" { is_test = true }
+        else if entry.name == "effects_of" {
+            let mut pos = entry.arg_start
+            let mut spec = ""
+            while pos < entry.arg_end {
+                if gov_token(stream, pos) == TOK_IDENT {
+                    let nm = gov_text(stream, pos)
+                    spec = if spec == "" { nm } else { spec + "," + nm }
+                }
+                pos += 1
+            }
+            eff_of = if spec == "" { "*" } else { spec }
+        }
+    }
+    return (g_mask, p_mask, eff_of, is_test)
+}
+
+fn gov_is_abi_boundary_keyword(stream: SyntaxTokenStream, pos: i64) -> bool {
+    if gov_token(stream, pos) != TOK_IDENT { return false }
+    let w = gov_text(stream, pos)
+    if w == "where" || w == "pub" || w == "comptime" || w == "struct" || w == "enum" ||
+       w == "trait" || w == "impl" || w == "type" || w == "let" ||
+       w == "import" || w == "package" || w == "test" {
+        return true
+    }
+    if w == "const" && gov_token(stream, pos - 1) != TOK_STAR {
+        return true
+    }
+    if w == "fn" && gov_token(stream, pos + 1) == TOK_IDENT {
+        return true
+    }
+    if w == "extern" {
+        let is_fn_ty = gov_token(stream, pos + 1) == TOK_STR &&
+            gov_token(stream, pos + 2) == TOK_IDENT && gov_text(stream, pos + 2) == "fn" &&
+            gov_token(stream, pos + 3) == TOK_LPAREN
+        return !is_fn_ty
+    }
+    return false
+}
+
+fn gov_resolve_effects_of_positions(stream: SyntaxTokenStream, start_pos: i64, raw_spec: String) -> String {
+    if raw_spec == "" || raw_spec == "*" { return raw_spec }
+    let mut pos = start_pos
+    // Skip optional generic parameters `[T, ...]`
+    if gov_token(stream, pos) == TOK_LBRACKET {
+        let mut gdepth = 0
+        while gov_token(stream, pos) != TOK_EOF {
+            let k = gov_token(stream, pos)
+            if k == TOK_LBRACKET { gdepth += 1 }
+            else if k == TOK_RBRACKET {
+                gdepth -= 1
+                pos += 1
+                if gdepth <= 0 { break }
+                continue
+            }
+            pos += 1
+        }
+    }
+    if gov_token(stream, pos) != TOK_LPAREN { return raw_spec }
+    pos += 1
+    let param_names = DomainVec[String].new()
+    defer param_names.drop()
+    let mut pdepth = 0
+    let mut pstart = pos
+    while gov_token(stream, pos) != TOK_EOF {
+        let k = gov_token(stream, pos)
+        if pdepth == 0 && (k == TOK_COMMA || k == TOK_RPAREN) {
+            if pos > pstart {
+                let mut cur = pstart
+                while cur < pos && gov_token(stream, cur) == TOK_IDENT &&
+                      (gov_text(stream, cur) == "move" || gov_text(stream, cur) == "mut") {
+                    cur += 1
+                }
+                if cur < pos && gov_token(stream, cur) == TOK_IDENT {
+                    param_names.push(gov_text(stream, cur))
+                } else {
+                    param_names.push("")
+                }
+            }
+            if k == TOK_RPAREN { break }
+            pos += 1
+            pstart = pos
+            continue
+        }
+        if gov_group_open(k) { pdepth += 1 }
+        else if gov_group_close(k) && pdepth > 0 { pdepth -= 1 }
+        pos += 1
+    }
+    let names = domain_split(raw_spec, ",")
+    defer names.drop()
+    let mut mask: i64 = 0
+    let mut all_resolved = true
+    for nm in names {
+        let mut found: i64 = -1
+        let mut idx: i64 = 0
+        while idx < param_names.len() {
+            if param_names.index_get(idx) == nm { found = idx; break }
+            idx += 1
+        }
+        if found >= 0 && found < 62 {
+            mask = mask | (1 << found)
+        } else {
+            all_resolved = false
+            break
+        }
+    }
+    if all_resolved && mask != 0 {
+        return f"mask:{mask}"
+    }
+    return raw_spec
+}
+
+fn gov_fn_abi_sig(stream: SyntaxTokenStream, start_pos: i64, extern_abi: String) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    if extern_abi != "" {
+        out.append("extern(" + extern_abi + "):")
+    }
+    let mut pos = start_pos
+    // Optional generic parameters `[T, ...]`
+    if gov_token(stream, pos) == TOK_LBRACKET {
+        let mut gdepth = 0
+        while gov_token(stream, pos) != TOK_EOF {
+            let k = gov_token(stream, pos)
+            out.append(gov_text(stream, pos))
+            if k == TOK_LBRACKET { gdepth += 1 }
+            else if k == TOK_RBRACKET {
+                gdepth -= 1
+                pos += 1
+                if gdepth <= 0 { break }
+                continue
+            }
+            pos += 1
+        }
+    }
+    if gov_token(stream, pos) != TOK_LPAREN { return out.finish() }
+    out.append("(")
+    pos += 1
+    let mut pdepth = 0
+    let mut param_idx = 0
+    let mut pstart = pos
+    while gov_token(stream, pos) != TOK_EOF {
+        let k = gov_token(stream, pos)
+        if pdepth == 0 && (k == TOK_COMMA || k == TOK_RPAREN) {
+            if pos > pstart {
+                if param_idx > 0 { out.append(",") }
+                param_idx += 1
+                let mut cur = pstart
+                // Preserve leading `move` / `mut` qualifiers while ignoring parameter identifier names.
+                while cur < pos {
+                    let w = gov_text(stream, cur)
+                    if gov_token(stream, cur) == TOK_IDENT && (w == "move" || w == "mut") {
+                        out.append(w + " ")
+                        cur += 1
+                    } else {
+                        break
+                    }
+                }
+                if cur + 1 < pos && gov_token(stream, cur) == TOK_IDENT && gov_token(stream, cur + 1) == TOK_COLON {
+                    cur += 2
+                }
+                while cur < pos {
+                    out.append(gov_text(stream, cur))
+                    cur += 1
+                }
+            }
+            if k == TOK_RPAREN {
+                pos += 1
+                break
+            }
+            pos += 1
+            pstart = pos
+            continue
+        }
+        if gov_group_open(k) { pdepth += 1 }
+        else if gov_group_close(k) { pdepth -= 1 }
+        pos += 1
+    }
+    out.append(")")
+    // Optional return type `-> RetType`
+    if gov_token(stream, pos) == TOK_ARROW {
+        out.append("->")
+        pos += 1
+        let mut rdepth = 0
+        while gov_token(stream, pos) != TOK_EOF {
+            let k = gov_token(stream, pos)
+            if rdepth == 0 && (k == TOK_LBRACE || k == TOK_RBRACE || k == TOK_SEMI || k == TOK_AT ||
+                gov_is_abi_boundary_keyword(stream, pos)) {
+                break
+            }
+            if gov_group_open(k) { rdepth += 1 }
+            else if gov_group_close(k) {
+                if rdepth > 0 { rdepth -= 1 } else { break }
+            }
+            out.append(gov_text(stream, pos))
+            pos += 1
+        }
+    }
+    return out.finish()
+}
+
+fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject: String, fn_decl: bool,
+    is_pub: bool, parent_g_mask: i64, parent_p_mask: i64, sig_start_pos: i64, abi_sig: String, records: DomainVec[GovAnnRecord]) {
     let variant = subject + gov_cfg_suffix(stream, records)
     if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
@@ -314,6 +546,20 @@ fn gov_record_declaration(stream: SyntaxTokenStream, source: GovSource, subject:
         }
         if annotation == "requires" || annotation == "ensures" || annotation == "invariant" {
             gov_contract_terms(stream, source, variant, annotation, entry.arg_start, entry.arg_end)
+        }
+    }
+    if fn_decl && is_pub {
+        let (g_mask, p_mask, raw_eff_of, is_test) = gov_extract_effect_masks(stream, records)
+        if !is_test {
+            let eff_of = gov_resolve_effects_of_positions(stream, sig_start_pos, raw_eff_of)
+            source.revision.public_effects.push(GovPublicEffect {
+                path: source.path,
+                subject: variant,
+                guarantee_mask: g_mask | parent_g_mask,
+                positive_mask: p_mask | parent_p_mask,
+                effects_of: eff_of,
+                abi_sig: abi_sig,
+            })
         }
     }
 }
@@ -353,25 +599,34 @@ fn gov_read_annotation(stream: SyntaxTokenStream, start: i64) -> (Option[GovAnnR
     return (Some(GovAnnRecord { name: name, arg_start: arg_start, arg_end: arg_end }), pos)
 }
 
-fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String) -> i64 {
+fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String,
+    parent_g_mask: i64, parent_p_mask: i64, owner_is_pub_trait: bool) -> i64 {
     let records = DomainVec[GovAnnRecord].new()
     defer records.drop()
     let mut scope = owner
     let mut pos = start_pos
+    let mut decl_pub = false
+    let mut decl_extern = ""
     while gov_token(stream, pos) != TOK_EOF && gov_token(stream, pos) != TOK_RBRACE {
         if gov_token(stream, pos) == TOK_AT {
             pos += 1
             let (rec_opt, next_pos) = gov_read_annotation(stream, pos)
-            if let Some(rec) = rec_opt { records.push(rec) } else { records.clear() }
+            if let Some(rec) = rec_opt { records.push(rec) } else { records.clear(); decl_pub = false; decl_extern = "" }
             pos = if next_pos == pos { pos + 1 } else { next_pos }
             continue
         }
         let kind_tok = gov_token(stream, pos)
         let word = gov_text(stream, pos)
-        if kind_tok == TOK_IDENT && (word == "pub" || word == "comptime") { pos += 1; continue }
+        if kind_tok == TOK_IDENT && word == "pub" { decl_pub = true; pos += 1; continue }
+        if kind_tok == TOK_IDENT && word == "comptime" { pos += 1; continue }
         if kind_tok == TOK_IDENT && word == "extern" {
             pos += 1
-            if gov_token(stream, pos) == TOK_STR { pos += 1 }
+            if gov_token(stream, pos) == TOK_STR {
+                decl_extern = gov_text(stream, pos)
+                pos += 1
+            } else {
+                decl_extern = "extern"
+            }
             continue
         }
         let decl_start = pos
@@ -390,12 +645,20 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             gov_token(stream, pos + 1) == TOK_IDENT {
             pos += 1
             let subject = (if word == "fn" { "fn " } else { "type " }) + scope + gov_text(stream, pos)
-            gov_record_declaration(stream, source, subject, word == "fn", records)
             pos += 1
-            if word == "trait" { pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start) }
+            let abi_sig = if word == "fn" { gov_fn_abi_sig(stream, pos, decl_extern) } else { "" }
+            let is_pub_decl = decl_pub || owner_is_pub_trait
+            gov_record_declaration(stream, source, subject, word == "fn", is_pub_decl, parent_g_mask, parent_p_mask, pos, abi_sig, records)
+            if word == "trait" {
+                let (bg, bp, _, _) = gov_extract_effect_masks(stream, records)
+                pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start,
+                    parent_g_mask | bg, parent_p_mask | bp, decl_pub)
+            }
         } else if kind_tok == TOK_IDENT && word == "impl" {
+            let (bg, bp, _, _) = gov_extract_effect_masks(stream, records)
             pos += 1
-            pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start)
+            pos = gov_collect_members(stream, pos, source, scope + gov_cfg_suffix(stream, records), decl_start,
+                parent_g_mask | bg, parent_p_mask | bp, false)
         } else if owner == "" && kind_tok == TOK_IDENT && word == "test" && gov_token(stream, pos + 1) == TOK_STR {
             pos += 1
             let subject = "test " + scope + "\"" + gov_text(stream, pos) + "\""
@@ -410,11 +673,14 @@ fn gov_collect_declarations(stream: SyntaxTokenStream, start_pos: i64, source: G
             pos += 1
         }
         records.clear()
+        decl_pub = false
+        decl_extern = ""
     }
     return pos
 }
 
-fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String, start: i64) -> i64 {
+fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSource, owner: String, start: i64,
+    parent_g_mask: i64, parent_p_mask: i64, owner_is_pub_trait: bool) -> i64 {
     let mut depth = 0
     let mut pos = start_pos
     while gov_token(stream, pos) != TOK_EOF {
@@ -425,7 +691,7 @@ fn gov_collect_members(stream: SyntaxTokenStream, start_pos: i64, source: GovSou
             let mut p = start + 1
             while p < pos { scope = scope + " " + gov_text(stream, p); p += 1 }
             pos += 1
-            pos = gov_collect_declarations(stream, pos, source, scope + "]::")
+            pos = gov_collect_declarations(stream, pos, source, scope + "]::", parent_g_mask, parent_p_mask, owner_is_pub_trait)
             if gov_token(stream, pos) == TOK_RBRACE { pos += 1 }
             return pos
         }
@@ -461,7 +727,7 @@ fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
         }
         pos += 1
     }
-    let _end = gov_collect_declarations(stream, 0, source, "")
+    let _end = gov_collect_declarations(stream, 0, source, "", 0, 0, false)
     return source
 }
 
@@ -561,6 +827,88 @@ fn gov_has_legacy_subject_contract(contracts: DomainVec[GovContract], subject: S
     return false
 }
 
+fn gov_guarantee_labels(mask: i64) -> String {
+    let mut out = ""
+    if (mask & 8) != 0 { out = if out == "" { "@no_io" } else { out + ", @no_io" } }
+    if (mask & 4) != 0 { out = if out == "" { "@pure" } else { out + ", @pure" } }
+    if (mask & 2) != 0 { out = if out == "" { "@no_alloc" } else { out + ", @no_alloc" } }
+    if (mask & 1) != 0 { out = if out == "" { "@no_suspend" } else { out + ", @no_suspend" } }
+    if (mask & 16) != 0 { out = if out == "" { "@no_panic" } else { out + ", @no_panic" } }
+    return out
+}
+
+fn gov_positive_labels(mask: i64) -> String {
+    let mut out = ""
+    if (mask & 1) != 0 { out = if out == "" { "@io" } else { out + ", @io" } }
+    if (mask & 2) != 0 { out = if out == "" { "@mut_global" } else { out + ", @mut_global" } }
+    return out
+}
+
+fn gov_compare_public_effects(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
+    for old in before.public_effects {
+        if before.approved.contains(old.path) { continue }
+        let mut matched = false
+        for cand in after.public_effects {
+            if !gov_guards_overlap(old.subject, cand.subject) { continue }
+            matched = true
+            // `@pure` strictly implies `@no_io` (`NO_IO ∩ NO_GLOBAL_MUT`), never `@no_alloc`/`@no_suspend`/`@no_panic`.
+            let eff_after_g = cand.guarantee_mask | (if (cand.guarantee_mask & 4) != 0 { 8 } else { 0 })
+            let lost = old.guarantee_mask & ~eff_after_g
+            if lost != 0 {
+                let labels = gov_guarantee_labels(lost)
+                hps_gov_finding(findings, "E1905", old.path,
+                    "removed or changed " + labels + " on " + old.subject +
+                    " (counterexample: callers requiring " + labels + " can no longer call " + old.subject + ")")
+            }
+            let added_pos = cand.positive_mask & ~old.positive_mask
+            if added_pos != 0 {
+                let plabels = gov_positive_labels(added_pos)
+                hps_gov_finding(findings, "E1905", old.path,
+                    "public effect expanded with " + plabels + " on " + old.subject +
+                    " (counterexample: constrained callers of " + old.subject + " now observe " + plabels + ")")
+            }
+            if old.effects_of != "" && cand.effects_of != old.effects_of && (eff_after_g & 31) != 31 {
+                let after_desc = if cand.effects_of == "" { "none" } else { "@effects_of(" + cand.effects_of + ")" }
+                hps_gov_finding(findings, "E1905", old.path,
+                    "removed or changed @effects_of(" + old.effects_of + ") on " + old.subject +
+                    " (after: " + after_desc + "; counterexample: polymorphic HOF callers lose conditional effect forwarding)")
+            }
+            if old.abi_sig != "" && cand.abi_sig != "" && old.abi_sig != cand.abi_sig {
+                hps_gov_finding(findings, "E1905", old.path,
+                    "public l3_entry_abi drifted on " + old.subject +
+                    " (before: " + old.abi_sig + ", after: " + cand.abi_sig +
+                    "; counterexample: compiled callers linked against prior ABI are incompatible)")
+            }
+        }
+        if !matched {
+            hps_gov_finding(findings, "E1905", old.path,
+                "removed public symbol " + old.subject +
+                " (counterexample: downstream callers referencing " + old.subject + " fail to resolve)")
+        }
+    }
+}
+
+fn gov_parse_mod_trusted_ffi(text: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    if text == "" { return out }
+    // Uses the exact same `scan_parse_mod_kova` manifest parser as `kova check`
+    // so governance covers 100% of manifest forms without parser differentials.
+    let man = scan_parse_mod_kova(text, "")
+    let csv = man.trusted_pure_ffi_csv
+    man.destroy()
+    if csv == "" { return out }
+    let parts = domain_split(csv, "|")
+    defer parts.drop()
+    for raw in parts {
+        let sym = trim(raw)
+        if sym == "" { continue }
+        let mut seen = false
+        for ex in out { if ex == sym { seen = true; break } }
+        if !seen { out.push(sym) }
+    }
+    return out
+}
+
 fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
     // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
@@ -649,6 +997,11 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
     let mut current = old
     let mut acknowledged = old
+    let mut old_ffi_count: i64 = 0
+    let mut current_ffi_count: i64 = 0
+    let mut ack_ffi_count: i64 = 0
+    let added_ffi_syms = DomainVec[String].new()
+    defer added_ffi_syms.drop()
     let baseline = gov_revision()
     let reviewed = gov_revision()
     defer gov_revision_destroy(baseline)
@@ -661,6 +1014,24 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
             blob.text
         } else { "" }
         let new_text = if file.in_tree { hps_gov_evidence(host_path_join(base.root, file.path))? } else { "" }
+        if file.path == "mod.kova" || ends_with(file.path, "/mod.kova") {
+            let old_ffi = gov_parse_mod_trusted_ffi(old_text)
+            let new_ffi = gov_parse_mod_trusted_ffi(new_text)
+            defer { old_ffi.drop(); new_ffi.drop() }
+            let approved_mod = file.in_reviewed_diff && acknowledge(file.path)
+            old_ffi_count += old_ffi.len()
+            current_ffi_count += new_ffi.len()
+            if approved_mod {
+                let added_n = new_ffi.len() - old_ffi.len()
+                if added_n > 0 { ack_ffi_count += added_n }
+            } else {
+                for sym in new_ffi {
+                    let mut existed = false
+                    for prev in old_ffi { if prev == sym { existed = true; break } }
+                    if !existed { added_ffi_syms.push(sym) }
+                }
+            }
+        }
         let before = gov_source(old_text, file.path, baseline)
         let after = gov_source(new_text, file.path, reviewed)
         defer gov_source_destroy(before)
@@ -688,9 +1059,18 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
         }
     }
     gov_compare_contracts(baseline, reviewed, findings)
+    gov_compare_public_effects(baseline, reviewed, findings)
     if !all_reviewed || !acknowledge("verification:escape-hatches") {
         gov_escape_finding(findings, "unsafe", old.unsafe_count, current.unsafe_count, acknowledged.unsafe_count)
         gov_escape_finding(findings, "@allow", old.allow_count, current.allow_count, acknowledged.allow_count)
+        if current_ffi_count - old_ffi_count > ack_ffi_count || !added_ffi_syms.is_empty() {
+            let mut added_str = ""
+            for sym in added_ffi_syms {
+                added_str = if added_str == "" { sym } else { added_str + ", " + sym }
+            }
+            hps_gov_finding(findings, "E1905", "verification:escape-hatches",
+                f"net increase in trusted_pure_ffi escape hatches ({old_ffi_count} to {current_ffi_count}, {ack_ffi_count} acknowledged; added: {added_str})")
+        }
     }
     return Ok(void)
 }

@@ -1099,6 +1099,7 @@ pub struct ScannedModManifest {
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
+    pub trusted_pure_ffi_csv: String,
 }
 
 impl ScannedModManifest {
@@ -1106,6 +1107,32 @@ impl ScannedModManifest {
         self.paths.destroy()
         self.source_dirs.destroy()
     }
+}
+
+fn scan_csv_contains(hay: String, needle: String) -> bool {
+    let hl = str_len(hay)
+    let nl = str_len(needle)
+    if nl == 0 || nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        if str_eq(str_slice(hay, i, i + nl), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn scan_is_valid_ffi_sym(sym: String) -> bool {
+    let n = str_len(sym)
+    if n == 0 || n > 256 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let c = unsafe { keel_str_byte_at_known(sym, n, i) }
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36
+        if !ok { return false }
+        i += 1
+    }
+    return true
 }
 
 pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest {
@@ -1117,9 +1144,20 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
     let mut allow_unsafe_mem = false
+    let mut trusted_pure_ffi_csv = ""
     let mut depth: i64 = 0
     let mut i: i64 = 0
-    while i < n {
+    // Regular Kova source files named `mod.kova` begin with `package ...` (never a manifest).
+    let first_tok = scan_skip_ws_and_comments(src, n, 0)
+    let mut is_source_pkg_file = false
+    if first_tok < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, first_tok) }) {
+        let mut fe = first_tok + 1
+        while fe < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, fe) }) { fe += 1 }
+        if str_eq(str_slice(src, first_tok, fe), "package") {
+            is_source_pkg_file = true
+        }
+    }
+    while !is_source_pkg_file && i < n {
         i = scan_skip_ws_and_comments(src, n, i)
         if i >= n { break }
         let ch = unsafe { keel_str_byte_at_known(src, n, i) }
@@ -1170,6 +1208,30 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
                             let (p, nxt) = scan_read_quoted_value(src, n, i)
                             if !str_eq(p, "") && !vec_contains_str(paths, p) {
                                 paths.push(p)
+                            }
+                            i = nxt
+                            continue
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if str_eq(key, "trusted_pure_ffi") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 91 { // '['
+                    i = val_pos + 1
+                    while i < n {
+                        i = scan_skip_ws_and_comments(src, n, i)
+                        if i >= n { break }
+                        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                        if c == 93 { i += 1; break } // ']'
+                        if c == 34 {
+                            let (sym, nxt) = scan_read_quoted_value(src, n, i)
+                            if scan_is_valid_ffi_sym(sym) {
+                                let needle = "|" + sym + "|"
+                                if str_eq(trusted_pure_ffi_csv, "") {
+                                    trusted_pure_ffi_csv = needle
+                                } else if !scan_csv_contains(trusted_pure_ffi_csv, needle) {
+                                    trusted_pure_ffi_csv = trusted_pure_ffi_csv + sym + "|"
+                                }
                             }
                             i = nxt
                             continue
@@ -1242,6 +1304,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
+        trusted_pure_ffi_csv: trusted_pure_ffi_csv,
     }
 }
 
@@ -1279,6 +1342,7 @@ pub struct QuerySearchRoots {
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
+    pub trusted_pure_ffi_csv: String,
 }
 
 impl QuerySearchRoots {
@@ -1362,6 +1426,7 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
     let mut allow_unsafe_mem = false
+    let mut trusted_pure_ffi_csv = ""
     if !str_eq(project_root, "") {
         let mod_path = scan_path_join(project_root, "mod.kova")
         if scan_file_exists(mod_path) {
@@ -1372,6 +1437,7 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
             has_allow_unsafe = man.has_allow_unsafe
             allow_unsafe_ffi = man.allow_unsafe_ffi
             allow_unsafe_mem = man.allow_unsafe_mem
+            trusted_pure_ffi_csv = man.trusted_pure_ffi_csv
             let mut si: i64 = 0
             while si < man.source_dirs.len() {
                 scan_push_unique_dir(source_dirs, man.source_dirs.index_get(si))
@@ -1532,6 +1598,7 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
+        trusted_pure_ffi_csv: trusted_pure_ffi_csv,
     }
 }
 
