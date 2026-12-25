@@ -1628,9 +1628,58 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 out_id = pb.emit_val(CBPIR_OP_DYN_CALL, dfl, cb_ty, estart, h2c_u32(6 + arg_vals.len() * 2), 0, e.span)
             }
         } else {
+            // Short-circuit `std.contracts.implies(a, b)` and resolve entry-snapshotted `std.contracts.old(e)`.
+            let mut handled_contract_prim = false
+            if e.kind == HIR_EXPR_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
+                if let Some(old_sym) = pb.old_syms.get(hir_i64(expr_id)) {
+                    out_id = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, old_sym, 0, 0, e.span)
+                    handled_contract_prim = true
+                } else if alen == 2 {
+                    let cf = ctx.hir.funcs.index_get(hir_i64(e.data0))
+                    let orig_id = ctx.hir.mono_origin_fn.get(hir_i64(e.data0)) ?? e.data0
+                    let orig_f = if hir_i64(orig_id) < ctx.hir.funcs.len() {
+                        ctx.hir.funcs.index_get(hir_i64(orig_id))
+                    } else { cf }
+                    let is_sc = !cf.is_extern && !cf.is_method && cf.owner_type_id == HIR_NONE &&
+                        !orig_f.is_extern && !orig_f.is_method && orig_f.owner_type_id == HIR_NONE && (
+                            if orig_f.is_imported {
+                                (ctx.hir.generic_providers.get(hir_i64(orig_id)) ?? "") == "std.contracts"
+                            } else {
+                                ctx.hir.module.pkg_name == "std.contracts"
+                            }
+                        )
+                    if is_sc && ctx.hir.pool.sym_text(cf.name_sym) == "implies" {
+                        let a_eid = ctx.hir.extra_u32.index_get(astart)
+                        let b_eid = ctx.hir.extra_u32.index_get(astart + 1)
+                        let rc = h2c_lower_expr(mut ctx, pb, a_eid)?
+                        let cond_id = rc.0
+                        pb = rc.1
+                        if h2c_is_unreachable_inst(ctx, pb, cond_id) {
+                            out_id = cond_id
+                        } else {
+                            let rt = h2c_lower_expr_as_block(mut ctx, pb, b_eid, 0)?
+                            let then_blk = rt.0
+                            pb = rt.1
+                            let else_blk = pb.reserve_block(0)
+                            let tcid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+                            let tval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, tcid, 0, 0, e.span)
+                            pb.patch_block(else_blk, CbpirBlock {
+                                insts_start: 0,
+                                insts_len: 0,
+                                tail_inst: tval,
+                                cleanups_start: 0,
+                                cleanups_len: 0,
+                                flags: 0,
+                            })
+                            out_id = pb.emit_val(CBPIR_OP_IF_EXPR, 0, ctx.bool_tid, cond_id, then_blk, else_blk, e.span)
+                        }
+                        handled_contract_prim = true
+                    }
+                }
+            }
             // Check atomic intrinsics by callee name before generic call lowering.
-            let mut handled_atomic = false
-            if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
+            let mut handled_atomic = handled_contract_prim
+            if !handled_atomic && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
                 let cname = ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(e.data0)).name_sym)
                 if cname == "spawn" && alen == 2 && e.kind == HIR_EXPR_METHOD_CALL {
                     let f = ctx.hir.funcs.index_get(hir_i64(e.data0))

@@ -548,6 +548,10 @@ struct EaStruct {
     hir_type_id: u32,
     dep_types_start: i64,
     dep_types_len: i64,
+    dep_links_start: i64,
+    dep_links_len: i64,
+    contract_deps_start: i64,
+    contract_deps_len: i64,
 }
 
 struct EaVariant {
@@ -582,6 +586,10 @@ struct EaEnum {
     hir_type_id: u32,
     dep_types_start: i64,
     dep_types_len: i64,
+    dep_links_start: i64,
+    dep_links_len: i64,
+    contract_deps_start: i64,
+    contract_deps_len: i64,
 }
 
 struct EaParam {
@@ -650,6 +658,8 @@ struct EaFn {
     dep_types_len: i64,
     dep_links_start: i64,
     dep_links_len: i64,
+    contract_deps_start: i64,
+    contract_deps_len: i64,
 }
 
 @unique
@@ -2294,6 +2304,10 @@ fn ea_collect_types(ctx: EaCtx) -> void {
                     hir_type_id: td.type_id,
                     dep_types_start: dep_start,
                     dep_types_len: ctx.type_dep_pool.len() - dep_start,
+                    dep_links_start: 0,
+                    dep_links_len: 0,
+                    contract_deps_start: 0,
+                    contract_deps_len: 0,
                 })
                 let _ = ctx.struct_by_qname.insert(qname, s_idx)
                 let _ = ctx.struct_by_link.insert(link, s_idx)
@@ -2366,6 +2380,10 @@ fn ea_collect_types(ctx: EaCtx) -> void {
                     hir_type_id: td.type_id,
                     dep_types_start: dep_start,
                     dep_types_len: ctx.type_dep_pool.len() - dep_start,
+                    dep_links_start: 0,
+                    dep_links_len: 0,
+                    contract_deps_start: 0,
+                    contract_deps_len: 0,
                 })
                 let _ = ctx.enum_by_qname.insert(qname, e_idx)
                 let _ = ctx.enum_by_link.insert(link, e_idx)
@@ -2648,6 +2666,8 @@ fn ea_collect_functions(ctx: EaCtx) -> void {
                 dep_types_len: ctx.type_dep_pool.len() - dep_start,
                 dep_links_start: 0,
                 dep_links_len: 0,
+                contract_deps_start: 0,
+                contract_deps_len: 0,
             })
             let _ = ctx.fn_by_link.insert(link_name, fn_idx)
             if raw_link != "" && !ctx.fn_by_raw_link.contains(raw_link) {
@@ -3854,6 +3874,266 @@ fn ea_lower_all_bodies(ctx: EaCtx) -> void {
     }
 }
 
+fn ea_push_unique_str(vec: DomainVec[String], val: String) -> void {
+    if val == "" { return }
+    let mut i: i64 = 0
+    while i < vec.len() {
+        if vec.index_get(i) == val { return }
+        i += 1
+    }
+    vec.push(val)
+}
+
+fn ea_resolve_callee_link(ctx: EaCtx, hir: TypedHir, pkg_id: u32, callee_fid: u32) -> String {
+    if callee_fid == HIR_NONE || ea_i64(callee_fid) >= hir.funcs.len() { return "" }
+    let cf = hir.funcs.index_get(ea_i64(callee_fid))
+    let ph_key = i64_text(ea_i64(pkg_id)) + ":" + i64_text(ea_i64(callee_fid))
+    if let Some(tidx) = ctx.fn_by_pkg_hir.get(ph_key) {
+        return ctx.funcs.index_get(tidx).link_name
+    }
+    let raw_link = hir.pool.sym_text(cf.link_sym)
+    if raw_link != "" {
+        if let Some(tidx) = ctx.fn_by_raw_link.get(raw_link) {
+            return ctx.funcs.index_get(tidx).link_name
+        }
+    }
+    let cname = hir.pool.sym_text(cf.name_sym)
+    if cf.owner_type_id != HIR_NONE {
+        let oshort = ea_last_dot_seg(hir.pool.sym_text(hir.pool.type_row(cf.owner_type_id).name_sym))
+        let place_suf = if ea_fn_has_mut_self(hir, cf) { ".$place" } else { "" }
+        let cand_link = "$method." + oshort + "." + cname + place_suf
+        if let Some(tidx) = ctx.fn_by_link.get(cand_link) {
+            return ctx.funcs.index_get(tidx).link_name
+        }
+        return cand_link
+    }
+    if raw_link != "" { return raw_link }
+    let exp = hir.pool.sym_text(cf.export_sym)
+    if exp != "" { return exp }
+    return if !cf.is_imported { hir.module.pkg_name + "." + cname } else { cname }
+}
+
+fn ea_collect_contract_expr_deps(ctx: EaCtx, hir: TypedHir, pkg_id: u32, eid: u32,
+                                 out_links: DomainVec[String], out_types: DomainVec[String],
+                                 depth: i64) -> void {
+    if depth > 48 || eid == HIR_NONE || ea_i64(eid) >= hir.exprs.len() { return }
+    let e = hir.exprs.index_get(ea_i64(eid))
+    if e.type_id != HIR_NONE {
+        let _ = ea_type_ref(ctx, hir, e.type_id, out_types, 0)
+    }
+    let k = e.kind
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && ea_i64(e.data0) < hir.funcs.len() {
+            let ln = ea_resolve_callee_link(ctx, hir, pkg_id, e.data0)
+            if ln != "" && ln != "$unresolved" {
+                ea_push_unique_str(out_links, ln)
+            }
+        }
+        let mut ai: i64 = 0
+        while ai < ea_i64(e.data2) {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data1) + ai), out_links, out_types, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_FN_REF {
+        if e.data0 != HIR_NONE && ea_i64(e.data0) < hir.funcs.len() {
+            let ln = ea_resolve_callee_link(ctx, hir, pkg_id, e.data0)
+            if ln != "" && ln != "$unresolved" {
+                ea_push_unique_str(out_links, ln)
+            }
+        }
+        return
+    }
+    if k == HIR_EXPR_CLOSURE {
+        if e.data3 != HIR_NONE && ea_i64(e.data3) < hir.funcs.len() {
+            let ln = ea_resolve_callee_link(ctx, hir, pkg_id, e.data3)
+            if ln != "" && ln != "$unresolved" {
+                ea_push_unique_str(out_links, ln)
+            }
+        }
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data1, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_BINARY {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data1, out_links, out_types, depth + 1)
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data2, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_UNARY || k == HIR_EXPR_ENUM_CTOR {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data1, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data0, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data0, out_links, out_types, depth + 1)
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data1, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_IF {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data0, out_links, out_types, depth + 1)
+        if e.data1 != HIR_NONE && ea_i64(e.data1) < hir.blocks.len() {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.blocks.index_get(ea_i64(e.data1)).tail_expr, out_links, out_types, depth + 1)
+        }
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data2, out_links, out_types, depth + 1)
+        return
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_GHOST {
+        if e.data0 != HIR_NONE && ea_i64(e.data0) < hir.blocks.len() {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.blocks.index_get(ea_i64(e.data0)).tail_expr, out_links, out_types, depth + 1)
+        }
+        return
+    }
+    if k == HIR_EXPR_MATCH {
+        ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data0, out_links, out_types, depth + 1)
+        let mut ai: i64 = 0
+        while ai < ea_i64(e.data2) {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data1) + ai * 3 + 1), out_links, out_types, depth + 1)
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data1) + ai * 3 + 2), out_links, out_types, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < ea_i64(e.data2) {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data1) + ai), out_links, out_types, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < ea_i64(e.data1) {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data0) + ai), out_links, out_types, depth + 1)
+            ai += 1
+        }
+        return
+    }
+    if k == HIR_EXPR_ARRAY_LIT {
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            ea_collect_contract_expr_deps(ctx, hir, pkg_id, e.data2, out_links, out_types, depth + 1)
+        } else {
+            let mut ai: i64 = 0
+            while ai < ea_i64(e.data1) {
+                ea_collect_contract_expr_deps(ctx, hir, pkg_id, hir.extra_u32.index_get(ea_i64(e.data0) + ai), out_links, out_types, depth + 1)
+                ai += 1
+            }
+        }
+    }
+}
+
+/// Collect contract helper dependency edges for ALL functions (including generic,
+/// extern, and bodyless declarations skipped by early returns in `ea_lower_all_bodies`)
+/// and ALL structs carrying `@invariant`, ensuring `@pure` helpers referenced only in
+/// `@requires` / `@ensures` / `@invariant` stay connected in the dependency graph.
+fn ea_collect_all_contract_deps(ctx: EaCtx) -> void {
+    let mut fi: i64 = 0
+    while fi < ctx.funcs.len() {
+        let mut ef = ctx.funcs.index_get(fi)
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(ef.hir_pkg_id))
+        if he.has_hir && he.hir.contracts.len() > 0 && ea_i64(ef.hir_fn_id) < he.hir.funcs.len() {
+            let hir = he.hir
+            let f = hir.funcs.index_get(ea_i64(ef.hir_fn_id))
+            let c_links = DomainVec[String].new()
+            let c_types = DomainVec[String].new()
+            defer c_links.destroy()
+            defer c_types.destroy()
+            let mut ci: i64 = 0
+            while ci < hir.contracts.len() {
+                let c = hir.contracts.index_get(ci)
+                if (c.kind == HIR_CONTRACT_REQUIRES || c.kind == HIR_CONTRACT_ENSURES || c.kind == HIR_CONTRACT_TRUSTED_PREMISE) &&
+                   c.owner_id == f.def_id {
+                    ea_collect_contract_expr_deps(ctx, hir, ef.hir_pkg_id, c.expr_id, c_links, c_types, 0)
+                }
+                ci += 1
+            }
+            if c_links.len() > 0 {
+                let cs = ctx.link_dep_pool.len()
+                let mut li: i64 = 0
+                while li < c_links.len() { ctx.link_dep_pool.push(c_links.index_get(li)); li += 1 }
+                ef.contract_deps_start = cs
+                ef.contract_deps_len = c_links.len()
+
+                let prev_s = ef.dep_links_start
+                let prev_l = ef.dep_links_len
+                let ns = ctx.link_dep_pool.len()
+                li = 0
+                while li < prev_l { ctx.link_dep_pool.push(ctx.link_dep_pool.index_get(prev_s + li)); li += 1 }
+                li = 0
+                while li < c_links.len() { ctx.link_dep_pool.push(c_links.index_get(li)); li += 1 }
+                ef.dep_links_start = ns
+                ef.dep_links_len = ctx.link_dep_pool.len() - ns
+            }
+            if c_types.len() > 0 {
+                let prev_ts = ef.dep_types_start
+                let prev_tl = ef.dep_types_len
+                let nts = ctx.type_dep_pool.len()
+                let mut di: i64 = 0
+                while di < prev_tl { ctx.type_dep_pool.push(ctx.type_dep_pool.index_get(prev_ts + di)); di += 1 }
+                di = 0
+                while di < c_types.len() { ctx.type_dep_pool.push(c_types.index_get(di)); di += 1 }
+                ef.dep_types_start = nts
+                ef.dep_types_len = ctx.type_dep_pool.len() - nts
+            }
+            if c_links.len() > 0 || c_types.len() > 0 {
+                let mut fm = ctx.funcs
+                fm.index_set(fi, ef)
+            }
+        }
+        fi += 1
+    }
+
+    let mut si: i64 = 0
+    while si < ctx.structs.len() {
+        let mut s = ctx.structs.index_get(si)
+        let he = ctx.db.pkg_hirs.index_get(ea_i64(s.pkg_id))
+        if he.has_hir && he.hir.contracts.len() > 0 {
+            let hir = he.hir
+            let c_links = DomainVec[String].new()
+            let c_types = DomainVec[String].new()
+            defer c_links.destroy()
+            defer c_types.destroy()
+            let mut ci: i64 = 0
+            while ci < hir.contracts.len() {
+                let c = hir.contracts.index_get(ci)
+                if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == s.hir_def_id {
+                    ea_collect_contract_expr_deps(ctx, hir, s.pkg_id, c.expr_id, c_links, c_types, 0)
+                }
+                ci += 1
+            }
+            if c_links.len() > 0 {
+                let cs = ctx.link_dep_pool.len()
+                let mut li: i64 = 0
+                while li < c_links.len() { ctx.link_dep_pool.push(c_links.index_get(li)); li += 1 }
+                s.contract_deps_start = cs
+                s.contract_deps_len = c_links.len()
+                s.dep_links_start = cs
+                s.dep_links_len = c_links.len()
+            }
+            if c_types.len() > 0 {
+                let prev_ts = s.dep_types_start
+                let prev_tl = s.dep_types_len
+                let nts = ctx.type_dep_pool.len()
+                let mut di: i64 = 0
+                while di < prev_tl { ctx.type_dep_pool.push(ctx.type_dep_pool.index_get(prev_ts + di)); di += 1 }
+                di = 0
+                while di < c_types.len() { ctx.type_dep_pool.push(c_types.index_get(di)); di += 1 }
+                s.dep_types_start = nts
+                s.dep_types_len = ctx.type_dep_pool.len() - nts
+            }
+            if c_links.len() > 0 || c_types.len() > 0 {
+                let mut sm = ctx.structs
+                sm.index_set(si, s)
+            }
+        }
+        si += 1
+    }
+}
+
 // ── `--analysis-filter` & Transitive Retention ────────────────────────────────
 
 fn ea_pkg_matches_filter(pkg: String, filter: String) -> bool {
@@ -3962,6 +4242,14 @@ fn ea_compute_retention(ctx: EaCtx, filter: String,
                         if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
                     }
                     di += 1
+                }
+                let mut li: i64 = 0
+                while li < s.dep_links_len {
+                    let dl = ctx.link_dep_pool.index_get(s.dep_links_start + li)
+                    if let Some(ti) = ctx.fn_by_link.get(dl) {
+                        if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
+                    }
+                    li += 1
                 }
             }
             i += 1
@@ -4189,7 +4477,18 @@ fn ea_write_fn_entry_json(ctx: EaCtx, out: i64, f: EaFn) -> void {
             ",\"term\":" + c.term_json + "}")
         ci += 1
     }
-    buf_push_str(out, "],\"kir_body\":" + (if f.has_kir_body { f.kir_body_json } else { "null" }) + "}")
+    buf_push_str(out, "],\"kir_body\":" + (if f.has_kir_body { f.kir_body_json } else { "null" }))
+    if f.contract_deps_len > 0 {
+        buf_push_str(out, ",\"contract_deps\":[")
+        let mut cdi: i64 = 0
+        while cdi < f.contract_deps_len {
+            if cdi > 0 { buf_push_byte(out, 44) }
+            buf_push_str(out, ea_json_escape(ctx.link_dep_pool.index_get(f.contract_deps_start + cdi)))
+            cdi += 1
+        }
+        buf_push_byte(out, 93)
+    }
+    buf_push_byte(out, 125)
 }
 
 fn ea_ensure_parent_dir(path: String) -> bool {
@@ -4243,6 +4542,7 @@ pub fn kova_emit_analysis_json(
     ea_collect_types(ctx)
     ea_collect_functions(ctx)
     ea_lower_all_bodies(ctx)
+    ea_collect_all_contract_deps(ctx)
 
     let keep_struct = DomainVec[bool].new()
     let keep_enum = DomainVec[bool].new()
@@ -4351,7 +4651,18 @@ pub fn kova_emit_analysis_json(
                 buf_push_byte(out, 125)
                 fi += 1
             }
-            buf_push_str(out, "]}")
+            buf_push_byte(out, 93)
+            if s.contract_deps_len > 0 {
+                buf_push_str(out, ",\"contract_deps\":[")
+                let mut cdi: i64 = 0
+                while cdi < s.contract_deps_len {
+                    if cdi > 0 { buf_push_byte(out, 44) }
+                    buf_push_str(out, ea_json_escape(ctx.link_dep_pool.index_get(s.contract_deps_start + cdi)))
+                    cdi += 1
+                }
+                buf_push_byte(out, 93)
+            }
+            buf_push_byte(out, 125)
         }
         i += 1
     }
