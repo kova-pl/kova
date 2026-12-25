@@ -581,7 +581,14 @@ fn lsp_collect_snap_occurrences(hits: DomainVec[LspQueryRef], snap: LspQuerySnap
     }
 }
 
-fn lsp_occurrences(engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQueryRef,
+fn lsp_engine_path_key(engine: LspQueryEngine, path: String) -> String {
+    return match engine.db.file_by_path.get(path) {
+        Some(fid) => engine.db.files.index_get(qdb_i64(fid)).path,
+        None => copy_string(path),
+    }
+}
+
+fn lsp_occurrences(query_arena: ArenaMgr, engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQueryRef,
                    documents: DomainVec[LspDocument], entry: String, include_decl: bool) -> DomainVec[LspQueryRef] {
     let hits = DomainVec[LspQueryRef].new()
     if hit.target_file == "" || hit.target_offset < 0 { return hits }
@@ -598,7 +605,10 @@ fn lsp_occurrences(engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQuery
     for doc in documents {
         let p = lsp_path_for(doc.uri)
         if p == "" || p == entry { continue }
-        let other = lsp_query_build_snapshot(engine, p); defer other.destroy()
+        let other = with (mem: query_arena) {
+            lsp_query_build_snapshot(engine, lsp_engine_path_key(engine, p))
+        }
+        defer other.destroy()
         lsp_collect_snap_occurrences(hits, other, hit)
     }
     return hits
@@ -695,13 +705,17 @@ fn lsp_signature_help(snap: LspQuerySnapshot, path: String, source: String, curs
         lsp_join_vec(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + fmt_i64(active) + "}"
 }
 
-fn lsp_workspace_symbols(engine: LspQueryEngine, documents: DomainVec[LspDocument], query: String) -> String {
+fn lsp_workspace_symbols(query_arena: ArenaMgr, engine: LspQueryEngine,
+                         documents: DomainVec[LspDocument], query: String) -> String {
     let items = DomainVec[String].with_capacity(16); defer items.destroy()
     let needle = to_lower(query)
     for document in documents {
         let path = lsp_path_for(document.uri)
         if path == "" { continue }
-        let snap = lsp_query_build_snapshot(engine, path); defer snap.destroy()
+        let snap = with (mem: query_arena) {
+            lsp_query_build_snapshot(engine, lsp_engine_path_key(engine, path))
+        }
+        defer snap.destroy()
         for sym in snap.symbols {
             if sym.file != path || sym.owner != "" || sym.kind == "local" || sym.kind == "param" ||
                 sym.kind == "impl" || (needle != "" && !contains(to_lower(sym.name), needle)) { continue }
@@ -893,10 +907,10 @@ fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> 
 
 // ── Core Dispatch Using Persistent `LspQueryEngine` ───────────────────────────
 
-fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: String,
-                                documents: DomainVec[LspDocument]) -> Result[String, String] {
+fn lsp_semantic_dispatch_engine(query_arena: ArenaMgr, engine: LspQueryEngine, method: String,
+                                params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "workspace/symbol" {
-        return Ok(lsp_workspace_symbols(engine, documents, lsp_item_text(params, "query")))
+        return Ok(lsp_workspace_symbols(query_arena, engine, documents, lsp_item_text(params, "query")))
     }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
         return Err(lsp_query_error(-32602, error))
@@ -908,30 +922,46 @@ fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: 
         return Ok(lsp_format_edits(source, formatted))
     }
 
-    // Fast direct paths backed by `driver_lsp_query` (`QueryDb` Red-Green early cutoff!)
+    // Fast direct paths backed by `driver_lsp_query` (`QueryDb` Red-Green early cutoff!).
+    // Run every engine query inside `query_arena` so lazy QueryDb/AST/HIR/stream
+    // writes never allocate from `scratch`, while keeping read-only JSON
+    // serialization and lexical scanning in the caller's `scratch` arena.
     if method == "textDocument/didOpen" || method == "textDocument/didChange" ||
         method == "textDocument/didSave" || method == "textDocument/publishDiagnostics" {
-        let diags = lsp_query_diagnostics(engine, path); defer diags.destroy()
+        let diags = with (mem: query_arena) {
+            lsp_query_diagnostics(engine, lsp_engine_path_key(engine, path))
+        }
+        defer diags.destroy()
         return Ok(lsp_serialize_diagnostics(diags, source))
     }
     if method == "textDocument/hover" {
         let at = lsp_item_offset(source, params, "position")
-        let hover = lsp_query_hover(engine, path, at)
+        let hover = with (mem: query_arena) {
+            lsp_query_hover(engine, lsp_engine_path_key(engine, path), at)
+        }
         return Ok(lsp_serialize_hover(hover, source))
     }
     if method == "textDocument/definition" {
         let at = lsp_item_offset(source, params, "position")
-        let loc = lsp_query_definition(engine, path, at)
+        let loc = with (mem: query_arena) {
+            lsp_query_definition(engine, lsp_engine_path_key(engine, path), at)
+        }
         return Ok(lsp_serialize_definition(loc, documents))
     }
     if method == "textDocument/completion" {
         let at = lsp_item_offset(source, params, "position")
-        let items = lsp_query_completions(engine, path, at); defer items.destroy()
+        let items = with (mem: query_arena) {
+            lsp_query_completions(engine, lsp_engine_path_key(engine, path), at)
+        }
+        defer items.destroy()
         return Ok(lsp_serialize_completions(items))
     }
 
     // Snapshot-backed rich IDE methods (zero KIR!)
-    let snap = lsp_query_build_snapshot(engine, path); defer snap.destroy()
+    let snap = with (mem: query_arena) {
+        lsp_query_build_snapshot(engine, lsp_engine_path_key(engine, path))
+    }
+    defer snap.destroy()
     if method == "textDocument/documentSymbol" { return Ok(lsp_outline_from_snapshot(snap, path, source)) }
     if method == "textDocument/codeAction" { return Ok("[]") }
     if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(snap, path, source, params)) }
@@ -945,7 +975,7 @@ fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: 
     }
     if method == "textDocument/references" {
         let include = lsp_raw(params, "context.includeDeclaration") == "true"
-        let hits = lsp_occurrences(engine, snap, hit, documents, path, include); defer hits.destroy()
+        let hits = lsp_occurrences(query_arena, engine, snap, hit, documents, path, include); defer hits.destroy()
         let locations = DomainVec[String].with_capacity(hits.len()); defer locations.destroy()
         for r in hits {
             if lsp_source_exists(r.file, documents) {
@@ -965,7 +995,7 @@ fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: 
         }
         let name = lsp_item_text(params, "newName")
         if !lsp_valid_identifier(name) { return Err(lsp_query_error(-32602, "invalid identifier")) }
-        let hits = lsp_occurrences(engine, snap, hit, documents, path, true); defer hits.destroy()
+        let hits = lsp_occurrences(query_arena, engine, snap, hit, documents, path, true); defer hits.destroy()
         return Ok(lsp_rename_edits(hits, name, documents))
     }
     return Ok(lsp_empty_result(method))
@@ -979,7 +1009,7 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
         let engine = LspQueryEngine.new()
         defer engine.destroy()
         lsp_sync_engine_documents(engine, documents)
-        match lsp_semantic_dispatch_engine(engine, method, params, documents) {
+        match lsp_semantic_dispatch_engine(scratch, engine, method, params, documents) {
             Ok(body) => (true, DomainBytes.owned_from_str(body)),
             Err(error) => (false, DomainBytes.owned_from_str(error)),
         }
@@ -1046,49 +1076,82 @@ fn lsp_engine_needs_sync(engine: LspQueryEngine, documents: DomainVec[LspDocumen
     return false
 }
 
-fn lsp_warm_engine_pkg(engine: LspQueryEngine, pkg_id: u32) -> void {
-    let _ok = engine.db.query_pkg_hir(pkg_id)
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+fn lsp_warm_engine_pkg_visited(engine: LspQueryEngine, pkg_id: u32, visited: DomainMap[i64, bool]) -> void {
+    let idx = qdb_i64(pkg_id)
+    if idx < 0 || idx >= engine.db.pkgs.len() || visited.contains(idx) { return }
+    let _prev = visited.insert(idx, true)
+    let in_cycle = engine.is_pkg_in_cycle(pkg_id)
+    if !in_cycle {
+        let _ok = engine.db.query_pkg_hir(pkg_id)
+    }
+    let rec = engine.db.pkgs.index_get(idx)
     let mut fi: i64 = 0
     while fi < rec.file_ids.len() {
-        let _st = engine.ensure_stream(rec.file_ids.index_get(fi))
+        let fid = rec.file_ids.index_get(fi)
+        if in_cycle {
+            let _ad = engine.db.query_file_ast(fid)
+        }
+        let _st = engine.ensure_stream(fid)
         fi += 1
     }
-}
-
-fn lsp_warm_engine_file(engine: LspQueryEngine, path: String) -> void {
-    if path == "" { return }
-    let key = match engine.db.file_by_path.get(path) {
-        Some(fid) => engine.db.files.index_get(qdb_i64(fid)).path,
-        None => copy_string(path),
-    }
-    let Some((fid, pkg_id)) = engine.ensure_file_ready(key) else { return }
-    let _st = engine.ensure_stream(fid)
-    lsp_warm_engine_pkg(engine, pkg_id)
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
     let mut di: i64 = 0
     while di < rec.dep_pkg_ids.len() {
-        lsp_warm_engine_pkg(engine, rec.dep_pkg_ids.index_get(di))
+        lsp_warm_engine_pkg_visited(engine, rec.dep_pkg_ids.index_get(di), visited)
         di += 1
     }
 }
 
-fn lsp_pkg_is_warm(engine: LspQueryEngine, pkg_id: u32, rev: u64) -> bool {
+fn lsp_warm_engine_pkg(engine: LspQueryEngine, pkg_id: u32) -> void {
+    let visited = DomainMap[i64, bool].with_capacity(8)
+    defer visited.destroy()
+    lsp_warm_engine_pkg_visited(engine, pkg_id, visited)
+}
+
+fn lsp_warm_engine_file(engine: LspQueryEngine, path: String) -> void {
+    if path == "" { return }
+    let key = lsp_engine_path_key(engine, path)
+    let Some((fid, pkg_id)) = engine.ensure_file_ready(key) else { return }
+    let _st = engine.ensure_stream(fid)
+    lsp_warm_engine_pkg(engine, pkg_id)
+}
+
+fn lsp_pkg_is_warm_visited(engine: LspQueryEngine, pkg_id: u32, rev: u64, visited: DomainMap[i64, bool]) -> bool {
     let idx = qdb_i64(pkg_id)
     if idx < 0 || idx >= engine.db.pkg_hirs.len() || idx >= engine.db.pkgs.len() { return false }
-    let he = engine.db.pkg_hirs.index_get(idx)
-    if !he.has_hir || he.meta.verified_at != rev { return false }
+    if visited.contains(idx) { return true }
+    let _prev = visited.insert(idx, true)
+    let in_cycle = engine.is_pkg_in_cycle(pkg_id)
+    if !in_cycle {
+        let he = engine.db.pkg_hirs.index_get(idx)
+        if !he.has_hir || he.meta.verified_at != rev { return false }
+    }
     let rec = engine.db.pkgs.index_get(idx)
     let mut fi: i64 = 0
     while fi < rec.file_ids.len() {
         let fidx = qdb_i64(rec.file_ids.index_get(fi))
         if fidx < 0 || fidx >= engine.file_streams.len() || fidx >= engine.db.files.len() { return false }
+        if in_cycle {
+            if fidx >= engine.db.asts.len() { return false }
+            let ae = engine.db.asts.index_get(fidx)
+            if !ae.has_arena || ae.meta.verified_at != rev { return false }
+        }
         let slot = engine.file_streams.index_get(fidx)
         let ft = engine.db.files.index_get(fidx)
         if !slot.has_stream || slot.content_hash != ft.content_hash { return false }
         fi += 1
     }
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        if !lsp_pkg_is_warm_visited(engine, rec.dep_pkg_ids.index_get(di), rev, visited) { return false }
+        di += 1
+    }
     return true
+}
+
+fn lsp_pkg_is_warm(engine: LspQueryEngine, pkg_id: u32, rev: u64) -> bool {
+    let visited = DomainMap[i64, bool].with_capacity(8)
+    defer visited.destroy()
+    return lsp_pkg_is_warm_visited(engine, pkg_id, rev, visited)
 }
 
 fn lsp_file_needs_warm(engine: LspQueryEngine, path: String) -> bool {
@@ -1101,12 +1164,6 @@ fn lsp_file_needs_warm(engine: LspQueryEngine, path: String) -> bool {
     if !fmeta.active || fmeta.pkg_id == QDB_NONE { return true }
     let rev = engine.db.revision()
     if !lsp_pkg_is_warm(engine, fmeta.pkg_id, rev) { return true }
-    let rec = engine.db.pkgs.index_get(qdb_i64(fmeta.pkg_id))
-    let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        if !lsp_pkg_is_warm(engine, rec.dep_pkg_ids.index_get(di), rev) { return true }
-        di += 1
-    }
     return false
 }
 
@@ -1139,12 +1196,16 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
     let engine = lsp_server_ensure_engine(mut server)
     let scratch = ArenaMgr.create(ByteSize.b(67108864))
     defer scratch.destroy()
-    let (needs_sync, warm_paths) = with (mem: scratch) {
-        (lsp_engine_needs_sync(engine, documents), lsp_collect_warm_paths(engine, method, params, documents))
+    let needs_sync = with (mem: scratch) {
+        lsp_engine_needs_sync(engine, documents)
     }
     if needs_sync {
         with (mem: query_arena) { lsp_sync_engine_documents(engine, documents) }
     }
+    let warm_paths = with (mem: scratch) {
+        lsp_collect_warm_paths(engine, method, params, documents)
+    }
+    defer warm_paths.destroy()
     if warm_paths.len() > 0 {
         with (mem: query_arena) {
             let mut wi: i64 = 0
@@ -1154,8 +1215,12 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
             }
         }
     }
+    // Run read-only dispatch serialization/scanning in `scratch`, while
+    // `lsp_semantic_dispatch_engine` switches to `query_arena` for every call
+    // that touches the persistent `engine`, then copy the JSON payload into
+    // owned storage before exiting `scratch` or rotating `query_arena`.
     let output = with (mem: scratch) {
-        match lsp_semantic_dispatch_engine(engine, method, params, documents) {
+        match lsp_semantic_dispatch_engine(query_arena, engine, method, params, documents) {
             Ok(body) => (true, DomainBytes.owned_from_str(body)),
             Err(error) => (false, DomainBytes.owned_from_str(error)),
         }
