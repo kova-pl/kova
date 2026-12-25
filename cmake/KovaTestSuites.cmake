@@ -1292,6 +1292,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_kov1699_string_snapshot_conformance
+        kova_kov1699_string_snapshot_vs_borrowed_view
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
