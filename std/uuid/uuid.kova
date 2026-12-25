@@ -33,8 +33,57 @@ fn read_be_u64(bytes: []u8, offset: i64, count: i64) -> u64 {
     return value
 }
 
-fn uuid_hex_digit(value: i64) -> i64 {
-    return if value < 10 { value + 48 } else { value + 87 }
+@repr(.c)
+struct AsciiTextView {
+    data: usize,
+    len: usize,
+    cap: usize,
+    owner: usize,
+    arena_backed: bool,
+}
+
+@repr(.c)
+struct AsciiTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+@no_suspend
+extern "C" fn keel_bytes_snapshot_text(handle: i64) -> AsciiTextSnapshot
+
+const UUID_HEX_ALPHABET: [16]u8 = [
+    48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 97, 98, 99, 100, 101, 102,
+]
+
+const ULID_ALPHABET: [32]u8 = [
+    48, 49, 50, 51, 52, 53, 54, 55,
+    56, 57, 65, 66, 67, 68, 69, 70,
+    71, 72, 74, 75, 77, 78, 80, 81,
+    82, 83, 84, 86, 87, 88, 89, 90,
+]
+
+fn ascii_slice_to_string(ascii: []u8) -> String {
+    let n = ascii.len()
+    if n == 0 { return "" }
+    let size = builtin.lossy_to[usize](n)
+    let view = AsciiTextView {
+        data: builtin.addr(ascii.as_ptr()),
+        len: size,
+        cap: size,
+        owner: 0,
+        arena_backed: false,
+    }
+    let snapshot = unsafe {
+        keel_bytes_snapshot_text(builtin.lossy_to[i64](builtin.stack_addr(view)))
+    }
+    if snapshot.status == 0 {
+        let words = snapshot.words[0..3]
+        let address = unsafe { builtin.addr(words.as_ptr()) }
+        return unsafe { *ptr.from_addr[*const String](address) }
+    }
+    assert_msg(false, "invalid ASCII identifier output")
+    return ""
 }
 
 fn uuid_hex_value(byte: i64) -> i64 {
@@ -50,40 +99,46 @@ fn uuid_hex_value(byte: i64) -> i64 {
     return -1
 }
 
-fn push_hex(mut out: Bytes, value: u64, digits: i64) -> Result[void, UuidErr] {
-    let mut index = 0
-    while index < digits {
-        let shift = builtin.bitcast[u64]((digits - 1 - index) * 4)
-        let digit = builtin.bitcast[i64]((value >> shift) & 15)
-        out.push_byte(builtin.truncate[u8](uuid_hex_digit(digit))) catch {
-            return Err(UuidErr.InvalidFormat)
-        }
-        index += 1
-    }
-    return Ok(void)
-}
-
 fn uuid_string(hi: u64, lo: u64, simple: bool) -> String {
-    let mut out = Bytes.with_capacity(if simple { 32 } else { 36 })
-    defer out.drop()
-    push_hex(mut out, hi >> 32, 8) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
-    if !simple {
-        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
+    let mut out: [36]u8 = [0; 36]
+    let mut pos: i64 = 0
+    let mut i: i64 = 0
+    while i < 8 {
+        let shift = builtin.bitcast[u64]((15 - i) * 4)
+        out[pos] = UUID_HEX_ALPHABET[builtin.bitcast[i64]((hi >> shift) & 15)]
+        pos += 1
+        i += 1
     }
-    push_hex(mut out, (hi >> 16) & 65535, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
-    if !simple {
-        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
+    if !simple { out[pos] = 45; pos += 1 }
+    while i < 12 {
+        let shift = builtin.bitcast[u64]((15 - i) * 4)
+        out[pos] = UUID_HEX_ALPHABET[builtin.bitcast[i64]((hi >> shift) & 15)]
+        pos += 1
+        i += 1
     }
-    push_hex(mut out, hi & 65535, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
-    if !simple {
-        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
+    if !simple { out[pos] = 45; pos += 1 }
+    while i < 16 {
+        let shift = builtin.bitcast[u64]((15 - i) * 4)
+        out[pos] = UUID_HEX_ALPHABET[builtin.bitcast[i64]((hi >> shift) & 15)]
+        pos += 1
+        i += 1
     }
-    push_hex(mut out, lo >> 48, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
-    if !simple {
-        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
+    if !simple { out[pos] = 45; pos += 1 }
+    let mut j: i64 = 0
+    while j < 4 {
+        let shift = builtin.bitcast[u64]((15 - j) * 4)
+        out[pos] = UUID_HEX_ALPHABET[builtin.bitcast[i64]((lo >> shift) & 15)]
+        pos += 1
+        j += 1
     }
-    push_hex(mut out, lo, 12) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
-    return out.to_str() catch { assert_msg(false, "invalid UUID ASCII output"); return "" }
+    if !simple { out[pos] = 45; pos += 1 }
+    while j < 16 {
+        let shift = builtin.bitcast[u64]((15 - j) * 4)
+        out[pos] = UUID_HEX_ALPHABET[builtin.bitcast[i64]((lo >> shift) & 15)]
+        pos += 1
+        j += 1
+    }
+    return ascii_slice_to_string(out[0..pos])
 }
 
 pub struct Uuid {
@@ -117,8 +172,9 @@ impl Uuid {
     }
 
     pub fn v4() -> Result[Uuid, UuidErr] {
-        let mut source = OsUuidEntropy {}
-        return v4_with_entropy_for_test[OsUuidEntropy](mut source)
+        let hi = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
+        let lo = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
+        return Ok(Uuid.v4_from_u64s(hi, lo))
     }
 
     pub fn v4_seeded(seed: u64) -> Uuid {
@@ -151,49 +207,72 @@ impl Uuid {
 
     pub fn v7() -> Result[Uuid, UuidErr] {
         let millis = unix_now_ms()
-        let mut source = OsUuidEntropy {}
-        return v7_at_with_entropy_for_test[OsUuidEntropy](millis, mut source)
+        let rand_a = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
+        let rand_b = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
+        return Ok(Uuid.v7_at(millis, rand_a, rand_b))
     }
 
     pub fn parse(text: String) -> Result[Uuid, UuidErr] {
-        let size = text.len()
-        let canonical = size == 36
+        let bytes = text.as_bytes()
+        let size = bytes.len()
         if size != 36 && size != 32 {
             return Err(UuidErr.InvalidLength)
         }
-        if canonical {
-            if unsafe { keel_str_byte_at(text, 8) } != 45 ||
-            unsafe { keel_str_byte_at(text, 13) } != 45 ||
-            unsafe { keel_str_byte_at(text, 18) } != 45 ||
-            unsafe { keel_str_byte_at(text, 23) } != 45 {
-                return Err(UuidErr.InvalidFormat)
-            }
-        }
-
         let mut high: u64 = 0
         let mut low: u64 = 0
-        let mut digits = 0
-        let mut index = 0
-        while index < size {
-            let byte = unsafe { keel_str_byte_at(text, index) }
-            if canonical && (index == 8 || index == 13 || index == 18 || index == 23) {
-                index += 1
-                continue
+        if size == 36 {
+            if bytes[8] != 45 || bytes[13] != 45 || bytes[18] != 45 || bytes[23] != 45 {
+                return Err(UuidErr.InvalidFormat)
             }
-            let value = uuid_hex_value(byte)
-            if value < 0 {
-                return Err(UuidErr.InvalidHex)
+            let mut i: i64 = 0
+            while i < 8 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                high = (high << 4) | builtin.bitcast[u64](v)
+                i += 1
             }
-            if digits < 16 {
-                high = (high << 4) | builtin.bitcast[u64](value)
-            } else {
-                low = (low << 4) | builtin.bitcast[u64](value)
+            i = 9
+            while i < 13 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                high = (high << 4) | builtin.bitcast[u64](v)
+                i += 1
             }
-            digits += 1
-            index += 1
-        }
-        if digits != 32 {
-            return Err(UuidErr.InvalidFormat)
+            i = 14
+            while i < 18 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                high = (high << 4) | builtin.bitcast[u64](v)
+                i += 1
+            }
+            i = 19
+            while i < 23 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                low = (low << 4) | builtin.bitcast[u64](v)
+                i += 1
+            }
+            i = 24
+            while i < 36 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                low = (low << 4) | builtin.bitcast[u64](v)
+                i += 1
+            }
+        } else {
+            let mut i: i64 = 0
+            while i < 16 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                high = (high << 4) | builtin.bitcast[u64](v)
+                i += 1
+            }
+            while i < 32 {
+                let v = uuid_hex_value(builtin.to[i64](bytes[i]))
+                if v < 0 { return Err(UuidErr.InvalidHex) }
+                low = (low << 4) | builtin.bitcast[u64](v)
+                i += 1
+            }
         }
         return Ok(Uuid { hi: high, lo: low })
     }
@@ -327,30 +406,6 @@ fn ulid_decode(byte: i64) -> i64 {
     return -1
 }
 
-fn ulid_char(value: u64) -> i64 {
-    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-    return unsafe { keel_str_byte_at(alphabet, builtin.bitcast[i64](value)) }
-}
-
-fn ulid_bit(hi: u64, lo: u64, source: i64) -> u64 {
-    if source < 64 {
-        return (hi >> builtin.bitcast[u64](63 - source)) & 1
-    }
-    return (lo >> builtin.bitcast[u64](127 - source)) & 1
-}
-
-fn ulid_group(hi: u64, lo: u64, group: i64) -> u64 {
-    let mut value: u64 = 0
-    let mut offset = 0
-    while offset < 5 {
-        let position = group * 5 + offset
-        let bit: u64 = if position < 2 { 0 } else { ulid_bit(hi, lo, position - 2) }
-        value = (value << 1) | bit
-        offset += 1
-    }
-    return value
-}
-
 pub struct Ulid {
     pub hi: u64,
     pub lo: u64,
@@ -363,34 +418,21 @@ impl Ulid {
     }
 
     pub fn generate() -> Result[Ulid, UuidErr] {
-        let random = Csprng.bytes(10) catch err { return Err(entropy_err(err)) }
-        defer random.drop()
-        let mut rand_hi: u64 = 0
-        let mut rand_lo: u64 = 0
-        let mut index = 0
-        while index < 10 {
-            let byte = builtin.to[u64](random.at(index) ?? {
-                return Err(UuidErr.EntropyFailed)
-            })
-            if index < 2 {
-                rand_hi = (rand_hi << 8) | byte
-            } else {
-                rand_lo = (rand_lo << 8) | byte
-            }
-            index += 1
-        }
+        let rand_hi = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
+        let rand_lo = Csprng.next_u64() catch err { return Err(entropy_err(err)) }
         return Ok(Ulid.from_parts(unix_now_ms(), rand_hi, rand_lo))
     }
 
     pub fn parse(text: String) -> Result[Ulid, UuidErr] {
-        if text.len() != 26 {
+        let bytes = text.as_bytes()
+        if bytes.len() != 26 {
             return Err(UuidErr.InvalidLength)
         }
         let mut high: u64 = 0
         let mut low: u64 = 0
         let mut index = 0
         while index < 26 {
-            let value = ulid_decode(unsafe { keel_str_byte_at(text, index) })
+            let value = ulid_decode(builtin.to[i64](bytes[index]))
             if value < 0 {
                 return Err(UuidErr.InvalidHex)
             }
@@ -405,21 +447,36 @@ impl Ulid {
     }
 
     pub fn to_string(self) -> String {
-        let mut out = Bytes.with_capacity(26)
-        defer out.drop()
-        let mut group = 0
-        while group < 26 {
-            let value = ulid_group(self.hi, self.lo, group)
-            out.push_byte(builtin.truncate[u8](ulid_char(value))) catch {
-                assert_msg(false, "ULID output exceeded 26 bytes")
-                return ""
-            }
-            group += 1
-        }
-        return out.to_str() catch {
-            assert_msg(false, "invalid ULID ASCII output")
-            return ""
-        }
+        let mut out: [26]u8 = [0; 26]
+        let hi = self.hi
+        let lo = self.lo
+        out[0] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 61) & 31)]
+        out[1] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 56) & 31)]
+        out[2] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 51) & 31)]
+        out[3] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 46) & 31)]
+        out[4] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 41) & 31)]
+        out[5] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 36) & 31)]
+        out[6] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 31) & 31)]
+        out[7] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 26) & 31)]
+        out[8] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 21) & 31)]
+        out[9] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 16) & 31)]
+        out[10] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 11) & 31)]
+        out[11] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 6) & 31)]
+        out[12] = ULID_ALPHABET[builtin.bitcast[i64]((hi >> 1) & 31)]
+        out[13] = ULID_ALPHABET[builtin.bitcast[i64](((hi & 1) << 4) | (lo >> 60))]
+        out[14] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 55) & 31)]
+        out[15] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 50) & 31)]
+        out[16] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 45) & 31)]
+        out[17] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 40) & 31)]
+        out[18] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 35) & 31)]
+        out[19] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 30) & 31)]
+        out[20] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 25) & 31)]
+        out[21] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 20) & 31)]
+        out[22] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 15) & 31)]
+        out[23] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 10) & 31)]
+        out[24] = ULID_ALPHABET[builtin.bitcast[i64]((lo >> 5) & 31)]
+        out[25] = ULID_ALPHABET[builtin.bitcast[i64](lo & 31)]
+        return ascii_slice_to_string(out[0..26])
     }
 
     pub fn timestamp_ms(self) -> i64 {

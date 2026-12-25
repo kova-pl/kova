@@ -49,6 +49,13 @@ export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints
     rtEnv.keel_bytes_commit(out, 0n)
     return -3
   }
+  rtEnv.keel_crypto_random_bytes = (out, len) => {
+    const count = Number(len)
+    if (count === 0) return 0
+    if (!out) return -1
+    new Uint8Array(memory.buffer, out >>> 0, count).fill(0)
+    return -3
+  }
 
   const idAt = address => {
     const bytes = new Uint8Array(memory.buffer)

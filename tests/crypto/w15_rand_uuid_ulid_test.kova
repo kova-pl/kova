@@ -1,0 +1,178 @@
+//! Regression tests for FINDING-5:
+//! - 5A: std.crypto.random_hex wiping & error paths
+//! - 5B: std.rand Csprng.fill_slice, Csprng.next_u64, Rng.from_os 256-bit entropy
+//! - 5C: std.uuid Uuid & Ulid parsing, formatting, generation, and test entropy hooks
+
+import std.bytes.{Bytes}
+import std.crypto.{CryptoErr, random_hex}
+import std.rand.{Csprng, Rng, RandErr}
+import std.uuid.{
+    Uuid,
+    Ulid,
+    UuidErr,
+    UuidEntropySource,
+    v4_with_entropy_for_test,
+    v7_at_with_entropy_for_test,
+}
+
+fn is_lower_hex(s: String) -> bool {
+    let bytes = s.as_bytes()
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i += 1
+    }
+    return true
+}
+
+@test
+fn random_hex_valid_and_invalid_lengths() {
+    let h0 = random_hex(0) catch { assert(false); return }
+    assert_eq(h0, "")
+
+    let h16 = random_hex(16) catch { assert(false); return }
+    assert_eq(h16.len(), 32)
+    assert(is_lower_hex(h16))
+
+    let h32 = random_hex(32) catch { assert(false); return }
+    assert_eq(h32.len(), 64)
+    assert(is_lower_hex(h32))
+
+    match random_hex(-1) {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(match e { CryptoErr.InvalidArgument => true, _ => false }) },
+    }
+    match random_hex(4611686018427387904) {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(match e { CryptoErr.InvalidArgument => true, _ => false }) },
+    }
+}
+
+@test
+fn rand_fill_slice_and_from_os_256bit() {
+    let mut buf = Bytes.with_capacity(32)
+    defer buf.drop()
+    buf.set_len(32)
+    Csprng.fill_slice(buf.as_mut_slice()) catch { assert(false); return }
+    let mut nonzero: i64 = 0
+    let mut i: i64 = 0
+    while i < 32 {
+        if (buf.at(i) ?? 0) != 0 { nonzero += 1 }
+        i += 1
+    }
+    assert(nonzero > 0)
+
+    // Empty slice succeeds
+    Csprng.fill_slice(buf.as_mut_slice()[0..0]) catch { assert(false); return }
+
+    // Legacy Csprng.fill preserves capacity-filling semantics
+    let mut legacy = Bytes.with_capacity(16)
+    defer legacy.drop()
+    Csprng.fill(mut legacy) catch { assert(false); return }
+    assert_eq(legacy.len(), 16)
+
+    // Rng.from_os produces distinct non-degenerate generators
+    let mut r1 = Rng.from_os() catch { assert(false); return }
+    let mut r2 = Rng.from_os() catch { assert(false); return }
+    let a1 = r1.next_u64()
+    let a2 = r1.next_u64()
+    let b1 = r2.next_u64()
+    assert(a1 != 0 || a2 != 0)
+    assert(a1 != b1 || a2 != r2.next_u64())
+}
+
+struct FixedEntropy {
+    byte: u8,
+}
+
+impl UuidEntropySource for FixedEntropy {
+    pub fn read_bytes(mut self, len: i64) -> Result[Bytes, RandErr] {
+        let mut out = Bytes.try_with_capacity(len) catch { return Err(RandErr.SystemEntropy) }
+        let mut i: i64 = 0
+        while i < len {
+            out.push_byte(self.byte) catch {
+                out.drop()
+                return Err(RandErr.SystemEntropy)
+            }
+            i += 1
+        }
+        return Ok(out)
+    }
+}
+
+@test
+fn uuid_parse_format_and_generation_exact() {
+    assert_eq(Uuid.nil().to_string(), "00000000-0000-0000-0000-000000000000")
+    assert_eq(Uuid.nil().to_simple(), "00000000000000000000000000000000")
+    assert_eq(Uuid.max().to_string(), "ffffffff-ffff-ffff-ffff-ffffffffffff")
+    assert_eq(Uuid.max().to_simple(), "ffffffffffffffffffffffffffffffff")
+
+    let canonical = "550e8400-e29b-41d4-a716-446655440000"
+    let upper = "550E8400-E29B-41D4-A716-446655440000"
+    let simple = "550e8400e29b41d4a716446655440000"
+    let u1 = Uuid.parse(canonical) catch { assert(false); return }
+    let u2 = Uuid.parse(upper) catch { assert(false); return }
+    let u3 = Uuid.parse(simple) catch { assert(false); return }
+    assert(u1.eq(u2))
+    assert(u1.eq(u3))
+    assert_eq(u1.to_string(), canonical)
+    assert_eq(u1.to_simple(), simple)
+    assert_eq(u1.version(), 4)
+    assert_eq(u1.variant(), 2)
+
+    // Invalid inputs
+    assert(match Uuid.parse("short") { Err(UuidErr.InvalidLength) => true, _ => false })
+    assert(match Uuid.parse("550e8400_e29b-41d4-a716-446655440000") { Err(UuidErr.InvalidFormat) => true, _ => false })
+    assert(match Uuid.parse("550e8400-e29b-41d4-a716-44665544000g") { Err(UuidErr.InvalidHex) => true, _ => false })
+    assert(match Uuid.parse("550e8400e29b41d4a71644665544000z") { Err(UuidErr.InvalidHex) => true, _ => false })
+
+    // Generation & hidden test hooks
+    let g4 = Uuid.v4() catch { assert(false); return }
+    assert_eq(g4.version(), 4)
+    assert_eq(g4.variant(), 2)
+    let g7 = Uuid.v7() catch { assert(false); return }
+    assert_eq(g7.version(), 7)
+    assert_eq(g7.variant(), 2)
+
+    let mut ent = FixedEntropy { byte: 0xab }
+    let t4 = v4_with_entropy_for_test[FixedEntropy](mut ent) catch { assert(false); return }
+    assert_eq(t4.to_string(), "abababab-abab-4bab-abab-abababababab")
+    let t7 = v7_at_with_entropy_for_test[FixedEntropy](1700000000000, mut ent) catch { assert(false); return }
+    assert_eq(t7.version(), 7)
+    assert_eq(t7.timestamp_ms() ?? 0, 1700000000000)
+}
+
+@test
+fn ulid_parse_format_and_generation_exact() {
+    let nil_u = Ulid { hi: 0, lo: 0 }
+    assert_eq(nil_u.to_string(), "00000000000000000000000000")
+    let parsed_nil = Ulid.parse("00000000000000000000000000") catch { assert(false); return }
+    assert(parsed_nil.eq(nil_u))
+
+    let max_u = Ulid { hi: 0xffffffffffffffff, lo: 0xffffffffffffffff }
+    assert_eq(max_u.to_string(), "7ZZZZZZZZZZZZZZZZZZZZZZZZZ")
+    let parsed_max = Ulid.parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") catch { assert(false); return }
+    assert(parsed_max.eq(max_u))
+
+    // Crockford aliases: I/i/L/l -> 1, O/o -> 0
+    let aliased = Ulid.parse("0oOiIlL0000000000000000000") catch { assert(false); return }
+    assert_eq(aliased.to_string(), "00011110000000000000000000")
+
+    // Roundtrip with specific timestamp + non-trivial hi/lo straddle bit
+    let sample = Ulid.from_parts(1700000000000, 0x1235, 0x9abcdef012345678)
+    let text = sample.to_string()
+    assert_eq(text.len(), 26)
+    let roundtrip = Ulid.parse(text) catch { assert(false); return }
+    assert(roundtrip.eq(sample))
+    assert_eq(roundtrip.timestamp_ms(), 1700000000000)
+
+    // Invalid inputs: length, forbidden 'U', overflow first char >= '8'
+    assert(match Ulid.parse("00000") { Err(UuidErr.InvalidLength) => true, _ => false })
+    assert(match Ulid.parse("0000000000000000000000000U") { Err(UuidErr.InvalidHex) => true, _ => false })
+    assert(match Ulid.parse("80000000000000000000000000") { Err(UuidErr.InvalidFormat) => true, _ => false })
+
+    let gen = Ulid.generate() catch { assert(false); return }
+    assert_eq(gen.to_string().len(), 26)
+}
