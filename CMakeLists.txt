@@ -4,6 +4,14 @@ project(kova VERSION 0.5.0 LANGUAGES NONE)
 # The project implementation is organized into focused CMake modules.
 include(cmake/KovaProject.cmake)
 
+# Serialize every heavy self-hosted compiler and daemon build through a single
+# Ninja job-pool slot so self-hosted kova (~12.6 GiB), kova-obsd (~7.4 GiB),
+# kova-stage2, and stage1-tests never overlap and OOM 15 GiB Linux CI runners.
+get_property(_kova_job_pools GLOBAL PROPERTY JOB_POOLS)
+list(FILTER _kova_job_pools EXCLUDE REGEX "^keel_stage1_compile=")
+list(APPEND _kova_job_pools "keel_stage1_compile=1")
+set_property(GLOBAL PROPERTY JOB_POOLS "${_kova_job_pools}")
+
 # Keep the training collector and its Kova codec out of normal runtime links.
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     set(kpgo_export_obj "${CMAKE_CURRENT_BINARY_DIR}/kpgo_export${CMAKE_C_OUTPUT_EXTENSION}")
