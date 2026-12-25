@@ -9,9 +9,10 @@ import stage1.kova_hir_model.{TypedHir}
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_CHAR, HIR_TY_ENUM,
     HIR_TY_I16, HIR_TY_I32, HIR_TY_I64, HIR_TY_I8, HIR_TY_ISIZE,
-    HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
-    HIR_TY_STRUCT, HIR_TY_TUPLE, HIR_TY_U16, HIR_TY_U32, HIR_TY_U64,
-    HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID, TypeId, hir_i64,
+    HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF,
+    HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
+    HIR_TY_U16, HIR_TY_U32, HIR_TY_U64, HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID,
+    TypeId, hir_i64,
 }
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -26,9 +27,11 @@ pub struct SmtType {
     pub is_slice: bool,
     pub is_struct: bool,
     pub is_enum: bool,
+    pub is_payload_enum: bool,
     pub is_tuple: bool,
     pub is_option: bool,
     pub is_result: bool,
+    pub is_maybe_uninit: bool,
     pub is_ghost_set: bool,
     pub is_ghost_map: bool,
     pub key_bits: i64,
@@ -52,9 +55,11 @@ pub fn smt_type_unsupported(name: String) -> SmtType {
         is_slice: false,
         is_struct: false,
         is_enum: false,
+        is_payload_enum: false,
         is_tuple: false,
         is_option: false,
         is_result: false,
+        is_maybe_uninit: false,
         is_ghost_set: false,
         is_ghost_map: false,
         key_bits: 0,
@@ -130,19 +135,22 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
     if row.kind == HIR_TY_CHAR { return smt_type_bv(32, false, "char") }
     if row.kind == HIR_TY_ENUM {
         let ename = hir.pool.sym_text(row.name_sym)
+        let mut has_payload = false
         if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(row.def_id))
             let mut vi: i64 = 0
             while vi < hir_i64(td.variant_len) {
                 let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
                 if vd.payload_len > 0 {
-                    return smt_type_unsupported("enum `" + ename + "` with payload variants")
+                    has_payload = true
+                    break
                 }
                 vi += 1
             }
         }
         let mut t = smt_type_bv(64, true, ename)
         t.is_enum = true
+        t.is_payload_enum = has_payload
         return t
     }
     if row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT {
@@ -188,7 +196,7 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
         if is_axioms_pkg && (def_name == "GhostSet" || raw_name == "GhostSet" || starts_with(raw_name, "GhostSet$")) && row.extra_len == 1 {
             let ktid = hir.pool.extra_at(row.extra_start)
             let kty = smt_type_from_hir(hir, ktid)
-            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map {
+            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map && !kty.is_payload_enum && !kty.is_maybe_uninit {
                 let mut t = smt_type_unsupported("GhostSet[" + kty.type_name + "]")
                 t.is_ghost_set = true
                 t.key_bits = kty.bits
@@ -199,15 +207,15 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
                 t.supported = true
                 return t
             }
-            return smt_type_unsupported("GhostSet[unsupported]")
+            return smt_type_unsupported("NOT_CHECKED: GhostSet[" + kty.type_name + "] key type lacks SMT Array backend capability")
         }
         if is_axioms_pkg && (def_name == "GhostMap" || raw_name == "GhostMap" || starts_with(raw_name, "GhostMap$")) && row.extra_len == 2 {
             let ktid = hir.pool.extra_at(row.extra_start)
             let vtid = hir.pool.extra_at(row.extra_start + 1)
             let kty = smt_type_from_hir(hir, ktid)
             let vty = smt_type_from_hir(hir, vtid)
-            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map &&
-               vty.supported && (vty.is_bool || vty.bits > 0) && !vty.is_struct && !vty.is_array && !vty.is_ghost_set && !vty.is_ghost_map {
+            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map && !kty.is_payload_enum && !kty.is_maybe_uninit &&
+               vty.supported && (vty.is_bool || vty.bits > 0) && !vty.is_struct && !vty.is_array && !vty.is_ghost_set && !vty.is_ghost_map && !vty.is_payload_enum && !vty.is_maybe_uninit {
                 let mut t = smt_type_unsupported("GhostMap[" + kty.type_name + "," + vty.type_name + "]")
                 t.is_ghost_map = true
                 t.key_bits = kty.bits
@@ -219,7 +227,7 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
                 t.supported = true
                 return t
             }
-            return smt_type_unsupported("GhostMap[unsupported]")
+            return smt_type_unsupported("NOT_CHECKED: GhostMap[" + kty.type_name + "," + vty.type_name + "] lacks SMT Array backend capability")
         }
         let mut t = smt_type_unsupported(raw_name)
         t.is_struct = true
@@ -241,6 +249,12 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
     if row.kind == HIR_TY_RES {
         let mut t = smt_type_unsupported("Result")
         t.is_result = true
+        t.supported = true
+        return t
+    }
+    if row.kind == HIR_TY_MAYBE_UNINIT {
+        let mut t = smt_type_unsupported("MaybeUninit")
+        t.is_maybe_uninit = true
         t.supported = true
         return t
     }
@@ -555,6 +569,20 @@ pub fn smt_saturating_mul(a: String, b: String, bits: i64, signed: bool) -> Stri
     let same_sign = "(= (bvsge " + a + " " + smt_zero(bits) + ") (bvsge " + b + " " + smt_zero(bits) + "))"
     let clamped = smt_ite(same_sign, smt_signed_max(bits), smt_signed_min(bits))
     return smt_ite(ok, raw, clamped)
+}
+
+pub fn smt_forall_bv64_range(qvar: String, lo: String, hi: String, signed: bool, body: String) -> String {
+    let ge = if signed { "bvsge" } else { "bvuge" }
+    let lt = if signed { "bvslt" } else { "bvult" }
+    let in_range = smt_and("(" + ge + " " + qvar + " " + lo + ")", "(" + lt + " " + qvar + " " + hi + ")")
+    return "(forall ((" + qvar + " (_ BitVec 64))) (=> " + in_range + " " + body + "))"
+}
+
+pub fn smt_exists_bv64_range(qvar: String, lo: String, hi: String, signed: bool, body: String) -> String {
+    let ge = if signed { "bvsge" } else { "bvuge" }
+    let lt = if signed { "bvslt" } else { "bvult" }
+    let in_range = smt_and("(" + ge + " " + qvar + " " + lo + ")", "(" + lt + " " + qvar + " " + hi + ")")
+    return "(exists ((" + qvar + " (_ BitVec 64))) (and " + in_range + " " + body + "))"
 }
 
 // ── SMT-LIB2 Script Builder & Parameter Metadata ──────────────────────────────
