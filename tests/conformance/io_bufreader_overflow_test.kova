@@ -1,5 +1,6 @@
 //! verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/io_bufreader_overflow_test.kova && python3 -B scripts/check_cpp_loc_guard.py
 import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.io.{BufReader, IoErr, MemoryReader, Reader}
 
 extern "C" fn keel_rt_audit_alloc_total() -> i64
@@ -673,4 +674,204 @@ fn test_refill_suspending_and_direct_forward() -> void {
     assert_eq(builtin.lossy_to[i64](n), 17)
     assert_eq(direct_stats[0], 1)
     assert_eq(direct_stats[3], 17)
+}
+
+fn assert_read_all_ok(move res: Result[Bytes, IoErr], expected: String) -> void {
+    let bytes = res catch {
+        assert_msg(false, "expected Ok from read_all, got Err")
+        return
+    }
+    defer bytes.drop()
+    let text = bytes.to_str() catch {
+        assert_msg(false, "invalid UTF-8 in read_all result")
+        return
+    }
+    assert_msg(text == expected, "unexpected read_all output")
+}
+
+fn assert_read_all_buffer_full(move res: Result[Bytes, IoErr]) -> void {
+    match res {
+        Err(IoErr.BufferFull) => {},
+        Ok(_) => assert_msg(false, "expected IoErr.BufferFull from read_all, got Ok"),
+        Err(_) => assert_msg(false, "expected IoErr.BufferFull from read_all, got different IoErr"),
+    }
+}
+
+pub struct ExactThenErrorReader {
+    data: []u8,
+    cursor: i64,
+    errored: bool,
+}
+
+impl Reader for ExactThenErrorReader {
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let available = self.data.len() - self.cursor
+        if available > 0 {
+            let count = if dst.len() < available { dst.len() } else { available }
+            let mut i = 0
+            while i < count {
+                dst[i] = self.data[self.cursor + i]
+                i += 1
+            }
+            self.cursor += count
+            return Ok(builtin.lossy_to[usize](count))
+        }
+        if !self.errored {
+            self.errored = true
+            return Err(IoErr.Canceled)
+        }
+        return Ok(0)
+    }
+}
+
+@test("BufReader read_all handles empty input and length max - 1")
+fn test_read_all_empty_and_below_limit() -> void {
+    // Empty input with positive limit.
+    let empty = ""
+    let mut r_empty = BufReader[MemoryReader].new(MemoryReader.new(empty.as_bytes()), 8)
+    defer r_empty.drop()
+    assert_read_all_ok(r_empty.read_all(ByteSize.b(8)), "")
+    read_byte_eof(mut r_empty)
+
+    // Empty input with zero limit must return Ok("") rather than BufferFull.
+    let mut r_zero = BufReader[MemoryReader].new(MemoryReader.new(empty.as_bytes()), 8)
+    defer r_zero.drop()
+    assert_read_all_ok(r_zero.read_all(ByteSize.b(0)), "")
+    read_byte_eof(mut r_zero)
+
+    // Input length max - 1 succeeds without misreporting overflow.
+    let short_input = "abcd"
+    let mut r_short = BufReader[MemoryReader].new(MemoryReader.new(short_input.as_bytes()), 8)
+    defer r_short.drop()
+    assert_read_all_ok(r_short.read_all(ByteSize.b(5)), "abcd")
+    read_byte_eof(mut r_short)
+}
+
+@test("BufReader read_all succeeds when input length equals max_bytes")
+fn test_read_all_exact_limit_succeeds() -> void {
+    let input = "abcde"
+
+    // Exact fit with empty internal buffer (small cap).
+    let mut r1 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 2)
+    defer r1.drop()
+    assert_read_all_ok(r1.read_all(ByteSize.b(5)), "abcde")
+    read_byte_eof(mut r1)
+
+    // Exact fit with empty internal buffer (large cap).
+    let mut r2 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 16)
+    defer r2.drop()
+    assert_read_all_ok(r2.read_all(ByteSize.b(5)), "abcde")
+    read_byte_eof(mut r2)
+
+    // Exact fit when remaining bytes are already buffered.
+    let prefixed = "xabcde"
+    let mut r3 = BufReader[MemoryReader].new(MemoryReader.new(prefixed.as_bytes()), 16)
+    defer r3.drop()
+    read_byte_expect(mut r3, 120) // 'x'
+    assert_read_all_ok(r3.read_all(ByteSize.b(5)), "abcde")
+    read_byte_eof(mut r3)
+}
+
+@test("BufReader read_all reports BufferFull on max + 1 and preserves first unconsumed byte")
+fn test_read_all_overflow_preserves_first_unconsumed_byte() -> void {
+    // Overflow by exactly 1 byte with initially empty internal buffer.
+    let input = "abcdef"
+    let mut r1 = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 8)
+    defer r1.drop()
+    assert_read_all_buffer_full(r1.read_all(ByteSize.b(5)))
+    read_byte_expect(mut r1, 102) // 'f'
+    read_byte_eof(mut r1)
+
+    // Overflow with multiple trailing bytes and small buffer capacity.
+    let longer = "abcdefgh"
+    let mut r2 = BufReader[MemoryReader].new(MemoryReader.new(longer.as_bytes()), 3)
+    defer r2.drop()
+    assert_read_all_buffer_full(r2.read_all(ByteSize.b(5)))
+    read_byte_expect(mut r2, 102) // 'f'
+    assert_read_all_ok(r2.read_all(ByteSize.b(2)), "gh")
+    read_byte_eof(mut r2)
+
+    // Overflow when extra byte is already buffered in BufReader.
+    let prefixed = "xabcdef"
+    let mut r3 = BufReader[MemoryReader].new(MemoryReader.new(prefixed.as_bytes()), 16)
+    defer r3.drop()
+    read_byte_expect(mut r3, 120) // 'x'
+    assert_read_all_buffer_full(r3.read_all(ByteSize.b(5)))
+    read_byte_expect(mut r3, 102) // 'f'
+    read_byte_eof(mut r3)
+
+    // Zero limit on non-empty input reports BufferFull without consuming first byte.
+    let non_empty = "abc"
+    let mut r4 = BufReader[MemoryReader].new(MemoryReader.new(non_empty.as_bytes()), 8)
+    defer r4.drop()
+    assert_read_all_buffer_full(r4.read_all(ByteSize.b(0)))
+    read_byte_expect(mut r4, 97) // 'a'
+    assert_read_all_ok(r4.read_all(ByteSize.b(2)), "bc")
+    read_byte_eof(mut r4)
+}
+
+@test("BufReader read_all handles multi-chunk exact fit and overflow above 4096")
+fn test_read_all_multi_chunk_exact_and_overflow() -> void {
+    let mut exact_payload = Bytes.with_capacity(5000)
+    defer exact_payload.drop()
+    let mut i = 0
+    while i < 5000 {
+        exact_payload.push_byte(97) catch { assert_msg(false, "push failed") }
+        i += 1
+    }
+
+    let mut r_exact = BufReader[MemoryReader].new(MemoryReader.new(exact_payload.as_slice()), 1024)
+    defer r_exact.drop()
+    let out = r_exact.read_all(ByteSize.b(5000)) catch {
+        assert_msg(false, "expected multi-chunk exact read_all to succeed")
+        return
+    }
+    defer out.drop()
+    assert_eq(out.len(), 5000)
+    assert_eq(out.at(0) ?? 0, 97)
+    assert_eq(out.at(4999) ?? 0, 97)
+    read_byte_eof(mut r_exact)
+
+    // Add 1 extra sentinel byte ('Z' = 90) so length is max + 1.
+    exact_payload.push_byte(90) catch { assert_msg(false, "push sentinel failed") }
+    let mut r_over = BufReader[MemoryReader].new(MemoryReader.new(exact_payload.as_slice()), 1024)
+    defer r_over.drop()
+    assert_read_all_buffer_full(r_over.read_all(ByteSize.b(5000)))
+    read_byte_expect(mut r_over, 90) // 'Z'
+    read_byte_eof(mut r_over)
+}
+
+@test("BufReader read_all propagates probe error and keeps read_exact semantics unchanged")
+fn test_read_all_probe_error_and_read_exact_invariant() -> void {
+    let input = "abcd"
+    let inner = ExactThenErrorReader {
+        data: input.as_bytes(),
+        cursor: 0,
+        errored: false,
+    }
+    let mut reader = BufReader[ExactThenErrorReader].new(inner, 8)
+    defer reader.drop()
+
+    match reader.read_all(ByteSize.b(4)) {
+        Err(IoErr.Canceled) => {},
+        Ok(move bytes) => {
+            bytes.drop()
+            assert_msg(false, "expected IoErr.Canceled from EOF probe, got Ok")
+        },
+        Err(_) => assert_msg(false, "expected IoErr.Canceled from EOF probe, got different IoErr"),
+    }
+
+    // read_exact on input longer than n still succeeds and leaves remaining bytes intact.
+    let extra = "abcdef"
+    let mut r_exact = BufReader[MemoryReader].new(MemoryReader.new(extra.as_bytes()), 8)
+    defer r_exact.drop()
+    let prefix = r_exact.read_exact(4) catch {
+        assert_msg(false, "read_exact failed on longer input")
+        return
+    }
+    defer prefix.drop()
+    assert_msg((prefix.to_str() catch { "" }) == "abcd", "unexpected read_exact output")
+    read_byte_expect(mut r_exact, 101) // 'e'
+    read_byte_expect(mut r_exact, 102) // 'f'
+    read_byte_eof(mut r_exact)
 }

@@ -410,12 +410,31 @@ impl[R: Reader] BufReader[R] {
         return Ok(out)
     }
 
+    /// Reads all remaining bytes up to `max_bytes`, returning `IoErr.BufferFull`
+    /// if additional bytes exist beyond `max_bytes`. On `IoErr.BufferFull`,
+    /// bytes already read up to `max_bytes` are discarded while the first
+    /// unconsumed byte remains buffered for subsequent reads.
     pub fn read_all(mut self, max_bytes: ByteSize) -> Result[Bytes, IoErr] {
         let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(IoErr.InvalidInput) }
         let mut out = io_allocate_buffer(if max < 1024 { max } else { 1024 })
         self.read_up_to(mut out, max) catch error {
             out.drop()
             return Err(error)
+        }
+        if out.len() == max {
+            let has_more = if self.position < self.filled {
+                true
+            } else {
+                let extra = self.refill() catch error {
+                    out.drop()
+                    return Err(error)
+                }
+                extra > 0
+            }
+            if has_more {
+                out.drop()
+                return Err(IoErr.BufferFull)
+            }
         }
         return Ok(out)
     }
