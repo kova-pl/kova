@@ -1,0 +1,98 @@
+//! Regression test for CBPIR_OP_SUSPEND_SLEEP stackless sleep ABI arity.
+//!
+//! Previously, 1-arg `sleep(Duration)` lowered to a 3-arg call
+//! `reactor_sleep_init(ctx, dur_ns, out_ptr)` against the 4-arg C runtime
+//! entry `reactor_sleep_init(ctx, reactor, ns, out)`. Because `out_ptr` was
+//! NULL for void calls, `ns <= 0` fired and dereferenced garbage register `x3`/`r9`/`rcx`
+//! (`*out = 0`), causing macOS ARM64 SIGBUS (`rc=138`) at read-only commpage addresses
+//! like `0x0000000fffffc088` and skipping the sleep completely.
+
+package tests.conformance.coro_suspend_sleep_abi
+
+import std.io.{Reactor}
+import std.sync.{Completion}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline, Duration, Instant, sleep}
+
+@inline(never)
+fn poison_arg_regs(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+    return a0 ^ a1 ^ a2 ^ a3
+}
+
+@test("sleep(Duration) passes 4-arg ABI, ignores stale x3/rcx, and actually sleeps")
+fn test_sleep_duration_abi_and_timing() {
+    // Poison the 4th argument register with the macOS ARM64 read-only commpage
+    // address observed in SIGBUS crash reports (0x0000000fffffc088).
+    let mut acc: u64 = 0
+    let mut i = 0
+    while i < 8 {
+        let started = Instant.now()
+        acc = acc ^ poison_arg_regs(1, 2, 3, 68719460488)
+        sleep(Duration.from_millis(12))
+        let elapsed_ns = started.elapsed().as_ns()
+        assert(elapsed_ns >= 5000000)
+        i += 1
+    }
+    assert(acc == 0)
+}
+
+@test("sleep(Duration), sleep(ns), yield(), and Reactor.sleep coexist with consistent ABI")
+fn test_sleep_and_reactor_coexistence() {
+    // 0-ns sleep and raw i64 sleep.
+    let _ = poison_arg_regs(10, 20, 30, 68719460488)
+    sleep(Duration.zero())
+    let t_raw = Instant.now()
+    sleep(10000000)
+    assert(t_raw.elapsed().as_ns() >= 4000000)
+
+    // Explicit std.io.Reactor.sleep in the same module shares the stackless sleep init decl.
+    let reactor = Reactor.new()
+    defer reactor.destroy()
+    let t_reactor = Instant.now()
+    reactor.sleep(Duration.from_millis(12)) catch { assert(false); return }
+    assert(t_reactor.elapsed().as_ns() >= 5000000)
+
+    // Sibling yield() suspend opcode.
+    yield()
+}
+
+@test("sleep(Duration) inside TaskMgr worker honors TaskScope cancellation without crashing")
+fn test_sleep_inside_task_mgr_and_cancel() {
+    let done = Completion.create()
+    defer done.destroy()
+    let started = Instant.now()
+
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let mut scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    let handle = scope.handle()
+
+    scope.spawn(move || {
+        let _ = poison_arg_regs(4, 5, 6, 68719460488)
+        sleep(Duration.from_secs(5))
+        done.complete()
+    }) catch { assert(false); return }
+
+    manager.spawn(move || {
+        let _ = poison_arg_regs(7, 8, 9, 68719460488)
+        sleep(Duration.from_millis(25))
+        handle.cancel()
+    }) catch { assert(false); return }
+
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    match done.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000000)) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    let elapsed_ms = started.elapsed().as_millis()
+    assert(elapsed_ms >= 10)
+    assert(elapsed_ms < 2000)
+}
+
+fn main() -> i64 {
+    test_sleep_duration_abi_and_timing()
+    test_sleep_and_reactor_coexistence()
+    test_sleep_inside_task_mgr_and_cancel()
+    return 0
+}
