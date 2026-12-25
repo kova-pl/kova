@@ -57,21 +57,47 @@ fn debug_enabled() -> bool {
 }
 
 // Caller-owned per-build-session cache of lexed token-index -> source-line tables.
-// Holds no global state; callers create it once per build and `defer cache.destroy()`.
+// Uses detached owned storage so entries remain valid across per-shard arena resets.
+// Holds no global state; callers create it once per build/worker and `defer cache.destroy()`.
 pub struct DebugLineCache {
-    paths: DomainVec[String],
+    paths: DomainVec[DomainBytes],
     tables: DomainVec[DomainVec[i64]],
+}
+
+fn cache_bytes_eq_str(b: DomainBytes, s: String) -> bool {
+    let n = byte_len(s)
+    if b.len() != n { return false }
+    for i in 0..n {
+        if let Some(c) = b.at(i) {
+            if builtin.to[i64](c) != byte_at(s, i) { return false }
+        } else {
+            return false
+        }
+    }
+    return true
 }
 
 impl DebugLineCache {
     pub fn create() -> DebugLineCache {
-        return DebugLineCache {
-            paths: DomainVec[String].new(),
-            tables: DomainVec[DomainVec[i64]].new(),
+        let paths = match DomainVec[DomainBytes].try_owned_with_capacity(8) {
+            Some(v) => v,
+            None => DomainVec[DomainBytes].new(),
         }
+        let tables = match DomainVec[DomainVec[i64]].try_owned_with_capacity(8) {
+            Some(v) => v,
+            None => DomainVec[DomainVec[i64]].new(),
+        }
+        return DebugLineCache { paths: paths, tables: tables }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.paths.len()
     }
 
     pub fn destroy(self) {
+        for i in 0..self.paths.len() {
+            self.paths.index_get(i).drop()
+        }
         for i in 0..self.tables.len() {
             self.tables.index_get(i).drop()
         }
@@ -81,7 +107,7 @@ impl DebugLineCache {
 
     fn find(self, path: String) -> i64 {
         for i in 0..self.paths.len() {
-            if self.paths.index_get(i) == path { return i }
+            if cache_bytes_eq_str(self.paths.index_get(i), path) { return i }
         }
         return -1
     }
@@ -93,23 +119,31 @@ impl DebugLineCache {
             if tbl.len() == 0 { return None }
             return Some(tbl)
         }
+        let owned_path = DomainBytes.owned_from_str(path) catch { return None }
         let src = unsafe { keel_read_file(path) }
         if src == "" {
-            let empty = DomainVec[i64].new()
+            let Some(empty) = DomainVec[i64].try_owned_with_capacity(0) else {
+                owned_path.drop()
+                return None
+            }
             let mut ps = self.paths
             let mut ts = self.tables
-            ps.push(path)
+            ps.push(owned_path)
             ts.push(empty)
             return None
         }
         let stream = lex_syntax_source(src, path, 0)
         let n = stream.len()
-        let tbl = DomainVec[i64].with_capacity(n)
+        let Some(tbl) = DomainVec[i64].try_owned_with_capacity(n) else {
+            stream.destroy()
+            owned_path.drop()
+            return None
+        }
         for i in 0..n { tbl.push(stream.lines.index_get(i)) }
         stream.destroy()
         let mut ps = self.paths
         let mut ts = self.tables
-        ps.push(path)
+        ps.push(owned_path)
         ts.push(tbl)
         return Some(tbl)
     }
@@ -203,14 +237,25 @@ fn resolve_lines(unit: ObjUnit) {
 
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes(blob_addr, blob_len, opts, false)
+    return arm64_object_bytes_with_cache(blob_addr, blob_len, opts, false, None)
+}
+
+pub fn direct_aarch64_lower_raw_with_cache(blob_addr: i64, blob_len: i64,
+                                           opts: DirectLowerOptions,
+                                           cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes_with_cache(blob_addr, blob_len, opts, false, cache)
 }
 
 pub fn arm64_object_bytes(addr: i64, len: i64, opts: DirectLowerOptions, hot_reload: bool) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes_with_cache(addr, len, opts, hot_reload, None)
+}
+
+pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptions,
+                                     hot_reload: bool, cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
     let unit = ObjUnit.create()?
     defer unit.destroy()
     lower_unit(unit, addr, len, opts, hot_reload, false)?
-    resolve_lines(unit)
+    resolve_debug_lines_with_cache(unit, cache)
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 

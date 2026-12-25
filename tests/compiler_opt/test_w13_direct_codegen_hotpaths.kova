@@ -8,13 +8,19 @@
 package compiler_opt_w13_direct_codegen_hotpaths_tests
 
 import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_value}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf}
 import stage1.direct_aarch64.arm64_lower.{
-    DebugLineCache, direct_aarch64_lower_raw, resolve_debug_lines, resolve_debug_lines_with_cache,
+    DebugLineCache, direct_aarch64_lower_raw, direct_aarch64_lower_raw_with_cache,
+    resolve_debug_lines, resolve_debug_lines_with_cache,
 }
-import stage1.direct_aarch64.arm64_regalloc.{RegAlloc}
-import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_aarch64.arm64_lower_ops.{
+    CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
+}
+import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.direct_common.direct_cbpir.{CbpirCursor, StructPhysicalField}
 import stage1.direct_common.direct_obj.{ObjDebugLine, ObjUnit}
-import stage1.direct_common.direct_types.{DirectAbi, DirectLowerOptions, DirectTarget, i64_to_u32}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, i64_to_u32}
+import std.mem.{ArenaMgr}
 import stage1.direct_x86_64.x64_abi.{
     X64ArgLoc, X64EightbyteClass, X64PassMode, x64_assign_call_plan, x64_classify_type,
 }
@@ -25,7 +31,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW, CBPIR_IF_UNSIGNED, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST,
     CBPIR_OP_EQ, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_ORELSE, CBPIR_OP_PARAM, CBPIR_OP_PHI,
-    CBPIR_OP_RETURN, CBPIR_TY_BOOL, CBPIR_TY_DYN, CBPIR_TY_F64, CBPIR_TY_I64,
+    CBPIR_OP_RETURN, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_DYN, CBPIR_TY_F64, CBPIR_TY_I64,
     CBPIR_TY_OPT, CBPIR_TY_REF, CBPIR_TY_STRUCT, CBPIR_TY_U64, CBPIR_TY_U8,
     CBPIR_TY_VOID, CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
     CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
@@ -301,18 +307,29 @@ fn test_finding2_resolve_debug_lines() -> Result[void, String] {
     let u3 = ObjUnit.create() catch err { return Err(err.message()) }
     defer u3.destroy()
 
+    let probe = ObjUnit.create() catch err { return Err(err.message()) }
+    defer probe.destroy()
+    probe.debug_files.push("compiler/direct_common/direct_types.kova")
+    probe.debug_lines.push(ObjDebugLine { pc: 0, file: 0, line: 0 })
+    resolve_debug_lines(probe)
+    let sample_path = if probe.debug_lines.index_get(0).line >= 1 {
+        "compiler/direct_common/direct_types.kova"
+    } else {
+        "stage1/direct_common/direct_types.kova"
+    }
+
     u1.debug_files.push("unused_empty_a.kova")
     let f_real_1 = u1.debug_files.len()
-    u1.debug_files.push("stage1/direct_common/direct_types.kova")
+    u1.debug_files.push(sample_path)
     u1.debug_files.push("unused_empty_b.kova")
 
     u2.debug_files.push("unused_empty_a.kova")
     let f_real_2 = u2.debug_files.len()
-    u2.debug_files.push("stage1/direct_common/direct_types.kova")
+    u2.debug_files.push(sample_path)
     u2.debug_files.push("unused_empty_b.kova")
 
     let f_real_3 = u3.debug_files.len()
-    u3.debug_files.push("stage1/direct_common/direct_types.kova")
+    u3.debug_files.push(sample_path)
 
     let tok_indices = [0, 3, 7, 15, 25]
     for i in 0..5 {
@@ -326,9 +343,19 @@ fn test_finding2_resolve_debug_lines() -> Result[void, String] {
 
     let cache = DebugLineCache.create()
     defer cache.destroy()
-    resolve_debug_lines_with_cache(u2, Some(cache))
-    // Second unit hits warm session cache without re-reading disk
-    resolve_debug_lines_with_cache(u3, Some(cache))
+    // Exercise cache across per-shard arena creation and destruction (detached owned storage)
+    let a1 = ArenaMgr.unbounded()
+    with (mem: a1) {
+        resolve_debug_lines_with_cache(u2, Some(cache))
+    }
+    a1.destroy()
+    assert_eq(cache.len(), 1)
+    let a2 = ArenaMgr.unbounded()
+    with (mem: a2) {
+        resolve_debug_lines_with_cache(u3, Some(cache))
+    }
+    a2.destroy()
+    assert_eq(cache.len(), 1)
 
     assert_eq(u1.debug_lines.len(), 5)
     assert_eq(u2.debug_lines.len(), 5)
@@ -456,10 +483,12 @@ fn test_finding3_regalloc_spill_and_phi_csr() -> Result[void, String] {
     let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
     defer blob.drop()
     let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
-    let elf = direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+    let dcache = DebugLineCache.create()
+    defer dcache.destroy()
+    let elf = direct_aarch64_lower_raw_with_cache(addr, blob.len(), DirectLowerOptions {
         target: DirectTarget.LinuxAarch64, source_name: "phi.kova", emit_entry: false,
         export_only: false, shard_fns: None,
-    }) catch err { return Err(err.message()) }
+    }, Some(dcache)) catch err { return Err(err.message()) }
     defer elf.drop()
     assert_eq(le_u32(elf, 0), 0x464c457f)
     return Ok(void)
@@ -860,5 +889,137 @@ fn test_finding5_win64_dyn_orelse_and_overflow_flags() -> Result[void, String] {
     assert(coff_text_slice(w_u_noovf).1 < coff_text_slice(w_u_chk).1)
     assert_eq(coff_text_slice(w_u_mis).1, coff_text_slice(w_u_chk).1)
     assert_eq(coff_text_slice(w_u_mat).1, coff_text_slice(w_u_noovf).1)
+    return Ok(void)
+}
+
+@test("ISSUE-1: spill_ssa_temps still spills live_reg_ssa entries after release_op drops has_live_temps to false")
+fn test_issue1_spill_ssa_temps_after_release_op() -> Result[void, String] {
+    let code = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    let ra = RegAlloc.new()
+    let epilogue_lbl = code.new_label()
+    let ssa_ops = DomainVec[Option[EvalVal]].with_capacity(2)
+    ssa_ops.push(None)
+    ssa_ops.push(None)
+    let fn_state = DomainVec[i64].with_capacity(1)
+    fn_state.push(0)
+    let fn_sym_ids = DomainVec[u32].new()
+    defer fn_sym_ids.drop()
+    let vtable_sym_ids = DomainVec[u32].new()
+    defer vtable_sym_ids.drop()
+
+    let mut fctx = FnLowerCtx {
+        fn_id: 0,
+        pod: CbpirPod {
+            fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0, insts_len: 0,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        },
+        ret_type: 0, is_raw_ssa: false, is_macos: false, code: code, ra: ra,
+        epilogue_lbl: epilogue_lbl,
+        cleanups: DomainVec[CleanupEntry].new(), shield_cleanup: false, cleanup_cancelled: None,
+        ret_slot: None, locals: DomainVec[LocalSlot].new(), loops: DomainVec[LoopLabels].new(),
+        param_slots: DomainVec[i32].new(), param_types: DomainVec[u32].new(),
+        ssa_ops: ssa_ops, live_reg_ssa: DomainVec[i64].new(),
+        result_to_inst: DomainVec[u32].new(), cfg_labels: DomainVec[u32].new(),
+        phi_edges: DomainVec[PhiIncoming].new(), phi_pred_offsets: DomainVec[i64].new(),
+        phi_edge_order: DomainVec[i64].new(), fn_state: fn_state,
+        fn_sym_ids: fn_sym_ids, vtable_sym_ids: vtable_sym_ids,
+    }
+    defer fctx.destroy()
+
+    let Some(g0) = fctx.ra.alloc_gp() else { return Err("alloc_gp failed") }
+    let Some(f0) = fctx.ra.alloc_fp() else { return Err("alloc_fp failed") }
+    let gp_op = Operand.Reg(g0, 8, true)
+    let fp_op = Operand.FReg(f0, true)
+    fctx.set_ssa_op(0, EvalVal { op: gp_op, type_id: 1 })
+    fctx.set_ssa_op(1, EvalVal { op: fp_op, type_id: 2 })
+    assert_eq(fctx.live_reg_ssa.len(), 2)
+    assert_eq(fctx.ra.has_live_temps(), true)
+
+    // Control-flow consumer releases the last pool registers right before spill_ssa_temps().
+    fctx.ra.release_op(gp_op)
+    fctx.ra.release_op(fp_op)
+    assert_eq(fctx.ra.has_live_temps(), false)
+
+    fctx.spill_ssa_temps()
+    assert_eq(fctx.live_reg_ssa.len(), 0)
+
+    let Some(ev0) = fctx.ssa_ops.index_get(0) else { return Err("missing ssa_ops[0]") }
+    let ev0_is_slot = match ev0.op {
+        Operand.Slot(_, w, is_signed, is_float) => w == 8 && is_signed && !is_float,
+        _ => false,
+    }
+    assert_eq(ev0_is_slot, true)
+
+    let Some(ev1) = fctx.ssa_ops.index_get(1) else { return Err("missing ssa_ops[1]") }
+    let ev1_is_slot = match ev1.op {
+        Operand.Slot(_, w, _, is_float) => w == 8 && is_float,
+        _ => false,
+    }
+    assert_eq(ev1_is_slot, true)
+    return Ok(void)
+}
+
+@test("ISSUE-4: struct_physical_fields rejects offset addition and trailing alignment i64 overflow")
+fn test_issue4_struct_physical_fields_overflow() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+
+    // 1. Two valid arrays whose summed byte sizes exceed i64::MAX (2 * 4.8e18 > 9.22e18)
+    let c_half = pool.intern_const_scalar(600000000000000000, CBPIR_CONST_INT, t_i64)?
+    let t_big_arr = pool.intern_type("[i64; 600000000000000000]", CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: t_i64, second: c_half, extra_start: 0, extra_len: 0,
+    })?
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+    let s_sum_ovf = pool.intern_sym("SumOvf")?
+    let sum_fs = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_big_arr, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_big_arr, align: 0, flags: 0 })
+    let t_sum_ovf = pool.intern_type("SumOvf", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 0, name_sym: s_sum_ovf,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: sum_fs, extra_len: 2,
+    })?
+
+    // 2. Single valid byte array of size i64::MAX - 3 inside an 8-byte-aligned struct -> trailing align_up overflows
+    let c_near_max = pool.intern_const_scalar(9223372036854775804, CBPIR_CONST_INT, t_i64)?
+    let t_near_max = pool.intern_type("[u8; 9223372036854775804]", CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 1, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: t_u8, second: c_near_max, extra_start: 0, extra_len: 0,
+    })?
+    let s_pad_ovf = pool.intern_sym("PadOvf")?
+    let pad_fs = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_near_max, align: 0, flags: 0 })
+    let t_pad_ovf = pool.intern_type("PadOvf", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 8, name_sym: s_pad_ovf,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: pad_fs, extra_len: 1,
+    })?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_raw(
+        unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }, blob.len(),
+    ) catch err { return Err(err.message()) }
+
+    let out1 = DomainVec[StructPhysicalField].new()
+    defer out1.drop()
+    let sum_is_invalid = match cur.struct_fields(t_sum_ovf, out1) {
+        Err(DirectError.InvalidCbpir(_)) => true,
+        _ => false,
+    }
+    assert_eq(sum_is_invalid, true)
+
+    let out2 = DomainVec[StructPhysicalField].new()
+    defer out2.drop()
+    let pad_is_invalid = match cur.struct_fields(t_pad_ovf, out2) {
+        Err(DirectError.InvalidCbpir(_)) => true,
+        _ => false,
+    }
+    assert_eq(pad_is_invalid, true)
     return Ok(void)
 }
