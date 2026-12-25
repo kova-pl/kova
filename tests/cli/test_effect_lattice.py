@@ -952,6 +952,227 @@ fn bad_escape(job: fn() -> i64) -> fn() -> i64 {
             "E0933",
         )
 
+    def test_no_suspend_callback_contract_fn_closure_field_and_wrapper(self) -> None:
+        # Direct suspending fn item
+        self.assert_fails_with(
+            """fn do_susp() -> i64 { return select { tick_ns(0) => 1 } }
+@no_suspend
+fn run_ns(f: @no_suspend fn() -> i64) -> i64 { return f() }
+fn bad() -> i64 { return run_ns(do_susp) }
+""",
+            "E0971",
+            "do_susp",
+        )
+        # Local suspending closure
+        self.assert_fails_with(
+            """fn do_susp() -> i64 { return select { tick_ns(0) => 1 } }
+@no_suspend
+fn run_ns(f: @no_suspend fn() -> i64) -> i64 { return f() }
+fn bad() -> i64 {
+    let cb = || do_susp()
+    return run_ns(cb)
+}
+""",
+            "E0971",
+        )
+        # Struct field with `@no_suspend fn`
+        self.assert_fails_with(
+            """fn do_susp() -> i64 { return select { tick_ns(0) => 1 } }
+struct H { cb: @no_suspend fn() -> i64 }
+fn bad() -> H { return H { cb: do_susp } }
+""",
+            "E0971",
+        )
+        # Opaque forwarding wrapper `fn()` -> `@no_suspend fn()`
+        self.assert_fails_with(
+            """@no_suspend
+fn run_ns(f: @no_suspend fn() -> i64) -> i64 { return f() }
+fn sneaky(f: fn() -> i64) -> i64 { return run_ns(f) }
+""",
+            "E0971",
+        )
+
+    def test_impl_block_effect_annotations_and_default_trait_effects_of(self) -> None:
+        # `impl`-level `@no_io/@no_panic/@no_alloc/@pure` must be enforced on method bodies
+        self.assert_fails_with(
+            """pub trait SafeTrait {
+    @no_io
+    @no_panic
+    @no_alloc
+    @pure
+    fn run(self) -> i64
+}
+struct S { x: i64 }
+@no_io
+@no_panic
+@no_alloc
+@pure
+impl SafeTrait for S {
+    fn run(self) -> i64 {
+        println("sneak")
+        return self.x
+    }
+}
+""",
+            "E0238",
+        )
+        self.assert_fails_with(
+            """struct S { x: i64 }
+@no_panic
+impl S {
+    fn bad(self) -> i64 {
+        assert(false)
+        return self.x
+    }
+}
+""",
+            "E0239",
+        )
+        # Default trait method with `@effects_of(f)` must enforce impl conformance (E0724)
+        self.assert_fails_with(
+            """pub trait Ops {
+    @effects_of(f)
+    fn run(self, f: fn(i64) -> i64) -> i64 {
+        assert(false)
+        return f(1)
+    }
+}
+struct S { x: i64 }
+impl Ops for S {}
+""",
+            "E0724",
+        )
+        # Positive: calling `@effects_of(f)` trait method via `dyn Trait` under `@no_suspend` with clean callback
+        self.assert_passes(
+            """pub trait Ops {
+    @effects_of(f)
+    fn run(self, f: fn(i64) -> i64) -> i64
+}
+struct S { x: i64 }
+impl Ops for S {
+    fn run(self, f: fn(i64) -> i64) -> i64 { return f(self.x) }
+}
+@no_suspend
+fn caller(ops: dyn Ops) -> i64 { return ops.run(|v| v + 1) }
+fn main() -> i64 {
+    let s = S { x: 41 }
+    let d: dyn Ops = s
+    assert_eq(caller(d), 42)
+    return 0
+}
+""",
+            execute=True,
+        )
+
+    def test_scoped_compound_enum_generic_extern_and_pkg_spoof_rejected(self) -> None:
+        # Compound `Option[scoped fn]` escape
+        self.assert_fails_with(
+            """fn bad(cb: scoped fn(i64) -> i64) -> Option[scoped fn(i64) -> i64] {
+    return Some(cb)
+}
+""",
+            "E0933",
+        )
+        # Single-payload enum ctor escape
+        self.assert_fails_with(
+            """enum Holder { Wrap(fn(i64) -> i64) }
+fn bad(cb: scoped fn(i64) -> i64) -> Holder {
+    return Holder.Wrap(cb)
+}
+""",
+            "E0933",
+        )
+        # Compound capture `(cb, 1)` into escaping closure
+        self.assert_fails_with(
+            """fn sink(f: fn(i64) -> i64) -> i64 { return f(1) }
+fn bad(cb: scoped fn(i64) -> i64) -> i64 {
+    let p = (cb, 1)
+    return sink(|x| (p.0)(x))
+}
+""",
+            "E0933",
+        )
+        # Generic wrapper `fn wrap[T](x: T) -> Box[T]` cannot accept `scoped fn`
+        self.assert_fails_with(
+            """struct Box[T] { v: T }
+fn wrap[T](x: T) -> Box[T] { return Box { v: x } }
+fn bad(cb: scoped fn(i64) -> i64) -> Box[scoped fn(i64) -> i64] {
+    return wrap(cb)
+}
+""",
+            "E0933",
+        )
+        # Spoofed `package std.task` cannot bypass `E0933`
+        self.assert_fails_with(
+            """package std.task
+fn bad(cb: scoped fn(i64) -> i64) -> fn(i64) -> i64 {
+    return cb
+}
+""",
+            "E0933",
+        )
+
+    def test_send_sync_spawn_compound_generic_and_impl_bound_isolation(self) -> None:
+        # Plain `fn()` wrapped in tuple cannot satisfy `send fn()`
+        self.assert_fails_with(
+            """fn run_send(job: send fn() -> i64) -> i64 { return job() }
+fn bad(cb: fn() -> i64) -> i64 {
+    let p = (cb, 1)
+    return run_send(|| (p.0)())
+}
+""",
+            "E0729",
+        )
+        # Plain `fn()` passed directly to `spawn` rejected with E0945
+        self.assert_fails_with(
+            """fn bad(cb: fn() -> void) -> void {
+    let _ = spawn(cb)
+}
+""",
+            "E0945",
+        )
+        # Instantiated generic struct with `@thread_bound` field rejected for `send fn`
+        self.assert_fails_with(
+            """@thread_bound
+struct LocalOnly { v: i64 }
+struct GenericWrap[T] { x: T, lo: LocalOnly }
+fn run_send(job: send fn() -> i64) -> i64 { return job() }
+fn bad() -> i64 {
+    let w = GenericWrap[i64] { x: 1, lo: LocalOnly { v: 7 } }
+    return run_send(|| w.lo.v)
+}
+""",
+            "E0729",
+        )
+        # Sibling `impl[T: Sync] Box[T]` cannot leak `Sync` bound into unconstrained `impl[T] Box[T]`
+        self.assert_fails_with(
+            """struct Box[T] { v: T }
+impl[T: Sync] Box[T] {
+    fn sync_ok(self) -> i64 { return 1 }
+}
+fn run_sync(job: sync fn() -> i64) -> i64 { return job() }
+impl[T] Box[T] {
+    fn bad(self, items: []T) -> i64 {
+        return run_sync(|| items.len())
+    }
+}
+""",
+            "E0729",
+        )
+
+    def test_parser_sync_send_scoped_type_alias_before_fn_decl(self) -> None:
+        self.assert_passes(
+            """struct sync { v: i64 }
+type MySync = sync
+fn main() -> i64 {
+    let s: MySync = sync { v: 42 }
+    assert_eq(s.v, 42)
+    return 0
+}
+""",
+            execute=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

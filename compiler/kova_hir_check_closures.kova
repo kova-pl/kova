@@ -489,13 +489,80 @@ pub fn hir_check_effects_of_escape(hir: TypedHir, expr_id: ExprId, span: AstSpan
     }
 }
 
+pub fn hir_type_contains_scoped_fn(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 12 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        return (r.tag_bits & HIR_FN_KIND_SCOPED) != 0
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
+       r.kind == HIR_TY_REF || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_scoped_fn(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_scoped_fn(hir, r.first, depth + 1) ||
+               hir_type_contains_scoped_fn(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if hir_type_contains_scoped_fn(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        let mut gi: i64 = 0
+        while gi < hir_i64(r.extra_len) {
+            if hir_type_contains_scoped_fn(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+                return true
+            }
+            gi += 1
+        }
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if r.kind == HIR_TY_STRUCT {
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fidx = hir_i64(td.field_start) + fi
+                    if fidx >= hir.fields.len() { break }
+                    if hir_type_contains_scoped_fn(hir, hir.fields.index_get(fidx).type_id, depth + 1) {
+                        return true
+                    }
+                    fi += 1
+                }
+            } else {
+                let mut vi: i64 = 0
+                while vi < hir_i64(td.variant_len) {
+                    let vidx = hir_i64(td.variant_start) + vi
+                    if vidx >= hir.variants.len() { break }
+                    let vd = hir.variants.index_get(vidx)
+                    let mut pi: i64 = 0
+                    while pi < hir_i64(vd.payload_len) {
+                        let pidx = hir_i64(vd.payload_start) + pi
+                        if pidx >= hir.extra_u32.len() { break }
+                        if hir_type_contains_scoped_fn(hir, hir.extra_u32.index_get(pidx), depth + 1) {
+                            return true
+                        }
+                        pi += 1
+                    }
+                    vi += 1
+                }
+            }
+        }
+    }
+    return false
+}
+
 pub fn hir_check_scoped_fn_escape(hir: TypedHir, expr_id: ExprId, span: AstSpan, context_msg: String) -> void {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
-    if str_eq(hir.module.pkg_name, "std.task") { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.type_id == HIR_NONE { return }
-    let r = hir.pool.type_row(e.type_id)
-    if (r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE) && (r.tag_bits & HIR_FN_KIND_SCOPED) != 0 {
+    if hir_type_contains_scoped_fn(hir, e.type_id, 0) {
         hir.diags.error("E0933", span,
             "`scoped fn` callback cannot be " + context_msg + "; `scoped fn` callbacks cannot escape their enclosing call")
     }
@@ -1585,38 +1652,30 @@ fn hir_type_param_has_marker_bound(hir: TypedHir, fn_id: DefId, param_idx: u32, 
     }
     if hir_i64(fn_id) < hir.funcs.len() {
         let f = hir.funcs.index_get(hir_i64(fn_id))
-        if f.owner_type_id != HIR_NONE {
-            let mut ii: i64 = 0
-            while ii < hir.impls.len() {
-                let im = hir.impls.index_get(ii)
-                if im.target_type_id == f.owner_type_id {
-                    let mut ibi: i64 = 0
-                    while ibi < hir.impl_type_param_bounds.len() {
-                        let ib = hir.impl_type_param_bounds.index_get(ibi)
-                        if ib.owner_fn_id == im.def_id && ib.param_idx == param_idx {
-                            let tname = hir.pool.sym_text(ib.trait_sym)
-                            if str_eq(tname, marker_name) || str_eq(hir_last_dot_segment(tname), marker_name) {
-                                return true
-                            }
-                        }
-                        ibi += 1
+        if f.impl_id != HIR_NONE {
+            let mut ibi: i64 = 0
+            while ibi < hir.impl_type_param_bounds.len() {
+                let ib = hir.impl_type_param_bounds.index_get(ibi)
+                if ib.owner_fn_id == f.impl_id && ib.param_idx == param_idx {
+                    let tname = hir.pool.sym_text(ib.trait_sym)
+                    if str_eq(tname, marker_name) || str_eq(hir_last_dot_segment(tname), marker_name) {
+                        return true
                     }
                 }
-                ii += 1
+                ibi += 1
             }
         }
     }
     return false
 }
 
-fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, need_sync: bool, depth: i64) -> bool {
+pub fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, need_sync: bool, depth: i64) -> bool {
     if depth > 12 || tid == HIR_NONE { return false }
-    if need_sync {
-        if hir.pool.is_sync(tid) { return true }
-    } else {
-        if hir.pool.is_send(tid) { return true }
-    }
     let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if need_sync { return (r.tag_bits & (HIR_FN_KIND_SYNC | HIR_FN_KIND_EXTERN_C)) != 0 }
+        return (r.tag_bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) != 0
+    }
     if (r.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 || (r.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0 {
         return false
     }
@@ -1652,13 +1711,11 @@ fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, nee
         }
         return true
     }
-    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
-        if need_sync { return (r.tag_bits & HIR_FN_KIND_SYNC) != 0 }
-        return (r.tag_bits & HIR_FN_KIND_SEND) != 0
-    }
     if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(r.def_id))
         if (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 { return false }
+        let needed_bit = if need_sync { HIR_TSEMA_SYNC } else { HIR_TSEMA_SEND }
+        if (td.sema_flags & needed_bit) == 0 { return false }
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
             let ga = hir.pool.extra_at(r.extra_start + hir_u32(gi))
@@ -1669,7 +1726,10 @@ fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, nee
         }
         return true
     }
-    return false
+    if need_sync {
+        return hir.pool.is_sync(tid)
+    }
+    return hir.pool.is_send(tid)
 }
 
 pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
@@ -1858,12 +1918,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         if c.by_move && c.is_unique { has_owned_unique = true }
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
-        let crow = hir.pool.type_row(c.type_id)
-        if crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE {
-            if (crow.tag_bits & HIR_FN_KIND_SEND) == 0 { cb_send = false }
-            if (crow.tag_bits & HIR_FN_KIND_SYNC) == 0 { cb_sync = false }
-            if (crow.tag_bits & HIR_FN_KIND_SCOPED) != 0 { captures_scoped = true }
-        }
+        if hir_type_contains_scoped_fn(hir, c.type_id, 0) { captures_scoped = true }
         ci += 1
     }
     let exp_is_once = (exp_fn_kind & HIR_FN_KIND_ONCE_FN) != 0
