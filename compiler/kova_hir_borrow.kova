@@ -4021,14 +4021,40 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_BINARY {
-        if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+        let op = hir_i64(e.data0)
+        if op == TOK_PLUS && e.type_id == HIR_TID_STRING {
             bs = bs_note_arena_alloc(bs)
         }
         bs = borrow_check_expr(hir, bs, e.data1, false)
+        if op == TOK_ANDAND || op == TOK_OROR {
+            let lhs_blk = bs.cur_cfg_block
+            let before = clone_own_states(bs.own_states)
+            let prev_div = bs.diverged
+            bs.diverged = false
+            bs = borrow_check_expr(hir, bs, e.data2, false)
+            if bs.diverged {
+                restore_own_states(bs.own_states, before)
+                bs.cur_cfg_block = lhs_blk
+            } else {
+                join_own_states(bs.own_states, before)
+                let join_blk = bs.new_cfg_block(HirLifetimeEvent {})
+                if lhs_blk >= 0 { bs.add_cfg_edge(lhs_blk, join_blk) }
+                if bs.cur_cfg_block >= 0 { bs.add_cfg_edge(bs.cur_cfg_block, join_blk) }
+                bs.cur_cfg_block = join_blk
+            }
+            before.destroy()
+            bs.diverged = prev_div
+            return bs
+        }
         return borrow_check_expr(hir, bs, e.data2, false)
     }
 
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let mut catch_owns_src = consume_value
+        if e.kind == HIR_EXPR_CATCH {
+            let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, e.data0)
+            catch_owns_src = consume_value || !is_place || (!is_borrowed_root && has_exp_move)
+        }
         bs = borrow_check_expr(hir, bs, e.data0, consume_value)
         if e.data1 != HIR_NONE {
             let ok_blk = bs.cur_cfg_block
@@ -4038,6 +4064,9 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.diverged = false
             if e.kind == HIR_EXPR_CATCH && e.data2 != HIR_NONE {
                 bs.set_own(e.data2, OWN_ALIVE)
+                if hir_i64(e.data2) < hir.locals.len() && hir.locals.index_get(hir_i64(e.data2)).is_unique {
+                    bs.set_borrowed_pat(e.data2, !catch_owns_src)
+                }
             }
             bs = borrow_check_expr(hir, bs, e.data1, consume_value)
             if bs.diverged {
@@ -4056,7 +4085,19 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         return bs
     }
 
-    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+    if e.kind == HIR_EXPR_TRY {
+        let mut err_is_unique = false
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let src_ty = hir.exprs.index_get(hir_i64(e.data0)).type_id
+            let src_row = hir.pool.type_row(src_ty)
+            if src_row.kind == HIR_TY_RES && hir.pool.is_unique(src_row.second) {
+                err_is_unique = true
+            }
+        }
+        return borrow_check_expr(hir, bs, e.data0, consume_value || err_is_unique)
+    }
+
+    if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
         if e.kind == HIR_EXPR_NEW { bs = bs_note_arena_alloc(bs) }
         return borrow_check_expr(hir, bs, e.data0, consume_value)
     }
@@ -4196,6 +4237,21 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
+        if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
+            let lifted_fn = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+            let mut cpi: i64 = 0
+            while cpi < hir_i64(lifted_fn.param_len) && hir_i64(lifted_fn.param_start) + cpi < hir.params.len() {
+                let pm = hir.params.index_get(hir_i64(lifted_fn.param_start) + cpi)
+                if !pm.is_move && pm.local_id != HIR_NONE {
+                    let pslot = inner.slot(pm.local_id)
+                    if pslot >= 0 {
+                        let mut bp_mut = inner.borrowed_param_kind
+                        bp_mut.index_set(pslot, BORROW_PARAM_ARG)
+                    }
+                }
+                cpi += 1
+            }
+        }
         let mut cci: i64 = 0
         while cci < bs.local_closure_lids.len() {
             inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
@@ -5173,8 +5229,25 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             bs.cur_cfg_block = header_blk
 
+            let is_while_let = is_while && (st.flags & AST_FLAG_LET_FORM) != 0 && st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len()
+            let mut let_owns_scrutinee = true
+            let mut move_on_success = false
             // For `while` loops, evaluate condition inside the loop header so it repeats every iteration.
-            if is_while {
+            if is_while_let {
+                let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, st.data0)
+                let scrut_unique = st.data0 != HIR_NONE && hir_i64(st.data0) < hir.exprs.len() &&
+                    hir.pool.is_unique(hir.exprs.index_get(hir_i64(st.data0)).type_id)
+                let pat_has_move = pat_has_explicit_move_unique_bind(hir, st.data2)
+                if is_borrowed_root && has_exp_move && scrut_unique {
+                    hir.diags.error("E0713", st.span, "cannot move out of borrowed `while let` scrutinee")
+                }
+                if is_borrowed_root && pat_has_move {
+                    hir.diags.error("E0713", st.span, "cannot move payload out of borrowed `while let` scrutinee")
+                }
+                let_owns_scrutinee = !is_place || (!is_borrowed_root && (has_exp_move || pat_has_move))
+                move_on_success = is_place && let_owns_scrutinee && !has_exp_move
+                bs = borrow_check_expr(hir, bs, st.data0, is_place && has_exp_move && !is_borrowed_root)
+            } else if is_while {
                 bs = borrow_check_expr(hir, bs, st.data0, false)
             }
             let cond_end = bs.cur_cfg_block
@@ -5217,6 +5290,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     }
                 }
             } else if is_while && st.data2 != HIR_NONE && hir_i64(st.data2) < hir.pats.len() {
+                if is_while_let {
+                    if move_on_success {
+                        bs = borrow_check_expr_mode(hir, bs, st.data0, true, HIR_EFLAG_ARM_MOVE)
+                    }
+                    mark_match_pat_bindings(hir, bs, st.data2, !let_owns_scrutinee)
+                }
                 bs = bs_bind_pat_locals_from_expr(hir, bs, st.data2, st.data0)
                 bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)
             }
