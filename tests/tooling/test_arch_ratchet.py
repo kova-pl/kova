@@ -86,6 +86,74 @@ class ArchRatchetTests(unittest.TestCase):
             self.assertIn("tracked retired core path remains: core/legacy.kova", output)
             self.assertIn("retired `import core.` remains", output)
 
+    def test_compiler_ratchet_counts_and_ceilings(self):
+        subject = load_subject()
+        env_call = f'{subject.KOVA_ENV_GET_PREFIX}TEST")'
+        with tempfile.TemporaryDirectory() as directory:
+            comp = Path(directory) / "compiler"
+            comp.mkdir()
+            (comp / "sample.kova").write_text(
+                "package kova_stage1\n"
+                "import stage1.storage.vec.{DomainVec}\n"
+                "fn f() {\n"
+                "    defer x.destroy()\n"
+                f"    let _a = unsafe {{ {env_call} }}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            counts = subject.compiler_ratchet_counts(comp)
+            self.assertEqual(counts["stage1_storage_imports"], 1)
+            self.assertEqual(counts["defer_destroy"], 1)
+            self.assertEqual(counts["host_setenv"], 0)
+            self.assertEqual(counts["kova_env_get"], 1)
+            self.assertEqual(subject.check_compiler_ratchets(comp), [])
+
+    def test_compiler_ratchet_rejects_host_setenv(self):
+        subject = load_subject()
+        with tempfile.TemporaryDirectory() as directory:
+            comp = Path(directory) / "compiler"
+            comp.mkdir()
+            (comp / "bad.kova").write_text(
+                f'extern "C" fn {subject.HOST_SETENV_SYMBOL}(name: String, value: String) -> i32\n',
+                encoding="utf-8",
+            )
+            violations = subject.check_compiler_ratchets(comp)
+            self.assertEqual(len(violations), 1)
+            self.assertIn(subject.HOST_SETENV_SYMBOL, violations[0])
+
+    def test_compiler_ratchet_rejects_exceeded_ceilings(self):
+        subject = load_subject()
+        env_a = f'{subject.KOVA_ENV_GET_PREFIX}A")'
+        env_b = f'{subject.KOVA_ENV_GET_PREFIX}B")'
+        with tempfile.TemporaryDirectory() as directory:
+            comp = Path(directory) / "compiler"
+            comp.mkdir()
+            (comp / "a.kova").write_text(
+                "import stage1.storage.vec.{DomainVec}\n"
+                "fn f() {\n"
+                "    defer a.destroy()\n"
+                "    defer b.destroy()\n"
+                f"    let _x = unsafe {{ {env_a} }}\n"
+                f"    let _y = unsafe {{ {env_b} }}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (comp / "b.kova").write_text(
+                "import stage1.storage.map.{DomainMap}\n",
+                encoding="utf-8",
+            )
+            with (
+                patch.object(subject, "MAX_COMPILER_STAGE1_STORAGE_IMPORTS", 1),
+                patch.object(subject, "MAX_COMPILER_DEFER_DESTROY", 1),
+                patch.object(subject, "MAX_COMPILER_KOVA_ENV_GET", 1),
+            ):
+                violations = subject.check_compiler_ratchets(comp)
+            self.assertEqual(len(violations), 3)
+            joined = "\n".join(violations)
+            self.assertIn("stage1.storage", joined)
+            self.assertIn("defer .destroy()", joined)
+            self.assertIn(subject.KOVA_ENV_GET_PREFIX, joined)
+
 
 if __name__ == "__main__":
     unittest.main()

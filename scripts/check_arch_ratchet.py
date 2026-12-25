@@ -17,6 +17,19 @@ RETIRED_CORE_IMPORT = re.compile(r"^\s*(?:pub\s+)?(?:lazy\s+)?import\s+core(?:\.
 KEEL_ENV = "keel_env_get(\"KEEL_"
 ZERO_UNSAFE_PACKAGES = ("x/yaml", "x/toml")
 BASELINE_ABSENT_FILES = ("core/math.kova",)
+
+# Hard non-increasing compiler architecture ceilings (Wave A ratchets).
+# Lower these constants whenever migrations reduce legacy patterns further.
+MAX_COMPILER_STAGE1_STORAGE_IMPORTS = 242
+MAX_COMPILER_DEFER_DESTROY = 769
+MAX_COMPILER_HOST_SETENV = 0
+MAX_COMPILER_KOVA_ENV_GET = 15
+
+HOST_SETENV_SYMBOL = "keel_rt_host_setenv"
+KOVA_ENV_GET_PREFIX = 'keel_env_get("KOVA_'
+STAGE1_STORAGE_IMPORT_RE = re.compile(r"^\s*import\s+stage1\.storage\b", re.MULTILINE)
+DEFER_DESTROY_RE = re.compile(r"\bdefer\b[^\n]*\.destroy\s*\(")
+KOVA_ENV_GET_RE = re.compile(r'keel_env_get\s*\(\s*"KOVA_')
 RAW_LAYOUT_CONSTANT = re.compile(
     r"^\s*(?:pub\s+)?const\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:_OFFSET|_BYTES))"
     r"\s*:\s*[^=]+?=\s*(?:0x[0-9A-Fa-f]+|[0-9]+)\s*$"
@@ -184,11 +197,54 @@ def native_static_assert_expressions() -> list[str]:
     return expressions
 
 
+def compiler_ratchet_counts(compiler_root: Path | None = None) -> dict[str, int]:
+    target = (ROOT / "compiler") if compiler_root is None else compiler_root
+    counts = {
+        "stage1_storage_imports": 0,
+        "defer_destroy": 0,
+        "host_setenv": 0,
+        "kova_env_get": 0,
+    }
+    if not target.is_dir():
+        return counts
+    for path in sorted(target.rglob("*.kova")):
+        text = path.read_text(encoding="utf-8")
+        if STAGE1_STORAGE_IMPORT_RE.search(text):
+            counts["stage1_storage_imports"] += 1
+        counts["defer_destroy"] += len(DEFER_DESTROY_RE.findall(text))
+        counts["host_setenv"] += text.count(HOST_SETENV_SYMBOL)
+        counts["kova_env_get"] += len(KOVA_ENV_GET_RE.findall(text))
+    return counts
+
+
+def check_compiler_ratchets(compiler_root: Path | None = None) -> list[str]:
+    counts = compiler_ratchet_counts(compiler_root)
+    checks = (
+        ("stage1_storage_imports", MAX_COMPILER_STAGE1_STORAGE_IMPORTS,
+         "compiler/ files importing stage1.storage"),
+        ("defer_destroy", MAX_COMPILER_DEFER_DESTROY,
+         "compiler/ defer .destroy() occurrences"),
+        ("host_setenv", MAX_COMPILER_HOST_SETENV,
+         "compiler/ keel_rt_host_setenv occurrences"),
+        ("kova_env_get", MAX_COMPILER_KOVA_ENV_GET,
+         'compiler/ keel_env_get("KOVA_ occurrences'),
+    )
+    violations: list[str] = []
+    for key, ceiling, label in checks:
+        observed = counts[key]
+        if observed > ceiling:
+            violations.append(
+                f"{label} exceeded ratchet ceiling: {observed} > {ceiling}"
+            )
+    return violations
+
+
 def main() -> int:
     violations: list[str] = []
     for directory in FORBIDDEN_TOP_LEVEL_DIRS:
         if (ROOT / directory).exists():
             violations.append(f"retired top-level directory remains: {directory}/")
+    violations.extend(check_compiler_ratchets())
     for name in BASELINE_ABSENT_FILES:
         if (ROOT / name).exists():
             violations.append(f"post-#693 file remains: {name}")

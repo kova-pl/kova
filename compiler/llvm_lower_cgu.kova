@@ -2,6 +2,7 @@
 package kova_stage1
 
 import runtime_abi
+import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import build_dag
 import build_cas
 import pir_abi_image
@@ -217,14 +218,14 @@ pub fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: DomainVec[Do
         target: LilTarget { kind: target.kind, triple: triple, data_layout: layout } })
 }
 
-fn lil_trace_input(input_id: String, source: String) {
-    if unsafe { keel_env_get("KOVA_LLVM_IR_TRACE") } == "1" {
+fn lil_trace_input(input_id: String, source: String, llvm_ir_trace: bool) {
+    if llvm_ir_trace {
         unsafe { keel_eprintln("kova llvm input: " + source + " cgu=" + input_id) }
     }
 }
 
-fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
-    lil_trace_input(cgu.input_id, "assembly")
+fn lil_cgu_parse(cgu: LilCgu, ll: String, llvm_ir_trace: bool) -> Result[void, String] {
+    lil_trace_input(cgu.input_id, "assembly", llvm_ir_trace)
     let ir = DomainBytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
     defer ir.drop()
     let status = unsafe { kova_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
@@ -252,7 +253,7 @@ pub fn lil_cgu_optimize(cgu: LilCgu, opt: i64, sanitizer: u32) -> Result[void, S
 }
 
 fn lil_cgu_load(cgu: LilCgu, ll: String, options: LilBackendOptions) -> Result[void, String] {
-    lil_cgu_parse(cgu, ll)?
+    lil_cgu_parse(cgu, ll, compile_session_config_resolve(options.session).llvm_ir_trace)?
     if options.sanitizer != 0 || options.opt_level > 0 || contains(ll, " presplitcoroutine") {
         lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)?
     }
@@ -350,13 +351,15 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
         )
     }
     lil_bridge_check(status, cgu.error, "lower CBPIR to LLVM IR")?
-    lil_trace_input(cgu.input_id, "pir-module")
+    let sess = compile_session_config_resolve(options.session)
+    lil_trace_input(cgu.input_id, "pir-module", sess.llvm_ir_trace)
     let has_coro = lil_blob_has_coro(blob_addr, blob_len) || legacy_spawn
     return Ok(options.opt_level > 0 || options.sanitizer != 0 || has_coro)
 }
 
 pub fn lil_bench_profile(options: LilBackendOptions) -> bool {
-    return options.release_symbols && unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } == "1"
+    let sess = compile_session_config_resolve(options.session)
+    return options.release_symbols && sess.bench_profile_build == "1"
 }
 
 pub fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
@@ -386,7 +389,8 @@ fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_le
                   triple: String, lowering: LilLowerOptions, options: LilBackendOptions,
                   shared: bool, legacy_spawn: bool,
                   shard_fns: Option[DomainVec[u32]], object: String) -> Result[bool, String] {
-    let mode = direct_resolve_mode(options.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
+    let sess = compile_session_config_resolve(options.session)
+    let mode = direct_resolve_mode(options.direct_backend, sess.debug_backend)
     if mode == DirectMode.Off { return Ok(false) }
     if options.opt_level != 0 || options.sanitizer != 0 ||
         shared || !direct_supported_target(triple) {
@@ -401,8 +405,8 @@ fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_le
     }
     let tag = dt.backend_tag()
     let err_prefix = dt.error_prefix()
-    let cgu_trace = unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
-    let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1"
+    let cgu_trace = sess.cgu_timings
+    let direct_trace = sess.direct_trace
     let t0 = lil_now()
     let obj = direct_emit_cgu_bytes(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
         shard_fns) catch err {
@@ -437,7 +441,8 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
         lowering, options, shared, legacy_spawn, shard_fns, object)? {
         return Ok(void)
     }
-    let cgu_trace = unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
+    let sess = compile_session_config_resolve(options.session)
+    let cgu_trace = sess.cgu_timings
     let t0 = if cgu_trace { lil_now() } else { 0 }
     let lower_start = lil_now()
     let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob_len, lowering, options,
@@ -458,8 +463,8 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
     return emitted
 }
 
-pub fn lil_configured_cgus() -> Result[i64, String] {
-    let configured = unsafe { keel_env_get("KOVA_CGU_COUNT") }
+pub fn lil_configured_cgus_for(sess: CompileSessionConfig) -> Result[i64, String] {
+    let configured = sess.cgu_count
     if configured == "" || configured == "auto" { return Ok(0) }
     let error = "KOVA_CGU_COUNT must be an integer from 1 to 64 or auto"
     let requested = parse_i64(configured) ?? { return Err(error) }
@@ -467,8 +472,13 @@ pub fn lil_configured_cgus() -> Result[i64, String] {
     return Ok(if requested == 1 { -1 } else { requested })
 }
 
+pub fn lil_configured_cgus() -> Result[i64, String] {
+    return lil_configured_cgus_for(compile_session_config_from_env())
+}
+
 pub fn lil_cgu_mode(options: LilBackendOptions, target_kind: u32, configured: i64) -> Result[String, String] {
-    let mode = unsafe { keel_env_get("KOVA_CGU_MODE") }
+    let sess = compile_session_config_resolve(options.session)
+    let mode = sess.cgu_mode
     let native_debug = options.opt_level == 0 && target_kind == 1
     if mode == "per-module" { return Ok(if native_debug { mode } else { "" }) }
     if mode == "consistent-hash" { return Ok(mode) }
@@ -546,9 +556,9 @@ fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: L
         })
 }
 
-fn lil_shard_jobs() -> i64 {
-    let mut configured = unsafe { keel_env_get("KOVA_CGU_JOBS") }
-    if configured == "" { configured = unsafe { keel_env_get("KOVA_CGU_WORKERS") } }
+fn lil_shard_jobs(sess: CompileSessionConfig) -> i64 {
+    let mut configured = sess.cgu_jobs
+    if configured == "" { configured = sess.cgu_workers }
     let requested = if configured == "" || configured == "auto" {
         let cpus = unsafe { keel_rt_host_cpu_count() }
         if cpus > 0 { cpus } else { 2 }
@@ -891,7 +901,8 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
             for work in all_work { if work.lock != 0 { access.unlock(work.lock) } }
         }
     }
-    let cgu_trace = unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
+    let sess = compile_session_config_resolve(options.session)
+    let cgu_trace = sess.cgu_timings
     let t0 = if cgu_trace { lil_now() } else { 0 }
     let prechecked_paths = DomainVec[String].new()
     defer prechecked_paths.drop()
@@ -978,7 +989,8 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
     }
     backend.timings.index_set(4, shards.len())
     let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
-    let jobs = lil_shard_jobs()
+    let sess = compile_session_config_resolve(options.session)
+    let jobs = lil_shard_jobs(sess)
     let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, vtable_count, shards, jobs,
         options, kind, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
         return lil_backend_status(3, "CBPIR CGU codegen error: " + message)

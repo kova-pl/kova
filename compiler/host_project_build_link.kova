@@ -6,6 +6,7 @@ import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_
 import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
 import stage1.storage.text.{domain_split}
 import runtime_abi
+import session_config.{compile_session_config_from_env}
 import frontend_sources
 import host_platform
 import llvm_ir_lower.{LilBackendOptions, host_native_musl_libdir, host_prelink_elf}
@@ -225,7 +226,8 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
     cache: String, scratch: String, link: HpbLink) -> Result[void, String] {
     let cxx = build_text_ends(source, ".cpp") || build_text_ends(source, ".cc") || build_text_ends(source, ".mm")
     let objc = build_text_ends(source, ".m") || build_text_ends(source, ".mm")
-    let configured = hpb_env(if cxx { "CXX" } else { "CC" })
+    let override_tool = if cxx { link.cxx_override } else { link.cc_override }
+    let configured = if override_tool != "" { override_tool } else { hpb_env(if cxx { "CXX" } else { "CC" }) }
     let tool = if configured != "" { configured } else if cxx { "clang++" } else { "clang" }
     if objc && hpb_os() == "macos" { hpb_library(link, "objc")? }
     if cxx { hpb_cxx_libraries(tool, root, link)? }
@@ -484,7 +486,7 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     defer { if !success { hpb_destroy(project) } }
     // Allocate before entering the per-input arena. Link arguments can outlive
     // dependency discovery, and project teardown must still own the path.
-    if unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" {
+    if compile_session_config_from_env().no_cache || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" {
         project.native_temp = hpb_slashes(unsafe { keel_make_temp_dir("keel-native-") })
         if project.native_temp == "" { return Err("cannot create temporary native build directory") }
     }
@@ -928,7 +930,7 @@ fn hpb_std_sdk_target(target: String, libc: String) -> String {
 }
 
 fn host_std_sdk_directory(target: String, libc: String) -> String {
-    if unsafe { keel_env_get("KOVA_STD_SDK_PRECOMPILE") } == "1" { return "" }
+    if compile_session_config_from_env().std_sdk_precompile { return "" }
     let triple = hpb_std_sdk_target(target, libc)
     if !manifest_path_valid(triple, false, false) || !build_text_contains(triple, "-") ||
         build_text_contains(triple, "/") || build_text_contains(triple, "\\") { return "" }
@@ -1320,7 +1322,7 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
     std_archives: DomainVec[String]) -> Result[void, String] {
     project.link_args.clear()
     let mut link = hpb_new_link()
-    link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
+    link.prelink = prelink && hpb_os() == "linux" && compile_session_config_from_env().compiler_dev == "fast"
     link.musl_libdir = host_native_musl_libdir(shared, project.libc_mode)
     defer hpb_link_destroy(link)
     hpb_prepare(project, entry, target, testing, hpb_cache(project, cache)?, link)?

@@ -9,6 +9,7 @@ import host_debug_decode
 import host_directory
 import host_platform
 import runtime_abi
+import session_config.{CompileSessionConfig, compile_session_config_from_env}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.text.{contains, ends_with, starts_with, to_lower}
@@ -27,7 +28,7 @@ const HOST_CACHE_PRUNE_LOCK: String = "lru.prune.lock"
 
 /// Return true if the current process RSS exceeds KOVA_DAEMON_MAX_RSS_MB (default 1536 MiB; 0 disables).
 pub fn host_daemon_rss_exceeded() -> bool {
-    let raw = unsafe { keel_env_get("KOVA_DAEMON_MAX_RSS_MB") }
+    let raw = compile_session_config_from_env().daemon_max_rss_mb
     let limit_mb: u64 = if raw == "" {
         HOST_DAEMON_DEFAULT_MAX_RSS_MB
     } else if let Some(parsed) = hps_unsigned(raw) {
@@ -60,20 +61,24 @@ fn host_hardening_parse_size_bytes(text: String) -> i64 {
     return builtin.lossy_to[i64](number * factor)
 }
 
-pub fn host_cache_prune_quota_bytes() -> i64 {
-    let max_bytes = unsafe { keel_env_get("KOVA_CACHE_MAX_BYTES") }
+pub fn host_cache_prune_quota_bytes_for(sess: CompileSessionConfig) -> i64 {
+    let max_bytes = sess.cache_max_bytes
     if max_bytes != "" {
         if max_bytes == "0" { return 0 }
         let parsed = host_hardening_parse_size_bytes(max_bytes)
         if parsed >= 0 { return parsed }
     }
-    let max_mb = unsafe { keel_env_get("KOVA_CACHE_MAX_MB") }
+    let max_mb = sess.cache_max_mb
     if max_mb == "" { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
     if max_mb == "0" { return 0 }
     let parsed_mb = hps_unsigned(max_mb) ?? { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
     if parsed_mb == 0 { return 0 }
     if parsed_mb > 8796093022207 { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
     return builtin.lossy_to[i64](parsed_mb) * 1048576
+}
+
+pub fn host_cache_prune_quota_bytes() -> i64 {
+    return host_cache_prune_quota_bytes_for(compile_session_config_from_env())
 }
 
 struct HostHardeningCacheItem {
@@ -123,14 +128,15 @@ fn host_hardening_collect_area(fs: i64, root: String, folder: String, mut items:
 /// cache artifacts safely without touching active sockets, locks, or daemon state.
 pub fn host_cache_prune_lru(cache_root: String) {
     if cache_root == "" { return }
-    let quota = host_cache_prune_quota_bytes()
+    let sess = compile_session_config_from_env()
+    let quota = host_cache_prune_quota_bytes_for(sess)
     if quota <= 0 { return }
-    let prune_now = unsafe { keel_env_get("KOVA_CACHE_PRUNE_NOW") } == "1"
+    let prune_now = sess.cache_prune_now
     let marker_abs = host_path_join(cache_root, HOST_CACHE_PRUNE_STAMP)
     if !prune_now {
-        let gc_interval = unsafe { keel_env_get("KOVA_CACHE_GC_INTERVAL_SECONDS") }
-        let explicit_quota = unsafe { keel_env_get("KOVA_CACHE_MAX_BYTES") } != "" ||
-                             unsafe { keel_env_get("KOVA_CACHE_MAX_MB") } != ""
+        let gc_interval = sess.cache_gc_interval_seconds
+        let explicit_quota = sess.cache_max_bytes != "" ||
+                             sess.cache_max_mb != ""
         if gc_interval == "disabled" && !explicit_quota { return }
         let stamp = host_file_stamp(marker_abs)
         if stamp != 0 && host_hardening_now_seconds() - host_hardening_stamp_seconds(stamp) < HOST_CACHE_PRUNE_INTERVAL_SECS {

@@ -2,6 +2,7 @@
 package kova_stage1
 
 import runtime_abi
+import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import kova_obs_sidecar
 import llvm_obs_index.{kova_obs_record_symbols, kova_obs_index_path}
 import build_cas
@@ -199,18 +200,22 @@ fn lil_native_archive(executable: String, override: String, built: String, insta
     return Err("native runtime archive `" + installed + "` not found\nSearched paths\n  " + lil_join(paths, "\n  "))
 }
 
-pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[LilNativeRuntimeLibs, String] {
+pub fn lil_find_native_runtime_libs_for(roots: LilRoots, compact: bool, sess: CompileSessionConfig) -> Result[LilNativeRuntimeLibs, String] {
     let exe = lil_executable_dir(roots)
-    let configured = lil_normal_path(unsafe { keel_env_get("KOVA_RT_LIB") })
+    let configured = lil_normal_path(sess.rt_lib)
     let resolved = if configured == "" { "" } else { unsafe { keel_rt_host_realpath(configured) } }
     let override = if resolved != "" { lil_normal_path(resolved) } else { configured }
     let full = lil_native_archive(exe, override, roots.runtime, "libkova_rt.a", true)?
     let crypto = lil_native_archive(exe, override, roots.crypto, "libkova_crypto_rt.a", false)?
     let small = if compact { lil_native_archive(exe, override, roots.compact, "libkova_rt_compact.a", false)? } else { "" }
     let core = host_path_join(host_path_dirname(full), "libkova_rt_core.a")
-    let use_core = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } != "1" && lil_file_exists(core)
+    let use_core = !sess.bootstrap_without_rt_core && lil_file_exists(core)
     return Ok(LilNativeRuntimeLibs { full: full, kova_core: if use_core { core } else { "" },
                                      crypto: crypto, compact: small })
+}
+
+pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[LilNativeRuntimeLibs, String] {
+    return lil_find_native_runtime_libs_for(roots, compact, compile_session_config_from_env())
 }
 
 pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
@@ -231,8 +236,8 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     return ""
 }
 
-pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
-    let env_root = unsafe { keel_env_get("KOVA_SYSROOT_DIR") }
+pub fn lil_bundled_sysroot_for(roots: LilRoots, subdir: String, sess: CompileSessionConfig) -> String {
+    let env_root = sess.sysroot_dir
     if env_root != "" {
         let direct = host_path_join(env_root, subdir)
         if lil_dir_exists(direct) { return direct }
@@ -252,6 +257,10 @@ pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
     return ""
 }
 
+pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
+    return lil_bundled_sysroot_for(roots, subdir, compile_session_config_from_env())
+}
+
 fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
     let lines = domain_split(libraries, "\n")
     defer lines.drop()
@@ -264,13 +273,13 @@ fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
 }
 
 fn lil_resolve_linux_static_sysroot(arch: String, roots: LilRoots, shared: bool, libraries: String,
-    native_sources: bool, mode: String) -> String {
+    native_sources: bool, mode: String, sess: CompileSessionConfig) -> String {
     if shared || mode == "gnu" || mode == "system" { return "" }
-    let explicit_env = unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") }
+    let explicit_env = sess.static_toolchain_sysroot
     if explicit_env != "" && lil_file_exists(host_path_join(explicit_env, "libc.a")) { return explicit_env }
     if mode != "musl" && (native_sources || lil_has_dynamic_ffi_inputs(libraries)) { return "" }
     let subdir = "linux-" + arch + "-musl"
-    let bundled = lil_bundled_sysroot(roots, subdir)
+    let bundled = lil_bundled_sysroot_for(roots, subdir, sess)
     if bundled != "" && lil_file_exists(host_path_join(bundled, "libc.a")) { return bundled }
     return ""
 }
@@ -278,11 +287,12 @@ fn lil_resolve_linux_static_sysroot(arch: String, roots: LilRoots, shared: bool,
 pub fn host_native_musl_libdir(shared: bool, mode: String) -> String {
     if unsafe { keel_rt_host_os() } != "linux" { return "" }
     // Native sources need the full SDK unless the caller explicitly requests musl.
-    return lil_resolve_linux_static_sysroot(unsafe { keel_rt_host_arch() }, host_llvm_default_roots(), shared, "", true, mode)
+    let sess = compile_session_config_from_env()
+    return lil_resolve_linux_static_sysroot(unsafe { keel_rt_host_arch() }, host_llvm_default_roots_for(sess), shared, "", true, mode, sess)
 }
 
-fn lil_sdk_root(roots: LilRoots) -> String {
-    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+fn lil_sdk_root_for(roots: LilRoots, sess: CompileSessionConfig) -> String {
+    if !sess.force_bundled_sysroot {
         if lil_dir_exists(roots.sdk) { return roots.sdk }
         let env = unsafe { keel_env_get("SDKROOT") }
         if lil_dir_exists(env) { return env }
@@ -291,13 +301,17 @@ fn lil_sdk_root(roots: LilRoots) -> String {
         let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
         if lil_dir_exists(xcode) { return xcode }
     }
-    let bundled = lil_bundled_sysroot(roots, "macos-aarch64")
+    let bundled = lil_bundled_sysroot_for(roots, "macos-aarch64", sess)
     if bundled != "" { return bundled }
     return ""
 }
 
-fn lil_backend_rsp(roots: LilRoots) -> String {
-    let env = unsafe { keel_env_get("KOVA_BACKEND_RSP") }
+fn lil_sdk_root(roots: LilRoots) -> String {
+    return lil_sdk_root_for(roots, compile_session_config_from_env())
+}
+
+fn lil_backend_rsp(roots: LilRoots, sess: CompileSessionConfig) -> String {
+    let env = sess.backend_rsp
     if lil_file_exists(env) { return env }
     if lil_file_exists(roots.backend_rsp) { return roots.backend_rsp }
     let name = "keel_backend_libs.rsp"
@@ -588,10 +602,10 @@ fn lil_append_windows_libraries(args: DomainVec[String]) {
     args.push("user32.lib")
 }
 
-fn lil_append_windows_link_flags(args: DomainVec[String]) {
+fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
     args.push("/OPT:REF")
     args.push("/Brepro")
-    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+    if !sess.force_bundled_sysroot {
         let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
         defer search.drop()
         for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
@@ -603,8 +617,8 @@ fn lil_canonical_path(path: String) -> String {
     return if real != "" { real } else { path }
 }
 
-pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
-    let configured = lil_normal_path(unsafe { keel_env_get("KOVA_RT_DYLIB") })
+pub fn lil_find_debug_runtime_dylib_for(libs: LilNativeRuntimeLibs, sess: CompileSessionConfig) -> String {
+    let configured = lil_normal_path(sess.rt_dylib)
     if configured != "" {
         if lil_file_exists(configured) {
             let canonical = lil_canonical_path(configured)
@@ -622,6 +636,10 @@ pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
     return ""
 }
 
+pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
+    return lil_find_debug_runtime_dylib_for(libs, compile_session_config_from_env())
+}
+
 fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: String, shared: bool, is_macos: bool) {
     if library == "" { return }
     if shared {
@@ -633,29 +651,30 @@ fn lil_append_runtime_archive(args: DomainVec[String], library: String, format: 
 
 pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
+    let sess = compile_session_config_resolve(options.session)
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
-                  unsafe { keel_env_get("KOVA_CRASH_OUT") } == "" &&
-                  unsafe { keel_env_get("KOVA_BENCH_BUILD") } != "1"
-    let libs = lil_find_native_runtime_libs(roots, compact)?
+                  !sess.crash_out_set &&
+                  !sess.bench_build
+    let libs = lil_find_native_runtime_libs_for(roots, compact, sess)?
     let static_sysroot = if format == "linux" && !shared {
-        lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
+        lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode, sess)
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
-    let enable_icf = options.opt_level > 0 && unsafe { keel_env_get("KOVA_NO_ICF") } != "1"
+    let enable_icf = options.opt_level > 0 && !sess.no_icf
     let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
                           static_sysroot == "" &&
-                          unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN") } != "1" &&
-                          unsafe { keel_env_get("KOVA_DEBUG_STATIC_RT") } != "1"
-    let debug_dylib = if is_macos && debug_fast_link { lil_find_debug_runtime_dylib(libs) } else { "" }
+                          !sess.static_toolchain &&
+                          !sess.debug_static_rt
+    let debug_dylib = if is_macos && debug_fast_link { lil_find_debug_runtime_dylib_for(libs, sess) } else { "" }
     let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target, shared) } else { "" }
     let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")
     }
     if is_macos {
-        let sdk = lil_sdk_root(roots)
+        let sdk = lil_sdk_root_for(roots, sess)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
         if !debug_fast_link { args.push("-dead_strip") }
         if options.macho_hotpatch { args.push("-no_deduplicate") }
@@ -675,9 +694,9 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             // Match the runtime worker stack and leave extra room for self-hosting.
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
-        lil_append_windows_link_flags(args)
+        lil_append_windows_link_flags(args, sess)
         if enable_icf { args.push("/OPT:ICF") }
-        let bundled_win = lil_bundled_sysroot(roots, "windows-x86_64")
+        let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
@@ -757,7 +776,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     if compact { args.push(libs.compact) }
     lil_append_inputs(args, options.libraries, format)?
     if options.self_link {
-        let rsp = lil_backend_rsp(roots)
+        let rsp = lil_backend_rsp(roots, sess)
         if rsp == "" { return Err("self-link requires keel_backend_libs.rsp") }
         args.push("@" + rsp)
     }
@@ -847,8 +866,9 @@ pub fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bo
 
 // The bootstrap can retain the self-link inputs as a native archive.
 pub fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
+    let sess = compile_session_config_resolve(options.session)
     return options.self_link && options.keep_object != "" &&
-        unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
+        sess.keep_self_link_archive
 }
 
 pub fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
@@ -966,9 +986,9 @@ pub fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: Str
     return Ok(void)
 }
 
-pub fn host_llvm_default_roots() -> LilRoots {
+pub fn host_llvm_default_roots_for(sess: CompileSessionConfig) -> LilRoots {
     let executable = host_root_path(unsafe { keel_rt_host_executable() })
-    let response = host_root_path(unsafe { keel_env_get("KOVA_BACKEND_RSP") })
+    let response = host_root_path(sess.backend_rsp)
     let built = host_root_path(unsafe { keel_rt_host_build_directory() })
     let directory = if response != "" { host_path_dirname(response) }
         else if built != "" { built } else { host_path_dirname(executable) }
@@ -979,6 +999,10 @@ pub fn host_llvm_default_roots() -> LilRoots {
         crypto: host_path_join(directory, if windows { "kova_crypto_rt.lib" } else { "libkova_crypto_rt.a" }),
         compact: host_path_join(directory, if windows { "kova_rt_compact.lib" } else { "libkova_rt_compact.a" }),
     }
+}
+
+pub fn host_llvm_default_roots() -> LilRoots {
+    return host_llvm_default_roots_for(compile_session_config_from_env())
 }
 
 pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
@@ -1024,7 +1048,7 @@ pub fn lil_external_link_args(args: DomainVec[String], requested: String, object
 }
 
 fn lil_symbol_tool(tool: String, fallback: String) -> String {
-    let configured = unsafe { keel_env_get("KOVA_LLVM_TOOLS_DIR") }
+    let configured = compile_session_config_from_env().llvm_tools_dir
     let dirs = domain_split(unsafe { keel_env_get("PATH") }, ":")
     defer dirs.drop()
     for name in [tool, fallback] {
@@ -1115,9 +1139,10 @@ pub fn lil_gzip_size(bytes: DomainBytes) -> Option[i64] {
 }
 
 pub fn lil_wasm_runtime_dir() -> String {
-    let configured = lil_normal_path(unsafe { keel_env_get("KOVA_WASM_RUNTIME_DIR") })
+    let sess = compile_session_config_from_env()
+    let configured = lil_normal_path(sess.wasm_runtime_dir)
     if configured != "" && lil_file_exists(host_path_join(configured, "rt_wasm_math.o")) { return configured }
-    let roots = host_llvm_default_roots()
+    let roots = host_llvm_default_roots_for(sess)
     for name in ["libkova_rt_core_wasm32.a", "libkova_rt_micro_wasm32_pic.a", "libkova_rt_core_wasm64.a"] {
         let mut archive = ""
         if configured != "" {
@@ -1126,7 +1151,7 @@ pub fn lil_wasm_runtime_dir() -> String {
         }
         if archive == "" { archive = lil_find_wasm_archive(roots, name) }
         if archive == "" {
-            let rt_lib = lil_normal_path(unsafe { keel_env_get("KOVA_RT_LIB") })
+            let rt_lib = lil_normal_path(sess.rt_lib)
             if rt_lib != "" {
                 let candidate = host_path_join(host_path_dirname(rt_lib), name)
                 if lil_file_exists(candidate) { archive = candidate }
@@ -1147,7 +1172,7 @@ pub fn lil_link_single_object(object: String, output: String, options: LilBacken
     let objects = DomainVec[String].new()
     defer objects.drop()
     objects.push(object)
-    lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots(), false, output)?
+    lil_native_inputs(args, objects, options, cgu.target, host_llvm_default_roots_for(compile_session_config_resolve(options.session)), false, output)?
     lil_bridge_link(cgu, 1, output, args, storage)?
     kova_obs_emit_symbols(output, options.obs_mode)
     if options.release_symbols { lil_write_release_sidecar(output)? }
