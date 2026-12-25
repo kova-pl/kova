@@ -1403,15 +1403,27 @@ static void test_fs_os_confinement_metadata_and_remove_all(void) {
     CHECK(kova_rt_fs_os_chmod(fs, "sub/dir", 0750u) == KEEL_IO_OK);
     CHECK(test_path_mode(sub_dir.text) == (mode_t)0750u);
 
-    /* Unprivileged user restoring permissions on owned 0000 file and 0000 dir. */
+    /* Unreadable 0000 file and 0000 dir: Linux O_PATH restores via /proc/self/fd;
+     * platforms without O_PATH (including macOS) refuse without path-based fchmodat. */
     CHECK(keel_fs_os_write_atomic(fs, "locked.txt", "secret-0000") == KEEL_IO_OK);
     CHECK(keel_fs_os_mkdir_all(fs, "locked_dir") == KEEL_IO_OK);
     const test_path_t locked_file = join_path(fixture.root.text, "locked.txt");
     const test_path_t locked_dir = join_path(fixture.root.text, "locked_dir");
     CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0000u) == KEEL_IO_OK);
     CHECK(test_path_mode(locked_file.text) == (mode_t)0000u);
+#if defined(__linux__) && defined(O_PATH)
     CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0600u) == KEEL_IO_OK);
     CHECK(test_path_mode(locked_file.text) == (mode_t)0600u);
+#else
+    if (geteuid() != 0) {
+        CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
+        CHECK(test_path_mode(locked_file.text) == (mode_t)0000u);
+        CHECK(chmod(locked_file.text, 0600) == 0);
+    } else {
+        CHECK(kova_rt_fs_os_chmod(fs, "locked.txt", 0600u) == KEEL_IO_OK);
+    }
+    CHECK(test_path_mode(locked_file.text) == (mode_t)0600u);
+#endif
     {
         keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE);
         CHECK(arena);
@@ -1422,8 +1434,27 @@ static void test_fs_os_confinement_metadata_and_remove_all(void) {
     }
     CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0000u) == KEEL_IO_OK);
     CHECK(test_path_mode(locked_dir.text) == (mode_t)0000u);
+#if defined(__linux__) && defined(O_PATH)
     CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0700u) == KEEL_IO_OK);
     CHECK(test_path_mode(locked_dir.text) == (mode_t)0700u);
+#else
+    if (geteuid() != 0) {
+        CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0700u) == KEEL_IO_PERMISSION_DENIED);
+        CHECK(test_path_mode(locked_dir.text) == (mode_t)0000u);
+        CHECK(chmod(locked_dir.text, 0700) == 0);
+    } else {
+        CHECK(kova_rt_fs_os_chmod(fs, "locked_dir", 0700u) == KEEL_IO_OK);
+    }
+    CHECK(test_path_mode(locked_dir.text) == (mode_t)0700u);
+#endif
+
+    /* Non-regular / non-directory rejection (FIFO): chmod refuses without opening. */
+    const test_path_t fifo_path = join_path(fixture.root.text, "pipe.fifo");
+    CHECK(mkfifo(fifo_path.text, 0644) == 0);
+    CHECK(chmod(fifo_path.text, 0644) == 0);
+    CHECK(kova_rt_fs_os_chmod(fs, "pipe.fifo", 0600u) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(test_path_mode(fifo_path.text) == (mode_t)0644u);
+    CHECK(unlink(fifo_path.text) == 0);
 
     /* Symlink rejection: chmod/mtime_ns refuse symlinks and leave target mode & content intact. */
     const test_path_t outside_file = join_path(fixture.outside.text, "target.txt");
@@ -1451,6 +1482,14 @@ static void test_fs_os_confinement_metadata_and_remove_all(void) {
         size_t n = fread(buf, 1, sizeof(buf) - 1, f);
         CHECK(!ferror(f) && fclose(f) == 0);
         CHECK(n == strlen("outside-intact") && strcmp(buf, "outside-intact") == 0);
+    }
+    {
+        FILE* f = open_test_file(inside_file.text, false);
+        CHECK(f);
+        char buf[32] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        CHECK(!ferror(f) && fclose(f) == 0);
+        CHECK(n == strlen("inside-intact") && strcmp(buf, "inside-intact") == 0);
     }
 
     /* remove_all on symlink removes only the link and never traverses the target directory. */
@@ -1684,7 +1723,7 @@ static void test_fs_os_confinement_metadata_and_remove_all(void) {
         .info_fd = -1,
     };
     CHECK(kova_rt_fs_os_chmod(fs, "sub/deep/file.txt", 0600u) == KEEL_IO_PERMISSION_DENIED);
-    CHECK(read_dir_hook.renamed && test_path_mode(moved_deep_file.text) == (mode_t)0644u);
+    CHECK(read_dir_hook.renamed && test_path_mode(moved_deep_file.text) == (mode_t)0640u);
     read_dir_hook.active = false;
     assert_all_hook_fds_closed();
 
