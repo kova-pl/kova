@@ -5,7 +5,7 @@ package coverage
 
 import region_contract
 import llvm23_instrprof_covmap
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.{byte_len, contains}
 
 @test("c2_md5_rfc1321_and_clang23_nameref_exact_match")
@@ -29,7 +29,7 @@ fn c2_md5_rfc1321_and_clang23_nameref_exact_match() {
 
 @test("c2_uleb128_roundtrip_and_covmap_v7_alignment")
 fn c2_uleb128_roundtrip_and_covmap_v7_alignment() {
-    let buf = Vec[i64].new()
+    let buf = DomainVec[i64].new()
     cov_push_uleb128(buf, 0)
     cov_push_uleb128(buf, 127)
     cov_push_uleb128(buf, 128)
@@ -49,7 +49,7 @@ fn c2_uleb128_roundtrip_and_covmap_v7_alignment() {
     assert_eq(o5, buf.len())
     buf.drop()
 
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     files.push("/work/demo.kova")
     let covmap = cov_encode_covmap_filenames(files)
     assert_eq(covmap.filenames_bytes.len() % 8, 0)
@@ -65,13 +65,13 @@ fn c2_uleb128_roundtrip_and_covmap_v7_alignment() {
     let p2 = cov_emit_skipped_region(p1, 6, 7, 6, 20)
     let plan = cov_finalize_fn_plan(p2)
 
-    let vfiles = Vec[i64].new()
+    let vfiles = DomainVec[i64].new()
     vfiles.push(0)
     let rec = cov_build_covfun_record("kova_fn_demo", covmap.filenames_ref, vfiles, plan)
     assert_eq(rec.num_counters, 2)
     assert_msg(rec.payload_bytes.len() > 15, "covfun payload must encode regions & branch")
 
-    let recs = Vec[EncodedCovFunRecord].new()
+    let recs = DomainVec[EncodedCovFunRecord].new()
     recs.push(rec)
     let ir = cov_emit_llvm23_coverage_globals_ir("x86_64-pc-linux-gnu", covmap, recs)
     assert_msg(contains(ir, "comdat any"), "ELF coverage records must use COMDAT")
@@ -83,7 +83,7 @@ fn c2_uleb128_roundtrip_and_covmap_v7_alignment() {
     let inc_ir = cov_emit_instrprof_increment_ir("kova_fn_demo", plan.structural_func_hash, 2, 0)
     assert_msg(byte_len(inc_ir) > 30, "increment call must be emitted")
 
-    let counts = Vec[i64].new()
+    let counts = DomainVec[i64].new()
     counts.push(10)
     counts.push(7)
     let ptxt = cov_emit_proftext_record("kova_fn_demo", plan.structural_func_hash, counts)
@@ -97,4 +97,32 @@ fn c2_uleb128_roundtrip_and_covmap_v7_alignment() {
     cov_destroy_fn_plan(plan)
     cov_destroy_covmap_bundle(covmap)
     files.drop()
+}
+
+@test("C2: cov_read_uleb128 guards overlong sequences and negative offsets")
+fn test_c2_uleb128_bounds_and_max63() {
+    // 10 continuation bytes + terminator must not trigger shift-overflow trap 101
+    let mut overlong = DomainVec[i64].new()
+    for _ in 0..10 {
+        overlong.push(0x80)
+    }
+    overlong.push(0x01)
+    let (ov_val, ov_next) = cov_read_uleb128(overlong, 0)
+    assert_eq(ov_val, 0)
+    assert_eq(ov_next, 9)
+
+    // Negative start_off must return (0, 0) without OOB trap
+    let (neg_val, neg_next) = cov_read_uleb128(overlong, -1)
+    assert_eq(neg_val, 0)
+    assert_eq(neg_next, 0)
+    overlong.drop()
+
+    // Valid 9-byte 63-bit max (0x7FFFFFFFFFFFFFFF) decodes losslessly
+    let mut max63 = DomainVec[i64].new()
+    cov_push_uleb128(max63, 0x7FFFFFFFFFFFFFFF)
+    assert_eq(max63.len(), 9)
+    let (m_val, m_next) = cov_read_uleb128(max63, 0)
+    assert_eq(m_val, 0x7FFFFFFFFFFFFFFF)
+    assert_eq(m_next, 9)
+    max63.drop()
 }

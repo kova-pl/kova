@@ -221,11 +221,18 @@ pub fn cov_expr_add(exprs: DomainVec[CounterBinaryExpr], lhs_encoded: i64, rhs_e
     return cov_intern_binary_expr(exprs, COUNTER_TAG_ADD, lhs_encoded, rhs_encoded)
 }
 
-pub fn cov_eval_counter(
+const COV_EVAL_MAX_I64: i64 = 0x7FFFFFFFFFFFFFFF
+const COV_EVAL_MAX_DEPTH: i64 = 256
+
+fn cov_eval_counter_bounded(
     encoded: i64,
     phys_counts: DomainVec[i64],
-    exprs: DomainVec[CounterBinaryExpr]
+    exprs: DomainVec[CounterBinaryExpr],
+    depth: i64
 ) -> i64 {
+    if depth > COV_EVAL_MAX_DEPTH {
+        return -1
+    }
     let tag = encoded & 3
     let idx = encoded >> 2
     if tag == COUNTER_TAG_ZERO {
@@ -245,8 +252,14 @@ pub fn cov_eval_counter(
         return 0
     }
     let node = exprs.index_get(idx)
-    let lhs_val = cov_eval_counter(node.lhs_encoded, phys_counts, exprs)
-    let rhs_val = cov_eval_counter(node.rhs_encoded, phys_counts, exprs)
+    let lhs_val = cov_eval_counter_bounded(node.lhs_encoded, phys_counts, exprs, depth + 1)
+    if lhs_val < 0 {
+        return -1
+    }
+    let rhs_val = cov_eval_counter_bounded(node.rhs_encoded, phys_counts, exprs, depth + 1)
+    if rhs_val < 0 {
+        return -1
+    }
     if tag == COUNTER_TAG_SUB {
         let diff = lhs_val - rhs_val
         if diff < 0 {
@@ -254,7 +267,22 @@ pub fn cov_eval_counter(
         }
         return diff
     }
+    if lhs_val > COV_EVAL_MAX_I64 - rhs_val {
+        return COV_EVAL_MAX_I64
+    }
     return lhs_val + rhs_val
+}
+
+pub fn cov_eval_counter(
+    encoded: i64,
+    phys_counts: DomainVec[i64],
+    exprs: DomainVec[CounterBinaryExpr]
+) -> i64 {
+    let v = cov_eval_counter_bounded(encoded, phys_counts, exprs, 0)
+    if v < 0 {
+        return 0
+    }
+    return v
 }
 
 @no_suspend
