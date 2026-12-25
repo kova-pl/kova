@@ -112,9 +112,9 @@ fn scope_run_drops(drops: i64) -> void {
     let mut node = drops
     while node != 0 {
         let record = unsafe { ptr_load[ScopeDrop](node, 0) }
+        node = record.previous
         let destroy = record.destroy
         destroy(record.value)
-        node = record.previous
     }
 }
 
@@ -202,26 +202,27 @@ fn scope_state(state: i64) -> *mut ScopeArenaState {
 
 @inline(always)
 fn scope_align(address: i64, alignment: i64) -> i64 {
-    return (address + alignment - 1) & (0 - alignment)
+    return address.wrapping_add(builtin.bitcast[i64](scope_pad(address, alignment)))
 }
 
 // Specialize in the caller's codegen unit so LLVM sees the constant layout.
 // Drop records and ambient allocations can require stricter alignment than T.
 @inline(always)
 fn scope_state_bump[T](st: *mut ScopeArenaState, bytes: i64, min_alignment: i64) -> Result[i64, ArenaErr] {
+    if bytes < 0 || !scope_valid_alignment(min_alignment) { return Err(ArenaErr.InvalidLayout) }
+    let type_align = builtin.align_of[T]()
+    if !scope_valid_alignment(type_align) { return Err(ArenaErr.InvalidLayout) }
     unsafe {
         let cur = (*st).cur_ptr
-        let alignment = if builtin.align_of[T]() > min_alignment { builtin.align_of[T]() } else { min_alignment }
-        let address = cur.wrapping_add(alignment - 1) & (0 - alignment)
-        // Both operands are nonnegative i64s. Compare their sum as unsigned
-        // so requests crossing the signed limit also take the slow path.
-        let next = address.wrapping_add(bytes)
-        if builtin.bitcast[u64](next) > builtin.bitcast[u64]((*st).end_ptr) {
+        let alignment = if type_align > min_alignment { type_align } else { min_alignment }
+        let pad_u = scope_pad(cur, alignment)
+        let need_u = pad_u + builtin.bitcast[u64](bytes)
+        if need_u > builtin.bitcast[u64]((*st).end_ptr.wrapping_sub(cur)) {
             return scope_state_bump_slow(st, bytes, alignment)
         }
-        (*st).cur_ptr = next
+        (*st).cur_ptr = cur.wrapping_add(builtin.bitcast[i64](need_u))
         (*st).alloc_count += 1
-        return Ok(address)
+        return Ok(cur.wrapping_add(builtin.bitcast[i64](pad_u)))
     }
 }
 
@@ -234,11 +235,16 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
         let mut next = ptr_load[i64]((*st).head, 0)
         let mut size: i64 = 0
         let mut pad: i64 = 0
+        let mut reuse_fits = false
         if next != 0 {
             size = ptr_load[i64](next, 1) - SCOPE_CHUNK_HDR
-            pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
+            match scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment) {
+                Some(p) => { pad = p; reuse_fits = true },
+                None => {},
+            }
         }
-        if next == 0 || bytes > size - pad {
+        if !reuse_fits {
+            if alignment > 16 && remaining - bytes < alignment - 16 { return Err(ArenaErr.BudgetExceeded) }
             size = remaining
             // Follow the pool ladder when it fits. Keep the original growth
             // rule for custom sizes and tight terminal budgets.
@@ -261,11 +267,11 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
             let alloc_bytes = size + SCOPE_CHUNK_HDR
             let backing = scope_backing((*st).kova_obs_arena_id, (*st).ledger, alloc_bytes)?
             next = backing.address
-            pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
-            if bytes > size - pad {
+            let Some(p) = scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment) else {
                 __free_ledger_sized((*st).ledger, next, alloc_bytes)
                 return Err(ArenaErr.BudgetExceeded)
             }
+            pad = p
             ptr_store[i64](next, 0, idle)
             ptr_store[i64](next, 1, alloc_bytes)
             ptr_store[i64]((*st).head, 0, next)
@@ -273,15 +279,16 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
             (*st).reserved += size
             kova_obs_memory(KOVA_OBS_EV_ARENA_CHUNK_BORROW, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), alloc_bytes, 0)
         }
-        let address = next + SCOPE_CHUNK_HDR + pad
+        let chunk_start = next.wrapping_add(SCOPE_CHUNK_HDR)
+        let address = chunk_start.wrapping_add(pad)
         (*st).activated += size
         (*st).head = next
         (*st).capacity = size
         (*st).completed_used = scope_used(st)
         if (*st).completed_used > (*st).peak { (*st).peak = (*st).completed_used }
-        (*st).chunk_start = next + SCOPE_CHUNK_HDR
-        (*st).cur_ptr = address + bytes
-        (*st).end_ptr = (*st).chunk_start + size
+        (*st).chunk_start = chunk_start
+        (*st).cur_ptr = address.wrapping_add(bytes)
+        (*st).end_ptr = chunk_start.wrapping_add(size)
         (*st).chunks += 1
         (*st).alloc_count += 1
         return Ok(address)
@@ -303,44 +310,37 @@ fn kova_obs_trim_reset(st: *mut ScopeArenaState, target: i64, hard: bool) {
     }
 }
 
+// Detach drops before running destructors and register an owned unwind guard
+// so Trap unwinding still completes cursor/chunk reset instead of leaving
+// the live arena in a half-reset dirty state.
 fn scope_state_reset(st: *mut ScopeArenaState) -> void {
     unsafe {
         (*st).generation = keel_resource_next_incarnation()
-        scope_run_drops((*st).drops)
-        (*st).peak = scope_peak(st)
-        let pressure = scope_pressure((*st).ledger)
-        let target = scope_target(st, pressure)
-        if target < (*st).reserved {
-            kova_obs_trim_reset(st, target, pressure == PressureLevel.HardLimitExceeded)
-        }
-        (*st).head = (*st).first
-        (*st).capacity = (*st).initial
-        (*st).activated = (*st).initial
-        (*st).chunk_start = (*st).first + SCOPE_CHUNK_HDR
-        (*st).cur_ptr = (*st).chunk_start
-        (*st).end_ptr = (*st).chunk_start + (*st).initial
-        (*st).completed_used = 0
-        (*st).chunks = 1
+        let drops = (*st).drops
         (*st).drops = 0
-        (*st).reset_count += 1
-        if audit_arena_tracking_active() {
-            if (*st).peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64]((*st).peak)) }
-            audit_record_arena_reset()
-            if (*st).alloc_count > (*st).reported_allocs {
-                audit_record_arena_allocs((*st).alloc_count - (*st).reported_allocs)
-                (*st).reported_allocs = (*st).alloc_count
-            }
+        let finish_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
+            scope_state_finish_reset(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })
         }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = builtin.addr(builtin.stack_addr(guard))
+        keel_cleanup_register_owned(guard_node, finish_cb, builtin.addr(st))
+        scope_run_drops(drops)
+        keel_cleanup_remove(guard_node)
+        scope_state_finish_reset(st)
     }
+}
+
+fn scope_ambient_alloc_cb(st: i64, size: i64, align: i64) -> i64 {
+    if size < 0 || !scope_valid_alignment(align) { return 0 }
+    let req = if size > 0 { size } else { 1 }
+    return scope_state_bump[u8](scope_state(st), req, align) catch { return 0 }
 }
 
 fn scope_arena_bind_handle(state: *mut ScopeArenaState) -> i64 {
     let cached = unsafe { (*state).ambient_handle }
     if cached != 0 { return cached }
     let alloc_cb: extern "C" fn(i64, i64, i64) -> i64 = |st, size, align| {
-        let req = if size > 0 { size } else { 1 }
-        let alignment = if align > 0 { align } else { 1 }
-        return scope_state_bump[u8](scope_state(st), req, alignment) catch { return 0 }
+        return scope_ambient_alloc_cb(st, size, align)
     }
     let destroy_cb: extern "C" fn(i64) -> void = |_st| {}
     let used_cb: extern "C" fn(i64) -> i64 = |st| {
@@ -448,18 +448,18 @@ impl ScopeArena {
             return f()
         }
         let handle = scope_arena_bind_handle(arena.state)
-        let mgr = __arena_from_handle(handle)
-        return with (mem: mgr) { f() }
+        // Register an owned unwind guard before `with` so Trap exits release storage.
+        return scope_arena_run_scoped[R](arena.state, handle, f)
     }
 
     /// Bind `self` as the active `mem` manager, run `f()`, and automatically
     /// call `self.reset()` on exit. The arena owns its dispatch slot until drop.
     pub fn step[R](mut self, f: fn() -> R) -> R {
         let state = self.state
-        defer scope_state_reset(state)
         let handle = scope_arena_bind_handle(state)
-        let mgr = __arena_from_handle(handle)
-        return with (mem: mgr) { f() }
+        // Register an owned unwind guard before `with` so Trap exits still reset;
+        // lexical defer is skipped on non-local Trap unwind across isolate boundaries.
+        return scope_arena_run_step[R](state, handle, f)
     }
 
     pub fn with_label(mut self, label: String) -> void {
@@ -556,32 +556,31 @@ impl ScopeArena {
 
 impl Drop for ScopeArena {
     fn drop(move self) -> void {
-        let st = unsafe { *self.state }
-        unsafe { (*self.state).generation = 0 }
+        unsafe {
+            (*self.state).generation = 0
+            (*self.state).alive = false
+        }
+        let drops = unsafe { (*self.state).drops }
+        unsafe { (*self.state).drops = 0 }
+        let ambient_handle = unsafe { (*self.state).ambient_handle }
+        unsafe { (*self.state).ambient_handle = 0 }
         if audit_arena_tracking_active() {
-            if st.alloc_count > st.reported_allocs {
-                audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
-            }
-            let threshold = audit_arena_threshold_bytes()
-            let peak = scope_peak(self.state)
-            if threshold > 0 && peak >= threshold && st.reset_count == 0 && st.alloc_count > 0 {
-                kova_obs_memory(KOVA_OBS_EV_ARENA_BLOAT_RETIRE, st.kova_obs_arena_id, kova_obs_ledger_id(st.ledger), peak, 0)
-            }
-            audit_check_arena_bloat(self.name, builtin.lossy_to[u64](peak), st.reset_count, st.alloc_count)
+            scope_arena_drop_audit(self.name, self.state)
         }
-        if st.ambient_handle != 0 {
-            unsafe { keel_scope_arena_mem_handle_destroy(st.ambient_handle) }
+        if ambient_handle != 0 {
+            unsafe { keel_scope_arena_mem_handle_destroy(ambient_handle) }
         }
-        scope_run_drops(st.drops)
-        let hard = scope_pressure(st.ledger) == PressureLevel.HardLimitExceeded
-        let _ = scope_trim(st.kova_obs_arena_id, st.first, st.initial, st.initial, st.ledger, hard)
-        __pool_release(st.kova_obs_arena_id, st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR, hard)
-        __ledger_raw_release(st.ledger)
-        unsafe { (*self.state).alive = false }
-        unsafe { (*self.state).refcount -= 1 }
-        if unsafe { (*self.state).refcount == 0 } {
-            __free_state(builtin.lossy_to[i64](builtin.addr(self.state)))
+        // Keep chunk memory live while destructors run, but register an owned
+        // cleanup guard so a Trap during scope_run_drops still frees storage.
+        let destroy_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
+            scope_state_destroy_storage(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })
         }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        unsafe { keel_cleanup_register_owned(guard_node, destroy_cb, builtin.addr(self.state)) }
+        scope_run_drops(drops)
+        unsafe { keel_cleanup_remove(guard_node) }
+        scope_state_destroy_storage(self.state)
     }
 }
 
@@ -665,4 +664,168 @@ impl Drop for ScopeView {
             __free_state(builtin.lossy_to[i64](builtin.addr(self.state)))
         }
     }
+}
+
+extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
+extern "C" fn keel_mem_current() -> usize
+extern "C" fn keel_mem_scoped_alloc(arena: usize, size: usize, align: usize) -> usize
+extern "C" fn keel_custom_mem_mgr_live_count() -> usize
+
+@inline(always)
+fn scope_valid_alignment(alignment: i64) -> bool {
+    return alignment > 0 && (alignment & (alignment - 1)) == 0
+}
+
+@inline(always)
+fn scope_pad(address: i64, alignment: i64) -> u64 {
+    let mask = builtin.bitcast[u64](alignment) - 1
+    return (0 as u64).wrapping_sub(builtin.bitcast[u64](address)) & mask
+}
+
+@inline(always)
+fn scope_aligned_pad(base: i64, bytes: i64, size: i64, alignment: i64) -> Option[i64] {
+    let pad_u = scope_pad(base, alignment)
+    let base_u = builtin.bitcast[u64](base)
+    if pad_u > (0 as u64).wrapping_sub(1) - base_u { return None }
+    if pad_u + builtin.bitcast[u64](bytes) > builtin.bitcast[u64](size) { return None }
+    return Some(builtin.bitcast[i64](pad_u))
+}
+
+fn scope_state_finish_reset(st: *mut ScopeArenaState) -> void {
+    unsafe {
+        (*st).peak = scope_peak(st)
+        let pressure = scope_pressure((*st).ledger)
+        let target = scope_target(st, pressure)
+        if target < (*st).reserved {
+            kova_obs_trim_reset(st, target, pressure == PressureLevel.HardLimitExceeded)
+        }
+        (*st).head = (*st).first
+        (*st).capacity = (*st).initial
+        (*st).activated = (*st).initial
+        (*st).chunk_start = (*st).first + SCOPE_CHUNK_HDR
+        (*st).cur_ptr = (*st).chunk_start
+        (*st).end_ptr = (*st).chunk_start + (*st).initial
+        (*st).completed_used = 0
+        (*st).chunks = 1
+        (*st).reset_count += 1
+        if audit_arena_tracking_active() {
+            if (*st).peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64]((*st).peak)) }
+            audit_record_arena_reset()
+            if (*st).alloc_count > (*st).reported_allocs {
+                audit_record_arena_allocs((*st).alloc_count - (*st).reported_allocs)
+                (*st).reported_allocs = (*st).alloc_count
+            }
+        }
+    }
+}
+
+fn scope_arena_drop_audit(name: String, state: *mut ScopeArenaState) -> void {
+    unsafe {
+        let alloc_count = (*state).alloc_count
+        let reported_allocs = (*state).reported_allocs
+        let reset_count = (*state).reset_count
+        if alloc_count > reported_allocs {
+            audit_record_arena_allocs(alloc_count - reported_allocs)
+        }
+        let threshold = audit_arena_threshold_bytes()
+        let peak = scope_peak(state)
+        if threshold > 0 && peak >= threshold && reset_count == 0 && alloc_count > 0 {
+            kova_obs_memory(KOVA_OBS_EV_ARENA_BLOAT_RETIRE, (*state).kova_obs_arena_id, kova_obs_ledger_id((*state).ledger), peak, 0)
+        }
+        audit_check_arena_bloat(name, builtin.lossy_to[u64](peak), reset_count, alloc_count)
+    }
+}
+
+fn scope_state_destroy_storage(state: *mut ScopeArenaState) -> void {
+    unsafe {
+        let ledger = (*state).ledger
+        let arena_id = (*state).kova_obs_arena_id
+        let first = (*state).first
+        let initial = (*state).initial
+        let hard = scope_pressure(ledger) == PressureLevel.HardLimitExceeded
+        let _ = scope_trim(arena_id, first, initial, initial, ledger, hard)
+        __pool_release(arena_id, ledger, first, initial + SCOPE_CHUNK_HDR, hard)
+        __ledger_raw_release(ledger)
+        (*state).alive = false
+        (*state).refcount -= 1
+        if (*state).refcount == 0 {
+            __free_state(builtin.lossy_to[i64](builtin.addr(state)))
+        }
+    }
+}
+
+fn scope_arena_drop_unwind(state: *mut ScopeArenaState) -> void {
+    unsafe {
+        (*state).generation = 0
+        (*state).alive = false
+        let drops = (*state).drops
+        (*state).drops = 0
+        let ambient_handle = (*state).ambient_handle
+        (*state).ambient_handle = 0
+        if ambient_handle != 0 {
+            keel_scope_arena_mem_handle_destroy(ambient_handle)
+        }
+        let destroy_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
+            scope_state_destroy_storage(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let guard_node = builtin.addr(builtin.stack_addr(guard))
+        keel_cleanup_register_owned(guard_node, destroy_cb, builtin.addr(state))
+        scope_run_drops(drops)
+        keel_cleanup_remove(guard_node)
+        scope_state_destroy_storage(state)
+    }
+}
+
+fn scope_arena_run_scoped[R](state: *mut ScopeArenaState, handle: i64, f: fn() -> R) -> R {
+    let mgr = __arena_from_handle(handle)
+    let drop_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
+        scope_arena_drop_unwind(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })
+    }
+    let mut guard: [4]u64 = [0; 4]
+    let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+    unsafe { keel_cleanup_register_owned(guard_node, drop_cb, builtin.addr(state)) }
+    defer unsafe { keel_cleanup_remove(guard_node) }
+    return with (mem: mgr) { f() }
+}
+
+fn scope_arena_run_step[R](state: *mut ScopeArenaState, handle: i64, f: fn() -> R) -> R {
+    let mgr = __arena_from_handle(handle)
+    let reset_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
+        scope_state_reset(unsafe { ptr.from_addr[*mut ScopeArenaState](st_addr) })
+    }
+    let mut guard: [4]u64 = [0; 4]
+    let guard_node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+    unsafe { keel_cleanup_register_owned(guard_node, reset_cb, builtin.addr(state)) }
+    defer {
+        unsafe { keel_cleanup_remove(guard_node) }
+        scope_state_reset(state)
+    }
+    return with (mem: mgr) { f() }
+}
+
+@internal
+pub fn __scope_test_bump_align(mut arena: ScopeArena, bytes: i64, align: i64) -> Result[i64, ArenaErr] {
+    return scope_state_bump[u8](arena.state, bytes, align)
+}
+
+@internal
+pub fn __scope_test_ambient_alloc(mut arena: ScopeArena, size: i64, align: i64) -> i64 {
+    return scope_ambient_alloc_cb(builtin.lossy_to[i64](builtin.addr(arena.state)), size, align)
+}
+
+@internal
+pub fn __scope_test_mem_current() -> usize {
+    return unsafe { keel_mem_current() }
+}
+
+@internal
+pub fn __scope_test_mem_scoped_alloc(arena: usize, size: usize, align: usize) -> usize {
+    return unsafe { keel_mem_scoped_alloc(arena, size, align) }
+}
+
+@internal
+pub fn __scope_test_custom_mem_mgr_live_count() -> usize {
+    return unsafe { keel_custom_mem_mgr_live_count() }
 }
