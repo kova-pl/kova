@@ -90,6 +90,7 @@ pub struct FnCheckState {
     pub is_comptime: bool,
     pub allow_arena_growth: bool,
     pub allow_unbounded_arena: bool,
+    pub allow_fn_ref_move_param: bool,
     pub effects_of_mask: u64,
     pub scopes: DomainVec[ScopeEntry],
     pub tparams: DomainMap[String, u32],
@@ -128,6 +129,7 @@ impl FnCheckState {
             is_comptime: f.is_comptime,
             allow_arena_growth: decl_meta.allow_arena_growth,
             allow_unbounded_arena: decl_meta.allow_unbounded_arena,
+            allow_fn_ref_move_param: false,
             effects_of_mask: f.effects_of_param_mask,
             scopes: DomainVec[ScopeEntry].with_capacity(32),
             tparams: DomainMap[String, u32].with_capacity(8),
@@ -555,6 +557,56 @@ pub fn hir_type_contains_scoped_fn(hir: TypedHir, tid: TypeId, depth: i64) -> bo
                         pi += 1
                     }
                     vi += 1
+                }
+            }
+        }
+    }
+    return false
+}
+
+pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 4 || tid == HIR_NONE { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF {
+        return true
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1) ||
+               hir_type_contains_borrowed_slice(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+        return false
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        let mut gi: i64 = 0
+        while gi < hir_i64(r.extra_len) {
+            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+                return true
+            }
+            gi += 1
+        }
+        let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if r.kind == HIR_TY_STRUCT {
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fidx = hir_i64(td.field_start) + fi
+                    if fidx >= hir.fields.len() { break }
+                    if hir_type_contains_borrowed_slice(hir, hir.fields.index_get(fidx).type_id, depth + 1) {
+                        return true
+                    }
+                    fi += 1
                 }
             }
         }
@@ -1980,8 +2032,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
         if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
         if hir_type_contains_scoped_fn(hir, c.type_id, 0) { captures_scoped = true }
-        if !c.by_move && is_linear && st1.closure_level > 0 && c.local_id != HIR_NONE && hir_i64(c.local_id) < hir.locals.len() {
-            if hir.locals.index_get(hir_i64(c.local_id)).is_param {
+        if st1.closure_level > 0 && c.local_id != HIR_NONE && hir_i64(c.local_id) < hir.locals.len() {
+            if !c.by_move && is_linear && hir.locals.index_get(hir_i64(c.local_id)).is_param {
+                captures_scoped = true
+            }
+            if hir_type_contains_borrowed_slice(hir, c.type_id, 0) {
                 captures_scoped = true
             }
         }

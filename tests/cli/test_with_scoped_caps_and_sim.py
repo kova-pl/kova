@@ -161,6 +161,103 @@ fn main() {
 }
 """
 
+NONCOPY_VIEW_AT_NAMED_MOVE_FN_ALIAS_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn steal(move b: Bucket) -> Bucket {
+    return move b
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(42)
+    v.push(Bucket { id: 1, items: move items })
+    let f: sync fn(Bucket) -> Bucket = steal
+    let Some(stolen) = view_at(v.as_slice(), 0, f) else { return }
+    stolen.items.drop()
+}
+"""
+
+NONCOPY_VIEW_AT_SUBSLICE_BORROW_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(42)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(f) = view_at(v.as_slice(), 0, |elem| {
+        let s = elem.items.as_slice()
+        || -> i64 { return s[0] }
+    }) else { return }
+    v.clear()
+    let _ = f()
+}
+"""
+
+NONCOPY_VIEW_AT_SUBSLICE_MOVE_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(42)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(f) = view_at(v.as_slice(), 0, |elem| {
+        let s = elem.items.as_slice()
+        return move || -> i64 { return s[0] }
+    }) else { return }
+    v.clear()
+    let _ = f()
+}
+"""
+
+NONCOPY_VIEW_MUT_AT_SUBSLICE_MOVE_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_mut_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(42)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(mut f) = view_mut_at(v.as_mut_slice(), 0, |mut elem| {
+        let s = elem.items.as_mut_slice()
+        move || -> void { s[0] = 99 }
+    }) else { return }
+    v.clear()
+    f()
+}
+"""
+
 NONCOPY_VIEW_AT_REENTRANT_MUT_NEG_SOURCE = """\
 import std.collections.{Vec}
 import std.core.slice.{view_at}
@@ -450,6 +547,27 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
         self._assert_check_rejects_with_e0713(
             "noncopy_view_at_named_move_fn_neg.kova",
             NONCOPY_VIEW_AT_NAMED_MOVE_FN_NEG_SOURCE,
+        )
+        self._assert_check_rejects_with_e0713(
+            "noncopy_view_at_named_move_fn_alias_neg.kova",
+            NONCOPY_VIEW_AT_NAMED_MOVE_FN_ALIAS_NEG_SOURCE,
+        )
+
+    def test_noncopy_view_at_subslice_capturing_closure_escape_rejected(self) -> None:
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_subslice_borrow_closure_neg.kova",
+            NONCOPY_VIEW_AT_SUBSLICE_BORROW_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0933", "E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_subslice_move_closure_neg.kova",
+            NONCOPY_VIEW_AT_SUBSLICE_MOVE_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0933", "E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_mut_at_subslice_move_closure_neg.kova",
+            NONCOPY_VIEW_MUT_AT_SUBSLICE_MOVE_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0933", "E0712"},
         )
 
     def test_noncopy_view_at_reentrant_container_mut_rejected_with_e0944(self) -> None:
