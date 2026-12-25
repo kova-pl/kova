@@ -56,7 +56,8 @@ import stage1.verify.smt_enum.{
 }
 import stage1.verify.termination.{
     MeasureEnv, eval_decreases_measure, extract_decreases_for_line,
-    hir_fn_can_reach, hir_fn_is_recursive, read_verify_source_file,
+    extract_decreases_for_span, hir_fn_can_reach, hir_fn_is_recursive,
+    read_verify_source_file,
 }
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with}
@@ -995,37 +996,51 @@ fn eval_structural_eq(mut ctx: VerifyCtx, st: SymState, lv: SymVal, rv: SymVal) 
         return (eq, ctx)
     }
     if lv.ty.is_payload_enum && rv.ty.is_payload_enum {
-        let ltag = st.get(lv.prefix + ".tag") ?? { sym_scalar(lv.expr, smt_type_bv(64, true, "i64"), HIR_TID_I64) }
-        let rtag = st.get(rv.prefix + ".tag") ?? { sym_scalar(rv.expr, smt_type_bv(64, true, "i64"), HIR_TID_I64) }
+        if lv.prefix == "" || rv.prefix == "" {
+            return ("false", ctx.fail_unsupported("NOT_CHECKED: missing payload enum representation in equality comparison"))
+        }
+        let Some(ltag) = st.get(lv.prefix + ".tag") else {
+            return ("false", ctx.fail_unsupported("NOT_CHECKED: missing payload enum tag in equality comparison"))
+        }
+        let Some(rtag) = st.get(rv.prefix + ".tag") else {
+            return ("false", ctx.fail_unsupported("NOT_CHECKED: missing payload enum tag in equality comparison"))
+        }
         let mut eq = "(= " + ltag.expr + " " + rtag.expr + ")"
         let trow = ctx.hir.pool.type_row(smt_unwrap_ref(ctx.hir, lv.hir_tid))
-        if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
-            let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
-            let mut vi: i64 = 0
-            while vi < hir_i64(td.variant_len) {
-                let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
-                let tag_lit = smt_bv_u64(builtin.to[u64](vd.tag), 64)
-                let is_this = "(= " + ltag.expr + " " + tag_lit + ")"
-                let l_diff_lit = starts_with(ltag.expr, "(_ bv") && ltag.expr != tag_lit
-                let r_diff_lit = starts_with(rtag.expr, "(_ bv") && rtag.expr != tag_lit
-                if !l_diff_lit && !r_diff_lit {
-                    let mut pi: i64 = 0
-                    while pi < hir_i64(vd.payload_len) {
-                        let lpk = enum_payload_key(lv.prefix, vd.tag, pi)
-                        let rpk = enum_payload_key(rv.prefix, vd.tag, pi)
-                        if let Some(lp) = st.get(lpk) {
-                            if let Some(rp) = st.get(rpk) {
-                                let (peq, nc) = eval_structural_eq(ctx, st, lp, rp)
-                                ctx = nc
-                                if ctx.unsupported != "" { return ("false", ctx) }
-                                eq = smt_and(eq, smt_implies(is_this, peq))
-                            }
+        if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
+            return ("false", ctx.fail_unsupported("NOT_CHECKED: missing enum definition in equality comparison"))
+        }
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let tag_lit = smt_bv_u64(builtin.to[u64](vd.tag), 64)
+            let is_this = "(= " + ltag.expr + " " + tag_lit + ")"
+            let l_diff_lit = starts_with(ltag.expr, "(_ bv") && ltag.expr != tag_lit
+            let r_diff_lit = starts_with(rtag.expr, "(_ bv") && rtag.expr != tag_lit
+            if !l_diff_lit && !r_diff_lit {
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let lpk = enum_payload_key(lv.prefix, vd.tag, pi)
+                    let rpk = enum_payload_key(rv.prefix, vd.tag, pi)
+                    let lp_opt = st.get(lpk)
+                    let rp_opt = st.get(rpk)
+                    if let Some(lp) = lp_opt {
+                        if let Some(rp) = rp_opt {
+                            let (peq, nc) = eval_structural_eq(ctx, st, lp, rp)
+                            ctx = nc
+                            if ctx.unsupported != "" { return ("false", ctx) }
+                            eq = smt_and(eq, smt_implies(is_this, peq))
+                        } else if rtag.expr == tag_lit {
+                            return ("false", ctx.fail_unsupported("NOT_CHECKED: missing active enum payload `" + rpk + "` in equality comparison"))
                         }
-                        pi += 1
+                    } else if ltag.expr == tag_lit || (rp_opt.is_none() && rtag.expr == tag_lit) {
+                        return ("false", ctx.fail_unsupported("NOT_CHECKED: missing active enum payload `" + lpk + "` in equality comparison"))
                     }
+                    pi += 1
                 }
-                vi += 1
             }
+            vi += 1
         }
         return (eq, ctx)
     }
@@ -1709,27 +1724,37 @@ fn hir_type_is_std_axioms(hir: TypedHir, tid: TypeId) -> bool {
     return def_pkg == "std.contracts.axioms"
 }
 
-fn hir_fn_is_std_axioms(hir: TypedHir, f: HirFunc) -> bool {
-    if f.is_extern { return false }
-    // Anti-hijack: resolve monomorphization origin; a non-imported local function can only
-    // belong to `std.contracts.axioms` when the module's exact dotted package name matches
-    // `std.contracts.axioms` (blocks `package std_contracts_axioms` underscore spoofing).
-    let mut origin_imported = f.is_imported
-    if !origin_imported {
-        if let Some(orig_id) = hir.mono_origin_fn.get(hir_i64(f.def_id)) {
-            if hir_i64(orig_id) < hir.funcs.len() {
-                origin_imported = hir.funcs.index_get(hir_i64(orig_id)).is_imported
+fn hir_fn_defining_pkg(hir: TypedHir, f: HirFunc) -> String {
+    let mut fid = f.def_id
+    let mut hops: i64 = 0
+    while hops < 4 {
+        if let Some(oid) = hir.mono_origin_fn.get(hir_i64(fid)) {
+            if oid != fid && hir_i64(oid) < hir.funcs.len() {
+                fid = oid
+                hops += 1
+                continue
             }
         }
+        break
     }
-    if !origin_imported && hir.module.pkg_name != "std.contracts.axioms" {
-        return false
+    let orig = hir.funcs.index_get(hir_i64(fid))
+    if !orig.is_imported {
+        return hir.module.pkg_name
     }
-    let lstr = hir.pool.sym_text(f.link_sym)
-    if starts_with(lstr, "kova_fn_std_contracts_axioms__") { return true }
-    if starts_with(lstr, "kova_fn_std_contracts_axioms$h") { return true }
-    if contains(lstr, "__std_contracts_axioms$h") { return true }
-    return false
+    if let Some(ap) = hir.attributes.get("$fn_pkg$" + fmt_i64(hir_i64(fid))) {
+        return ap
+    }
+    if let Some(gp) = hir.generic_providers.get(hir_i64(fid)) {
+        return gp
+    }
+    return ""
+}
+
+fn hir_fn_is_std_axioms(hir: TypedHir, f: HirFunc) -> bool {
+    if f.is_extern { return false }
+    // Anti-hijack: require the exact dotted defining package `std.contracts.axioms`
+    // (blocks both local AND imported `package std_contracts_axioms` spoofing).
+    return hir_fn_defining_pkg(hir, f) == "std.contracts.axioms"
 }
 
 fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (bool, SymVal, VerifyCtx) {
@@ -2483,7 +2508,113 @@ fn bind_measure_val(hir: TypedHir, st: SymState, env: MeasureEnv, name: String, 
     }
 }
 
+struct MeasureScope {
+    names: DomainVec[String],
+    local_ids: DomainVec[u32],
+    ambiguous: DomainVec[String],
+}
+
+impl MeasureScope {
+    fn new() -> MeasureScope {
+        return MeasureScope {
+            names: DomainVec[String].with_capacity(16),
+            local_ids: DomainVec[u32].with_capacity(16),
+            ambiguous: DomainVec[String].with_capacity(4),
+        }
+    }
+
+    fn destroy(self) -> void {
+        self.names.destroy()
+        self.local_ids.destroy()
+        self.ambiguous.destroy()
+    }
+
+    fn record(self, name: String, lid: u32) -> void {
+        let mut i: i64 = 0
+        while i < self.names.len() {
+            if self.local_ids.index_get(i) == lid { return }
+            if self.names.index_get(i) == name {
+                // Two distinct live locals share `name` in pre-loop state: mark ambiguous!
+                let mut ai: i64 = 0
+                while ai < self.ambiguous.len() {
+                    if self.ambiguous.index_get(ai) == name { return }
+                    ai += 1
+                }
+                self.ambiguous.push(name)
+                return
+            }
+            i += 1
+        }
+        self.names.push(name)
+        self.local_ids.push(lid)
+    }
+
+    fn is_ambiguous(self, name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.ambiguous.len() {
+            if self.ambiguous.index_get(i) == name { return true }
+            i += 1
+        }
+        return false
+    }
+}
+
+fn snapshot_measure_scope(hir: TypedHir, st: SymState, f: HirFunc) -> MeasureScope {
+    let scope = MeasureScope.new()
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        let pname = hir.pool.sym_text(pm.name_sym)
+        if st.get(local_key(pm.local_id)).is_some() {
+            scope.record(pname, pm.local_id)
+        }
+        pi += 1
+    }
+    if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let mut li: i64 = 0
+        while li < hir_i64(body.local_len) {
+            let lid = body.local_start + builtin.truncate[u32](li)
+            if hir_i64(lid) < hir.locals.len() {
+                let loc = hir.locals.index_get(hir_i64(lid))
+                let lname = hir.pool.sym_text(loc.name_sym)
+                if st.get(local_key(lid)).is_some() {
+                    scope.record(lname, lid)
+                }
+            }
+            li += 1
+        }
+    }
+    return scope
+}
+
+fn build_measure_env_from_scope(hir: TypedHir, st: SymState, scope: MeasureScope) -> MeasureEnv {
+    let env = MeasureEnv.new()
+    let mut ai: i64 = 0
+    while ai < scope.ambiguous.len() {
+        env.mark_ambiguous(scope.ambiguous.index_get(ai))
+        ai += 1
+    }
+    let mut i: i64 = 0
+    while i < scope.names.len() {
+        let nm = scope.names.index_get(i)
+        let lid = scope.local_ids.index_get(i)
+        if !scope.is_ambiguous(nm) {
+            if let Some(v) = st.get(local_key(lid)) {
+                bind_measure_val(hir, st, env, nm, v, 0)
+            }
+        }
+        i += 1
+    }
+    return env
+}
+
 fn build_measure_env_from_state(hir: TypedHir, st: SymState, f: HirFunc, include_body_locals: bool) -> MeasureEnv {
+    if include_body_locals {
+        let scope = snapshot_measure_scope(hir, st, f)
+        defer scope.destroy()
+        return build_measure_env_from_scope(hir, st, scope)
+    }
     let env = MeasureEnv.new()
     let mut pi: i64 = 0
     while pi < hir_i64(f.param_len) {
@@ -2493,21 +2624,6 @@ fn build_measure_env_from_state(hir: TypedHir, st: SymState, f: HirFunc, include
             bind_measure_val(hir, st, env, pname, v, 0)
         }
         pi += 1
-    }
-    if include_body_locals && f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
-        let body = hir.bodies.index_get(hir_i64(f.body_id))
-        let mut li: i64 = 0
-        while li < hir_i64(body.local_len) {
-            let lid = body.local_start + builtin.truncate[u32](li)
-            if hir_i64(lid) < hir.locals.len() {
-                let loc = hir.locals.index_get(hir_i64(lid))
-                let lname = hir.pool.sym_text(loc.name_sym)
-                if let Some(v) = st.get(local_key(lid)) {
-                    bind_measure_val(hir, st, env, lname, v, 0)
-                }
-            }
-            li += 1
-        }
     }
     return env
 }
@@ -2522,9 +2638,11 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     if callee.is_extern || callee.body_id == HIR_NONE || hir_i64(callee.body_id) >= ctx.hir.bodies.len() {
         return (sym_void(), ctx.fail_unsupported("cannot verify call to extern/bodyless function `" + cname + "`"))
     }
-    let is_recursive_edge = ctx.in_call_stack(callee_id) ||
-        (ctx.root_fn_id != HIR_NONE && hir_fn_can_reach(ctx.hir, callee_id, ctx.root_fn_id))
-    if !is_recursive_edge && ctx.inline_depth >= 6 {
+    let can_reach_root = ctx.root_fn_id != HIR_NONE && hir_fn_can_reach(ctx.hir, callee_id, ctx.root_fn_id)
+    let is_mutual_or_self_rec = ctx.in_call_stack(callee_id) || can_reach_root
+    let is_nonmutual_rec = !is_mutual_or_self_rec && hir_fn_is_recursive(ctx.hir, callee_id)
+    let is_modular_rec = is_mutual_or_self_rec || is_nonmutual_rec
+    if !is_modular_rec && ctx.inline_depth >= 6 {
         return (sym_void(), ctx.fail_unsupported("deeply nested call to `" + cname + "` exceeds inline limit"))
     }
     // Reject inlining calls that mutate caller state via `mut` / `[]mut` / `&mut` / `*mut` parameters.
@@ -2648,51 +2766,95 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
         }
     }
 
-    // ── Modular Recursive Call Verification (Single & Mutual Recursion) ───────
+    // ── Modular Recursive Call Verification (Single, Mutual & Non-Mutual) ────
     // Checks well-founded `@decreases` termination obligations separately from
     // partial correctness (`kind: "termination"` vs `kind: "ensures"`), and
     // applies the callee's `@ensures` specification modularly as the induction hypothesis.
-    if is_recursive_edge {
+    // Non-mutual calls to a recursive function `B` are ALWAYS handled modularly on entry
+    // (never inlined, never comparing `B`'s measure against the caller's measure).
+    if is_modular_rec {
         if ctx.proof_mode == "exact" { ctx.proof_mode = "inductive" }
-        let cscan = extract_decreases_for_line(ctx.source_text, builtin.to[i64](callee.span.line))
+        let root_file_id = if ctx.root_fn_id != HIR_NONE && hir_i64(ctx.root_fn_id) < ctx.hir.funcs.len() {
+            ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).span.file_id
+        } else {
+            callee.span.file_id
+        }
+        if callee.span.file_id != root_file_id {
+            ctx.has_self_override = saved_self_ov
+            ctx.has_param_result = saved_res_ov
+            ctx.in_ghost_eval = saved_ghost_eval
+            return (sym_void(), ctx.fail_unsupported("NOT_CHECKED: recursive callee `" + cname + "` is defined in another file; cross-file `@decreases` lookup is not yet supported"))
+        }
+        let cscan = extract_decreases_for_span(ctx.source_text, builtin.to[i64](callee.span.line), builtin.to[i64](callee.span.col))
         if cscan.error != "" {
             ctx.has_self_override = saved_self_ov
             ctx.has_param_result = saved_res_ov
             ctx.in_ghost_eval = saved_ghost_eval
             return (sym_void(), ctx.fail_unsupported(cscan.error))
         }
-        if !ctx.has_entry_measure || !cscan.found {
-            ctx.add_vc(
-                "termination_missing_measure_" + cname,
-                "termination",
-                "recursive call to `" + cname + "` requires `@decreases(...)` on both caller and callee",
-                callee.span,
-                smt_not(callee_st.path_cond),
-            )
-        } else {
-            let menv = build_measure_env_from_state(ctx.hir, callee_st, callee, false)
-            let mev = eval_decreases_measure(cscan.expr_text, menv)
-            menv.destroy()
-            if !mev.ok {
-                ctx.has_self_override = saved_self_ov
-                ctx.has_param_result = saved_res_ov
-                ctx.in_ghost_eval = saved_ghost_eval
-                return (sym_void(), ctx.fail_unsupported(mev.error))
+        if is_mutual_or_self_rec {
+            if !ctx.has_entry_measure || !cscan.found {
+                ctx.add_vc(
+                    "termination_missing_measure_" + cname,
+                    "termination",
+                    "recursive call to `" + cname + "` requires `@decreases(...)` on both caller and callee",
+                    callee.span,
+                    smt_not(callee_st.path_cond),
+                )
+            } else {
+                let menv = build_measure_env_from_state(ctx.hir, callee_st, callee, false)
+                let mev = eval_decreases_measure(cscan.expr_text, menv)
+                menv.destroy()
+                if !mev.ok {
+                    ctx.has_self_override = saved_self_ov
+                    ctx.has_param_result = saved_res_ov
+                    ctx.in_ghost_eval = saved_ghost_eval
+                    return (sym_void(), ctx.fail_unsupported(mev.error))
+                }
+                ctx.add_vc(
+                    "termination_nonneg_" + cname,
+                    "termination",
+                    "termination measure `@decreases(" + cscan.expr_text + ")` at recursive call to `" + cname + "` must be non-negative (>= 0) and well-defined",
+                    callee.span,
+                    smt_implies(callee_st.path_cond, smt_and(mev.well_defined, "(bvsge " + mev.smt_expr + " (_ bv0 64))")),
+                )
+                ctx.add_vc(
+                    "termination_decreases_" + cname,
+                    "termination",
+                    "termination measure `@decreases(" + cscan.expr_text + ")` at recursive call to `" + cname + "` must strictly decrease (< `@decreases(" + ctx.entry_measure_src + ")`)",
+                    callee.span,
+                    smt_implies(callee_st.path_cond, "(bvslt " + mev.smt_expr + " " + ctx.entry_measure_smt + ")"),
+                )
             }
-            ctx.add_vc(
-                "termination_nonneg_" + cname,
-                "termination",
-                "termination measure `@decreases(" + cscan.expr_text + ")` at recursive call to `" + cname + "` must be non-negative (>= 0) and well-defined",
-                callee.span,
-                smt_implies(callee_st.path_cond, smt_and(mev.well_defined, "(bvsge " + mev.smt_expr + " (_ bv0 64))")),
-            )
-            ctx.add_vc(
-                "termination_decreases_" + cname,
-                "termination",
-                "termination measure `@decreases(" + cscan.expr_text + ")` at recursive call to `" + cname + "` must strictly decrease (< `@decreases(" + ctx.entry_measure_src + ")`)",
-                callee.span,
-                smt_implies(callee_st.path_cond, "(bvslt " + mev.smt_expr + " " + ctx.entry_measure_smt + ")"),
-            )
+        } else {
+            // Non-mutual call to recursive `B`: verify `B` carries `@decreases` and is non-negative
+            // & well-defined on entry; `B`'s own recursive step is verified when `B` is checked.
+            if !cscan.found {
+                ctx.add_vc(
+                    "termination_missing_measure_" + cname,
+                    "termination",
+                    "call to recursive callee `" + cname + "` requires `@decreases(...)` on `" + cname + "`",
+                    callee.span,
+                    smt_not(callee_st.path_cond),
+                )
+            } else {
+                let menv = build_measure_env_from_state(ctx.hir, callee_st, callee, false)
+                let mev = eval_decreases_measure(cscan.expr_text, menv)
+                menv.destroy()
+                if !mev.ok {
+                    ctx.has_self_override = saved_self_ov
+                    ctx.has_param_result = saved_res_ov
+                    ctx.in_ghost_eval = saved_ghost_eval
+                    return (sym_void(), ctx.fail_unsupported(mev.error))
+                }
+                ctx.add_vc(
+                    "termination_nonneg_" + cname,
+                    "termination",
+                    "termination measure `@decreases(" + cscan.expr_text + ")` on entry to recursive callee `" + cname + "` must be non-negative (>= 0) and well-defined",
+                    callee.span,
+                    smt_implies(callee_st.path_cond, smt_and(mev.well_defined, "(bvsge " + mev.smt_expr + " (_ bv0 64))")),
+                )
+            }
         }
 
         // Declare symbolic return value and assume callee `@ensures` + return struct `@invariant`.
@@ -2758,6 +2920,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     ctx.in_old_eval = saved_in_old
     defer end_st.destroy()
     if ctx.unsupported != "" { return (sym_void(), ctx) }
+    caller_st.aborted = smt_or(caller_st.aborted, smt_and(caller_st.active(), end_st.aborted))
 
     let ret_ty = smt_type_from_hir(ctx.hir, callee.ret_type)
     if ret_ty.is_void { return (sym_void(), ctx) }
@@ -3011,7 +3174,12 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         }
         let ty = smt_type_from_hir(ctx.hir, e.type_id)
         if !ty.is_array {
-            return (sym_void(), ctx.fail_unsupported("unsupported array literal element type"))
+            let reason = if starts_with(ty.type_name, "NOT_CHECKED:") {
+                ty.type_name
+            } else {
+                "unsupported array literal element type"
+            }
+            return (sym_void(), ctx.fail_unsupported(reason))
         }
         ctx.script.uses_arrays = true
         let arr_sort = smt_array_sort(ty.elem_bits, ty.elem_is_bool)
@@ -3482,6 +3650,22 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32]
     if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
         let astart = hir_i64(ex.data1)
         let alen = hir_i64(ex.data2)
+        if ex.kind == HIR_EXPR_CALL && (ex.flags & HIR_EFLAG_BUILTIN) != 0 && alen >= 1 &&
+           hir.pool.sym_text(ex.data3) == "$prim.maybe_uninit_write" {
+            let recv_eid = hir.extra_u32.index_get(astart)
+            if recv_eid != HIR_NONE && hir_i64(recv_eid) < hir.exprs.len() {
+                let mut target = hir.exprs.index_get(hir_i64(recv_eid))
+                let mut d: i64 = 0
+                while d < 16 && (target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX) &&
+                      target.data0 != HIR_NONE && hir_i64(target.data0) < hir.exprs.len() {
+                    target = hir.exprs.index_get(hir_i64(target.data0))
+                    d += 1
+                }
+                if target.kind == HIR_EXPR_LOCAL {
+                    push_unique_local(out, target.data0)
+                }
+            }
+        }
         let mut ai: i64 = 0
         while ai < alen {
             collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
@@ -3696,16 +3880,35 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         step_st.aborted = "false"
 
         // Optional `@decreases(...)` termination measure on inductive `while` loops.
-        let ldec = extract_decreases_for_line(ctx.source_text, builtin.to[i64](s.span.line))
+        let cur_fn_id = if ctx.call_stack.len() > 0 {
+            ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+        } else {
+            ctx.root_fn_id
+        }
+        let root_file_id = if ctx.root_fn_id != HIR_NONE && hir_i64(ctx.root_fn_id) < ctx.hir.funcs.len() {
+            ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).span.file_id
+        } else {
+            s.span.file_id
+        }
+        let ldec = if s.span.file_id == root_file_id {
+            extract_decreases_for_span(ctx.source_text, builtin.to[i64](s.span.line), builtin.to[i64](s.span.col))
+        } else {
+            extract_decreases_for_line("", 0)
+        }
         if ldec.error != "" {
             step_st.destroy()
             return (st, ctx.fail_unsupported(ldec.error))
         }
         let mut has_ldec = false
         let mut ldec_pre_smt = ""
-        if ldec.found && ctx.root_fn_id != HIR_NONE && hir_i64(ctx.root_fn_id) < ctx.hir.funcs.len() {
-            let rf = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id))
-            let menv_pre = build_measure_env_from_state(ctx.hir, step_st, rf, true)
+        let lscope = if ldec.found && cur_fn_id != HIR_NONE && hir_i64(cur_fn_id) < ctx.hir.funcs.len() {
+            snapshot_measure_scope(ctx.hir, step_st, ctx.hir.funcs.index_get(hir_i64(cur_fn_id)))
+        } else {
+            MeasureScope.new()
+        }
+        defer lscope.destroy()
+        if ldec.found && cur_fn_id != HIR_NONE && hir_i64(cur_fn_id) < ctx.hir.funcs.len() {
+            let menv_pre = build_measure_env_from_scope(ctx.hir, step_st, lscope)
             let mev_pre = eval_decreases_measure(ldec.expr_text, menv_pre)
             menv_pre.destroy()
             if !mev_pre.ok {
@@ -3736,9 +3939,8 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         ctx = n4
         ctx.add_vc("loop_invariant_step", "loop_invariant_step",
             "loop invariant must be preserved by loop body", s.span, smt_implies(step_live, inv_post))
-        if has_ldec && ctx.root_fn_id != HIR_NONE && hir_i64(ctx.root_fn_id) < ctx.hir.funcs.len() {
-            let rf = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id))
-            let menv_post = build_measure_env_from_state(ctx.hir, body_end, rf, true)
+        if has_ldec {
+            let menv_post = build_measure_env_from_scope(ctx.hir, body_end, lscope)
             let mev_post = eval_decreases_measure(ldec.expr_text, menv_post)
             menv_post.destroy()
             if !mev_post.ok {
@@ -3784,6 +3986,30 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
 
     // Bounded unrolling mode (explicitly labeled as bounded — never claims unbounded proof!).
     ctx.proof_mode = "bounded"
+    let cur_fn_id_b = if ctx.call_stack.len() > 0 {
+        ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+    } else {
+        ctx.root_fn_id
+    }
+    let root_file_id_b = if ctx.root_fn_id != HIR_NONE && hir_i64(ctx.root_fn_id) < ctx.hir.funcs.len() {
+        ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).span.file_id
+    } else {
+        s.span.file_id
+    }
+    let bdec = if s.span.file_id == root_file_id_b {
+        extract_decreases_for_span(ctx.source_text, builtin.to[i64](s.span.line), builtin.to[i64](s.span.col))
+    } else {
+        extract_decreases_for_line("", 0)
+    }
+    if bdec.error != "" {
+        return (st, ctx.fail_unsupported(bdec.error))
+    }
+    let bscope = if bdec.found && cur_fn_id_b != HIR_NONE && hir_i64(cur_fn_id_b) < ctx.hir.funcs.len() {
+        snapshot_measure_scope(ctx.hir, st, ctx.hir.funcs.index_get(hir_i64(cur_fn_id_b)))
+    } else {
+        MeasureScope.new()
+    }
+    defer bscope.destroy()
     let outer_path = st.path_cond
     let outer_broken = st.broken
     let outer_continued = st.continued
@@ -3800,6 +4026,23 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         ctx = n1
         if ctx.unsupported != "" { return (cur_st, ctx) }
         let guard = smt_and(cur_st.active(), cv.expr)
+        let mut bdec_pre_smt = ""
+        if bdec.found {
+            let menv_pre = build_measure_env_from_scope(ctx.hir, cur_st, bscope)
+            let mev_pre = eval_decreases_measure(bdec.expr_text, menv_pre)
+            menv_pre.destroy()
+            if !mev_pre.ok {
+                return (cur_st, ctx.fail_unsupported(mev_pre.error))
+            }
+            bdec_pre_smt = mev_pre.smt_expr
+            ctx.add_vc(
+                "loop_termination_nonneg",
+                "termination",
+                "loop `@decreases(" + bdec.expr_text + ")` must be non-negative (>= 0) and well-defined when loop guard holds",
+                s.span,
+                smt_implies(guard, smt_and(mev_pre.well_defined, "(bvsge " + bdec_pre_smt + " (_ bv0 64))")),
+            )
+        }
         let (next_step, ns1) = ctx.bind_ssa("bstep", "(_ BitVec 64)", smt_ite(guard, "(bvadd " + step_sym + " (_ bv1 64))", step_sym))
         ctx = ns1
         step_sym = next_step
@@ -3810,6 +4053,30 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         let (_bv, mut body_out, n2) = eval_block(ctx, body_in, s.data1)
         ctx = n2
         if ctx.unsupported != "" { body_out.destroy(); return (cur_st, ctx) }
+        if bdec.found {
+            let step_live = smt_and(guard, smt_and(smt_not(body_out.returned), smt_and(smt_not(body_out.broken), smt_not(body_out.aborted))))
+            let menv_post = build_measure_env_from_scope(ctx.hir, body_out, bscope)
+            let mev_post = eval_decreases_measure(bdec.expr_text, menv_post)
+            menv_post.destroy()
+            if !mev_post.ok {
+                body_out.destroy()
+                return (cur_st, ctx.fail_unsupported(mev_post.error))
+            }
+            ctx.add_vc(
+                "loop_termination_nonneg_post",
+                "termination",
+                "loop `@decreases(" + bdec.expr_text + ")` must remain non-negative (>= 0) and well-defined after iteration",
+                s.span,
+                smt_implies(step_live, smt_and(mev_post.well_defined, "(bvsge " + mev_post.smt_expr + " (_ bv0 64))")),
+            )
+            ctx.add_vc(
+                "loop_termination_decreases",
+                "termination",
+                "loop `@decreases(" + bdec.expr_text + ")` must strictly decrease in every iteration",
+                s.span,
+                smt_implies(step_live, "(bvslt " + mev_post.smt_expr + " " + bdec_pre_smt + ")"),
+            )
+        }
         body_out.continued = "false"
         let (merged, n3) = merge_states(ctx, guard, body_out, cur_st, cur_st.path_cond)
         ctx = n3
@@ -5207,13 +5474,11 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
     }
 
     // 2b. Check function-level `@decreases(...)` termination measure on entry (if present).
-    let fdec = extract_decreases_for_line(ctx.source_text, builtin.to[i64](f.span.line))
+    let fdec = extract_decreases_for_span(ctx.source_text, builtin.to[i64](f.span.line), builtin.to[i64](f.span.col))
     if fdec.error != "" {
         let tps = ctx.trusted_premises
         st.destroy()
-        ctx.script.destroy()
-        ctx.vcs.destroy()
-        ctx.call_stack.destroy()
+        destroy_verify_ctx_resources(ctx)
         return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: fdec.error, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
     }
     if fdec.found {
@@ -5223,9 +5488,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         if !mev.ok {
             let tps = ctx.trusted_premises
             st.destroy()
-            ctx.script.destroy()
-            ctx.vcs.destroy()
-            ctx.call_stack.destroy()
+            destroy_verify_ctx_resources(ctx)
             return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: mev.error, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
         }
         ctx.has_entry_measure = true
