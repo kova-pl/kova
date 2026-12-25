@@ -8,20 +8,37 @@ package kova_stage1
 
 import doc_tags.{
     DOC_TAGS_SCHEMA, DocTagDecl, DocTagEntry, DocTagReport,
-    doc_tags_analyze_file, doc_tags_append_canonical_records, doc_tags_decl_qualified,
-    doc_tags_has_exact, doc_tags_hash_canonical_records, doc_tags_owner_short,
-    doc_tags_render_json, doc_tags_render_json_exact,
+    doc_tags_analyze_file, doc_tags_append_canonical_records, doc_tags_collect_pkg_symbols,
+    doc_tags_decl_qualified, doc_tags_has_exact, doc_tags_hash_canonical_records,
+    doc_tags_owner_short, doc_tags_render_json, doc_tags_render_json_exact,
 }
 import kova_query_graph.{QueryDb}
 import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
-import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.collections.{HashSet, Vec}
 import std.json.{JsonBuilder}
-import std.text.{contains}
 
-fn sema_nl_add_unique(list: String, item: String) -> String {
-    if item == "" { return list }
-    if contains("\n" + list + "\n", "\n" + item + "\n") { return list }
-    return if list == "" { item } else { list + "\n" + item }
+fn sema_buf_add_unique(mut seen: HashSet[String], mut buf: Bytes, item: String) {
+    if item == "" { return }
+    if !seen.insert(item) { return }
+    if !buf.is_empty() { let _ = buf.push_byte(10) }
+    let _ = buf.append_str(item)
+}
+
+fn sema_buf_add_nl_list(mut seen: HashSet[String], mut buf: Bytes, nl_list: String) {
+    let n = str_len(nl_list)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || str_at(nl_list, i) == 10 {
+            if i > start {
+                sema_buf_add_unique(mut seen, mut buf, str_slice(nl_list, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
 }
 
 fn sema_json_str_array(mut json: JsonBuilder, field: String, nl_list: String) {
@@ -90,53 +107,50 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     let exports = db.pkg_exports.index_get(pid)
     let he = db.pkg_hirs.index_get(pid)
 
-    // First pass: gather cross-file symbols and @test names across the entry package.
-    let mut pkg_syms_nl = ""
-    let mut pkg_tests_nl = ""
+    // First pass: gather cross-file symbols and @test names in O(N) using HashSet + Bytes.
+    let mut seen_syms = HashSet[String].new()
+    let mut seen_tests = HashSet[String].new()
+    let mut pkg_syms_buf = Bytes.new()
+    let mut pkg_tests_buf = Bytes.new()
     for f in exports.exports.funcs {
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, f.name)
-        if f.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, f.pkg_name + "." + f.name) }
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, f.name)
+        if f.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, f.pkg_name + "." + f.name) }
     }
     for ty in exports.exports.types {
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, ty.name)
-        if ty.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, ty.pkg_name + "." + ty.name) }
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, ty.name)
+        if ty.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, ty.pkg_name + "." + ty.name) }
     }
     for tr in exports.exports.traits {
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, tr.name)
-        if tr.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, tr.pkg_name + "." + tr.name) }
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, tr.name)
+        if tr.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, tr.pkg_name + "." + tr.name) }
     }
     for c in exports.exports.consts {
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, c.name)
-        if c.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, c.pkg_name + "." + c.name) }
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, c.name)
+        if c.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, c.pkg_name + "." + c.name) }
     }
 
-    let mut fi: i64 = 0
-    while fi < pkg_rec.file_ids.len() {
-        let fid = qdb_i64(pkg_rec.file_ids.index_get(fi))
-        let f_rec = db.files.index_get(fid)
-        let pre = doc_tags_analyze_file(f_rec.path, f_rec.content, pkg_rec.pkg_name, "", "")
-        for d in pre.decls.as_slice() {
-            pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, d.name)
-            pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, d.qualified_name)
-            let short_owner = doc_tags_owner_short(d.owner)
-            if short_owner != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, short_owner + "." + d.name) }
-            if d.is_test {
-                pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, d.name)
-                pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, d.qualified_name)
-                if short_owner != "" { pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, short_owner + "." + d.name) }
-            }
+    if pkg_rec.file_ids.len() > 1 {
+        let mut fi: i64 = 0
+        while fi < pkg_rec.file_ids.len() {
+            let fid = qdb_i64(pkg_rec.file_ids.index_get(fi))
+            let f_rec = db.files.index_get(fid)
+            let (_, f_syms, f_tests) = doc_tags_collect_pkg_symbols(f_rec.content, pkg_rec.pkg_name)
+            sema_buf_add_nl_list(mut seen_syms, mut pkg_syms_buf, f_syms)
+            sema_buf_add_nl_list(mut seen_tests, mut pkg_tests_buf, f_tests)
+            fi += 1
         }
-        fi += 1
     }
+    let pkg_syms_nl = pkg_syms_buf.to_str() catch { "" }
+    let pkg_tests_nl = pkg_tests_buf.to_str() catch { "" }
 
     // Second pass: analyze each entry file with full package symbol + @test resolution.
     let mut reports = Vec[DocTagReport].new()
-    fi = 0
-    while fi < pkg_rec.file_ids.len() {
-        let fid = qdb_i64(pkg_rec.file_ids.index_get(fi))
+    let mut fi2: i64 = 0
+    while fi2 < pkg_rec.file_ids.len() {
+        let fid = qdb_i64(pkg_rec.file_ids.index_get(fi2))
         let f_rec = db.files.index_get(fid)
         reports.push(doc_tags_analyze_file(f_rec.path, f_rec.content, pkg_rec.pkg_name, pkg_syms_nl, pkg_tests_nl))
-        fi += 1
+        fi2 += 1
     }
 
     let mut json = JsonBuilder.create()
@@ -158,14 +172,13 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
 
     // Symbols array: preserve all exported funcs, attach unified doc_tags via exact
     // qualified match, and append remaining scanned declarations without duplicates.
-    let mut emitted_nl = ""
+    let mut emitted = HashSet[String].new()
     json.begin_field_array("symbols")
     for f in exports.exports.funcs {
         let name = f.name
         let owner_short = doc_tags_owner_short(f.owner_type)
         let qualified = doc_tags_decl_qualified(f.pkg_name, owner_short, name)
-        if contains("\n" + emitted_nl + "\n", "\n" + qualified + "\n") { continue }
-        emitted_nl = sema_nl_add_unique(emitted_nl, qualified)
+        if !emitted.insert(qualified) { continue }
         json.begin_object()
         json.field_str("kind", "fn")
         json.field_str("name", name)
@@ -180,7 +193,7 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
         let mut matched_line: i64 = 0
         for r in reports.as_slice() {
             if let Some(d) = sema_find_exported_fn_decl(r.decls.as_slice(), name, owner_short, qualified) {
-                emitted_nl = sema_nl_add_unique(emitted_nl, d.qualified_name)
+                let _ = emitted.insert(d.qualified_name)
                 matched_doc = d.raw_doc
                 matched_file = r.file
                 matched_line = d.line
@@ -199,8 +212,7 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     for r in reports.as_slice() {
         for d in r.decls.as_slice() {
             if d.kind == "field" || d.kind == "variant" { continue }
-            if contains("\n" + emitted_nl + "\n", "\n" + d.qualified_name + "\n") { continue }
-            emitted_nl = sema_nl_add_unique(emitted_nl, d.qualified_name)
+            if !emitted.insert(d.qualified_name) { continue }
             json.begin_object()
             json.field_str("kind", d.kind)
             json.field_str("name", d.name)

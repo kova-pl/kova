@@ -10,7 +10,8 @@
 //!   and compact Page-0 `doc_ref` pointers (0 bytes of doc body).
 package kova_stage1
 
-import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.collections.{HashSet, Vec}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
@@ -204,10 +205,28 @@ fn dt_parse_fence(text: String) -> (i64, i64, String) {
     return (marker, count, byte_slice(text, indent + count, n))
 }
 
+fn dt_buf_push_str(mut buf: Bytes, s: String) {
+    if s != "" { let _ = buf.append_str(s) }
+}
+
+fn dt_buf_push_byte(mut buf: Bytes, b: u8) {
+    let _ = buf.push_byte(b)
+}
+
+fn dt_buf_push_line(mut buf: Bytes, s: String) {
+    if !buf.is_empty() { let _ = buf.push_byte(10) }
+    if s != "" { let _ = buf.append_str(s) }
+}
+
+fn dt_buf_finish(buf: Bytes) -> String {
+    return buf.to_str() catch { "" }
+}
+
 // Scan source into doc comment lines and a comment/string-masked mirror (same byte length as source).
+// Uses a single pre-sized Bytes buffer (O(N) time and memory even on 1MB+ stdlib tables).
 fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_offsets: Vec[i64]) -> String {
     let n = byte_len(source)
-    let mut mask_parts = Vec[String].new()
+    let mut mask = Bytes.with_capacity(n)
     line_offsets.push(0)
     let mut i: i64 = 0
     let mut line: i64 = 1
@@ -217,7 +236,7 @@ fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_of
         let ch = byte_at(source, i)
         let next = if i + 1 < n { byte_at(source, i + 1) } else { 0 }
         if ch == 34 || ch == 39 {
-            if i > chunk_start { mask_parts.push(byte_slice(source, chunk_start, i)) }
+            if i > chunk_start { dt_buf_push_str(mut mask, byte_slice(source, chunk_start, i)) }
             let start = i
             i += 1
             while i < n {
@@ -227,23 +246,21 @@ fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_of
                 else if c == ch { break }
             }
             let mut p = start
-            let mut blank = ""
             while p < i {
                 let c = byte_at(source, p)
                 if c == 10 {
-                    blank = blank + "\n"
+                    dt_buf_push_byte(mut mask, 10)
                     line += 1
                     line_begin = p + 1
                     line_offsets.push(p + 1)
                 } else {
-                    blank = blank + " "
+                    dt_buf_push_byte(mut mask, 32)
                 }
                 p += 1
             }
-            mask_parts.push(blank)
             chunk_start = i
         } else if ch == 47 && next == 42 {
-            if i > chunk_start { mask_parts.push(byte_slice(source, chunk_start, i)) }
+            if i > chunk_start { dt_buf_push_str(mut mask, byte_slice(source, chunk_start, i)) }
             let start = i
             let mut depth: i64 = 1
             i += 2
@@ -255,23 +272,21 @@ fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_of
                 else { i += 1 }
             }
             let mut p = start
-            let mut blank = ""
             while p < i {
                 let c = byte_at(source, p)
                 if c == 10 {
-                    blank = blank + "\n"
+                    dt_buf_push_byte(mut mask, 10)
                     line += 1
                     line_begin = p + 1
                     line_offsets.push(p + 1)
                 } else {
-                    blank = blank + " "
+                    dt_buf_push_byte(mut mask, 32)
                 }
                 p += 1
             }
-            mask_parts.push(blank)
             chunk_start = i
         } else if ch == 47 && next == 47 {
-            if i > chunk_start { mask_parts.push(byte_slice(source, chunk_start, i)) }
+            if i > chunk_start { dt_buf_push_str(mut mask, byte_slice(source, chunk_start, i)) }
             let start = i
             while i < n && byte_at(source, i) != 10 { i += 1 }
             let marker = if start + 2 < i { byte_at(source, start + 2) } else { 0 }
@@ -293,9 +308,10 @@ fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_of
                 })
             }
             let mut p = start
-            let mut blank = ""
-            while p < i { blank = blank + " "; p += 1 }
-            mask_parts.push(blank)
+            while p < i {
+                dt_buf_push_byte(mut mask, 32)
+                p += 1
+            }
             chunk_start = i
         } else {
             if ch == 10 {
@@ -306,11 +322,9 @@ fn dt_scan_doc_lines(source: String, mut doc_lines: Vec[DocTagLine], mut line_of
             i += 1
         }
     }
-    if chunk_start < n { mask_parts.push(byte_slice(source, chunk_start, n)) }
+    if chunk_start < n { dt_buf_push_str(mut mask, byte_slice(source, chunk_start, n)) }
     line_offsets.push(n)
-    let mut joined = ""
-    for part in mask_parts.as_slice() { joined = joined + part }
-    return joined
+    return dt_buf_finish(mask)
 }
 
 fn dt_line_of_offset(offsets: []i64, pos: i64) -> i64 {
@@ -411,14 +425,14 @@ fn dt_doc_block_above(doc_lines: []DocTagLine, mask: String, offsets: []i64, dec
         if prev.is_module || prev.line != cur.line - 1 { break }
         start_idx -= 1
     }
-    let mut out = ""
+    let mut out = Bytes.new()
     let mut k = start_idx
     while k <= end_idx {
-        if k > start_idx { out = out + "\n" }
-        out = out + doc_lines[k].text
+        if k > start_idx { dt_buf_push_byte(mut out, 10) }
+        dt_buf_push_str(mut out, doc_lines[k].text)
         k += 1
     }
-    return (out, doc_lines[start_idx].line)
+    return (dt_buf_finish(out), doc_lines[start_idx].line)
 }
 
 pub fn doc_tags_doc_before_decl(source: String, decl_line: i64) -> String {
@@ -747,27 +761,27 @@ fn dt_unescape_quoted(raw: String) -> (String, bool) {
     let s = trim(raw)
     let n = byte_len(s)
     if n < 2 || byte_at(s, 0) != 34 || byte_at(s, n - 1) != 34 { return ("", false) }
-    let mut out = ""
+    let mut out = Bytes.with_capacity(n)
     let mut i: i64 = 1
     while i < n - 1 {
         let c = byte_at(s, i)
         if c == 92 {
             if i + 1 >= n - 1 { return ("", false) }
             let esc = byte_at(s, i + 1)
-            if esc == 34 { out = out + "\"" }
-            else if esc == 92 { out = out + "\\" }
-            else if esc == 110 { out = out + "\n" }
-            else if esc == 116 { out = out + "\t" }
-            else if esc == 114 { out = out + "\r" }
-            else { out = out + byte_slice(s, i + 1, i + 2) }
+            if esc == 34 { dt_buf_push_byte(mut out, 34) }
+            else if esc == 92 { dt_buf_push_byte(mut out, 92) }
+            else if esc == 110 { dt_buf_push_byte(mut out, 10) }
+            else if esc == 116 { dt_buf_push_byte(mut out, 9) }
+            else if esc == 114 { dt_buf_push_byte(mut out, 13) }
+            else { dt_buf_push_str(mut out, byte_slice(s, i + 1, i + 2)) }
             i += 2
             continue
         }
         if c == 34 { return ("", false) }
-        out = out + byte_slice(s, i, i + 1)
+        dt_buf_push_str(mut out, byte_slice(s, i, i + 1))
         i += 1
     }
-    return (trim(out), true)
+    return (trim(dt_buf_finish(out)), true)
 }
 
 fn dt_unquote_ident(raw: String) -> (String, bool) {
@@ -1157,7 +1171,7 @@ fn dt_parse_doc_block(
 ) -> String {
     if block_text == "" { return "" }
     let lines = dt_nl_split_preserve_empty(block_text)
-    let mut prose = ""
+    let mut prose = Bytes.new()
     let mut fence_marker: i64 = 0
     let mut fence_len: i64 = 0
     let mut active_tag_line = ""
@@ -1175,7 +1189,7 @@ fn dt_parse_doc_block(
                 fence_len = 0
                 fence_marker = 0
             }
-            prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+            dt_buf_push_line(mut prose, raw_line)
             idx += 1
             continue
         }
@@ -1188,7 +1202,7 @@ fn dt_parse_doc_block(
             }
             fence_marker = f_marker
             fence_len = f_count
-            prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+            dt_buf_push_line(mut prose, raw_line)
             idx += 1
             continue
         }
@@ -1210,21 +1224,21 @@ fn dt_parse_doc_block(
                 dt_parse_single_tag(active_tag_line, active_cont, file, active_tag_num, 1, off, symbol, qualified_symbol, mut tags, mut diags)
                 active_tag_line = ""
                 active_cont = ""
-                if trimmed != "" { prose = if prose == "" { raw_line } else { prose + "\n" + raw_line } }
+                if trimmed != "" { dt_buf_push_line(mut prose, raw_line) }
             } else {
                 active_cont = if active_cont == "" { trimmed } else { active_cont + " " + trimmed }
             }
             idx += 1
             continue
         }
-        prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+        dt_buf_push_line(mut prose, raw_line)
         idx += 1
     }
     if active_tag_line != "" {
         let off = if active_tag_num > 0 && active_tag_num <= offsets.len() { offsets[active_tag_num - 1] } else { 0 }
         dt_parse_single_tag(active_tag_line, active_cont, file, active_tag_num, 1, off, symbol, qualified_symbol, mut tags, mut diags)
     }
-    return trim(prose)
+    return trim(dt_buf_finish(prose))
 }
 
 fn dt_nl_split_preserve_empty(text: String) -> Vec[String] {
@@ -1249,8 +1263,9 @@ fn dt_parse_module_doc_lines(
     mut tags: Vec[DocTagEntry],
     mut diags: Vec[DocTagDiag],
 ) -> (String, String) {
-    let mut mod_doc = ""
-    let mut prose = ""
+    let mut mod_doc = Bytes.new()
+    let mut prose = Bytes.new()
+    let mut has_mod = false
     let mut fence_marker: i64 = 0
     let mut fence_len: i64 = 0
     let mut active_tag_line = ""
@@ -1260,7 +1275,9 @@ fn dt_parse_module_doc_lines(
     let mut prev_line: i64 = -100
     for dl in doc_lines {
         if !dl.is_module { continue }
-        mod_doc = if mod_doc == "" { dl.text } else { mod_doc + "\n" + dl.text }
+        if has_mod { dt_buf_push_byte(mut mod_doc, 10) }
+        has_mod = true
+        dt_buf_push_str(mut mod_doc, dl.text)
         if active_tag_line != "" && dl.line != prev_line + 1 {
             dt_parse_single_tag(active_tag_line, active_cont, file, active_tag_num, 1, active_tag_off, "<module>", mod_sym, mut tags, mut diags)
             active_tag_line = ""
@@ -1275,7 +1292,7 @@ fn dt_parse_module_doc_lines(
                 fence_len = 0
                 fence_marker = 0
             }
-            prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+            dt_buf_push_line(mut prose, raw_line)
             continue
         }
         if f_count >= 3 && !(f_marker == 96 && contains(f_rest, "`")) {
@@ -1286,7 +1303,7 @@ fn dt_parse_module_doc_lines(
             }
             fence_marker = f_marker
             fence_len = f_count
-            prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+            dt_buf_push_line(mut prose, raw_line)
             continue
         }
         let is_tag_start = byte_len(trimmed) >= 2 && byte_at(trimmed, 0) == 64 && dt_is_ident_start(byte_at(trimmed, 1))
@@ -1305,18 +1322,18 @@ fn dt_parse_module_doc_lines(
                 dt_parse_single_tag(active_tag_line, active_cont, file, active_tag_num, 1, active_tag_off, "<module>", mod_sym, mut tags, mut diags)
                 active_tag_line = ""
                 active_cont = ""
-                if trimmed != "" { prose = if prose == "" { raw_line } else { prose + "\n" + raw_line } }
+                if trimmed != "" { dt_buf_push_line(mut prose, raw_line) }
             } else {
                 active_cont = if active_cont == "" { trimmed } else { active_cont + " " + trimmed }
             }
             continue
         }
-        prose = if prose == "" { raw_line } else { prose + "\n" + raw_line }
+        dt_buf_push_line(mut prose, raw_line)
     }
     if active_tag_line != "" {
         dt_parse_single_tag(active_tag_line, active_cont, file, active_tag_num, 1, active_tag_off, "<module>", mod_sym, mut tags, mut diags)
     }
-    return (mod_doc, trim(prose))
+    return (dt_buf_finish(mod_doc), trim(dt_buf_finish(prose)))
 }
 
 // Lookup symbol in declarations + optional extra symbol list (nl-separated).
@@ -1347,6 +1364,7 @@ fn dt_resolve_and_lint(
     mut diags: Vec[DocTagDiag],
 ) {
     let n = tags.len()
+    if n == 0 { return }
     // First pass: check standalone @verify targets and record per-symbol sibling @verify status.
     let mut verified_syms_nl = ""
     let mut broken_verify_syms_nl = ""
@@ -1451,20 +1469,28 @@ pub fn doc_tags_collect_pkg_symbols(source: String, package_hint: String) -> (St
     let mut offsets = Vec[i64].new()
     let mask = dt_scan_doc_lines(source, mut doc_lines, mut offsets)
     let (pkg, decls) = dt_extract_decls(source, mask, offsets.as_slice(), doc_lines.as_slice(), package_hint)
-    let mut syms_nl = ""
-    let mut tests_nl = ""
+    let mut syms = Bytes.new()
+    let mut tests = Bytes.new()
+    let mut seen_syms = HashSet[String].new()
+    let mut seen_tests = HashSet[String].new()
     for d in decls.as_slice() {
-        syms_nl = dt_nl_append(syms_nl, d.name)
-        syms_nl = dt_nl_append(syms_nl, d.qualified_name)
+        if d.name != "" && seen_syms.insert(d.name) { dt_buf_push_line(mut syms, d.name) }
+        if d.qualified_name != "" && seen_syms.insert(d.qualified_name) { dt_buf_push_line(mut syms, d.qualified_name) }
         let short_owner = doc_tags_owner_short(d.owner)
-        if short_owner != "" { syms_nl = dt_nl_append(syms_nl, short_owner + "." + d.name) }
+        if short_owner != "" {
+            let oname = short_owner + "." + d.name
+            if seen_syms.insert(oname) { dt_buf_push_line(mut syms, oname) }
+        }
         if d.is_test {
-            tests_nl = dt_nl_append(tests_nl, d.name)
-            tests_nl = dt_nl_append(tests_nl, d.qualified_name)
-            if short_owner != "" { tests_nl = dt_nl_append(tests_nl, short_owner + "." + d.name) }
+            if d.name != "" && seen_tests.insert(d.name) { dt_buf_push_line(mut tests, d.name) }
+            if d.qualified_name != "" && seen_tests.insert(d.qualified_name) { dt_buf_push_line(mut tests, d.qualified_name) }
+            if short_owner != "" {
+                let oname = short_owner + "." + d.name
+                if seen_tests.insert(oname) { dt_buf_push_line(mut tests, oname) }
+            }
         }
     }
-    return (pkg, syms_nl, tests_nl)
+    return (pkg, dt_buf_finish(syms), dt_buf_finish(tests))
 }
 
 pub fn doc_tags_analyze_file(file: String, source: String, package_hint: String, extra_syms_nl: String, extra_tests_nl: String) -> DocTagReport {
@@ -1542,9 +1568,13 @@ pub fn doc_tags_append_canonical_records(report: DocTagReport, symbol_filter: St
 
 pub fn doc_tags_hash_canonical_records(mut records: Vec[String]) -> String {
     dt_sort_strings(mut records)
-    let mut payload = "kova.doc_tags.contract.v1\n"
-    for rec in records.as_slice() { payload = payload + rec + "\n" }
-    return blake3_hex(payload)
+    let mut payload = Bytes.new()
+    dt_buf_push_str(mut payload, "kova.doc_tags.contract.v1\n")
+    for rec in records.as_slice() {
+        dt_buf_push_str(mut payload, rec)
+        dt_buf_push_byte(mut payload, 10)
+    }
+    return blake3_hex(dt_buf_finish(payload))
 }
 
 // Pure deterministic digest hashing ALL in-scope guardrails (including .unverified) + @verify targets.
@@ -1666,7 +1696,7 @@ pub fn doc_tags_has_exact(report: DocTagReport, qualified_symbol: String) -> boo
 
 fn dt_html_escape(text: String) -> String {
     let n = byte_len(text)
-    let mut out = ""
+    let mut out = Bytes.with_capacity(n)
     let mut start: i64 = 0
     let mut i: i64 = 0
     while i < n {
@@ -1674,49 +1704,51 @@ fn dt_html_escape(text: String) -> String {
         let esc = if c == 38 { "&amp;" } else if c == 60 { "&lt;" } else if c == 62 { "&gt;" }
             else if c == 34 { "&quot;" } else if c == 39 { "&#39;" } else { "" }
         if esc != "" {
-            if i > start { out = out + byte_slice(text, start, i) }
-            out = out + esc
+            if i > start { dt_buf_push_str(mut out, byte_slice(text, start, i)) }
+            dt_buf_push_str(mut out, esc)
             start = i + 1
         }
         i += 1
     }
-    if start < n { out = out + byte_slice(text, start, n) }
-    return out
+    if start < n { dt_buf_push_str(mut out, byte_slice(text, start, n)) }
+    return dt_buf_finish(out)
 }
 
 pub fn doc_tags_render_text_summary(report: DocTagReport, symbol_filter: String) -> String {
-    let mut out = "doc_tags/1 (digest: " + doc_tags_contract_digest_filtered(report, symbol_filter) + ")\n"
+    let mut out = Bytes.new()
+    dt_buf_push_str(mut out, "doc_tags/1 (digest: " + doc_tags_contract_digest_filtered(report, symbol_filter) + ")\n")
     for t in report.tags.as_slice() {
         if !dt_matches_symbol(t, symbol_filter, false) { continue }
         let label = if t.hazard_kind != "" { "@" + t.tag + "(." + t.hazard_kind + ")" } else { "@" + t.tag }
         let detail = if t.tag == "verify" { "[" + replace_all(t.verify_nl, "\n", ", ") + "]" } else { t.body }
-        out = out + "  [" + t.polarity + "] " + t.qualified_symbol + " " + label + " [" + t.provenance + "]: " + detail + "\n"
+        dt_buf_push_str(mut out, "  [" + t.polarity + "] " + t.qualified_symbol + " " + label + " [" + t.provenance + "]: " + detail + "\n")
     }
     for d in report.diags.as_slice() {
         if !dt_diag_matches_symbol(d, symbol_filter, false) { continue }
-        out = out + "  warning[" + d.code + "] line " + fmt_i64(d.line) + ": " + d.message + "\n"
+        dt_buf_push_str(mut out, "  warning[" + d.code + "] line " + fmt_i64(d.line) + ": " + d.message + "\n")
     }
-    return out
+    return dt_buf_finish(out)
 }
 
 fn dt_render_callout_inner(report: DocTagReport, symbol_filter: String, exact: bool, html: bool) -> String {
     let has_any = if exact { doc_tags_has_exact(report, symbol_filter) } else { doc_tags_has_for_symbol(report, symbol_filter) }
     if !has_any { return "" }
-    let mut out = if html { "<aside class=\"doc-tags\">" } else { "" }
+    let mut out = Bytes.new()
+    if html { dt_buf_push_str(mut out, "<aside class=\"doc-tags\">") }
     for t in report.tags.as_slice() {
         if !dt_matches_symbol(t, symbol_filter, exact) { continue }
         let label = if t.hazard_kind != "" { "@" + t.tag + "(." + t.hazard_kind + ")" } else { "@" + t.tag }
         let detail = if t.tag == "verify" { replace_all(t.verify_nl, "\n", ", ") } else { t.body }
         if html {
-            out = out + "<div class=\"doc-tag doc-tag-" + t.polarity + "\"><strong>" +
+            dt_buf_push_str(mut out, "<div class=\"doc-tag doc-tag-" + t.polarity + "\"><strong>" +
                 dt_html_escape(label) + "</strong> <code>" + dt_html_escape(t.provenance) + "</code>: " +
-                dt_html_escape(detail) + "</div>\n"
+                dt_html_escape(detail) + "</div>\n")
         } else {
-            out = out + "> **" + label + "** (`" + t.provenance + "`): " + detail + "\n\n"
+            dt_buf_push_str(mut out, "> **" + label + "** (`" + t.provenance + "`): " + detail + "\n\n")
         }
     }
-    if html { out = out + "</aside>\n" }
-    return out
+    if html { dt_buf_push_str(mut out, "</aside>\n") }
+    return dt_buf_finish(out)
 }
 
 pub fn doc_tags_render_callout(report: DocTagReport, symbol_filter: String, html: bool) -> String {
