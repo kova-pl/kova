@@ -523,6 +523,9 @@ class R35Arm64IntegerOpsTests(unittest.TestCase):
                 source, cases = neg_pressure_program(ty)
                 self._compare_with_traps(f"neg_{ty}", source, cases)
 
+    def test_slot_cache_spill_with_checked_intop_and_slice(self) -> None:
+        self._compare_plain("slot_cache_spill", SLOT_CACHE_SPILL_PRESSURE_SOURCE)
+
     def test_same_width_signedness_casts_and_slices(self) -> None:
         cases = {
             "slice255_direct": BOUNDS,
@@ -530,6 +533,65 @@ class R35Arm64IntegerOpsTests(unittest.TestCase):
             "slice255_pressure": BOUNDS,
         }
         self._compare_with_traps("cast_slice", CAST_AND_SLICE_SOURCE, cases)
+
+
+
+SLOT_CACHE_SPILL_PRESSURE_SOURCE = """package r35.arm64_slot_cache_spill
+
+fn spill_x2_checked_and_slice(a: i64, b: i64, s: String) -> i64 {
+    // Exhaust X9..X13 GP pool with >=5 live 64-bit temps before checked_add/mul + slice index.
+    let t0: i64 = a + 11
+    let t1: i64 = b + 17
+    let t2: i64 = t0 + t1
+    let t3: i64 = t2 + 23
+    let t4: i64 = t3 + 29
+    let t5: i64 = t4 + 31
+    let spilled: i64 = (a + b) * 3 + (t0 + t1 + t2 + t3 + t4 + t5)
+    // Subsequent checked_add/checked_mul and slice indexing clobber X1..X4 directly.
+    let c1: i64 = (a + 7) * (b + 13)
+    let idx: i64 = (a & 3)
+    let ch: i64 = builtin.to[i64](s[idx])
+    return spilled + c1 + ch + t0 + t1 + t2 + t3 + t4 + t5
+}
+
+fn main() {
+    let s = "abcdefgh"
+    let r0 = spill_x2_checked_and_slice(5, 9, s)
+    let r1 = spill_x2_checked_and_slice(123, 456, s)
+    print_i64(r0)
+    print_i64(r1)
+}
+"""
+
+
+class R35Arm64SlotCacheCrossCompileTests(unittest.TestCase):
+    def test_spill_checked_intop_and_slice_emits_aarch64_obj(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r35-arm64-spill-") as td:
+            root = Path(td)
+            src = root / "spill.kova"
+            obj = root / "spill.o"
+            src.write_text(SLOT_CACHE_SPILL_PRESSURE_SOURCE, encoding="utf-8")
+            env = _make_env(root, "direct-strict")
+            env["KOVA_NO_CACHE"] = "1"
+            build = subprocess.run(
+                [
+                    str(resolve_kova_bin()),
+                    "build",
+                    "--opt=0",
+                    "--emit-obj",
+                    "--backend=direct-strict",
+                    "--target=aarch64-unknown-linux-gnu",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            self.assertTrue(obj.is_file() and obj.stat().st_size > 0)
 
 
 if __name__ == "__main__":
