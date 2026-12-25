@@ -886,7 +886,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let mut val_e: ExprId = HIR_NONE
         let mut st1 = st
         if sn.data0 != AST_NONE {
-            let (ve, next_st) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, st.ret_type)
+            let mut ret_expected = st.ret_type
+            if ret_expected == HIR_NONE && st.closure_frames.len() > 0 {
+                let cf0 = st.closure_frames.index_get(st.closure_frames.len() - 1)
+                if cf0.inferred_ret_type != HIR_NONE {
+                    ret_expected = cf0.inferred_ret_type
+                }
+            }
+            let (ve, next_st) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, ret_expected)
             val_e = ve
             st1 = next_st
             let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
@@ -897,6 +904,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     cf.inferred_ret_type = vty
                     let mut cfs = st1.closure_frames
                     cfs.index_set(top_ci, cf)
+                } else if st1.ret_type == HIR_NONE &&
+                          !hir.pool.is_error_or_unknown(cf.inferred_ret_type) &&
+                          !hir.pool.types_compatible(cf.inferred_ret_type, vty) {
+                    hir.diags.error("E0202", sn.span,
+                        "return type mismatch: expected `" + hir.pool.canonical_type_key(cf.inferred_ret_type) +
+                        "`, got `" + hir.pool.canonical_type_key(vty) + "`")
                 }
             }
             if st1.ret_type != HIR_NONE && vty != HIR_NONE {
@@ -913,6 +926,19 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     "`, got `" + hir.pool.canonical_type_key(vty) + "`")
             }
             hir_check_effects_of_escape(hir, val_e, sn.span, "returned from function")
+        } else if st1.ret_type == HIR_NONE && st1.closure_frames.len() > 0 {
+            let top_ci = st1.closure_frames.len() - 1
+            let mut cf = st1.closure_frames.index_get(top_ci)
+            if cf.inferred_ret_type == HIR_NONE {
+                cf.inferred_ret_type = HIR_TID_VOID
+                let mut cfs = st1.closure_frames
+                cfs.index_set(top_ci, cf)
+            } else if !hir.pool.is_error_or_unknown(cf.inferred_ret_type) &&
+                      !hir.pool.types_compatible(cf.inferred_ret_type, HIR_TID_VOID) {
+                hir.diags.error("E0202", sn.span,
+                    "return type mismatch: expected `" + hir.pool.canonical_type_key(cf.inferred_ret_type) +
+                    "`, got `void`")
+            }
         }
         let sid = hir.alloc_stmt(HIR_STMT_RETURN, 0, st1.ret_type, sn.span, val_e, 0, 0, 0)
         return (sid, HIR_TID_VOID, st1)

@@ -735,5 +735,161 @@ fn main() -> void {
         self.assertIn("E0712", res_mut_self.stdout + res_mut_self.stderr)
 
 
+    def test_r2_issue1_static_and_option_self_trait_impl_bounds(self):
+        # Static-method conditional impl: impl[T: Copyable] Tag for Box[T]
+        res_static_bad = self.run_check(
+            """\
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct Box[T] { val: T }
+struct NotCopy { x: i64 }
+
+impl[T: Copyable] Tag for Box[T] {
+    fn tag() -> i64 { return 1 }
+}
+
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+
+fn main() -> void {
+    let b = Box[NotCopy] { val: NotCopy { x: 1 } }
+    let _ = need_tag(b)
+}
+"""
+        )
+        self.assertNotEqual(res_static_bad.returncode, 0, res_static_bad.stdout + res_static_bad.stderr)
+        self.assertIn("E0210", res_static_bad.stdout + res_static_bad.stderr)
+
+        res_static_ok = self.run_check(
+            """\
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct Box[T] { val: T }
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+
+impl[T: Copyable] Tag for Box[T] {
+    fn tag() -> i64 { return 1 }
+}
+
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+
+fn main() -> void {
+    let b = Box[YesCopy] { val: YesCopy { x: 1 } }
+    let _ = need_tag(b)
+}
+"""
+        )
+        self.assertEqual(res_static_ok.returncode, 0, res_static_ok.stdout + res_static_ok.stderr)
+
+        # Blanket static-method impl: impl[T: Copyable] Tag for T
+        res_blanket_bad = self.run_check(
+            """\
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct NotCopy { x: i64 }
+
+impl[T: Copyable] Tag for T {
+    fn tag() -> i64 { return 1 }
+}
+
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+
+fn main() -> void {
+    let _ = need_tag(NotCopy { x: 1 })
+}
+"""
+        )
+        self.assertNotEqual(res_blanket_bad.returncode, 0, res_blanket_bad.stdout + res_blanket_bad.stderr)
+        self.assertIn("E0210", res_blanket_bad.stdout + res_blanket_bad.stderr)
+
+        # Wrapper return type impl: trait TryMake { fn try_make() -> Option[Self] }
+        res_opt_self_bad = self.run_check(
+            """\
+trait Copyable {}
+trait TryMake {
+    fn try_make() -> Option[Self]
+}
+struct Box[T] { val: T }
+struct NotCopy { x: i64 }
+
+impl[T: Copyable] TryMake for Box[T] {
+    fn try_make() -> Option[Box[T]] { return None }
+}
+
+fn need_make[T: TryMake](v: T) -> i64 { return 0 }
+
+fn main() -> void {
+    let b = Box[NotCopy] { val: NotCopy { x: 1 } }
+    let _ = need_make(b)
+}
+"""
+        )
+        self.assertNotEqual(res_opt_self_bad.returncode, 0, res_opt_self_bad.stdout + res_opt_self_bad.stderr)
+        self.assertIn("E0210", res_opt_self_bad.stdout + res_opt_self_bad.stderr)
+
+    def test_r2_issue2_unannotated_closure_return_consistency(self):
+        # Explicit return vs non-diverging tail mismatch
+        res_ret_tail = self.run_check(
+            """\
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return 1
+        }
+        "oops"
+    }
+    let _ = f(true)
+}
+"""
+        )
+        self.assertNotEqual(res_ret_tail.returncode, 0, res_ret_tail.stdout + res_ret_tail.stderr)
+        self.assertIn("E0202", res_ret_tail.stdout + res_ret_tail.stderr)
+
+        # Two conflicting explicit returns
+        res_two_rets = self.run_check(
+            """\
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return 1
+        }
+        return "oops"
+    }
+    let _ = f(true)
+}
+"""
+        )
+        self.assertNotEqual(res_two_rets.returncode, 0, res_two_rets.stdout + res_two_rets.stderr)
+        self.assertIn("E0202", res_two_rets.stdout + res_two_rets.stderr)
+
+        # Matching returns & tail expression succeed
+        res_ok = self.run_check(
+            """\
+fn main() -> void {
+    let f1 = |c: bool| {
+        if c {
+            return 1
+        }
+        2
+    }
+    let f2 = |c: bool, x: u32| {
+        if c {
+            return x
+        }
+        return 1
+    }
+    let _ = f1(true)
+    let _ = f2(true, 3)
+}
+"""
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
 if __name__ == "__main__":
     unittest.main()
