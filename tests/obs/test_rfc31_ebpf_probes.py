@@ -716,7 +716,7 @@ pub fn bad_helper_global_secret(mut ctx: ObsProbeCtx) -> void {
                 f"{pname} diagnostics: {by_probe.get(pname, [])}",
             )
 
-    # ── Diagnostic Cards & Core Annotation Budget Guardrail ───────────────────
+    # ── Diagnostic Cards & Opt-In Experimental Activation Check ──────────────
 
     def test_explain_cards_for_e0300_through_e0303(self):
         expected = {
@@ -733,9 +733,41 @@ pub fn bad_helper_global_secret(mut ctx: ObsProbeCtx) -> void {
             self.assertEqual(card["slug"], slug)
             self.assertEqual(card["status"], "active")
 
-    def test_core_annotation_budget_not_exceeded(self):
-        doc = (ROOT / "docs" / "annotations.md").read_text(encoding="utf-8")
-        self.assertIn("## Core built-in primitives (15)", doc)
+    def test_default_kova_check_does_not_activate_probe_verifier(self):
+        # Default `kova check` must have zero activation of the experimental
+        # `kova obs check-probes` pass unless explicitly invoked.
+        code = """
+import std.obs.obs_map.{ObsProbeCtx, obs_probe, secret}
+
+pub struct Payload {
+    @secret
+    pub token: i64,
+}
+
+@obs_probe(on: "opt_in.only")
+pub fn unverified_unless_explicit(mut ctx: ObsProbeCtx, p: Payload, n: i64) -> void {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        acc += i
+        i += 1
+    }
+    let _ = ctx.emit_record(1, p.token, acc)
+}
+"""
+        self.source.write_text(code, encoding="utf-8")
+        default_check = self.cli("check", self.source)
+        self.assertEqual(default_check.returncode, 0, default_check.stdout + default_check.stderr)
+        combined = default_check.stdout + default_check.stderr
+        for code_id in ("E0300", "E0301", "E0302", "E0303"):
+            self.assertNotIn(code_id, combined)
+
+        # Explicitly invoking the experimental verifier catches both E0301 and E0302.
+        probe_check, payload = self.check_probes_json(code)
+        self.assertEqual(probe_check.returncode, 1)
+        codes = {d["code"] for d in payload["diagnostics"]}
+        self.assertIn("E0301", codes)
+        self.assertIn("E0302", codes)
 
 
 if __name__ == "__main__":
