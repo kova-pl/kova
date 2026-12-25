@@ -577,6 +577,7 @@ struct EffScanState {
     edge_from: DomainVec[i64],
     edge_to: DomainVec[i64],
     edge_seen: DomainMap[i64, bool],
+    edge_via: DomainMap[i64, String],
     cb_checks: DomainVec[EffCbExpectation],
 }
 
@@ -1042,7 +1043,7 @@ fn eff_record_cb_expectation(hir: TypedHir, st: EffScanState, arg_eid: ExprId,
 }
 
 fn eff_handle_effects_of_arg(hir: TypedHir, st: EffScanState, owner_idx: i64,
-                             ae_id: ExprId, callee_name: String,
+                             ae_id: ExprId, callee_name: String, param_name: String,
                              local_init_expr: DomainMap[i64, u32],
                              mut_reassigned: DomainMap[i64, bool]) -> void {
     if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return }
@@ -1050,17 +1051,27 @@ fn eff_handle_effects_of_arg(hir: TypedHir, st: EffScanState, owner_idx: i64,
     if ae.kind == HIR_EXPR_LOCAL && ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.locals.len() {
         if hir.locals.index_get(hir_i64(ae.data0)).is_effects_of_cb { return }
     }
+    let cb_label = if !str_eq(param_name, "") {
+        callee_name + "(" + param_name + ")"
+    } else {
+        callee_name + "(callback)"
+    }
     let targets = DomainVec[i64].with_capacity(4)
     let vis = DomainMap[i64, bool].with_capacity(8)
     let tm = eff_collect_expr_targets(hir, ae_id, local_init_expr, mut_reassigned, targets, vis, 0)
     let mut ti: i64 = 0
     while ti < targets.len() {
-        eff_add_edge(st, owner_idx, targets.index_get(ti), hir.funcs.len())
+        let tidx = targets.index_get(ti)
+        let ekey = (owner_idx << 32) | tidx
+        let is_new_edge = owner_idx >= 0 && tidx >= 0 && owner_idx != tidx && !st.edge_seen.contains(ekey)
+        eff_add_edge(st, owner_idx, tidx, hir.funcs.len())
+        if is_new_edge && !st.edge_via.contains(ekey) {
+            let _ = st.edge_via.insert(ekey, cb_label)
+        }
         ti += 1
     }
     targets.destroy()
     vis.destroy()
-    let cb_label = callee_name + "(callback)"
     if !tm.all_known || tm.may_alloc {
         eff_mark_alloc(st, owner_idx, cb_label)
     }
@@ -1575,7 +1586,10 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                             while ai < alen && (astart + ai) < hir.extra_u32.len() {
                                 let ae_id = hir.extra_u32.index_get(astart + ai)
                                 if ai < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-                                    eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, tm_name, local_init_expr, mut_reassigned)
+                                    let tm_pname = if ai < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + ai) < hir.params.len() {
+                                        hir.pool.sym_text(hir.params.index_get(hir_i64(tm.param_start) + ai).name_sym)
+                                    } else { "" }
+                                    eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, tm_name, tm_pname, local_init_expr, mut_reassigned)
                                 }
                                 if ai < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + ai) < hir.params.len() {
                                     let pm = hir.params.index_get(hir_i64(tm.param_start) + ai)
@@ -1615,6 +1629,9 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let cfn = hir.funcs.index_get(callee_idx)
                     let cname = hir.pool.sym_text(cfn.name_sym)
                     eff_add_edge(st, owner_idx, callee_idx, n)
+                    if owner_idx >= 0 && callee_idx >= 0 && owner_idx != callee_idx {
+                        let _ = st.edge_via.insert((owner_idx << 32) | callee_idx, "")
+                    }
                     if eff_is_print_name(cname) {
                         eff_mark_io(st, owner_idx, cname)
                     }
@@ -1639,7 +1656,21 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         let ae_id = hir.extra_u32.index_get(astart + ai)
                         let is_eff_param = eff_mask != 0 && ai < 64 && (eff_mask & (1 << builtin.bitcast[u64](ai))) != 0
                         if is_eff_param {
-                            eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, cname, local_init_expr, mut_reassigned)
+                            let eff_cname = if orig_callee_idx >= 0 {
+                                eff_display_fn_name(hir, orig_callee_idx)
+                            } else {
+                                eff_display_fn_name(hir, callee_idx)
+                            }
+                            let mut eff_pname = ""
+                            if orig_callee_idx >= 0 {
+                                let ocfn_p = hir.funcs.index_get(orig_callee_idx)
+                                if ai < hir_i64(ocfn_p.param_len) && (hir_i64(ocfn_p.param_start) + ai) < hir.params.len() {
+                                    eff_pname = hir.pool.sym_text(hir.params.index_get(hir_i64(ocfn_p.param_start) + ai).name_sym)
+                                }
+                            } else if ai < hir_i64(cfn.param_len) && (hir_i64(cfn.param_start) + ai) < hir.params.len() {
+                                eff_pname = hir.pool.sym_text(hir.params.index_get(hir_i64(cfn.param_start) + ai).name_sym)
+                            }
+                            eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, eff_cname, eff_pname, local_init_expr, mut_reassigned)
                         }
                         if ai < hir_i64(cfn.param_len) && (hir_i64(cfn.param_start) + ai) < hir.params.len() {
                             let pm = hir.params.index_get(hir_i64(cfn.param_start) + ai)
@@ -1952,7 +1983,8 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
 fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
                         direct: DomainVec[bool], direct_reasons: DomainVec[String],
                         fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
-                        fwd_dst: DomainVec[i64]) -> String {
+                        fwd_dst: DomainVec[i64],
+                        edge_via: DomainMap[i64, String]) -> String {
     let n = hir.funcs.len()
     if start_idx < 0 || start_idx >= n { return "<unknown>" }
     let visited = DomainVec[bool].with_capacity(n)
@@ -2001,12 +2033,21 @@ fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
         cur = parent.index_get(cur)
     }
     let mut chain = ""
+    let mut prev_fid: i64 = -1
     let mut pi = path.len()
     while pi > 0 {
         pi -= 1
         let fid = path.index_get(pi)
+        if prev_fid >= 0 {
+            if let Some(via) = edge_via.get((prev_fid << 32) | fid) {
+                if !str_eq(via, "") {
+                    chain = chain + " -> " + via
+                }
+            }
+        }
         if !str_eq(chain, "") { chain = chain + " -> " }
         chain = chain + eff_display_fn_name(hir, fid)
+        prev_fid = fid
     }
     let reason = direct_reasons.index_get(found)
     let last_name = eff_display_fn_name(hir, found)
@@ -2349,6 +2390,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         edge_from: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_to: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_seen: DomainMap[i64, bool].with_capacity(n * 2 + 16),
+        edge_via: DomainMap[i64, String].with_capacity(16),
         cb_checks: DomainVec[EffCbExpectation].with_capacity(16),
     }
 
@@ -2661,7 +2703,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 }
             }
             if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(i) && !orig_alloc_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
                     hir.diags.error("E0219", f.span,
                         "allocating closure passed where `@no_alloc fn` is required (call chain: " + chain + ")")
@@ -2674,7 +2716,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 ra.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(i) && !orig_impure_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
                     hir.diags.error("E0209", f.span,
                         "impure closure passed where `@pure fn` is required (call chain: " + chain + ")")
@@ -2687,7 +2729,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 ri.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_NO_IO) != 0 && may_io.index_get(i) && !orig_io_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
                     hir.diags.error("E0238", f.span,
                         "I/O closure passed where `@no_io fn` is required (call chain: " + chain + ")")
@@ -2700,7 +2742,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 rio.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 && may_panic.index_get(i) && !orig_panic_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
                     hir.diags.error("E0239", f.span,
                         "panicking closure passed where `@no_panic fn` is required (call chain: " + chain + ")")
@@ -2725,7 +2767,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             }
             if !is_rt_pkg && explicit_no_susp_contract && may_suspend.index_get(i) &&
                !reported_susp.index_get(i) && !orig_susp_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
                     hir.diags.error("E0971", f.span,
                         "suspending closure passed where `@no_suspend fn` is required (call chain: " + chain + ")")
@@ -2744,30 +2786,30 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let fname_disp = eff_display_fn_name(hir, i)
                     let mut violated = false
                     if may_alloc.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst)
+                        let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not allocate beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_io.index_get(i) && (tm_eff & HIR_EFF_IO) == 0 {
-                        let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst)
+                        let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not perform I/O beyond its callback (call chain: " + chain + ")")
                         violated = true
                     } else if impure.index_get(i) && (tm_eff & (HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) == 0 {
-                        let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
+                        let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not mutate external state beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_suspend.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst)
+                        let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not suspend beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_panic.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst)
+                        let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not panic beyond its callback (call chain: " + chain + ")")
                         violated = true
@@ -2789,31 +2831,31 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         let tidx = chk.target_fn_idx
         if tidx >= 0 && tidx < n {
             if (chk.req_tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && may_alloc.index_get(tidx) && !reported_alloc.index_get(tidx) {
-                let chain = eff_build_call_chain(hir, tidx, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, tidx, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0219", chk.span,
                     "allocating callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_alloc fn` is required (call chain: " + chain + ")")
             }
             if (chk.req_tag_bits & HIR_FN_KIND_PURE) != 0 && impure.index_get(tidx) && !reported_impure.index_get(tidx) {
-                let chain = eff_build_call_chain(hir, tidx, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, tidx, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0209", chk.span,
                     "impure callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@pure fn` is required (call chain: " + chain + ")")
             }
             if (chk.req_tag_bits & HIR_FN_KIND_NO_IO) != 0 && may_io.index_get(tidx) && !reported_io.index_get(tidx) {
-                let chain = eff_build_call_chain(hir, tidx, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, tidx, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0238", chk.span,
                     "I/O callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_io fn` is required (call chain: " + chain + ")")
             }
             if (chk.req_tag_bits & HIR_FN_KIND_NO_PANIC) != 0 && may_panic.index_get(tidx) && !reported_panic.index_get(tidx) {
-                let chain = eff_build_call_chain(hir, tidx, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, tidx, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0239", chk.span,
                     "panicking callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_panic fn` is required (call chain: " + chain + ")")
             }
             if !is_rt_pkg && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
-                let chain = eff_build_call_chain(hir, tidx, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst)
+                let chain = eff_build_call_chain(hir, tidx, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0971", chk.span,
                     "suspending callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_suspend fn` is required (call chain: " + chain + ")")
@@ -2873,6 +2915,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     st.edge_from.destroy()
     st.edge_to.destroy()
     st.edge_seen.destroy()
+    st.edge_via.destroy()
     st.cb_checks.destroy()
 
     return hir

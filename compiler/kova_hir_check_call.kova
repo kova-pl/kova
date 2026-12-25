@@ -1239,6 +1239,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 if tm.has_self { args_out.push(recv_e) }
                 let p_off: i64 = if tm.has_self { 1 } else { 0 }
                 let mut tm_cb_susp_mask: u64 = 0
+                let mut tm_cb_susp_names = ""
                 let mut ai: i64 = 0
                 while ai < a_len {
                     let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
@@ -1269,6 +1270,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     if p_idx < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
                         if expr_may_suspend_as_callback(hir, cur_st, ae) {
                             tm_cb_susp_mask = tm_cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
+                            if p_idx < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + p_idx) < hir.params.len() {
+                                let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(tm.param_start) + p_idx).name_sym)
+                                if !str_eq(spn, "") {
+                                    tm_cb_susp_names = if str_eq(tm_cb_susp_names, "") { spn } else { tm_cb_susp_names + ", " + spn }
+                                }
+                            }
                         }
                     }
                     if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
@@ -1283,7 +1290,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     ai += 1
                 }
                 if tm.effects_of_param_mask != 0 && tm_cb_susp_mask != 0 {
-                    cur_st = hir_mark_direct_suspend(cur_st, mname + "(suspending callback)")
+                    let susp_label = if !str_eq(tm_cb_susp_names, "") { tm_cb_susp_names } else { "suspending callback" }
+                    cur_st = hir_mark_direct_suspend(cur_st, mname + "(" + susp_label + ")")
                 }
                 let as_ = hir.push_extra_vec(args_out)
                 let tm_ret_ty = tm.ret_type
@@ -3061,6 +3069,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     let mut cb_susp_mask: u64 = 0
+    let mut cb_susp_names = ""
     let mut ai: i64 = 0
     while ai < a_len {
         let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
@@ -3112,6 +3121,12 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
             if expr_may_suspend_as_callback(hir, cur_st, ae) {
                 cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
+                if p_idx < hir_i64(mf.param_len) && (hir_i64(mf.param_start) + p_idx) < hir.params.len() {
+                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(mf.param_start) + p_idx).name_sym)
+                    if !str_eq(spn, "") {
+                        cb_susp_names = if str_eq(cb_susp_names, "") { spn } else { cb_susp_names + ", " + spn }
+                    }
+                }
             }
         }
         args_out.push(ae)
@@ -3129,7 +3144,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
 
     if mf.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
-            cur_st = hir_mark_direct_suspend(cur_st, mname + "(suspending callback)")
+            let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
+            cur_st = hir_mark_direct_suspend(cur_st, mname + "(" + susp_label + ")")
         }
     } else {
         hir_record_call_edge_in_state(hir, cur_st, method_fid, node.span)
@@ -3247,6 +3263,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
     let mut cb_susp_mask: u64 = 0
+    let mut cb_susp_names = ""
     let mut any_callback_loan = false
     let mut ai: i64 = 0
     while ai < a_len {
@@ -3305,7 +3322,10 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             hir_check_extern_c_call_arg(hir, cur_st, direct_name, f.name_sym, ae, p_exp, node.span)
             hir_check_scoped_fn_escape(hir, ae, node.span, "passed to `extern \"C\"` function `" + direct_name + "`")
         }
-        if !had_arg_error && fmeta.is_callback_send && hir.pool.is_callable(aty) {
+        let param_requires_send = p_exp != HIR_NONE &&
+            hir.pool.type_row(p_exp).kind == HIR_TY_FNPTR &&
+            (hir.pool.type_row(p_exp).tag_bits & HIR_FN_KIND_SEND) != 0
+        if !had_arg_error && fmeta.is_callback_send && param_requires_send && hir.pool.is_callable(aty) {
             let cid = find_closure_id_for_expr(hir, ae)
             if cid != HIR_NONE && !hir.closures.index_get(hir_i64(cid)).is_send {
                 hir.diags.error("E0945", node.span,
@@ -3313,7 +3333,15 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             }
         }
         if ai < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-            if expr_may_suspend_as_callback(hir, cur_st, ae) { cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](ai)) }
+            if expr_may_suspend_as_callback(hir, cur_st, ae) {
+                cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](ai))
+                if ai < hir_i64(f.param_len) && (hir_i64(f.param_start) + ai) < hir.params.len() {
+                    let spn = hir.pool.sym_text(hir.params.index_get(hir_i64(f.param_start) + ai).name_sym)
+                    if !str_eq(spn, "") {
+                        cb_susp_names = if str_eq(cb_susp_names, "") { spn } else { cb_susp_names + ", " + spn }
+                    }
+                }
+            }
         }
         args_out.push(ae)
         ai += 1
@@ -3329,7 +3357,10 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if f.effects_of_param_mask != 0 {
-        if cb_susp_mask != 0 { cur_st = hir_mark_direct_suspend(cur_st, direct_name + "(suspending callback)") }
+        if cb_susp_mask != 0 {
+            let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
+            cur_st = hir_mark_direct_suspend(cur_st, direct_name + "(" + susp_label + ")")
+        }
     } else {
         hir_record_call_edge_in_state(hir, cur_st, fid, node.span)
     }
