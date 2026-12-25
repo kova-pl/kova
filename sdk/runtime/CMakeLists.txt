@@ -80,9 +80,15 @@ set_property(TARGET kova_runtime_sdk APPEND PROPERTY LINK_DEPENDS
 set(_kova_sdk_merge_cmd)
 if(TARGET kova_rt_core)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    add_dependencies(kova_runtime_sdk kova_rt_core)
-    set_property(TARGET kova_runtime_sdk APPEND PROPERTY LINK_DEPENDS
-        "$<TARGET_FILE:kova_rt_core>")
+    set(_kova_sdk_core_stamp "${_kova_sdk_binary}/$<CONFIG>/kova_rt_core_stamp.c")
+    add_custom_command(
+        OUTPUT "${_kova_sdk_core_stamp}"
+        COMMAND "${Python3_EXECUTABLE}" -c
+            "import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('typedef int kova_runtime_sdk_core_stamp;\\n', encoding='utf-8')"
+            "${_kova_sdk_core_stamp}"
+        DEPENDS kova_rt_core "$<TARGET_FILE:kova_rt_core>"
+        VERBATIM)
+    target_sources(kova_runtime_sdk PRIVATE "${_kova_sdk_core_stamp}")
     set(_kova_sdk_merge_cmd
         COMMAND "${Python3_EXECUTABLE}" "${_kova_sdk_root}/scripts/package_sdk_runtime.py"
             "${CMAKE_BINARY_DIR}" "$<TARGET_FILE:kova_runtime_sdk>" "$<TARGET_FILE:kova_rt_core>")

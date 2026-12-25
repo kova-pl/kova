@@ -586,10 +586,19 @@ def layering_violations(root):
     manifest = root / "contracts/std_core_manifest.json"
     packages = json.loads(manifest.read_text())["packages"] if manifest.exists() else {}
     core_root = root / "core"
-    for path in keel_files(core_root):
+    core_files = keel_files(core_root)
+    for path in core_files:
         violations.append({
             "layer": "core",
             "module": path.relative_to(root).as_posix(),
+            "import": "",
+            "line": 1,
+            "reason": "retired core/ top-level directory must not exist",
+        })
+    if core_root.exists() and not core_files:
+        violations.append({
+            "layer": "core",
+            "module": "core",
             "import": "",
             "line": 1,
             "reason": "retired core/ top-level directory must not exist",

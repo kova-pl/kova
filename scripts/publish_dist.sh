@@ -13,7 +13,7 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
 The artifact directory contains one Kova SDK archive for each of the four
 supported hosts and a merged SHA256SUMS.txt. The publisher validates the
 archive set, checksum parity, and single-track relocatable SDK layout
-(bin/kova, optional bin/kova-obsd, lib/*, required core/obs/*, std/*,
+(bin/kova, optional bin/kova-obsd, lib/*, required runtime/obs/*, std/*,
 include/*) before writing manifest.json.
 
 SHA256SUMS.txt has one sorted record per archive:

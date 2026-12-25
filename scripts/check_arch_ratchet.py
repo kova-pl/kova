@@ -13,7 +13,7 @@ SCAN_ROOTS = ("compiler", "scripts", "tools")
 FORBIDDEN = ("--emit-kir", "CBPIR_MOD_CLEANUP_PUSH_COMPAT")
 FORBIDDEN_PATHS = ("experiments/compiler-rewrite", "kova/x/ui", "x/ui/")
 FORBIDDEN_TOP_LEVEL_DIRS = ("core",)
-RETIRED_CORE_IMPORT = re.compile(r"^\s*(?:lazy\s+)?import\s+core\.")
+RETIRED_CORE_IMPORT = re.compile(r"^\s*(?:pub\s+)?(?:lazy\s+)?import\s+core(?:\.|\b)")
 KEEL_ENV = "keel_env_get(\"KEEL_"
 ZERO_UNSAFE_PACKAGES = ("x/yaml", "x/toml")
 BASELINE_ABSENT_FILES = ("core/math.kova",)
@@ -230,9 +230,13 @@ def main() -> int:
                     file_text = file_path.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     continue
-                for line_number, line in enumerate(file_text.splitlines(), 1):
-                    if RETIRED_CORE_IMPORT.match(line):
-                        violations.append(f"{name}:{line_number}: retired `import core.` remains")
+                stripped = _without_c_comments_and_literals(file_text)
+                has_sibling_core = (file_path.parent / "core.kova").is_file()
+                for line_number, line in enumerate(stripped.splitlines(), 1):
+                    match = RETIRED_CORE_IMPORT.match(line)
+                    if match:
+                        if match.group(0).endswith(".") or not has_sibling_core:
+                            violations.append(f"{name}:{line_number}: retired `import core.` remains")
     if violations:
         print("architecture ratchet failed:", file=sys.stderr)
         print("\n".join(violations), file=sys.stderr)
