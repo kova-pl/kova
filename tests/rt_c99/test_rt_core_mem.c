@@ -2228,9 +2228,70 @@ static void test_main_thread_exit_drains_tls_scope_pool_release(void) {
 }
 #endif
 
+
+extern void* kova_core_track_storage_for_domain(intptr_t domain);
+extern void kova_core_release_track_storage_for_domain(intptr_t domain);
+extern void kova_core_track_domains_lock(void);
+extern void kova_core_track_domains_unlock(void);
+extern int64_t kova_core_track_domain_storage_count(void);
+extern void* kova_core_track_domain_storage_at(int64_t index);
+
+static void test_domain_allocation_tracker_array_and_fastpath(void) {
+    assert(kova_core_track_domain_storage_count() == 0);
+    assert(kova_core_track_domain_storage_at(0) == NULL);
+    assert(kova_core_track_domain_storage_at(-1) == NULL);
+
+    /* Lock-free fast path when D == 0. */
+    for (uintptr_t i = 0; i < 1024; ++i) {
+        keel_alloc_track_domain_release((const void*)(0x80000u + i), KEEL_ALLOC_TRACK_CHUNK);
+        keel_alloc_track_domain_transfer((const void*)(0x80000u + i), KEEL_ALLOC_TRACK_CHUNK);
+    }
+
+    /* D = 64 domains: verify stable storage addresses, O(1) indexing, and swap-remove. */
+    enum { D = 64 };
+    int keys[D];
+    void* storages[D];
+    kova_core_track_domains_lock();
+    for (int i = 0; i < D; ++i) {
+        storages[i] = kova_core_track_storage_for_domain((intptr_t)&keys[i]);
+        assert(storages[i] != NULL);
+    }
+    assert(kova_core_track_domain_storage_count() == D);
+    for (int i = 0; i < D; ++i) {
+        assert(kova_core_track_domain_storage_at(i) == storages[i]);
+        assert(kova_core_track_storage_for_domain((intptr_t)&keys[i]) == storages[i]);
+    }
+    assert(kova_core_track_domain_storage_at(D) == NULL);
+    kova_core_track_domains_unlock();
+
+    /* Remove middle, first, and tail elements to exercise swap-remove. */
+    kova_core_release_track_storage_for_domain((intptr_t)&keys[D / 2]);
+    assert(kova_core_track_domain_storage_count() == D - 1);
+    kova_core_release_track_storage_for_domain((intptr_t)&keys[0]);
+    assert(kova_core_track_domain_storage_count() == D - 2);
+    kova_core_release_track_storage_for_domain((intptr_t)&keys[D - 1]);
+    assert(kova_core_track_domain_storage_count() == D - 3);
+
+    /* Remaining domains keep identical storage addresses. */
+    kova_core_track_domains_lock();
+    for (int i = 1; i < D - 1; ++i) {
+        if (i == D / 2) continue;
+        assert(kova_core_track_storage_for_domain((intptr_t)&keys[i]) == storages[i]);
+    }
+    kova_core_track_domains_unlock();
+
+    /* Clean up remaining domains. */
+    for (int i = 1; i < D - 1; ++i) {
+        if (i == D / 2) continue;
+        kova_core_release_track_storage_for_domain((intptr_t)&keys[i]);
+    }
+    assert(kova_core_track_domain_storage_count() == 0);
+    assert(kova_core_track_domain_storage_at(0) == NULL);
+}
+
 int main(void) {
     static void (*const tests[])(void) = {
-        test_runtime_core_native_layout,
+        test_runtime_core_native_layout, test_domain_allocation_tracker_array_and_fastpath,
 #if defined(_WIN32)
         test_other_fiber_exit_preserves_cache,
 #else
