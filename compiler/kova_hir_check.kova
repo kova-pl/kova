@@ -24,6 +24,7 @@ import kova_hir_check_call.{validate_transparent_structs}
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
+    CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
 import stage1.storage.vec.{DomainVec}
 
@@ -1848,8 +1849,38 @@ fn prepropagate_suspend_for_mono(mut hir: TypedHir, direct_susp: DomainVec[bool]
     return hir
 }
 
+fn hir_callable_sig_key_from_type(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return "" }
+    let r = hir.pool.type_row(tid)
+    if r.kind != HIR_TY_FNPTR && r.kind != HIR_TY_CLOSURE { return "" }
+    let mut key = "("
+    let plen = hir_i64(r.extra_len)
+    let mut i: i64 = 0
+    while i < plen {
+        if i > 0 { key = key + "," }
+        let pty = hir.pool.extra_at(r.extra_start + hir_u32(i))
+        key = key + hir.pool.canonical_abi_type_key(pty)
+        i += 1
+    }
+    return key + ")->" + hir.pool.canonical_abi_type_key(r.first)
+}
+
+fn hir_callable_sig_key_from_fn(hir: TypedHir, f: HirFunc, skip_env: bool) -> String {
+    let start: i64 = if skip_env && f.param_len > 0 { 1 } else { 0 }
+    let plen = hir_i64(f.param_len)
+    let mut key = "("
+    let mut i = start
+    while i < plen {
+        if i > start { key = key + "," }
+        let pty = hir.params.index_get(hir_i64(f.param_start) + i).type_id
+        key = key + hir.pool.canonical_abi_type_key(pty)
+        i += 1
+    }
+    return key + ")->" + hir.pool.canonical_abi_type_key(f.ret_type)
+}
+
 fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
-                                    susp_sigs: DomainMap[i64, bool],
+                                    susp_sigs: DomainMap[String, bool],
                                     visited: DomainMap[i64, bool]) -> void {
     if root_tid == HIR_NONE { return }
     let work = DomainVec[u32].with_capacity(8)
@@ -1888,8 +1919,10 @@ fn collect_susp_callbacks_from_type(hir: TypedHir, root_tid: TypeId,
             }
         } else if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
             if (row.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
-                let skey = (hir_i64(row.extra_len) << 32) | hir_i64(row.first)
-                let _ = susp_sigs.insert(skey, true)
+                let skey = hir_callable_sig_key_from_type(hir, tid)
+                if !str_eq(skey, "") {
+                    let _ = susp_sigs.insert(skey, true)
+                }
             }
             if row.first != HIR_NONE {
                 work.push(row.first)
@@ -2122,7 +2155,7 @@ fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_own
 }
 
 fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
-                             direct_spans: DomainVec[AstSpan], closure_direct_susp: DomainVec[bool]) -> TypedHir {
+                             direct_spans: DomainVec[AstSpan], closure_direct_susp: DomainVec[bool], emit_diags: bool) -> TypedHir {
     let n = hir.funcs.len()
     let expr_owner = DomainVec[i64].with_capacity(hir.exprs.len() + 1)
     defer expr_owner.destroy()
@@ -2251,7 +2284,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 let mut bs = hir.bodies
                 bs.index_set(hir_i64(f.body_id), b)
             }
-            if ((f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0) {
+            if emit_diags && ((f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0) {
                 let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") || (str_eq(hir.module.pkg_name, "kova_stage1") && str_starts_with(hir.pool.sym_text(f.name_sym), "$closure_fn_"))
                 if !is_rt_pkg {
                     let (chain, diag_span) = build_suspend_call_chain_and_span(hir, f.def_id, f.span, direct_susp, direct_reasons, direct_spans, may_susp)
@@ -2279,7 +2312,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         ci += 1
     }
     // Pillar 4 post-SCC audit: reject any directly or transitively suspending fn passed to `extern "C"` (`E0976`)!
-    if !str_eq(hir.module.pkg_name, "std.err") && !str_eq(hir.module.pkg_name, "kova_stage1") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
+    if emit_diags && !str_eq(hir.module.pkg_name, "std.err") && !str_eq(hir.module.pkg_name, "kova_stage1") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
     let mut ri: i64 = 0
     while ri < hir.extern_cb_refs.len() {
         let r = hir.extern_cb_refs.index_get(ri)
@@ -2391,7 +2424,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         }
         fi_m += 1
     }
-    let susp_sigs = DomainMap[i64, bool].with_capacity(16)
+    let susp_sigs = DomainMap[String, bool].with_capacity(16)
     defer susp_sigs.destroy()
     let visited_tys = DomainMap[i64, bool].with_capacity(32)
     defer visited_tys.destroy()
@@ -2468,10 +2501,10 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 ei += 1
             }
         }
-        // Signature-aware indirect-call elision: track `(param_len << 32) | ret_type` of closures &
-        // `fn`-refs that can actually reach `real_susp`. Any `HIR_EXPR_INDIRECT_CALL` whose callee
-        // signature is NOT in `susp_sigs` is provably sync-only (`HIR_EFLAG_DYN_SYNC`), eliminating
-        // false-positive coroutine splitting on recursive sync compiler hooks (`check_expr`, etc.)!
+        // Signature-aware indirect-call elision: track full canonical `(param_types)->ret_type`
+        // of closures & `fn`-refs that can actually reach `real_susp`. Any `HIR_EXPR_INDIRECT_CALL`
+        // whose callee signature is NOT in `susp_sigs` is provably sync-only (`HIR_EFLAG_DYN_SYNC`),
+        // eliminating false-positive coroutine splitting on recursive sync higher-order functions!
         let mut sig_changed = true
         while sig_changed {
             sig_changed = false
@@ -2484,9 +2517,12 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 let cl = hir.closures.index_get(ci_chk)
                 if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < n && real_susp.index_get(hir_i64(cl.lifted_fn_id)) {
                     let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
-                    let up = if lf.param_len > 0 { hir_i64(lf.param_len) - 1 } else { 0 }
-                    let skey = (up << 32) | hir_i64(lf.ret_type)
-                    if !susp_sigs.contains(skey) {
+                    let skey = if cl.closure_type_id != HIR_NONE {
+                        hir_callable_sig_key_from_type(hir, cl.closure_type_id)
+                    } else {
+                        hir_callable_sig_key_from_fn(hir, lf, true)
+                    }
+                    if !str_eq(skey, "") && !susp_sigs.contains(skey) {
                         let _ = susp_sigs.insert(skey, true)
                         sig_changed = true
                     }
@@ -2504,8 +2540,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                    !hir_func_is_generic_template(hir, hir_i64(ex.data0)) &&
                    real_susp.index_get(hir_i64(ex.data0)) {
                     let tf = hir.funcs.index_get(hir_i64(ex.data0))
-                    let skey = (hir_i64(tf.param_len) << 32) | hir_i64(tf.ret_type)
-                    if !susp_sigs.contains(skey) {
+                    let skey = hir_callable_sig_key_from_fn(hir, tf, false)
+                    if !str_eq(skey, "") && !susp_sigs.contains(skey) {
                         let _ = susp_sigs.insert(skey, true)
                         sig_changed = true
                     }
@@ -2522,8 +2558,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                     if (crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE) &&
                        (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 &&
                        (ex.flags & HIR_EFLAG_DYN_SYNC) == 0 {
-                        let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
-                        if susp_sigs.contains(skey) {
+                        let skey = hir_callable_sig_key_from_type(hir, c_ex.type_id)
+                        if !str_eq(skey, "") && susp_sigs.contains(skey) {
                             let owner_f = expr_owner.index_get(ic_i2)
                             let skip_eff_template = owner_f >= 0 && owner_f < n &&
                                 hir.funcs.index_get(owner_f).effects_of_param_mask != 0 &&
@@ -2625,8 +2661,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                     let cty = hir.exprs.index_get(hir_i64(ex.data0)).type_id
                     let crow = hir.pool.type_row(cty)
                     if crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE {
-                        let skey = (hir_i64(crow.extra_len) << 32) | hir_i64(crow.first)
-                        if (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 || !susp_sigs.contains(skey) {
+                        let skey = hir_callable_sig_key_from_type(hir, cty)
+                        if (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 || str_eq(skey, "") || !susp_sigs.contains(skey) {
                             ex.flags = ex.flags | HIR_EFLAG_DYN_SYNC
                             let mut es = hir.exprs
                             es.index_set(ex_cl, ex)
@@ -2638,6 +2674,666 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         }
     }
     return hir
+}
+
+fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32]) -> void {
+    if root_block == HIR_NONE || hir_i64(root_block) >= hir.blocks.len() { return }
+    let block_work = DomainVec[u32].with_capacity(8)
+    let expr_work = DomainVec[u32].with_capacity(16)
+    let seen = DomainMap[i64, bool].with_capacity(32)
+    defer block_work.destroy()
+    defer expr_work.destroy()
+    defer seen.destroy()
+    block_work.push(root_block)
+    while block_work.len() > 0 || expr_work.len() > 0 {
+        while let Some(bid) = block_work.pop() {
+            if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
+            let blk = hir.blocks.index_get(hir_i64(bid))
+            if blk.tail_expr != HIR_NONE { expr_work.push(blk.tail_expr) }
+            let mut si: i64 = 0
+            while si < hir_i64(blk.stmt_len) {
+                let s_idx = hir_i64(blk.stmt_start) + si
+                if s_idx >= hir.extra_u32.len() { break }
+                let sid = hir.extra_u32.index_get(s_idx)
+                if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+                    let st = hir.stmts.index_get(hir_i64(sid))
+                    if st.kind == HIR_STMT_LET {
+                        if st.data1 != HIR_NONE { expr_work.push(st.data1) }
+                        if st.data3 != HIR_NONE { block_work.push(st.data3) }
+                    } else if st.kind == HIR_STMT_ASSIGN {
+                        if st.data1 != HIR_NONE { expr_work.push(st.data1) }
+                        if st.data2 != HIR_NONE { expr_work.push(st.data2) }
+                    } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                              st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+                        if st.data0 != HIR_NONE { expr_work.push(st.data0) }
+                    } else if st.kind == HIR_STMT_WHILE {
+                        if st.data0 != HIR_NONE { expr_work.push(st.data0) }
+                        if st.data1 != HIR_NONE { block_work.push(st.data1) }
+                    } else if st.kind == HIR_STMT_FOR {
+                        if st.data0 != HIR_NONE { expr_work.push(st.data0) }
+                        if st.data1 != HIR_NONE { block_work.push(st.data1) }
+                        if st.data2 != HIR_NONE { expr_work.push(st.data2) }
+                    }
+                }
+                si += 1
+            }
+        }
+        while let Some(eid) = expr_work.pop() {
+            if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { continue }
+            let eidx = hir_i64(eid)
+            if seen.contains(eidx) { continue }
+            let _ = seen.insert(eidx, true)
+            out_exprs.push(eid)
+            let e = hir.exprs.index_get(eidx)
+            if e.kind == HIR_EXPR_UNARY {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_BINARY {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_FIELD_COMPOSE {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST ||
+                      e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_FIELD {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD_OP {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE && (e.kind == HIR_EXPR_FIELD_OP || (e.flags & HIR_EFLAG_SUBSLICE) != 0) {
+                    expr_work.push(e.data2)
+                }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data1) {
+                    let idx = hir_i64(e.data0) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR {
+                if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+                    let tag_str = hir.pool.sym_text(e.data0)
+                    let ek = hir.pool.type_row(e.type_id).kind
+                    let is_builtin_payload = (ek == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                        (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+                    if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
+                        expr_work.push(e.data1)
+                    }
+                }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_SUSPEND {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_INDIRECT_CALL {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+                if e.data1 != 0 && e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_IF {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { block_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_MATCH {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let base = hir_i64(e.data1) + k * 3
+                    if base + 2 >= hir.extra_u32.len() { break }
+                    let guard_e = hir.extra_u32.index_get(base + 1)
+                    let body_e = hir.extra_u32.index_get(base + 2)
+                    if guard_e != HIR_NONE { expr_work.push(guard_e) }
+                    if body_e != HIR_NONE { expr_work.push(body_e) }
+                    k += 1
+                }
+            }
+        }
+    }
+}
+
+fn hir_fn_susp_cb_param_mask(hir: TypedHir, f: HirFunc) -> u64 {
+    let mut mask: u64 = 0
+    let plen = hir_i64(f.param_len)
+    let mut pi: i64 = 0
+    while pi < plen && pi < 64 {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if pm.is_mut {
+            pi += 1
+            continue
+        }
+        let row = hir.pool.type_row(pm.type_id)
+        if (row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE) &&
+           (row.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
+            mask = mask | (1 << builtin.bitcast[u64](pi))
+        }
+        pi += 1
+    }
+    return mask
+}
+
+fn hir_str_has_substr(s: String, needle: String) -> bool {
+    let sn = str_len(s)
+    let nn = str_len(needle)
+    if nn == 0 { return true }
+    if nn > sn { return false }
+    let mut i: i64 = 0
+    while i <= sn - nn {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nn {
+            if str_at(s, i + j) != str_at(needle, j) { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hir_is_possible_suspend_extern(hir: TypedHir, f: HirFunc) -> bool {
+    if !f.is_extern { return false }
+    if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 { return false }
+    if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 { return true }
+    let cn = hir.pool.sym_text(f.name_sym)
+    return hir_str_has_substr(cn, "yield") || hir_str_has_substr(cn, "sleep") ||
+           hir_str_has_substr(cn, "wait") || hir_str_has_substr(cn, "recv") ||
+           hir_str_has_substr(cn, "send") || hir_str_has_substr(cn, "join") ||
+           hir_str_has_substr(cn, "lock") || hir_str_has_substr(cn, "accept") ||
+           hir_str_has_substr(cn, "connect") || hir_str_has_substr(cn, "acquire") ||
+           hir_str_has_substr(cn, "offload") || hir_str_has_substr(cn, "drain") ||
+           hir_str_has_substr(cn, "select") || hir_str_has_substr(cn, "coro")
+}
+
+fn hir_closure_is_provably_sync(hir: TypedHir, cid: u32) -> bool {
+    if cid == HIR_NONE || hir_i64(cid) >= hir.closures.len() { return false }
+    let cl = hir.closures.index_get(hir_i64(cid))
+    if cl.may_suspend { return false }
+    if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < hir.funcs.len() {
+        let lf = hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
+        if (lf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 || (lf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+fn hir_arg_is_provably_sync_cb(hir: TypedHir, arg_eid: ExprId) -> bool {
+    if arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return false }
+    let ae = hir.exprs.index_get(hir_i64(arg_eid))
+    if ae.kind == HIR_EXPR_CLOSURE {
+        return hir_closure_is_provably_sync(hir, ae.data0)
+    }
+    if ae.kind == HIR_EXPR_FN_REF && ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.funcs.len() {
+        let tf = hir.funcs.index_get(hir_i64(ae.data0))
+        if hir_is_possible_suspend_extern(hir, tf) { return false }
+        return (tf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) == 0 && (tf.effect_flags & HIR_EFF_MAY_SUSPEND) == 0
+    }
+    if ae.kind == HIR_EXPR_LOCAL && ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.locals.len() {
+        let loc = hir.locals.index_get(hir_i64(ae.data0))
+        if loc.is_mut { return false }
+        let arow = hir.pool.type_row(ae.type_id)
+        let lrow = hir.pool.type_row(loc.type_id)
+        let has_sync_ty = (arow.kind == HIR_TY_FNPTR || arow.kind == HIR_TY_CLOSURE) &&
+            (arow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 &&
+            (lrow.kind == HIR_TY_FNPTR || lrow.kind == HIR_TY_CLOSURE) &&
+            (lrow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0
+        if !has_sync_ty { return false }
+        if loc.closure_id != HIR_NONE {
+            return hir_closure_is_provably_sync(hir, loc.closure_id)
+        }
+        return true
+    }
+    return false
+}
+
+fn hir_body_is_sync_given_cb_params(src_hir: TypedHir, src_fn: HirFunc, cb_mask: u64,
+                                    require_external_callees: bool, promote_private_callees: bool) -> bool {
+    if src_fn.body_id == HIR_NONE || hir_i64(src_fn.body_id) >= src_hir.bodies.len() { return false }
+    let bd = src_hir.bodies.index_get(hir_i64(src_fn.body_id))
+    if bd.root_block == HIR_NONE { return false }
+    let cb_locals = DomainMap[i64, bool].with_capacity(8)
+    defer cb_locals.destroy()
+    let mut pi: i64 = 0
+    while pi < hir_i64(src_fn.param_len) && pi < 64 {
+        let bit: u64 = 1 << builtin.bitcast[u64](pi)
+        if (cb_mask & bit) != 0 {
+            let pm = src_hir.params.index_get(hir_i64(src_fn.param_start) + pi)
+            if !pm.is_mut && pm.local_id != HIR_NONE && hir_i64(pm.local_id) < src_hir.locals.len() &&
+               !src_hir.locals.index_get(hir_i64(pm.local_id)).is_mut {
+                let _ = cb_locals.insert(hir_i64(pm.local_id), true)
+            }
+        }
+        pi += 1
+    }
+    let exprs = DomainVec[u32].with_capacity(32)
+    let priv_callees = DomainVec[i64].with_capacity(8)
+    defer exprs.destroy()
+    defer priv_callees.destroy()
+    collect_body_exprs(src_hir, bd.root_block, exprs)
+    let mut ei: i64 = 0
+    while ei < exprs.len() {
+        let e = src_hir.exprs.index_get(hir_i64(exprs.index_get(ei)))
+        if e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_SELECT { return false }
+        if e.kind == HIR_EXPR_CLOSURE {
+            if !hir_closure_is_provably_sync(src_hir, e.data0) { return false }
+        } else if e.kind == HIR_EXPR_INDIRECT_CALL {
+            if (e.flags & HIR_EFLAG_DYN_SYNC) == 0 {
+                if e.data0 == HIR_NONE || hir_i64(e.data0) >= src_hir.exprs.len() { return false }
+                let ce = src_hir.exprs.index_get(hir_i64(e.data0))
+                let crow = src_hir.pool.type_row(ce.type_id)
+                let is_sync_ty = (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0
+                let is_cb_param = ce.kind == HIR_EXPR_LOCAL && cb_locals.contains(hir_i64(ce.data0))
+                if !is_sync_ty && !is_cb_param { return false }
+            }
+        } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+            if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+                let bname = src_hir.pool.sym_text(e.data3)
+                if hir_str_has_substr(bname, "spawn") || hir_str_has_substr(bname, "yield") ||
+                   hir_str_has_substr(bname, "sleep") || hir_str_has_substr(bname, "select") {
+                    return false
+                }
+            } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+                if (e.flags & HIR_EFLAG_DYN_SYNC) == 0 { return false }
+            } else if e.data0 != HIR_NONE && hir_i64(e.data0) < src_hir.funcs.len() {
+                let tf = src_hir.funcs.index_get(hir_i64(e.data0))
+                if tf.def_id == src_fn.def_id {
+                    let mut ai: i64 = 0
+                    while ai < hir_i64(e.data2) && ai < 64 {
+                        let bit: u64 = 1 << builtin.bitcast[u64](ai)
+                        if (cb_mask & bit) != 0 {
+                            let arg_e = src_hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                            let ae = src_hir.exprs.index_get(hir_i64(arg_e))
+                            let ok_arg = (ae.kind == HIR_EXPR_LOCAL && cb_locals.contains(hir_i64(ae.data0))) ||
+                                hir_arg_is_provably_sync_cb(src_hir, arg_e)
+                            if !ok_arg { return false }
+                        }
+                        ai += 1
+                    }
+                } else {
+                    if hir_is_possible_suspend_extern(src_hir, tf) { return false }
+                    if (tf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 || (tf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
+                        return false
+                    }
+                    if require_external_callees && !tf.is_pub && !tf.is_extern && !tf.is_imported &&
+                       (tf.cbpir_flags & CBPIR_FN_PACKAGE_ABI) == 0 {
+                        return false
+                    }
+                    if promote_private_callees && !tf.is_pub && !tf.is_extern && !tf.is_imported && !tf.is_generic {
+                        priv_callees.push(hir_i64(tf.def_id))
+                    }
+                }
+            } else {
+                return false
+            }
+        }
+        ei += 1
+    }
+    if promote_private_callees {
+        let mut pki: i64 = 0
+        while pki < priv_callees.len() {
+            let pfid = priv_callees.index_get(pki)
+            let mut pf = src_hir.funcs.index_get(pfid)
+            pf.cbpir_flags = pf.cbpir_flags | CBPIR_FN_PACKAGE_ABI
+            let mut fs = src_hir.funcs
+            fs.index_set(pfid, pf)
+            pki += 1
+        }
+    }
+    return true
+}
+
+fn specialize_sync_hof_calls(mut hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
+                             direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
+                             direct_spans: DomainVec[AstSpan], closure_direct_susp: DomainVec[bool]) -> TypedHir {
+    // 1. Publisher side: promote direct private helpers of `pub` sync-conditional HOFs so
+    //    downstream packages can safely specialize sync-callback clones without link errors.
+    let mut pub_i: i64 = 0
+    while pub_i < hir.funcs.len() {
+        let pf = hir.funcs.index_get(pub_i)
+        if pf.is_pub && !pf.is_imported && !pf.is_extern && !pf.is_generic && !pf.is_method &&
+           pf.effects_of_param_mask == 0 && pf.body_id != HIR_NONE &&
+           ((pf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 || (pf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0) {
+            let cb_mask = hir_fn_susp_cb_param_mask(hir, pf)
+            if cb_mask != 0 {
+                let _ = hir_body_is_sync_given_cb_params(hir, pf, cb_mask, false, true)
+            }
+        }
+        pub_i += 1
+    }
+
+    // 2. Index upstream function bodies by canonical link symbol.
+    let upstream_by_link = DomainMap[String, i64].with_capacity(32)
+    defer upstream_by_link.destroy()
+    let mut uhi: i64 = 0
+    while uhi < upstream_hirs.len() {
+        let uh = upstream_hirs.index_get(uhi)
+        let mut ufi: i64 = 0
+        while ufi < uh.funcs.len() {
+            let uf = uh.funcs.index_get(ufi)
+            if !uf.is_imported && !uf.is_extern && uf.body_id != HIR_NONE {
+                let lstr = uh.pool.sym_text(uf.link_sym)
+                if !str_eq(lstr, "") {
+                    let _ = upstream_by_link.insert(lstr, (uhi << 32) | ufi)
+                }
+            }
+            ufi += 1
+        }
+        uhi += 1
+    }
+
+    // 3. Build expr_owner map for non-template functions in `hir`.
+    let n = hir.funcs.len()
+    let expr_owner = DomainVec[i64].with_capacity(hir.exprs.len() + 1)
+    defer expr_owner.destroy()
+    let mut eoi: i64 = 0
+    while eoi < hir.exprs.len() { expr_owner.push(-1); eoi += 1 }
+    let mut ofi: i64 = 0
+    while ofi < n {
+        let fb = hir.funcs.index_get(ofi)
+        if !fb.is_imported && fb.body_id != HIR_NONE && hir_i64(fb.body_id) < hir.bodies.len() {
+            let bd = hir.bodies.index_get(hir_i64(fb.body_id))
+            record_body_expr_owners(hir, ofi, bd.root_block, expr_owner)
+        }
+        ofi += 1
+    }
+
+    // 4. Collect eligible call sites where a currently `may_suspend` HOF is invoked with
+    //    provably non-suspending callback argument(s) and its body is sync-conditional.
+    let site_exprs = DomainVec[u32].with_capacity(8)
+    let site_callers = DomainVec[u32].with_capacity(8)
+    let site_callees = DomainVec[u32].with_capacity(8)
+    let callee_masks = DomainMap[i64, u64].with_capacity(8)
+    let callee_list = DomainVec[i64].with_capacity(8)
+    let hydrate_callees = DomainMap[i64, bool].with_capacity(4)
+    defer site_exprs.destroy()
+    defer site_callers.destroy()
+    defer site_callees.destroy()
+    defer callee_masks.destroy()
+    defer callee_list.destroy()
+    defer hydrate_callees.destroy()
+
+    let mut ei: i64 = 0
+    while ei < hir.exprs.len() {
+        let owner = expr_owner.index_get(ei)
+        if owner < 0 || owner >= n || hir_func_is_generic_template(hir, owner) {
+            ei += 1
+            continue
+        }
+        let ce = hir.exprs.index_get(ei)
+        if ce.kind != HIR_EXPR_CALL || (ce.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+           ce.data0 == HIR_NONE || hir_i64(ce.data0) >= n {
+            ei += 1
+            continue
+        }
+        let callee_idx = hir_i64(ce.data0)
+        let callee = hir.funcs.index_get(callee_idx)
+        if callee.is_extern || callee.is_generic || callee.is_method || callee.effects_of_param_mask != 0 ||
+           ((callee.cbpir_flags & CBPIR_FN_MAY_SUSPEND) == 0 && (callee.effect_flags & HIR_EFF_MAY_SUSPEND) == 0) {
+            ei += 1
+            continue
+        }
+        let cb_mask = hir_fn_susp_cb_param_mask(hir, callee)
+        if cb_mask == 0 || hir_i64(ce.data2) < hir_i64(callee.param_len) {
+            ei += 1
+            continue
+        }
+        let mut all_sync_args = true
+        let mut ai: i64 = 0
+        while ai < hir_i64(callee.param_len) && ai < 64 {
+            let bit: u64 = 1 << builtin.bitcast[u64](ai)
+            if (cb_mask & bit) != 0 {
+                let arg_eid = hir.extra_u32.index_get(hir_i64(ce.data1) + ai)
+                if !hir_arg_is_provably_sync_cb(hir, arg_eid) {
+                    all_sync_args = false
+                    break
+                }
+            }
+            ai += 1
+        }
+        if !all_sync_args {
+            ei += 1
+            continue
+        }
+        let mut verified = false
+        if !callee.is_imported && callee.body_id != HIR_NONE {
+            verified = hir_body_is_sync_given_cb_params(hir, callee, cb_mask, false, false)
+        } else if callee.is_imported {
+            let lstr = hir.pool.sym_text(callee.link_sym)
+            if let Some(packed) = upstream_by_link.get(lstr) {
+                let u_i = packed >> 32
+                let f_i = packed & 4294967295
+                if u_i >= 0 && u_i < upstream_hirs.len() {
+                    let src_hir = upstream_hirs.index_get(u_i)
+                    if f_i >= 0 && f_i < src_hir.funcs.len() {
+                        verified = hir_body_is_sync_given_cb_params(src_hir, src_hir.funcs.index_get(f_i), cb_mask, true, false)
+                    }
+                }
+            } else if callee.body_id == HIR_NONE && !hydrate_callees.contains(callee_idx) {
+                // Trigger on-demand upstream HIR hydration in `kova_query_dag` for warm-cached deps.
+                let _ = hydrate_callees.insert(callee_idx, true)
+                hir.mono_sites.push(HirMonoCallSite {
+                    expr_id: hir_u32(ei),
+                    generic_fn_id: ce.data0,
+                    targ_start: 0,
+                    targ_len: 0,
+                    eff_susp_mask: 0,
+                    caller_fn_id: hir_u32(owner),
+                })
+            }
+        }
+        if verified {
+            site_exprs.push(hir_u32(ei))
+            site_callers.push(hir_u32(owner))
+            site_callees.push(ce.data0)
+            if !callee_masks.contains(callee_idx) {
+                let _ = callee_masks.insert(callee_idx, cb_mask)
+                callee_list.push(callee_idx)
+            }
+        }
+        ei += 1
+    }
+
+    if site_exprs.len() == 0 {
+        return hir
+    }
+
+    // 5. Append lowering-only sync-HOF mono sites without disturbing existing `site_by_expr`
+    //    entries, synthesize sync clones, then immediately restore public contracts!
+    let start_site_idx = hir.mono_sites.len()
+    let mut cli: i64 = 0
+    while cli < callee_list.len() {
+        let cfid = callee_list.index_get(cli)
+        let mut cf = hir.funcs.index_get(cfid)
+        cf.effects_of_param_mask = callee_masks.get(cfid) ?? 0
+        let mut fs = hir.funcs
+        fs.index_set(cfid, cf)
+        cli += 1
+    }
+    let mut k: i64 = 0
+    while k < site_exprs.len() {
+        hir.mono_sites.push(HirMonoCallSite {
+            expr_id: site_exprs.index_get(k),
+            generic_fn_id: site_callees.index_get(k),
+            targ_start: 0,
+            targ_len: 0,
+            eff_susp_mask: 0,
+            caller_fn_id: site_callers.index_get(k),
+        })
+        k += 1
+    }
+    let prev_fn_count = hir.funcs.len()
+    hir = hir_run_monomorphize_new_sites(hir, upstream_hirs, start_site_idx)
+
+    // Restore original `effects_of_param_mask = 0` and trim temporary sync-HOF sites.
+    cli = 0
+    while cli < callee_list.len() {
+        let cfid = callee_list.index_get(cli)
+        let mut cf = hir.funcs.index_get(cfid)
+        cf.effects_of_param_mask = 0
+        let mut fs = hir.funcs
+        fs.index_set(cfid, cf)
+        cli += 1
+    }
+    while hir.mono_sites.len() > start_site_idx {
+        let _ = hir.mono_sites.pop()
+    }
+
+    // 6. Finalize each synthesized sync clone: mark non-suspending, redirect self-recursive calls
+    //    to the sync clone, and ensure callback indirect calls carry `HIR_EFLAG_DYN_SYNC`.
+    let spec_orig_pairs = DomainMap[i64, u32].with_capacity(8)
+    defer spec_orig_pairs.destroy()
+    let mut sfi = prev_fn_count
+    while sfi < hir.funcs.len() {
+        if let Some(orig_fid) = hir.mono_origin_fn.get(sfi) {
+            if let Some(cb_mask) = callee_masks.get(hir_i64(orig_fid)) {
+                let mut sf = hir.funcs.index_get(sfi)
+                if !hir_str_has_substr(hir.pool.sym_text(sf.name_sym), "$eff_sync") {
+                    sfi += 1
+                    continue
+                }
+                let _ = spec_orig_pairs.insert((hir_i64(sf.def_id) << 32) | hir_i64(orig_fid), sf.def_id)
+                sf.cbpir_flags = (sf.cbpir_flags & ~CBPIR_FN_MAY_SUSPEND) | CBPIR_FN_NO_SUSPEND
+                sf.effect_flags = (sf.effect_flags & ~HIR_EFF_MAY_SUSPEND) | HIR_EFF_NO_SUSPEND
+                let mut fs = hir.funcs
+                fs.index_set(sfi, sf)
+                if sf.body_id != HIR_NONE && hir_i64(sf.body_id) < hir.bodies.len() {
+                    let mut sb = hir.bodies.index_get(hir_i64(sf.body_id))
+                    sb.may_suspend = false
+                    let mut bs = hir.bodies
+                    bs.index_set(hir_i64(sf.body_id), sb)
+
+                    let spec_cb_locals = DomainMap[i64, bool].with_capacity(8)
+                    defer spec_cb_locals.destroy()
+                    let mut spi: i64 = 0
+                    while spi < hir_i64(sf.param_len) && spi < 64 {
+                        let bit: u64 = 1 << builtin.bitcast[u64](spi)
+                        if (cb_mask & bit) != 0 {
+                            let spm = hir.params.index_get(hir_i64(sf.param_start) + spi)
+                            if spm.local_id != HIR_NONE {
+                                let _ = spec_cb_locals.insert(hir_i64(spm.local_id), true)
+                            }
+                        }
+                        spi += 1
+                    }
+                    let sexprs = DomainVec[u32].with_capacity(32)
+                    defer sexprs.destroy()
+                    collect_body_exprs(hir, sb.root_block, sexprs)
+                    let mut sei: i64 = 0
+                    while sei < sexprs.len() {
+                        let seid = sexprs.index_get(sei)
+                        let mut se = hir.exprs.index_get(hir_i64(seid))
+                        if se.kind == HIR_EXPR_CALL && (se.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                           se.data0 == orig_fid {
+                            se.data0 = sf.def_id
+                            let mut es = hir.exprs
+                            es.index_set(hir_i64(seid), se)
+                        } else if se.kind == HIR_EXPR_INDIRECT_CALL && se.data0 != HIR_NONE && hir_i64(se.data0) < hir.exprs.len() {
+                            let sce = hir.exprs.index_get(hir_i64(se.data0))
+                            if sce.kind == HIR_EXPR_LOCAL && spec_cb_locals.contains(hir_i64(sce.data0)) {
+                                se.flags = se.flags | HIR_EFLAG_DYN_SYNC
+                                let mut es = hir.exprs
+                                es.index_set(hir_i64(seid), se)
+                            }
+                        }
+                        sei += 1
+                    }
+                }
+            }
+        }
+        sfi += 1
+    }
+
+    // 7. Prune stale call edges from rewritten callers that no longer directly call `orig_callee`.
+    let rewritten_pairs = DomainMap[i64, bool].with_capacity(site_exprs.len() + 1)
+    defer rewritten_pairs.destroy()
+    k = 0
+    while k < site_exprs.len() {
+        let pkey = (hir_i64(site_callers.index_get(k)) << 32) | hir_i64(site_callees.index_get(k))
+        let _ = rewritten_pairs.insert(pkey, true)
+        k += 1
+    }
+    let still_called = DomainMap[i64, bool].with_capacity(site_exprs.len() + 1)
+    defer still_called.destroy()
+    k = 0
+    while k < site_callers.len() {
+        let caller_f = hir.funcs.index_get(hir_i64(site_callers.index_get(k)))
+        if caller_f.body_id != HIR_NONE && hir_i64(caller_f.body_id) < hir.bodies.len() {
+            let cexprs = DomainVec[u32].with_capacity(32)
+            defer cexprs.destroy()
+            collect_body_exprs(hir, hir.bodies.index_get(hir_i64(caller_f.body_id)).root_block, cexprs)
+            let mut cei2: i64 = 0
+            while cei2 < cexprs.len() {
+                let ex2 = hir.exprs.index_get(hir_i64(cexprs.index_get(cei2)))
+                if (ex2.kind == HIR_EXPR_CALL || ex2.kind == HIR_EXPR_METHOD_CALL) &&
+                   (ex2.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                   ex2.data0 != HIR_NONE {
+                    let pkey = (hir_i64(caller_f.def_id) << 32) | hir_i64(ex2.data0)
+                    if rewritten_pairs.contains(pkey) {
+                        let _ = still_called.insert(pkey, true)
+                    }
+                }
+                cei2 += 1
+            }
+        }
+        k += 1
+    }
+    let kept_edges = DomainVec[HirCallEdge].with_capacity(hir.call_edges.len())
+    defer kept_edges.destroy()
+    let mut egi: i64 = 0
+    while egi < hir.call_edges.len() {
+        let mut edge = hir.call_edges.index_get(egi)
+        let pkey = (hir_i64(edge.caller_fn_id) << 32) | hir_i64(edge.callee_fn_id)
+        if let Some(self_spec_fid) = spec_orig_pairs.get(pkey) {
+            edge.callee_fn_id = self_spec_fid
+            kept_edges.push(edge)
+        } else if !rewritten_pairs.contains(pkey) || still_called.contains(pkey) {
+            kept_edges.push(edge)
+        }
+        egi += 1
+    }
+    while hir.call_edges.len() > 0 {
+        let _ = hir.call_edges.pop()
+    }
+    egi = 0
+    while egi < kept_edges.len() {
+        hir.call_edges.push(kept_edges.index_get(egi))
+        egi += 1
+    }
+
+    // 8. Re-run suspend elision (without re-emitting diagnostics) so callers whose only suspend
+    //    source was the rewritten HOF call also drop unnecessary coroutine splitting!
+    while direct_susp.len() < hir.funcs.len() {
+        direct_susp.push(false)
+        direct_reasons.push("")
+        direct_spans.push(AstSpan { file_id: 0, tok_start: 0, tok_end: 0 })
+    }
+    return propagate_suspend_effects(hir, direct_susp, direct_reasons, direct_spans, closure_direct_susp, false)
 }
 
 // ── Pass 3 Public Entrypoint ──────────────────────────────────────────────────
@@ -2962,11 +3658,14 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     }
 
     // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl
-    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, direct_spans, closure_direct_susp)
-    direct_spans.destroy()
+    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, direct_spans, closure_direct_susp, true)
     // Propagate HIR_EFF_MAY_ALLOC & HIR_EFF_IMPURE across SCCs & enforce @no_alloc / @pure
     hir = hir_propagate_alloc_and_purity_effects(hir)
     check_contracts_post_effects(hir)
+    if hir.error_count() == 0 {
+        hir = specialize_sync_hof_calls(hir, upstream_hirs, direct_susp, direct_reasons, direct_spans, closure_direct_susp)
+    }
+    direct_spans.destroy()
     hir = hir_run_budget_pass(asts, streams, hir, ctx)
     hir = hir_run_state_machine_pass(asts, streams, hir, ctx)
     // Refresh PkgExports so final inferred `CBPIR_FN_MAY_SUSPEND` and `effect_flags` are reflected in `exports_digest`

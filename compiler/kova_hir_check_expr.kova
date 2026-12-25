@@ -1149,6 +1149,140 @@ fn struct_has_drop_impl(hir: TypedHir, def_id: DefId, spread_ty: TypeId) -> bool
     return false
 }
 
+fn hir_pat_is_catchall(hir: TypedHir, pat_id: PatId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND { return true }
+    if p.kind == HIR_PAT_TUPLE {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < l {
+            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let s = hir_i64(p.data0)
+        let l = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < l {
+            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i * 2 + 1)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_OR {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < l {
+            if hir_pat_is_catchall(hir, hir.extra_u32.index_get(s + i)) { return true }
+            i += 1
+        }
+        return false
+    }
+    return false
+}
+
+fn hir_pat_atomic_key(hir: TypedHir, pat_id: PatId) -> String {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return "" }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_LIT {
+        let raw = hir.pool.sym_text(p.data1)
+        if hir_i64(p.data0) == TOK_INT {
+            let mut neg = (p.flags & 1) != 0
+            let mut mag_raw = raw
+            if str_len(mag_raw) > 0 && str_at(mag_raw, 0) == 45 {
+                neg = !neg
+                mag_raw = str_slice(mag_raw, 1, str_len(mag_raw))
+            }
+            let parsed = hir_parse_int_literal_128(mag_raw)
+            if !parsed.ok { return "" }
+            if parsed.hi == 0 && parsed.lo == 0 { neg = false }
+            let hi_h = builtin.truncate[u32](parsed.hi >> 32)
+            let hi_l = builtin.truncate[u32](parsed.hi)
+            let lo_h = builtin.truncate[u32](parsed.lo >> 32)
+            let lo_l = builtin.truncate[u32](parsed.lo)
+            return (if neg { "i:-:" } else { "i:+:" }) +
+                hir_fmt_u32(hi_h) + ":" + hir_fmt_u32(hi_l) + ":" +
+                hir_fmt_u32(lo_h) + ":" + hir_fmt_u32(lo_l)
+        }
+        return (if (p.flags & 1) != 0 { "l:-:" } else { "l:+:" }) + hir_fmt_u32(p.data0) + ":" + raw
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let vname = hir.pool.sym_text(p.data0)
+        let sub_len = builtin.to[i64](p.flags)
+        let mut all_catch = true
+        let mut i: i64 = 0
+        while i < sub_len {
+            if !hir_pat_is_catchall(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i)) {
+                all_catch = false
+                break
+            }
+            i += 1
+        }
+        if all_catch { return "v:" + vname }
+        if sub_len == 1 {
+            let sub_k = hir_pat_atomic_key(hir, hir.extra_u32.index_get(hir_i64(p.data1)))
+            if !str_eq(sub_k, "") { return "v1:" + vname + ":" + sub_k }
+        }
+        return ""
+    }
+    return ""
+}
+
+fn hir_pat_is_covered(hir: TypedHir, pat_id: PatId, catchall_seen: bool, covered: DomainMap[String, bool]) -> bool {
+    if catchall_seen { return true }
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_OR {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        if l <= 0 { return false }
+        let mut i: i64 = 0
+        while i < l {
+            if !hir_pat_is_covered(hir, hir.extra_u32.index_get(s + i), catchall_seen, covered) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        let vname = hir.pool.sym_text(p.data0)
+        if covered.contains("v:" + vname) { return true }
+    }
+    let key = hir_pat_atomic_key(hir, pat_id)
+    if !str_eq(key, "") && covered.contains(key) { return true }
+    return false
+}
+
+fn hir_record_pat_coverage(hir: TypedHir, pat_id: PatId, covered: DomainMap[String, bool]) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    if hir_pat_is_catchall(hir, pat_id) { return true }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_OR {
+        let s = hir_i64(p.data0)
+        let l = hir_i64(p.data1)
+        let mut catchall = false
+        let mut i: i64 = 0
+        while i < l {
+            if hir_record_pat_coverage(hir, hir.extra_u32.index_get(s + i), covered) {
+                catchall = true
+            }
+            i += 1
+        }
+        return catchall
+    }
+    let key = hir_pat_atomic_key(hir, pat_id)
+    if !str_eq(key, "") {
+        let _ = covered.insert(key, true)
+    }
+    return false
+}
+
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, st_in: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     let mut st = st_in
@@ -2776,6 +2910,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let mut res_is_untyped_int = false
         let arm_triples = DomainVec[u32].with_capacity(a_len * 3)
         defer arm_triples.destroy()
+        let covered_pats = DomainMap[String, bool].with_capacity(if a_len > 4 { a_len } else { 4 })
+        defer covered_pats.destroy()
+        let mut catchall_seen = false
         let mut i: i64 = 0
         while i < a_len {
             let arm = arena.node(arena.extra_at(hir_u32(a_start + i)))
@@ -2787,6 +2924,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let (g, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data1, HIR_TID_BOOL)
                 guard_e = g
                 cur_st = st2
+            }
+            if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() &&
+               hir.pats.index_get(hir_i64(pat_id)).type_id != HIR_TID_ERROR {
+                if hir_pat_is_covered(hir, pat_id, catchall_seen, covered_pats) {
+                    if catchall_seen {
+                        hir.diags.warn("W0105", arm.span, "unreachable match arm after catch-all pattern")
+                    } else {
+                        hir.diags.warn("W0105", arm.span, "unreachable match arm: pattern is already covered by an earlier arm")
+                    }
+                } else if guard_e == HIR_NONE {
+                    if hir_record_pat_coverage(hir, pat_id, covered_pats) {
+                        catchall_seen = true
+                    }
+                }
             }
             let (body_e, mut st3) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data2, res_ty)
             st3.pop_scope()

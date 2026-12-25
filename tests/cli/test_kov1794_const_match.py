@@ -90,6 +90,132 @@ class ConstMatchPatternDiagnosticTests(unittest.TestCase):
         self.assertIn("E0202", combined)
         self.assertIn("out of range", combined)
 
+    def test_warns_unreachable_duplicate_const_arm(self):
+        res = self._run_check(
+            "warn_dup_const.kova",
+            "const TAG_A: u8 = 0x03\n"
+            "const TAG_B: u8 = 0x0D\n"
+            "fn classify(t: u8) -> i64 {\n"
+            "    return match t {\n"
+            "        TAG_A => 1,\n"
+            "        TAG_A => 2,\n"
+            "        TAG_B => 3,\n"
+            "        _ => 0,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(3) as i32 }\n",
+        )
+        combined = res.stdout + "\n" + res.stderr
+        self.assertEqual(res.returncode, 0, combined)
+        self.assertIn("W0105", combined)
+        self.assertIn("unreachable match arm", combined)
+
+    def test_warns_unreachable_duplicate_value_alias_and_literal(self):
+        res = self._run_check(
+            "warn_dup_alias.kova",
+            "const TAG_A: u8 = 0x03\n"
+            "const TAG_ALIAS: u8 = 3\n"
+            "fn classify(t: u8) -> i64 {\n"
+            "    return match t {\n"
+            "        TAG_A => 1,\n"
+            "        TAG_ALIAS => 2,\n"
+            "        0x03 => 3,\n"
+            "        _ => 0,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(3) as i32 }\n",
+        )
+        combined = res.stdout + "\n" + res.stderr
+        self.assertEqual(res.returncode, 0, combined)
+        self.assertGreaterEqual(combined.count("W0105"), 2, combined)
+
+    def test_warns_unreachable_arm_after_wildcard_and_binding(self):
+        res_wc = self._run_check(
+            "warn_after_wildcard.kova",
+            "const TAG_A: u8 = 0x03\n"
+            "const TAG_B: u8 = 0x0D\n"
+            "fn classify(t: u8) -> i64 {\n"
+            "    return match t {\n"
+            "        TAG_A => 1,\n"
+            "        _ => 0,\n"
+            "        TAG_B => 3,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(3) as i32 }\n",
+        )
+        combined_wc = res_wc.stdout + "\n" + res_wc.stderr
+        self.assertEqual(res_wc.returncode, 0, combined_wc)
+        self.assertIn("W0105", combined_wc)
+        self.assertIn("catch-all", combined_wc)
+
+        res_bind = self._run_check(
+            "warn_after_binding.kova",
+            "const TAG_A: u8 = 0x03\n"
+            "const TAG_B: u8 = 0x0D\n"
+            "fn classify(t: u8) -> i64 {\n"
+            "    return match t {\n"
+            "        TAG_A => 1,\n"
+            "        other => builtin.to[i64](other),\n"
+            "        TAG_B => 3,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(3) as i32 }\n",
+        )
+        combined_bind = res_bind.stdout + "\n" + res_bind.stderr
+        self.assertEqual(res_bind.returncode, 0, combined_bind)
+        self.assertIn("W0105", combined_bind)
+        self.assertIn("catch-all", combined_bind)
+
+    def test_no_false_unreachable_warning_on_guarded_or_distinct_const_arms(self):
+        res = self._run_check(
+            "ok_guarded_const.kova",
+            "const TAG_A: u8 = 0x03\n"
+            "const TAG_B: u8 = 0x0D\n"
+            "fn classify(t: u8, flag: bool) -> i64 {\n"
+            "    return match t {\n"
+            "        TAG_A if flag => 1,\n"
+            "        TAG_A => 2,\n"
+            "        TAG_B => 3,\n"
+            "        _ => 0,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(3, false) as i32 }\n",
+        )
+        combined = res.stdout + "\n" + res.stderr
+        self.assertEqual(res.returncode, 0, combined)
+        self.assertNotIn("W0105", combined)
+
+    def test_signed_float_patterns_distinguish_positive_and_negative(self):
+        res_ok = self._run_check(
+            "ok_signed_float.kova",
+            "fn classify(x: f64) -> i64 {\n"
+            "    return match x {\n"
+            "        1.0 => 1,\n"
+            "        -1.0 => 2,\n"
+            "        _ => 0,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(-1.0) as i32 }\n",
+        )
+        combined_ok = res_ok.stdout + "\n" + res_ok.stderr
+        self.assertEqual(res_ok.returncode, 0, combined_ok)
+        self.assertNotIn("W0105", combined_ok)
+
+        res_dup = self._run_check(
+            "dup_neg_float.kova",
+            "fn classify(x: f64) -> i64 {\n"
+            "    return match x {\n"
+            "        -1.0 => 1,\n"
+            "        -1.0 => 2,\n"
+            "        _ => 0,\n"
+            "    }\n"
+            "}\n"
+            "fn main() -> i32 { return classify(-1.0) as i32 }\n",
+        )
+        combined_dup = res_dup.stdout + "\n" + res_dup.stderr
+        self.assertEqual(res_dup.returncode, 0, combined_dup)
+        self.assertIn("W0105", combined_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -401,7 +401,9 @@ foreach(_suite IN ITEMS
     lsp_batch_multiline_and_pruning
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
-    llvm_zero_ll_bootstrap)
+    llvm_zero_ll_bootstrap
+    kov1794_const_match
+    kov1796_sync_hof_recursion)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
     set_tests_properties(kova_${_suite} PROPERTIES
