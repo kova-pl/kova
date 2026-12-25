@@ -1402,6 +1402,69 @@ static void test_task_scope_guard_native_unwind(void) { NativeUnwindGuard guard 
     CHECK(2574, guard.scheduler); keel_cleanup_node_t* mark = keel_cleanup_top();
     bool ok = keel_rt_isolate_call_unwind(trap_in_native_scope, &guard, jump_from_native_trap); CHECK(2585, !ok && keel_cleanup_top() == mark);
     keel_local_sched_destroy(guard.scheduler); }
+
+typedef struct {
+    keel_mutex_t mutex;
+    bool saw_unwinding;
+    int entries;
+} UnwindGuardProbe;
+static UnwindGuardProbe* active_unwind_probe = NULL;
+
+static void unwind_poison_callback(void) {
+    active_unwind_probe->entries += 1;
+    active_unwind_probe->saw_unwinding = keel_trap_unwinding();
+    CHECK(0, keel_mutex_lock(&active_unwind_probe->mutex));
+    keel_mutex_unlock(&active_unwind_probe->mutex);
+    longjmp(native_unwind_target, 1);
+}
+
+static int64_t trap_for_unwind_poison(void* arg) {
+    (void)arg;
+    if (setjmp(native_unwind_target) == 0) {
+        keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "first panic for unwind poison");
+        abort();
+    }
+    return 0;
+}
+
+#if !defined(_WIN32)
+static volatile sig_atomic_t double_panic_unwind_entries = 0;
+
+static void unwind_double_panic_callback(void) {
+    double_panic_unwind_entries += 1;
+    if (double_panic_unwind_entries > 1) _Exit(99);
+    if (!keel_trap_unwinding()) _Exit(98);
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "second panic inside unwind");
+    _Exit(97);
+}
+
+static int64_t trap_for_double_panic(void* arg) {
+    (void)arg;
+    keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "first panic before unwind");
+    return 0;
+}
+#endif
+
+static void test_isolate_call_unwind_double_panic_and_poison(void) {
+    UnwindGuardProbe probe = {0};
+    keel_mutex_init(&probe.mutex);
+    active_unwind_probe = &probe;
+    bool ok = keel_rt_isolate_call_unwind(trap_for_unwind_poison, &probe, unwind_poison_callback);
+    active_unwind_probe = NULL;
+    CHECK(0, !ok && probe.entries == 1 && probe.saw_unwinding && atomic_load(&probe.mutex.poisoned));
+#if !defined(_WIN32)
+    double_panic_unwind_entries = 0;
+    pid_t pid = fork();
+    CHECK(0, pid >= 0);
+    if (pid == 0) {
+        (void)keel_rt_isolate_call_unwind(trap_for_double_panic, NULL, unwind_double_panic_callback);
+        _Exit(96);
+    }
+    int status = 0;
+    CHECK(0, waitpid(pid, &status, 0) == pid);
+    CHECK(0, WIFEXITED(status) && WEXITSTATUS(status) == 101);
+#endif
+}
 typedef struct {
     keel_local_sched_t* scheduler;
     keel_mutex_t mutex;
@@ -2509,7 +2572,7 @@ int main(void) {
 #endif
     test_rwlock_read_trap_cleanup();
     test_cancel_subscriptions(); test_sticky_cancel_and_shields(); test_cancel_subscription_outlives_task();
-    test_task_cancel_after_triggering_current_token(); test_task_scope_guard(); test_task_scope_guard_native_unwind();
+    test_task_cancel_after_triggering_current_token(); test_task_scope_guard(); test_task_scope_guard_native_unwind(); test_isolate_call_unwind_double_panic_and_poison();
     run_transfer(&cross_carrier, 7); run_transfer(&vyukov, 8); test_mpmc_exact_capacity(); test_mpmc_close_wakes_parked();
     run_transfer(&bounded_capacity, 1); run_transfer(&bounded_capacity, 3); run_transfer(&close_race, 1); run_transfer(&close_race, 3);
     test_mpmc_select_lock_free_wakeup(); test_select_arms(); test_select_fast_path(); test_select_rendezvous();

@@ -1925,7 +1925,6 @@ uint32_t kova_pal_debug_symbol_flags(void) {
 #if defined(_WIN32)
     return 1;
 #elif defined(__linux__)
-    kova_pal_debug_discover_images();
     return 2;
 #else
     return 0;

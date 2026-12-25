@@ -616,6 +616,85 @@ static void test_wire(const keel_crash_packet_t* packet) {
     require(memcmp(packet, &decoded, sizeof(*packet)) == 0, "failed decode changed output");
 }
 
+static void test_v2_format_non_nul_image_name(void) {
+    keel_crash_packet_v2_t packet = {0};
+    packet.magic = KEEL_CRASH_PACKET_MAGIC;
+    packet.version = KEEL_CRASH_PACKET_V2_VERSION;
+    packet.frame_count = 1;
+    memcpy(packet.kind, "RuntimeTrap", 12);
+    memcpy(packet.message, "oob-name-check", 15);
+    packet.image_count = 1;
+    packet.images[0].image_id = 1;
+    packet.images[0].flags = KEEL_DEBUG_IMAGE_MAIN;
+    packet.images[0].base_addr = 0x1000;
+    packet.images[0].size = 0x1000;
+    memset(packet.images[0].name, 'A', KEEL_DEBUG_IMAGE_NAME_SIZE);
+    memcpy(packet.images[0].build_id, "BUILD_ID_SENTINEL", 18);
+    packet.frames[0] = (keel_crash_frame_v2_t){0x1040, 0x40, 1, 0};
+
+    char out[2048] = {0};
+    size_t len = keel_debug_format_packet_v2(&packet, out, sizeof(out));
+    require(len > 0 && len < sizeof(out), "v2 format failed for full-width image name");
+    const char* frame_line = strstr(out, "#0 pc=0x1040 ");
+    require(frame_line != NULL, "missing formatted v2 frame line");
+    require(strstr(frame_line, "BUILD_ID_SENTINEL") == NULL, "frame line leaked build_id past image.name[128]");
+    char expected_name[KEEL_DEBUG_IMAGE_NAME_SIZE + 6];
+    memset(expected_name, 'A', KEEL_DEBUG_IMAGE_NAME_SIZE);
+    memcpy(expected_name + KEEL_DEBUG_IMAGE_NAME_SIZE, "+0x40", 6);
+    require(strstr(frame_line, expected_name) != NULL, "frame line did not emit exact 128-byte image name");
+
+    /* Trailing slash at byte 127 (no NUL) must not underflow limit or read build_id. */
+    memset(packet.images[0].name, 'B', KEEL_DEBUG_IMAGE_NAME_SIZE - 1);
+    packet.images[0].name[KEEL_DEBUG_IMAGE_NAME_SIZE - 1] = '/';
+    memset(out, 0, sizeof(out));
+    len = keel_debug_format_packet_v2(&packet, out, sizeof(out));
+    require(len > 0 && len < sizeof(out), "v2 format failed for trailing-slash image name");
+    frame_line = strstr(out, "#0 pc=0x1040 ");
+    require(frame_line != NULL, "missing formatted v2 frame line for trailing slash");
+    require(strstr(frame_line, "BUILD_ID_SENTINEL") == NULL, "trailing-slash frame leaked build_id");
+    require(strstr(frame_line, " +0x40 ") != NULL, "trailing-slash frame did not emit empty basename");
+}
+
+#if !defined(_WIN32)
+static volatile sig_atomic_t g_sig_v2_ok = 0;
+static char g_sig_v2_buf[1024];
+
+static void sigusr1_format_v2_handler(int signo) {
+    (void)signo;
+    keel_crash_packet_v2_t packet = {0};
+    packet.magic = KEEL_CRASH_PACKET_MAGIC;
+    packet.version = KEEL_CRASH_PACKET_V2_VERSION;
+    packet.frame_count = 1;
+    packet.kind[0] = 'S';
+    packet.kind[1] = 'i';
+    packet.kind[2] = 'g';
+    packet.message[0] = 'o';
+    packet.message[1] = 'k';
+    packet.image_count = 1;
+    packet.images[0].image_id = 1;
+    packet.images[0].base_addr = 0x2000;
+    packet.images[0].size = 0x100;
+    packet.images[0].name[0] = 'a';
+    packet.frames[0] = (keel_crash_frame_v2_t){0x2010, 0x10, 1, 0};
+    size_t n = keel_debug_format_packet_v2(&packet, g_sig_v2_buf, sizeof(g_sig_v2_buf));
+    g_sig_v2_ok = (n > 0 && n < sizeof(g_sig_v2_buf)) ? 1 : -1;
+}
+
+static void test_v2_format_async_signal_safe(void) {
+    g_sig_v2_ok = 0;
+    memset(g_sig_v2_buf, 0, sizeof(g_sig_v2_buf));
+    struct sigaction sa = {0}, old_sa = {0};
+    sa.sa_handler = sigusr1_format_v2_handler;
+    sigemptyset(&sa.sa_mask);
+    require(sigaction(SIGUSR1, &sa, &old_sa) == 0, "sigaction install failed");
+    require(raise(SIGUSR1) == 0, "raise(SIGUSR1) failed");
+    require(sigaction(SIGUSR1, &old_sa, NULL) == 0, "sigaction restore failed");
+    require(g_sig_v2_ok == 1, "keel_debug_format_packet_v2 failed inside signal handler");
+    require(strstr(g_sig_v2_buf, "Sig: ok") != NULL && strstr(g_sig_v2_buf, "#0 pc=0x2010 a+0x10") != NULL,
+            "signal-formatted v2 packet content mismatch");
+}
+#endif
+
 static void test_v2_golden_wire(void) {
     keel_crash_packet_v2_t packet = {0};
     packet.magic = KEEL_CRASH_PACKET_MAGIC;
@@ -1157,6 +1236,10 @@ int main(int argc, char** argv) {
     test_wire(&virtual_packet);
     test_images_and_v2();
     test_v2_golden_wire();
+    test_v2_format_non_nul_image_name();
+#if !defined(_WIN32)
+    test_v2_format_async_signal_safe();
+#endif
     test_sim_rng_transcript();
 #if !defined(_WIN32)
     test_crash_handlers();
