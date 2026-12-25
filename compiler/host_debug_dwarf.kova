@@ -359,6 +359,8 @@ struct HddUnit {
     line_offset: HddForm = HddForm {},
     directory: HddForm = HddForm {},
     low_pc: HddForm = HddForm {},
+    high_pc: HddForm = HddForm {},
+    ranges: HddForm = HddForm {},
     string_base: u64 = 0,
     address_base: u64 = 0,
     ranges_base: u64 = 0,
@@ -701,7 +703,9 @@ fn hdd_read_unit_attributes(reader: HddReader, mut unit: HddUnit, abbrev: HddAbb
         match attr.name {
             0x10 => { unit.line_offset = value },
             0x11 => { unit.low_pc = value },
+            0x12 => { unit.high_pc = value },
             0x1b => { unit.directory = value },
+            0x55 => { unit.ranges = value },
             0x72 => { unit.string_base = value.number },
             0x73 | 0x2133 => { unit.address_base = value.number },
             0x74 | 0x2132 => { unit.ranges_base = value.number },
@@ -711,8 +715,17 @@ fn hdd_read_unit_attributes(reader: HddReader, mut unit: HddUnit, abbrev: HddAbb
     return Ok(unit)
 }
 
+fn hdd_unit_has_ranges(unit: HddUnit) -> bool {
+    return unit.ranges.code != 0 || (unit.low_pc.code != 0 && unit.high_pc.code != 0)
+}
+
+fn hdd_unit_contains(image: HddObject, unit: HddUnit, target: u64) -> Result[bool, String] {
+    let die = HddDie { offset: 0, parent: -1, low: unit.low_pc, high: unit.high_pc, ranges: unit.ranges }
+    return hdd_die_contains(image, unit, die, target)
+}
+
 fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
-    mut unit: HddUnit, dies: DomainVec[HddDie]) -> Result[HddUnit, String] {
+    mut unit: HddUnit, target: u64, dies: DomainVec[HddDie]) -> Result[Option[HddUnit], String] {
     let abbreviations = DomainVec[HddAbbrev].new()
     let fields = DomainVec[HddAttribute].new()
     let parents = DomainVec[i64].new()
@@ -725,6 +738,9 @@ fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
     let root_code = hdd_read_uleb(reader)?
     let root = hdd_find_abbrev(abbreviations, root_code)?
     unit = hdd_read_unit_attributes(reader, unit, root, fields)?
+    if hdd_unit_has_ranges(unit) && !(hdd_unit_contains(image, unit, target)?) {
+        return Ok(None)
+    }
     if root.children { parents.push(-1) }
     while !parents.is_empty() {
         let offset = reader.position.index_get(0) - info.start
@@ -737,7 +753,8 @@ fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
         let mut parent = parents.index_get(parents.len() - 1)
         if abbrev.tag == HDD_TAG_SUBPROGRAM || abbrev.tag == HDD_TAG_INLINED_SUBROUTINE {
             let index = dies.len()
-            let die = HddDie { offset: offset, parent: parent }
+            let die_parent = if abbrev.tag == HDD_TAG_SUBPROGRAM { -1 } else { parent }
+            let die = HddDie { offset: offset, parent: die_parent }
             dies.push(hdd_read_die(reader, unit, abbrev, fields, die)?)
             parent = index
         } else {
@@ -748,7 +765,7 @@ fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
         }
         if abbrev.children { parents.push(parent) }
     }
-    return Ok(unit)
+    return Ok(Some(unit))
 }
 
 fn hdd_target_in(target: u64, start: u64, end: u64) -> bool { return start <= target && target < end }
