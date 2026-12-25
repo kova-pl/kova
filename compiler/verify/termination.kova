@@ -21,6 +21,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{
@@ -221,6 +222,103 @@ pub struct DecreasesScanResult {
     pub error: String,
 }
 
+fn strip_source_comments_preserve_layout(src: String) -> String {
+    let n = byte_len(src)
+    if n == 0 { return src }
+    if !contains(src, "//") && !contains(src, "/*") { return src }
+    let buf = DomainBytes.owned_with_capacity(n) catch { return src }
+    defer buf.destroy()
+    let mut in_str = false
+    let mut in_line = false
+    let mut block_depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(src, i)
+        if block_depth > 0 {
+            if c == 47 && i + 1 < n && byte_at(src, i + 1) == 42 {
+                block_depth += 1
+                let _ = buf.push_byte(32)
+                let _ = buf.push_byte(32)
+                i += 2
+                continue
+            }
+            if c == 42 && i + 1 < n && byte_at(src, i + 1) == 47 {
+                block_depth -= 1
+                let _ = buf.push_byte(32)
+                let _ = buf.push_byte(32)
+                i += 2
+                continue
+            }
+            let out_b: u8 = if c == 10 || c == 13 { builtin.truncate[u8](c) } else { 32 }
+            let _ = buf.push_byte(out_b)
+            i += 1
+            continue
+        }
+        if in_line {
+            if c == 10 || c == 13 {
+                in_line = false
+                let _ = buf.push_byte(builtin.truncate[u8](c))
+            } else {
+                let _ = buf.push_byte(32)
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if c == 92 && i + 1 < n {
+                let _ = buf.push_byte(builtin.truncate[u8](c))
+                let _ = buf.push_byte(builtin.truncate[u8](byte_at(src, i + 1)))
+                i += 2
+                continue
+            }
+            if c == 34 { in_str = false }
+            let _ = buf.push_byte(builtin.truncate[u8](c))
+            i += 1
+            continue
+        }
+        if c == 34 {
+            in_str = true
+            let _ = buf.push_byte(34)
+            i += 1
+            continue
+        }
+        if c == 39 {
+            let _ = buf.push_byte(39)
+            i += 1
+            if i < n && byte_at(src, i) == 92 && i + 1 < n {
+                let _ = buf.push_byte(92)
+                let _ = buf.push_byte(builtin.truncate[u8](byte_at(src, i + 1)))
+                i += 2
+            } else if i < n && byte_at(src, i) != 10 && byte_at(src, i) != 13 {
+                let _ = buf.push_byte(builtin.truncate[u8](byte_at(src, i)))
+                i += 1
+            }
+            if i < n && byte_at(src, i) == 39 {
+                let _ = buf.push_byte(39)
+                i += 1
+            }
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 47 {
+            in_line = true
+            let _ = buf.push_byte(32)
+            let _ = buf.push_byte(32)
+            i += 2
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 42 {
+            block_depth = 1
+            let _ = buf.push_byte(32)
+            let _ = buf.push_byte(32)
+            i += 2
+            continue
+        }
+        let _ = buf.push_byte(builtin.truncate[u8](c))
+        i += 1
+    }
+    return buf.to_str() catch { src }
+}
+
 pub fn read_verify_source_file(file_path: String) -> String {
     if file_path == "" || file_path == "<input>" { return "" }
     let dir = host_path_dirname(file_path)
@@ -229,49 +327,8 @@ pub fn read_verify_source_file(file_path: String) -> String {
     let root = if dir == "" { "." } else { dir }
     let fs = OsFs.open(root) catch { return "" }
     defer fs.destroy()
-    return fs.read_to_string(base, ByteSize.new(8388608)) catch { "" }
-}
-
-fn strip_line_comments_single(line: String) -> String {
-    let n = byte_len(line)
-    let mut out = ""
-    let mut seg_start: i64 = 0
-    let mut in_str = false
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(line, i)
-        if in_str {
-            if c == 92 && i + 1 < n { i += 2; continue }
-            if c == 34 { in_str = false }
-            i += 1
-            continue
-        }
-        if c == 34 {
-            in_str = true
-            i += 1
-            continue
-        }
-        if c == 47 && i + 1 < n && byte_at(line, i + 1) == 47 {
-            out = out + byte_slice(line, seg_start, i)
-            return out
-        }
-        if c == 47 && i + 1 < n && byte_at(line, i + 1) == 42 {
-            out = out + byte_slice(line, seg_start, i) + " "
-            i += 2
-            while i + 1 < n && !(byte_at(line, i) == 42 && byte_at(line, i + 1) == 47) {
-                i += 1
-            }
-            if i + 1 < n {
-                i += 2
-                seg_start = i
-                continue
-            }
-            return out
-        }
-        i += 1
-    }
-    if seg_start == 0 { return line }
-    return out + byte_slice(line, seg_start, n)
+    let raw = fs.read_to_string(base, ByteSize.new(8388608)) catch { "" }
+    return strip_source_comments_preserve_layout(raw)
 }
 
 fn is_decl_kw_at(text: String, pos: i64, kw: String) -> bool {
@@ -437,8 +494,7 @@ fn find_decreases_in_text(text: String) -> DecreasesScanResult {
     }
 }
 
-fn line_paren_delta(line: String) -> i64 {
-    let clean = strip_line_comments_single(line)
+fn line_paren_delta(clean: String) -> i64 {
     let n = byte_len(clean)
     let mut delta: i64 = 0
     let mut in_str = false
@@ -466,14 +522,15 @@ pub fn extract_decreases_for_span(source_text: String, target_line_1based: i64, 
     if source_text == "" || target_line_1based <= 0 {
         return DecreasesScanResult { found: false, expr_text: "", error: "" }
     }
-    let lines = domain_split(source_text, "\n")
+    let clean_source = strip_source_comments_preserve_layout(source_text)
+    let lines = domain_split(clean_source, "\n")
     defer lines.drop()
     let target_idx = target_line_1based - 1
     if target_idx < 0 || target_idx >= lines.len() {
         return DecreasesScanResult { found: false, expr_text: "", error: "" }
     }
 
-    let raw_target_clean = strip_line_comments_single(lines.index_get(target_idx))
+    let raw_target_clean = lines.index_get(target_idx)
     let col_idx = if target_col_1based > 1 { target_col_1based - 1 } else { 0 }
     let mut inline_from_col = false
     let mut target_clean = raw_target_clean
@@ -492,7 +549,7 @@ pub fn extract_decreases_for_span(source_text: String, target_line_1based: i64, 
     let mut open_close_balance: i64 = 0
     let mut cur = if inline_from_col { -1 } else { target_idx - 1 }
     while cur >= 0 {
-        let clean = strip_line_comments_single(lines.index_get(cur))
+        let clean = lines.index_get(cur)
         let t = trim(clean)
         if t == "" {
             cur -= 1
@@ -527,7 +584,7 @@ pub fn extract_decreases_for_span(source_text: String, target_line_1based: i64, 
     let mut fwd_balance: i64 = 0
     let mut fi = target_idx
     while fi < lines.len() {
-        let clean = if fi == target_idx { target_clean } else { strip_line_comments_single(lines.index_get(fi)) }
+        let clean = if fi == target_idx { target_clean } else { lines.index_get(fi) }
         let t = trim(clean)
         if t == "" {
             fi += 1
@@ -556,7 +613,7 @@ pub fn extract_decreases_for_span(source_text: String, target_line_1based: i64, 
     let mut header = ""
     let mut li = start_idx
     while li <= end_idx && li < lines.len() {
-        let clean = if li == target_idx { target_clean } else { strip_line_comments_single(lines.index_get(li)) }
+        let clean = if li == target_idx { target_clean } else { lines.index_get(li) }
         header = header + clean + "\n"
         li += 1
     }
