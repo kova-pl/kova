@@ -26,8 +26,12 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <libproc.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#include <stdio.h>
 #endif
 #endif
 
@@ -129,6 +133,120 @@ fail:
 }
 #endif
 
+#if defined(_WIN32)
+typedef struct {
+    HANDLE process;
+    HANDLE job;
+} host_win_child_t;
+
+static HANDLE host_win_create_kill_job(void) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) return NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info;
+    memset(&limit_info, 0, sizeof(limit_info));
+    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info))) {
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
+
+static void host_win_terminate_tree(HANDLE job, HANDLE process) {
+    if (job && TerminateJobObject(job, 1)) {
+        return;
+    }
+    if (process) {
+        TerminateProcess(process, 1);
+    }
+}
+
+static void host_win_child_close(host_win_child_t *handle) {
+    if (!handle) return;
+    if (handle->job) CloseHandle(handle->job);
+    if (handle->process) CloseHandle(handle->process);
+    free(handle);
+}
+#else
+static void host_posix_kill_process_tree(pid_t pid, int sig) {
+    if (pid <= 0) return;
+    int rc;
+    do {
+        rc = kill(-pid, sig);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0 && errno == ESRCH) {
+        do {
+            rc = kill(pid, sig);
+        } while (rc < 0 && errno == EINTR);
+    }
+}
+
+static void host_reap_pgroup_zombies(pid_t pid) {
+    if (pid <= 0) return;
+    int status;
+    for (;;) {
+        pid_t r = waitpid(-pid, &status, WNOHANG);
+        if (r > 0) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+#if defined(__APPLE__)
+static bool host_pgroup_has_other_member(pid_t pid) {
+    if (pid <= 0) return false;
+    pid_t pids[8];
+    int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pid, pids, (int)sizeof(pids));
+    if (bytes <= 0) return false;
+    int count = bytes / (int)sizeof(pid_t);
+    if (count >= (int)(sizeof(pids) / sizeof(pids[0]))) return true;
+    for (int i = 0; i < count; ++i) {
+        if (pids[i] > 0 && pids[i] != pid) return true;
+    }
+    return false;
+}
+#elif defined(__linux__)
+static bool host_pgroup_has_other_member(pid_t pid) {
+    if (pid <= 0) return false;
+    DIR *proc = opendir("/proc");
+    if (!proc) return false;
+    bool found = false;
+    struct dirent *entry;
+    while ((entry = readdir(proc)) != NULL) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        char *end = NULL;
+        long cand = strtol(entry->d_name, &end, 10);
+        if (!end || *end != '\0' || cand <= 0 || (pid_t)cand == pid) continue;
+        char stat_path[64];
+        snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", cand);
+        FILE *f = fopen(stat_path, "r");
+        if (!f) continue;
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        if (n == 0) continue;
+        buf[n] = '\0';
+        const char *rparen = strrchr(buf, ')');
+        if (!rparen || rparen[1] != ' ') continue;
+        char state = '\0';
+        long ppid = 0, pgrp = 0;
+        if (sscanf(rparen + 2, "%c %ld %ld", &state, &ppid, &pgrp) == 3 &&
+            (pid_t)pgrp == pid && state != 'Z' && state != 'X') {
+            found = true;
+            break;
+        }
+    }
+    closedir(proc);
+    return found;
+}
+#else
+static bool host_pgroup_has_other_member(pid_t pid) {
+    (void)pid;
+    return false;
+}
+#endif
+#endif
+
 intptr_t kova_pal_host_spawn(const char *path, const char *cwd, uintptr_t argv,
                               uintptr_t envp, int32_t mode) {
     const bool quiet = mode == 1;
@@ -138,6 +256,8 @@ intptr_t kova_pal_host_spawn(const char *path, const char *cwd, uintptr_t argv,
     wchar_t *directory = cwd ? host_wide(cwd) : NULL;
     wchar_t *line = host_windows_vector((const char *const *)argv, false);
     wchar_t *env = host_windows_vector((const char *const *)envp, true);
+    host_win_child_t *handle = calloc(1, sizeof(*handle));
+    HANDLE job = (!background && handle) ? host_win_create_kill_job() : NULL;
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION child;
     startup.cb = sizeof(startup);
@@ -151,21 +271,46 @@ intptr_t kova_pal_host_spawn(const char *path, const char *cwd, uintptr_t argv,
         startup.hStdOutput = sink;
         startup.hStdError = sink;
     }
-    const bool started = (!quiet || sink != INVALID_HANDLE_VALUE) &&
+    DWORD creation_flags = CREATE_UNICODE_ENVIRONMENT | (background ? CREATE_NO_WINDOW : 0);
+    if (job) creation_flags |= CREATE_SUSPENDED;
+    const bool started = handle && (!quiet || sink != INVALID_HANDLE_VALUE) &&
                          program && (!cwd || directory) && line && env &&
                          CreateProcessW(program, line, NULL, NULL, !background,
-                                        CREATE_UNICODE_ENVIRONMENT | (background ? CREATE_NO_WINDOW : 0),
+                                        creation_flags,
                                         env, directory, &startup, &child);
     if (sink != INVALID_HANDLE_VALUE) CloseHandle(sink);
     free(program);
     free(directory);
     free(line);
     free(env);
-    if (!started) return -1;
+    if (!started) {
+        if (job) CloseHandle(job);
+        free(handle);
+        return -1;
+    }
+    if (job) {
+        if (!AssignProcessToJobObject(job, child.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+        if (ResumeThread(child.hThread) == (DWORD)-1) {
+            host_win_terminate_tree(job, child.hProcess);
+            WaitForSingleObject(child.hProcess, INFINITE);
+            CloseHandle(child.hThread);
+            CloseHandle(child.hProcess);
+            if (job) CloseHandle(job);
+            free(handle);
+            return -1;
+        }
+    }
     CloseHandle(child.hThread);
-    return (intptr_t)child.hProcess;
+    handle->process = child.hProcess;
+    handle->job = job;
+    return (intptr_t)handle;
 #else
     posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    bool attrs_ready = false;
     if (posix_spawn_file_actions_init(&actions) != 0) return -1;
     int error = 0;
     if (cwd) {
@@ -185,9 +330,16 @@ intptr_t kova_pal_host_spawn(const char *path, const char *cwd, uintptr_t argv,
         error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
     if (!error && (quiet || background))
         error = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
-    pid_t child;
+    if (!error) {
+        error = posix_spawnattr_init(&attrs);
+        if (!error) attrs_ready = true;
+    }
+    if (!error) error = posix_spawnattr_setpgroup(&attrs, 0);
+    if (!error) error = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
+    pid_t child = -1;
     if (!error)
-        error = posix_spawn(&child, path, &actions, NULL, (char *const *)argv, (char *const *)envp);
+        error = posix_spawn(&child, path, &actions, &attrs, (char *const *)argv, (char *const *)envp);
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
     return error ? -1 : child;
 #endif
@@ -195,13 +347,15 @@ intptr_t kova_pal_host_spawn(const char *path, const char *cwd, uintptr_t argv,
 
 int64_t kova_pal_host_wait(intptr_t child) {
 #if defined(_WIN32)
-    DWORD status;
-    HANDLE handle = (HANDLE)child;
-    const bool waited = WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 &&
-                        GetExitCodeProcess(handle, &status);
-    CloseHandle(handle);
+    if (child == 0 || child == -1) return -1;
+    DWORD status = 0;
+    host_win_child_t *handle = (host_win_child_t *)child;
+    const bool waited = WaitForSingleObject(handle->process, INFINITE) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(handle->process, &status);
+    host_win_child_close(handle);
     return waited ? (int64_t)status : -1;
 #else
+    if (child <= 0) return -1;
     int status;
     while (waitpid((pid_t)child, &status, 0) < 0) {
         if (errno != EINTR) return -1;
@@ -213,24 +367,48 @@ int64_t kova_pal_host_wait(intptr_t child) {
 
 bool kova_pal_host_reaped(intptr_t child) {
 #if defined(_WIN32)
-    if (WaitForSingleObject((HANDLE)child, 0) == WAIT_TIMEOUT) return false;
-    CloseHandle((HANDLE)child);
+    if (child == 0 || child == -1) return true;
+    host_win_child_t *handle = (host_win_child_t *)child;
+    if (WaitForSingleObject(handle->process, 0) == WAIT_TIMEOUT) return false;
+    host_win_child_close(handle);
     return true;
 #else
+    if (child <= 0) return true;
+    const pid_t pid = (pid_t)child;
+    siginfo_t info;
+    int wrc;
+    do {
+        memset(&info, 0, sizeof(info));
+        wrc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    } while (wrc < 0 && errno == EINTR);
+    if (wrc < 0) return true;
+    if (info.si_pid == 0) return false;
+    /* Leader exited (still un-reaped zombie, pinning PID/PGID against reuse). */
+    if (host_pgroup_has_other_member(pid)) return false;
     int status;
     pid_t rc;
-    do { rc = waitpid((pid_t)child, &status, WNOHANG); } while (rc < 0 && errno == EINTR);
-    return rc != 0;
+    do { rc = waitpid(pid, &status, WNOHANG); } while (rc < 0 && errno == EINTR);
+    host_reap_pgroup_zombies(pid);
+    return rc == pid || rc < 0;
 #endif
 }
 
 void kova_pal_host_stop(intptr_t child, bool force) {
 #if defined(_WIN32)
-    TerminateProcess((HANDLE)child, 1);
-#else
-    kill((pid_t)child, force ? SIGKILL : SIGTERM);
-#endif
+    if (child == 0 || child == -1) return;
+    host_win_child_t *handle = (host_win_child_t *)child;
+    host_win_terminate_tree(handle->job, handle->process);
     if (force) kova_pal_host_wait(child);
+#else
+    if (child <= 0) return;
+    const pid_t pid = (pid_t)child;
+    const int sig = force ? SIGKILL : SIGTERM;
+    host_posix_kill_process_tree(pid, sig);
+    if (force) {
+        kova_pal_host_wait(child);
+        host_reap_pgroup_zombies(pid);
+    }
+#endif
 }
 
 #if !defined(_WIN32)
@@ -243,13 +421,16 @@ static void *host_reap_child(void *value) {
 
 void kova_pal_host_reap(intptr_t child) {
 #if defined(_WIN32)
-    CloseHandle((HANDLE)child);
+    if (child == 0 || child == -1) return;
+    host_win_child_close((host_win_child_t *)child);
 #else
+    if (child <= 0) return;
     pthread_t reaper;
     if (pthread_create(&reaper, NULL, host_reap_child, (void *)child) == 0)
         pthread_detach(reaper);
-    else
-        waitpid((pid_t)child, NULL, WNOHANG);
+    else {
+        while (waitpid((pid_t)child, NULL, WNOHANG) < 0 && errno == EINTR) {}
+    }
 #endif
 }
 

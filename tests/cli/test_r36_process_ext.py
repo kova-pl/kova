@@ -36,6 +36,62 @@ def _check_balanced_ifdefs(text: str, label: str) -> None:
         raise AssertionError(f"{label}: unbalanced preprocessor conditionals (depth={depth})")
 
 
+HOST_OS_STANDALONE_STUBS_C = r"""
+/* Minimal runtime stubs required by rt_host_os.c. */
+void keel_rt_domain_shutdown(void) {}
+int64_t keel_argc(void) { return 0; }
+const char* keel_argv(int64_t idx) { (void)idx; return ""; }
+char* keel_rt_alloc_cstr(size_t len) { return calloc(len + 1, 1); }
+int keel_rt_host_setenv(const char* name, const char* value) { (void)name; (void)value; return 0; }
+"""
+
+PAL_OS_POSIX_STANDALONE_STUBS_C = r"""
+/* Minimal runtime stubs for standalone kova_pal_debug_os.c + rt_host_os.c POSIX harnesses. */
+typedef keel_process_output_t kova_pal_process_output_t;
+int64_t keel_bytes_capacity(int64_t handle) { (void)handle; return 0; }
+char* keel_bytes_data(int64_t handle) { (void)handle; return NULL; }
+void keel_bytes_commit(int64_t handle, int64_t len) { (void)handle; (void)len; }
+void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) { (void)ctx; }
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
+    return fn ? fn(arg) : 0;
+}
+keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
+    (void)reactor;
+    if (fd >= 0) close((int)fd);
+    return KEEL_IO_OK;
+}
+void keel_rt_set_args(int argc, char** argv) { (void)argc; (void)argv; }
+keel_os_thread_id_t keel_os_thread_id(void) { return (keel_os_thread_id_t)0; }
+uint32_t kova_debug_publish_image(const char* name, uint64_t base, uint64_t size, uint64_t slide,
+                                  const char* build_id, uint32_t flags) {
+    (void)name; (void)base; (void)size; (void)slide; (void)build_id; (void)flags;
+    return 0;
+}
+""" + HOST_OS_STANDALONE_STUBS_C
+
+PAL_OS_WINDOWS_STANDALONE_STUBS_C = r"""
+/* Minimal runtime stubs for standalone kova_pal_debug_os.c + rt_host_os.c Windows harnesses. */
+int64_t keel_bytes_capacity(int64_t handle) { (void)handle; return 0; }
+char* keel_bytes_data(int64_t handle) { (void)handle; return NULL; }
+void keel_bytes_commit(int64_t handle, int64_t len) { (void)handle; (void)len; }
+void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) { (void)ctx; }
+int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg) {
+    return fn ? fn(arg) : 0;
+}
+keel_io_err_t keel_reactor_close_fd(keel_reactor_t* reactor, intptr_t fd) {
+    (void)reactor; (void)fd;
+    return KEEL_IO_OK;
+}
+void keel_rt_set_args(int argc, char** argv) { (void)argc; (void)argv; }
+keel_os_thread_id_t keel_os_thread_id(void) { return (keel_os_thread_id_t)0; }
+uint32_t kova_debug_publish_image(const char* name, uint64_t base, uint64_t size, uint64_t slide,
+                                  const char* build_id, uint32_t flags) {
+    (void)name; (void)base; (void)size; (void)slide; (void)build_id; (void)flags;
+    return 0;
+}
+""" + HOST_OS_STANDALONE_STUBS_C
+
+
 POSIX_MOCK_HARNESS_C = r"""
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -134,6 +190,7 @@ typedef enum {
 typedef struct {
     mock_scenario_t scenario;
     pid_t fake_pid;
+    int waitid_calls;
     int waitpid_calls;
     int waitpid_wnohang_calls;
     int waitpid_blocking_calls;
@@ -146,6 +203,7 @@ typedef struct {
     bool fail_next_realloc;
     uint64_t fake_now_ns;
     bool child_killed;
+    bool child_exited;
     bool child_reaped;
     int stdout_chunks_remaining;
 } mock_state_t;
@@ -177,6 +235,42 @@ static int mock_kill(pid_t pid, int sig) {
     return 0;
 }
 
+static int mock_waitid(idtype_t idtype, id_t id, siginfo_t* infop, int options) {
+    assert(idtype == P_PID);
+    assert(id == (id_t)g_mock.fake_pid);
+    assert((options & (WEXITED | WNOHANG | WNOWAIT)) == (WEXITED | WNOHANG | WNOWAIT));
+    g_mock.waitid_calls++;
+    memset(infop, 0, sizeof(*infop));
+
+    switch (g_mock.scenario) {
+        case SCENARIO_REAPED_THEN_DRAIN:
+        case SCENARIO_OOM_AFTER_REAP:
+        case SCENARIO_POLL_ERR_AFTER_REAP:
+        case SCENARIO_TIMEOUT_AFTER_REAP:
+            /* WNOWAIT reports exit without reaping child_reaped. */
+            g_mock.child_exited = true;
+            infop->si_pid = g_mock.fake_pid;
+            return 0;
+
+        case SCENARIO_ECHILD:
+            errno = ECHILD;
+            return -1;
+
+        case SCENARIO_TIMEOUT_WHILE_RUNNING:
+            if (g_mock.child_killed) {
+                g_mock.child_exited = true;
+                infop->si_pid = g_mock.fake_pid;
+            }
+            return 0;
+
+        case SCENARIO_POLL_ERR_WHILE_RUNNING:
+        case SCENARIO_OOM_WHILE_RUNNING:
+        case SCENARIO_TIMEOUT_THEN_POLL_ERR_BEFORE_REAP:
+            return 0; /* Still running. */
+    }
+    return 0;
+}
+
 static pid_t mock_waitpid(pid_t pid, int* status, int options) {
     assert(pid == g_mock.fake_pid);
     g_mock.waitpid_calls++;
@@ -185,20 +279,22 @@ static pid_t mock_waitpid(pid_t pid, int* status, int options) {
     } else {
         g_mock.waitpid_blocking_calls++;
     }
+    assert((options & WNOHANG) == 0);
+    assert(!g_mock.child_reaped);
 
     switch (g_mock.scenario) {
         case SCENARIO_REAPED_THEN_DRAIN:
+            g_mock.child_reaped = true;
+            if (status) *status = (0 << 8); /* WIFEXITED, exit status 0 */
+            return pid;
+
         case SCENARIO_OOM_AFTER_REAP:
         case SCENARIO_POLL_ERR_AFTER_REAP:
         case SCENARIO_TIMEOUT_AFTER_REAP:
-            /* Child exits and is reaped on the very first waitpid call. */
-            if (!g_mock.child_reaped) {
-                g_mock.child_reaped = true;
-                if (status) *status = (0 << 8); /* WIFEXITED, exit status 0 */
-                return pid;
-            }
-            errno = ECHILD;
-            return -1;
+            assert(g_mock.child_killed);
+            g_mock.child_reaped = true;
+            if (status) *status = (0 << 8);
+            return pid;
 
         case SCENARIO_ECHILD:
             errno = ECHILD;
@@ -206,34 +302,11 @@ static pid_t mock_waitpid(pid_t pid, int* status, int options) {
 
         case SCENARIO_POLL_ERR_WHILE_RUNNING:
         case SCENARIO_OOM_WHILE_RUNNING:
-            if (options & WNOHANG) {
-                return 0; /* Still running. */
-            }
-            /* Blocking cleanup reap after kill. */
+        case SCENARIO_TIMEOUT_WHILE_RUNNING:
+        case SCENARIO_TIMEOUT_THEN_POLL_ERR_BEFORE_REAP:
             assert(g_mock.child_killed);
             g_mock.child_reaped = true;
             if (status) *status = SIGKILL; /* WIFSIGNALED(SIGKILL) */
-            return pid;
-
-        case SCENARIO_TIMEOUT_WHILE_RUNNING:
-            if (!g_mock.child_killed) {
-                return 0;
-            }
-            if (!g_mock.child_reaped) {
-                g_mock.child_reaped = true;
-                if (status) *status = SIGKILL;
-                return pid;
-            }
-            errno = ECHILD;
-            return -1;
-
-        case SCENARIO_TIMEOUT_THEN_POLL_ERR_BEFORE_REAP:
-            if (options & WNOHANG) {
-                return 0; /* Not reaped yet before poll fails. */
-            }
-            assert(g_mock.child_killed);
-            g_mock.child_reaped = true;
-            if (status) *status = SIGKILL;
             return pid;
     }
     return 0;
@@ -333,6 +406,7 @@ static void* mock_realloc(void* ptr, size_t size) {
 }
 
 #define posix_spawnp mock_posix_spawnp
+#define waitid mock_waitid
 #define waitpid mock_waitpid
 #define kill mock_kill
 #define poll mock_poll
@@ -344,6 +418,7 @@ static void* mock_realloc(void* ptr, size_t size) {
 #include "kova_pal_debug_os.c"
 
 #undef posix_spawnp
+#undef waitid
 #undef waitpid
 #undef kill
 #undef poll
@@ -398,12 +473,12 @@ int main(void) {
         assert(rc == -1);
         assert(handle == 0);
         assert(g_mock.kill_calls == 0);
-        assert(g_mock.waitpid_calls == 1);
-        assert(g_mock.waitpid_blocking_calls == 0);
+        assert(g_mock.waitid_calls == 1);
+        assert(g_mock.waitpid_calls == 0);
         assert(count_open_fds() == fds_before);
     }
 
-    /* 3. OOM during drain AFTER normal reap: no kill, no repeat waitpid, no fd leak. */
+    /* 3. OOM during drain after leader exited (unreaped): kills process group, reaps once, no fd leak. */
     {
         int fds_before = count_open_fds();
         mock_reset(SCENARIO_OOM_AFTER_REAP);
@@ -411,13 +486,14 @@ int main(void) {
         int32_t rc = invoke_ext(0, &handle);
         assert(rc == -1);
         assert(handle == 0);
-        assert(g_mock.kill_calls == 0);
-        assert(g_mock.waitpid_calls == 1);
-        assert(g_mock.waitpid_blocking_calls == 0);
+        assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
         assert(count_open_fds() == fds_before);
     }
 
-    /* 4. poll() failure during drain AFTER normal reap: no kill, no repeat waitpid, no fd leak. */
+    /* 4. poll() failure during drain after leader exited (unreaped): kills process group, reaps once, no fd leak. */
     {
         int fds_before = count_open_fds();
         mock_reset(SCENARIO_POLL_ERR_AFTER_REAP);
@@ -425,9 +501,10 @@ int main(void) {
         int32_t rc = invoke_ext(0, &handle);
         assert(rc == -1);
         assert(handle == 0);
-        assert(g_mock.kill_calls == 0);
-        assert(g_mock.waitpid_calls == 1);
-        assert(g_mock.waitpid_blocking_calls == 0);
+        assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
         assert(count_open_fds() == fds_before);
     }
 
@@ -461,7 +538,7 @@ int main(void) {
         assert(count_open_fds() == fds_before);
     }
 
-    /* 7. Timeout firing after child was already reaped (e.g. grandchild holds pipe): must NOT kill. */
+    /* 7. Timeout after leader exited while grandchild holds pipe: MUST kill(-pgid, SIGKILL) and reap once. */
     {
         int fds_before = count_open_fds();
         mock_reset(SCENARIO_TIMEOUT_AFTER_REAP);
@@ -469,14 +546,17 @@ int main(void) {
         int32_t rc = invoke_ext(UINT64_C(50000000), &handle);
         assert(rc == 0);
         assert(handle != 0);
-        assert(g_mock.kill_calls == 0);
-        assert(g_mock.waitpid_calls == 1);
+        assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
+        assert(g_mock.last_kill_sig == SIGKILL);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
         assert(kova_rt_process_result_timed_out(handle) == 1);
         kova_rt_process_result_destroy(handle);
         assert(count_open_fds() == fds_before);
     }
 
-    /* 8. Timeout while running: kills once, reaps via WNOHANG, finishes cleanly without extra kill/wait. */
+    /* 8. Timeout while running: kills process group once, observes exit via waitid, reaps once in posix_done. */
     {
         int fds_before = count_open_fds();
         mock_reset(SCENARIO_TIMEOUT_WHILE_RUNNING);
@@ -485,8 +565,10 @@ int main(void) {
         assert(rc == 0);
         assert(handle != 0);
         assert(g_mock.kill_calls == 1);
+        assert(g_mock.last_kill_pid == -g_mock.fake_pid);
         assert(g_mock.last_kill_sig == SIGKILL);
-        assert(g_mock.waitpid_blocking_calls == 0);
+        assert(g_mock.waitpid_blocking_calls == 1);
+        assert(g_mock.child_reaped);
         assert(kova_rt_process_result_timed_out(handle) == 1);
         assert(kova_rt_process_result_signal(handle) == SIGKILL);
         kova_rt_process_result_destroy(handle);

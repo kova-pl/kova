@@ -132,10 +132,13 @@ bool kova_pal_signal_endpoints(int ends[2]) { return make_pipe(ends, true); }
 typedef struct {
 #if defined(_WIN32)
     HANDLE child;
+    HANDLE job;
     HANDLE readers[2];
 #else
     pid_t child;
     int readers[2];
+    bool reaped;
+    bool stream_eof[2];
 #endif
     bool exited;
 } process_t;
@@ -176,26 +179,6 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
-typedef struct {
-    HANDLE writer;
-    const uint8_t* data;
-    size_t length;
-} win_stdin_writer_t;
-
-static DWORD WINAPI win_write_stdin(LPVOID argument) {
-    win_stdin_writer_t* writer = argument;
-    size_t written_total = 0;
-    while (written_total < writer->length) {
-        size_t remaining = writer->length - written_total;
-        DWORD chunk = remaining > 4096 ? 4096 : (DWORD)remaining;
-        DWORD wrote = 0;
-        if (!WriteFile(writer->writer, writer->data + written_total, chunk, &wrote, NULL) || wrote == 0) break;
-        written_total += wrote;
-    }
-    CloseHandle(writer->writer);
-    return 0;
-}
-
 static bool win_prepare_inherited_stdio(HANDLE raw, DWORD access, HANDLE* prepared) {
     SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
     if (raw && raw != INVALID_HANDLE_VALUE &&
@@ -217,6 +200,28 @@ static wchar_t* child_environment(const char* const overrides[]) {
     return block;
 }
 
+static HANDLE kova_win_create_kill_job(void) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) return NULL;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit_info;
+    memset(&limit_info, 0, sizeof(limit_info));
+    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit_info, sizeof(limit_info))) {
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
+
+static void kova_win_terminate_process_tree(HANDLE job, HANDLE process) {
+    if (job && TerminateJobObject(job, 1)) {
+        return;
+    }
+    if (process) {
+        TerminateProcess(process, 1);
+    }
+}
+
 static bool process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
     STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
@@ -224,6 +229,7 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     PROCESS_INFORMATION info;
     SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
     HANDLE child_io[3] = { INVALID_HANDLE_VALUE, NULL, NULL };
+    HANDLE job = NULL;
     SIZE_T attr_size = 0;
     bool attr_ready = false;
     bool started = false;
@@ -266,18 +272,46 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     startup.StartupInfo.hStdInput = child_io[0];
     startup.StartupInfo.hStdOutput = child_io[1];
     startup.StartupInfo.hStdError = child_io[2];
-    started = CreateProcessW(executable, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+    job = kova_win_create_kill_job();
+    DWORD creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (job) creation_flags |= CREATE_SUSPENDED;
+    started = CreateProcessW(executable, line, NULL, NULL, TRUE, creation_flags,
                              environment, cwd, &startup.StartupInfo, &info) != 0;
     if (started) {
+        if (job) {
+            if (!AssignProcessToJobObject(job, info.hProcess)) {
+                CloseHandle(job);
+                job = NULL;
+            }
+            if (ResumeThread(info.hThread) == (DWORD)-1) {
+                kova_win_terminate_process_tree(job, info.hProcess);
+                WaitForSingleObject(info.hProcess, INFINITE);
+                CloseHandle(info.hThread);
+                CloseHandle(info.hProcess);
+                started = false;
+                goto done;
+            }
+        }
         process->child = info.hProcess;
+        process->job = job;
+        job = NULL;
         CloseHandle(info.hThread);
     }
 done:
+    if (job) CloseHandle(job);
     if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
     if (child_io[0] != INVALID_HANDLE_VALUE) CloseHandle(child_io[0]);
     for (int i = 1; i < 3; ++i) {
         if (child_io[i]) CloseHandle(child_io[i]);
+    }
+    if (!started) {
+        for (int i = 0; i < 2; ++i) {
+            if (process->readers[i] != INVALID_READER) {
+                CloseHandle(process->readers[i]);
+                process->readers[i] = INVALID_READER;
+            }
+        }
     }
     free(executable);
     free(environment);
@@ -315,7 +349,10 @@ static bool process_status(process_t* process, keel_process_output_t* output) {
     return true;
 }
 
-static void process_terminate(process_t* process) { TerminateProcess(process->child, 1); }
+static void process_terminate(process_t* process) {
+    if (!process) return;
+    kova_win_terminate_process_tree(process->job, process->child);
+}
 
 #else
 #define INVALID_READER (-1)
@@ -325,6 +362,19 @@ static void process_terminate(process_t* process) { TerminateProcess(process->ch
 #else
 extern char** environ;
 #endif
+
+static void kova_posix_kill_process_tree(pid_t pid, int sig) {
+    if (pid <= 0) return;
+    int rc;
+    do {
+        rc = kill(-pid, sig);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0 && errno == ESRCH) {
+        do {
+            rc = kill(pid, sig);
+        } while (rc < 0 && errno == EINTR);
+    }
+}
 
 static bool process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
     int pipes[2][2] = { {-1, -1}, {-1, -1} };
@@ -358,12 +408,13 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGPIPE);
-    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP;
 #if defined(__APPLE__)
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
     if (posix_spawnattr_setsigmask(&attrs, &unblocked) != 0 ||
         posix_spawnattr_setsigdefault(&attrs, &defaults) != 0 ||
+        posix_spawnattr_setpgroup(&attrs, 0) != 0 ||
         posix_spawnattr_setflags(&attrs, flags) != 0) goto done;
 #if defined(__APPLE__)
     char** env = *_NSGetEnviron();
@@ -413,7 +464,13 @@ done:
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
     for (int i = 0; i < 2; ++i) {
         if (pipes[i][1] >= 0) close(pipes[i][1]);
-        if (pipes[i][0] >= 0) process->readers[i] = pipes[i][0];
+        if (pipes[i][0] >= 0) {
+            if (started) {
+                process->readers[i] = pipes[i][0];
+            } else {
+                close(pipes[i][0]);
+            }
+        }
     }
     return started;
 }
@@ -427,23 +484,28 @@ static int read_pipe(int pipe, uint8_t* buffer, size_t len) {
 static void close_reader(keel_reactor_t* reactor, int reader) { keel_reactor_close_fd(reactor, reader); }
 
 static bool process_status(process_t* process, keel_process_output_t* output) {
-    int status;
-    pid_t child = waitpid(process->child, &status, WNOHANG);
-    if (child == 0 || (child < 0 && errno == EINTR)) return true;
-    if (child < 0) {
+    siginfo_t info;
+    memset(&info, 0, sizeof(info));
+    int rc = waitid(P_PID, (id_t)process->child, &info, WEXITED | WNOHANG | WNOWAIT);
+    if (rc < 0) {
+        if (errno == EINTR) return true;
         // A host may reap children itself or set SIGCHLD to SIG_IGN.
-        if (errno == ECHILD) process->exited = true;
+        if (errno == ECHILD) {
+            process->exited = true;
+            process->reaped = true;
+        }
         return false;
     }
-    if (!WIFEXITED(status) && !WIFSIGNALED(status)) return true;
+    if (info.si_pid != process->child) return true;
     process->exited = true;
-    output->signal_num = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-    output->exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    output->signal_num = (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) ? info.si_status : 0;
+    output->exit_code = info.si_code == CLD_EXITED ? info.si_status : -1;
     return true;
 }
 
 static void process_terminate(process_t* process) {
-    while (kill(process->child, SIGKILL) < 0 && errno == EINTR) {}
+    if (!process || process->child <= 0 || process->reaped) return;
+    kova_posix_kill_process_tree(process->child, SIGKILL);
 }
 #endif
 
@@ -452,8 +514,11 @@ static int64_t process_reap_blocking(void* arg) {
 #if defined(_WIN32)
     WaitForSingleObject(process->child, INFINITE);
 #else
-    int status;
-    while (waitpid(process->child, &status, 0) < 0 && errno == EINTR) {}
+    if (process->child > 0 && !process->reaped) {
+        int status;
+        while (waitpid(process->child, &status, 0) < 0 && errno == EINTR) {}
+        process->reaped = true;
+    }
 #endif
     return 0;
 }
@@ -462,6 +527,16 @@ static int64_t process_reap_blocking(void* arg) {
 size_t kova_pal_process_size(void) { return sizeof(process_t); }
 
 bool kova_pal_process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
+#if defined(_WIN32)
+    process->child = NULL;
+    process->job = NULL;
+#else
+    process->child = 0;
+    process->reaped = false;
+    process->stream_eof[0] = false;
+    process->stream_eof[1] = false;
+#endif
+    process->exited = false;
     process->readers[0] = process->readers[1] = INVALID_READER;
     return process_start(process, argv, directory, overrides);
 }
@@ -473,11 +548,21 @@ bool kova_pal_process_status(process_t* process, keel_process_output_t* output) 
 }
 
 int32_t kova_pal_process_read(process_t* process, int32_t stream, uint8_t* bytes, size_t length) {
-    return process->readers[stream] == INVALID_READER ? 0 : read_pipe(process->readers[stream], bytes, length);
+    if (process->readers[stream] == INVALID_READER) return 0;
+    int32_t rc = read_pipe(process->readers[stream], bytes, length);
+#if !defined(_WIN32)
+    if (rc == 0 || rc == -1) process->stream_eof[stream] = true;
+#endif
+    return rc;
 }
 
 void kova_pal_process_close_reader(process_t* process, int32_t stream, keel_reactor_t* reactor) {
     if (process->readers[stream] == INVALID_READER) return;
+#if !defined(_WIN32)
+    if (!process->stream_eof[stream] && !process->reaped && process->child > 0) {
+        kova_posix_kill_process_tree(process->child, SIGKILL);
+    }
+#endif
     close_reader(reactor, process->readers[stream]);
     process->readers[stream] = INVALID_READER;
 }
@@ -496,9 +581,20 @@ void kova_pal_process_kill(process_t* process) { process_terminate(process); }
 void kova_pal_process_reap(process_t* process) { keel_ffi_offload_blocking(process_reap_blocking, process); }
 void kova_pal_process_release(process_t* process) {
 #if defined(_WIN32)
-    if (process->child) CloseHandle(process->child);
+    if (process->job) {
+        CloseHandle(process->job);
+        process->job = NULL;
+    }
+    if (process->child) {
+        CloseHandle(process->child);
+        process->child = NULL;
+    }
 #else
-    (void)process;
+    if (process->child > 0 && !process->reaped) {
+        int status;
+        while (waitpid(process->child, &status, 0) < 0 && errno == EINTR) {}
+        process->reaped = true;
+    }
 #endif
 }
 
@@ -685,15 +781,17 @@ typedef struct {
     bool started;
     bool exited;
     bool reaped;
+    bool group_killed;
 } kova_rt_posix_child_t;
 
 static bool kova_rt_posix_child_owned(const kova_rt_posix_child_t* child) {
     return child && child->started && !child->reaped && child->pid > 0;
 }
 
-static void kova_rt_posix_child_kill_if_owned(const kova_rt_posix_child_t* child) {
-    if (!kova_rt_posix_child_owned(child)) return;
-    while (kill(child->pid, SIGKILL) < 0 && errno == EINTR) {}
+static void kova_rt_posix_child_kill_if_owned(kova_rt_posix_child_t* child) {
+    if (!kova_rt_posix_child_owned(child) || child->group_killed) return;
+    child->group_killed = true;
+    kova_posix_kill_process_tree(child->pid, SIGKILL);
 }
 #else
 typedef struct {
@@ -794,6 +892,7 @@ int32_t kova_rt_process_run_ext(
     bool own_child_io[3] = { false, false, false };
     HANDLE stdin_writer = NULL;
     HANDLE readers[2] = { NULL, NULL };
+    HANDLE job = NULL;
     SIZE_T attr_size = 0;
     bool attr_ready = false;
     bool started = false;
@@ -868,10 +967,26 @@ int32_t kova_rt_process_run_ext(
     startup.StartupInfo.hStdInput = child_io[0];
     startup.StartupInfo.hStdOutput = child_io[1];
     startup.StartupInfo.hStdError = child_io[2];
+    job = kova_win_create_kill_job();
+    DWORD creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+    if (job) creation_flags |= CREATE_SUSPENDED;
     started = CreateProcessW(executable, line, NULL, NULL, TRUE,
-                             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                             creation_flags,
                              environment, cwd, &startup.StartupInfo, &info) != 0;
     if (!started) goto win_done;
+    if (job) {
+        if (!AssignProcessToJobObject(job, info.hProcess)) {
+            CloseHandle(job);
+            job = NULL;
+        }
+        if (ResumeThread(info.hThread) == (DWORD)-1) {
+            kova_win_terminate_process_tree(job, info.hProcess);
+            WaitForSingleObject(info.hProcess, INFINITE);
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            goto win_done;
+        }
+    }
     uint64_t start_ms = GetTickCount64();
     uint64_t timeout_ms = timeout_ns > 0
         ? (((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))
@@ -906,7 +1021,9 @@ int32_t kova_rt_process_run_ext(
                 CancelSynchronousIo(writer_thread);
             }
             if (!exited) {
-                TerminateProcess(info.hProcess, 1);
+                kova_win_terminate_process_tree(job, info.hProcess);
+            } else if (job) {
+                TerminateJobObject(job, 1);
             }
         }
         if (!exited) {
@@ -945,13 +1062,20 @@ int32_t kova_rt_process_run_ext(
     }
 win_abort:
     if (!exited) {
-        TerminateProcess(info.hProcess, 1);
+        kova_win_terminate_process_tree(job, info.hProcess);
         WaitForSingleObject(info.hProcess, INFINITE);
         exited = true;
+    } else if (status_code != 0 && job) {
+        TerminateJobObject(job, 1);
     }
     kova_rt_win_stdin_stop_and_join(&writer_thread, &stdin_ctx);
+    if (job) {
+        CloseHandle(job);
+        job = NULL;
+    }
     CloseHandle(info.hProcess);
 win_done:
+    if (job) CloseHandle(job);
     if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
     free(startup.lpAttributeList);
     if (stdin_writer) CloseHandle(stdin_writer);
@@ -975,7 +1099,7 @@ win_done:
     bool attrs_ready = false;
     char** edited_env = NULL;
     bool env_ok = true;
-    kova_rt_posix_child_t child_state = { -1, false, false, false };
+    kova_rt_posix_child_t child_state = { -1, false, false, false, false };
 
     if (stdin_pipe && !kova_rt_make_stdin_pipe(in_pipe)) goto posix_done;
     if (!stdout_inherit && !make_pipe(out_pipes[0], false)) goto posix_done;
@@ -1029,12 +1153,13 @@ win_done:
     sigaddset(&defaults, SIGINT);
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGPIPE);
-    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+    short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP;
 #if defined(__APPLE__)
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
     if (posix_spawnattr_setsigmask(&attrs, &unblocked) != 0 ||
         posix_spawnattr_setsigdefault(&attrs, &defaults) != 0 ||
+        posix_spawnattr_setpgroup(&attrs, 0) != 0 ||
         posix_spawnattr_setflags(&attrs, flags) != 0) goto posix_done;
 
     char** env = kova_rt_build_posix_env(env_ops, &env_ok);
@@ -1073,14 +1198,12 @@ win_done:
             kova_rt_posix_child_kill_if_owned(&child_state);
         }
 
-        if (kova_rt_posix_child_owned(&child_state)) {
-            int wstatus = 0;
-            pid_t wrc = waitpid(child_state.pid, &wstatus, WNOHANG);
-            if (wrc == child_state.pid && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
+        if (!child_state.exited && kova_rt_posix_child_owned(&child_state)) {
+            siginfo_t info;
+            memset(&info, 0, sizeof(info));
+            int wrc = waitid(P_PID, (id_t)child_state.pid, &info, WEXITED | WNOHANG | WNOWAIT);
+            if (wrc == 0 && info.si_pid == child_state.pid) {
                 child_state.exited = true;
-                child_state.reaped = true;
-                res->signal_num = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
-                res->exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
             } else if (wrc < 0 && errno != EINTR) {
                 if (errno == ECHILD) {
                     child_state.exited = true;
@@ -1189,13 +1312,23 @@ posix_done:
         if (out_pipes[i][0] >= 0) close(out_pipes[i][0]);
         if (out_pipes[i][1] >= 0) close(out_pipes[i][1]);
     }
-    if (status_code != 0 && kova_rt_posix_child_owned(&child_state)) {
-        kova_rt_posix_child_kill_if_owned(&child_state);
+    if (kova_rt_posix_child_owned(&child_state)) {
+        if (status_code != 0 || res->timed_out) {
+            kova_rt_posix_child_kill_if_owned(&child_state);
+        }
         int wstatus = 0;
         pid_t wrc = -1;
         do {
             wrc = waitpid(child_state.pid, &wstatus, 0);
         } while (wrc < 0 && errno == EINTR);
+        if (status_code == 0) {
+            if (wrc == child_state.pid && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
+                res->signal_num = WIFSIGNALED(wstatus) ? WTERMSIG(wstatus) : 0;
+                res->exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+            } else if (wrc < 0) {
+                status_code = -1;
+            }
+        }
         child_state.exited = true;
         child_state.reaped = true;
     }
@@ -1817,17 +1950,26 @@ bool kova_pal_debug_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* hig
 #if !defined(_WIN32)
 static bool start_symbolizer(char* const argv[], const int fds[2], pid_t* pid) {
     posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    bool attrs_ready = false;
     if (posix_spawn_file_actions_init(&actions)) return false;
     int err = posix_spawn_file_actions_addclose(&actions, fds[0]);
     if (!err) err = posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
     if (!err && fds[1] != STDOUT_FILENO) err = posix_spawn_file_actions_addclose(&actions, fds[1]);
     if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!err) {
+        err = posix_spawnattr_init(&attrs);
+        if (!err) attrs_ready = true;
+    }
+    if (!err) err = posix_spawnattr_setpgroup(&attrs, 0);
+    if (!err) err = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP);
 #if defined(__APPLE__)
     char** env = *_NSGetEnviron();
 #else
     char** env = environ;
 #endif
-    if (!err) err = posix_spawnp(pid, argv[0], &actions, NULL, argv, env);
+    if (!err) err = posix_spawnp(pid, argv[0], &actions, &attrs, argv, env);
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
     posix_spawn_file_actions_destroy(&actions);
     return err == 0;
 }
@@ -1864,6 +2006,7 @@ static int32_t read_symbolizer(char* const argv[], char* result, size_t size) {
         }
     } while (n > 0 || (n < 0 && errno == EINTR));
     close(fds[0]);
+    if (n < 0) kova_posix_kill_process_tree(pid, SIGKILL);
 
     int status;
     pid_t waited;
