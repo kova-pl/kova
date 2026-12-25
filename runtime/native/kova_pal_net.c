@@ -18,6 +18,8 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #include "kova_pal_net.h"
 #include "kova_pal_tls.h"
 #include "kova/runtime/rt_internal.h"
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct addrinfo* kova_pal_net_lookup(const char* host, const char* service, bool udp, bool numeric) {
@@ -27,7 +29,428 @@ struct addrinfo* kova_pal_net_lookup(const char* host, const char* service, bool
     hints.ai_flags |= AI_NUMERICSERV;
 #endif
     struct addrinfo* result = NULL;
-    return getaddrinfo(host, service, &hints, &result) == 0 ? result : NULL;
+    if (getaddrinfo(host, service, &hints, &result) != 0) return NULL;
+    return result;
+}
+
+typedef void (*kova_pal_dns_complete_fn)(uintptr_t context, struct addrinfo* addresses);
+
+typedef enum {
+    REQ_QUOTA_ACTIVE = 0,
+    REQ_QUOTA_ABANDONED = 1,
+    REQ_QUOTA_RELEASED = 2,
+} kova_pal_dns_quota_state_t;
+
+typedef struct kova_pal_dns_req {
+    struct kova_pal_dns_req* queue_next;
+    struct kova_pal_dns_req* active_prev;
+    struct kova_pal_dns_req* active_next;
+    keel_os_mutex_t gate;
+    keel_os_cond_t done_cond;
+    uint64_t deadline_ns;
+    const _Atomic bool* abandoned;
+    kova_pal_dns_quota_state_t quota_state;
+    bool slow_charged;
+    bool done;
+    bool handed_off;
+    bool discarded;
+    bool udp;
+    struct addrinfo* result;
+    kova_pal_dns_complete_fn complete;
+    uintptr_t context;
+    char host[1025];
+    char service[6];
+} kova_pal_dns_req_t;
+
+typedef struct {
+    keel_os_mutex_t gate;
+    keel_os_cond_t work_ready;
+    kova_pal_dns_req_t* head;
+    kova_pal_dns_req_t* tail;
+    kova_pal_dns_req_t* active_head;
+    size_t active_threads;
+    size_t idle_threads;
+    size_t queued_reqs;
+    size_t active_inflight;
+    size_t slow_inflight;
+    size_t abandoned_inflight;
+    size_t max_slow_inflight;
+    size_t max_total_inflight;
+} kova_pal_dns_pool_t;
+
+enum {
+    KOVA_DNS_POOL_INITIALIZING = 1,
+    KOVA_DNS_POOL_FAILED = 2,
+    KOVA_DNS_DEFAULT_MAX_INFLIGHT = 32,
+    KOVA_DNS_MAX_INFLIGHT_CAP = 128,
+    KOVA_DNS_NORMAL_RESERVE = 4,
+    KOVA_DNS_MAX_TOTAL_INFLIGHT_CAP = 256,
+};
+
+static uint64_t kova_pal_dns_add_sat(uint64_t base, uint64_t delta) {
+    return delta > UINT64_MAX - base ? UINT64_MAX : base + delta;
+}
+
+static size_t dns_env_setting(const char* name, size_t fallback, size_t minimum, size_t maximum) {
+    const char* raw = getenv(name);
+    if (!raw || !*raw) return fallback;
+    size_t value = 0;
+    for (const char* p = raw; *p; ++p) {
+        if (*p < '0' || *p > '9') return fallback;
+        value = value * 10 + (size_t)(*p - '0');
+        if (value > maximum) return fallback;
+    }
+    return value < minimum ? fallback : value;
+}
+
+static kova_pal_dns_pool_t* kova_pal_dns_pool(void) {
+    static _Atomic uintptr_t cell;
+    uintptr_t state = atomic_load_explicit(&cell, memory_order_acquire);
+    uintptr_t expected = 0;
+    if (state == 0 && atomic_compare_exchange_strong_explicit(
+            &cell, &expected, (uintptr_t)KOVA_DNS_POOL_INITIALIZING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        kova_pal_dns_pool_t* pool = (kova_pal_dns_pool_t*)calloc(1, sizeof(*pool));
+        if (pool) {
+            if (keel_os_mutex_init(&pool->gate)) {
+                if (keel_os_cond_init(&pool->work_ready)) {
+                    pool->max_slow_inflight = dns_env_setting(
+                        "KEEL_DNS_MAX_INFLIGHT",
+                        KOVA_DNS_DEFAULT_MAX_INFLIGHT,
+                        4,
+                        KOVA_DNS_MAX_INFLIGHT_CAP);
+                    size_t total_cap = pool->max_slow_inflight * 3 + KOVA_DNS_NORMAL_RESERVE;
+                    if (total_cap > KOVA_DNS_MAX_TOTAL_INFLIGHT_CAP) {
+                        total_cap = KOVA_DNS_MAX_TOTAL_INFLIGHT_CAP;
+                    }
+                    pool->max_total_inflight = total_cap;
+                    atomic_store_explicit(&cell, (uintptr_t)pool, memory_order_release);
+                    return pool;
+                }
+                keel_os_mutex_destroy(&pool->gate);
+            }
+            free(pool);
+        }
+        atomic_store_explicit(&cell, (uintptr_t)KOVA_DNS_POOL_FAILED, memory_order_release);
+        return NULL;
+    }
+    while (state <= (uintptr_t)KOVA_DNS_POOL_INITIALIZING) {
+        keel_wait_spin_yield();
+        state = atomic_load_explicit(&cell, memory_order_acquire);
+    }
+    return state == (uintptr_t)KOVA_DNS_POOL_FAILED ? NULL : (kova_pal_dns_pool_t*)state;
+}
+
+static void kova_pal_dns_req_destroy(kova_pal_dns_req_t* req) {
+    keel_os_cond_destroy(&req->done_cond);
+    keel_os_mutex_destroy(&req->gate);
+    free(req);
+}
+
+static void kova_pal_dns_active_link_locked(kova_pal_dns_pool_t* pool, kova_pal_dns_req_t* req) {
+    req->active_prev = NULL;
+    req->active_next = pool->active_head;
+    if (pool->active_head) {
+        pool->active_head->active_prev = req;
+    }
+    pool->active_head = req;
+}
+
+static void kova_pal_dns_active_unlink_locked(kova_pal_dns_pool_t* pool, kova_pal_dns_req_t* req) {
+    if (req->active_prev) {
+        req->active_prev->active_next = req->active_next;
+    } else if (pool->active_head == req) {
+        pool->active_head = req->active_next;
+    }
+    if (req->active_next) {
+        req->active_next->active_prev = req->active_prev;
+    }
+    req->active_prev = NULL;
+    req->active_next = NULL;
+}
+
+static void kova_pal_dns_mark_abandoned_locked(kova_pal_dns_pool_t* pool, kova_pal_dns_req_t* req) {
+    if (req->quota_state != REQ_QUOTA_ACTIVE) return;
+    kova_pal_dns_active_unlink_locked(pool, req);
+    pool->active_inflight--;
+    if (req->slow_charged) {
+        pool->slow_inflight--;
+        req->slow_charged = false;
+    }
+    req->quota_state = REQ_QUOTA_ABANDONED;
+    req->abandoned = NULL;
+    pool->abandoned_inflight++;
+}
+
+static void kova_pal_dns_release_quota_locked(kova_pal_dns_pool_t* pool, kova_pal_dns_req_t* req) {
+    if (req->quota_state == REQ_QUOTA_ACTIVE) {
+        kova_pal_dns_active_unlink_locked(pool, req);
+        pool->active_inflight--;
+        if (req->slow_charged) {
+            pool->slow_inflight--;
+            req->slow_charged = false;
+        }
+    } else if (req->quota_state == REQ_QUOTA_ABANDONED) {
+        pool->abandoned_inflight--;
+    }
+    req->quota_state = REQ_QUOTA_RELEASED;
+    req->abandoned = NULL;
+}
+
+static void kova_pal_dns_reclaim_interrupted_locked(kova_pal_dns_pool_t* pool, uint64_t now) {
+    kova_pal_dns_req_t* cur = pool->active_head;
+    while (cur) {
+        kova_pal_dns_req_t* next = cur->active_next;
+        bool is_abandoned = cur->abandoned &&
+            atomic_load_explicit(cur->abandoned, memory_order_acquire);
+        bool is_expired = cur->deadline_ns != 0 && now >= cur->deadline_ns;
+        if (is_abandoned || is_expired) {
+            kova_pal_dns_mark_abandoned_locked(pool, cur);
+        }
+        cur = next;
+    }
+}
+
+static void kova_pal_dns_helper_entry(void* arg) {
+    kova_pal_dns_pool_t* pool = (kova_pal_dns_pool_t*)arg;
+    for (;;) {
+        keel_os_mutex_lock(&pool->gate);
+        while (!pool->head) {
+            uint64_t idle_until = kova_pal_dns_add_sat(
+                keel_monotonic_now_ns(), UINT64_C(5000000000));
+            pool->idle_threads++;
+            bool signaled = keel_os_cond_wait(&pool->work_ready, &pool->gate, idle_until);
+            pool->idle_threads--;
+            if (!signaled && !pool->head) {
+                pool->active_threads--;
+                keel_os_mutex_unlock(&pool->gate);
+                return;
+            }
+        }
+        kova_pal_dns_req_t* req = pool->head;
+        pool->head = req->queue_next;
+        if (!pool->head) pool->tail = NULL;
+        req->queue_next = NULL;
+        pool->queued_reqs--;
+        keel_os_mutex_unlock(&pool->gate);
+
+        keel_os_mutex_lock(&req->gate);
+        bool skip = req->discarded;
+        keel_os_mutex_unlock(&req->gate);
+
+        struct addrinfo* res = NULL;
+        if (!skip) {
+            res = kova_pal_net_lookup(req->host, req->service, req->udp, false);
+        }
+
+        keel_os_mutex_lock(&pool->gate);
+        kova_pal_dns_release_quota_locked(pool, req);
+        keel_os_mutex_unlock(&pool->gate);
+
+        keel_os_mutex_lock(&req->gate);
+        if (req->discarded) {
+            keel_os_mutex_unlock(&req->gate);
+            if (res) freeaddrinfo(res);
+            kova_pal_dns_req_destroy(req);
+        } else if (req->handed_off) {
+            kova_pal_dns_complete_fn complete = req->complete;
+            uintptr_t context = req->context;
+            keel_os_mutex_unlock(&req->gate);
+            kova_pal_dns_req_destroy(req);
+            if (complete) {
+                complete(context, res);
+            } else if (res) {
+                freeaddrinfo(res);
+            }
+        } else {
+            req->result = res;
+            req->done = true;
+            keel_os_cond_signal(&req->done_cond);
+            keel_os_mutex_unlock(&req->gate);
+        }
+    }
+}
+
+void kova_pal_net_lookup_bounded(
+    const char* host,
+    const char* service,
+    bool udp,
+    uint64_t deadline_ns,
+    const _Atomic bool* abandoned,
+    uint64_t worker_slice_ns,
+    kova_pal_dns_complete_fn complete,
+    uintptr_t context) {
+    if (!complete) return;
+    if (!host || !service) {
+        complete(context, NULL);
+        return;
+    }
+    if ((abandoned && atomic_load_explicit(abandoned, memory_order_acquire)) ||
+        (deadline_ns != 0 && keel_monotonic_now_ns() >= deadline_ns)) {
+        complete(context, NULL);
+        return;
+    }
+
+    size_t host_len = strlen(host);
+    size_t service_len = strlen(service);
+    if (host_len >= sizeof(((kova_pal_dns_req_t*)0)->host) ||
+        service_len >= sizeof(((kova_pal_dns_req_t*)0)->service)) {
+        complete(context, NULL);
+        return;
+    }
+
+    kova_pal_dns_pool_t* pool = kova_pal_dns_pool();
+    if (!pool) {
+        complete(context, NULL);
+        return;
+    }
+
+    kova_pal_dns_req_t* req = (kova_pal_dns_req_t*)calloc(1, sizeof(*req));
+    if (!req) {
+        complete(context, NULL);
+        return;
+    }
+    if (!keel_os_mutex_init(&req->gate)) {
+        free(req);
+        complete(context, NULL);
+        return;
+    }
+    if (!keel_os_cond_init(&req->done_cond)) {
+        keel_os_mutex_destroy(&req->gate);
+        free(req);
+        complete(context, NULL);
+        return;
+    }
+    req->deadline_ns = deadline_ns;
+    req->abandoned = abandoned;
+    req->udp = udp;
+    req->complete = complete;
+    req->context = context;
+    memcpy(req->host, host, host_len + 1);
+    memcpy(req->service, service, service_len + 1);
+
+    keel_os_mutex_lock(&pool->gate);
+    kova_pal_dns_reclaim_interrupted_locked(pool, keel_monotonic_now_ns());
+    size_t active_limit = pool->max_slow_inflight + KOVA_DNS_NORMAL_RESERVE;
+    if (pool->active_inflight >= active_limit ||
+        pool->active_inflight + pool->abandoned_inflight >= pool->max_total_inflight) {
+        keel_os_mutex_unlock(&pool->gate);
+        kova_pal_dns_req_destroy(req);
+        complete(context, NULL);
+        return;
+    }
+    pool->active_inflight++;
+    req->quota_state = REQ_QUOTA_ACTIVE;
+    kova_pal_dns_active_link_locked(pool, req);
+
+    if (pool->tail) {
+        pool->tail->queue_next = req;
+    } else {
+        pool->head = req;
+    }
+    pool->tail = req;
+    pool->queued_reqs++;
+
+    if (pool->idle_threads < pool->queued_reqs &&
+        pool->active_threads < pool->max_total_inflight) {
+        keel_os_thread_t thread;
+        pool->active_threads++;
+        if (keel_os_thread_start(&thread, kova_pal_dns_helper_entry, pool)) {
+            keel_os_thread_detach(thread);
+        } else {
+            pool->active_threads--;
+            if (pool->active_threads == 0) {
+                /* No helper thread exists to drain this request; unlink and fail cleanly. */
+                kova_pal_dns_req_t* prev = NULL;
+                kova_pal_dns_req_t* cur = pool->head;
+                while (cur && cur != req) {
+                    prev = cur;
+                    cur = cur->queue_next;
+                }
+                if (cur == req) {
+                    if (prev) prev->queue_next = req->queue_next;
+                    else pool->head = req->queue_next;
+                    if (pool->tail == req) pool->tail = prev;
+                    pool->queued_reqs--;
+                }
+                kova_pal_dns_release_quota_locked(pool, req);
+                keel_os_mutex_unlock(&pool->gate);
+                kova_pal_dns_req_destroy(req);
+                complete(context, NULL);
+                return;
+            }
+        }
+    }
+    keel_os_cond_signal(&pool->work_ready);
+    keel_os_mutex_unlock(&pool->gate);
+
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t slice = worker_slice_ns ? worker_slice_ns : UINT64_C(50000000);
+    uint64_t wait_until = kova_pal_dns_add_sat(now, slice);
+    if (deadline_ns != 0 && deadline_ns < wait_until) {
+        wait_until = deadline_ns;
+    }
+
+    keel_os_mutex_lock(&req->gate);
+    while (!req->done) {
+        if (abandoned && atomic_load_explicit(abandoned, memory_order_acquire)) break;
+        now = keel_monotonic_now_ns();
+        if (now >= wait_until) break;
+        uint64_t step_until = kova_pal_dns_add_sat(now, UINT64_C(10000000));
+        if (step_until > wait_until) step_until = wait_until;
+        keel_os_cond_wait(&req->done_cond, &req->gate, step_until);
+    }
+
+    if (req->done) {
+        struct addrinfo* res = req->result;
+        req->result = NULL;
+        keel_os_mutex_unlock(&req->gate);
+        kova_pal_dns_req_destroy(req);
+        complete(context, res);
+        return;
+    }
+
+    bool canceled = abandoned && atomic_load_explicit(abandoned, memory_order_acquire);
+    now = keel_monotonic_now_ns();
+    bool expired = deadline_ns != 0 && now >= deadline_ns;
+    if (canceled || expired) {
+        keel_os_mutex_lock(&pool->gate);
+        kova_pal_dns_mark_abandoned_locked(pool, req);
+        keel_os_mutex_unlock(&pool->gate);
+        req->discarded = true;
+        keel_os_mutex_unlock(&req->gate);
+        complete(context, NULL);
+        return;
+    }
+
+    /* Slow lookup still within its deadline: attempt to charge slow_inflight
+     * and hand off completion to the helper thread so the fixed DNS worker is
+     * immediately freed for normal lookups. */
+    keel_os_mutex_lock(&pool->gate);
+    kova_pal_dns_reclaim_interrupted_locked(pool, now);
+    bool can_handoff = false;
+    if (req->quota_state == REQ_QUOTA_ACTIVE) {
+        if (pool->slow_inflight < pool->max_slow_inflight) {
+            pool->slow_inflight++;
+            req->slow_charged = true;
+            can_handoff = true;
+        } else {
+            kova_pal_dns_mark_abandoned_locked(pool, req);
+        }
+    } else if (req->quota_state == REQ_QUOTA_RELEASED) {
+        can_handoff = true;
+    }
+    keel_os_mutex_unlock(&pool->gate);
+
+    if (!can_handoff) {
+        req->discarded = true;
+        keel_os_mutex_unlock(&req->gate);
+        complete(context, NULL);
+        return;
+    }
+
+    req->handed_off = true;
+    keel_os_mutex_unlock(&req->gate);
 }
 
 struct addrinfo* kova_pal_net_next(const struct addrinfo* addr) { return addr->ai_next; }

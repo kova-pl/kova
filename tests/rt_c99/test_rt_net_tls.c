@@ -40,6 +40,7 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +54,7 @@
 #include <dlfcn.h>
 #endif
 #include <netdb.h>
+#include <sys/socket.h>
 #endif
 
 #define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
@@ -74,15 +76,26 @@ static void fail(int source_line, int line, const char* condition) {
 #if defined(__APPLE__) || defined(__linux__)
 static pthread_mutex_t lookup_mutex = PTHREAD_MUTEX_INITIALIZER;
 static unsigned hostname_lookups;
+static pthread_mutex_t slow_dns_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t slow_dns_cond = PTHREAD_COND_INITIALIZER;
+static unsigned slow_dns_entered;
+static unsigned slow_dns_exited;
+static bool slow_dns_release;
 
 #if defined(KEEL_TEST_STATIC_MUSL)
 int __real_getaddrinfo(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+void __real_freeaddrinfo(struct addrinfo*);
 #define system_lookup __real_getaddrinfo
+#define system_freeaddrinfo __real_freeaddrinfo
 #define TEST_GETADDRINFO __wrap_getaddrinfo
+#define TEST_FREEADDRINFO __wrap_freeaddrinfo
 #else
 #define TEST_GETADDRINFO getaddrinfo
+#define TEST_FREEADDRINFO freeaddrinfo
 typedef int (*resolver_fn)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+typedef void (*freeaddrinfo_fn)(struct addrinfo*);
 static resolver_fn system_lookup;
+static freeaddrinfo_fn system_freeaddrinfo;
 static pthread_once_t resolver_once = PTHREAD_ONCE_INIT;
 
 static void load_resolver(void) {
@@ -91,8 +104,42 @@ static void load_resolver(void) {
     /* POSIX supplies a callable address. Copy its representation in C99 mode. */
     CHECK(0, sizeof(system_lookup) == sizeof(symbol));
     memcpy(&system_lookup, &symbol, sizeof(system_lookup));
+    void* free_symbol = dlsym(RTLD_NEXT, "freeaddrinfo");
+    CHECK(0, free_symbol != NULL);
+    CHECK(0, sizeof(system_freeaddrinfo) == sizeof(free_symbol));
+    memcpy(&system_freeaddrinfo, &free_symbol, sizeof(system_freeaddrinfo));
 }
 #endif
+
+typedef struct synthetic_addrinfo_list {
+    struct addrinfo nodes[2];
+    struct sockaddr_storage addrs[2];
+    struct synthetic_addrinfo_list* next_tracked;
+} synthetic_addrinfo_list_t;
+
+static pthread_mutex_t synthetic_ai_mutex = PTHREAD_MUTEX_INITIALIZER;
+static synthetic_addrinfo_list_t* synthetic_ai_head;
+
+void TEST_FREEADDRINFO(struct addrinfo* res) {
+#if !defined(KEEL_TEST_STATIC_MUSL)
+    CHECK(0, pthread_once(&resolver_once, load_resolver) == 0);
+#endif
+    if (!res) return;
+    CHECK(0, pthread_mutex_lock(&synthetic_ai_mutex) == 0);
+    synthetic_addrinfo_list_t** link = &synthetic_ai_head;
+    while (*link) {
+        synthetic_addrinfo_list_t* cur = *link;
+        if (res == &cur->nodes[0]) {
+            *link = cur->next_tracked;
+            CHECK(0, pthread_mutex_unlock(&synthetic_ai_mutex) == 0);
+            free(cur);
+            return;
+        }
+        link = &cur->next_tracked;
+    }
+    CHECK(0, pthread_mutex_unlock(&synthetic_ai_mutex) == 0);
+    system_freeaddrinfo(res);
+}
 
 /* The runtime is linked statically, so this also observes its DNS workers. */
 int TEST_GETADDRINFO(const char* host, const char* service, const struct addrinfo* hints,
@@ -113,6 +160,75 @@ int TEST_GETADDRINFO(const char* host, const char* service, const struct addrinf
             struct addrinfo numeric = *hints;
             numeric.ai_flags |= AI_NUMERICHOST;
             return system_lookup("::ffff:192.0.2.1", service, &numeric, addresses);
+        }
+        if (hints && strcmp(host, "multi-order.invalid") == 0) {
+            struct addrinfo numeric = *hints;
+            numeric.ai_flags |= AI_NUMERICHOST;
+            struct addrinfo* first = NULL;
+            struct addrinfo* second = NULL;
+            int rc = system_lookup("127.0.0.1", service, &numeric, &first);
+            if (rc != 0 || !first) return rc ? rc : EAI_FAIL;
+            rc = system_lookup("::1", service, &numeric, &second);
+            if (rc != 0 || !second) {
+                system_freeaddrinfo(first);
+                return rc ? rc : EAI_FAIL;
+            }
+            if (!first->ai_addr || first->ai_addrlen > sizeof(((synthetic_addrinfo_list_t*)0)->addrs[0]) ||
+                !second->ai_addr || second->ai_addrlen > sizeof(((synthetic_addrinfo_list_t*)0)->addrs[1])) {
+                system_freeaddrinfo(first);
+                system_freeaddrinfo(second);
+                return EAI_FAIL;
+            }
+            synthetic_addrinfo_list_t* list = calloc(1, sizeof(*list));
+            if (!list) {
+                system_freeaddrinfo(first);
+                system_freeaddrinfo(second);
+                return EAI_MEMORY;
+            }
+            list->nodes[0] = *first;
+            memcpy(&list->addrs[0], first->ai_addr, first->ai_addrlen);
+            list->nodes[0].ai_addr = (struct sockaddr*)&list->addrs[0];
+            list->nodes[0].ai_canonname = NULL;
+            list->nodes[0].ai_next = &list->nodes[1];
+
+            list->nodes[1] = *second;
+            memcpy(&list->addrs[1], second->ai_addr, second->ai_addrlen);
+            list->nodes[1].ai_addr = (struct sockaddr*)&list->addrs[1];
+            list->nodes[1].ai_canonname = NULL;
+            list->nodes[1].ai_next = NULL;
+
+            system_freeaddrinfo(first);
+            system_freeaddrinfo(second);
+
+            CHECK(0, pthread_mutex_lock(&synthetic_ai_mutex) == 0);
+            list->next_tracked = synthetic_ai_head;
+            synthetic_ai_head = list;
+            CHECK(0, pthread_mutex_unlock(&synthetic_ai_mutex) == 0);
+
+            *addresses = &list->nodes[0];
+            return 0;
+        }
+        if (hints && strncmp(host, "slow-dns-", 9) == 0) {
+            CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+            ++slow_dns_entered;
+            CHECK(0, pthread_cond_broadcast(&slow_dns_cond) == 0);
+            struct timespec until;
+            CHECK(0, clock_gettime(CLOCK_REALTIME, &until) == 0);
+            until.tv_sec += 15;
+            while (!slow_dns_release) {
+                const int wait_rc = pthread_cond_timedwait(&slow_dns_cond, &slow_dns_mutex, &until);
+                if (wait_rc == ETIMEDOUT) break;
+                CHECK(0, wait_rc == 0);
+            }
+            CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+            struct addrinfo numeric = *hints;
+            numeric.ai_flags |= AI_NUMERICHOST;
+            const int rc = system_lookup("127.0.0.1", service, &numeric, addresses);
+            CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+            ++slow_dns_exited;
+            CHECK(0, pthread_cond_broadcast(&slow_dns_cond) == 0);
+            CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+            return rc;
         }
     }
     return system_lookup(host, service, hints, addresses);
@@ -488,8 +604,248 @@ static void test_dns(void) {
     CHECK(0, text_equals(keel_net_resolve_host("allowed-mapped.invalid", 80), ""));
     CHECK(0, lookup_count() == before + 2);
     keel_net_egress_pop(&policy);
+    const char* multi = keel_net_resolve_host("multi-order.invalid", 443);
+    CHECK(0, text_equals(multi, "127.0.0.1\n::1"));
+    free((void*)multi);
+    CHECK(0, pthread_mutex_lock(&synthetic_ai_mutex) == 0);
+    CHECK(0, synthetic_ai_head == NULL);
+    CHECK(0, pthread_mutex_unlock(&synthetic_ai_mutex) == 0);
 #endif
 }
+
+#if defined(__APPLE__) || defined(__linux__)
+typedef struct {
+    const char* host;
+    keel_cancel_state_t* cancel_state;
+    uint64_t timeout_ns;
+    bool resolved;
+    bool empty_result;
+    uint64_t elapsed_ns;
+} slow_dns_arg_t;
+
+static void sleep_ms(unsigned ms) {
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000UL);
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {}
+}
+
+static void slow_dns_worker_call(void* raw) {
+    slow_dns_arg_t* arg = (slow_dns_arg_t*)raw;
+    keel_cancel_state_t local_cancel;
+    keel_cancel_state_t* active_cancel = arg->cancel_state;
+    if (!active_cancel && arg->timeout_ns != 0) {
+        keel_cancel_init(&local_cancel, NULL, (int64_t)(keel_monotonic_now_ns() + arg->timeout_ns));
+        active_cancel = &local_cancel;
+    }
+    keel_context_frame_t* frame = keel_current_frame();
+    keel_cancel_state_t* prev_cancel = frame->cancel_state;
+    if (active_cancel) {
+        frame->cancel_state = active_cancel;
+    }
+    const uint64_t start = keel_monotonic_now_ns();
+    const char* result = keel_net_resolve_host(arg->host, 443);
+    arg->elapsed_ns = keel_monotonic_now_ns() - start;
+    frame->cancel_state = prev_cancel;
+    arg->empty_result = text_equals(result, "");
+    arg->resolved = result && strstr(result, "127.0.0.1") != NULL;
+    if (result && *result) free((void*)result);
+}
+
+static void reset_slow_dns(void) {
+    CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+    slow_dns_entered = 0;
+    slow_dns_exited = 0;
+    slow_dns_release = false;
+    CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+}
+
+static void wait_slow_dns_entered(unsigned expected) {
+    CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+    struct timespec until;
+    CHECK(0, clock_gettime(CLOCK_REALTIME, &until) == 0);
+    until.tv_sec += 15;
+    while (slow_dns_entered < expected) {
+        const int rc = pthread_cond_timedwait(&slow_dns_cond, &slow_dns_mutex, &until);
+        CHECK(0, rc == 0);
+    }
+    CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+}
+
+static void wait_slow_dns_exited(unsigned expected) {
+    CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+    struct timespec until;
+    CHECK(0, clock_gettime(CLOCK_REALTIME, &until) == 0);
+    until.tv_sec += 15;
+    while (slow_dns_exited < expected) {
+        const int rc = pthread_cond_timedwait(&slow_dns_cond, &slow_dns_mutex, &until);
+        CHECK(0, rc == 0);
+    }
+    CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+}
+
+static void release_slow_dns(void) {
+    CHECK(0, pthread_mutex_lock(&slow_dns_mutex) == 0);
+    slow_dns_release = true;
+    CHECK(0, pthread_cond_broadcast(&slow_dns_cond) == 0);
+    CHECK(0, pthread_mutex_unlock(&slow_dns_mutex) == 0);
+}
+
+static void test_dns_slow_isolation(void) {
+    /* 1. 4 slow lookups occupying the default 4 DNS workers must not starve normal lookups. */
+    reset_slow_dns();
+
+    keel_os_thread_t slow_threads[4];
+    slow_dns_arg_t slow_args[4] = {
+        {"slow-dns-0.invalid", NULL, 0, false, false, 0},
+        {"slow-dns-1.invalid", NULL, 0, false, false, 0},
+        {"slow-dns-2.invalid", NULL, 0, false, false, 0},
+        {"slow-dns-3.invalid", NULL, 0, false, false, 0},
+    };
+    for (size_t i = 0; i < 4; ++i) {
+        slow_threads[i] = start_thread(slow_dns_worker_call, &slow_args[i]);
+    }
+    wait_slow_dns_entered(4);
+
+    const uint64_t start = keel_monotonic_now_ns();
+    const char* normal = keel_net_resolve_host("localhost", 443);
+    const uint64_t elapsed = keel_monotonic_now_ns() - start;
+    CHECK(0, normal && (strstr(normal, "127.0.0.1") || strstr(normal, "::1")));
+    CHECK(0, elapsed < UINT64_C(2000000000));
+    free((void*)normal);
+
+    release_slow_dns();
+    for (size_t i = 0; i < 4; ++i) {
+        keel_os_thread_join(slow_threads[i]);
+        CHECK(0, slow_args[i].resolved);
+    }
+    wait_slow_dns_exited(4);
+
+    /* 2. 32 slow lookups saturating slow handoff quota must still allow normal lookups
+     *    while rejecting a 33rd slow lookup explicitly without hanging. */
+    reset_slow_dns();
+
+    keel_os_thread_t exhaust_threads[32];
+    slow_dns_arg_t exhaust_args[32];
+    for (size_t i = 0; i < 32; ++i) {
+        exhaust_args[i] = (slow_dns_arg_t){"slow-dns-exhaust.invalid", NULL, 0, false, false, 0};
+        exhaust_threads[i] = start_thread(slow_dns_worker_call, &exhaust_args[i]);
+    }
+    wait_slow_dns_entered(32);
+    sleep_ms(80);
+
+    const uint64_t fast_start = keel_monotonic_now_ns();
+    const char* fast_ok = keel_net_resolve_host("localhost", 443);
+    const uint64_t fast_elapsed = keel_monotonic_now_ns() - fast_start;
+    CHECK(0, fast_ok && (strstr(fast_ok, "127.0.0.1") || strstr(fast_ok, "::1")));
+    CHECK(0, fast_elapsed < UINT64_C(2000000000));
+    free((void*)fast_ok);
+
+    const uint64_t exhaust_start = keel_monotonic_now_ns();
+    const char* rejected = keel_net_resolve_host("slow-dns-overflow.invalid", 443);
+    const uint64_t exhaust_elapsed = keel_monotonic_now_ns() - exhaust_start;
+    CHECK(0, text_equals(rejected, ""));
+    CHECK(0, exhaust_elapsed < UINT64_C(2000000000));
+
+    release_slow_dns();
+    for (size_t i = 0; i < 32; ++i) {
+        keel_os_thread_join(exhaust_threads[i]);
+        CHECK(0, exhaust_args[i].resolved);
+    }
+    wait_slow_dns_exited(33);
+
+    /* 3. In-flight <50ms worker-slice timeouts & cancellations must immediately release
+     *    normal and slow quotas even while underlying getaddrinfo calls remain blocked. */
+    reset_slow_dns();
+    for (unsigned batch = 0; batch < 8; ++batch) {
+        keel_cancel_source_t cancel_src;
+        keel_cancel_source_init(&cancel_src);
+        keel_os_thread_t batch_threads[4];
+        slow_dns_arg_t batch_args[4];
+        const uint64_t short_timeout_ns = UINT64_C(35000000);
+        for (size_t i = 0; i < 4; ++i) {
+            batch_args[i] = (slow_dns_arg_t){
+                "slow-dns-slice-reclaim.invalid",
+                (i < 2) ? NULL : keel_cancel_source_token(&cancel_src),
+                (i < 2) ? short_timeout_ns : 0,
+                false,
+                false,
+                0,
+            };
+            batch_threads[i] = start_thread(slow_dns_worker_call, &batch_args[i]);
+        }
+        wait_slow_dns_entered((batch + 1) * 4);
+        keel_cancel_source_cancel(&cancel_src);
+        for (size_t i = 0; i < 4; ++i) {
+            keel_os_thread_join(batch_threads[i]);
+            CHECK(0, batch_args[i].empty_result);
+            CHECK(0, batch_args[i].elapsed_ns < UINT64_C(2000000000));
+        }
+    }
+
+    const uint64_t slice_fast_start = keel_monotonic_now_ns();
+    const char* slice_fast = keel_net_resolve_host("localhost", 443);
+    CHECK(0, slice_fast && (strstr(slice_fast, "127.0.0.1") || strstr(slice_fast, "::1")));
+    CHECK(0, keel_monotonic_now_ns() - slice_fast_start < UINT64_C(2000000000));
+    free((void*)slice_fast);
+
+    slow_dns_arg_t slice_followup = {"slow-dns-after-slice.invalid", NULL, 0, false, false, 0};
+    keel_os_thread_t slice_followup_thread = start_thread(slow_dns_worker_call, &slice_followup);
+    wait_slow_dns_entered(33);
+    sleep_ms(80);
+    release_slow_dns();
+    keel_os_thread_join(slice_followup_thread);
+    CHECK(0, slice_followup.resolved);
+    wait_slow_dns_exited(33);
+
+    /* 4. In-flight >50ms handed-off timeouts & cancellations must reclaim slow and normal
+     *    quotas while the 32 underlying getaddrinfo calls are still blocked. */
+    reset_slow_dns();
+    keel_cancel_source_t handoff_cancel_src;
+    keel_cancel_source_init(&handoff_cancel_src);
+    keel_os_thread_t handoff_threads[32];
+    slow_dns_arg_t handoff_args[32];
+    const uint64_t handoff_timeout_ns = UINT64_C(600000000);
+    for (size_t i = 0; i < 32; ++i) {
+        handoff_args[i] = (slow_dns_arg_t){
+            "slow-dns-handoff-reclaim.invalid",
+            (i < 16) ? NULL : keel_cancel_source_token(&handoff_cancel_src),
+            (i < 16) ? handoff_timeout_ns : 0,
+            false,
+            false,
+            0,
+        };
+        handoff_threads[i] = start_thread(slow_dns_worker_call, &handoff_args[i]);
+    }
+    wait_slow_dns_entered(32);
+    sleep_ms(80);
+    keel_cancel_source_cancel(&handoff_cancel_src);
+    for (size_t i = 0; i < 32; ++i) {
+        keel_os_thread_join(handoff_threads[i]);
+        CHECK(0, handoff_args[i].empty_result);
+        CHECK(0, handoff_args[i].elapsed_ns < UINT64_C(2000000000));
+    }
+
+    const uint64_t handoff_fast_start = keel_monotonic_now_ns();
+    const char* handoff_fast = keel_net_resolve_host("localhost", 443);
+    CHECK(0, handoff_fast && (strstr(handoff_fast, "127.0.0.1") || strstr(handoff_fast, "::1")));
+    CHECK(0, keel_monotonic_now_ns() - handoff_fast_start < UINT64_C(2000000000));
+    free((void*)handoff_fast);
+
+    slow_dns_arg_t handoff_followup = {"slow-dns-after-handoff.invalid", NULL, 0, false, false, 0};
+    keel_os_thread_t handoff_followup_thread = start_thread(slow_dns_worker_call, &handoff_followup);
+    wait_slow_dns_entered(33);
+    sleep_ms(80);
+    release_slow_dns();
+    keel_os_thread_join(handoff_followup_thread);
+    CHECK(0, handoff_followup.resolved);
+    wait_slow_dns_exited(33);
+
+    const char* recovered = keel_net_resolve_host("localhost", 443);
+    CHECK(0, recovered && (strstr(recovered, "127.0.0.1") || strstr(recovered, "::1")));
+    free((void*)recovered);
+}
+#endif
 
 static void check_denied_hostname_binds(void) {
     CHECK(267, keel_tcp_listen_addr("localhost", 0) < 0 && keel_udp_bind_addr("localhost", 0) < 0);
@@ -1310,6 +1666,9 @@ int main(void) {
     test_deny_all_egress();
     test_bind_dns_authority();
     test_dns();
+#if defined(__APPLE__) || defined(__linux__)
+    test_dns_slow_isolation();
+#endif
     test_network("0.0.0.0", "127.0.0.1", "localhost");
     test_network("::", "::1", "::1");
     test_tcp_recv_string_oom();

@@ -4,15 +4,27 @@ import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_fetch_sub_u32, atomic_load_us
                  atomic_store_usize, atomic_load_bool, atomic_store_bool}
 import rt.mem.allocation.{calloc, free}
 import rt.net.egress.{check, read, write}
+import rt.sync.cancel_layout.{kova_cancel_deadline}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock,
                         keel_os_mutex_unlock, keel_os_cond_create}
 
 pub extern "C" fn keel_default_reactor() -> usize
 pub extern "C" fn keel_cancel_current() -> usize
 pub extern "C" fn keel_cancel_is_canceled(cancel: usize) -> bool
+extern "C" fn keel_task_is_canceled() -> bool
 pub extern "C" fn kova_pal_net_next(address: usize) -> usize
 pub extern "C" fn freeaddrinfo(address: usize)
 extern "C" fn kova_pal_net_lookup(host: usize, service: usize, udp: bool, numeric: bool) -> usize
+extern "C" fn kova_pal_net_lookup_bounded(
+    host: usize,
+    service: usize,
+    udp: bool,
+    deadline_ns: u64,
+    abandoned: usize,
+    worker_slice_ns: u64,
+    complete: extern "C" fn(usize, usize),
+    context: usize,
+)
 extern "C" fn kova_pal_net_name(address: usize, text: usize, capacity: i32) -> bool
 extern "C" fn keel_os_thread_start(thread: usize, entry: extern "C" fn(usize), context: usize) -> bool
 extern "C" fn keel_os_thread_detach(thread: usize)
@@ -25,6 +37,7 @@ extern "C" fn keel_completion_init(done: usize)
 extern "C" fn keel_completion_complete(done: usize)
 extern "C" fn keel_completion_wait(done: usize, cancel: usize, deadline: i64) -> i32
 extern "C" fn keel_monotonic_now_ns() -> u64
+extern "C" fn keel_task_deadline_ns() -> u64
 extern "C" fn keel_rt_alloc_cstr(bytes: usize) -> usize
 extern "C" fn kova_core_empty_cstr() -> usize
 extern "C" fn keel_str_address(text: String) -> i64
@@ -36,6 +49,10 @@ pub const DESTINATION: i32 = 0
 pub const BIND: i32 = 1
 const OFFLOAD: i32 = 2
 const HOST_CAPACITY: usize = 1025
+const DEFAULT_TIMEOUT_MS: usize = 15000
+const MAX_TIMEOUT_MS: usize = 120000
+const WORKER_SLICE_NS: u64 = 50000000
+const MAX_I64: u64 = 9223372036854775807
 
 @repr(.c)
 struct Job {
@@ -44,6 +61,7 @@ struct Job {
     abandoned: bool,
     udp: bool,
     addresses: usize,
+    deadline: u64,
     host: [1025]u8,
     service: [6]u8,
 }
@@ -64,7 +82,8 @@ fn cursor_at(queue: *mut Queue) -> usize { return builtin.addr(queue) + builtin.
 const INITIALIZING: usize = 1
 const FAILED: usize = 2
 const JOB_ADDRESSES: usize = 40
-const JOB_HOST: usize = 48
+const JOB_DEADLINE: usize = 48
+const JOB_HOST: usize = 56
 
 fn job_refs(job: usize) -> usize { return job + builtin.size_of[[4]usize]() as usize }
 fn job_abandoned(job: usize) -> usize { return job_refs(job) + 4 }
@@ -77,6 +96,20 @@ fn release(job: usize) {
             free(job)
         }
     }
+}
+
+fn finish(job: usize, addresses: usize) {
+    if addresses != 0 {
+        if atomic_load_bool(job_abandoned(job), .Acquire) {
+            unsafe { freeaddrinfo(addresses) }
+        } else {
+            write[usize](job + JOB_ADDRESSES, addresses)
+        }
+    }
+    // Publish before releasing the worker's reference. Cancellation only
+    // drops the waiter reference, so a resolver already running can finish.
+    unsafe { keel_completion_complete(job) }
+    release(job)
 }
 
 fn wait(job: usize, cancel: usize, deadline: i64) -> usize {
@@ -94,6 +127,9 @@ fn wait(job: usize, cancel: usize, deadline: i64) -> usize {
 fn worker(queue: *mut Queue) {
     unsafe {
         let gate = (*queue).gate
+        let on_complete: extern "C" fn(usize, usize) = |ctx: usize, addresses: usize| {
+            finish(ctx, addresses)
+        }
         while true {
             keel_os_mutex_lock(gate)
             let cursor = cursor_at(queue)
@@ -110,15 +146,24 @@ fn worker(queue: *mut Queue) {
             write[Cursor](cursor, state)
             keel_os_mutex_unlock(gate)
 
-            if !atomic_load_bool(job_abandoned(job), .Acquire) {
+            let deadline = read[u64](job + JOB_DEADLINE)
+            let expired = deadline != 0 && keel_monotonic_now_ns() >= deadline
+            if atomic_load_bool(job_abandoned(job), .Acquire) || expired {
+                finish(job, 0)
+            } else {
                 let host = job + JOB_HOST
                 let udp = read[bool](job_abandoned(job) + 1)
-                write[usize](job + JOB_ADDRESSES, kova_pal_net_lookup(host, host + HOST_CAPACITY, udp, false))
+                kova_pal_net_lookup_bounded(
+                    host,
+                    host + HOST_CAPACITY,
+                    udp,
+                    deadline,
+                    job_abandoned(job),
+                    WORKER_SLICE_NS,
+                    on_complete,
+                    job,
+                )
             }
-            // Publish before releasing the worker's reference. Cancellation only
-            // drops the waiter reference, so a resolver already running can finish.
-            keel_completion_complete(job)
-            release(job)
         }
     }
 }
@@ -135,6 +180,30 @@ fn setting(name: String, fallback: usize, maximum: usize) -> usize {
         cursor += 1
     }
     return if number == 0 { fallback } else { number }
+}
+
+fn earlier_deadline(first: u64, second: u64) -> u64 {
+    return if first == 0 || (second != 0 && second < first) { second } else { first }
+}
+
+fn add_sat_u64(base: u64, delta: u64) -> u64 {
+    let max_u64 = ~(0 as u64)
+    return if delta > max_u64 - base { max_u64 } else { base + delta }
+}
+
+fn effective_deadline(cancel: usize, now: u64) -> u64 {
+    let timeout_ns = (setting("KEEL_DNS_TIMEOUT_MS", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS) as u64) * 1000000
+    let mut limit = add_sat_u64(now, timeout_ns)
+    limit = earlier_deadline(limit, unsafe { keel_task_deadline_ns() })
+    let cancel_deadline = kova_cancel_deadline(cancel)
+    if cancel_deadline > 0 {
+        limit = earlier_deadline(limit, cancel_deadline as u64)
+    }
+    return limit
+}
+
+fn clamp_deadline_i64(deadline: u64) -> i64 {
+    return if deadline > MAX_I64 { 9223372036854775807 } else { builtin.lossy_to[i64](deadline) }
 }
 
 fn init() -> usize {
@@ -183,10 +252,11 @@ fn queue() -> *mut Queue {
     return unsafe { ptr.from_addr[*mut Queue](if address == FAILED { 0 } else { address }) }
 }
 
-fn create(host: usize, length: usize, service: usize, udp: bool) -> usize {
+fn create(host: usize, length: usize, service: usize, udp: bool, deadline: u64) -> usize {
     let job = unsafe { calloc(1, builtin.size_of[Job]() as usize) }
     if job == 0 { return 0 }
     write[u32](job_refs(job), 2)
+    write[u64](job + JOB_DEADLINE, deadline)
     unsafe {
         write[bool](job_abandoned(job) + 1, udp)
         keel_completion_init(job)
@@ -231,7 +301,10 @@ pub fn resolve(host: usize, port: i64, udp: bool, mode: i32) -> usize {
     while length < HOST_CAPACITY && read[u8](host + length) != 0 { length += 1 }
     if length == HOST_CAPACITY { return 0 }
     let cancel = unsafe { keel_cancel_current() }
-    if unsafe { keel_cancel_is_canceled(cancel) } { return 0 }
+    if unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(cancel) } { return 0 }
+    let now = unsafe { keel_monotonic_now_ns() }
+    let deadline = effective_deadline(cancel, now)
+    if deadline <= now { return 0 }
 
     let text = unsafe { calloc(1, 6) }
     if text == 0 { return 0 }
@@ -245,7 +318,7 @@ pub fn resolve(host: usize, port: i64, udp: bool, mode: i32) -> usize {
     if mode == BIND && !check(host, port, 0, false) { return 0 }
     let q = queue()
     if builtin.addr(q) == 0 { return 0 }
-    let job = create(host, length, text, udp)
+    let job = create(host, length, text, udp, deadline)
     if job == 0 { return 0 }
     let gate = unsafe { (*q).gate }
     unsafe { keel_os_mutex_lock(gate) }
@@ -255,7 +328,7 @@ pub fn resolve(host: usize, port: i64, udp: bool, mode: i32) -> usize {
         unsafe { free(job) }
         return 0
     }
-    return wait(job, cancel, 0)
+    return wait(job, cancel, clamp_deadline_i64(deadline))
 }
 
 pub fn burst_for_test() -> i64 {
@@ -266,10 +339,11 @@ pub fn burst_for_test() -> i64 {
     let mut count = 0
     let host = builtin.lossy_to[usize](unsafe { keel_str_address("localhost") })
     let service = builtin.lossy_to[usize](unsafe { keel_str_address("80") })
+    let deadline_ns = add_sat_u64(unsafe { keel_monotonic_now_ns() }, 15000000000)
     let gate = unsafe { (*q).gate }
     unsafe { keel_os_mutex_lock(gate) }
     while count < 256 {
-        let job = create(host, 9, service, false)
+        let job = create(host, 9, service, false, deadline_ns)
         if job == 0 || !enqueue(q, job) {
             unsafe { free(job) }
             break
@@ -278,7 +352,7 @@ pub fn burst_for_test() -> i64 {
         count += 1
     }
     unsafe { keel_os_mutex_unlock(gate) }
-    let deadline = builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } + 15000000000)
+    let deadline = clamp_deadline_i64(deadline_ns)
     let mut completed: i64 = 0
     for i in 0..count {
         let addresses = wait(jobs[i], 0, deadline)

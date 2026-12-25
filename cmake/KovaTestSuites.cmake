@@ -895,7 +895,9 @@ kova_add_runtime_test(net_tls ${_keel_static_tls_target})
 if(_keel_static_tls_target)
     # The DNS assertions need a resolver hook in a fully static executable.
     target_compile_definitions(kova_rt_net_tls_tests PRIVATE KEEL_TEST_STATIC_MUSL)
-    target_link_options(kova_rt_net_tls_tests PRIVATE LINKER:--wrap=getaddrinfo)
+    target_link_options(kova_rt_net_tls_tests PRIVATE
+        LINKER:--wrap=getaddrinfo
+        LINKER:--wrap=freeaddrinfo)
 endif()
 kova_add_runtime_test(http_tls)
 set_tests_properties(kova_rt_http_tls_tests PROPERTIES RUN_SERIAL TRUE)
