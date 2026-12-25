@@ -1,0 +1,130 @@
+//! RFC-0023 Phase 1 (`KOV-1803`) Negative Verification Corpus.
+//! Every function here MUST be disproved by Z3 (`exit 10`, concrete counterexample)
+//! and NEVER false-proved!
+package v2_disproved_managers
+
+import std.contracts.axioms.{
+    GhostMap, GhostSet, MutexGhost, PointsToBytes, UniquePerm,
+    axiom_alloc_bytes_valid, axiom_disjoint_unique, axiom_mutex_lock_valid,
+    axiom_mutex_unlock_valid, axiom_ptr_read_valid, axiom_send_transfer_valid,
+}
+
+pub struct PlayerHandle {
+    pub slot_id: u64,
+    pub gen: u64,
+}
+
+@invariant(self.cap > 0 && self.cap <= 4096 && self.active_count <= self.cap && self.slab_base != 0)
+pub struct PlayerManager {
+    pub cap: u64,
+    pub active_count: u64,
+    pub slab_base: u64,
+    @ghost pub slot_alive: GhostSet[u64],
+    @ghost pub slot_gen: GhostMap[u64, u64],
+    @ghost pub slab_perm: PointsToBytes,
+}
+
+// Bug 1: Despawn forgets to increment generation -> ABA / UAF vulnerability!
+@requires(h.slot_id < mgr.cap && mgr.active_count > 0 && mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) == h.gen && h.gen < 1000000)
+@ensures(!mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) > h.gen)
+pub fn buggy_despawn_no_gen_bump(mut mgr: PlayerManager, h: PlayerHandle) -> void {
+    mgr.active_count = mgr.active_count - 1
+    ghost {
+        mgr.slot_alive = mgr.slot_alive.remove(h.slot_id)
+        // BUG: forgot to bump slot_gen!
+    }
+}
+
+// Bug 2: Despawn forgets to mark slot dead -> double-free vulnerability!
+@requires(h.slot_id < mgr.cap && mgr.active_count > 0 && mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) == h.gen && h.gen < 1000000)
+@ensures(!mgr.slot_alive.contains(h.slot_id))
+pub fn buggy_double_free_slot_stays_alive(mut mgr: PlayerManager, h: PlayerHandle) -> void {
+    mgr.active_count = mgr.active_count - 1
+    let bumped = h.gen + 1
+    ghost {
+        mgr.slot_gen = mgr.slot_gen.insert(h.slot_id, bumped)
+        // BUG: forgot to remove slot from slot_alive!
+    }
+}
+
+// Bug 3: Out-of-bounds slab read (slot_id can equal cap) violates `axiom_ptr_read_valid`!
+@requires(
+    h.slot_id <= mgr.cap &&
+    axiom_alloc_bytes_valid(mgr.slab_perm) &&
+    mgr.slab_perm.init &&
+    mgr.slab_perm.addr == mgr.slab_base &&
+    mgr.slab_perm.len == mgr.cap * 8
+)
+@ensures(res => axiom_ptr_read_valid(mgr.slab_perm, res, 8))
+pub fn buggy_slab_oob_read(mgr: PlayerManager, h: PlayerHandle) -> u64 {
+    return mgr.slab_base + h.slot_id * 8
+}
+
+// Bug 4: Overlapping slab split violates `axiom_disjoint_unique`!
+pub struct SlabRegion {
+    pub base: u64,
+    pub len: u64,
+    @ghost pub perm: PointsToBytes,
+}
+
+@requires(axiom_alloc_bytes_valid(slab.perm) && slab.perm.addr == slab.base && slab.perm.len == slab.len && slab.len >= 16)
+@ensures(res => axiom_disjoint_unique(res.0.perm, res.1.perm))
+pub fn buggy_overlapping_slab_split(slab: SlabRegion) -> (SlabRegion, SlabRegion) {
+    let left = SlabRegion {
+        base: slab.base,
+        len: 12,
+        perm: PointsToBytes { addr: slab.base, len: 12, align: 1, alive: true, init: true },
+    }
+    // BUG: starts at base + 8, overlapping [base+8, base+12)!
+    let right = SlabRegion {
+        base: slab.base + 8,
+        len: 8,
+        perm: PointsToBytes { addr: slab.base + 8, len: 8, align: 1, alive: true, init: true },
+    }
+    return (left, right)
+}
+
+// Bug 5: `@unique` transfer keeps sender alive -> aliasing violation!
+pub struct OwnedBuf {
+    pub ptr: u64,
+    @ghost pub perm: UniquePerm,
+}
+
+@requires(sender.perm.alive && sender.perm.owner_id != dst_owner)
+@ensures(res => axiom_send_transfer_valid(sender.perm, res.0.perm, res.1.perm, dst_owner))
+pub fn buggy_unique_transfer_aliases_sender(sender: OwnedBuf, dst_owner: u64) -> (OwnedBuf, OwnedBuf) {
+    // BUG: sender retains alive = true!
+    let sender_after = OwnedBuf { ptr: sender.ptr, perm: UniquePerm { owner_id: sender.perm.owner_id, alive: true } }
+    let receiver_after = OwnedBuf { ptr: sender.ptr, perm: UniquePerm { owner_id: dst_owner, alive: true } }
+    return (sender_after, receiver_after)
+}
+
+// Bug 6: Mutex unlock breaks invariant (`value` becomes negative) -> caught by Z3!
+@invariant(self.value >= 0 && !self.lock.locked && self.lock.inv_holds)
+pub struct GuardedCounter {
+    pub value: i64,
+    @ghost pub lock: MutexGhost,
+}
+
+@requires(axiom_mutex_lock_valid(ctr.lock, thread_lvl) && delta >= 0 && delta <= 1000)
+pub fn buggy_mutex_breaks_invariant(mut ctr: GuardedCounter, thread_lvl: u32, delta: i64) -> void {
+    ghost {
+        ctr.lock = MutexGhost { lock_level: ctr.lock.lock_level, locked: true, inv_holds: ctr.lock.inv_holds }
+    }
+    // BUG: subtracts delta without checking ctr.value >= delta!
+    ctr.value = ctr.value - delta
+    let restored = ctr.value >= 0
+    ghost {
+        assert(axiom_mutex_unlock_valid(ctr.lock, restored))
+        ctr.lock = MutexGhost { lock_level: ctr.lock.lock_level, locked: false, inv_holds: restored }
+    }
+}
+
+// Bug 7: Lock-order inversion (deadlock risk: `lock_level <= thread_lvl`)!
+@requires(!ctr.lock.locked && ctr.lock.inv_holds && ctr.lock.lock_level <= thread_lvl)
+pub fn buggy_mutex_lock_order_deadlock(ctr: GuardedCounter, thread_lvl: u32) -> i64 {
+    ghost {
+        assert(axiom_mutex_lock_valid(ctr.lock, thread_lvl))
+    }
+    return ctr.value
+}

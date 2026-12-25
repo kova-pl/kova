@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES,
-    HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
+    HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
     HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_mangle_fn_link,
 }
@@ -30,12 +30,12 @@ import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, PodBuilder,
     h2c_canonical_fn_name, h2c_commit_pod, h2c_emit_types_and_traits,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
-    h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32,
+    h2c_is_affine_cbpir_ty, h2c_is_ghost_type_id, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32,
 }
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_lower_block, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_expr_mentions_ghost, h2c_lower_block, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool}
 import stage1.pir.pir_range_bce.{pir_range_bce_pool}
 import stage1.pir.multiversion.{pir_multiversion_pool}
@@ -55,6 +55,12 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
     let mut i: i64 = 0
     while i < ctx.hir.funcs.len() {
         let f = ctx.hir.funcs.index_get(i)
+        if (f.effect_flags & HIR_EFF_GHOST) != 0 ||
+           (f.owner_type_id != HIR_NONE && h2c_is_ghost_type_id(ctx.hir, f.owner_type_id)) {
+            ctx.fn_map.push(CBPIR_NONE)
+            i += 1
+            continue
+        }
         let full_name = h2c_canonical_fn_name(ctx.hir, f)
         let name_sym = ctx.pool.intern_sym(full_name)?
         let hir_link = ctx.hir.pool.sym_text(f.link_sym)
@@ -646,13 +652,17 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
             continue
         }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(body.fn_id))
+        if cb_fn_id == CBPIR_NONE {
+            bi += 1
+            continue
+        }
         let mut pb = PodBuilder.create(cb_fn_id)
         pb.hir_fn_id = body.fn_id
         if ctx.emit_contract_checks && ctx.hir.contracts.len() > 0 {
             let mut hci: i64 = 0
             while hci < ctx.hir.contracts.len() {
                 let hc = ctx.hir.contracts.index_get(hci)
-                if hc.kind == HIR_CONTRACT_ENSURES && hc.owner_id == body.fn_id {
+                if hc.kind == HIR_CONTRACT_ENSURES && hc.owner_id == body.fn_id && !h2c_expr_mentions_ghost(ctx.hir, hc.expr_id, 0) {
                     pb.has_ensures = true
                     break
                 }

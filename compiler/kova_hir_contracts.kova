@@ -221,8 +221,8 @@ fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: i64,
                             "contract calls cannot mutate or consume arguments in @" + kind_name + " (`" + cname + "`)")
                         ok = false
                     }
-                    let is_pure = callee.is_const_fn || (callee.effect_flags & HIR_EFF_PURE) != 0
-                    let is_no_susp = callee.is_const_fn || (callee.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                    let is_pure = callee.is_const_fn || (callee.effect_flags & HIR_EFF_PURE) != 0 || (callee.effect_flags & HIR_EFF_GHOST) != 0
+                    let is_no_susp = callee.is_const_fn || (callee.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (callee.effect_flags & HIR_EFF_GHOST) != 0
                     let has_io = (callee.effect_flags & HIR_EFF_IO) != 0
                     let may_susp = (callee.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
                     if !is_pure || !is_no_susp || has_io || may_susp {
@@ -344,8 +344,11 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
     let stmt_start = hir.stmts.len()
     let pat_start = hir.pats.len()
     let before_errs = hir.error_count()
+    let prev_ghost = st.in_ghost
+    st.in_ghost = true
     let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
     st = next
+    st.in_ghost = prev_ghost
     if pushed_scope { st.pop_scope() }
 
     if hir.error_count() != before_errs {
@@ -386,6 +389,8 @@ pub fn check_fn_contracts(arena: AstArena, stream: SyntaxTokenStream, annotation
                 st = check_one_fn_contract(stream, ann, HIR_CONTRACT_REQUIRES, "requires", hir, ctx, st, fn_def_id, f)
             } else if str_eq(name, "ensures") {
                 st = check_one_fn_contract(stream, ann, HIR_CONTRACT_ENSURES, "ensures", hir, ctx, st, fn_def_id, f)
+            } else if str_eq(name, "trusted_premise") {
+                st = check_one_fn_contract(stream, ann, HIR_CONTRACT_TRUSTED_PREMISE, "trusted_premise", hir, ctx, st, fn_def_id, f)
             }
         }
         i += 1
@@ -500,6 +505,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
             }
             let local_start = hir_u32(hir.locals.len())
             let mut st = FnCheckState.new(HIR_NONE, HIR_NONE, dummy_fn, dummy_meta, local_start)
+            st.in_ghost = true
             let mut tpi: i64 = 0
             while tpi < hir_i64(td.type_param_len) {
                 let tid = hir.extra_u32.index_get(hir_i64(td.type_param_start) + tpi)

@@ -67,7 +67,22 @@ fn sync_to_decl_boundary(p: SyntaxParser, start: i64, preserve_rbrace: bool) -> 
 
 // ── Statements & Blocks ───────────────────────────────────────────────────────
 
-fn parse_let_stmt(p: SyntaxParser, start: i64) -> u32 {
+fn ann_list_has_name(arena: AstArena, ann_list: u32, target: String) -> bool {
+    if ann_list == AST_NONE { return false }
+    let list = arena.node(ann_list)
+    if list.kind != AST_LIST { return false }
+    let mut i: i64 = 0
+    while i < builtin.to[i64](list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + syn_to_u32(i)))
+        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), target) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn parse_let_stmt(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     let pat = syn_parse_pattern(p)
     let mut ty: u32 = AST_NONE
     if p.consume_kind(TOK_COLON) {
@@ -83,7 +98,8 @@ fn parse_let_stmt(p: SyntaxParser, start: i64) -> u32 {
     if p.consume_kw("else") {
         else_block = syn_parse_block(p)
     }
-    return p.arena.alloc_node(AST_STMT_LET, AST_FLAG_NONE, p.span_from(start), pat, ty, init, else_block)
+    let lflags: u16 = if ann_list_has_name(p.arena, ann_list, "ghost") { AST_FLAG_GHOST } else { AST_FLAG_NONE }
+    return p.arena.alloc_node(AST_STMT_LET, lflags, p.span_from(start), pat, ty, init, else_block)
 }
 
 fn parse_while_stmt(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
@@ -152,6 +168,11 @@ pub fn syn_parse_stmt(p: SyntaxParser) -> u32 {
         return p.arena.alloc_node(AST_STMT_EMPTY, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
     }
 
+    if p.peek_kind() == TOK_AT && p.peek_kind_at(1) == TOK_IDENT && str_eq(p.peek_text_at(1), "trusted_premise") {
+        let ann = parse_single_annotation(p)
+        return p.arena.alloc_node(AST_STMT_TRUSTED_PREMISE, AST_FLAG_NONE, p.span_from(start), ann, 0, 0, 0)
+    }
+
     let ann_list = parse_annotations_ex(p, true)
 
     // `comptime for ...` / `comptime if ...`
@@ -166,7 +187,7 @@ pub fn syn_parse_stmt(p: SyntaxParser) -> u32 {
     }
 
     if p.consume_kw("let") {
-        return parse_let_stmt(p, start)
+        return parse_let_stmt(p, start, ann_list)
     }
 
     if p.consume_kw("while") {

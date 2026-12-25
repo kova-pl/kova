@@ -1307,6 +1307,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         return (eid, st1)
     }
 
+    if node.kind == AST_EXPR_GHOST {
+        let prev_ghost = st.in_ghost
+        st.in_ghost = true
+        let (blk_id, _blk_ty, mut st1) = st.invoke_check_block(arena, stream_opt, hir, ctx, node.data0, HIR_TID_VOID)
+        st1.in_ghost = prev_ghost
+        let eid = hir.alloc_expr(HIR_EXPR_GHOST, HIR_EFLAG_NONE, HIR_TID_VOID, node.span, blk_id, 0, 0, 0)
+        return (eid, st1)
+    }
+
     if node.kind == AST_BLOCK {
         let (blk_id, blk_ty, st1) = st.invoke_check_block(arena, stream_opt, hir, ctx, node_id, expected)
         let eid = hir.alloc_expr(HIR_EXPR_BLOCK, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, 0, 0, 0)
@@ -1321,6 +1330,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             return (eid, st)
         }
         if let Some(entry) = st.lookup_local(name) {
+            if !st.in_ghost && hir.is_ghost_local(entry.local_id) {
+                hir.diags.error("E0988", node.span,
+                    "cannot read @ghost local `" + name + "` in non-ghost runtime code")
+            }
             let mut loc = hir.locals.index_get(hir_i64(entry.local_id))
             if expected != HIR_NONE && st.pending_ctors.len() > 0 && hir_receiver_variable(hir, loc.type_id) != HIR_NONE {
                 let target = hir.pool.type_row(expected)
@@ -1754,6 +1767,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         if def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def_id))
             if let Some(fd) = hir_find_field_on_def(hir, def_id, fname) {
+                if !st1.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                    hir.diags.error("E0988", node.span,
+                        "cannot access @ghost field `" + fname + "` in non-ghost runtime code")
+                }
                 let foreign = if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }
                 if foreign && !fd.is_pub {
                     hir.diags.error("E0961", node.span,
@@ -1990,6 +2007,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let mut fexp = HIR_NONE
                 let mut raw_fexp = HIR_NONE
                 let mut target_fidx: i64 = -1
+                let mut is_ghost_field = false
                 if def_id != HIR_NONE {
                     let td = hir.types.index_get(hir_i64(def_id))
                     let mut fk: i64 = 0
@@ -2005,6 +2023,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                             raw_fexp = fd.type_id
                             fexp = hir_subst_type_list(hir, fd.type_id, st_targs)
                             target_fidx = fk
+                            is_ghost_field = (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0
                             break
                         }
                         fk += 1
@@ -2013,8 +2032,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         hir.diags.error("E0204", sf.span, "unknown field `" + fname + "` in struct `" + sname + "`")
                     }
                 }
+                let prev_g = cur_st.in_ghost
+                if is_ghost_field { cur_st.in_ghost = true }
                 let (val_e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, sf.data1, fexp)
                 cur_st = next_st
+                cur_st.in_ghost = prev_g
                 // `@effects_of` and `scoped fn` callbacks cannot be stored in a struct field!
                 hir_check_effects_of_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")
                 hir_check_scoped_fn_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")

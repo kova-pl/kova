@@ -11,12 +11,12 @@ import stage1.kova_hir_model.{
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
     HIR_EXPR_FIELD_OP, HIR_EXPR_FIELD_PROJ, HIR_EXPR_FLOAT, HIR_EXPR_FN_REF,
-    HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL,
+    HIR_EXPR_GLOBAL, HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL,
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL,
     HIR_EXPR_NEW, HIR_EXPR_ORELSE, HIR_EXPR_SELECT, HIR_EXPR_STR,
     HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND, HIR_EXPR_TEMPLATE, HIR_EXPR_TRY,
     HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_VOID,
-    HIR_EXPR_WITH,
+    HIR_EXPR_WITH, HIR_FIELD_FLAG_GHOST,
     HIR_FOP_BORROW, HIR_FOP_BORROW_MUT, HIR_FOP_GET, HIR_FOP_READ,
     HIR_FOP_SET, HIR_FOP_WRITE,
     HIR_PAT_BIND, HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_SLICE, HIR_PAT_STRUCT, HIR_PAT_TUPLE, HIR_PAT_VARIANT, HIR_PAT_WILDCARD,
@@ -682,14 +682,24 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 vals.push(CBPIR_NONE)
             } else {
                 let mut f_hir_ty: TypeId = HIR_NONE
+                let mut skip_ghost_field = false
                 if e.kind == HIR_EXPR_STRUCT_LIT && agg_trow.def_id != HIR_NONE && hir_i64(agg_trow.def_id) < ctx.hir.types.len() {
                     let td = ctx.hir.types.index_get(hir_i64(agg_trow.def_id))
                     if fi < hir_i64(td.field_len) {
-                        let raw_f_ty = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi).type_id
-                        f_hir_ty = if agg_targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_f_ty, agg_targs) } else { raw_f_ty }
+                        let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                            skip_ghost_field = true
+                        } else {
+                            let raw_f_ty = fd.type_id
+                            f_hir_ty = if agg_targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_f_ty, agg_targs) } else { raw_f_ty }
+                        }
                     }
                 } else if e.kind == HIR_EXPR_TUPLE_LIT && agg_trow.kind == HIR_TY_TUPLE && fi < hir_i64(agg_trow.extra_len) {
                     f_hir_ty = ctx.hir.pool.extra_at(agg_trow.extra_start + h2c_u32(fi))
+                }
+                if skip_ghost_field {
+                    fi += 1
+                    continue
                 }
                 let rv = h2c_lower_expr_with_expected(mut ctx, pb, feid, f_hir_ty)?
                 let mut fval = rv.0
@@ -1258,6 +1268,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         pb.may_suspend = true
         pb.has_coro = true
         out_id = pb.emit_val(CBPIR_OP_SELECT_WAIT, CBPIR_IF_FAIR, cb_ty, 0, 0, 0, e.span)
+    } else if e.kind == HIR_EXPR_GHOST {
+        out_id = pb.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, e.span)
     } else if e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         let mut binding: u32 = CBPIR_NONE
         let mut with_unreach: u32 = CBPIR_NONE

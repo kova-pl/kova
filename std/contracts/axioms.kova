@@ -1,0 +1,246 @@
+//! RFC-0023 Minimal 16-Axiom Orthogonal Verification Kernel (`std.contracts.axioms`).
+//!
+//! Five orthogonal families (3 Z3-native logic/container axioms + 13 minimal kernel
+//! axioms) covering unbounded SMT `Array` ghost containers, raw memory permissions,
+//! phase/domain lifetimes, structured concurrency/async invariants, and explicit
+//! `@trusted_premise` boundary contracts. Every `@ghost` type and helper is erased
+//! before PIR/LLVM lowering (zero runtime bytes, zero instructions, zero CGU drift).
+package std.contracts.axioms
+
+// ── Family 1 (Axioms 1-3): SMT Array Theory & Well-Founded Order ──────────────
+
+// Axiom 1 & 2: Unbounded ghost set backed natively by Z3 `(Array K Bool)`,
+// `select`/`store`, `as const`, `(_ map ...)` combinators, and extensionality.
+@ghost
+pub struct GhostSet[K] {
+    pub _tag: u8,
+}
+
+impl[K] GhostSet[K] {
+    @ghost @pure @no_suspend
+    pub fn empty() -> GhostSet[K] { return GhostSet[K] { _tag: 0 } }
+
+    @ghost @pure @no_suspend
+    pub fn full() -> GhostSet[K] { return GhostSet[K] { _tag: 1 } }
+
+    @ghost @pure @no_suspend
+    pub fn contains(self, key: K) -> bool { return self._tag != 0 }
+
+    @ghost @pure @no_suspend
+    pub fn insert(self, key: K) -> GhostSet[K] { return GhostSet[K] { _tag: 1 } }
+
+    @ghost @pure @no_suspend
+    pub fn remove(self, key: K) -> GhostSet[K] { return GhostSet[K] { _tag: 0 } }
+
+    @ghost @pure @no_suspend
+    pub fn union(self, other: GhostSet[K]) -> GhostSet[K] { return self }
+
+    @ghost @pure @no_suspend
+    pub fn intersect(self, other: GhostSet[K]) -> GhostSet[K] { return self }
+
+    @ghost @pure @no_suspend
+    pub fn diff(self, other: GhostSet[K]) -> GhostSet[K] { return self }
+
+    @ghost @pure @no_suspend
+    pub fn is_subset(self, other: GhostSet[K]) -> bool { return true }
+
+    @ghost @pure @no_suspend
+    pub fn is_disjoint(self, other: GhostSet[K]) -> bool { return true }
+}
+
+// Axiom 1 & 2: Unbounded ghost map backed natively by Z3 `(Array K Bool)` domain
+// plus `(Array K V)` value array with default-array initialization & extensionality.
+@ghost
+pub struct GhostMap[K, V] {
+    pub _def: V,
+}
+
+impl[K, V] GhostMap[K, V] {
+    @ghost @pure @no_suspend
+    pub fn empty(default_val: V) -> GhostMap[K, V] { return GhostMap[K, V] { _def: default_val } }
+
+    @ghost @pure @no_suspend
+    pub fn with_default(default_val: V) -> GhostMap[K, V] { return GhostMap[K, V] { _def: default_val } }
+
+    @ghost @pure @no_suspend
+    pub fn contains_key(self, key: K) -> bool { return false }
+
+    @ghost @pure @no_suspend
+    pub fn get(self, key: K) -> V { return self._def }
+
+    @ghost @pure @no_suspend
+    pub fn get_or(self, key: K, fallback: V) -> V { return fallback }
+
+    @ghost @pure @no_suspend
+    pub fn insert(self, key: K, val: V) -> GhostMap[K, V] { return GhostMap[K, V] { _def: self._def } }
+
+    @ghost @pure @no_suspend
+    pub fn remove(self, key: K) -> GhostMap[K, V] { return GhostMap[K, V] { _def: self._def } }
+}
+
+// Axiom 3: Well-founded termination measure step (strict decrease on non-negative rank).
+@ghost @pure @no_suspend
+pub fn axiom_decreases_step(before: i64, after: i64) -> bool {
+    return before >= 0 && after >= 0 && after < before
+}
+
+// ── Family 2 (Axioms 4-8): Raw Memory & Byte Permission Axioms ────────────────
+
+@ghost
+pub struct PointsToBytes {
+    pub addr: u64,
+    pub len: u64,
+    pub align: u64,
+    pub alive: bool,
+    pub init: bool,
+}
+
+// Axiom 4: Allocation / deallocation validity (non-null, non-empty, power-of-two aligned, no wrap).
+@ghost @pure @no_suspend
+pub fn axiom_alloc_bytes_valid(p: PointsToBytes) -> bool {
+    return p.alive && p.addr != 0 && p.len > 0 && p.align > 0 &&
+        (p.align & (p.align - 1)) == 0 && (p.addr & (p.align - 1)) == 0 &&
+        p.addr <= 18446744073709551615 - p.len
+}
+
+@ghost @pure @no_suspend
+pub fn axiom_free_bytes(p: PointsToBytes) -> PointsToBytes {
+    return PointsToBytes { addr: p.addr, len: p.len, align: p.align, alive: false, init: false }
+}
+
+// Axiom 5: Disjoint byte-range split / join.
+@ghost @pure @no_suspend
+pub fn axiom_split_bytes_valid(whole: PointsToBytes, left: PointsToBytes, right: PointsToBytes, mid: u64) -> bool {
+    return whole.alive && mid > 0 && mid < whole.len &&
+        left.alive && right.alive &&
+        left.addr == whole.addr && left.len == mid &&
+        right.addr == whole.addr + mid && right.len == whole.len - mid
+}
+
+// Axiom 6: Typed pointer read/write permission checks.
+@ghost @pure @no_suspend
+pub fn axiom_ptr_read_valid(p: PointsToBytes, addr: u64, size: u64) -> bool {
+    return p.alive && p.init && size > 0 && addr >= p.addr &&
+        addr <= 18446744073709551615 - size && addr + size <= p.addr + p.len
+}
+
+@ghost @pure @no_suspend
+pub fn axiom_ptr_write_valid(p: PointsToBytes, addr: u64, size: u64) -> bool {
+    return p.alive && size > 0 && addr >= p.addr &&
+        addr <= 18446744073709551615 - size && addr + size <= p.addr + p.len
+}
+
+// Axiom 7: Witnessed byte-to-T / T-to-byte reinterpretation alignment & size check.
+@ghost @pure @no_suspend
+pub fn axiom_bytes_to_t_valid(p: PointsToBytes, t_size: u64, t_align: u64, bit_witness_ok: bool) -> bool {
+    return bit_witness_ok && p.alive && p.init && p.len >= t_size && t_align > 0 &&
+        (t_align & (t_align - 1)) == 0 && (p.addr & (t_align - 1)) == 0
+}
+
+// Axiom 8: Two simultaneously live unique permissions occupy disjoint physical ranges.
+@ghost @pure @no_suspend
+pub fn axiom_disjoint_unique(a: PointsToBytes, b: PointsToBytes) -> bool {
+    if !a.alive || !b.alive { return true }
+    return (a.addr <= 18446744073709551615 - a.len && a.addr + a.len <= b.addr) ||
+        (b.addr <= 18446744073709551615 - b.len && b.addr + b.len <= a.addr)
+}
+
+// ── Family 3 (Axioms 9-11): Phase Transition & Domain Lifetime Axioms ─────────
+
+@ghost
+pub struct FrozenPerm {
+    pub addr: u64,
+    pub len: u64,
+    pub frozen: bool,
+}
+
+@ghost
+pub struct ArenaToken {
+    pub epoch: u64,
+    pub alive: bool,
+}
+
+@ghost
+pub struct InArena {
+    pub epoch: u64,
+    pub offset: u64,
+}
+
+// Axiom 9: Irreversible freeze transition (`PointsToBytes -> FrozenPerm`).
+@ghost @pure @no_suspend
+pub fn axiom_freeze(p: PointsToBytes) -> FrozenPerm {
+    return FrozenPerm { addr: p.addr, len: p.len, frozen: p.alive && p.init }
+}
+
+// Axiom 10: Scoped arena binding & collective invalidation on destroy.
+@ghost @pure @no_suspend
+pub fn axiom_arena_valid(tok: ArenaToken, slot: InArena) -> bool {
+    return tok.alive && tok.epoch == slot.epoch
+}
+
+@ghost @pure @no_suspend
+pub fn axiom_arena_destroy(tok: ArenaToken) -> ArenaToken {
+    return ArenaToken { epoch: tok.epoch, alive: false }
+}
+
+// Axiom 11: Reference-count clone/drop & `rc == 1` unique upgrade (COW).
+@ghost @pure @no_suspend
+pub fn axiom_rc_is_unique(rc: u64) -> bool {
+    return rc == 1
+}
+
+// ── Family 4 (Axioms 12-15): Async & Multithreaded Synchronization Axioms ─────
+
+@ghost
+pub struct UniquePerm {
+    pub owner_id: u64,
+    pub alive: bool,
+}
+
+@ghost
+pub struct MutexGhost {
+    pub lock_level: u32,
+    pub locked: bool,
+    pub inv_holds: bool,
+}
+
+// Axiom 12: `@unique` ownership transfer across tasks/threads (sender loses access).
+@ghost @pure @no_suspend
+pub fn axiom_send_transfer_valid(sender_before: UniquePerm, sender_after: UniquePerm,
+                                 receiver_after: UniquePerm, dst_owner: u64) -> bool {
+    return sender_before.alive && !sender_after.alive &&
+        receiver_after.alive && receiver_after.owner_id == dst_owner &&
+        sender_before.owner_id != dst_owner
+}
+
+// Axiom 13: Mutex lock/unlock invariant preservation + strict lock-level partial order.
+@ghost @pure @no_suspend
+pub fn axiom_mutex_lock_valid(m: MutexGhost, thread_max_level: u32) -> bool {
+    return !m.locked && m.inv_holds && m.lock_level > thread_max_level
+}
+
+@ghost @pure @no_suspend
+pub fn axiom_mutex_unlock_valid(m: MutexGhost, restored_inv: bool) -> bool {
+    return m.locked && restored_inv
+}
+
+// Axiom 14: Sequentially consistent atomic single-step invariant preservation.
+@ghost @pure @no_suspend
+pub fn axiom_atomic_step_valid(inv_before: bool, inv_after: bool) -> bool {
+    return inv_before && inv_after
+}
+
+// Axiom 15: Async suspend barrier (shared invariants restored, zero unreturned linear perms).
+@ghost @pure @no_suspend
+pub fn axiom_suspend_barrier_valid(inv_restored: bool, held_linear_perms: u64) -> bool {
+    return inv_restored && held_linear_perms == 0
+}
+
+// ── Family 5 (Axiom 16): Explicit External Boundary Escape Hatch ──────────────
+
+// Axiom 16: Mode B `@trusted_premise` boundary witness; audited in `kova verify --json`
+// (`trusted_premises`) and barred from Mode A PCO proved-facts export (`--emit-facts`).
+@ghost @pure @no_suspend
+pub fn axiom_trusted_boundary_audited(premise_holds: bool) -> bool {
+    return premise_holds
+}

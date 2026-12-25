@@ -9,11 +9,11 @@
 package stage1.verify.verify_driver
 
 import runtime_abi.{host_path_join}
-import stage1.kova_hir_model.{HirContract, TypedHir}
+import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
-    FnVerifyBundle, VerifyVcGoal,
+    FnVerifyBundle, TrustedPremiseRecord, VerifyVcGoal,
     hir_build_fn_vcs, hir_fn_has_contracts,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
@@ -34,10 +34,43 @@ pub const VERIFY_EXIT_FAILED: i64 = 10
 pub struct VerifyOptions {
     pub json_output: bool,
     pub emit_smt2_dir: String,
+    pub emit_facts_path: String,
     pub solver_path: String,
     pub timeout_ms: i64,
     pub fn_filter: String,
     pub unroll_bound: i64,
+}
+
+pub struct TrustedPremiseReport {
+    pub fn_name: String,
+    pub expr: String,
+    pub reason: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+}
+
+pub struct PcoFactItem {
+    pub fact_kind: String,
+    pub vc_goal: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub expr_fingerprint: String,
+}
+
+pub struct PcoFnFactsReport {
+    pub fn_name: String,
+    pub file: String,
+    pub fn_hir_fingerprint: String,
+    pub proof_mode: String,
+    pub facts: DomainVec[PcoFactItem],
+}
+
+impl PcoFnFactsReport {
+    pub fn destroy(self) -> void {
+        self.facts.destroy()
+    }
 }
 
 pub struct VerifyGoalReport {
@@ -53,6 +86,7 @@ pub struct VerifyGoalReport {
     pub elapsed_ms: i64,
     pub error_msg: String,
     pub smt2_path: String,
+    pub has_trusted_premises: bool,
     pub counterexample: DomainVec[CounterexampleBinding],
 }
 
@@ -74,6 +108,8 @@ pub struct VerifyReport {
     pub goals_emitted: i64,
     pub error_message: String,
     pub results: DomainVec[VerifyGoalReport],
+    pub trusted_premises: DomainVec[TrustedPremiseReport],
+    pub pco_functions: DomainVec[PcoFnFactsReport],
 }
 
 impl VerifyReport {
@@ -90,6 +126,8 @@ impl VerifyReport {
             goals_emitted: 0,
             error_message: "",
             results: DomainVec[VerifyGoalReport].with_capacity(16),
+            trusted_premises: DomainVec[TrustedPremiseReport].with_capacity(8),
+            pco_functions: DomainVec[PcoFnFactsReport].with_capacity(8),
         }
     }
 
@@ -100,6 +138,13 @@ impl VerifyReport {
             i += 1
         }
         self.results.destroy()
+        self.trusted_premises.destroy()
+        i = 0
+        while i < self.pco_functions.len() {
+            self.pco_functions.index_get(i).destroy()
+            i += 1
+        }
+        self.pco_functions.destroy()
     }
 }
 
@@ -175,13 +220,29 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if opts.fn_filter != "" {
             if fname != opts.fn_filter { continue }
         } else {
+            if (f.effect_flags & HIR_EFF_GHOST) != 0 { continue }
             if !hir_fn_has_contracts(contracts, fid, hir) { continue }
         }
 
         report.functions_checked += 1
         let fpath = verify_file_for_id(file_paths, f.span.file_id)
         let bundle = hir_build_fn_vcs(hir, contracts, fid, fpath, unroll)
-        defer bundle.destroy()
+
+        let fn_has_tp = bundle.trusted_premises.len() > 0
+        let mut tpi: i64 = 0
+        while tpi < bundle.trusted_premises.len() {
+            let tp = bundle.trusted_premises.index_get(tpi)
+            tpi += 1
+            let tp_file = verify_file_for_id(file_paths, tp.span.file_id)
+            report.trusted_premises.push(TrustedPremiseReport {
+                fn_name: tp.fn_name,
+                expr: tp.expr,
+                reason: tp.reason,
+                file: tp_file,
+                line: builtin.to[i64](tp.span.line),
+                col: builtin.to[i64](tp.span.col),
+            })
+        }
 
         if bundle.unsupported_reason != "" {
             report.goals_total += 1
@@ -199,11 +260,15 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 elapsed_ms: 0,
                 error_msg: bundle.unsupported_reason,
                 smt2_path: "",
+                has_trusted_premises: fn_has_tp,
                 counterexample: DomainVec[CounterexampleBinding].new(),
             })
+            bundle.destroy()
             continue
         }
 
+        let mut fn_all_proved = report.solver_available && bundle.goals.len() > 0
+        let fn_pco_facts = DomainVec[PcoFactItem].with_capacity(4)
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
             let g = bundle.goals.index_get(gi)
@@ -216,6 +281,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 let base_name = fstem + "__" + smt_sanitize_ident(fname) + "__" + smt_sanitize_ident(g.goal_name) + "_" + fmt_i64(gi) + ".smt2"
                 smt_out_path = host_path_join(opts.emit_smt2_dir, base_name)
                 write_file(smt_out_path, g.smt2) catch err {
+                    fn_pco_facts.destroy()
+                    bundle.destroy()
                     report.exit_code = VERIFY_EXIT_USAGE
                     report.error_message = "failed to write SMT-LIB2 file `" + smt_out_path + "`: " + err
                     return report
@@ -223,6 +290,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
 
             if !report.solver_available {
+                fn_all_proved = false
                 report.goals_emitted += 1
                 report.results.push(VerifyGoalReport {
                     fn_name: fname,
@@ -237,6 +305,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     elapsed_ms: 0,
                     error_msg: "",
                     smt2_path: smt_out_path,
+                    has_trusted_premises: fn_has_tp,
                     counterexample: DomainVec[CounterexampleBinding].new(),
                 })
                 continue
@@ -251,9 +320,21 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
 
             if st_code == VERIFY_STATUS_PROVED {
                 report.goals_proved += 1
+                if g.pco_fact_kind != "" {
+                    fn_pco_facts.push(PcoFactItem {
+                        fact_kind: g.pco_fact_kind,
+                        vc_goal: g.goal_name,
+                        file: gpath,
+                        line: builtin.to[i64](g.span.line),
+                        col: builtin.to[i64](g.span.col),
+                        expr_fingerprint: g.expr_fingerprint,
+                    })
+                }
             } else if st_code == VERIFY_STATUS_FAILED {
+                fn_all_proved = false
                 report.goals_failed += 1
             } else {
+                fn_all_proved = false
                 report.goals_unknown += 1
             }
 
@@ -270,9 +351,24 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 elapsed_ms: el_ms,
                 error_msg: emsg,
                 smt2_path: smt_out_path,
+                has_trusted_premises: fn_has_tp,
                 counterexample: ce_copy,
             })
         }
+        // Strict Mode A soundness gate: ONLY export PCO proved facts when ALL goals
+        // of the function are Z3-proved AND zero `@trusted_premise` / `builtin.assume` exist.
+        if fn_all_proved && !fn_has_tp && !bundle.uses_builtin_assume && fn_pco_facts.len() > 0 {
+            report.pco_functions.push(PcoFnFactsReport {
+                fn_name: fname,
+                file: fpath,
+                fn_hir_fingerprint: bundle.fn_hir_fingerprint,
+                proof_mode: bundle.proof_mode,
+                facts: fn_pco_facts,
+            })
+        } else {
+            fn_pco_facts.destroy()
+        }
+        bundle.destroy()
     }
 
     if report.goals_failed > 0 || report.goals_unknown > 0 {
@@ -323,6 +419,18 @@ pub fn verify_format_human(report: VerifyReport) -> String {
             out = out + "    note: " + r.error_msg + "\n"
         }
     }
+    if report.trusted_premises.len() > 0 {
+        out = out + "  [AUDIT] " + fmt_i64(report.trusted_premises.len()) + " @trusted_premise assumption(s):\n"
+        let mut ti: i64 = 0
+        while ti < report.trusted_premises.len() {
+            let tp = report.trusted_premises.index_get(ti)
+            ti += 1
+            out = out + "    - " + tp.fn_name + " (" + tp.file + ":" + fmt_i64(tp.line) + ":" + fmt_i64(tp.col) +
+                "): " + tp.expr
+            if tp.reason != "" { out = out + " [" + tp.reason + "]" }
+            out = out + "\n"
+        }
+    }
     if !report.solver_available && report.goals_emitted > 0 {
         out = out + "kova verify: emitted " + fmt_i64(report.goals_emitted) + " SMT-LIB2 goal(s) (" +
             fmt_i64(report.functions_checked) + " function(s); z3 not installed)\n"
@@ -358,7 +466,24 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     jb.field_i64("goals_failed", report.goals_failed)
     jb.field_i64("goals_unknown", report.goals_unknown)
     jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("trusted_premise_count", report.trusted_premises.len())
     jb.end_object()
+
+    jb.begin_field_array("trusted_premises")
+    let mut ti: i64 = 0
+    while ti < report.trusted_premises.len() {
+        let tp = report.trusted_premises.index_get(ti)
+        ti += 1
+        jb.begin_object()
+        jb.field_str("function", tp.fn_name)
+        jb.field_str("expr", tp.expr)
+        jb.field_str("reason", tp.reason)
+        jb.field_str("file", tp.file)
+        jb.field_i64("line", tp.line)
+        jb.field_i64("col", tp.col)
+        jb.end_object()
+    }
+    jb.end_array()
 
     jb.begin_field_array("results")
     let mut i: i64 = 0
@@ -370,6 +495,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.field_str("goal", r.goal_name)
         jb.field_str("kind", r.kind)
         jb.field_str("proof_mode", r.proof_mode)
+        jb.field_bool("has_trusted_premises", r.has_trusted_premises)
         jb.field_str("detail", r.detail)
         jb.field_str("file", r.file)
         jb.field_i64("line", r.line)
@@ -387,6 +513,46 @@ pub fn verify_format_json(report: VerifyReport) -> String {
             jb.field_str("name", b.name)
             jb.field_str("type", b.kova_type)
             jb.field_str("value", b.value)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn verify_format_facts_json(report: VerifyReport) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.facts.v1")
+    jb.field_str("verifier_version", "kova-verify-v2")
+    jb.field_bool("mode_a_only", true)
+    jb.begin_field_array("functions")
+    let mut fi: i64 = 0
+    while fi < report.pco_functions.len() {
+        let pf = report.pco_functions.index_get(fi)
+        fi += 1
+        jb.begin_object()
+        jb.field_str("function", pf.fn_name)
+        jb.field_str("file", pf.file)
+        jb.field_str("fn_hir_fingerprint", pf.fn_hir_fingerprint)
+        jb.field_str("proof_mode", pf.proof_mode)
+        jb.field_i64("trusted_premise_count", 0)
+        jb.begin_field_array("facts")
+        let mut ki: i64 = 0
+        while ki < pf.facts.len() {
+            let f = pf.facts.index_get(ki)
+            ki += 1
+            jb.begin_object()
+            jb.field_str("fact", f.fact_kind)
+            jb.field_str("vc_goal", f.vc_goal)
+            jb.field_str("file", f.file)
+            jb.field_i64("line", f.line)
+            jb.field_i64("col", f.col)
+            jb.field_str("expr_fingerprint", f.expr_fingerprint)
             jb.end_object()
         }
         jb.end_array()
