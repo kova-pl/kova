@@ -3,12 +3,23 @@
 @experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.logging.logger
 
+import rt.obs.task_context.{current_task_envelope}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    OBS_FLAG_ATTRS_TRUNCATED, OBS_MAX_RECORD_ATTRS, ObsEventRecord, ObsSeverity, TaskId,
+}
+import std.obs.control_plane.{TriggerAction}
+import std.obs.exporter.{
+    FlushReason, ObsEmitOutcome, ObsExportErr, ObsPipeline, SyncFlushRegistry,
+    current_sync_flush_registry,
+}
 import std.obs.logging.fields.{LogFields, scoped_log_fields}
 import std.obs.logging.output.{LogDelivery, LogErr, LogLayout, LogRecord, LogSink, LogSinkErr, QueuedStreamSink, ReservedStreamSlot}
 import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
-import std.obs.logging.types.{LogLevel, LogValue}
+import std.obs.logging.types.{LogLevel, LogValue, level_rank}
+import std.obs.sinks.log_sink.{LogSink as ObsLogSink}
 import std.obs.trace.{trace_id, span_id}
-import std.task.{request_id}
+import std.task.{monotonic_now_ns, request_id}
 
 pub struct LogContext {
     pub trace_id: String,
@@ -29,6 +40,8 @@ impl LogContext {
     }
 }
 
+@effects_of(body)
+@scoped(body)
 pub fn with_log_context[R](binding: LogContext, body: fn() -> R) -> R {
     return trace_id().with[R](binding.trace_id, || {
         return span_id().with[R](binding.span_id, body)
@@ -67,6 +80,7 @@ pub struct Logger {
     sink: dyn LogSink,
     owned_stream: Option[QueuedStreamSink],
     source: dyn LogContextSource,
+    obs_pipeline: Option[SharedHandle[ObsPipeline]],
 }
 
 impl Logger {
@@ -110,9 +124,40 @@ impl Logger {
         if let Some(queue) = self.queue() {
             let slot = queue.try_reserve() catch error { return Err(LogErr.Sink(error)) }
             defer slot.release()
-            return self.encode(level, target, callsite, message, mut fields, Some(slot))
+            if self.obs_pipeline.is_none() {
+                return self.encode(level, target, callsite, message, mut fields, Some(slot))
+            }
+            let ev = self.prepare_obs_event(level, target, callsite, message, mut fields)
+            let res = self.encode(level, target, callsite, message, mut fields, Some(slot))
+            if res.is_ok() { self.emit_prepared_obs_event(ev) }
+            return res
         }
-        return self.encode(level, target, callsite, message, mut fields, None)
+        if self.obs_pipeline.is_none() {
+            return self.encode(level, target, callsite, message, mut fields, None)
+        }
+        let ev = self.prepare_obs_event(level, target, callsite, message, mut fields)
+        let res = self.encode(level, target, callsite, message, mut fields, None)
+        if res.is_ok() { self.emit_prepared_obs_event(ev) }
+        return res
+    }
+
+    fn prepare_obs_event(self, level: LogLevel, target: String, callsite: Callsite,
+        message: String, mut fields: LogFields) -> ObsEventRecord {
+        let overlay = self.context_overlay(mut fields)
+        defer overlay.drop()
+        let now_raw = monotonic_now_ns()
+        let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+        return build_log_obs_event_with_overlay(level, target, callsite, message, fields, overlay, now_ns)
+    }
+
+    fn emit_prepared_obs_event(self, ev: ObsEventRecord) -> void {
+        if let Some(ref_pipe) = self.obs_pipeline {
+            let handle = ref_pipe.clone_handle()
+            let _ = handle.with_lock(|mut pipe| -> ObsEmitOutcome {
+                return pipe.emit(ev)
+            })
+            handle.drop()
+        }
     }
 
     fn encode(self, level: LogLevel, target: String, callsite: Callsite,
@@ -149,6 +194,7 @@ impl Logger {
             sink: sink,
             owned_stream: owned_stream,
             source: ScopedContextSource {},
+            obs_pipeline: None,
         }
     }
 
@@ -160,7 +206,8 @@ impl Logger {
     pub fn with_context_source(move self, source: dyn LogContextSource) -> Logger {
         let Logger {
             filter: move filter, registry: move registry,
-            layout: layout, sink: sink, owned_stream: owned_stream, ..
+            layout: layout, sink: sink, owned_stream: owned_stream,
+            obs_pipeline: move obs_pipeline, ..
         } = move self
         return Logger {
             filter: move filter,
@@ -169,6 +216,27 @@ impl Logger {
             sink: sink,
             owned_stream: owned_stream,
             source: source,
+            obs_pipeline: move obs_pipeline,
+        }
+    }
+
+    /// Attach a unified RFC-0031 `ObsPipeline` so emitted logs also ride the unified `ObsExporter` pipeline.
+    pub fn with_obs_pipeline(move self, pipeline: SharedHandle[ObsPipeline]) -> Logger {
+        let cloned = pipeline.clone_handle()
+        let Logger {
+            filter: move filter, registry: move registry,
+            layout: layout, sink: sink, owned_stream: owned_stream,
+            source: source, obs_pipeline: move previous,
+        } = move self
+        if let Some(move old) = previous { old.drop() }
+        return Logger {
+            filter: move filter,
+            registry: move registry,
+            layout: layout,
+            sink: sink,
+            owned_stream: owned_stream,
+            source: source,
+            obs_pipeline: Some(move cloned),
         }
     }
 
@@ -195,6 +263,42 @@ impl Logger {
         return result
     }
 
+    /// Emit an already-enabled log record directly into the attached unified RFC-0031
+    /// `ObsPipeline` (preserving `CallsiteRegistry` target resolution and `context_overlay`)
+    /// without invoking legacy byte-layout formatting on the hot path.
+    pub fn emit_obs_enabled(mut self, level: LogLevel, callsite: Callsite,
+        message: String, mut fields: LogFields) -> Result[ObsEmitOutcome, LoggerErr] {
+        let Some(target) = self.registry.lookup(callsite) else { return Err(LoggerErr.UnknownCallsite) }
+        let ev = self.prepare_obs_event(level, target, callsite, message, mut fields)
+        if let Some(ref_pipe) = self.obs_pipeline {
+            let handle = ref_pipe.clone_handle()
+            let outcome = handle.with_lock(|mut pipe| -> ObsEmitOutcome {
+                return pipe.emit(ev)
+            }) catch {
+                ObsEmitOutcome {
+                    admitted: false,
+                    seq: 0,
+                    action: TriggerAction.Record,
+                    ring_depth: 0,
+                    dropped_events: 0,
+                    freeze_triggered: false,
+                    trap_requested: false,
+                }
+            }
+            handle.drop()
+            return Ok(outcome)
+        }
+        return Ok(ObsEmitOutcome {
+            admitted: false,
+            seq: 0,
+            action: TriggerAction.Record,
+            ring_depth: 0,
+            dropped_events: 0,
+            freeze_triggered: false,
+            trap_requested: false,
+        })
+    }
+
     /// Run from the stream consumer. It may wait for the underlying writer.
     pub fn drain_one(mut self) -> Result[bool, LogSinkErr] {
         if let Some(queue) = self.queue() { return queue.drain_one() }
@@ -204,9 +308,303 @@ impl Logger {
 
 impl Drop for Logger {
     fn drop(move self) -> void {
-        if let Some(queue) = self.owned_stream { queue.destroy() }
-        let Logger { filter: move filter, registry: move registry, .. } = move self
+        let Logger {
+            filter: move filter, registry: move registry,
+            owned_stream: owned_stream, obs_pipeline: move obs_pipeline, ..
+        } = move self
+        if let Some(queue) = owned_stream { queue.destroy() }
+        if let Some(move pipe) = obs_pipeline {
+            let now_raw = monotonic_now_ns()
+            let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+            let _ = pipe.with_lock(|mut p| -> Result[void, ObsExportErr] {
+                return p.flush_for_reason(FlushReason.GracefulExit, now_ns)
+            })
+            pipe.drop()
+        }
         filter.drop()
         registry.drop()
+    }
+}
+
+/// Convert a `std.obs.logging` `LogLevel` to the unified RFC-0031 `ObsSeverity`.
+@pure
+@no_alloc
+@no_suspend
+pub fn level_to_obs_severity(level: LogLevel) -> ObsSeverity {
+    return match level {
+        LogLevel.Debug => ObsSeverity.Debug,
+        LogLevel.Info => ObsSeverity.Info,
+        LogLevel.Warn => ObsSeverity.Warn,
+        LogLevel.Error => ObsSeverity.Error,
+    }
+}
+
+fn append_log_fields_to_event(mut rec: ObsEventRecord, fields: LogFields) -> ObsEventRecord {
+    let count = fields.len()
+    let mut i: i64 = 0
+    while i < count {
+        if let Some(entry) = fields.entry_at(i) {
+            if builtin.to[i64](rec.attr_count) >= OBS_MAX_RECORD_ATTRS {
+                rec = rec.with_flag(OBS_FLAG_ATTRS_TRUNCATED)
+                break
+            }
+            rec = match entry.value {
+                LogValue.Text(text) => rec.with_attr_str(entry.key, text),
+                LogValue.Int(n) => rec.with_attr_i64(entry.key, n),
+                LogValue.Bool(flag) => rec.with_attr_bool(entry.key, flag),
+            }
+        }
+        i += 1
+    }
+    return rec
+}
+
+/// Convert a structured log call into a zero-allocation `ObsEventRecord` (`SPAN`/`Log`)
+/// correlated with the active `TaskEnvelope64` (trace_id, span_id, task_id, domain_id).
+pub fn build_log_obs_event(
+    level: LogLevel,
+    target: String,
+    callsite: Callsite,
+    message: String,
+    fields: LogFields,
+    mono_ns: u64,
+) -> ObsEventRecord {
+    let env = current_task_envelope()
+    let rec = ObsEventRecord.log_record(
+        callsite.id,
+        level_to_obs_severity(level),
+        TaskId.from_envelope(env),
+        env.trace_id_hi,
+        env.trace_id_lo,
+        env.span_id,
+        target,
+        message,
+        mono_ns,
+    ).with_envelope(env)
+    return append_log_fields_to_event(rec, fields)
+}
+
+fn build_log_obs_event_with_overlay(
+    level: LogLevel,
+    target: String,
+    callsite: Callsite,
+    message: String,
+    explicit: LogFields,
+    overlay: LogFields,
+    mono_ns: u64,
+) -> ObsEventRecord {
+    let rec = build_log_obs_event(level, target, callsite, message, explicit, mono_ns)
+    return append_log_fields_to_event(rec, overlay)
+}
+
+/// RFC-0031 Q3 unified logging facade: thin zero-alloc front-end onto `ObsPipeline`
+/// (`LogSink` / `OtelSink` / `SliceSink` / `SimLedgerSink` / user custom `ObsExporter`)
+/// backed by automatic exit & panic synchronous flush registration.
+@unique
+pub struct ObsLogFacade {
+    minimum: LogLevel,
+    pipeline: SharedHandle[ObsPipeline],
+    registry: Option[SharedHandle[SyncFlushRegistry]],
+    flush_token: u64,
+    flush_on_drop: bool,
+}
+
+impl ObsLogFacade {
+    /// Wrap an existing shared `ObsPipeline` and register it with the active scoped
+    /// `SyncFlushRegistry` (if bound via `with_sync_flush_registry`), capturing that exact
+    /// registry handle so `Drop` always unregisters from the same registry it registered in.
+    pub fn new(minimum: LogLevel, pipeline: SharedHandle[ObsPipeline]) -> ObsLogFacade {
+        let cloned = pipeline.clone_handle()
+        if let Some(move reg) = current_sync_flush_registry() {
+            let token = match reg.with_lock(|mut r| -> u64 { return r.register_pipeline(cloned) }) {
+                Ok(t) => t,
+                Err(_) => 0,
+            }
+            return ObsLogFacade {
+                minimum: minimum,
+                pipeline: move cloned,
+                registry: Some(move reg),
+                flush_token: token,
+                flush_on_drop: true,
+            }
+        }
+        return ObsLogFacade {
+            minimum: minimum,
+            pipeline: move cloned,
+            registry: None,
+            flush_token: 0,
+            flush_on_drop: true,
+        }
+    }
+
+    /// Wrap an existing shared `ObsPipeline` and register it with an explicit `SyncFlushRegistry`.
+    pub fn new_in(
+        minimum: LogLevel,
+        pipeline: SharedHandle[ObsPipeline],
+        registry: SharedHandle[SyncFlushRegistry],
+    ) -> ObsLogFacade {
+        let cloned_pipe = pipeline.clone_handle()
+        let cloned_reg = registry.clone_handle()
+        let token = match cloned_reg.with_lock(|mut r| -> u64 { return r.register_pipeline(cloned_pipe) }) {
+            Ok(t) => t,
+            Err(_) => 0,
+        }
+        return ObsLogFacade {
+            minimum: minimum,
+            pipeline: move cloned_pipe,
+            registry: Some(move cloned_reg),
+            flush_token: token,
+            flush_on_drop: true,
+        }
+    }
+
+    /// Create a standalone unified logging facade backed by the built-in `LogSink` (JSON)
+    /// riding the exact same `ObsExporter` pipeline as OTel, Slices, and user custom sinks.
+    pub fn with_default_log_sink(minimum: LogLevel, ring_capacity: i64) -> (ObsLogFacade, ObsLogSink) {
+        let sink = ObsLogSink.new_json()
+        let inspector = sink.clone_handle()
+        let pipe = ObsPipeline.new(ring_capacity).add(sink.into_exporter())
+        let shared = SharedHandle[ObsPipeline].new(move pipe)
+        let facade = ObsLogFacade.new(minimum, shared)
+        shared.drop()
+        return (move facade, move inspector)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn set_flush_on_drop(mut self, enabled: bool) -> void {
+        self.flush_on_drop = enabled
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn enabled(self, level: LogLevel) -> bool {
+        return level_rank(level) >= level_rank(self.minimum)
+    }
+
+    pub fn sync_flush_token(self) -> u64 {
+        return self.flush_token
+    }
+
+    pub fn pipeline_handle(self) -> SharedHandle[ObsPipeline] {
+        return self.pipeline.clone_handle()
+    }
+
+    /// Emit a structured log record into the unified `ObsPipeline` with zero hot-path formatting.
+    pub fn log(
+        self,
+        level: LogLevel,
+        target: String,
+        callsite: Callsite,
+        message: String,
+        fields: LogFields,
+    ) -> ObsEmitOutcome {
+        if !self.enabled(level) {
+            return ObsEmitOutcome {
+                admitted: false,
+                seq: 0,
+                action: TriggerAction.Record,
+                ring_depth: 0,
+                dropped_events: 0,
+                freeze_triggered: false,
+                trap_requested: false,
+            }
+        }
+        let now_raw = monotonic_now_ns()
+        let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+        let rec = build_log_obs_event(level, target, callsite, message, fields, now_ns)
+        return self.pipeline.with_lock(|mut p| -> ObsEmitOutcome {
+            return p.emit(rec)
+        }) catch {
+            ObsEmitOutcome {
+                admitted: false,
+                seq: 0,
+                action: TriggerAction.Record,
+                ring_depth: 0,
+                dropped_events: 0,
+                freeze_triggered: false,
+                trap_requested: false,
+            }
+        }
+    }
+
+    pub fn debug(self, target: String, message: String) -> ObsEmitOutcome {
+        let empty = LogFields.empty()
+        defer empty.drop()
+        return self.log(LogLevel.Debug, target, Callsite.new(0), message, empty)
+    }
+
+    pub fn info(self, target: String, message: String) -> ObsEmitOutcome {
+        let empty = LogFields.empty()
+        defer empty.drop()
+        return self.log(LogLevel.Info, target, Callsite.new(0), message, empty)
+    }
+
+    pub fn warn(self, target: String, message: String) -> ObsEmitOutcome {
+        let empty = LogFields.empty()
+        defer empty.drop()
+        return self.log(LogLevel.Warn, target, Callsite.new(0), message, empty)
+    }
+
+    pub fn error(self, target: String, message: String) -> ObsEmitOutcome {
+        let empty = LogFields.empty()
+        defer empty.drop()
+        return self.log(LogLevel.Error, target, Callsite.new(0), message, empty)
+    }
+
+    pub fn flush(self) -> Result[void, ObsExportErr] {
+        return self.flush_with_reason(FlushReason.Explicit)
+    }
+
+    pub fn flush_on_exit(self) -> Result[void, ObsExportErr] {
+        return self.flush_with_reason(FlushReason.GracefulExit)
+    }
+
+    pub fn flush_on_panic(self) -> Result[void, ObsExportErr] {
+        return self.flush_with_reason(FlushReason.FatalPanic)
+    }
+
+    fn flush_with_reason(self, reason: FlushReason) -> Result[void, ObsExportErr] {
+        let now_raw = monotonic_now_ns()
+        let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+        let res = match reason {
+            FlushReason.FatalPanic => self.pipeline.try_with_lock(|mut p| -> Result[void, ObsExportErr] {
+                return p.flush_for_reason(reason, now_ns)
+            }),
+            _ => self.pipeline.with_lock(|mut p| -> Result[void, ObsExportErr] {
+                return p.flush_for_reason(reason, now_ns)
+            }),
+        }
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+}
+
+impl Drop for ObsLogFacade {
+    fn drop(move self) -> void {
+        let ObsLogFacade {
+            pipeline: move pipe,
+            registry: move reg_opt,
+            flush_token: token,
+            flush_on_drop: do_flush,
+            ..
+        } = move self
+        if do_flush {
+            let now_raw = monotonic_now_ns()
+            let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+            let _ = pipe.with_lock(|mut p| -> Result[void, ObsExportErr] {
+                return p.flush_for_reason(FlushReason.GracefulExit, now_ns)
+            })
+        }
+        if let Some(move reg) = reg_opt {
+            if token != 0 {
+                let _ = reg.with_lock(|mut r| -> bool { return r.unregister_pipeline(token) })
+            }
+            reg.drop()
+        }
+        pipe.drop()
     }
 }

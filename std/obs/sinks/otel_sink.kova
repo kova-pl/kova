@@ -1,0 +1,544 @@
+//! RFC-0031 Phase 1: Built-in `OtelSink` implementing the unified `ObsExporter` trait.
+//!
+//! Translates off-hot-path unified batches into OTLP/HTTP JSON (`resourceSpans`,
+//! `resourceLogs`, `resourceMetrics`) while enforcing Kova's dual-track anti-explosion
+//! guard: only coarse-grained `SPAN` records become OTLP spans; fine-grained
+//! `WAIT_WAKE` and `MEM` events never explode distributed trace spans, while
+//! correlated log records and `ObsMapSnapshot` metrics flow cleanly as OTLP logs/metrics.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.sinks.otel_sink
+
+import std.collections.{Vec}
+import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
+import std.json.{JsonBuilder}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    CausalSliceView, OBS_MAP_KIND_COUNTER, OBS_MAP_KIND_GAUGE, OBS_MAP_KIND_HISTOGRAM,
+    OBS_MAP_SNAPSHOT_BUCKETS, OBS_MAP_SNAPSHOT_BUCKET_COUNTS, OBS_MAX_RECORD_ATTRS,
+    ObsAttrValue, ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, SpanOp,
+    event_kind_name, severity_name, span_op_code,
+}
+import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.text.{byte_len, byte_slice}
+
+@unique
+struct OtelSinkState {
+    service_name: String,
+    service_version: String,
+    deployment_env: String,
+    payloads: Vec[String],
+    exported_spans: u64,
+    exported_logs: u64,
+    exported_metrics: u64,
+    exported_slices: u64,
+    skipped_fine_grained: u64,
+    flushes: u64,
+}
+
+impl Drop for OtelSinkState {
+    fn drop(move self) -> void {
+        let OtelSinkState { payloads: move payloads, .. } = move self
+        payloads.drop()
+    }
+}
+
+fn otel_hex_u64(value: u64) -> String {
+    let hex = fmt_hex_lower(builtin.bitcast[i64](value))
+    let pad = 16 - byte_len(hex)
+    if pad <= 0 { return hex }
+    return byte_slice("0000000000000000", 0, pad) + hex
+}
+
+fn otel_trace_id_hex(hi: u64, lo: u64) -> String {
+    return otel_hex_u64(hi) + otel_hex_u64(lo)
+}
+
+fn otel_write_str_attr(mut b: JsonBuilder, key: String, val: String) -> void {
+    b.begin_object()
+    b.field_str("key", key)
+    b.begin_field_object("value")
+    b.field_str("stringValue", val)
+    b.end_object()
+    b.end_object()
+}
+
+fn otel_write_int_attr(mut b: JsonBuilder, key: String, val: i64) -> void {
+    b.begin_object()
+    b.field_str("key", key)
+    b.begin_field_object("value")
+    b.field_str("intValue", fmt_i64(val))
+    b.end_object()
+    b.end_object()
+}
+
+fn otel_write_resource(mut b: JsonBuilder, svc: String, ver: String, env: String) -> void {
+    b.begin_field_object("resource")
+    b.begin_field_array("attributes")
+    otel_write_str_attr(mut b, "service.name", svc)
+    otel_write_str_attr(mut b, "service.version", ver)
+    otel_write_str_attr(mut b, "deployment.environment", env)
+    b.end_array()
+    b.end_object()
+}
+
+fn otel_write_bool_attr(mut b: JsonBuilder, key: String, val: bool) -> void {
+    b.begin_object()
+    b.field_str("key", key)
+    b.begin_field_object("value")
+    b.field_bool("boolValue", val)
+    b.end_object()
+    b.end_object()
+}
+
+fn otel_write_record_attrs(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+    let count = builtin.to[i64](rec.attr_count)
+    let mut i: i64 = 0
+    while i < count && i < OBS_MAX_RECORD_ATTRS {
+        let attr = rec.attrs[i]
+        match attr.value {
+            ObsAttrValue.Text(text) => otel_write_str_attr(mut b, attr.key, text),
+            ObsAttrValue.Int(n) => otel_write_int_attr(mut b, attr.key, n),
+            ObsAttrValue.Uint(u) => otel_write_str_attr(mut b, attr.key, fmt_u64(u)),
+            ObsAttrValue.Bool(flag) => otel_write_bool_attr(mut b, attr.key, flag),
+            ObsAttrValue.Empty => {},
+        }
+        i += 1
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_exportable_otel_span(rec: ObsEventRecord) -> bool {
+    if rec.is_log_record() || !rec.is_coarse_span() { return false }
+    if (rec.trace_id_hi == 0 && rec.trace_id_lo == 0) || rec.span_id == 0 { return false }
+    // Avoid duplicating coarse span pairs: export on Exit (carries duration), skip Enter.
+    if rec.op == span_op_code(SpanOp.Enter) { return false }
+    return match rec.kind {
+        ObsEventKind.Span => true,
+        _ => false,
+    }
+}
+
+fn otel_write_span(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+    b.begin_object()
+    b.field_str("traceId", otel_trace_id_hex(rec.trace_id_hi, rec.trace_id_lo))
+    b.field_str("spanId", otel_hex_u64(rec.span_id))
+    if rec.parent_span_id != 0 {
+        b.field_str("parentSpanId", otel_hex_u64(rec.parent_span_id))
+    }
+    b.field_str("name", if byte_len(rec.label) > 0 { rec.label } else { "kova.span" })
+    b.field_i64("kind", 2)
+    let end_ns = rec.mono_ns
+    let start_ns = if end_ns >= rec.arg0 { end_ns - rec.arg0 } else { end_ns }
+    b.field_str("startTimeUnixNano", fmt_u64(start_ns))
+    b.field_str("endTimeUnixNano", fmt_u64(end_ns))
+    b.begin_field_array("attributes")
+    otel_write_str_attr(mut b, "kova.event_kind", event_kind_name(rec.kind))
+    otel_write_int_attr(mut b, "kova.site_id", builtin.to[i64](rec.site_id))
+    otel_write_record_attrs(mut b, rec)
+    b.end_array()
+    b.begin_field_object("status")
+    b.field_i64("code", 1)
+    b.end_object()
+    b.end_object()
+}
+
+fn otel_write_log(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+    b.begin_object()
+    b.field_str("timeUnixNano", fmt_u64(rec.mono_ns))
+    b.field_str("severityText", severity_name(rec.severity))
+    b.field_i64("severityNumber", builtin.to[i64](rec.severity) * 4 + 5)
+    if rec.trace_id_hi != 0 || rec.trace_id_lo != 0 {
+        b.field_str("traceId", otel_trace_id_hex(rec.trace_id_hi, rec.trace_id_lo))
+    }
+    if rec.span_id != 0 {
+        b.field_str("spanId", otel_hex_u64(rec.span_id))
+    }
+    b.begin_field_object("body")
+    b.field_str("stringValue", if byte_len(rec.detail) > 0 { rec.detail } else { rec.label })
+    b.end_object()
+    b.begin_field_array("attributes")
+    if byte_len(rec.label) > 0 {
+        otel_write_str_attr(mut b, "kova.target", rec.label)
+    }
+    otel_write_int_attr(mut b, "kova.site_id", builtin.to[i64](rec.site_id))
+    otel_write_record_attrs(mut b, rec)
+    b.end_array()
+    b.end_object()
+}
+
+fn otel_write_metric(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
+    b.begin_object()
+    b.field_str("name", snap.name)
+    if snap.metric_kind == OBS_MAP_KIND_HISTOGRAM {
+        b.begin_field_object("histogram")
+        b.begin_field_array("dataPoints")
+        b.begin_object()
+        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        b.field_str("count", fmt_u64(snap.count))
+        b.field_i64("sum", snap.sum)
+        b.begin_field_array("explicitBounds")
+        let mut bi: i64 = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKETS {
+            b.elem_u64(snap.bucket_le[bi])
+            bi += 1
+        }
+        b.end_array()
+        // Per OTLP HistogramDataPoint spec: len(bucketCounts) == len(explicitBounds) + 1 (trailing +Inf bucket).
+        b.begin_field_array("bucketCounts")
+        bi = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKET_COUNTS {
+            b.elem_str(fmt_u64(snap.bucket_counts[bi]))
+            bi += 1
+        }
+        b.end_array()
+        b.end_object()
+        b.end_array()
+        b.end_object()
+    } else if snap.metric_kind == OBS_MAP_KIND_GAUGE {
+        b.begin_field_object("gauge")
+        b.begin_field_array("dataPoints")
+        b.begin_object()
+        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        b.field_str("asInt", fmt_i64(snap.sum))
+        b.end_object()
+        b.end_array()
+        b.end_object()
+    } else {
+        b.begin_field_object("sum")
+        b.field_bool("isMonotonic", snap.metric_kind == OBS_MAP_KIND_COUNTER)
+        b.begin_field_array("dataPoints")
+        b.begin_object()
+        b.field_str("timeUnixNano", fmt_u64(snap.captured_ns))
+        b.field_str("asInt", fmt_i64(snap.sum))
+        b.end_object()
+        b.end_array()
+        b.end_object()
+    }
+    b.end_object()
+}
+
+/// Built-in OTLP/HTTP JSON exporter implementing `ObsExporter`.
+@unique
+pub struct OtelSink {
+    state: SharedHandle[OtelSinkState],
+}
+
+impl OtelSink {
+    pub fn new(service_name: String, service_version: String, deployment_env: String) -> OtelSink {
+        let state = OtelSinkState {
+            service_name: service_name,
+            service_version: service_version,
+            deployment_env: deployment_env,
+            payloads: Vec[String].new(),
+            exported_spans: 0,
+            exported_logs: 0,
+            exported_metrics: 0,
+            exported_slices: 0,
+            skipped_fine_grained: 0,
+            flushes: 0,
+        }
+        return OtelSink { state: SharedHandle[OtelSinkState].new(move state) }
+    }
+
+    pub fn clone_handle(self) -> OtelSink {
+        return OtelSink { state: self.state.clone_handle() }
+    }
+
+    /// Erase this sink into the unified `dyn ObsExporter` trait object.
+    pub fn into_exporter(move self) -> dyn ObsExporter {
+        return move self
+    }
+
+    pub fn payload_count(self) -> i64 {
+        return match self.state.with_lock(|mut s| -> i64 { return s.payloads.len() }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn last_payload(self) -> String {
+        return match self.state.with_lock(|mut s| -> String {
+            let n = s.payloads.len()
+            if n == 0 { return "" }
+            return s.payloads.index_get(n - 1)
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                ""
+            },
+        }
+    }
+
+    pub fn all_payloads_joined(self) -> String {
+        return match self.state.with_lock(|mut s| -> String {
+            let mut out = ""
+            let mut i: i64 = 0
+            while i < s.payloads.len() {
+                if i > 0 { out = out + "\n" }
+                out = out + s.payloads.index_get(i)
+                i += 1
+            }
+            return out
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                ""
+            },
+        }
+    }
+
+    pub fn exported_spans(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.exported_spans }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn exported_logs(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.exported_logs }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn exported_metrics(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.exported_metrics }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn exported_slices(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.exported_slices }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn skipped_fine_grained(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.skipped_fine_grained }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn flush_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "OtelSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+}
+
+impl ObsExporter for OtelSink {
+    @no_suspend
+    fn name(self) -> String {
+        return "builtin.otel_sink"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            let mut span_count: u64 = 0
+            let mut log_count: u64 = 0
+            let mut skipped: u64 = 0
+
+            let mut i: i64 = 0
+            while i < batch.records.len() {
+                let rec = batch.records[i]
+                if rec.is_log_record() {
+                    log_count = log_count.wrapping_add(1)
+                } else if is_exportable_otel_span(rec) {
+                    span_count = span_count.wrapping_add(1)
+                } else {
+                    skipped = skipped.wrapping_add(1)
+                }
+                i += 1
+            }
+
+            let metric_count = builtin.lossy_to[u64](batch.map_snapshots.len())
+            s.skipped_fine_grained = s.skipped_fine_grained.wrapping_add(skipped)
+
+            if span_count == 0 && log_count == 0 && metric_count == 0 {
+                return Ok(void)
+            }
+
+            let mut b = JsonBuilder.new()
+            b.begin_object()
+
+            if span_count > 0 {
+                b.begin_field_array("resourceSpans")
+                b.begin_object()
+                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
+                b.begin_field_array("scopeSpans")
+                b.begin_object()
+                b.begin_field_object("scope")
+                b.field_str("name", "kova.std.obs.otel_sink")
+                b.field_str("version", "0.6.2")
+                b.end_object()
+                b.begin_field_array("spans")
+                i = 0
+                while i < batch.records.len() {
+                    let rec = batch.records[i]
+                    if is_exportable_otel_span(rec) {
+                        otel_write_span(mut b, rec)
+                    }
+                    i += 1
+                }
+                b.end_array()
+                b.end_object()
+                b.end_array()
+                b.end_object()
+                b.end_array()
+            }
+
+            if log_count > 0 {
+                b.begin_field_array("resourceLogs")
+                b.begin_object()
+                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
+                b.begin_field_array("scopeLogs")
+                b.begin_object()
+                b.begin_field_object("scope")
+                b.field_str("name", "kova.std.obs.otel_sink")
+                b.field_str("version", "0.6.2")
+                b.end_object()
+                b.begin_field_array("logRecords")
+                i = 0
+                while i < batch.records.len() {
+                    let rec = batch.records[i]
+                    if rec.is_log_record() {
+                        otel_write_log(mut b, rec)
+                    }
+                    i += 1
+                }
+                b.end_array()
+                b.end_object()
+                b.end_array()
+                b.end_object()
+                b.end_array()
+            }
+
+            if metric_count > 0 {
+                b.begin_field_array("resourceMetrics")
+                b.begin_object()
+                otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
+                b.begin_field_array("scopeMetrics")
+                b.begin_object()
+                b.begin_field_object("scope")
+                b.field_str("name", "kova.std.obs.otel_sink")
+                b.field_str("version", "0.6.2")
+                b.end_object()
+                b.begin_field_array("metrics")
+                i = 0
+                while i < batch.map_snapshots.len() {
+                    otel_write_metric(mut b, batch.map_snapshots[i])
+                    i += 1
+                }
+                b.end_array()
+                b.end_object()
+                b.end_array()
+                b.end_object()
+                b.end_array()
+            }
+
+            b.end_object()
+            s.payloads.push(b.finish() + "")
+            s.exported_spans = s.exported_spans.wrapping_add(span_count)
+            s.exported_logs = s.exported_logs.wrapping_add(log_count)
+            s.exported_metrics = s.exported_metrics.wrapping_add(metric_count)
+            return Ok(void)
+        })
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            let mut b = JsonBuilder.new()
+            b.begin_object()
+            b.begin_field_array("resourceLogs")
+            b.begin_object()
+            otel_write_resource(mut b, s.service_name, s.service_version, s.deployment_env)
+            b.begin_field_array("scopeLogs")
+            b.begin_object()
+            b.begin_field_object("scope")
+            b.field_str("name", "kova.std.obs.otel_sink")
+            b.field_str("version", "0.6.2")
+            b.end_object()
+            b.begin_field_array("logRecords")
+            b.begin_object()
+            b.field_str("timeUnixNano", fmt_u64(slice.header.frozen_ns))
+            b.field_str("severityText", "WARN")
+            b.field_i64("severityNumber", 13)
+            b.begin_field_object("body")
+            b.field_str("stringValue", "hindsight_causal_slice: " + slice.header.trigger_reason)
+            b.end_object()
+            b.begin_field_array("attributes")
+            otel_write_str_attr(mut b, "kova.slice_id", fmt_u64(slice.header.slice_id))
+            otel_write_int_attr(mut b, "kova.slice_records", slice.records.len())
+            otel_write_str_attr(mut b, "kova.trigger_task", fmt_u64(slice.header.trigger_task.raw))
+            b.end_array()
+            b.end_object()
+            b.end_array()
+            b.end_object()
+            b.end_array()
+            b.end_object()
+            b.end_array()
+            b.end_object()
+            s.payloads.push(b.finish() + "")
+            s.exported_slices = s.exported_slices.wrapping_add(1)
+            return Ok(void)
+        })
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> void {
+            s.flushes = s.flushes.wrapping_add(1)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+}
+
+impl Drop for OtelSink {
+    fn drop(move self) -> void {
+        let OtelSink { state: move state } = move self
+        state.drop()
+    }
+}

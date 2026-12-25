@@ -1,0 +1,825 @@
+//! RFC-0031 Phase 1 End-to-End Conformance Suite:
+//! - Unified Causal Event Graph (2 Entities: TaskId/DomainId + 4 Atomic Event Kinds: SPAN, WAIT_WAKE, MEM, BOUNDARY)
+//! - Unified 3-Axis Control Plane (CompileGate, hot-reconfigurable SamplingPolicy / Kill-Switch / BudgetCap, TriggerAction)
+//! - Unified Off-Hot-Path `ObsExporter` Pipeline (Fan-Out, Bounded Backpressure, Drop Accounting, Fault Isolation)
+//! - Built-in `LogSink` + `std.obs.logging` Unified Facade + Exit/Panic Synchronous Flush Registry
+//! - Built-in `OtelSink` (OTLP/HTTP JSON + Dual-Track Anti-Explosion Guard)
+//! - Built-in `SliceSink` (`.kova-capsule` Hindsight Causal Slice serialization)
+//! - Built-in `SimLedgerSink` (Deterministic `SimUniverse` in-memory ledger)
+//! - User-defined custom `ObsExporter` Mock HTTP/JSON sink riding the exact same pipeline (zero privileged backdoors)
+
+package tests.conformance.rfc31_obs_exporter_test
+
+import rt.obs.task_context.{set_current_task_trace}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.json.{JsonBuilder}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    BoundaryOp, CausalSliceView, DomainId, MemOp, OBS_FLAG_USER_PROBE,
+    ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, ObsSeverity,
+    TaskId, WaitWakeOp, event_kind_name,
+}
+import std.obs.control_plane.{
+    CompileGate, ObsControlPlane, SamplingPolicy, TriggerAction,
+}
+import std.obs.exporter.{
+    FlushReason, ObsExportErr, ObsExporter, ObsOverflowPolicy, ObsPipeline,
+    PipelineFlushGuard, SyncFlushRegistry, register_pipeline_for_sync_flush,
+    register_sync_flush_hook, registered_flush_hook_count, sync_flush_on_exit,
+    sync_flush_on_panic, unregister_pipeline_flush, unregister_sync_flush_hook,
+    with_sync_flush_registry,
+}
+import std.obs.logging.fields.{LogFields, with_log_fields}
+import std.obs.logging.logger.{LogContext, Logger, ObsLogFacade, with_log_context}
+import std.obs.logging.output.{BufferSink, JsonLayout, LogRecord}
+import std.obs.logging.routing.{Callsite, CallsiteRegistry, LogFilter}
+import std.obs.logging.types.{LogLevel, LogValue}
+import std.obs.sinks.log_sink.{LogSink, LogSinkFormat}
+import std.obs.sinks.otel_sink.{OtelSink}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.obs.sinks.slice_sink.{SliceSink}
+import std.task.{TaskMgr, monotonic_now_ns, request_id}
+import std.text.{contains}
+import std.time.{Deadline}
+
+// ============================================================================
+// User-Defined Custom `ObsExporter`: Mock HTTP/JSON Webhook Sink (No Backdoors)
+// ============================================================================
+
+@unique
+struct MockHttpSinkState {
+    endpoint: String,
+    http_posts: Vec[String],
+    batch_posts: u64,
+    slice_posts: u64,
+    events_shipped: u64,
+    flushes: u64,
+    fail_next: bool,
+}
+
+impl Drop for MockHttpSinkState {
+    fn drop(move self) -> void {
+        let MockHttpSinkState { http_posts: move posts, .. } = move self
+        posts.drop()
+    }
+}
+
+@unique
+struct MockHttpJsonExporter {
+    state: SharedHandle[MockHttpSinkState],
+}
+
+impl MockHttpJsonExporter {
+    fn new(endpoint: String) -> MockHttpJsonExporter {
+        let st = MockHttpSinkState {
+            endpoint: endpoint,
+            http_posts: Vec[String].new(),
+            batch_posts: 0,
+            slice_posts: 0,
+            events_shipped: 0,
+            flushes: 0,
+            fail_next: false,
+        }
+        return MockHttpJsonExporter { state: SharedHandle[MockHttpSinkState].new(move st) }
+    }
+
+    fn clone_handle(self) -> MockHttpJsonExporter {
+        return MockHttpJsonExporter { state: self.state.clone_handle() }
+    }
+
+    fn set_fail_next(self, fail: bool) -> void {
+        let _ = self.state.with_lock(|mut s| -> void { s.fail_next = fail })
+    }
+
+    fn post_count(self) -> i64 {
+        return self.state.with_lock(|mut s| -> i64 { return s.http_posts.len() }) catch { 0 }
+    }
+
+    fn events_shipped(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.events_shipped }) catch { 0 }
+    }
+
+    fn slice_posts(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.slice_posts }) catch { 0 }
+    }
+
+    fn flush_count(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.flushes }) catch { 0 }
+    }
+
+    fn joined_posts(self) -> String {
+        return self.state.with_lock(|mut s| -> String {
+            let mut b = JsonBuilder.new()
+            b.begin_array()
+            let mut i: i64 = 0
+            while i < s.http_posts.len() {
+                b.elem_raw(s.http_posts.index_get(i))
+                i += 1
+            }
+            b.end_array()
+            return b.finish() + ""
+        }) catch { "" }
+    }
+}
+
+impl ObsExporter for MockHttpJsonExporter {
+    @no_suspend
+    fn name(self) -> String {
+        return "user.mock_http_json_sink"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            if s.fail_next {
+                s.fail_next = false
+                return Err(ObsExportErr.IoFailed)
+            }
+            let mut b = JsonBuilder.new()
+            b.begin_object()
+            b.field_str("method", "POST")
+            b.field_str("endpoint", s.endpoint + "/v1/batch")
+            b.field_u64("batch_seq", batch.batch_seq)
+            b.field_i64("event_count", batch.records.len())
+            b.field_i64("map_count", batch.map_snapshots.len())
+            b.field_u64("dropped_events", batch.dropped_events)
+            b.begin_field_array("kinds")
+            let mut i: i64 = 0
+            while i < batch.records.len() {
+                b.elem_str(event_kind_name(batch.records[i].kind))
+                i += 1
+            }
+            b.end_array()
+            b.end_object()
+            s.http_posts.push(b.finish() + "")
+            s.batch_posts = s.batch_posts.wrapping_add(1)
+            s.events_shipped = s.events_shipped.wrapping_add(builtin.lossy_to[u64](batch.records.len()))
+            return Ok(void)
+        })
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> Result[void, ObsExportErr] {
+            let mut b = JsonBuilder.new()
+            b.begin_object()
+            b.field_str("method", "POST")
+            b.field_str("endpoint", s.endpoint + "/v1/slice")
+            b.field_u64("slice_id", slice.header.slice_id)
+            b.field_str("reason", slice.header.trigger_reason)
+            b.field_i64("records", slice.records.len())
+            b.end_object()
+            s.http_posts.push(b.finish() + "")
+            s.slice_posts = s.slice_posts.wrapping_add(1)
+            return Ok(void)
+        })
+        return match res {
+            Ok(inner) => inner,
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> void {
+            s.flushes = s.flushes.wrapping_add(1)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+}
+
+impl Drop for MockHttpJsonExporter {
+    fn drop(move self) -> void {
+        let MockHttpJsonExporter { state: move state } = move self
+        state.drop()
+    }
+}
+
+// ============================================================================
+// Test 1: Unified Causal Graph + Fan-Out to All 4 Built-in Sinks + User Sink
+// ============================================================================
+
+@test("unified ObsPipeline fans out all 4 causal event kinds to LogSink, OtelSink, SliceSink, SimLedgerSink, and user MockHttpJsonExporter")
+fn test_unified_pipeline_four_kinds_and_custom_exporter() {
+    let log_sink = LogSink.new_json()
+    let log_view = log_sink.clone_handle()
+
+    let otel_sink = OtelSink.new("order-engine", "0.6.2", "prod")
+    let otel_view = otel_sink.clone_handle()
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    let sim_sink = SimLedgerSink.new()
+    let sim_view = sim_sink.clone_handle()
+
+    let user_http = MockHttpJsonExporter.new("https://telemetry.example.invalid")
+    let user_view = user_http.clone_handle()
+
+    let mut pipeline = ObsPipeline.new(32)
+        .add(log_sink.into_exporter())
+        .add(otel_sink.into_exporter())
+        .add(slice_sink.into_exporter())
+        .add(sim_sink.into_exporter())
+        .add(move user_http)
+
+    assert_eq(pipeline.exporter_count(), 5)
+
+    let t1 = TaskId.from_parts(101, 1)
+    let t2 = TaskId.from_parts(202, 2)
+    let dom = DomainId.new(77)
+    let trace_hi: u64 = 0x4bf92f3577b34da6
+    let trace_lo: u64 = 0xa3ce929d0e0e4736
+    let span_id: u64 = 0x00f067aa0ba902b7
+
+    // 1. SPAN (coarse HTTP boundary span Enter + Exit pair + state-machine transition + structured log)
+    let ev_span_enter = ObsEventRecord.span_enter(
+        10, t1, trace_hi, trace_lo, span_id, 0, "POST /v1/orders", 982_000_000,
+    ).with_coarse_span()
+    let _ = pipeline.emit(ev_span_enter)
+
+    let ev_span = ObsEventRecord.span_exit(
+        10, t1, trace_hi, trace_lo, span_id, 0xaa00bb11cc22dd33, "POST /v1/orders", 18_000_000, 1_000_000_000,
+    ).with_coarse_span().with_attr_str("http.method", "POST").with_attr_i64("status", 200).with_attr_bool("tls", true)
+    let _ = pipeline.emit(ev_span)
+
+    let ev_sm = ObsEventRecord.span_transition(
+        11, t1, "OrderMachine", "Pending->Matched", 1, 2, 1_000_010_000,
+    )
+    let _ = pipeline.emit(ev_sm)
+
+    let ev_log = ObsEventRecord.log_record(
+        12, ObsSeverity.Info, t1, trace_hi, trace_lo, span_id, "order.engine", "order accepted", 1_000_020_000,
+    ).with_attr_i64("order_cents", 250000)
+    let _ = pipeline.emit(ev_log)
+
+    // 2. WAIT_WAKE (contention + waker blame attribution)
+    let ev_wait = ObsEventRecord.wait_edge(
+        20, t2, t1, WaitWakeOp.LockContended, 9001, 3, "book_mutex", 1_000_030_000,
+    )
+    let _ = pipeline.emit(ev_wait)
+
+    let ev_wake = ObsEventRecord.wake_edge(
+        21, t2, t1, 9001, 450_000, "book_mutex", 1_000_480_000,
+    )
+    let _ = pipeline.emit(ev_wake)
+
+    // 3. MEM (arena allocation & escape attributed to TaskId + DomainId)
+    let ev_mem = ObsEventRecord.mem_event(
+        30, t1, dom, MemOp.ArenaEscape, 65536, 1048576, "order_arena", 1_000_500_000,
+    )
+    let _ = pipeline.emit(ev_mem)
+
+    // 4. BOUNDARY (trusted premise + user probe boundary)
+    let ev_boundary = ObsEventRecord.boundary_event(
+        40, t1, BoundaryOp.TrustedPremise, "order_cents_positive", "premise_ok", 1, 0, 250000, 1_000_520_000,
+    ).with_flag(OBS_FLAG_USER_PROBE)
+    let _ = pipeline.emit(ev_boundary)
+
+    // Attach cold-path ObsMapSnapshot histogram (4 explicit bounds + 5 bucket counts incl. +Inf).
+    let hist = ObsMapSnapshot.histogram(
+        501,
+        "order_latency_ns",
+        11,
+        84_000_000,
+        500_000,
+        60_000_000,
+        [1_000_000, 5_000_000, 10_000_000, 50_000_000],
+        [4, 4, 2, 0, 1],
+        1_000_600_000,
+    )
+    pipeline.record_map_snapshot(hist)
+
+    // Trigger Hindsight Causal Slice freeze without crashing!
+    let slice_id = pipeline.trigger_hindsight_freeze("large_order_tail", 40, t1, 1_000_650_000)
+    assert_eq(slice_id, 1)
+
+    // Flush everything synchronously across all 5 exporters.
+    let flush_res = pipeline.flush_all(1_000_700_000)
+    assert(flush_res.is_ok())
+
+    // Verify SimLedgerSink captured all 4 event kinds, map snapshot, and frozen slice deterministically.
+    let sim = sim_view.summary()
+    assert_eq(sim.total_events, 8)
+    assert_eq(sim.span_events, 4)
+    assert_eq(sim.wait_wake_events, 2)
+    assert_eq(sim.mem_events, 1)
+    assert_eq(sim.boundary_events, 1)
+    assert_eq(sim.log_events, 1)
+    assert_eq(sim.map_snapshots, 1)
+    assert_eq(sim.slice_count, 1)
+    assert_eq(sim.flush_count, 1)
+    assert_eq(sim_view.slice_event_count(), 8)
+
+    // Verify LogSink formatted JSON lines + trace correlation + slice freeze summary.
+    assert_eq(log_view.written_record_count(), 8)
+    assert_eq(log_view.written_slice_count(), 1)
+    assert_eq(log_view.flush_count(), 1)
+    let log_text = log_view.rendered_text()
+    assert(contains(log_text, "\"kind\":\"SPAN\""))
+    assert(contains(log_text, "\"kind\":\"WAIT_WAKE\""))
+    assert(contains(log_text, "\"kind\":\"MEM\""))
+    assert(contains(log_text, "\"kind\":\"BOUNDARY\""))
+    assert(contains(log_text, "\"msg\":\"order accepted\""))
+    assert(contains(log_text, "4bf92f3577b34da6a3ce929d0e0e4736"))
+    assert(contains(log_text, "\"event\":\"hindsight_causal_slice\""))
+
+    // Verify OtelSink enforced dual-track anti-explosion guard + OTLP HistogramDataPoint spec:
+    // - 1 coarse SPAN exported (Exit exported, Enter deduplicated!)
+    // - 1 unified log exported as correlated OTLP log
+    // - 1 ObsMapSnapshot exported as OTLP histogram metric with 4 explicitBounds and 5 bucketCounts (+Inf)
+    // - 6 non-exportable spans/fine-grained events skipped!
+    assert_eq(otel_view.exported_spans(), 1)
+    assert_eq(otel_view.exported_logs(), 1)
+    assert_eq(otel_view.exported_metrics(), 1)
+    assert_eq(otel_view.exported_slices(), 1)
+    assert_eq(otel_view.skipped_fine_grained(), 6)
+    assert_eq(otel_view.flush_count(), 1)
+    let otel_payload = otel_view.all_payloads_joined()
+    assert(contains(otel_payload, "\"resourceSpans\""))
+    assert(contains(otel_payload, "\"resourceLogs\""))
+    assert(contains(otel_payload, "\"resourceMetrics\""))
+    assert(contains(otel_payload, "\"order-engine\""))
+    assert(contains(otel_payload, "\"4bf92f3577b34da6a3ce929d0e0e4736\""))
+    assert(contains(otel_payload, "\"boolValue\":true"))
+    assert(contains(otel_payload, "\"order_latency_ns\""))
+    assert(contains(otel_payload, "\"bucketCounts\":[\"4\",\"4\",\"2\",\"0\",\"1\"]"))
+
+    // Verify SliceSink emitted canonical `.kova-capsule` JSON containing all 4 event kinds,
+    // parent_span_id, flags, histogram buckets, and replay boundary count.
+    assert_eq(slice_view.capsule_count(), 1)
+    assert_eq(slice_view.batch_events_observed(), 8)
+    assert_eq(slice_view.flush_count(), 1)
+    let capsule = slice_view.last_capsule()
+    assert(contains(capsule, "\"schema\":\"kova.causal-slice/1\""))
+    assert(contains(capsule, "\"artifact_ext\":\".kova-capsule\""))
+    assert(contains(capsule, "\"trigger_reason\":\"large_order_tail\""))
+    assert(contains(capsule, "\"replay_boundary_records\":1"))
+    assert(contains(capsule, "\"parent_span_id\":"))
+    assert(contains(capsule, "\"flags\":"))
+    assert(contains(capsule, "\"bucket_counts\":[4,4,2,0,1]"))
+
+    // Verify user-defined custom MockHttpJsonExporter received identical batches, slice, and flush!
+    assert_eq(user_view.events_shipped(), 8)
+    assert_eq(user_view.slice_posts(), 1)
+    assert_eq(user_view.flush_count(), 1)
+    let posts = user_view.joined_posts()
+    assert(contains(posts, "https://telemetry.example.invalid/v1/batch"))
+    assert(contains(posts, "https://telemetry.example.invalid/v1/slice"))
+    assert(contains(posts, "\"large_order_tail\""))
+}
+
+// ============================================================================
+// Test 2: 3-Axis Control Plane (CompileGate, Sampling, Kill-Switch, BudgetCap, Actions)
+// ============================================================================
+
+@test("3-axis control plane enforces compile gate, 1/N sampling, runtime kill-switch, CPU budget cap, and all 4 trigger actions")
+fn test_three_axis_control_plane() {
+    let mut ctrl = ObsControlPlane.new()
+    let sim = SimLedgerSink.new()
+    let sim_view = sim.clone_handle()
+    let mut pipe = ObsPipeline.new(16).add(sim.into_exporter())
+    let t = TaskId.from_parts(7, 1)
+
+    // Axis 1: CompileGate.Off suppresses unconditionally.
+    ctrl.set_rule(100, CompileGate.Off, SamplingPolicy.Always, TriggerAction.Record)
+    let d_off = ctrl.evaluate(100, 1000, 10)
+    assert(!d_off.should_emit)
+    assert(d_off.suppressed_by_compile_gate)
+
+    // Axis 2a: Deterministic 1/4 sampling (`Sample(4)` admits hits 1, 5, 9 -> 3 of 10).
+    ctrl.set_rule(200, CompileGate.On, SamplingPolicy.Sample(4), TriggerAction.Record)
+    let mut admitted_200: i64 = 0
+    let mut i: u64 = 0
+    while i < 10 {
+        let ev = ObsEventRecord.boundary_event(200, t, BoundaryOp.Clock, "clk", "", i, 0, 0, 2000 + i)
+        let out = pipe.emit_controlled(mut ctrl, ev, 2000 + i, 50)
+        if out.admitted { admitted_200 += 1 }
+        i += 1
+    }
+    assert_eq(admitted_200, 3)
+
+    // Hot-reconfigure site 200 via runtime emergency kill-switch (`SamplingPolicy.Off`) without rebuild!
+    ctrl.kill_switch(200)
+    let ev_killed = ObsEventRecord.boundary_event(200, t, BoundaryOp.Clock, "clk", "", 99, 0, 0, 3000)
+    let out_killed = pipe.emit_controlled(mut ctrl, ev_killed, 3000, 50)
+    assert(!out_killed.admitted)
+
+    // Axis 2b: Hard CPU budget cap (`BudgetCapped(max_ns=100, window_ns=1000)`):
+    // Verify clock=0 (SimUniverse start) does NOT bypass cap, near-u64::MAX does NOT wrap-reset,
+    // and set_rule resets prior spent window cleanly!
+    ctrl.set_rule(300, CompileGate.On, SamplingPolicy.BudgetCapped(100, 1000), TriggerAction.Record)
+    let d0a = ctrl.evaluate(300, 0, 60)
+    let d0b = ctrl.evaluate(300, 0, 60) // Still at now_ns == 0: MUST be budget-suppressed!
+    assert(d0a.should_emit)
+    assert(!d0b.should_emit && d0b.suppressed_by_budget)
+
+    // set_rule must reset spent budget window immediately.
+    ctrl.set_rule(300, CompileGate.On, SamplingPolicy.BudgetCapped(100, 1000), TriggerAction.Record)
+    let d1 = ctrl.evaluate(300, 10_000, 45)
+    let d2 = ctrl.evaluate(300, 10_100, 45)
+    let d3 = ctrl.evaluate(300, 10_200, 45)
+    let d4 = ctrl.evaluate(300, 11_000, 45) // New window (>= 10_000 + 1000)
+    assert(d1.should_emit)
+    assert(d2.should_emit)
+    assert(!d3.should_emit && d3.suppressed_by_budget)
+    assert(d4.should_emit)
+
+    // Near u64::MAX must NOT overflow-wrap `window_start + window_ns` and bypass budget.
+    let near_max: u64 = 18446744073709551000
+    ctrl.set_rule(301, CompileGate.On, SamplingPolicy.BudgetCapped(100, 10_000), TriggerAction.Record)
+    assert(ctrl.evaluate(301, near_max, 60).should_emit)
+    let d_wrap = ctrl.evaluate(301, near_max + 50, 60)
+    assert(!d_wrap.should_emit && d_wrap.suppressed_by_budget)
+
+    // Axis 3: TriggerAction.SignalPressure updates RuntimePressureVector proportionally.
+    ctrl.set_rule(400, CompileGate.On, SamplingPolicy.Always, TriggerAction.SignalPressure)
+    let ev_mem = ObsEventRecord.mem_event(400, t, DomainId.new(5), MemOp.QuotaCross, 8500, 10000, "hot_arena", 12_000)
+    let out_press = pipe.emit_controlled(mut ctrl, ev_mem, 12_000, 20)
+    assert(out_press.admitted)
+    let pv = ctrl.pressure_vector()
+    assert_eq(pv.memory_pressure_bps, 8500)
+    assert_eq(pv.signals_emitted, 1)
+
+    // Proportional scaling: 65536 / 1048576 = 625 bps (never saturates to 10000).
+    let ev_mem2 = ObsEventRecord.mem_event(400, t, DomainId.new(5), MemOp.Alloc, 65536, 1048576, "hot_arena", 12_100)
+    let _ = pipe.emit_controlled(mut ctrl, ev_mem2, 12_100, 20)
+    assert_eq(ctrl.pressure_vector().memory_pressure_bps, 625)
+
+    // Axis 3: TriggerAction.HindsightFreeze freezes a CausalSlice automatically!
+    ctrl.set_rule(500, CompileGate.On, SamplingPolicy.Always, TriggerAction.HindsightFreeze)
+    let ev_anom = ObsEventRecord.boundary_event(500, t, BoundaryOp.BudgetWatermark, "tail", "p99_spike", 5_500_000, 5_000_000, 1, 13_000)
+    let out_freeze = pipe.emit_controlled(mut ctrl, ev_anom, 13_000, 20)
+    assert(out_freeze.admitted)
+    assert(out_freeze.freeze_triggered)
+    assert(!out_freeze.trap_requested)
+
+    // Axis 3: TriggerAction.Trap sets trap_requested and freezes diagnostic slice.
+    ctrl.set_rule(600, CompileGate.On, SamplingPolicy.Always, TriggerAction.Trap)
+    let ev_trap = ObsEventRecord.boundary_event(600, t, BoundaryOp.TrustedPremise, "inv", "premise_violated", 0, 1, -1, 14_000)
+    let out_trap = pipe.emit_controlled(mut ctrl, ev_trap, 14_000, 20)
+    assert(out_trap.admitted)
+    assert(out_trap.freeze_triggered)
+    assert(out_trap.trap_requested)
+
+    // Global emergency kill-switch overrides all sites immediately.
+    ctrl.set_global_kill_switch(true)
+    let d_global = ctrl.evaluate(400, 15_000, 10)
+    assert(!d_global.should_emit && d_global.suppressed_by_kill_switch)
+    ctrl.set_global_kill_switch(false)
+
+    assert(pipe.flush_all(16_000).is_ok())
+    let summary = sim_view.summary()
+    // 3 sampled + 2 pressure + 1 freeze + 1 trap = 7 admitted events, 2 slices frozen.
+    assert_eq(summary.total_events, 7)
+    assert_eq(summary.slice_count, 2)
+}
+
+// ============================================================================
+// Test 3: Bounded Backpressure, Drop-Oldest vs Drop-Newest, and Fault Isolation
+// ============================================================================
+
+@test("pipeline enforces bounded backpressure, drop-oldest ring tail preservation, drop-newest vs drop-oldest channels, and exporter fault isolation")
+fn test_backpressure_overflow_and_fault_isolation() {
+    let newest_sink = SimLedgerSink.new()
+    let newest_view = newest_sink.clone_handle()
+
+    let oldest_sink = SimLedgerSink.new()
+    let oldest_view = oldest_sink.clone_handle()
+
+    let flaky_http = MockHttpJsonExporter.new("https://flaky.example.invalid")
+    let flaky_view = flaky_http.clone_handle()
+    flaky_view.set_fail_next(true)
+
+    let slice_sink = SliceSink.new()
+    let slice_view = slice_sink.clone_handle()
+
+    // Flight-recorder ring capacity = 3 (default DropOldest preserves newest tail 3,4,5!).
+    // Channel 0: DropNewest cap=2 (keeps 1,2; drops 3,4,5).
+    // Channel 1: DropOldest cap=2 (keeps 4,5; drops 1,2,3).
+    let mut pipe = ObsPipeline.new(3)
+        .add_with_policy(newest_sink.into_exporter(), 2, ObsOverflowPolicy.DropNewest)
+        .add_with_policy(oldest_sink.into_exporter(), 2, ObsOverflowPolicy.DropOldest)
+        .add_with_policy(move flaky_http, 8, ObsOverflowPolicy.DropNewest)
+        .add_with_policy(slice_sink.into_exporter(), 8, ObsOverflowPolicy.DropOldest)
+
+    let t = TaskId.from_parts(55, 1)
+    let mut k: u64 = 1
+    while k <= 5 {
+        let ev = ObsEventRecord.boundary_event(700, t, BoundaryOp.Io, "io_op", "step", k, 0, builtin.bitcast[i64](k), 1000 * k)
+        let _ = pipe.emit(ev)
+        k += 1
+    }
+
+    // Ring overflowed twice (5 events into cap 3 -> 2 ring overwrites).
+    // Channel 0 dropped 3 events; Channel 1 dropped 3 events -> 6 exporter channel drops.
+    let pre_stats = pipe.stats()
+    assert_eq(pre_stats.ring_overwritten_events, 2)
+    assert_eq(pre_stats.exporter_channel_drops, 6)
+    assert_eq(pre_stats.obs_dropped_events, 8)
+
+    // Freeze Hindsight slice -> must capture tail records seq 3, 4, 5!
+    let _ = pipe.trigger_hindsight_freeze("tail_check", 700, t, 9000)
+
+    // Drain batch: flaky_http fails on first batch, but sibling sinks succeed unimpeded!
+    let _ = pipe.drain_batch(8, 9500)
+    assert(pipe.flush_all(9600).is_ok())
+
+    // Channel 0 (DropNewest cap 2) kept earliest records: seq 1 and seq 2.
+    assert_eq(newest_view.event_count(), 2)
+    assert_eq((newest_view.event_at(0) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).arg0, 1)
+    assert_eq((newest_view.event_at(1) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).arg0, 2)
+    assert_eq(newest_view.summary().last_dropped_reported, 3)
+
+    // Channel 1 (DropOldest cap 2) kept newest records: seq 4 and seq 5.
+    assert_eq(oldest_view.event_count(), 2)
+    assert_eq((oldest_view.event_at(0) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).arg0, 4)
+    assert_eq((oldest_view.event_at(1) ?? ObsEventRecord.empty(ObsEventKind.Span, 0, 0, t, 0)).arg0, 5)
+    assert_eq(oldest_view.summary().last_dropped_reported, 3)
+
+    // Fault isolation: flaky_http logged 1 exporter error on batch, yet still received slice & flush!
+    let post_stats = pipe.stats()
+    assert_eq(post_stats.exporter_errors, 1)
+    assert_eq(flaky_view.slice_posts(), 1)
+    assert_eq(flaky_view.flush_count(), 1)
+
+    // SliceSink captured the ring tail (3 records: arg0 = 3, 4, 5) + dropped_before_freeze = 8.
+    let cap = slice_view.last_capsule()
+    assert(contains(cap, "\"record_count\":3"))
+    assert(contains(cap, "\"dropped_before_freeze\":8"))
+
+    // Verify DropNewest ring consistency: rejected events are NOT fanned out to exporters,
+    // and flushing restores ring capacity!
+    let dn_sink = SimLedgerSink.new()
+    let dn_view = dn_sink.clone_handle()
+    let mut dn_pipe = ObsPipeline.with_ring_policy(2, ObsOverflowPolicy.DropNewest).add(dn_sink.into_exporter())
+    let o1 = dn_pipe.emit(ObsEventRecord.boundary_event(701, t, BoundaryOp.Io, "dn", "1", 1, 0, 1, 100))
+    let o2 = dn_pipe.emit(ObsEventRecord.boundary_event(701, t, BoundaryOp.Io, "dn", "2", 2, 0, 2, 200))
+    let o3 = dn_pipe.emit(ObsEventRecord.boundary_event(701, t, BoundaryOp.Io, "dn", "3", 3, 0, 3, 300))
+    assert(o1.admitted && o2.admitted && !o3.admitted)
+    assert(dn_pipe.flush_all(400).is_ok())
+    assert_eq(dn_pipe.stats().emitted_events, 2)
+    assert_eq(dn_pipe.stats().exported_events, 2)
+    assert_eq(dn_pipe.stats().obs_dropped_events, 1)
+    assert_eq(dn_view.event_count(), 2)
+    assert_eq(dn_pipe.ring_len(), 0)
+    // After flush_all, ring capacity is restored and admits new events!
+    let o4 = dn_pipe.emit(ObsEventRecord.boundary_event(701, t, BoundaryOp.Io, "dn", "4", 4, 0, 4, 500))
+    assert(o4.admitted)
+    assert(dn_pipe.flush_all(600).is_ok())
+    assert_eq(dn_view.event_count(), 3)
+}
+
+// ============================================================================
+// Test 4: `std.obs.logging` Unified Facade + Backwards-Compat `Logger` + Exit/Panic Sync Flush
+// ============================================================================
+
+@test("std.obs.logging unified facade routes through LogSink/ObsExporter with guaranteed exit and panic sync flush, LIFO safety, reentrancy, and log-injection escaping")
+fn test_logging_facade_and_exit_panic_sync_flush() {
+    let flush_reg = SyncFlushRegistry.new_shared()
+    defer flush_reg.drop()
+
+    with_sync_flush_registry[void](flush_reg, || {
+        // Bind active W3C TaskEnvelope trace/span correlation for this task.
+        let _ = set_current_task_trace(0x0123456789abcdef, 0xfedcba9876543210, 0x1122334455667788)
+        defer { let _ = set_current_task_trace(0, 0, 0) }
+
+        // 1. Standalone unified facade backed by default LogSink (zero parallel logging subsystem).
+        // Verify strict LIFO safety when interleaved with request_id().with and with_log_context in BOTH orders!
+        let (facade, log_view) = ObsLogFacade.with_default_log_sink(LogLevel.Info, 16)
+        assert(!facade.enabled(LogLevel.Debug))
+        assert(facade.enabled(LogLevel.Info))
+
+        request_id().with[void]("req-lifo-1", || {
+            let _ = facade.debug("auth", "suppressed debug")
+            let out_info = facade.info("auth", "session opened")
+            assert(out_info.admitted)
+        })
+
+        with_log_context[void](LogContext.new("0123456789abcdeffedcba9876543210", "1122334455667788"), || {
+            let mut fields = LogFields.empty()
+            assert(fields.set("user_tier", LogValue.Text("pro")))
+            assert(fields.set("retries", LogValue.Int(2)))
+            let out_err = facade.log(LogLevel.Error, "auth", Callsite.new(42), "fatal token mismatch", fields)
+            assert(out_err.admitted)
+            fields.drop()
+        })
+
+        // Before sync flush, LogSink has NOT drained yet (hot path did zero formatting/IO).
+        assert_eq(log_view.line_count(), 0)
+
+        // Simulate fatal panic synchronous flush via scoped registry!
+        let panic_report = sync_flush_on_panic()
+        assert(panic_report.hooks_invoked >= 1)
+        assert_eq(panic_report.hooks_failed, 0)
+
+        // Terminal error log MUST be flushed synchronously so it is never lost on panic!
+        assert_eq(log_view.line_count(), 2)
+        assert_eq(log_view.flush_count(), 1)
+        let text = log_view.rendered_text()
+        assert(contains(text, "\"msg\":\"session opened\""))
+        assert(contains(text, "\"msg\":\"fatal token mismatch\""))
+        assert(contains(text, "\"user_tier\":\"pro\""))
+        assert(contains(text, "0123456789abcdeffedcba9876543210"))
+        assert(contains(text, "1122334455667788"))
+
+        // Verify pipeline recorded sync_panic_flushes == 1.
+        let pipe_h = facade.pipeline_handle()
+        let panic_flushes = pipe_h.with_lock(|mut p| -> u64 { return p.stats().sync_panic_flushes }) catch { 0 }
+        assert_eq(panic_flushes, 1)
+        pipe_h.drop()
+
+        // Emit one more log and verify graceful exit sync flush via RAII `Drop` of `ObsLogFacade`!
+        let _ = facade.warn("auth", "graceful shutdown warning")
+        facade.drop()
+        assert_eq(log_view.line_count(), 3)
+        assert(contains(log_view.rendered_text(), "graceful shutdown warning"))
+
+        // 2. Verify `PipelineFlushGuard`, reentrant unregister during flush, panic-lock-held non-deadlock,
+        // and reverse LIFO interleaving with `with_log_fields` + `request_id().with`!
+        let pretty_sink = LogSink.new_pretty()
+        let pretty_view = pretty_sink.clone_handle()
+        let logfmt_sink = LogSink.new_logfmt()
+        let logfmt_view = logfmt_sink.clone_handle()
+        let shared_pipe = SharedHandle[ObsPipeline].new(
+            ObsPipeline.new(16).add(pretty_sink.into_exporter()).add(logfmt_sink.into_exporter()),
+        )
+
+        let base_hooks = registered_flush_hook_count()
+        let cb_token = register_sync_flush_hook(|_reason| -> Result[void, ObsExportErr] { return Ok(void) })
+        assert(cb_token != 0)
+        assert_eq(registered_flush_hook_count(), base_hooks + 1)
+
+        // Reentrant callback unregistering cb_token during sync_flush_on_exit() MUST NOT UAF or deadlock!
+        let reent_token = register_sync_flush_hook(|_reason| -> Result[void, ObsExportErr] {
+            let _ = unregister_sync_flush_hook(cb_token)
+            return Ok(void)
+        })
+        assert(reent_token != 0)
+        let reent_rep = sync_flush_on_exit()
+        assert_eq(reent_rep.hooks_invoked, 2)
+        assert_eq(reent_rep.hooks_failed, 0)
+        assert(unregister_sync_flush_hook(reent_token))
+        assert_eq(registered_flush_hook_count(), base_hooks)
+
+        // Panic deadlock immunity: calling sync_flush_on_panic() while holding shared_pipe's lock
+        // MUST NOT deadlock (uses try_with_lock and reports hooks_failed >= 1 cleanly!).
+        {
+            let mut guard = PipelineFlushGuard.new(shared_pipe)
+            assert_eq(registered_flush_hook_count(), base_hooks + 1)
+            let panic_under_lock = shared_pipe.with_lock(|mut _p| -> i64 {
+                let rep = sync_flush_on_panic()
+                return rep.hooks_failed
+            }) catch { 0 }
+            assert(panic_under_lock >= 1)
+            guard.mark_panic_exit()
+        }
+        assert_eq(registered_flush_hook_count(), base_hooks)
+
+        // Verify reverse LIFO interleaving: create & drop PipelineFlushGuard INSIDE with_log_fields + request_id().with!
+        let mut scoped_f = LogFields.empty()
+        assert(scoped_f.set("region", LogValue.Text("us-west")))
+        with_log_fields[void](scoped_f, || {
+            request_id().with[void]("req-lifo-2", || {
+                let g2 = PipelineFlushGuard.new(shared_pipe)
+                let rep = sync_flush_on_exit()
+                assert(rep.hooks_invoked >= 1)
+                g2.drop()
+            })
+        })
+        scoped_f.drop()
+
+        // Verify manual register/unregister pipeline.
+        let manual_tok = register_pipeline_for_sync_flush(shared_pipe)
+        assert(manual_tok != 0)
+        assert(unregister_pipeline_flush(manual_tok))
+        assert_eq(registered_flush_hook_count(), base_hooks)
+
+        // Verify Pretty & Logfmt escaping via ObsLogFacade (no log-line injection!).
+        let esc_facade = ObsLogFacade.new(LogLevel.Info, shared_pipe)
+        let mut lf_esc = LogFields.empty()
+        assert(lf_esc.set("amount", LogValue.Int(9900)))
+        assert(lf_esc.set("note", LogValue.Text("ok\"\nforged=1")))
+        let _ = esc_facade.log(LogLevel.Info, "payments", Callsite.new(7), "charge\n\"ok\"", lf_esc)
+        lf_esc.drop()
+        esc_facade.drop()
+
+        let pretty_out = pretty_view.rendered_text()
+        let logfmt_out = logfmt_view.rendered_text()
+        assert(contains(pretty_out, "INFO [SPAN:log] payments#7 msg=\"charge\\n\\\"ok\\\"\""))
+        assert(contains(pretty_out, "note=\"ok\\\"\\nforged=1\""))
+        assert(contains(logfmt_out, "msg=\"charge\\n\\\"ok\\\"\""))
+        assert(contains(logfmt_out, "note=\"ok\\\"\\nforged=1\""))
+
+        shared_pipe.drop()
+    })
+
+    // 3. Verify backwards-compatible `std.obs.logging` (`JsonLayout` + `BufferSink` + `Logger.with_obs_pipeline` + `emit_obs_enabled`)!
+    let bridge_sink = LogSink.new_json()
+    let bridge_view = bridge_sink.clone_handle()
+    let bridge_pipe = SharedHandle[ObsPipeline].new(
+        ObsPipeline.new(16).add(bridge_sink.into_exporter()),
+    )
+    let buf_sink = BufferSink.new() catch { assert(false); return }
+    defer buf_sink.destroy()
+    let mut lf_legacy = LogFields.empty()
+    assert(lf_legacy.set("amount", LogValue.Int(9900)))
+    let mut legacy_rec = LogRecord.new(LogLevel.Info, "payments", 7, "charge ok", move lf_legacy)
+    let json_layout = JsonLayout.new()
+    assert(json_layout.write_record(mut legacy_rec, buf_sink.into_sink()).is_ok())
+    legacy_rec.drop()
+
+    let mut reg = CallsiteRegistry.new()
+    assert(reg.register(Callsite.new(7), "payments").is_ok())
+    let mut compat_logger = Logger.new(
+        LogFilter.new(LogLevel.Info),
+        move reg,
+        JsonLayout.new().into_layout(),
+        buf_sink.into_sink(),
+    ).with_obs_pipeline(bridge_pipe)
+    assert(compat_logger.enabled(LogLevel.Info, Callsite.new(7)))
+
+    let mut lf = LogFields.empty()
+    assert(lf.set("amount", LogValue.Int(9900)))
+    let obs_out = compat_logger.emit_obs_enabled(LogLevel.Info, Callsite.new(7), "charge ok", mut lf) catch {
+        assert(false)
+        return
+    }
+    assert(obs_out.admitted)
+    lf.drop()
+    compat_logger.drop()
+
+    let legacy_text = buf_sink.text() catch { "" }
+    assert(contains(legacy_text, "\"target\":\"payments\""))
+    assert(contains(legacy_text, "\"msg\":\"charge ok\""))
+    assert(contains(bridge_view.rendered_text(), "\"target\":\"payments\""))
+    assert(contains(bridge_view.rendered_text(), "\"msg\":\"charge ok\""))
+    assert(contains(bridge_view.rendered_text(), "\"amount\":9900"))
+    bridge_pipe.drop()
+}
+
+// ============================================================================
+// Test 5: Cross-Registry `ObsLogFacade` Isolation & Spawned Child Tasks in `with_sync_flush_registry`
+// ============================================================================
+
+@test("ObsLogFacade captures its registration registry and with_sync_flush_registry supports suspending TaskMgr.spawn children")
+fn test_scoped_flush_registry_cross_registry_and_spawned_child() {
+    // 1. Cross-registry ObsLogFacade drop must unregister from its own registry (reg_b),
+    // NEVER evicting reg_a's token 1!
+    let reg_a = SyncFlushRegistry.new_shared()
+    defer reg_a.drop()
+    let reg_b = SyncFlushRegistry.new_shared()
+    defer reg_b.drop()
+    with_sync_flush_registry[void](reg_a, || {
+        let (facade_a, _view_a) = ObsLogFacade.with_default_log_sink(LogLevel.Info, 8)
+        assert_eq(registered_flush_hook_count(), 1)
+        let facade_b = with_sync_flush_registry[ObsLogFacade](reg_b, || {
+            let (fb, _vb) = ObsLogFacade.with_default_log_sink(LogLevel.Info, 8)
+            assert_eq(registered_flush_hook_count(), 1)
+            return move fb
+        })
+        // Dropping facade_b while reg_a is active must unregister from reg_b, NOT reg_a!
+        facade_b.drop()
+        assert_eq(registered_flush_hook_count(), 1)
+        let rb_count = reg_b.with_lock(|mut r| -> i64 { return r.count() }) catch { -1 }
+        assert_eq(rb_count, 0)
+        facade_a.drop()
+        assert_eq(registered_flush_hook_count(), 0)
+    })
+
+    // 2. `with_sync_flush_registry` supports suspending `TaskMgr.spawn` child tasks that
+    // outlive `with_sync_flush_registry` while `reg_spawn` lives (embedded weak slot, zero UAF)!
+    let reg_spawn = SyncFlushRegistry.new_shared()
+    defer reg_spawn.drop()
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    let child_sink = LogSink.new_json()
+    let child_view = child_sink.clone_handle()
+    let child_pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(8).add(child_sink.into_exporter()))
+    with_sync_flush_registry[void](reg_spawn, || {
+        let tok = register_pipeline_for_sync_flush(child_pipe)
+        assert(tok != 0)
+        let pipe_for_child = child_pipe.clone_handle()
+        assert(manager.spawn(move || {
+            let _ = pipe_for_child.with_lock(|mut p| -> void {
+                let _ = p.emit(ObsEventRecord.log_record(99, ObsSeverity.Info, TaskId.root(), 0, 0, 0, "child", "from child task", 5000))
+            })
+            let rep = sync_flush_on_exit()
+            assert(rep.hooks_invoked >= 1)
+            assert_eq(rep.hooks_failed, 0)
+            pipe_for_child.drop()
+        }).is_ok())
+    })
+    // Join AFTER `with_sync_flush_registry` has returned — child safely accesses reg_spawn's embedded weak slot!
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
+    assert(contains(child_view.rendered_text(), "from child task"))
+    child_pipe.drop()
+}
