@@ -1401,8 +1401,31 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
         return Ok(pb)
     }
     let trow = ctx.hir.pool.type_row(hir_ty)
-    // The enclosing local's drop flag guards the active variant as a whole.
-    if trow.kind == HIR_TY_ENUM || trow.kind == HIR_TY_OPT || trow.kind == HIR_TY_RES {
+    // Top-level composite locals rely on the enclosing local's drop flag, whereas
+    // composite struct fields need per-field drop flags so partial moves
+    // (e.g. `if let Some(move m) = move s.field`) disarm only the moved field.
+    if trow.kind == HIR_TY_ENUM || trow.kind == HIR_TY_OPT || trow.kind == HIR_TY_RES ||
+       trow.kind == HIR_TY_TUPLE || trow.kind == HIR_TY_ARRAY {
+        if path != "" {
+            let sub_drops = DomainVec[u32].with_capacity(4)
+            defer sub_drops.drop()
+            pb = h2c_emit_drop_insts(mut ctx, pb, val_id, hir_ty, sub_drops, span, 0)?
+            if sub_drops.len() == 0 { return Ok(pb) }
+            let key = h2c_drop_field_key(lid, path)
+            let df_sym = if let Some(existing) = pb.drop_field_flag_syms.get(key) {
+                existing
+            } else {
+                let sym = ctx.pool.intern_sym(key)?
+                let cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+                let cval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, cid, 0, 0, span)
+                stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, cval, ctx.bool_tid, span))
+                let _ = pb.drop_field_flag_syms.insert(key, sym)
+                sym
+            }
+            let br = h2c_emit_guarded_drop_branch(mut ctx, pb, df_sym, sub_drops, span)?
+            out_insts.push(br.0)
+            return Ok(br.1)
+        }
         return h2c_emit_drop_insts(mut ctx, pb, val_id, hir_ty, out_insts, span, 0)
     }
     if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
@@ -1412,13 +1435,14 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
             fi -= 1
             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
-            if ctx.hir.pool.is_unique(fd.type_id) {
+            let fty = h2c_subst_type_for_owner(ctx, hir_ty, fd.type_id)
+            if ctx.hir.pool.is_unique(fty) {
                 let fname = ctx.hir.pool.sym_text(fd.name_sym)
                 let fsym = ctx.pool.intern_sym(fname)?
-                let fcb_ty = h2c_map_ty(ctx, fd.type_id)
+                let fcb_ty = h2c_map_ty(ctx, fty)
                 let phys_idx = h2c_resolve_struct_field_idx(ctx, h2c_map_ty(ctx, hir_ty), fname)
                 let fval = pb.emit_val(CBPIR_OP_FIELD, 0, fcb_ty, val_id, if phys_idx != CBPIR_NONE { phys_idx } else { h2c_u32(fi) }, fsym, span)
-                pb = h2c_emit_guarded_drop_insts(mut ctx, pb, fval, fd.type_id, lid,
+                pb = h2c_emit_guarded_drop_insts(mut ctx, pb, fval, fty, lid,
                     path + "." + hir_fmt_i64(fi), out_insts, span, stmt_insts)?
             }
         }
