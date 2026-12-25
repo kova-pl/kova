@@ -10,7 +10,7 @@ import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
-import std.text.{byte_at, byte_len}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
 
 pub const VERIFY_RECEIPT_SCHEMA: String = "kova.verify.receipt.v1"
 pub const VERIFY_VERIFIER_VERSION: String = "kova-verify-v2"
@@ -21,6 +21,7 @@ pub struct VerifyIdentity {
     pub solver_version: String,
     pub timeout_ms: i64,
     pub unroll_bound: i64,
+    pub rlimit: i64,
     pub assertion_profile: String,
 }
 
@@ -32,8 +33,22 @@ impl VerifyIdentity {
             solver_version: "none",
             timeout_ms: 10000,
             unroll_bound: 8,
+            rlimit: 0,
             assertion_profile: "default",
         }
+    }
+}
+
+pub struct CachedAxiomUsage {
+    pub axiom_id: String,
+    pub symbol: String,
+    pub definition_digest: String,
+    pub targets: DomainVec[String],
+}
+
+impl CachedAxiomUsage {
+    pub fn destroy(self) -> void {
+        self.targets.destroy()
     }
 }
 
@@ -93,6 +108,7 @@ pub struct ParsedVerifyReceipt {
     pub solver_version: String,
     pub timeout_ms: i64,
     pub unroll_bound: i64,
+    pub rlimit: i64,
     pub assertion_profile: String,
     pub scope_digest: String,
     pub config_digest: String,
@@ -112,6 +128,7 @@ pub struct ParsedVerifyReceipt {
     pub skipped_count: i64,
     pub trusted_premise_count: i64,
     pub builtin_assume_count: i64,
+    pub used_axioms: DomainVec[CachedAxiomUsage],
 }
 
 impl ParsedVerifyReceipt {
@@ -126,6 +143,7 @@ impl ParsedVerifyReceipt {
             solver_version: "",
             timeout_ms: 0,
             unroll_bound: 0,
+            rlimit: 0,
             assertion_profile: "",
             scope_digest: "",
             config_digest: "",
@@ -145,8 +163,89 @@ impl ParsedVerifyReceipt {
             skipped_count: 0,
             trusted_premise_count: 0,
             builtin_assume_count: 0,
+            used_axioms: DomainVec[CachedAxiomUsage].with_capacity(4),
         }
     }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.used_axioms.len() {
+            self.used_axioms.index_get(i).destroy()
+            i += 1
+        }
+        self.used_axioms.destroy()
+    }
+}
+
+fn receipt_count_line(src: String, offset: i64) -> i64 {
+    let mut line: i64 = 1
+    let mut i: i64 = 0
+    while i < offset && i < byte_len(src) {
+        if byte_at(src, i) == 10 { line += 1 }
+        i += 1
+    }
+    return line
+}
+
+fn receipt_extract_brace_block(src: String, start_off: i64) -> String {
+    let n = byte_len(src)
+    let mut i = start_off
+    let mut depth: i64 = 0
+    let mut saw_open = false
+    while i < n {
+        let c = byte_at(src, i)
+        if c == 123 {
+            depth += 1
+            saw_open = true
+        } else if c == 125 {
+            if depth > 0 { depth -= 1 }
+            if saw_open && depth == 0 {
+                return byte_slice(src, start_off, i + 1)
+            }
+        }
+        i += 1
+    }
+    return byte_slice(src, start_off, n)
+}
+
+pub fn verify_axiom_definition_digest(axioms_source: String, symbol: String) -> (String, i64) {
+    if axioms_source == "" {
+        return (sha256_hex("builtin-tcb:" + symbol), 0)
+    }
+    let short = if starts_with(symbol, "std.contracts.axioms::") {
+        byte_slice(symbol, 22, byte_len(symbol))
+    } else {
+        symbol
+    }
+    let mut search_from: i64 = 0
+    let mut needle = "pub fn " + short + "("
+    if starts_with(short, "GhostSet.") {
+        let mname = byte_slice(short, 9, byte_len(short))
+        if mname == "extensionality" {
+            needle = "pub struct GhostSet"
+        } else {
+            if let Some(ioff) = find_byte_offset(axioms_source, "impl[K] GhostSet[K]", 0) {
+                search_from = ioff
+            }
+            needle = "pub fn " + mname + "("
+        }
+    } else if starts_with(short, "GhostMap.") {
+        let mname = byte_slice(short, 9, byte_len(short))
+        if mname == "extensionality" {
+            needle = "pub struct GhostMap"
+        } else {
+            if let Some(ioff) = find_byte_offset(axioms_source, "impl[K, V] GhostMap[K, V]", 0) {
+                search_from = ioff
+            }
+            needle = "pub fn " + mname + "("
+        }
+    }
+    let Some(off) = find_byte_offset(axioms_source, needle, search_from) else {
+        return ("MISSING", 0)
+    }
+    let line = receipt_count_line(axioms_source, off)
+    let snippet = trim(receipt_extract_brace_block(axioms_source, off))
+    return (sha256_hex("axiom-def:v1\n" + symbol + "\n" + snippet), line)
 }
 
 fn receipt_str_less(a: String, b: String) -> bool {
@@ -231,11 +330,14 @@ pub fn verify_compute_invalidation(
         receipt_join_lines("\n[skipped]", skipped_keys)
     let scope_digest = sha256_hex(scope_payload)
 
-    let config_payload = "config:v1\nverifier=" + identity.verifier_version +
+    let mut config_payload = "config:v1\nverifier=" + identity.verifier_version +
         "\nsolver_version=" + identity.solver_version +
         "\ntimeout_ms=" + fmt_i64(identity.timeout_ms) +
         "\nunroll_bound=" + fmt_i64(identity.unroll_bound) +
         "\nassertion_profile=" + identity.assertion_profile
+    if identity.rlimit > 0 {
+        config_payload = config_payload + "\nrlimit=" + fmt_i64(identity.rlimit)
+    }
     let config_digest = sha256_hex(config_payload)
 
     let source_payload = receipt_join_lines("source:v1\n[files]", source_file_digests) +
@@ -314,6 +416,7 @@ pub fn verify_write_shared_receipt_fields(
     jb.field_str("solver_version", identity.solver_version)
     jb.field_i64("timeout_ms", identity.timeout_ms)
     jb.field_i64("unroll_bound", identity.unroll_bound)
+    jb.field_i64("rlimit", identity.rlimit)
     jb.field_str("assertion_profile", identity.assertion_profile)
     jb.end_object()
 
@@ -384,6 +487,7 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
                 else if k == "solver_version" { rec.solver_version = cursor.read_string()? }
                 else if k == "timeout_ms" { rec.timeout_ms = cursor.read_i64()? }
                 else if k == "unroll_bound" { rec.unroll_bound = cursor.read_i64()? }
+                else if k == "rlimit" { rec.rlimit = cursor.read_i64()? }
                 else if k == "assertion_profile" { rec.assertion_profile = cursor.read_string()? }
                 else { cursor.skip_value()? }
             }
@@ -417,6 +521,45 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
                 else if k == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64()? }
                 else { cursor.skip_value()? }
             }
+        } else if field == "tcb" {
+            cursor.expect_object_start()?
+            while true {
+                let Some(tk) = (cursor.next_object_field()?) else { break }
+                if tk == "used_axioms" {
+                    cursor.expect_array_start()?
+                    while cursor.next_array_elem()? {
+                        cursor.expect_object_start()?
+                        let mut aid = ""
+                        let mut asym = ""
+                        let mut adig = ""
+                        let atgts = DomainVec[String].with_capacity(2)
+                        while true {
+                            let Some(ak) = (cursor.next_object_field()?) else { break }
+                            if ak == "axiom_id" { aid = cursor.read_string()? }
+                            else if ak == "symbol" { asym = cursor.read_string()? }
+                            else if ak == "definition_digest" { adig = cursor.read_string()? }
+                            else if ak == "targets" {
+                                cursor.expect_array_start()?
+                                while cursor.next_array_elem()? {
+                                    atgts.push(cursor.read_string()?)
+                                }
+                            } else { cursor.skip_value()? }
+                        }
+                        if asym != "" {
+                            rec.used_axioms.push(CachedAxiomUsage {
+                                axiom_id: aid,
+                                symbol: asym,
+                                definition_digest: adig,
+                                targets: atgts,
+                            })
+                        } else {
+                            atgts.destroy()
+                        }
+                    }
+                } else {
+                    cursor.skip_value()?
+                }
+            }
         } else {
             cursor.skip_value()?
         }
@@ -438,13 +581,72 @@ pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, St
     return Ok(rec)
 }
 
+fn receipt_push_unique_str(dst: DomainVec[String], val: String) -> void {
+    let mut i: i64 = 0
+    while i < dst.len() {
+        if dst.index_get(i) == val { return }
+        i += 1
+    }
+    dst.push(val)
+}
+
+pub fn verify_check_cached_axioms(
+    cached: ParsedVerifyReceipt,
+    axioms_source: String,
+    reasons: DomainVec[String],
+    affected_targets: DomainVec[String],
+) -> void {
+    if axioms_source == "" || cached.used_axioms.len() == 0 { return }
+    let mut i: i64 = 0
+    while i < cached.used_axioms.len() {
+        let ax = cached.used_axioms.index_get(i)
+        i += 1
+        let (cur_dig, _line) = verify_axiom_definition_digest(axioms_source, ax.symbol)
+        if cur_dig != ax.definition_digest {
+            let status_txt = if cur_dig == "MISSING" { "removed" } else { "changed" }
+            let mut tlist = ""
+            let mut ti: i64 = 0
+            while ti < ax.targets.len() {
+                let tn = ax.targets.index_get(ti)
+                if ti > 0 { tlist = tlist + ", " }
+                tlist = tlist + tn
+                receipt_push_unique_str(affected_targets, tn)
+                ti += 1
+            }
+            reasons.push("tcb axiom " + status_txt + ": " + ax.symbol + " (affects targets: " + tlist + ")")
+        }
+    }
+}
+
 pub fn verify_check_receipt_freshness(
     cached: ParsedVerifyReceipt,
     cur_inv: VerifyInvalidation,
     cur_id: VerifyIdentity,
     live: VerifyLiveCounts,
+    axioms_source: String,
+    live_used_axiom_syms: DomainVec[String],
     reasons: DomainVec[String],
+    affected_targets: DomainVec[String],
 ) -> bool {
+    verify_check_cached_axioms(cached, axioms_source, reasons, affected_targets)
+    // Ensure a tampered receipt cannot strip `tcb.used_axioms` while claiming freshness.
+    let mut lai: i64 = 0
+    while lai < live_used_axiom_syms.len() {
+        let lsym = live_used_axiom_syms.index_get(lai)
+        lai += 1
+        let mut found_cached = false
+        let mut cai: i64 = 0
+        while cai < cached.used_axioms.len() {
+            if cached.used_axioms.index_get(cai).symbol == lsym {
+                found_cached = true
+                break
+            }
+            cai += 1
+        }
+        if !found_cached {
+            reasons.push("cached receipt missing live used tcb axiom: " + lsym)
+        }
+    }
     if cached.verifier_version != cur_id.verifier_version {
         reasons.push("verifier_version changed (" + cached.verifier_version + " -> " + cur_id.verifier_version + ")")
     }
@@ -459,6 +661,10 @@ pub fn verify_check_receipt_freshness(
         }
         if cached.unroll_bound != cur_id.unroll_bound {
             reasons.push("config_digest changed (unroll_bound: " + fmt_i64(cached.unroll_bound) + " -> " + fmt_i64(cur_id.unroll_bound) + ")")
+            added = true
+        }
+        if cached.rlimit != cur_id.rlimit {
+            reasons.push("config_digest changed (rlimit: " + fmt_i64(cached.rlimit) + " -> " + fmt_i64(cur_id.rlimit) + ")")
             added = true
         }
         if cached.timeout_ms != cur_id.timeout_ms {
