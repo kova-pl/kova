@@ -87,6 +87,7 @@ extern int64_t kova_tcp_step_accept(int64_t fd);
 extern int64_t kova_tcp_step_send(int64_t fd, const void* data, int32_t length);
 extern int64_t kova_tcp_step_recv(int64_t fd, void* data, int32_t length, bool peek);
 extern int32_t kova_tcp_step_recv_str_read(int64_t fd, int64_t max_bytes, const char** out_str);
+extern int64_t kova_udp_step_recv(int64_t fd, void* data, int32_t length);
 extern int64_t keel_tcp_connect_addr(const char* host, int64_t port);
 extern void keel_tcp_close(int64_t fd);
 extern void* keel_bytes_data(int64_t buffer);
@@ -1099,6 +1100,7 @@ typedef enum {
     SL_IO_HTTP_SCAN_BEGIN = 8,
     SL_IO_HTTP_SCAN_NEXT = 9,
     SL_IO_HTTP_SHUTDOWN_ACCEPT = 10,
+    SL_IO_UDP_RECV = 11,
 } sl_io_op_t;
 
 typedef struct {
@@ -1271,6 +1273,24 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
                 continue;
             }
             if (f->out_ptr) *(const char**)f->out_ptr = str;
+            goto complete;
+        }
+        case SL_IO_UDP_RECV: {
+            if (ready_status != SL_IO_OK) {
+                if (f->out_ptr) *(int64_t*)f->out_ptr = -1;
+                goto complete;
+            }
+            int64_t lim = f->len_a > 2147483647 ? 2147483647 : f->len_a;
+            int64_t n = kova_udp_step_recv(f->fd, (void*)f->buf_a, (int32_t)lim);
+            if (n == -2) continue;
+            if (n == -3) {
+                int32_t imm = 0;
+                if (sl_io_park_fd(f, ctx, f->fd, SL_IO_READ, NULL, 0, &imm) == KEEL_POLL_PENDING)
+                    return KEEL_POLL_PENDING;
+                ready_status = imm;
+                continue;
+            }
+            if (f->out_ptr) *(int64_t*)f->out_ptr = n;
             goto complete;
         }
         case SL_IO_HTTP_SEND_PARTS: {
@@ -1490,6 +1510,25 @@ keel_coro_frame_hdr_t* keel_sl_tcp_recv_str_init(keel_task_ctx_t* ctx, int64_t f
     if (!f) { if (out) *out = ""; return NULL; }
     f->fd = fd;
     f->len_a = max_bytes;
+    f->out_ptr = out;
+    return &f->hdr;
+}
+
+keel_coro_frame_hdr_t* keel_sl_udp_recv_bytes_init(keel_task_ctx_t* ctx, int64_t fd, void* data,
+                                                   int64_t length, int64_t* out) {
+    if (fd < 0 || length < 0 || (!data && length > 0)) { if (out) *out = -1; return NULL; }
+    int64_t lim = length > 2147483647 ? 2147483647 : length;
+    for (;;) {
+        int64_t n = kova_udp_step_recv(fd, data, (int32_t)lim);
+        if (n == -2) continue;
+        if (n != -3) { if (out) *out = n; return NULL; }
+        break;
+    }
+    sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_UDP_RECV, "keel.sl.udp_recv");
+    if (!f) { if (out) *out = -1; return NULL; }
+    f->fd = fd;
+    f->buf_a = data;
+    f->len_a = length;
     f->out_ptr = out;
     return &f->hdr;
 }

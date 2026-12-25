@@ -14,12 +14,62 @@ extern "C" fn keel_buf_byte_len(handle: i64) -> usize
 @pure
 @no_suspend
 extern "C" fn keel_buf_take_text_value(handle: i64) -> i64
+@no_suspend
+extern "C" fn keel_net_socket_addr(fd: i64, peer: i32, bytes: *mut u8, scope_id: *mut u32) -> i64
+
+const UDP_IPV4_PAYLOAD_LIMIT: i64 = 65507
+const UDP_IPV6_PAYLOAD_LIMIT: i64 = 65527
+
+@cfg(target_os: "macos")
+@no_suspend
+extern "C" fn getsockopt(fd: i32, level: i32, option: i32, data: usize, length: usize) -> i32
+
+@cfg(target_os: "macos")
+@no_suspend
+extern "C" fn setsockopt(fd: i32, level: i32, option: i32, data: usize, length: u32) -> i32
+
+@cfg(target_os: "macos")
+fn ensure_udp_send_buffer(fd: i64) -> void {
+    if fd < 0 { return }
+    let sock = builtin.lossy_to[i32](fd)
+    let mut current: i32 = 0
+    let mut len: u32 = 4
+    let sol_socket: i32 = 65535 // Darwin SOL_SOCKET (0xffff)
+    let so_sndbuf: i32 = 4097 // Darwin SO_SNDBUF (0x1001)
+    let min_sndbuf: i32 = 65536
+    let current_ptr = unsafe { builtin.addr(builtin.stack_addr(current)) }
+    let len_ptr = unsafe { builtin.addr(builtin.stack_addr(len)) }
+    let ok = unsafe { getsockopt(sock, sol_socket, so_sndbuf, current_ptr, len_ptr) == 0 }
+    if !ok || len < 4 || current < min_sndbuf {
+        let mut target: i32 = min_sndbuf
+        let target_ptr = unsafe { builtin.addr(builtin.stack_addr(target)) }
+        let _ = unsafe { setsockopt(sock, sol_socket, so_sndbuf, target_ptr, 4) }
+    }
+}
+
+@cfg(target_os: "linux")
+fn ensure_udp_send_buffer(_fd: i64) -> void {}
+
+@cfg(target_os: "windows")
+fn ensure_udp_send_buffer(_fd: i64) -> void {}
+
+@cfg(target_os: "unknown")
+fn ensure_udp_send_buffer(_fd: i64) -> void {}
+
+fn udp_payload_limit_exceeded(fd: i64, size: i64, loopback: bool) -> bool {
+    if size <= UDP_IPV4_PAYLOAD_LIMIT { return false }
+    if loopback || size > UDP_IPV6_PAYLOAD_LIMIT { return true }
+    let endpoint = unsafe {
+        keel_net_socket_addr(fd, 0, ptr.from_addr[*mut u8](0), ptr.from_addr[*mut u32](0))
+    }
+    return endpoint < 0 || (endpoint >> 16) != 6
+}
 
 // The native datagram calls take a pointer and an explicit byte count. The
 // builder supplies the counted value for their existing String FFI signatures.
 fn udp_send(fd: i64, host: String, port: u16, data: []u8, loopback: bool) -> Result[i64, NetErr] {
     let size = data.len()
-    if size > 65535 { return Err(NetErr.FrameTooLarge) }
+    if udp_payload_limit_exceeded(fd, size, loopback) { return Err(NetErr.FrameTooLarge) }
     let Some(arena) = ArenaMgr.try_create(ByteSize.b(builtin.lossy_to[u64](4 * size + 4096))) else { return Err(NetErr.OutOfMemory) }
     defer arena.destroy()
     with (mem: arena) {
@@ -68,6 +118,7 @@ impl UdpSocket {
             unsafe { keel_udp_close(fd) }
             return Err(NetErr.BindFailed)
         }
+        ensure_udp_send_buffer(fd)
         return Ok(UdpSocket { fd: fd, port: builtin.truncate[u16](actual_port) })
     }
 
@@ -95,11 +146,10 @@ impl UdpSocket {
         // also avoids platform-specific errors on a truncated datagram.
         let mut scratch = Bytes.try_with_capacity(65535) catch { return Err(NetErr.OutOfMemory) }
         defer scratch.drop()
-        let count = unsafe { keel_tcp_recv_bytes(
+        let count = unsafe { keel_udp_recv_bytes(
             self.fd,
             net_bytes_address(scratch.as_mut_ptr()),
             65535,
-            0,
         ) }
         if count < 0 {
             return Err(net_interruption() ?? NetErr.IoFailed)

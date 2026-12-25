@@ -3763,6 +3763,132 @@ static void test_mixed_pinned_and_unpinned_multiworker_and_parked_shutdown(void)
 }
 #endif
 
+typedef struct {
+    int64_t recv_fd;
+    int64_t send_fd;
+    int64_t port;
+    char received[16];
+    bool parked;
+    bool done;
+} udp_sl_test_ctx_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    udp_sl_test_ctx_t* t;
+    int64_t io_res;
+    bool is_sender;
+} udp_sl_coro_frame_t;
+
+static int32_t udp_sl_coro_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    udp_sl_coro_frame_t* f = (udp_sl_coro_frame_t*)h;
+    if (!f->is_sender) {
+        switch (h->state) {
+        case 0:
+            h->state = 1;
+            if (keel_sl_udp_recv_bytes_init(ctx, f->t->recv_fd, f->t->received,
+                                            (int64_t)sizeof(f->t->received), &f->io_res)) {
+                f->t->parked = true;
+                return KEEL_POLL_TAILCALL;
+            }
+            /* fallthrough */
+        case 1:
+            require(f->io_res == 4 && memcmp(f->t->received, "ping", 4) == 0,
+                    "stackless udp_recv_bytes expected 4-byte 'ping', got %" PRId64, f->io_res);
+            h->state = 2;
+            if (keel_sl_udp_recv_bytes_init(ctx, f->t->recv_fd, NULL, 0, &f->io_res))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 2:
+            require(f->io_res == 0,
+                    "stackless udp_recv_bytes empty NULL-buf expected 0, got %" PRId64, f->io_res);
+            f->t->done = true;
+            break;
+        }
+    } else {
+        switch (h->state) {
+        case 0:
+            h->state = 1;
+            if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 1:
+            require(keel_udp_send_to_loopback(f->t->send_fd, f->t->port, "ping", 4) == 4,
+                    "udp_send_to_loopback 'ping' failed");
+            h->state = 2;
+            if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 2:
+            require(keel_udp_send_to_loopback(f->t->send_fd, f->t->port, NULL, 0) == 0,
+                    "udp_send_to_loopback empty failed");
+            break;
+        }
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t udp_sl_coro_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* udp_sl_recv_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    udp_sl_coro_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "udp_sl_recv frame alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->t = (udp_sl_test_ctx_t*)raw_arg;
+    f->is_sender = false;
+    keel_coro_frame_link(ctx, &f->hdr, udp_sl_coro_resume, udp_sl_coro_destroy,
+                         "udp_sl_recv", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static keel_coro_frame_hdr_t* udp_sl_send_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    udp_sl_coro_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "udp_sl_send frame alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->t = (udp_sl_test_ctx_t*)raw_arg;
+    f->is_sender = true;
+    keel_coro_frame_link(ctx, &f->hdr, udp_sl_coro_resume, udp_sl_coro_destroy,
+                         "udp_sl_send", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_udp_recv_bytes_stackless_suspend_and_empty(void) {
+    int64_t recv_fd = keel_udp_bind_loopback(0);
+    int64_t send_fd = keel_udp_bind_loopback(0);
+    require(recv_fd >= 0 && send_fd >= 0, "udp_bind_loopback failed");
+    int64_t port = keel_udp_local_port(recv_fd);
+    require(port > 0, "udp_local_port failed");
+
+    /* Single-worker scheduler: blocking recv would deadlock before sender runs. */
+    keel_sl_sched_t* sched = keel_sl_sched_create(1, 0);
+    require(sched != NULL, "udp stackless scheduler creation failed");
+    udp_sl_test_ctx_t t = { .recv_fd = recv_fd, .send_fd = send_fd, .port = port };
+    require(keel_sl_sched_spawn_frame(sched, udp_sl_recv_init, &t, NULL) == 0,
+            "spawn udp_sl_recv failed");
+    require(keel_sl_sched_spawn_frame(sched, udp_sl_send_init, &t, NULL) == 0,
+            "spawn udp_sl_send failed");
+    const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(5000000000);
+    require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+            "udp stackless single-worker scheduler did not drain");
+    require(t.parked && t.done, "udp_sl_recv must suspend/park and complete");
+    keel_sl_sched_destroy(sched);
+
+    /* Direct C ABI call with NULL buffer and length 0 must receive empty datagram cleanly. */
+    require(keel_udp_send_to_loopback(send_fd, port, NULL, 0) == 0,
+            "sync udp_send_to_loopback empty failed");
+    require(keel_udp_recv_bytes(recv_fd, NULL, 0) == 0,
+            "sync keel_udp_recv_bytes(NULL, 0) failed");
+    keel_udp_close(send_fd);
+    keel_udp_close(recv_fd);
+}
+
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
@@ -3828,6 +3954,7 @@ int main(int argc, char** argv) {
     test_pinned_task_woken_into_scheduler_destroy();
     test_mixed_pinned_and_unpinned_multiworker_and_parked_shutdown();
 #endif
+    test_udp_recv_bytes_stackless_suspend_and_empty();
     puts("stackless coroutine tests passed");
     return 0;
 }
