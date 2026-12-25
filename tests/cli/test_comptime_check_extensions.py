@@ -1086,5 +1086,212 @@ pub fn main() -> i64 {
             codes = [d["code"] for d in diags]
             self.assertIn("E0295", codes, f"Expected E0295 in --format json output, got: {diags}")
 
+    # ── 13. F2: @secret cast (`as u64`) preserves taint (no E0295 bypass) ────
+
+    def test_f2_sec_flow_cast_preserves_secret_taint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_f2_") as td:
+            root = Path(td)
+            src = root / "secret_cast.kova"
+            src.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Vault {
+    @secret
+    pin: i64,
+}
+
+fn log(v: u64) -> void {
+    let _ = v
+}
+
+pub fn leak_via_cast(v: Vault) -> void {
+    log(v.pin as u64)
+}
+
+pub fn main() -> i64 {
+    leak_via_cast(Vault { pin: 1234 })
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(res.returncode, 0, "F2: @secret value cast via `as u64` must not bypass E0295")
+            combined = res.stdout + res.stderr
+            self.assertIn("E0295", combined)
+            self.assertIn("[std.check.sec_flow]", combined)
+            self.assertIn("Vault.pin", combined)
+
+    # ── 14. F3: call-graph & effect scan covers orelse / match / array lit ───
+
+    def test_f3_call_graph_and_effects_in_orelse_match_array_lit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_f3_") as td:
+            root = Path(td)
+
+            # 14a: Cross-function lock inversion hidden on LHS of `orelse`
+            orelse_src = root / "lock_orelse.kova"
+            orelse_src.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock { id: i64 }
+
+@lock_order(rank: 2)
+struct CacheLock { id: i64 }
+
+impl DbLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+impl CacheLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+fn take_db_opt(db: DbLock) -> Option[i64] {
+    return Some(db.lock())
+}
+
+pub fn bad_orelse(cache: CacheLock, db: DbLock) -> i64 {
+    let a = cache.lock()
+    let b = take_db_opt(db) orelse 0
+    return a + b
+}
+
+pub fn main() -> i64 {
+    return bad_orelse(CacheLock { id: 2 }, DbLock { id: 1 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_orelse = self._run_kova(["check", str(orelse_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_orelse.returncode, 0, "F3: lock inversion on LHS of `orelse` must be caught")
+            self.assertIn("E0297", r_orelse.stdout + r_orelse.stderr)
+            self.assertIn("[std.check.lock_order]", r_orelse.stdout + r_orelse.stderr)
+
+            # 14b: Cross-function lock inversion hidden inside `match` arm
+            match_src = root / "lock_match.kova"
+            match_src.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock { id: i64 }
+
+@lock_order(rank: 2)
+struct CacheLock { id: i64 }
+
+impl DbLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+impl CacheLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+fn take_db(db: DbLock) -> i64 {
+    return db.lock()
+}
+
+pub fn bad_match(cache: CacheLock, db: DbLock, flag: i64) -> i64 {
+    let a = cache.lock()
+    let b = match flag {
+        0 => take_db(db),
+        _ => 0,
+    }
+    return a + b
+}
+
+pub fn main() -> i64 {
+    return bad_match(CacheLock { id: 2 }, DbLock { id: 1 }, 0)
+}
+""",
+                encoding="utf-8",
+            )
+            r_match = self._run_kova(["check", str(match_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_match.returncode, 0, "F3: lock inversion inside `match` arm must be caught")
+            self.assertIn("E0297", r_match.stdout + r_match.stderr)
+            self.assertIn("[std.check.lock_order]", r_match.stdout + r_match.stderr)
+
+            # 14c: Cross-function lock inversion hidden inside array literal
+            arr_src = root / "lock_array.kova"
+            arr_src.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock { id: i64 }
+
+@lock_order(rank: 2)
+struct CacheLock { id: i64 }
+
+impl DbLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+impl CacheLock {
+    pub fn lock(self) -> i64 { return self.id }
+}
+
+fn take_db(db: DbLock) -> i64 {
+    return db.lock()
+}
+
+pub fn bad_array(cache: CacheLock, db: DbLock) -> i64 {
+    let a = cache.lock()
+    let arr = [take_db(db), 0]
+    return a + arr[0]
+}
+
+pub fn main() -> i64 {
+    return bad_array(CacheLock { id: 2 }, DbLock { id: 1 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_arr = self._run_kova(["check", str(arr_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_arr.returncode, 0, "F3: lock inversion inside array literal must be caught")
+            self.assertIn("E0297", r_arr.stdout + r_arr.stderr)
+            self.assertIn("[std.check.lock_order]", r_arr.stdout + r_arr.stderr)
+
+            # 14d: Forbidden I/O effect hidden inside `match` arm caught by `std.check.layer`
+            layer_src = root / "layer_match_io.kova"
+            layer_src.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+
+fn do_log() -> i64 {
+    println("hidden io in match arm")
+    return 1
+}
+
+@forbid_effect(effects: "io")
+pub fn pure_domain(flag: i64) -> i64 {
+    return match flag {
+        0 => do_log(),
+        _ => 0,
+    }
+}
+
+pub fn main() -> i64 {
+    return pure_domain(0)
+}
+""",
+                encoding="utf-8",
+            )
+            r_layer = self._run_kova(["check", str(layer_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_layer.returncode, 0, "F3: forbidden I/O inside `match` arm must be caught")
+            combined_layer = r_layer.stdout + r_layer.stderr
+            self.assertIn("E0298", combined_layer)
+            self.assertIn("[std.check.layer]", combined_layer)
+            self.assertIn("forbidden effect `io`", combined_layer)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1140,15 +1140,8 @@ fn cc_resolve_callee_info(db: QueryDb, mut idx: CcIndex, pkg_id: i64, hir: Typed
         let cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(cf.name_sym)))
         let mut cpkg = hir.module.pkg_name
         if cf.is_imported {
-            let link = hir.pool.sym_text(cf.link_sym)
-            // Extract package prefix from link_sym if available
-            let mut last_dot: i64 = -1
-            let mut k: i64 = 0
-            while k < link.len() {
-                if str_slice(link, k, k + 1) == "." { last_dot = k }
-                k += 1
-            }
-            if last_dot > 0 { cpkg = str_slice(link, 0, last_dot) }
+            let parsed_pkg = cc_pkg_from_link_sym(hir.pool.sym_text(cf.link_sym))
+            if parsed_pkg != "" { cpkg = parsed_pkg }
         }
         let mut callee_item_id: i64 = -1
         if !cf.is_imported {
@@ -1194,6 +1187,7 @@ fn cc_scan_body_calls_and_effects(
     let mut expr_stack = Vec[u32].new()
     blk_stack.push(body.root_block)
     let mut visited_blks = Vec[i64].new()
+    let mut visited_exprs = Vec[i64].new()
 
     while blk_stack.len() > 0 || expr_stack.len() > 0 {
         while blk_stack.len() > 0 {
@@ -1232,6 +1226,8 @@ fn cc_scan_body_calls_and_effects(
             let eid = expr_stack.index_get(expr_stack.len() - 1)
             let _ = expr_stack.pop()
             if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { continue }
+            if cc_vec_i64_contains(mut visited_exprs, cc_i64(eid)) { continue }
+            visited_exprs.push(cc_i64(eid))
             let e = hir.exprs.index_get(cc_i64(eid))
             if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
                 let (callee_id, callee_name, callee_pkg) = cc_resolve_callee_info(db, mut idx, pkg_id, hir, e)
@@ -1261,20 +1257,20 @@ fn cc_scan_body_calls_and_effects(
                     if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
                     ai += 1
                 }
-            } else if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_TRY {
-                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
-                else if e.data0 != HIR_NONE && e.kind == HIR_EXPR_TRY { expr_stack.push(e.data0) }
-            } else if e.kind == HIR_EXPR_BINARY || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
-                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
-                if e.data2 != HIR_NONE { expr_stack.push(e.data2) }
-            } else if e.kind == HIR_EXPR_FIELD {
+            } else if e.kind == HIR_EXPR_INDIRECT_CALL {
                 if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
-            } else if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
-                let mut fi: i64 = 0
-                while fi < cc_i64(e.data2) {
-                    let fe = cc_hir_extra_u32(hir, cc_i64(e.data1) + fi)
-                    if fe != HIR_NONE { expr_stack.push(fe) }
-                    fi += 1
+                let mut ai: i64 = 0
+                while ai < cc_i64(e.data2) {
+                    let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
+                    if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
+                    ai += 1
+                }
+            } else if e.kind == HIR_EXPR_SUSPEND {
+                let mut ai: i64 = 0
+                while ai < cc_i64(e.data2) {
+                    let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
+                    if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
+                    ai += 1
                 }
             } else if e.kind == HIR_EXPR_IF {
                 if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
@@ -1282,9 +1278,63 @@ fn cc_scan_body_calls_and_effects(
                 if e.data2 != HIR_NONE { expr_stack.push(e.data2) }
             } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
                 if e.data0 != HIR_NONE { blk_stack.push(e.data0) }
+            } else if e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { blk_stack.push(e.data0) }
+                if e.data1 != 0 && e.data2 != HIR_NONE { expr_stack.push(e.data2) }
+            } else if e.kind == HIR_EXPR_MATCH {
+                if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+                let mut k: i64 = 0
+                while k < cc_i64(e.data2) {
+                    let base = cc_i64(e.data1) + k * 3
+                    let ge = cc_hir_extra_u32(hir, base + 1)
+                    let be = cc_hir_extra_u32(hir, base + 2)
+                    if ge != HIR_NONE { expr_stack.push(ge) }
+                    if be != HIR_NONE { expr_stack.push(be) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_CLOSURE {
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
+            } else if e.kind == HIR_EXPR_BINARY {
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_stack.push(e.data2) }
+            } else if e.kind == HIR_EXPR_UNARY {
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_FIELD_COMPOSE {
+                if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
             } else if e.kind == HIR_EXPR_NEW {
                 alloc_flag = true
                 if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+            } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD {
+                if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+            } else if e.kind == HIR_EXPR_INDEX {
+                if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
+                if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE { expr_stack.push(e.data2) }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                if e.data2 != HIR_NONE { expr_stack.push(e.data2) }
+            } else if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+                let mut k: i64 = 0
+                while k < cc_i64(e.data2) {
+                    let sub = cc_hir_extra_u32(hir, cc_i64(e.data1) + k)
+                    if sub != HIR_NONE { expr_stack.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+                let mut k: i64 = 0
+                while k < cc_i64(e.data1) {
+                    let sub = cc_hir_extra_u32(hir, cc_i64(e.data0) + k)
+                    if sub != HIR_NONE { expr_stack.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR {
+                if e.data2 == 1 && e.data1 != HIR_NONE && cc_i64(e.data1) < hir.exprs.len() {
+                    expr_stack.push(e.data1)
+                }
+            } else if e.kind == HIR_EXPR_FIELD_OP {
+                if e.data0 != HIR_NONE { expr_stack.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_stack.push(e.data2) }
             }
         }
     }
@@ -1630,6 +1680,58 @@ fn cc_collect_locks_in_expr(
         cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data2, mut seq_box)
     } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         cc_collect_locks_in_block(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+    } else if e.kind == HIR_EXPR_WITH {
+        cc_collect_locks_in_block(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data2, mut seq_box)
+        }
+    } else if e.kind == HIR_EXPR_MATCH {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+        let mut k: i64 = 0
+        while k < cc_i64(e.data2) {
+            let base = cc_i64(e.data1) + k * 3
+            let ge = cc_hir_extra_u32(hir, base + 1)
+            let be = cc_hir_extra_u32(hir, base + 2)
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, ge, mut seq_box)
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, be, mut seq_box)
+            k += 1
+        }
+    } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_FIELD_COMPOSE {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data1, mut seq_box)
+    } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_FIELD {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+    } else if e.kind == HIR_EXPR_BINARY {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data1, mut seq_box)
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data2, mut seq_box)
+    } else if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_CLOSURE {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data1, mut seq_box)
+    } else if e.kind == HIR_EXPR_INDEX {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data0, mut seq_box)
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data1, mut seq_box)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data2, mut seq_box)
+        }
+    } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data2, mut seq_box)
+    } else if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut k: i64 = 0
+        while k < cc_i64(e.data2) {
+            let sub = cc_hir_extra_u32(hir, cc_i64(e.data1) + k)
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, sub, mut seq_box)
+            k += 1
+        }
+    } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        let mut k: i64 = 0
+        while k < cc_i64(e.data1) {
+            let sub = cc_hir_extra_u32(hir, cc_i64(e.data0) + k)
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, sub, mut seq_box)
+            k += 1
+        }
+    } else if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 == 1 && e.data1 != HIR_NONE && cc_i64(e.data1) < hir.exprs.len() {
+            cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, e.data1, mut seq_box)
+        }
     }
 }
 
@@ -1754,10 +1856,10 @@ fn cc_eval_expr_taint(
         if lt.is_some() { return lt }
         return rt
     }
-    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_CAST {
+    if e.kind == HIR_EXPR_UNARY {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
     }
-    if e.kind == HIR_EXPR_TRY {
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
     if e.kind == HIR_EXPR_IF {
@@ -2822,12 +2924,7 @@ fn cc_vm_eval_expr(
         return (cc_val_void(), CC_FLOW_ABORT)
     }
     if e.kind == HIR_EXPR_CAST {
-        return cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data1)
-    }
-    if e.kind == HIR_EXPR_UNSAFE {
-        vm.aborted = true
-        vm.abort_reason = "unsafe block is forbidden inside @comptime_check sandbox"
-        return (cc_val_void(), CC_FLOW_ABORT)
+        return cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data0)
     }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let mut arg_vals = Vec[CcVal].new()
