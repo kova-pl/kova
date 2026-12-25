@@ -269,6 +269,7 @@ def scan_fences(lines):
 
 
 def extract(file, text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     if file.suffix == ".kova":
         groups = comment_groups(text, file)
     else:
