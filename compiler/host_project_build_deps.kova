@@ -276,6 +276,68 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     return Ok(void)
 }
 
+pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainVec[String]), String] {
+    let locked_roots = DomainVec[String].new()
+    let mut ok = false
+    defer { if !ok { locked_roots.drop() } }
+    if input == "" { ok = true; return Ok((false, locked_roots)) }
+    let dir = hpb_real(input)
+    if dir == "" { ok = true; return Ok((false, locked_roots)) }
+    let location = hpb_discover(dir)?
+    if location.root == "" || location.file == "" { ok = true; return Ok((false, locked_roots)) }
+    // Fast-path unlocked projects without eagerly running full manifest validation
+    // inside `hpb_find_workspace` (which parses `mod.kova` via `hpb_read_mod_kova`).
+    let mut has_any_lock = false
+    let mut probe = location.root
+    let mut depth: i64 = 0
+    while probe != "" && depth < 16 {
+        let lp = host_path_join(probe, "kova.lock")
+        if hpb_is_file(lp) || fetch_path_exists(lp) { has_any_lock = true; break }
+        let parent = host_path_dirname(probe)
+        if parent == probe { break }
+        probe = parent
+        depth += 1
+    }
+    if !has_any_lock {
+        ok = true
+        return Ok((false, locked_roots))
+    }
+    let workspace = hpb_find_workspace(location.root)?
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
+    let owner = match workspace { Some(w) => w.root, None => location.root }
+    let lock_path = host_path_join(owner, "kova.lock")
+    if !hpb_is_file(lock_path) && !fetch_path_exists(lock_path) {
+        ok = true
+        return Ok((false, locked_roots))
+    }
+    let lock = read_fetch_lock(lock_path)?
+    defer fetch_lock_destroy(lock)
+    fetch_validate_lock_oids(lock)?
+    let mut state = hpb_fetch_state(owner, lock, FetchOptions { update: false, offline: true })?
+    defer fetch_state_destroy(state)
+    let member_roots = DomainVec[String].new()
+    defer member_roots.drop()
+    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, member_roots)? }
+    else { member_roots.push(owner) }
+    state.load_manifest = Some(|r: String| {
+        let member_ws: Option[HpbWorkspace] = if hpb_contains(member_roots, r) { workspace } else { None }
+        return hpb_manifest(r, hpb_manifest_file(r), member_ws)
+    })
+    let parsed = hpb_manifest(location.root, location.file, workspace)?
+    defer fetch_manifest_destroy(parsed)
+    let dependencies = fetch_visit(state, location.root, parsed.manifest, parsed.git_sources, "")?
+    dependencies.drop()
+    fetch_solver_apply(state)?
+    for i in 0..state.sources.len() {
+        let dep_root = state.sources.index_get(i).root
+        if dep_root != "" && !hpb_contains(locked_roots, dep_root) {
+            locked_roots.push(dep_root)
+        }
+    }
+    ok = true
+    return Ok((true, locked_roots))
+}
+
 fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> Result[HpbScript, String] {
     let script = build_script_parse_with_limits(input.value, input.name, build_script_limits())?
     defer build_script_destroy(script)

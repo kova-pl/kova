@@ -1298,6 +1298,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1791_1792_borrow_drop_runtime
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
+        kova_official_offline_pkg_discovery_kov1826
         kova_host_test_runner_tests
         kova_dev_tests
         kova_inspect_profile_tests
