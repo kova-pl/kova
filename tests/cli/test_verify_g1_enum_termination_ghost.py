@@ -731,6 +731,31 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 "    if n == 0 { return 0 }\n"
                 "    return bug_comment_inline_decreases(n - 1)\n"
                 "}\n"
+                "@requires(n >= 0\n"
+                "/*\n"
+                "/* nested */\n"
+                "@decreases(n)\n"
+                "*/\n"
+                "&& n <= 100)\n"
+                "@ensures(res => res == 0)\n"
+                "pub fn bug_block_comment_in_requires(n: i64) -> i64 {\n"
+                "    if n == 0 { return 0 }\n"
+                "    return bug_block_comment_in_requires(n - 1)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(res => res == n)\n"
+                "pub fn ok_block_comment_in_loop_inv(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 0\n"
+                "    @loop_invariant(i >= 0\n"
+                "    /*\n"
+                "    @decreases(0 - 1)\n"
+                "    */\n"
+                "    && i <= n)\n"
+                "    while i < n {\n"
+                "        i += 1\n"
+                "    }\n"
+                "    return i\n"
+                "}\n"
                 "@requires(n >= 1 && n <= 3)\n"
                 "@ensures(res => res >= 0)\n"
                 "pub fn bug_bounded_loop_stalled_decreases(n: i64) -> i64 {\n"
@@ -765,11 +790,15 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 rok, pok = self.verify_fn(term_reg, ok_fn)
                 self.assertEqual(rok.returncode, 0, f"{ok_fn}: {rok.stdout}\n{rok.stderr}")
                 self.assertEqual(pok["status"], "proved")
-            # Commented-out `@decreases` MUST NOT satisfy termination!
-            for cmt_fn in ("bug_comment_above_decreases", "bug_comment_inline_decreases"):
+            # Commented-out `@decreases` (line comments AND multi-line/nested block comments) MUST NOT satisfy termination!
+            for cmt_fn in ("bug_comment_above_decreases", "bug_comment_inline_decreases", "bug_block_comment_in_requires"):
                 rcmt, pcmt = self.verify_fn(term_reg, cmt_fn)
                 self.assertEqual(rcmt.returncode, 10, f"{cmt_fn} MUST fail: {rcmt.stdout}\n{rcmt.stderr}")
                 self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in pcmt["results"]), pcmt)
+            # Commented-out `@decreases(0 - 1)` inside multi-line `@loop_invariant` MUST NOT falsely fail valid loop!
+            rok_bc, pok_bc = self.verify_fn(term_reg, "ok_block_comment_in_loop_inv")
+            self.assertEqual(rok_bc.returncode, 0, f"ok_block_comment_in_loop_inv: {rok_bc.stdout}\n{rok_bc.stderr}")
+            self.assertEqual(pok_bc["status"], "proved")
             # Bounded `while` loop with `@decreases` (no `@loop_invariant`) MUST check decrease!
             rbnd, pbnd = self.verify_fn(term_reg, "bug_bounded_loop_stalled_decreases")
             self.assertEqual(rbnd.returncode, 10, f"bug_bounded_loop_stalled_decreases MUST fail: {rbnd.stdout}\n{rbnd.stderr}")
