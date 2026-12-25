@@ -85,7 +85,11 @@ def sha256_cache_dir(fields):
     digest = fields.get("bitcode_sha256", "")
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         return None
-    return (Path.home() / ".cache" / "kova" / "bootstrap-seeds" / digest).resolve()
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    return (home / ".cache" / "kova" / "bootstrap-seeds" / digest).resolve()
 
 
 def _retry_delay(attempt):
@@ -110,7 +114,8 @@ def _download_with_retry(url, directory, size, digest):
             ) as out:
                 temp = Path(out.name)
                 request = Request(url, headers={"User-Agent": "kova-bootstrap-seed-fetcher"})
-                if token and parsed.scheme == "https" and parsed.netloc in GITHUB_AUTH_HOSTS:
+                host = (parsed.hostname or "").lower()
+                if token and parsed.scheme == "https" and host in GITHUB_AUTH_HOSTS:
                     request.add_unredirected_header("Authorization", f"Bearer {token}")
                 with urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as source:
                     written = 0
@@ -178,18 +183,20 @@ def resolve(manifest, explicit_dir=None, verify_only=False):
         or os.environ.get("KOVA_SEED_DIR")
     )
     local = manifest.parent
-    sha_cache = sha256_cache_dir(fields)
+    sha_cache = None
     if offline:
         directory = Path(offline).resolve()
     elif all((local / name).is_file() for name, _, _ in specs):
         directory = local.resolve()
-    elif sha_cache is not None and all((sha_cache / name).is_file() for name, _, _ in specs):
-        directory = sha_cache
-    elif verify_only:
-        raise ValueError("no local seeds found; specify --seed-dir")
     else:
-        directory = (cache_root() / "seeds" / fields["seed_tag"]).resolve()
-        directory.mkdir(parents=True, exist_ok=True)
+        sha_cache = sha256_cache_dir(fields)
+        if sha_cache is not None and all((sha_cache / name).is_file() for name, _, _ in specs):
+            directory = sha_cache
+        elif verify_only:
+            raise ValueError("no local seeds found; specify --seed-dir")
+        else:
+            directory = (cache_root() / "seeds" / fields["seed_tag"]).resolve()
+            directory.mkdir(parents=True, exist_ok=True)
     for name, size, digest in specs:
         target = directory / name
         if target.exists() or offline or verify_only or directory in (local.resolve(), sha_cache):
@@ -237,10 +244,11 @@ def main():
                     _atomic_place(temp, args.output, expected_size, expected_digest)
                     temp = None
                 except (OSError, ValueError):
-                    if temp is not None:
-                        temp.unlink(missing_ok=True)
                     args.output.unlink(missing_ok=True)
                     raise
+                finally:
+                    if temp is not None:
+                        temp.unlink(missing_ok=True)
                 print(args.output)
             else:
                 verify(source, expected_size, expected_digest)

@@ -96,6 +96,8 @@ class FetchSeedsTests(unittest.TestCase):
 
         self.env.pop("KOVA_SEED_DIR", None)
         self.env["KOVA_BOOTSTRAP_SEED_DIR"] = str(self.assets)
+        self.env.pop("HOME", None)
+        self.env.pop("USERPROFILE", None)
         self.run_fetch()
         self.assertEqual(Handler.requests, 0)
 

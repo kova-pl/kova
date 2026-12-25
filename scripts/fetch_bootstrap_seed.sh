@@ -59,8 +59,10 @@ download_asset() {
     case "$url" in
         https://github.com/*|https://api.github.com/*)
             if [ -n "$token" ]; then
-                curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-                    -H "Authorization: Bearer $token" "$url" -o "$temporary"
+                escaped_token=$(printf '%s' "$token" | sed 's/\\/\\\\/g; s/"/\\"/g')
+                printf 'header = "Authorization: Bearer %s"\n' "$escaped_token" | \
+                    curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                        --config - "$url" -o "$temporary"
             else
                 curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
                     "$url" -o "$temporary"

@@ -194,8 +194,7 @@ python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 # Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
 # produced by CMake. Release/RelWithDebInfo seeds are built with --release.
 OPT_FLAG="--release"
-from_seed="ON"
-prebuilt_compiler=""
+uses_default_seed="ON"
 if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     build_type="$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
     if [[ "$build_type" == "Debug" ]]; then
@@ -205,10 +204,9 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     obs_lite="$(sed -n 's/^KOVA_COMPILER_OBS_LITE:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
     musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
     cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
-    from_seed="$(sed -n 's/^KEEL_BOOTSTRAP_FROM_SEED:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
-    prebuilt_compiler="$(sed -n 's/^KEEL_PREBUILT_STAGE1_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt")"
-    if [[ -z "$prebuilt_compiler" ]]; then
-        prebuilt_compiler="$(sed -n 's/^KOVA_BOOTSTRAP:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+    cached_uses_seed="$(sed -n 's/^KOVA_BOOTSTRAP_USES_DEFAULT_SEED:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    if [[ -n "$cached_uses_seed" ]]; then
+        uses_default_seed="$cached_uses_seed"
     fi
 fi
 OPT_FLAG="${2:-$OPT_FLAG}"
@@ -219,7 +217,7 @@ if [[ ! "$cgu_count" =~ ^(auto|[1-9]|[1-5][0-9]|6[0-4])$ ]]; then
 fi
 
 # Recover any pending seed publication before checking the seed manifest and bytes.
-if [[ "${from_seed:-ON}" == "ON" && -z "$prebuilt_compiler" ]]; then
+if [[ "$uses_default_seed" == "ON" ]]; then
     seed_publication "$ROOT_DIR/bootstrap" -- python3 "$ROOT_DIR/scripts/fetch_bootstrap_seeds.py" --manifest "$ROOT_DIR/bootstrap/SEED_MANIFEST.txt"
 else
     seed_publication "$ROOT_DIR/bootstrap"

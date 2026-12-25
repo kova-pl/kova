@@ -268,6 +268,8 @@ set(_kova_seed_cbpir "")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
 if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_BOOTSTRAP
    AND KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
+    set(KOVA_BOOTSTRAP_USES_DEFAULT_SEED ON CACHE INTERNAL
+        "Whether CMake configured Stage-1 bootstrap from the default pinned seed")
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}"
         --manifest "${_kova_seed_manifest}" --format json
         RESULT_VARIABLE _kova_seed_result OUTPUT_VARIABLE _kova_seed_paths
@@ -279,6 +281,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_B
     string(JSON _kova_seed_cbpir GET "${_kova_seed_paths}" cbpir)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
+else()
+    set(KOVA_BOOTSTRAP_USES_DEFAULT_SEED OFF CACHE INTERNAL
+        "Whether CMake configured Stage-1 bootstrap from the default pinned seed")
 endif()
 include(cmake/KovaToolchainCache.cmake)
 
