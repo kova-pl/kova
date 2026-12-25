@@ -519,6 +519,8 @@ class TestKovaVerifyZ3(unittest.TestCase):
                     self.assertEqual(cpayload["status"], "failed", f"{cname}: {cpayload}")
 
     def test_loop_invariant_lexical_scoping_shadowing_and_sibling_blocks(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
         cases = [
             (
                 "sibling_blocks_same_name_same_type",
@@ -582,6 +584,84 @@ class TestKovaVerifyZ3(unittest.TestCase):
                 "    return s\n"
                 "}\n",
             ),
+            (
+                "struct_lit_and_array_repeat_alongside_loop_invariant",
+                "package main\n"
+                "pub struct Single { pub a: i64 }\n"
+                "pub struct Pair { pub a: i64, pub b: i64 }\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn struct_and_repeat(n: i64) -> i64 {\n"
+                "    let s1 = Single { a: n }\n"
+                "    let p = Pair {\n"
+                "        a: s1.a,\n"
+                "        b: {\n"
+                "            let mut i: i64 = 0\n"
+                "            let mut acc: i64 = 0\n"
+                "            @loop_invariant(i >= 0 && i <= n && acc == i)\n"
+                "            while i < n { acc = acc + 1; i = i + 1 }\n"
+                "            acc\n"
+                "        },\n"
+                "    }\n"
+                "    let rep8 = [\n"
+                "        {\n"
+                "            let mut j: i64 = 0\n"
+                "            let mut c: i64 = 0\n"
+                "            @loop_invariant(j >= 0 && j <= n && c == j)\n"
+                "            while j < n { c = c + 1; j = j + 1 }\n"
+                "            c\n"
+                "        }; 8\n"
+                "    ]\n"
+                "    let rep2 = [0; 2]\n"
+                "    if rep8[0] == p.b && rep2[0] == 0 { return p.b }\n"
+                "    return 0\n"
+                "}\n",
+            ),
+            (
+                "closure_param_enum_ctor_and_subslice_alongside_loop_invariant",
+                "package main\n"
+                "pub enum Val {\n"
+                "    Empty,\n"
+                "    One(i64),\n"
+                "    Two(i64, i64),\n"
+                "}\n"
+                "fn helper_constructs(n: i64) -> i64 {\n"
+                "    let flip = |n: bool| -> bool { return !n }\n"
+                "    let bump = |n: i64| -> i64 { return n + 100 }\n"
+                "    let _unused_b = flip\n"
+                "    let _unused_i = bump\n"
+                "    let _e0 = Val.Empty\n"
+                "    let _e1 = Val.One({\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "    let _e2 = Val.Two(1, {\n"
+                "        let mut j: i64 = 0\n"
+                "        @loop_invariant(j >= 0 && j <= n)\n"
+                "        while j < n { j = j + 1 }\n"
+                "        j\n"
+                "    })\n"
+                "    let arr = [10, 20, 30, 40]\n"
+                "    let _sub = arr[0..{\n"
+                "        let mut k: i64 = 0\n"
+                "        @loop_invariant(k >= 0 && k <= n)\n"
+                "        while k < n { k = k + 1 }\n"
+                "        k\n"
+                "    }]\n"
+                "    return n\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn verified_loop_with_siblings(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 0\n"
+                "    let mut s: i64 = 0\n"
+                "    @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "    while i < n { s = s + 1; i = i + 1 }\n"
+                "    return s\n"
+                "}\n",
+            ),
         ]
         with tempfile.TemporaryDirectory(prefix="kova-verify-scope-") as tmp:
             for name, src in cases:
@@ -593,7 +673,111 @@ class TestKovaVerifyZ3(unittest.TestCase):
                     payload = json.loads(res.stdout)
                     self.assertEqual(payload["status"], "proved", f"{name}: {payload}")
 
+    def test_loop_invariant_walker_descends_into_expr_forms_and_isolates_closure_params(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
+        neg_cases = [
+            (
+                "struct_lit_field_walked",
+                "package main\n"
+                "pub struct Pair { pub a: i64, pub b: i64 }\n"
+                "fn f(n: i64) -> Pair {\n"
+                "    return Pair {\n"
+                "        a: 1,\n"
+                "        b: {\n"
+                "            let mut i: i64 = 0\n"
+                "            @loop_invariant(123)\n"
+                "            while i < n { i = i + 1 }\n"
+                "            i\n"
+                "        },\n"
+                "    }\n"
+                "}\n",
+            ),
+            (
+                "array_repeat_value_walked",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let rep = [\n"
+                "        {\n"
+                "            let mut i: i64 = 0\n"
+                "            @loop_invariant(123)\n"
+                "            while i < n { i = i + 1 }\n"
+                "            i\n"
+                "        }; 8\n"
+                "    ]\n"
+                "    return rep[0]\n"
+                "}\n",
+            ),
+            (
+                "enum_ctor_single_payload_walked",
+                "package main\n"
+                "pub enum Val { One(i64), Two(i64, i64) }\n"
+                "fn f(n: i64) -> Val {\n"
+                "    return Val.One({\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "}\n",
+            ),
+            (
+                "enum_ctor_multi_payload_walked",
+                "package main\n"
+                "pub enum Val { One(i64), Two(i64, i64) }\n"
+                "fn f(n: i64) -> Val {\n"
+                "    return Val.Two(1, {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    })\n"
+                "}\n",
+            ),
+            (
+                "subslice_end_expr_walked",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let arr = [10, 20, 30, 40]\n"
+                "    let sub = arr[0..{\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(123)\n"
+                "        while i < n { i = i + 1 }\n"
+                "        i\n"
+                "    }]\n"
+                "    return sub.len()\n"
+                "}\n",
+            ),
+            (
+                "closure_bool_param_does_not_shadow_fn_i64_param",
+                "package main\n"
+                "fn f(n: i64) -> i64 {\n"
+                "    let flip = |n: bool| -> bool { return !n }\n"
+                "    let _u = flip\n"
+                "    let mut i: i64 = 0\n"
+                "    @loop_invariant(n)\n"
+                "    while i < n { i = i + 1 }\n"
+                "    return i\n"
+                "}\n",
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="kova-verify-walk-neg-") as tmp:
+            for name, src in neg_cases:
+                with self.subTest(case=name):
+                    p = Path(tmp) / f"{name}.kova"
+                    p.write_text(src, encoding="utf-8")
+                    res = self.run_kova(["verify", "--json", "--solver", self.z3, str(p)])
+                    self.assertEqual(res.returncode, 2, f"{name}: stdout={res.stdout}\nstderr={res.stderr}")
+                    combined = res.stdout + res.stderr
+                    self.assertIn(
+                        "@loop_invariant contract expression must have type `bool`",
+                        combined,
+                        f"{name}: {combined}",
+                    )
+
     def test_verify_upstream_diamond_reverse_import_and_mismatched_pkg_name(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
         with tempfile.TemporaryDirectory(prefix="kova-verify-deps-") as tmp:
             root = Path(tmp)
             # Case 1: Diamond / reverse BFS order: main imports b then a; a imports b.
