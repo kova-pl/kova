@@ -1,0 +1,1045 @@
+//! Replay envelope metadata, input-sequence counterexample shrinking, and honest
+//! uncontrolled-input / unmanaged-FFI limitation reporting (RFC-0027 Sim + RFC-0037).
+//!
+//! Captures seed, virtual clock trace, decision schedule trace, input sequence,
+//! target OS/architecture, verified failing predicate metadata, and an explicit
+//! `uncontrolled_inputs` inventory. Never claims full production deterministic
+//! replay: even a 100% controlled simulation run is explicitly scoped to
+//! `controlled_sim_only`, and any unmanaged FFI, wall-clock, OS-RNG, or external
+//! I/O access downgrades replay fidelity and surfaces concrete replay limitations.
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.replay
+
+import std.collections.{Vec}
+import std.contracts.sim_caps.{active_clock, active_obs, active_rng}
+import std.fmt.{Buf, fmt_bool, fmt_i64, fmt_u64}
+import std.os.{host_arch, host_os}
+import std.rand.{next_u64}
+import std.testing.sim.{DecisionLogView}
+import std.testing.sim.contract_bridge.{
+    PredicateIdentity,
+    PredicateKind,
+    ShrinkRejectionReason,
+    VerifiedContractShrink,
+    predicate_kind_name,
+}
+import std.time.{now_mono_ns}
+
+pub const REPLAY_ENVELOPE_SCHEMA: String = "kova.sim.replay_envelope.v1"
+
+/// Classification of an unmanaged or non-deterministic boundary touched during a run.
+pub enum UncontrolledInputKind {
+    UnmanagedFfi,
+    HostWallClock,
+    HostMonotonicClock,
+    HostOsRng,
+    ExternalIo,
+    ExternalThreadScheduling,
+    HostEnvOrSignals,
+}
+
+/// Returns the canonical snake_case tag for an `UncontrolledInputKind`.
+pub fn uncontrolled_kind_name(kind: UncontrolledInputKind) -> String {
+    return match kind {
+        UncontrolledInputKind.UnmanagedFfi => "unmanaged_ffi",
+        UncontrolledInputKind.HostWallClock => "host_wall_clock",
+        UncontrolledInputKind.HostMonotonicClock => "host_monotonic_clock",
+        UncontrolledInputKind.HostOsRng => "host_os_rng",
+        UncontrolledInputKind.ExternalIo => "external_io",
+        UncontrolledInputKind.ExternalThreadScheduling => "external_thread_scheduling",
+        UncontrolledInputKind.HostEnvOrSignals => "host_env_or_signals",
+    }
+}
+
+fn uncontrolled_kind_is_opaque_external(kind: UncontrolledInputKind) -> bool {
+    return match kind {
+        UncontrolledInputKind.UnmanagedFfi => true,
+        UncontrolledInputKind.HostOsRng => true,
+        UncontrolledInputKind.ExternalIo => true,
+        _ => false,
+    }
+}
+
+/// Explicit record of an uncontrolled input or unmanaged FFI call observed during simulation.
+pub struct UncontrolledInput {
+    pub kind: UncontrolledInputKind,
+    pub symbol: String,
+    pub source_site: String,
+    pub detail: String,
+    pub at_virtual_ns: i64,
+}
+
+/// Honest fidelity classification for a simulation replay envelope.
+///
+/// None of these levels promise full production deterministic replay.
+pub enum ReplayFidelity {
+    ControlledSimOnly,
+    PartialWithLimitations,
+    UnreproducibleExternal,
+}
+
+/// Returns the canonical string tag for a `ReplayFidelity` level.
+pub fn replay_fidelity_name(fidelity: ReplayFidelity) -> String {
+    return match fidelity {
+        ReplayFidelity.ControlledSimOnly => "controlled_sim_only",
+        ReplayFidelity.PartialWithLimitations => "partial_with_limitations",
+        ReplayFidelity.UnreproducibleExternal => "unreproducible_external",
+    }
+}
+
+/// A virtual clock observation recorded into the replay envelope.
+pub struct ClockTraceEntry {
+    pub step: i64,
+    pub virtual_ns: i64,
+    pub tag: String,
+}
+
+/// A structured external/scenario input fed into a simulated workload.
+pub struct ReplayInput {
+    pub seq: i64,
+    pub kind: String,
+    pub subject: u64,
+    pub value: i64,
+    pub detail: String,
+}
+
+/// Snapshot of a single schedule decision captured from a `DecisionLogView`.
+pub struct ScheduleStepRecord {
+    pub kind: u32,
+    pub subject: u64,
+    pub value: u64,
+    pub payload_len: i64,
+}
+
+/// Predicate and shrinking attestation stored inside a `ReplayEnvelope`.
+pub struct PredicateEnvelopeRecord {
+    pub present: bool,
+    pub kind: PredicateKind,
+    pub invariant_id: u64,
+    pub fail_site: u64,
+    pub label: String,
+    pub fingerprint: u64,
+    pub pre_shrink_verified: bool,
+    pub post_shrink_verified: bool,
+    pub identity_preserved: bool,
+    pub original_steps: i64,
+    pub shrunk_steps: i64,
+    pub candidates_tested: i64,
+    pub rejected_different_predicate: i64,
+    pub rejected_passing_candidates: i64,
+    pub rejected_illegal_replays: i64,
+}
+
+fn empty_predicate_record() -> PredicateEnvelopeRecord {
+    return PredicateEnvelopeRecord {
+        present: false,
+        kind: PredicateKind.Contract,
+        invariant_id: 0,
+        fail_site: 0,
+        label: "",
+        fingerprint: 0,
+        pre_shrink_verified: false,
+        post_shrink_verified: false,
+        identity_preserved: false,
+        original_steps: 0,
+        shrunk_steps: 0,
+        candidates_tested: 0,
+        rejected_different_predicate: 0,
+        rejected_passing_candidates: 0,
+        rejected_illegal_replays: 0,
+    }
+}
+
+fn json_hex_nibble(n: u8) -> String {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn json_quote(s: String) -> String {
+    let bytes = s.as_bytes()
+    let mut out = Buf.with_capacity(builtin.lossy_to[usize](bytes.len() + 2))
+    out.push_str("\"")
+    let mut seg: i64 = 0
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b < 32 {
+            if i > seg {
+                out.push_str(s[seg..i])
+            }
+            if b == 34 {
+                out.push_str("\\\"")
+            } else if b == 92 {
+                out.push_str("\\\\")
+            } else if b == 10 {
+                out.push_str("\\n")
+            } else if b == 13 {
+                out.push_str("\\r")
+            } else if b == 9 {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_str(json_hex_nibble((b >> 4) & 15))
+                out.push_str(json_hex_nibble(b & 15))
+            }
+            seg = i + 1
+        }
+        i += 1
+    }
+    if bytes.len() > seg {
+        out.push_str(s[seg..bytes.len()])
+    }
+    out.push_str("\"")
+    return out.into_string()
+}
+
+fn decision_kind_name(kind: u32) -> String {
+    if kind == 1 { return "STEP_TASK" }
+    if kind == 2 { return "YIELD_JITTER" }
+    if kind == 3 { return "INJECT_CANCEL" }
+    if kind == 4 { return "INJECT_QUOTA_TRAP" }
+    if kind == 5 { return "INJECT_LOCK_CONTEND" }
+    if kind == 6 { return "NET_DELIVER" }
+    if kind == 7 { return "NET_DROP" }
+    if kind == 8 { return "NET_PARTITION" }
+    if kind == 9 { return "NODE_CRASH" }
+    if kind == 10 { return "NODE_REBOOT" }
+    if kind == 11 { return "CLOCK_ADVANCE" }
+    if kind == 12 { return "PAYLOAD_BYTES" }
+    return "UNKNOWN"
+}
+
+/// Verified minimized input sequence produced by `shrink_input_sequence`.
+@unique
+pub struct InputShrinkResult {
+    inputs: Vec[ReplayInput],
+    pub expected_predicate: PredicateIdentity,
+    pub original_len: i64,
+    pub candidates_tested: i64,
+    pub rejected_different_predicate: i64,
+    pub rejected_passing_candidates: i64,
+    pub pre_shrink_verified: bool,
+    pub post_shrink_verified: bool,
+    pub predicate_identity_preserved: bool,
+}
+
+impl InputShrinkResult {
+    /// Returns the number of inputs in the minimized counterexample.
+    pub fn shrunk_len(self) -> i64 {
+        return self.inputs.len()
+    }
+
+    /// Borrows the minimized input sequence as a read-only slice.
+    pub fn as_slice(self) -> []ReplayInput {
+        return self.inputs.as_slice()
+    }
+
+    /// Reads the minimized input at `index`, if in bounds.
+    pub fn get(self, index: i64) -> Option[ReplayInput] {
+        if index < 0 || index >= self.inputs.len() {
+            return None
+        }
+        let s = self.inputs.as_slice()
+        return Some(s[index])
+    }
+
+    /// Explicitly destroys the owned minimized input vector.
+    pub fn destroy(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for InputShrinkResult {
+    fn drop(move self) -> void {
+        let InputShrinkResult {
+            inputs: move inputs,
+            expected_predicate: _,
+            original_len: _,
+            candidates_tested: _,
+            rejected_different_predicate: _,
+            rejected_passing_candidates: _,
+            pre_shrink_verified: _,
+            post_shrink_verified: _,
+            predicate_identity_preserved: _,
+        } = move self
+        inputs.drop()
+    }
+}
+
+/// Delta-debugs a failing `[]ReplayInput` sequence while strictly preserving the
+/// exact failing `PredicateIdentity`.
+///
+/// The `eval` callback runs the simulation on a candidate input slice and returns:
+/// - `None` if the candidate passes (no predicate failed), or
+/// - `Some(actual_predicate)` for the FIRST failing predicate observed.
+///
+/// Any candidate that passes or fails a DIFFERENT predicate is rejected and counted.
+/// Pre-shrink and post-shrink predicate identity are independently verified.
+pub fn shrink_input_sequence(
+    inputs: []ReplayInput,
+    expected: PredicateIdentity,
+    eval: fn([]ReplayInput) -> Option[PredicateIdentity],
+) -> Result[InputShrinkResult, ShrinkRejectionReason] {
+    // 1. Pre-shrink baseline check.
+    let Some(pre_pred) = eval(inputs) else {
+        return Err(ShrinkRejectionReason.BaselinePassed)
+    }
+    if !pre_pred.matches(expected) {
+        return Err(ShrinkRejectionReason.BaselinePredicateMismatch)
+    }
+
+    let original_len = inputs.len()
+    let mut best = Vec[ReplayInput].with_capacity(original_len)
+    let mut idx: i64 = 0
+    while idx < original_len {
+        best.push(inputs[idx])
+        idx += 1
+    }
+
+    let mut candidates_tested: i64 = 0
+    let mut rejected_different: i64 = 0
+    let mut rejected_passing: i64 = 0
+
+    // 2. Delta-debugging chunk removal + value minimization loop.
+    let mut outer_changed = true
+    while outer_changed {
+        outer_changed = false
+
+        // 2a. Remove chunks (ddmin style).
+        let mut granularity: i64 = 1
+        while best.len() > 0 {
+            let n = best.len()
+            if granularity > n {
+                granularity = n
+            }
+            let width = (n + granularity - 1) / granularity
+            let mut accepted = false
+            let mut start: i64 = 0
+            while start < n {
+                let mut cand = Vec[ReplayInput].with_capacity(n)
+                let best_slice = best.as_slice()
+                let mut i: i64 = 0
+                while i < n {
+                    if i < start || i - start >= width {
+                        cand.push(best_slice[i])
+                    }
+                    i += 1
+                }
+                candidates_tested += 1
+                let eval_res = eval(cand.as_slice())
+                if let Some(actual) = eval_res {
+                    if actual.matches(expected) {
+                        best.drop()
+                        best = move cand
+                        accepted = true
+                        outer_changed = true
+                        break
+                    } else {
+                        rejected_different += 1
+                        cand.drop()
+                    }
+                } else {
+                    rejected_passing += 1
+                    cand.drop()
+                }
+                start += width
+            }
+            if accepted {
+                if granularity > 1 {
+                    granularity -= 1
+                }
+            } else {
+                if granularity >= n {
+                    break
+                }
+                granularity *= 2
+            }
+        }
+
+        // 2b. Simplify non-zero `value` fields toward 0 via binary search.
+        let mut pos: i64 = 0
+        while pos < best.len() {
+            let cur_val = best.as_slice()[pos].value
+            if cur_val > 0 {
+                let mut low: i64 = 0
+                let mut high: i64 = cur_val
+                let mut probe: i64 = 0
+                while low < high {
+                    let mut cand = Vec[ReplayInput].with_capacity(best.len())
+                    let best_slice = best.as_slice()
+                    let mut i: i64 = 0
+                    while i < best_slice.len() {
+                        let item = best_slice[i]
+                        if i == pos {
+                            cand.push(ReplayInput {
+                                seq: item.seq,
+                                kind: item.kind,
+                                subject: item.subject,
+                                value: probe,
+                                detail: item.detail,
+                            })
+                        } else {
+                            cand.push(item)
+                        }
+                        i += 1
+                    }
+                    candidates_tested += 1
+                    let eval_res = eval(cand.as_slice())
+                    if let Some(actual) = eval_res {
+                        if actual.matches(expected) {
+                            best.drop()
+                            best = move cand
+                            high = probe
+                            outer_changed = true
+                        } else {
+                            rejected_different += 1
+                            cand.drop()
+                            low = probe + 1
+                        }
+                    } else {
+                        rejected_passing += 1
+                        cand.drop()
+                        low = probe + 1
+                    }
+                    probe = low + (high - low) / 2
+                }
+            } else if cur_val < 0 {
+                let mut low: i64 = cur_val
+                let mut high: i64 = 0
+                let mut probe: i64 = 0
+                while low < high {
+                    let mut cand = Vec[ReplayInput].with_capacity(best.len())
+                    let best_slice = best.as_slice()
+                    let mut i: i64 = 0
+                    while i < best_slice.len() {
+                        let item = best_slice[i]
+                        if i == pos {
+                            cand.push(ReplayInput {
+                                seq: item.seq,
+                                kind: item.kind,
+                                subject: item.subject,
+                                value: probe,
+                                detail: item.detail,
+                            })
+                        } else {
+                            cand.push(item)
+                        }
+                        i += 1
+                    }
+                    candidates_tested += 1
+                    let eval_res = eval(cand.as_slice())
+                    if let Some(actual) = eval_res {
+                        if actual.matches(expected) {
+                            best.drop()
+                            best = move cand
+                            low = probe
+                            outer_changed = true
+                        } else {
+                            rejected_different += 1
+                            cand.drop()
+                            high = probe - 1
+                        }
+                    } else {
+                        rejected_passing += 1
+                        cand.drop()
+                        high = probe - 1
+                    }
+                    // Safe midpoint biased toward `high` (0) so `low < high` always progresses.
+                    let diff = builtin.bitcast[u64](high).wrapping_sub(builtin.bitcast[u64](low))
+                    probe = builtin.bitcast[i64](builtin.bitcast[u64](low).wrapping_add((diff + 1) / 2))
+                }
+            }
+            pos += 1
+        }
+    }
+
+    // 3. Independent post-shrink verification: confirm minimized sequence still fails
+    //    the exact same predicate as pre-shrink.
+    let Some(post_pred) = eval(best.as_slice()) else {
+        best.drop()
+        return Err(ShrinkRejectionReason.PostShrinkPassed)
+    }
+    if !post_pred.matches(pre_pred) || !post_pred.matches(expected) {
+        best.drop()
+        return Err(ShrinkRejectionReason.PostShrinkPredicateDiverged)
+    }
+
+    return Ok(InputShrinkResult {
+        inputs: move best,
+        expected_predicate: expected,
+        original_len: original_len,
+        candidates_tested: candidates_tested,
+        rejected_different_predicate: rejected_different,
+        rejected_passing_candidates: rejected_passing,
+        pre_shrink_verified: true,
+        post_shrink_verified: true,
+        predicate_identity_preserved: true,
+    })
+}
+
+/// Complete replay envelope metadata and honest uncontrolled-input ledger.
+@unique
+pub struct ReplayEnvelope {
+    seed_val: u64,
+    target_os_val: String,
+    target_arch_val: String,
+    target_platform_val: String,
+    clock_managed_val: bool,
+    rng_managed_val: bool,
+    obs_managed_val: bool,
+    sim_world_hash_val: u64,
+    schedule_transcript_hash_val: u64,
+    replay_token_val: String,
+    virtual_clock_trace: Vec[ClockTraceEntry],
+    schedule_steps: Vec[ScheduleStepRecord],
+    input_sequence: Vec[ReplayInput],
+    uncontrolled_inputs: Vec[UncontrolledInput],
+    predicate_val: PredicateEnvelopeRecord,
+}
+
+impl ReplayEnvelope {
+    /// Creates a new replay envelope for `seed`, capturing the current target OS/arch
+    /// and initial `with (clock, rng, obs)` capability management status.
+    pub fn new(seed: u64) -> ReplayEnvelope {
+        let os = host_os()
+        let arch = host_arch()
+        return ReplayEnvelope {
+            seed_val: seed,
+            target_os_val: os,
+            target_arch_val: arch,
+            target_platform_val: os + "-" + arch,
+            clock_managed_val: active_clock().is_sim(),
+            rng_managed_val: active_rng().is_sim(),
+            obs_managed_val: active_obs().is_sim(),
+            sim_world_hash_val: 0,
+            schedule_transcript_hash_val: 0,
+            replay_token_val: "",
+            virtual_clock_trace: Vec[ClockTraceEntry].new(),
+            schedule_steps: Vec[ScheduleStepRecord].new(),
+            input_sequence: Vec[ReplayInput].new(),
+            uncontrolled_inputs: Vec[UncontrolledInput].new(),
+            predicate_val: empty_predicate_record(),
+        }
+    }
+
+    /// Audits active `clock`, `rng`, and `obs` capabilities at `source_site`.
+    ///
+    /// Automatically appends any unbound host clock or OS RNG to `uncontrolled_inputs`.
+    /// Returns `true` iff all three capabilities are bound to managed simulation scopes.
+    pub fn audit_active_capabilities(mut self, source_site: String) -> bool {
+        let clk_ok = active_clock().is_sim()
+        let rng_ok = active_rng().is_sim()
+        let obs_ok = active_obs().is_sim()
+        if !clk_ok {
+            self.clock_managed_val = false
+            self.record_uncontrolled(
+                UncontrolledInputKind.HostMonotonicClock,
+                "std.time.now_mono_ns(unbound)",
+                source_site,
+                "clock capability is unbound; monotonic timestamps read live host clock",
+            )
+        }
+        if !rng_ok {
+            self.rng_managed_val = false
+            self.record_uncontrolled(
+                UncontrolledInputKind.HostOsRng,
+                "std.rand.next_u64(unbound)",
+                source_site,
+                "rng capability is unbound; random draws read non-deterministic host entropy",
+            )
+        }
+        if !obs_ok {
+            self.obs_managed_val = false
+        }
+        return clk_ok && rng_ok && obs_ok
+    }
+
+    /// Reads `std.time.now_mono_ns()`, appending to `virtual_clock_trace` when bound
+    /// to a simulation clock, or recording `HostMonotonicClock` in `uncontrolled_inputs`
+    /// if the clock capability is unbound.
+    pub fn record_clock_tick(mut self, tag: String) -> i64 {
+        let now = now_mono_ns()
+        if active_clock().is_sim() {
+            let step = self.virtual_clock_trace.len()
+            self.virtual_clock_trace.push(ClockTraceEntry {
+                step: step,
+                virtual_ns: now,
+                tag: tag,
+            })
+        } else {
+            self.clock_managed_val = false
+            self.record_uncontrolled(
+                UncontrolledInputKind.HostMonotonicClock,
+                "std.time.now_mono_ns",
+                tag,
+                "host monotonic clock read outside managed with(clock: ...) scope",
+            )
+        }
+        return now
+    }
+
+    /// Reads `std.rand.next_u64()`, recording an uncontrolled `HostOsRng` entry if
+    /// the `rng` capability is unbound.
+    pub fn record_rng_draw(mut self, tag: String) -> u64 {
+        let value = next_u64()
+        if !active_rng().is_sim() {
+            self.rng_managed_val = false
+            self.record_uncontrolled(
+                UncontrolledInputKind.HostOsRng,
+                "std.rand.next_u64",
+                tag,
+                "host OS entropy draw outside managed with(rng: ...) scope",
+            )
+        }
+        return value
+    }
+
+    /// Records a structured input event in the envelope's input sequence and returns its sequence index.
+    pub fn record_input(mut self, kind: String, subject: u64, value: i64, detail: String) -> i64 {
+        let seq = self.input_sequence.len()
+        self.input_sequence.push(ReplayInput {
+            seq: seq,
+            kind: kind,
+            subject: subject,
+            value: value,
+            detail: detail,
+        })
+        return seq
+    }
+
+    /// Records an arbitrary uncontrolled input / non-deterministic boundary.
+    pub fn record_uncontrolled(
+        mut self,
+        kind: UncontrolledInputKind,
+        symbol: String,
+        source_site: String,
+        detail: String,
+    ) -> void {
+        let vns: i64 = if self.virtual_clock_trace.len() > 0 {
+            self.virtual_clock_trace.as_slice()[self.virtual_clock_trace.len() - 1].virtual_ns
+        } else {
+            -1
+        }
+        self.uncontrolled_inputs.push(UncontrolledInput {
+            kind: kind,
+            symbol: symbol,
+            source_site: source_site,
+            detail: detail,
+            at_virtual_ns: vns,
+        })
+    }
+
+    /// Records an unmanaged FFI call outside simulation capabilities.
+    pub fn record_unmanaged_ffi(mut self, symbol: String, source_site: String, detail: String) -> void {
+        self.record_uncontrolled(UncontrolledInputKind.UnmanagedFfi, symbol, source_site, detail)
+    }
+
+    /// Records a host wall-clock access outside virtual time.
+    pub fn record_wall_clock_access(mut self, symbol: String, source_site: String, detail: String) -> void {
+        self.record_uncontrolled(UncontrolledInputKind.HostWallClock, symbol, source_site, detail)
+    }
+
+    /// Records a direct host OS RNG access outside managed `with(rng: ...)`.
+    pub fn record_os_rng_access(mut self, symbol: String, source_site: String, detail: String) -> void {
+        self.rng_managed_val = false
+        self.record_uncontrolled(UncontrolledInputKind.HostOsRng, symbol, source_site, detail)
+    }
+
+    /// Records an external I/O access (filesystem, network, process) outside `MemFs`/`SimUniverse`.
+    pub fn record_external_io(mut self, symbol: String, source_site: String, detail: String) -> void {
+        self.record_uncontrolled(UncontrolledInputKind.ExternalIo, symbol, source_site, detail)
+    }
+
+    /// Attaches the deterministic `SimWorld.transcript_hash()`.
+    pub fn attach_sim_world_hash(mut self, hash: u64) -> void {
+        self.sim_world_hash_val = hash
+    }
+
+    /// Copies the decision schedule and transcript hash from `view`.
+    pub fn attach_decision_log(mut self, view: DecisionLogView) -> void {
+        self.schedule_steps.clear()
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            if let Some(d) = view.get(i) {
+                self.schedule_steps.push(ScheduleStepRecord {
+                    kind: d.kind,
+                    subject: d.subject,
+                    value: d.value,
+                    payload_len: d.payload_len,
+                })
+            }
+            i += 1
+        }
+        self.schedule_transcript_hash_val = view.transcript_hash()
+    }
+
+    /// Attaches a verified schedule shrink result (minimized schedule, replay token,
+    /// and pre/post predicate identity attestation).
+    pub fn attach_verified_shrink(mut self, verified: VerifiedContractShrink) -> void {
+        self.attach_decision_log(verified.log())
+        self.replay_token_val = verified.replay_token()
+        let pred = verified.expected_predicate
+        self.predicate_val = PredicateEnvelopeRecord {
+            present: true,
+            kind: pred.kind,
+            invariant_id: pred.invariant_id,
+            fail_site: pred.fail_site,
+            label: pred.label,
+            fingerprint: pred.fingerprint,
+            pre_shrink_verified: verified.pre_shrink_verified,
+            post_shrink_verified: verified.post_shrink_verified,
+            identity_preserved: verified.predicate_identity_preserved,
+            original_steps: verified.original_steps(),
+            shrunk_steps: verified.shrunk_steps(),
+            candidates_tested: verified.candidates_tested(),
+            rejected_different_predicate: verified.rejected_different_predicate,
+            rejected_passing_candidates: verified.rejected_passing_candidates,
+            rejected_illegal_replays: verified.rejected_illegal_replays,
+        }
+    }
+
+    /// Attaches a verified minimized input sequence shrink result.
+    pub fn attach_input_shrink(mut self, shrunk: InputShrinkResult) -> void {
+        self.input_sequence.clear()
+        let s = shrunk.as_slice()
+        let mut i: i64 = 0
+        while i < s.len() {
+            self.input_sequence.push(s[i])
+            i += 1
+        }
+        let pred = shrunk.expected_predicate
+        self.predicate_val = PredicateEnvelopeRecord {
+            present: true,
+            kind: pred.kind,
+            invariant_id: pred.invariant_id,
+            fail_site: pred.fail_site,
+            label: pred.label,
+            fingerprint: pred.fingerprint,
+            pre_shrink_verified: shrunk.pre_shrink_verified,
+            post_shrink_verified: shrunk.post_shrink_verified,
+            identity_preserved: shrunk.predicate_identity_preserved,
+            original_steps: shrunk.original_len,
+            shrunk_steps: shrunk.shrunk_len(),
+            candidates_tested: shrunk.candidates_tested,
+            rejected_different_predicate: shrunk.rejected_different_predicate,
+            rejected_passing_candidates: shrunk.rejected_passing_candidates,
+            rejected_illegal_replays: 0,
+        }
+    }
+
+    pub fn seed(self) -> u64 { return self.seed_val }
+    pub fn target_os(self) -> String { return self.target_os_val }
+    pub fn target_arch(self) -> String { return self.target_arch_val }
+    pub fn target_platform(self) -> String { return self.target_platform_val }
+    pub fn clock_managed(self) -> bool { return self.clock_managed_val }
+    pub fn rng_managed(self) -> bool { return self.rng_managed_val }
+    pub fn obs_managed(self) -> bool { return self.obs_managed_val }
+    pub fn sim_world_hash(self) -> u64 { return self.sim_world_hash_val }
+    pub fn schedule_transcript_hash(self) -> u64 { return self.schedule_transcript_hash_val }
+    pub fn replay_token(self) -> String { return self.replay_token_val }
+    pub fn clock_trace_len(self) -> i64 { return self.virtual_clock_trace.len() }
+    pub fn schedule_len(self) -> i64 { return self.schedule_steps.len() }
+    pub fn input_len(self) -> i64 { return self.input_sequence.len() }
+    pub fn uncontrolled_count(self) -> i64 { return self.uncontrolled_inputs.len() }
+    pub fn has_uncontrolled_inputs(self) -> bool { return self.uncontrolled_inputs.len() > 0 }
+    pub fn predicate_record(self) -> PredicateEnvelopeRecord { return self.predicate_val }
+
+    pub fn uncontrolled_at(self, index: i64) -> Option[UncontrolledInput] {
+        if index < 0 || index >= self.uncontrolled_inputs.len() {
+            return None
+        }
+        return Some(self.uncontrolled_inputs.as_slice()[index])
+    }
+
+    pub fn clock_trace_at(self, index: i64) -> Option[ClockTraceEntry] {
+        if index < 0 || index >= self.virtual_clock_trace.len() {
+            return None
+        }
+        return Some(self.virtual_clock_trace.as_slice()[index])
+    }
+
+    pub fn input_at(self, index: i64) -> Option[ReplayInput] {
+        if index < 0 || index >= self.input_sequence.len() {
+            return None
+        }
+        return Some(self.input_sequence.as_slice()[index])
+    }
+
+    /// Computes the honest replay fidelity classification based on capability coverage
+    /// and recorded `uncontrolled_inputs`.
+    pub fn fidelity(self) -> ReplayFidelity {
+        let ui = self.uncontrolled_inputs.as_slice()
+        let mut i: i64 = 0
+        while i < ui.len() {
+            if uncontrolled_kind_is_opaque_external(ui[i].kind) {
+                return ReplayFidelity.UnreproducibleExternal
+            }
+            i += 1
+        }
+        if ui.len() > 0 || !self.clock_managed_val || !self.rng_managed_val || !self.obs_managed_val {
+            return ReplayFidelity.PartialWithLimitations
+        }
+        return ReplayFidelity.ControlledSimOnly
+    }
+
+    /// Returns `true` iff every tracked capability is sim-managed and zero uncontrolled
+    /// inputs were recorded (still scoped strictly to simulation, never full production).
+    pub fn is_controlled_sim_deterministic(self) -> bool {
+        return match self.fidelity() {
+            ReplayFidelity.ControlledSimOnly => true,
+            _ => false,
+        }
+    }
+
+    /// Always returns `false`: deterministic replay is scoped to controlled simulation
+    /// capabilities and NEVER promises full production deterministic replay.
+    pub fn full_production_replay_guaranteed(self) -> bool {
+        return false
+    }
+
+    /// Returns explicit human-readable replay limitations for this envelope.
+    pub fn replay_limitations(self) -> Vec[String] {
+        let mut out = Vec[String].new()
+        out.push(
+            "Scoped replay boundary: deterministic reproduction applies only within controlled SimWorld/SimUniverse capabilities on matching target platform (" +
+            self.target_platform_val +
+            "); full production deterministic replay is NOT guaranteed.",
+        )
+        if !self.clock_managed_val {
+            out.push("Unbound clock capability: monotonic clock reads hit live host time rather than virtual simulation time.")
+        }
+        if !self.rng_managed_val {
+            out.push("Unbound rng capability: random draws hit live host entropy rather than seeded deterministic RNG.")
+        }
+        if !self.obs_managed_val {
+            out.push("Unbound obs capability: observation ledger was not attached to a SimWorld transcript.")
+        }
+        let ui = self.uncontrolled_inputs.as_slice()
+        let mut i: i64 = 0
+        while i < ui.len() {
+            let entry = ui[i]
+            out.push(
+                "Uncontrolled input [" + uncontrolled_kind_name(entry.kind) + "] " +
+                entry.symbol + " at " + entry.source_site + ": " + entry.detail,
+            )
+            i += 1
+        }
+        return out
+    }
+
+    /// Formats a concise multi-line honesty report listing fidelity, target platform,
+    /// uncontrolled inputs, and replay limitations.
+    pub fn format_limitations_report(self) -> String {
+        let mut out = Buf.with_capacity(256)
+        out.push_str("replay_fidelity=" + replay_fidelity_name(self.fidelity()))
+        out.push_str(" platform=" + self.target_platform_val)
+        out.push_str(" seed=" + fmt_u64(self.seed_val))
+        out.push_str(" full_production_replay_guaranteed=false")
+        out.push_str(" uncontrolled_inputs=" + fmt_i64(self.uncontrolled_inputs.len()))
+        let lims = self.replay_limitations()
+        defer lims.drop()
+        let lim_slice = lims.as_slice()
+        let mut i: i64 = 0
+        while i < lim_slice.len() {
+            out.push_str("\n- " + lim_slice[i])
+            i += 1
+        }
+        return out.into_string()
+    }
+
+    /// Serializes the complete replay envelope to canonical, deterministic JSON.
+    pub fn to_json(self) -> String {
+        let mut out = Buf.with_capacity(512)
+        out.push_str("{\"schema\":")
+        out.push_str(json_quote(REPLAY_ENVELOPE_SCHEMA))
+        out.push_str(",\"seed\":")
+        out.push_str(fmt_u64(self.seed_val))
+        out.push_str(",\"platform\":{\"os\":")
+        out.push_str(json_quote(self.target_os_val))
+        out.push_str(",\"arch\":")
+        out.push_str(json_quote(self.target_arch_val))
+        out.push_str(",\"target\":")
+        out.push_str(json_quote(self.target_platform_val))
+        out.push_str("},\"replay_fidelity\":")
+        out.push_str(json_quote(replay_fidelity_name(self.fidelity())))
+        out.push_str(",\"full_production_replay_guaranteed\":false")
+        out.push_str(",\"capabilities\":{\"clock_managed\":")
+        out.push_str(fmt_bool(self.clock_managed_val))
+        out.push_str(",\"rng_managed\":")
+        out.push_str(fmt_bool(self.rng_managed_val))
+        out.push_str(",\"obs_managed\":")
+        out.push_str(fmt_bool(self.obs_managed_val))
+        out.push_str("},\"virtual_clock_trace\":[")
+        let clk_slice = self.virtual_clock_trace.as_slice()
+        let mut i: i64 = 0
+        while i < clk_slice.len() {
+            if i > 0 { out.push_str(",") }
+            let e = clk_slice[i]
+            out.push_str("{\"step\":")
+            out.push_str(fmt_i64(e.step))
+            out.push_str(",\"virtual_ns\":")
+            out.push_str(fmt_i64(e.virtual_ns))
+            out.push_str(",\"tag\":")
+            out.push_str(json_quote(e.tag))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"schedule_trace\":{\"steps\":")
+        out.push_str(fmt_i64(self.schedule_steps.len()))
+        out.push_str(",\"transcript_hash\":")
+        out.push_str(fmt_u64(self.schedule_transcript_hash_val))
+        out.push_str(",\"sim_world_hash\":")
+        out.push_str(fmt_u64(self.sim_world_hash_val))
+        out.push_str(",\"replay_token\":")
+        out.push_str(json_quote(self.replay_token_val))
+        out.push_str(",\"decisions\":[")
+        let sch_slice = self.schedule_steps.as_slice()
+        i = 0
+        while i < sch_slice.len() {
+            if i > 0 { out.push_str(",") }
+            let d = sch_slice[i]
+            out.push_str("{\"kind\":")
+            out.push_str(json_quote(decision_kind_name(d.kind)))
+            out.push_str(",\"subject\":")
+            out.push_str(fmt_u64(d.subject))
+            out.push_str(",\"value\":")
+            out.push_str(fmt_u64(d.value))
+            out.push_str(",\"payload_len\":")
+            out.push_str(fmt_i64(d.payload_len))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("]},\"input_sequence\":[")
+        let in_slice = self.input_sequence.as_slice()
+        i = 0
+        while i < in_slice.len() {
+            if i > 0 { out.push_str(",") }
+            let inp = in_slice[i]
+            out.push_str("{\"seq\":")
+            out.push_str(fmt_i64(inp.seq))
+            out.push_str(",\"kind\":")
+            out.push_str(json_quote(inp.kind))
+            out.push_str(",\"subject\":")
+            out.push_str(fmt_u64(inp.subject))
+            out.push_str(",\"value\":")
+            out.push_str(fmt_i64(inp.value))
+            out.push_str(",\"detail\":")
+            out.push_str(json_quote(inp.detail))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"predicate\":")
+        if !self.predicate_val.present {
+            out.push_str("null")
+        } else {
+            let p = self.predicate_val
+            out.push_str("{\"kind\":")
+            out.push_str(json_quote(predicate_kind_name(p.kind)))
+            out.push_str(",\"invariant_id\":")
+            out.push_str(fmt_u64(p.invariant_id))
+            out.push_str(",\"fail_site\":")
+            out.push_str(fmt_u64(p.fail_site))
+            out.push_str(",\"label\":")
+            out.push_str(json_quote(p.label))
+            out.push_str(",\"fingerprint\":")
+            out.push_str(fmt_u64(p.fingerprint))
+            out.push_str(",\"pre_shrink_verified\":")
+            out.push_str(fmt_bool(p.pre_shrink_verified))
+            out.push_str(",\"post_shrink_verified\":")
+            out.push_str(fmt_bool(p.post_shrink_verified))
+            out.push_str(",\"identity_preserved\":")
+            out.push_str(fmt_bool(p.identity_preserved))
+            out.push_str(",\"original_steps\":")
+            out.push_str(fmt_i64(p.original_steps))
+            out.push_str(",\"shrunk_steps\":")
+            out.push_str(fmt_i64(p.shrunk_steps))
+            out.push_str(",\"candidates_tested\":")
+            out.push_str(fmt_i64(p.candidates_tested))
+            out.push_str(",\"rejected_different_predicate\":")
+            out.push_str(fmt_i64(p.rejected_different_predicate))
+            out.push_str(",\"rejected_passing_candidates\":")
+            out.push_str(fmt_i64(p.rejected_passing_candidates))
+            out.push_str(",\"rejected_illegal_replays\":")
+            out.push_str(fmt_i64(p.rejected_illegal_replays))
+            out.push_str("}")
+        }
+        out.push_str(",\"uncontrolled_inputs\":[")
+        let ui_slice = self.uncontrolled_inputs.as_slice()
+        i = 0
+        while i < ui_slice.len() {
+            if i > 0 { out.push_str(",") }
+            let u = ui_slice[i]
+            out.push_str("{\"kind\":")
+            out.push_str(json_quote(uncontrolled_kind_name(u.kind)))
+            out.push_str(",\"symbol\":")
+            out.push_str(json_quote(u.symbol))
+            out.push_str(",\"source_site\":")
+            out.push_str(json_quote(u.source_site))
+            out.push_str(",\"detail\":")
+            out.push_str(json_quote(u.detail))
+            out.push_str(",\"at_virtual_ns\":")
+            out.push_str(fmt_i64(u.at_virtual_ns))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"replay_limitations\":[")
+        let lims = self.replay_limitations()
+        defer lims.drop()
+        let lim_slice = lims.as_slice()
+        i = 0
+        while i < lim_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(json_quote(lim_slice[i]))
+            i += 1
+        }
+        out.push_str("]}")
+        return out.into_string()
+    }
+
+    /// Explicitly destroys all owned trace and inventory buffers.
+    pub fn destroy(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for ReplayEnvelope {
+    fn drop(move self) -> void {
+        let ReplayEnvelope {
+            seed_val: _,
+            target_os_val: _,
+            target_arch_val: _,
+            target_platform_val: _,
+            clock_managed_val: _,
+            rng_managed_val: _,
+            obs_managed_val: _,
+            sim_world_hash_val: _,
+            schedule_transcript_hash_val: _,
+            replay_token_val: _,
+            virtual_clock_trace: move vct,
+            schedule_steps: move ss,
+            input_sequence: move ins,
+            uncontrolled_inputs: move ui,
+            predicate_val: _,
+        } = move self
+        vct.drop()
+        ss.drop()
+        ins.drop()
+        ui.drop()
+    }
+}
