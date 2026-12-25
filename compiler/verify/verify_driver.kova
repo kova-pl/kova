@@ -35,8 +35,10 @@ import stage1.verify.verify_receipt.{
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
     verify_axiom_definition_digest, verify_check_cached_axioms,
     verify_check_receipt_freshness, verify_compute_invalidation,
-    verify_compute_receipt_digest, verify_parse_receipt_json,
-    verify_write_shared_receipt_fields,
+    verify_compute_receipt_digest, verify_compute_tcb_evidence_digest,
+    verify_fmt_debug_guard_line, verify_fmt_target_line,
+    verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
+    verify_parse_receipt_json, verify_write_shared_receipt_fields,
 }
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
@@ -677,9 +679,6 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         report.target_functions.push(fname)
         let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
         report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
-        if bundle.uses_builtin_assume {
-            report.builtin_assume_count += 1
-        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
         let fn_has_assume = bundle.uses_builtin_assume
@@ -731,16 +730,32 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let ba_file = verify_file_for_id(file_paths, ba.span.file_id)
             let ba_line = builtin.to[i64](ba.span.line)
             let ba_col = builtin.to[i64](ba.span.col)
-            fn_ba_unique += 1
-            report.builtin_assumes.push(BuiltinAssumeReport {
-                fn_name: ba.fn_name,
-                origin_fn: ba.origin_fn,
-                call_chain: ba.call_chain,
-                propagated: ba.propagated,
-                file: ba_file,
-                line: ba_line,
-                col: ba_col,
-            })
+            let mut dup_ba = false
+            let mut dbi: i64 = 0
+            while dbi < report.builtin_assumes.len() {
+                let cur_ba = report.builtin_assumes.index_get(dbi)
+                if cur_ba.fn_name == ba.fn_name && cur_ba.origin_fn == ba.origin_fn &&
+                   cur_ba.call_chain == ba.call_chain && cur_ba.file == ba_file &&
+                   cur_ba.line == ba_line && cur_ba.col == ba_col {
+                    dup_ba = true
+                    break
+                }
+                dbi += 1
+            }
+            if !dup_ba {
+                fn_ba_unique += 1
+                report.builtin_assume_count += 1
+                report.builtin_assumes.push(BuiltinAssumeReport {
+                    fn_name: ba.fn_name,
+                    origin_fn: ba.origin_fn,
+                    call_chain: ba.call_chain,
+                    propagated: ba.propagated,
+                    file: ba_file,
+                    line: ba_line,
+                    col: ba_col,
+                })
+                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file + ":" + fmt_i64(ba_line))
+            }
         }
 
         let mut dgi: i64 = 0
@@ -795,12 +810,13 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 g_ax_copy.push(target_axioms.index_get(axi))
                 axi += 1
             }
+            let unsup_tmode = if fn_has_tp || fn_has_assume { "mode_b" } else { "unproved" }
             report.results.push(VerifyGoalReport {
                 fn_name: fname,
                 goal_name: "translate",
                 kind: "unsupported",
                 proof_mode: bundle.proof_mode,
-                trust_mode: fn_trust_mode,
+                trust_mode: unsup_tmode,
                 goal_verdict: "unknown",
                 raw_solver_verdict: "unsupported",
                 raw_solver_output: "",
@@ -826,7 +842,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 line: builtin.to[i64](bundle.span.line),
                 col: builtin.to[i64](bundle.span.col),
                 proof_mode: bundle.proof_mode,
-                trust_mode: "unproved",
+                trust_mode: unsup_tmode,
                 verdict: "unknown",
                 raw_verdict: "unsupported",
                 solver_version: report.solver_version,
@@ -1125,29 +1141,29 @@ pub fn verify_finalize_report(
                         builtin_assume_count: report.builtin_assume_count,
                         export_only: export_only,
                     }
-                    let live_ax_syms = DomainVec[String].with_capacity(8)
+                    let live_ax_pairs = DomainVec[String].with_capacity(8)
                     let mut ti: i64 = 0
                     while ti < report.targets.len() {
                         let t = report.targets.index_get(ti)
                         ti += 1
                         let mut ai: i64 = 0
                         while ai < t.used_axioms.len() {
-                            let sym = t.used_axioms.index_get(ai).symbol
+                            let pair = t.used_axioms.index_get(ai).symbol + "|" + t.fn_name
                             ai += 1
                             let mut dup = false
                             let mut di: i64 = 0
-                            while di < live_ax_syms.len() {
-                                if live_ax_syms.index_get(di) == sym { dup = true; break }
+                            while di < live_ax_pairs.len() {
+                                if live_ax_pairs.index_get(di) == pair { dup = true; break }
                                 di += 1
                             }
-                            if !dup { live_ax_syms.push(sym) }
+                            if !dup { live_ax_pairs.push(pair) }
                         }
                     }
                     let fresh = verify_check_receipt_freshness(
                         cached, report.invalidation, report.identity, live,
-                        report.axioms_source, live_ax_syms, report.stale_reasons, report.affected_targets,
+                        report.axioms_source, live_ax_pairs, report.stale_reasons, report.affected_targets,
                     )
-                    live_ax_syms.destroy()
+                    live_ax_pairs.destroy()
                     if !fresh {
                         report.is_stale = true
                         report.receipt_fresh = false
@@ -1618,18 +1634,143 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
     jb.end_array()
 }
 
+fn verify_compute_report_tcb_evidence_digest(report: VerifyReport) -> String {
+    let ax_syms = DomainVec[String].with_capacity(8)
+    let ax_ids = DomainVec[String].with_capacity(8)
+    let mut ti: i64 = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        let mut ai: i64 = 0
+        while ai < t.used_axioms.len() {
+            let u = t.used_axioms.index_get(ai)
+            ai += 1
+            let mut exists = false
+            let mut ei: i64 = 0
+            while ei < ax_syms.len() {
+                if ax_syms.index_get(ei) == u.symbol { exists = true; break }
+                ei += 1
+            }
+            if !exists {
+                ax_syms.push(u.symbol)
+                ax_ids.push(u.axiom_id)
+            }
+        }
+    }
+    let used_ax_lines = DomainVec[String].with_capacity(ax_syms.len())
+    let mut ui: i64 = 0
+    while ui < ax_syms.len() {
+        let sym = ax_syms.index_get(ui)
+        let aid = ax_ids.index_get(ui)
+        ui += 1
+        let (def_dig, _live_line) = verify_axiom_definition_digest(report.axioms_source, sym)
+        let tgts_for_ax = DomainVec[String].with_capacity(4)
+        ti = 0
+        while ti < report.targets.len() {
+            let t = report.targets.index_get(ti)
+            ti += 1
+            let mut has_ax = false
+            let mut tai: i64 = 0
+            while tai < t.used_axioms.len() {
+                if t.used_axioms.index_get(tai).symbol == sym { has_ax = true; break }
+                tai += 1
+            }
+            if has_ax { tgts_for_ax.push(t.fn_name) }
+        }
+        used_ax_lines.push(verify_fmt_tcb_axiom_line(aid, sym, def_dig, tgts_for_ax))
+        tgts_for_ax.destroy()
+    }
+
+    let tep_lines = DomainVec[String].with_capacity(4)
+    if ax_syms.len() > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "axiom_kernel", "std.contracts.axioms", VERIFY_AXIOM_KERNEL_VERSION, ax_syms.len(),
+        ))
+    }
+    if report.trusted_premises.len() > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "trusted_premise", "@trusted_premise", report.identity.verifier_version, report.trusted_premises.len(),
+        ))
+    }
+    if report.builtin_assume_count > 0 {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "builtin_assume", "builtin.assume", report.identity.verifier_version, report.builtin_assume_count,
+        ))
+    }
+    if report.solver_available && !report.scope_export_only {
+        tep_lines.push(verify_fmt_tcb_tep_line(
+            "smt_solver", report.solver_resolved, report.solver_version,
+            report.goals_proved + report.goals_failed + report.goals_timeout + report.goals_unknown,
+        ))
+    }
+
+    let mut mode_a_cnt: i64 = 0
+    let mut mode_b_cnt: i64 = 0
+    let mut unverified_cnt: i64 = 0
+    let target_lines = DomainVec[String].with_capacity(report.targets.len())
+    ti = 0
+    while ti < report.targets.len() {
+        let t = report.targets.index_get(ti)
+        ti += 1
+        if t.verdict == "proved" { mode_a_cnt += 1 }
+        else if t.verdict == "conditionally_proved" { mode_b_cnt += 1 }
+        else { unverified_cnt += 1 }
+        let t_ax_syms = DomainVec[String].with_capacity(t.used_axioms.len())
+        let mut tai: i64 = 0
+        while tai < t.used_axioms.len() {
+            t_ax_syms.push(t.used_axioms.index_get(tai).symbol)
+            tai += 1
+        }
+        target_lines.push(verify_fmt_target_line(
+            t.fn_name, t.ret_type, t.file, t.line, t.col, t.proof_mode, t.trust_mode,
+            t.verdict, t.raw_verdict, t.solver_version, t.goals_total, t.goals_proved,
+            t.goals_failed, t.trusted_premise_count, t.builtin_assume_count,
+            t.debug_guard_count, t.model_divergence, t_ax_syms, t.trusted_entry_points,
+        ))
+        t_ax_syms.destroy()
+    }
+
+    let dg_lines = DomainVec[String].with_capacity(report.debug_guards.len())
+    let mut dgi: i64 = 0
+    while dgi < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(dgi)
+        dgi += 1
+        dg_lines.push(verify_fmt_debug_guard_line(
+            dg.fn_name, dg.kind, dg.expr, dg.file, dg.line, dg.col,
+            dg.enforced_in_debug, dg.enforced_in_release, false,
+        ))
+    }
+
+    let dig = verify_compute_tcb_evidence_digest(
+        VERIFY_AXIOM_KERNEL_VERSION, ax_syms.len(), true,
+        used_ax_lines, tep_lines, true,
+        report.goals_total, report.goals_proved, report.goals_failed,
+        report.goals_timeout, report.goals_unknown, report.goals_unsupported,
+        report.goals_emitted, mode_a_cnt, mode_b_cnt, unverified_cnt,
+        dg_lines, target_lines,
+    )
+    ax_syms.destroy()
+    ax_ids.destroy()
+    used_ax_lines.destroy()
+    tep_lines.destroy()
+    target_lines.destroy()
+    dg_lines.destroy()
+    return dig
+}
+
 pub fn verify_format_json(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
+    let te_digest = verify_compute_report_tcb_evidence_digest(report)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
         report.goals_failed, report.goals_timeout, report.goals_unknown,
         report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
         report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
-        report.invalidation.invalidation_digest,
+        report.invalidation.invalidation_digest, te_digest,
     )
     let mut jb = JsonBuilder.create()
     defer jb.close()
@@ -1746,13 +1887,14 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     let vname = verify_verdict_name(verdict)
     let vslug = verify_status_slug(verdict)
     let (tmode, pclass) = verify_trust_mode_and_classification(report, verdict)
+    let te_digest = verify_compute_report_tcb_evidence_digest(report)
     let rdigest = verify_compute_receipt_digest(
         vname, vslug, report.exit_code,
         report.functions_checked, report.goals_total, report.goals_proved,
         report.goals_failed, report.goals_timeout, report.goals_unknown,
         report.goals_unsupported, report.goals_emitted, report.goals_infra_error,
         report.skipped_targets.len(), report.trusted_premises.len(), report.builtin_assume_count,
-        report.invalidation.invalidation_digest,
+        report.invalidation.invalidation_digest, te_digest,
     )
     let mut jb = JsonBuilder.create()
     defer jb.close()

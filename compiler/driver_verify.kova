@@ -52,7 +52,7 @@ import stage1.verify.verify_driver.{
 }
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
 import std.crypto.{sha256_hex}
-import std.fmt.{fmt_i64}
+import std.fmt.{fmt_i64, fmt_u64}
 import std.fs.{OsFs}
 import std.process.{Cmd, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
@@ -547,22 +547,142 @@ fn replay_is_scalar_type(ty: String) -> bool {
         ty == "bool"
 }
 
-fn replay_format_literal(ty: String, raw_val: String) -> String {
+fn replay_parse_dec_u64(s: String) -> Option[u64] {
+    let n = byte_len(s)
+    if n == 0 { return None }
+    let max_u64: u64 = 18446744073709551615
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return None }
+        let ud: u64 = builtin.lossy_to[u64](c - 48)
+        if acc > (max_u64 - ud) / 10 { return None }
+        acc = acc * 10 + ud
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
     let v = trim(raw_val)
-    if ty == "bool" { return v }
-    if (ty == "i64" || ty == "isize") && v == "-9223372036854775808" {
-        return "(-9223372036854775807 - 1)"
+    if v == "" { return None }
+    if ty == "bool" {
+        if v == "true" || v == "false" { return Some(v) }
+        return None
     }
-    if ty == "i32" && v == "-2147483648" {
-        return "(-2147483647 - 1)"
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
+        let Some(uval) = replay_parse_dec_u64(v) else { return None }
+        if ty == "u8" && uval > 255 { return None }
+        if ty == "u16" && uval > 65535 { return None }
+        if ty == "u32" && uval > 4294967295 { return None }
+        return Some(fmt_u64(uval))
     }
-    if ty == "i16" && v == "-32768" {
-        return "(-32767 - 1)"
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
+        let neg = byte_at(v, 0) == 45
+        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
+        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
+        if ty == "i8" {
+            if neg {
+                if mag > 128 { return None }
+                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 127 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i16" {
+            if neg {
+                if mag > 32768 { return None }
+                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 32767 { return None }
+            return Some(fmt_u64(mag))
+        }
+        if ty == "i32" {
+            if neg {
+                if mag > 2147483648 { return None }
+                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
+                if mag == 0 { return Some("0") }
+                return Some("-" + fmt_u64(mag))
+            }
+            if mag > 2147483647 { return None }
+            return Some(fmt_u64(mag))
+        }
+        // i64 / isize
+        if neg {
+            if mag > 9223372036854775808 { return None }
+            if mag == 9223372036854775808 {
+                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
+                return Some("(-9223372036854775807 - 1)")
+            }
+            if mag == 0 { return Some("0") }
+            return Some("-" + fmt_u64(mag))
+        }
+        if mag > 9223372036854775807 { return None }
+        return Some(fmt_u64(mag))
     }
-    if ty == "i8" && v == "-128" {
-        return "(-127 - 1)"
+    return None
+}
+
+fn replay_is_ident_char(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn replay_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn replay_find_fn_main(src: String) -> Option[(i64, i64)] {
+    let n = byte_len(src)
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(src, i)
+        if c == 34 {
+            i += 1
+            while i < n {
+                let sc = byte_at(src, i)
+                if sc == 92 { i += 2; continue }
+                if sc == 34 { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 47 {
+            i += 2
+            while i < n && byte_at(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(src, i + 1) == 42 {
+            i += 2
+            let mut depth: i64 = 1
+            while i + 1 < n && depth > 0 {
+                if byte_at(src, i) == 47 && byte_at(src, i + 1) == 42 { depth += 1; i += 2 }
+                else if byte_at(src, i) == 42 && byte_at(src, i + 1) == 47 { depth -= 1; i += 2 }
+                else { i += 1 }
+            }
+            continue
+        }
+        if i + 6 < n && byte_slice(src, i, i + 2) == "fn" {
+            let prev_ok = i == 0 || !replay_is_ident_char(byte_at(src, i - 1))
+            if prev_ok && replay_is_ws(byte_at(src, i + 2)) {
+                let mut j = i + 2
+                while j < n && replay_is_ws(byte_at(src, j)) { j += 1 }
+                if j + 4 < n && byte_slice(src, j, j + 4) == "main" {
+                    let mut k = j + 4
+                    while k < n && (byte_at(src, k) == 32 || byte_at(src, k) == 9) { k += 1 }
+                    if k < n && byte_at(src, k) == 40 {
+                        return Some((i, k + 1))
+                    }
+                }
+            }
+        }
+        i += 1
     }
-    return v
+    return None
 }
 
 fn replay_format_ret_expr(ret_ty: String, var_name: String) -> String {
@@ -580,7 +700,7 @@ fn replay_format_ret_expr(ret_ty: String, var_name: String) -> String {
     return "\"__non_scalar__\""
 }
 
-fn replay_rewrite_sut_source(src: String) -> String {
+fn replay_rewrite_sut_source(src: String) -> (String, bool, i64) {
     let mut out = src
     // Rewrite `package ...` line to `package replay_sut` (or prepend if absent).
     let n = byte_len(out)
@@ -599,14 +719,18 @@ fn replay_rewrite_sut_source(src: String) -> String {
         }
         pos = if line_end < n { line_end + 1 } else { n }
     }
+    let mut line_delta: i64 = 0
     if !found_pkg {
         out = "package replay_sut\n" + out
+        line_delta = 1
     }
     // Avoid duplicate `main()` if target file defines one.
-    if let Some(moff) = find_byte_offset(out, "fn main(", 0) {
-        out = byte_slice(out, 0, moff) + "fn __kova_replay_sut_main(" + byte_slice(out, moff + 8, byte_len(out))
+    let mut renamed_main = false
+    if let Some((mstart, mparen_end)) = replay_find_fn_main(out) {
+        out = byte_slice(out, 0, mstart) + "fn __kova_replay_sut_main(" + byte_slice(out, mparen_end, byte_len(out))
+        renamed_main = true
     }
-    return out
+    return (out, renamed_main, line_delta)
 }
 
 fn replay_extract_marker_val(stdout_s: String) -> Option[String] {
@@ -621,11 +745,12 @@ fn replay_extract_marker_val(stdout_s: String) -> Option[String] {
     return Some(trim(byte_slice(stdout_s, start, end)))
 }
 
-fn replay_fn_has_debug_ensures(report: VerifyReport, fn_name: String) -> bool {
+fn replay_goal_has_debug_ensures(report: VerifyReport, fn_name: String, file: String, line: i64, col: i64) -> bool {
     let mut i: i64 = 0
     while i < report.debug_guards.len() {
         let dg = report.debug_guards.index_get(i)
-        if dg.fn_name == fn_name && dg.kind == "ensures_debug_guard" && dg.enforced_in_debug {
+        if dg.fn_name == fn_name && dg.kind == "ensures_debug_guard" && dg.enforced_in_debug &&
+           dg.file == file && dg.line == line && dg.col == col {
             return true
         }
         i += 1
@@ -633,8 +758,35 @@ fn replay_fn_has_debug_ensures(report: VerifyReport, fn_name: String) -> bool {
     return false
 }
 
+fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, combined: String,
+                                      line_delta: i64, exclude_line: i64) -> bool {
+    let mut i: i64 = 0
+    while i < report.debug_guards.len() {
+        let dg = report.debug_guards.index_get(i)
+        i += 1
+        if dg.fn_name == fn_name && dg.kind == "requires_debug_guard" && dg.enforced_in_debug &&
+           dg.line != exclude_line {
+            let prefix = "contract violation: @requires(" + dg.expr + ") at "
+            let line_tag = ":" + fmt_i64(dg.line + line_delta)
+            if contains(combined, prefix) && contains(combined, line_tag) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn replay_cleanup_dir(tmp_root: String, sub_name: String) -> void {
+    if let Ok(fs) = OsFs.open(tmp_root) {
+        let _ = fs.remove_all(sub_name)
+        fs.destroy()
+    }
+}
+
 fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
     let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
+    let is_win = env_get("PATHEXT").is_some()
+    let bin_name = if is_win { "replay_bin.exe" } else { "replay_bin" }
     let stamp = unix_now_ms()
     let mut ri: i64 = 0
     while ri < report.results.len() {
@@ -692,7 +844,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             }
             ci += 1
         }
-        // Validate all target inputs are scalar & present in counterexample.
+        // Validate all target inputs are scalar, present, and strictly valid concrete literals.
         let mut can_replay = true
         let mut skip_reason = ""
         let arg_decls = DomainVec[String].with_capacity(tgt.inputs.len())
@@ -723,8 +875,13 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 skip_reason = "counterexample missing concrete value for parameter `" + inp.name + "`"
                 break
             }
+            let Some(lit_expr) = replay_format_literal(inp.kova_type, found_val) else {
+                can_replay = false
+                skip_reason = "counterexample value for parameter `" + inp.name + "` is not a valid concrete `" + inp.kova_type + "` literal"
+                break
+            }
             let vname = "__rp_" + fmt_i64(ini)
-            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + replay_format_literal(inp.kova_type, found_val) + "\n")
+            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + lit_expr + "\n")
             arg_names.push(vname)
         }
         if !can_replay {
@@ -764,7 +921,8 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         let _ = hps_create_directory(replay_dir)
         let sut_path = host_path_join(replay_dir, "replay_sut.kova")
         let harness_path = host_path_join(replay_dir, "replay_harness.kova")
-        let sut_rewritten_base = replay_rewrite_sut_source(sut_raw)
+        let bin_path = host_path_join(replay_dir, bin_name)
+        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(sut_raw)
         let mut invoke_body = ""
         let mut ai: i64 = 0
         while ai < arg_decls.len() {
@@ -780,13 +938,18 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         }
         arg_decls.destroy()
         arg_names.destroy()
+        let call_fn = if r.fn_name == "main" && renamed_main { "__kova_replay_sut_main" } else { r.fn_name }
+        let ret_is_scalar = replay_is_scalar_type(tgt.ret_type)
         // Expose a `pub` wrapper inside `replay_sut` so even private (non-`pub`) target functions can be replayed!
         let sut_wrapper = if tgt.ret_type == "void" {
             "\npub fn __kova_verify_replay_invoke() -> void {\n" + invoke_body +
-            "    " + r.fn_name + "(" + call_args + ")\n}\n"
+            "    " + call_fn + "(" + call_args + ")\n}\n"
+        } else if !ret_is_scalar {
+            "\npub fn __kova_verify_replay_invoke() -> void {\n" + invoke_body +
+            "    let _ = " + call_fn + "(" + call_args + ")\n}\n"
         } else {
             "\npub fn __kova_verify_replay_invoke() -> " + tgt.ret_type + " {\n" + invoke_body +
-            "    return " + r.fn_name + "(" + call_args + ")\n}\n"
+            "    return " + call_fn + "(" + call_args + ")\n}\n"
         }
         let sut_rewritten = sut_rewritten_base + sut_wrapper
         let hsrc = if tgt.ret_type == "void" {
@@ -795,6 +958,13 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             "pub fn main() -> i64 {\n" +
             "    __kova_verify_replay_invoke()\n" +
             "    println(\"__KOVA_REPLAY_OK__:void\")\n" +
+            "    return 0\n}\n"
+        } else if !ret_is_scalar {
+            "package kova_verify_replay_harness\n" +
+            "import replay_sut.{__kova_verify_replay_invoke}\n" +
+            "pub fn main() -> i64 {\n" +
+            "    __kova_verify_replay_invoke()\n" +
+            "    println(\"__KOVA_REPLAY_OK__:__non_scalar__\")\n" +
             "    return 0\n}\n"
         } else {
             "package kova_verify_replay_harness\n" +
@@ -808,6 +978,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         let w1 = driver_tool_write(sut_path, sut_rewritten)
         let w2 = driver_tool_write(harness_path, hsrc)
         if w1.is_err() || w2.is_err() {
+            replay_cleanup_dir(tmp_root, sub_name)
             r.replay = TargetReplayReport {
                 status: "replay_error",
                 model_divergence: false,
@@ -820,26 +991,56 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             ri += 1
             continue
         }
+        // Phase 1: Build replay binary separately so compile failures are NEVER misclassified as runtime traps.
+        let mut build_ok = false
+        let mut build_code: i64 = -1
+        let mut build_out = ""
+        let mut build_err = ""
+        if let Ok(mut bcmd) = Cmd.new(compiler_exe) {
+            bcmd.push_arg("build")
+            bcmd.push_arg(harness_path)
+            bcmd.push_arg("-o")
+            bcmd.push_arg(bin_path)
+            bcmd.set_timeout(Duration.from_millis(30000))
+            bcmd.set_max_output_bytes(262144)
+            if let Ok(out_b) = (move bcmd).output() {
+                build_ok = !out_b.timed_out
+                build_code = out_b.exit_code
+                build_out = out_b.stdout_str() catch { "" }
+                build_err = out_b.stderr_str() catch { "" }
+            }
+        }
+        if !build_ok || build_code != 0 {
+            replay_cleanup_dir(tmp_root, sub_name)
+            let bdetail = if trim(build_err) != "" { trim(build_err) } else { trim(build_out) }
+            r.replay = TargetReplayReport {
+                status: "replay_error",
+                model_divergence: false,
+                smt_result: smt_res,
+                runtime_result: "",
+                runtime_exit_code: build_code,
+                detail: "replay harness failed to compile: " + bdetail,
+            }
+            report.results.index_set(ri, r)
+            ri += 1
+            continue
+        }
+        // Phase 2: Execute compiled replay binary directly.
         let mut run_ok = false
         let mut run_code: i64 = -1
         let mut run_out = ""
         let mut run_err = ""
-        if let Ok(mut cmd) = Cmd.new(compiler_exe) {
-            cmd.push_arg("run")
-            cmd.push_arg(harness_path)
-            cmd.set_timeout(Duration.from_millis(30000))
-            cmd.set_max_output_bytes(262144)
-            if let Ok(out_p) = (move cmd).output() {
-                run_ok = true
+        if let Ok(mut rcmd) = Cmd.new(bin_path) {
+            rcmd.set_timeout(Duration.from_millis(30000))
+            rcmd.set_max_output_bytes(262144)
+            if let Ok(out_p) = (move rcmd).output() {
+                run_ok = !out_p.timed_out
                 run_code = out_p.exit_code
                 run_out = out_p.stdout_str() catch { "" }
                 run_err = out_p.stderr_str() catch { "" }
             }
         }
-        if let Ok(fs) = OsFs.open(tmp_root) {
-            let _ = fs.remove_all(sub_name)
-            fs.destroy()
-        }
+        replay_cleanup_dir(tmp_root, sub_name)
         if !run_ok {
             r.replay = TargetReplayReport {
                 status: "replay_error",
@@ -847,7 +1048,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: -1,
-                detail: "failed to execute replay harness with `" + compiler_exe + "`",
+                detail: "failed to execute compiled replay binary",
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -884,7 +1085,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         report.replay_diverged += 1
                         tgt.model_divergence = true
                         report.targets.index_set(tgt_idx, tgt)
-                    } else if replay_fn_has_debug_ensures(report, r.fn_name) {
+                    } else if replay_goal_has_debug_ensures(report, r.fn_name, r.file, r.line, r.col) {
                         r.replay = TargetReplayReport {
                             status: "model_divergence",
                             model_divergence: true,
@@ -942,25 +1143,34 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 }
             }
         } else if contains(combined, "contract violation: @requires(") {
-            r.replay = TargetReplayReport {
-                status: "model_divergence",
-                model_divergence: true,
-                smt_result: smt_res,
-                runtime_result: "trapped(@requires)",
-                runtime_exit_code: run_code,
-                detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime",
-            }
-            report.replay_diverged += 1
-            tgt.model_divergence = true
-            report.targets.index_set(tgt_idx, tgt)
-        } else if contains(combined, "error[E") || contains(combined, "compile error") {
-            r.replay = TargetReplayReport {
-                status: "replay_error",
-                model_divergence: false,
-                smt_result: smt_res,
-                runtime_result: "",
-                runtime_exit_code: run_code,
-                detail: "replay harness failed to compile: " + trim(run_err),
+            let is_call_req = starts_with(r.goal_name, "call_requires_")
+            let hit_entry_req = replay_trap_matches_entry_requires(report, r.fn_name, combined, line_delta, r.line)
+            let hit_callee_req = is_call_req && !hit_entry_req && (
+                contains(combined, ":" + fmt_i64(r.line + line_delta)) ||
+                contains(combined, ":" + fmt_i64(r.line))
+            )
+            if hit_callee_req {
+                r.replay = TargetReplayReport {
+                    status: "confirmed",
+                    model_divergence: false,
+                    smt_result: smt_res,
+                    runtime_result: "trapped(callee @requires, exit=" + fmt_i64(run_code) + ")",
+                    runtime_exit_code: run_code,
+                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")",
+                }
+                report.replay_confirmed += 1
+            } else {
+                r.replay = TargetReplayReport {
+                    status: "model_divergence",
+                    model_divergence: true,
+                    smt_result: smt_res,
+                    runtime_result: "trapped(@requires)",
+                    runtime_exit_code: run_code,
+                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime",
+                }
+                report.replay_diverged += 1
+                tgt.model_divergence = true
+                report.targets.index_set(tgt_idx, tgt)
             }
         } else {
             let kind_note = if contains(combined, "contract violation: @ensures(") {

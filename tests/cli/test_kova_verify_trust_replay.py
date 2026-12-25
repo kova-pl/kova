@@ -65,7 +65,7 @@ def path_without_z3() -> str:
 
 
 MOCK_SOLVER_SOURCE = """package mock_solver
-import std.io.{BufReader, Stdin, stdin}
+import std.io.{BufReader, Stdin, eprintln, stdin}
 import std.process.{current_args, env_or}
 import std.text.{contains}
 
@@ -128,6 +128,15 @@ pub fn main() -> i64 {
     if mode == "sat_nonzero" {
         println("sat")
         return 1
+    }
+    if mode == "unsat_stderr_error" {
+        println("unsat")
+        eprintln("(error \\"fatal internal bug\\")")
+        return 0
+    }
+    if mode == "unknown_nonzero" {
+        println("unknown")
+        return 2
     }
     if mode == "sat_model" {
         println("sat")
@@ -826,6 +835,325 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
             self.assertEqual(r_div_h.returncode, 10)
             self.assertIn("MODEL_DIVERGENCE", r_div_h.stdout)
+
+    def test_round2_hardening_replay_injection_build_separation_and_divergence_precision(self) -> None:
+        """Regressions for Round-1 blockers #1, #2, #3, #5 and nits."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # Blocker #1: Code injection payload in solver model -> MUST be rejected as skipped_unreplayable!
+            p_inj = tdir / "inj.kova"
+            p_inj.write_text(
+                "package inj\n"
+                "@requires(x >= 0 && x <= 100)\n"
+                "@ensures(res => res == x + 1)\n"
+                "pub fn inc_only(x: i64) -> i64 { return x + 1 }\n",
+                encoding="utf-8",
+            )
+            smt_inj = tdir / "smt_inj"
+            r_em = self.run_kova(["verify", "--emit-only", "--emit-smt", str(smt_inj), str(p_inj)])
+            self.assertEqual(r_em.returncode, 0, r_em.stderr)
+            decls = extract_smt_decl_names(sorted(smt_inj.glob("*.smt2"))[0].read_text(encoding="utf-8"))
+            px = decls["p_x"]
+            res_s = decls.get("result", "result_2")
+
+            inj_model = f'(({px} {{ println("__KOVA_REPLAY_OK__:999"); 5 }}) ({res_s} #x00000000000003e7))'
+            r_inj = self.run_kova(
+                [
+                    "verify", "--json", "--solver", str(self.mock_solver),
+                    "--replay-counterexamples", str(p_inj),
+                ],
+                env_override={"MOCK_SOLVER_MODE": "sat_model", "MOCK_MODEL_OUT": inj_model},
+            )
+            self.assertEqual(r_inj.returncode, 10, f"stdout={r_inj.stdout}\nstderr={r_inj.stderr}")
+            d_inj = json.loads(r_inj.stdout)
+            self.assertEqual(d_inj["summary"]["replay_confirmed"], 0)
+            self.assertEqual(d_inj["summary"]["replay_diverged"], 0)
+            self.assertTrue(
+                all(r["replay"]["status"] == "skipped_unreplayable" and r["replay"]["runtime_result"] == ""
+                    for r in d_inj["results"]),
+                f"Expected skipped_unreplayable on injection payload: {d_inj['results']}",
+            )
+
+            # Blocker #1b: SMT-LIB2 indexed BV `(_ bv5 64)` decodes cleanly and replays!
+            bv_idx_model = f"(({px} (_ bv5 64)) ({res_s} (_ bv999 64)))"
+            r_bvi = self.run_kova(
+                [
+                    "verify", "--json", "--solver", str(self.mock_solver),
+                    "--replay-counterexamples", str(p_inj),
+                ],
+                env_override={"MOCK_SOLVER_MODE": "sat_model", "MOCK_MODEL_OUT": bv_idx_model},
+            )
+            self.assertEqual(r_bvi.returncode, 10, f"stdout={r_bvi.stdout}\nstderr={r_bvi.stderr}")
+            d_bvi = json.loads(r_bvi.stdout)
+            self.assertTrue(d_bvi["model_divergence"])
+            self.assertTrue(
+                any(r["replay"]["status"] == "model_divergence" and r["replay"]["runtime_result"] == "6"
+                    for r in d_bvi["results"]),
+                f"Expected decoded (_ bv5 64) replay runtime_result=6: {d_bvi['results']}",
+            )
+
+            # Blocker #5: Solver stderr `(error ...)` on `unsat` AND `unknown` with exit != 0 -> INFRA_ERROR!
+            for bad_mode in ("unsat_stderr_error", "unknown_nonzero"):
+                with self.subTest(bad_mode=bad_mode):
+                    r_bad = self.run_kova(
+                        ["verify", "--json", "--solver", str(self.mock_solver), str(p_inj)],
+                        env_override={"MOCK_SOLVER_MODE": bad_mode},
+                    )
+                    self.assertEqual(r_bad.returncode, 2, f"mode={bad_mode} stdout={r_bad.stdout}\nstderr={r_bad.stderr}")
+                    d_bad = json.loads(r_bad.stdout)
+                    self.assertEqual(d_bad["verdict"], "INFRA_ERROR")
+                    self.assertTrue(all(r["raw_solver_verdict"] == "malformed" for r in d_bad["results"]))
+
+            # Blocker #2: Uncompilable replay harness (missing sibling import in replay tmpdir) -> `replay_error`, NEVER `confirmed`!
+            p_dep = tdir / "sib_mod.kova"
+            p_dep.write_text("package sib_mod\npub const K: i64 = 7\n", encoding="utf-8")
+            p_uses_dep = tdir / "uses_sib.kova"
+            p_uses_dep.write_text(
+                "package uses_sib\n"
+                "import sib_mod.{K}\n"
+                "@requires(x >= 0 && x <= 10)\n"
+                "@ensures(res => res == x + 1)\n"
+                "pub fn bad_with_dep(x: i64) -> i64 { return x + K }\n",
+                encoding="utf-8",
+            )
+            if self.z3:
+                r_uncomp = self.run_kova([
+                    "verify", "--json", "--solver", self.z3,
+                    "--replay-counterexamples", str(p_uses_dep),
+                ])
+                self.assertEqual(r_uncomp.returncode, 10, f"stdout={r_uncomp.stdout}\nstderr={r_uncomp.stderr}")
+                d_uncomp = json.loads(r_uncomp.stdout)
+                failed_u = [r for r in d_uncomp["results"] if r["status"] == "failed"]
+                self.assertTrue(failed_u)
+                self.assertTrue(
+                    all(r["replay"]["status"] == "replay_error" for r in failed_u),
+                    f"Compile failure in replay MUST be replay_error, never confirmed: {failed_u}",
+                )
+
+                # Blocker #2: i32::MIN / i16::MIN / i8::MIN, non-scalar return, and `fn main()` replay cleanly!
+                p_edge = tdir / "replay_edges.kova"
+                p_edge.write_text(
+                    "package replay_edges\n"
+                    "@requires(x == -2147483648)\n"
+                    "@ensures(res => res > 0)\n"
+                    "pub fn hit_i32_min(x: i32) -> i32 { return x }\n\n"
+                    "@requires(x == -128)\n"
+                    "@ensures(res => res > 0)\n"
+                    "pub fn hit_i8_min(x: i8) -> i8 { return x }\n\n"
+                    "@requires(x >= 0 && x <= 10)\n"
+                    "@ensures(res => res.0 > 100)\n"
+                    "pub fn hit_tuple_ret(x: i64) -> (i64, i64) { return (x, x) }\n\n"
+                    "@ensures(res => res == 1)\n"
+                    "pub fn main() -> i64 { return 0 }\n",
+                    encoding="utf-8",
+                )
+                for fn_name in ("hit_i32_min", "hit_i8_min", "hit_tuple_ret", "main"):
+                    with self.subTest(edge_fn=fn_name):
+                        r_ed = self.run_kova([
+                            "verify", "--json", "--solver", self.z3,
+                            "--replay-counterexamples", "--fn", fn_name, str(p_edge),
+                        ])
+                        self.assertEqual(r_ed.returncode, 10, f"fn={fn_name} stdout={r_ed.stdout}\nstderr={r_ed.stderr}")
+                        d_ed = json.loads(r_ed.stdout)
+                        failed_ed = [r for r in d_ed["results"] if r["status"] == "failed"]
+                        self.assertTrue(failed_ed, f"Expected failed goal for {fn_name}")
+                        self.assertTrue(
+                            all(r["replay"]["status"] == "confirmed" and not r["replay"]["model_divergence"]
+                                for r in failed_ed),
+                            f"Expected clean confirmed replay for {fn_name}: {failed_ed}",
+                        )
+
+                # Blocker #3: `call_requires_<callee>` AND ghost `@ensures` alongside passing debug `@ensures`!
+                p_prec = tdir / "replay_precision.kova"
+                p_prec.write_text(
+                    "package replay_precision\n"
+                    "import std.contracts.axioms.{GhostSet}\n\n"
+                    "@requires(x > 0)\n"
+                    "@ensures(res => res == x)\n"
+                    "pub fn must_pos(x: i64) -> i64 { return x }\n\n"
+                    "@requires(x >= 0 && x <= 10)\n"
+                    "@ensures(res => res >= 0)\n"
+                    "pub fn caller_bad_arg(x: i64) -> i64 { return must_pos(x) }\n\n"
+                    "@requires(x >= 0 && x <= 10)\n"
+                    "@ensures(res => res >= 0)\n"
+                    "@ensures(res => GhostSet[i64].empty().contains(res))\n"
+                    "pub fn ghost_ensures_fail(x: i64) -> i64 { return x }\n",
+                    encoding="utf-8",
+                )
+                for fn_name in ("caller_bad_arg", "ghost_ensures_fail"):
+                    with self.subTest(prec_fn=fn_name):
+                        r_pr = self.run_kova([
+                            "verify", "--json", "--solver", self.z3,
+                            "--replay-counterexamples", "--fn", fn_name, str(p_prec),
+                        ])
+                        self.assertEqual(r_pr.returncode, 10, f"fn={fn_name} stdout={r_pr.stdout}\nstderr={r_pr.stderr}")
+                        d_pr = json.loads(r_pr.stdout)
+                        self.assertFalse(d_pr["model_divergence"], f"Unexpected model_divergence for {fn_name}: {d_pr}")
+                        failed_pr = [r for r in d_pr["results"] if r["status"] == "failed"]
+                        self.assertTrue(failed_pr)
+                        self.assertTrue(
+                            all(r["replay"]["status"] == "confirmed" and not r["replay"]["model_divergence"]
+                                for r in failed_pr),
+                            f"Expected confirmed replay (no false model_divergence) for {fn_name}: {failed_pr}",
+                        )
+
+                # Nit: deduplicated builtin.assume across loop unrolls!
+                p_loop_ba = tdir / "loop_ba.kova"
+                p_loop_ba.write_text(
+                    "package loop_ba\n"
+                    "@requires(x >= 0 && x <= 5)\n"
+                    "@ensures(res => res >= 0)\n"
+                    "pub fn loop_with_assume(x: i64) -> i64 {\n"
+                    "    let mut i: i64 = 0\n"
+                    "    let mut acc: i64 = x\n"
+                    "    while i < 3 {\n"
+                    "        builtin.assume(acc <= 100)\n"
+                    "        acc = acc + 1\n"
+                    "        i = i + 1\n"
+                    "    }\n"
+                    "    return acc\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                r_lba = self.run_kova(["verify", "--json", "--solver", self.z3, str(p_loop_ba)])
+                self.assertEqual(r_lba.returncode, 0, f"stdout={r_lba.stdout}\nstderr={r_lba.stderr}")
+                d_lba = json.loads(r_lba.stdout)
+                self.assertEqual(d_lba["summary"]["builtin_assume_count"], 1)
+                self.assertEqual(len(d_lba["builtin_assumes"]), 1)
+                self.assertEqual(d_lba["targets"][0]["builtin_assume_count"], 1)
+
+    def test_round2_hardening_receipt_tcb_tampering_and_axiom_parser(self) -> None:
+        """Regressions for Round-1 blocker #4 (TCB/evidence receipt digest binding & axiom parser)."""
+        if not self.z3:
+            self.skipTest("z3 not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            std_copy = tdir / "std_copy"
+            shutil.copytree(ROOT / "std", std_copy)
+            p_src = tdir / "tcb_hard.kova"
+            p_src.write_text(
+                "package tcb_hard\n"
+                "import std.contracts.axioms.{GhostSet, axiom_rc_is_unique}\n\n"
+                "@requires(rc == 1)\n"
+                "@ensures(res => res && axiom_rc_is_unique(rc))\n"
+                "pub fn uses_rc(rc: u64) -> bool { return rc == 1 }\n\n"
+                "@ensures(res => !GhostSet[i64].empty().insert(k).remove(k).contains(k))\n"
+                "pub fn uses_gset_remove(k: i64) -> bool { return true }\n",
+                encoding="utf-8",
+            )
+            rec_path = tdir / "tcb_hard.receipt.json"
+            r_emit = self.run_kova(
+                ["verify", "--json", "--solver", self.z3, "--emit-receipt", str(rec_path), str(p_src)],
+                env_override={"KOVA_STD_DIR": str(std_copy)},
+            )
+            self.assertEqual(r_emit.returncode, 0, f"stdout={r_emit.stdout}\nstderr={r_emit.stderr}")
+            base_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+
+            # 1. Tampering ANY TCB/evidence/targets field MUST fail --check-receipt with STALE (exit 11)!
+            tamper_cases: list[tuple[str, dict]] = []
+            c1 = json.loads(json.dumps(base_rec))
+            c1["tcb"]["used_axioms"][0]["targets"] = ["fake_target"]
+            tamper_cases.append(("used_axioms.targets", c1))
+
+            c2 = json.loads(json.dumps(base_rec))
+            c2["tcb"]["used_axioms"][0]["axiom_id"] = "FAKE"
+            tamper_cases.append(("used_axioms.axiom_id", c2))
+
+            c3 = json.loads(json.dumps(base_rec))
+            c3["tcb"]["trusted_entry_points"] = []
+            tamper_cases.append(("trusted_entry_points", c3))
+
+            c4 = json.loads(json.dumps(base_rec))
+            c4["targets"] = []
+            tamper_cases.append(("targets_empty", c4))
+
+            c5 = json.loads(json.dumps(base_rec))
+            c5["evidence"]["debug_runtime_guards_do_not_prove"] = False
+            tamper_cases.append(("debug_guards_flag", c5))
+
+            for label, doc in tamper_cases:
+                with self.subTest(tamper=label):
+                    tp = tdir / f"tampered_{label}.json"
+                    tp.write_text(json.dumps(doc), encoding="utf-8")
+                    r_t = self.run_kova(
+                        ["verify", "--json", "--solver", self.z3, "--check-receipt", str(tp), str(p_src)],
+                        env_override={"KOVA_STD_DIR": str(std_copy)},
+                    )
+                    self.assertEqual(r_t.returncode, 11, f"Tamper `{label}` must be STALE! stdout={r_t.stdout}")
+                    d_t = json.loads(r_t.stdout)
+                    self.assertEqual(d_t["verdict"], "STALE")
+                    self.assertFalse(d_t["receipt_fresh"])
+
+            # 2. Deleting `GhostSet.remove` MUST report `"removed"` (NOT fall through to `GhostMap.remove` as `"changed"`)!
+            ax_path = std_copy / "contracts" / "axioms.kova"
+            orig_ax = ax_path.read_text(encoding="utf-8")
+            try:
+                no_gset_remove = orig_ax.replace(
+                    "    @ghost @pure @no_suspend\n"
+                    "    pub fn remove(self, key: K) -> GhostSet[K] { return GhostSet[K] { _tag: 0 } }\n",
+                    "",
+                    1,
+                )
+                self.assertNotEqual(no_gset_remove, orig_ax)
+                ax_path.write_text(no_gset_remove, encoding="utf-8")
+                r_rem = self.run_kova(
+                    ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
+                    env_override={"KOVA_STD_DIR": str(std_copy)},
+                )
+                self.assertIn(r_rem.returncode, (2, 11), f"stdout={r_rem.stdout}\nstderr={r_rem.stderr}")
+                d_rem = json.loads(r_rem.stdout)
+                self.assertIn("uses_gset_remove", d_rem["affected_targets"])
+                self.assertTrue(
+                    any("tcb axiom removed:" in s and "GhostSet.remove" in s for s in d_rem["stale_reasons"]),
+                    f"Expected `removed` (not fall-through to GhostMap.remove): {d_rem['stale_reasons']}",
+                )
+
+                # 3. Comment spoofing old `axiom_rc_is_unique` before a mutated body MUST STILL detect drift!
+                spoofed = orig_ax.replace(
+                    "@ghost @pure @no_suspend\n"
+                    "pub fn axiom_rc_is_unique(rc: u64) -> bool {\n"
+                    "    return rc == 1\n"
+                    "}",
+                    "/* pub fn axiom_rc_is_unique(rc: u64) -> bool { return rc == 1 } */\n"
+                    "@ghost @pure @no_suspend\n"
+                    "pub fn axiom_rc_is_unique(rc: u64) -> bool {\n"
+                    "    return rc <= 2\n"
+                    "}",
+                    1,
+                )
+                ax_path.write_text(spoofed, encoding="utf-8")
+                r_sp = self.run_kova(
+                    ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
+                    env_override={"KOVA_STD_DIR": str(std_copy)},
+                )
+                self.assertEqual(r_sp.returncode, 11, f"stdout={r_sp.stdout}\nstderr={r_sp.stderr}")
+                d_sp = json.loads(r_sp.stdout)
+                self.assertIn("uses_rc", d_sp["affected_targets"])
+                self.assertTrue(
+                    any("tcb axiom changed:" in s and "axiom_rc_is_unique" in s for s in d_sp["stale_reasons"]),
+                    f"Comment spoofing must not bypass axiom digest: {d_sp['stale_reasons']}",
+                )
+
+                # 4. Space before `(` (`pub fn axiom_rc_is_unique (`) MUST still locate the definition cleanly!
+                spaced = orig_ax.replace(
+                    "pub fn axiom_rc_is_unique(rc: u64)",
+                    "pub fn axiom_rc_is_unique (rc: u64)",
+                    1,
+                )
+                ax_path.write_text(spaced, encoding="utf-8")
+                rec_spaced = tdir / "spaced.receipt.json"
+                r_em_sp = self.run_kova(
+                    ["verify", "--json", "--solver", self.z3, "--emit-receipt", str(rec_spaced), str(p_src)],
+                    env_override={"KOVA_STD_DIR": str(std_copy)},
+                )
+                self.assertEqual(r_em_sp.returncode, 0, f"stdout={r_em_sp.stdout}\nstderr={r_em_sp.stderr}")
+                d_em_sp = json.loads(r_em_sp.stdout)
+                rc_ax = [u for u in d_em_sp["tcb"]["used_axioms"] if u["symbol"].endswith("axiom_rc_is_unique")][0]
+                self.assertNotEqual(rc_ax["definition_digest"], "MISSING")
+                self.assertEqual(len(rc_ax["definition_digest"]), 64)
+            finally:
+                ax_path.write_text(orig_ax, encoding="utf-8")
 
 
 if __name__ == "__main__":

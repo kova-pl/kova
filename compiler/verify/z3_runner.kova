@@ -87,6 +87,24 @@ fn z3_truncate_raw(text: String) -> String {
     return byte_slice(t, 0, 512) + "..."
 }
 
+fn z3_has_error_expr(text: String) -> bool {
+    if text == "" { return false }
+    let lines = domain_split(text, "\n")
+    let mut found = false
+    let mut i: i64 = 0
+    while i < lines.len() {
+        let line = trim(lines.index_get(i))
+        i += 1
+        if line == "" || starts_with(line, ";") { continue }
+        if starts_with(line, "(error") || contains(line, "(error ") || contains(line, "(error\"") {
+            found = true
+            break
+        }
+    }
+    lines.drop()
+    return found
+}
+
 fn z3_validate_stdout_lines(stdout_s: String, expected: String, allow_reason_info: bool) -> Option[String] {
     let lines = domain_split(stdout_s, "\n")
     let mut saw_first = false
@@ -96,7 +114,7 @@ fn z3_validate_stdout_lines(stdout_s: String, expected: String, allow_reason_inf
         let line = trim(lines.index_get(i))
         i += 1
         if line == "" || starts_with(line, ";") { continue }
-        if starts_with(line, "(error") || contains(line, "(error ") {
+        if starts_with(line, "(error") || contains(line, "(error ") || contains(line, "(error\"") {
             err_msg = Some("solver emitted error response: " + line)
             break
         }
@@ -270,6 +288,51 @@ fn z3_parse_bin_u64(bin: String) -> Option[u64] {
     return Some(acc)
 }
 
+fn z3_parse_dec_u64(dec: String) -> Option[u64] {
+    let n = byte_len(dec)
+    if n == 0 { return None }
+    let max_u64: u64 = 18446744073709551615
+    let mut acc: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(dec, i)
+        if c < 48 || c > 57 { return None }
+        let ud: u64 = builtin.lossy_to[u64](c - 48)
+        if acc > (max_u64 - ud) / 10 { return None }
+        acc = acc * 10 + ud
+        i += 1
+    }
+    return Some(acc)
+}
+
+fn z3_parse_bv_indexed_u64(t: String) -> Option[u64] {
+    let n = byte_len(t)
+    if n < 9 || !starts_with(t, "(_ bv") || byte_at(t, n - 1) != 41 {
+        return None
+    }
+    let mut i: i64 = 5
+    let val_start = i
+    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
+        i += 1
+    }
+    if i == val_start { return None }
+    let val_str = byte_slice(t, val_start, i)
+    if i >= n - 1 || !z3_is_ws(byte_at(t, i)) { return None }
+    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
+        i += 1
+    }
+    let w_start = i
+    while i < n - 1 && byte_at(t, i) >= 48 && byte_at(t, i) <= 57 {
+        i += 1
+    }
+    if i == w_start { return None }
+    while i < n - 1 && z3_is_ws(byte_at(t, i)) {
+        i += 1
+    }
+    if i != n - 1 { return None }
+    return z3_parse_dec_u64(val_str)
+}
+
 pub fn z3_decode_bv_value(raw_val: String, bits: i64, signed: bool, is_bool: bool) -> String {
     let t = trim(raw_val)
     if is_bool {
@@ -288,9 +351,17 @@ pub fn z3_decode_bv_value(raw_val: String, bits: i64, signed: bool, is_bool: boo
             uval = v
             parsed = true
         }
+    } else if starts_with(t, "(_ bv") {
+        if let Some(v) = z3_parse_bv_indexed_u64(t) {
+            uval = v
+            parsed = true
+        }
     }
     if !parsed { return t }
     if !signed {
+        if bits == 8 { return fmt_u64(uval & 255) }
+        if bits == 16 { return fmt_u64(uval & 65535) }
+        if bits == 32 { return fmt_u64(uval & 4294967295) }
         return fmt_u64(uval)
     }
     if bits == 8 {
@@ -389,6 +460,16 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
                 counterexample: ce,
             }
         }
+        if z3_has_error_expr(stderr_s) {
+            return Z3RunResult {
+                status: VERIFY_STATUS_SOLVER_ERROR,
+                raw_verdict: "malformed",
+                raw_output: raw_trimmed,
+                error_msg: "solver emitted error on stderr despite unsat output: " + z3_truncate_raw(stderr_s),
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "unsat", false) {
             return Z3RunResult {
                 status: VERIFY_STATUS_SOLVER_ERROR,
@@ -419,6 +500,16 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
                 counterexample: ce,
             }
         }
+        if z3_has_error_expr(stderr_s) {
+            return Z3RunResult {
+                status: VERIFY_STATUS_SOLVER_ERROR,
+                raw_verdict: "malformed",
+                raw_output: raw_trimmed,
+                error_msg: "solver emitted error on stderr despite sat output: " + z3_truncate_raw(stderr_s),
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "sat", false) {
             return Z3RunResult {
                 status: VERIFY_STATUS_SOLVER_ERROR,
@@ -435,7 +526,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
             if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, value_smt2, timeout_ms) {
                 if to2 {
                     model_err = "counterexample model extraction timed out"
-                } else if c2 != 0 || contains(model_out, "(error ") || starts_with(trim(model_out), "(error") {
+                } else if c2 != 0 || z3_has_error_expr(model_out) || z3_has_error_expr(e2) {
                     let mdetail = if trim(e2) != "" { trim(e2) } else { z3_truncate_raw(model_out) }
                     model_err = "counterexample model extraction failed: " + mdetail
                 } else {
@@ -480,6 +571,26 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
         }
     }
     if verdict == "unknown" {
+        if code != 0 {
+            return Z3RunResult {
+                status: VERIFY_STATUS_SOLVER_ERROR,
+                raw_verdict: "malformed",
+                raw_output: raw_trimmed,
+                error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unknown output",
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
+        if z3_has_error_expr(stderr_s) {
+            return Z3RunResult {
+                status: VERIFY_STATUS_SOLVER_ERROR,
+                raw_verdict: "malformed",
+                raw_output: raw_trimmed,
+                error_msg: "solver emitted error on stderr despite unknown output: " + z3_truncate_raw(stderr_s),
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
         if let Some(bad) = z3_validate_stdout_lines(stdout_s, "unknown", true) {
             return Z3RunResult {
                 status: VERIFY_STATUS_SOLVER_ERROR,
@@ -501,7 +612,18 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
                 counterexample: ce,
             }
         }
-        if let Ok((_c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", timeout_ms) {
+        if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", timeout_ms) {
+            if !to2 && (c2 != 0 || z3_has_error_expr(out2) || z3_has_error_expr(err2)) {
+                let edet = if trim(err2) != "" { z3_truncate_raw(err2) } else { z3_truncate_raw(out2) }
+                return Z3RunResult {
+                    status: VERIFY_STATUS_SOLVER_ERROR,
+                    raw_verdict: "malformed",
+                    raw_output: z3_truncate_raw(out2),
+                    error_msg: "solver emitted error during :reason-unknown query: " + edet,
+                    elapsed_ms: unix_now_ms() - t0,
+                    counterexample: ce,
+                }
+            }
             if to2 || z3_reason_indicates_timeout(out2) || z3_reason_indicates_timeout(err2) {
                 let is_rlim = !to2 && (z3_reason_indicates_rlimit(out2) || z3_reason_indicates_rlimit(err2))
                 return Z3RunResult {
