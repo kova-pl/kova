@@ -1241,6 +1241,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effect_report_cli
         kova_effect_diff_escape_hatches
         kova_public_effect_compat
+        kova_effects_hof_trait_ffi_xpkg
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_rt_atomic_nosuspend

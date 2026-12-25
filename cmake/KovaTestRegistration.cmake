@@ -216,6 +216,11 @@ add_test(NAME kova_public_effect_compat
             "${_keel_public_exe}")
 set_tests_properties(kova_public_effect_compat PROPERTIES TIMEOUT 300)
 
+add_test(NAME kova_effects_hof_trait_ffi_xpkg
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_effects_hof_trait_ffi_xpkg.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effects_hof_trait_ffi_xpkg PROPERTIES TIMEOUT 360)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)

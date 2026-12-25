@@ -826,9 +826,400 @@ fn driver_lint_doc_tag_pkg_context(file: String, source: String) -> (String, Str
     return (syms_nl, tests_nl)
 }
 
+struct LegacyCbAnnSpan {
+    kind: i64,
+    start_byte: i64,
+    end_byte: i64,
+    name_start: i64,
+    name_len: i64,
+    tok_idx: i64,
+}
+
+struct LegacyCbParamInfo {
+    name: String,
+    type_offset: i64,
+    existing_mask: i64,
+    add_mask: i64,
+}
+
+fn driver_lint_is_internal_pkg(tokens: DomainVec[DriverLintToken]) -> bool {
+    let mut i = 0
+    while i + 1 < tokens.len() {
+        let t = driver_lint_tok(tokens, i)
+        if t == "package" {
+            let pkg = driver_lint_tok(tokens, i + 1)
+            return pkg == "std" || pkg == "rt" || pkg == "runtime" || pkg == "stage1" || pkg == "kova_stage1"
+        }
+        if t == "fn" || t == "struct" || t == "enum" || t == "trait" || t == "impl" || t == "import" { break }
+        i += 1
+    }
+    return false
+}
+
+fn driver_lint_legacy_ann_kind(name: String) -> i64 {
+    if name == "scoped" { return 1 }
+    if name == "callback_send" { return 2 }
+    if name == "callback_sync" { return 4 }
+    return 0
+}
+
+fn driver_lint_ann_removal_bounds(source: String, at_offset: i64, end_tok_end: i64) -> (i64, i64) {
+    let slen = str_len(source)
+    let mut start = at_offset
+    let mut line_start = at_offset
+    while line_start > 0 {
+        let ch = str_at(source, line_start - 1)
+        if ch == 10 || ch == 13 { break }
+        line_start -= 1
+    }
+    let mut only_ws_before = true
+    let mut p = line_start
+    while p < at_offset {
+        let ch = str_at(source, p)
+        if ch != 32 && ch != 9 { only_ws_before = false; break }
+        p += 1
+    }
+    let mut end = end_tok_end
+    while end < slen && (str_at(source, end) == 32 || str_at(source, end) == 9) {
+        end += 1
+    }
+    if only_ws_before && end < slen && (str_at(source, end) == 10 || str_at(source, end) == 13) {
+        start = line_start
+        if str_at(source, end) == 13 && end + 1 < slen && str_at(source, end + 1) == 10 {
+            end += 2
+        } else {
+            end += 1
+        }
+    }
+    return (start, end)
+}
+
+fn driver_lint_scan_fn_param_type(tokens: DomainVec[DriverLintToken], start: i64, end: i64) -> (bool, i64) {
+    let mut idx = start
+    let mut existing = 0
+    while idx < end {
+        let t = driver_lint_tok(tokens, idx)
+        if t == "@" {
+            idx += 1
+            if idx >= end { return (false, 0) }
+            idx += 1
+            while idx + 1 < end && driver_lint_tok(tokens, idx) == "." {
+                idx += 2
+            }
+            if idx < end && driver_lint_tok(tokens, idx) == "(" {
+                let close = driver_lint_match(tokens, idx, "(", ")")
+                if close >= end { return (false, 0) }
+                idx = close + 1
+            }
+            continue
+        }
+        if t == "scoped" {
+            let nxt = driver_lint_tok(tokens, idx + 1)
+            if nxt == "." || nxt == "::" || nxt == "[" { return (false, 0) }
+            existing = existing | 1
+            idx += 1
+            continue
+        }
+        if t == "send" {
+            let nxt = driver_lint_tok(tokens, idx + 1)
+            if nxt == "." || nxt == "::" || nxt == "[" { return (false, 0) }
+            existing = existing | 2
+            idx += 1
+            continue
+        }
+        if t == "sync" {
+            let nxt = driver_lint_tok(tokens, idx + 1)
+            if nxt == "." || nxt == "::" || nxt == "[" { return (false, 0) }
+            existing = existing | 4
+            idx += 1
+            continue
+        }
+        if t == "extern" {
+            idx += 1
+            if idx < end && tokens.index_get(idx).literal { idx += 1 }
+            continue
+        }
+        break
+    }
+    if idx < end && (driver_lint_tok(tokens, idx) == "mut" || driver_lint_tok(tokens, idx) == "once") {
+        idx += 1
+    }
+    if idx + 1 < end && driver_lint_tok(tokens, idx) == "fn" && driver_lint_tok(tokens, idx + 1) == "(" {
+        return (true, existing)
+    }
+    return (false, 0)
+}
+
+fn driver_lint_mask_qual_text(mask: i64) -> String {
+    let mut out = ""
+    if (mask & 1) != 0 { out = if out == "" { "scoped" } else { out + " scoped" } }
+    if (mask & 2) != 0 { out = if out == "" { "send" } else { out + " send" } }
+    if (mask & 4) != 0 { out = if out == "" { "sync" } else { out + " sync" } }
+    return out
+}
+
+fn driver_lint_legacy_callback_fixes(items: DriverFindingIndex, file: String, source: String, tokens: DomainVec[DriverLintToken]) {
+    if driver_lint_is_internal_pkg(tokens) { return }
+    let anns = DomainVec[LegacyCbAnnSpan].new()
+    defer anns.drop()
+    let ann_names = DomainVec[String].new()
+    defer ann_names.drop()
+    let params = DomainVec[LegacyCbParamInfo].new()
+    defer params.drop()
+
+    let mut i = 0
+    while i + 2 < tokens.len() {
+        if driver_lint_tok(tokens, i) != "fn" { i += 1; continue }
+        let name_tok = tokens.index_get(i + 1)
+        if name_tok.literal || name_tok.text == "" || !driver_lint_ident(str_at(name_tok.text, 0)) { i += 1; continue }
+        let prefix = driver_lint_declaration_prefix(tokens, i)
+        if prefix >= i { i += 1; continue }
+
+        anns.clear()
+        ann_names.clear()
+        params.clear()
+
+        let mut p = prefix
+        while p < i {
+            if driver_lint_tok(tokens, p) == "@" && p + 1 < i {
+                let aname = driver_lint_tok(tokens, p + 1)
+                let kind = driver_lint_legacy_ann_kind(aname)
+                let mut end_tok = p + 1
+                let n_start = ann_names.len()
+                let mut valid_ann = true
+                if p + 2 < i && driver_lint_tok(tokens, p + 2) == "(" {
+                    let close = driver_lint_match(tokens, p + 2, "(", ")")
+                    if close >= i {
+                        valid_ann = false
+                    } else {
+                        end_tok = close
+                        if kind != 0 {
+                            let mut k = p + 3
+                            let mut expect_ident = true
+                            while k < close {
+                                let kt = tokens.index_get(k)
+                                if expect_ident {
+                                    if kt.literal || kt.text == "" || !driver_lint_ident(str_at(kt.text, 0)) {
+                                        valid_ann = false
+                                        break
+                                    }
+                                    ann_names.push(kt.text)
+                                    expect_ident = false
+                                } else if kt.text == "," {
+                                    expect_ident = true
+                                } else {
+                                    valid_ann = false
+                                    break
+                                }
+                                k += 1
+                            }
+                            if expect_ident && ann_names.len() == n_start {
+                                valid_ann = false
+                            }
+                        }
+                    }
+                }
+                if kind != 0 && valid_ann {
+                    let at_tok = tokens.index_get(p)
+                    let last_tok = tokens.index_get(end_tok)
+                    let (sb, eb) = driver_lint_ann_removal_bounds(source, at_tok.offset, last_tok.offset + str_len(last_tok.text))
+                    anns.push(LegacyCbAnnSpan {
+                        kind: kind,
+                        start_byte: sb,
+                        end_byte: eb,
+                        name_start: n_start,
+                        name_len: ann_names.len() - n_start,
+                        tok_idx: p,
+                    })
+                }
+                p = end_tok + 1
+                continue
+            }
+            p += 1
+        }
+        if anns.is_empty() { i += 1; continue }
+
+        let mut lp = i + 2
+        if lp < tokens.len() && driver_lint_tok(tokens, lp) == "[" {
+            let rb = driver_lint_match(tokens, lp, "[", "]")
+            if rb >= tokens.len() { i += 1; continue }
+            lp = rb + 1
+        }
+        if lp >= tokens.len() || driver_lint_tok(tokens, lp) != "(" { i += 1; continue }
+        let rp = driver_lint_match(tokens, lp, "(", ")")
+        if rp >= tokens.len() { i += 1; continue }
+
+        let mut ps = lp + 1
+        while ps < rp {
+            let mut pe = ps
+            let mut depth = 0
+            while pe < rp {
+                let t = driver_lint_tok(tokens, pe)
+                if t == "(" || t == "[" || t == "{" { depth += 1 }
+                else if t == ")" || t == "]" || t == "}" { if depth > 0 { depth -= 1 } }
+                else if t == "," && depth == 0 { break }
+                pe += 1
+            }
+            let mut colon = -1
+            let mut cdepth = 0
+            let mut ck = ps
+            while ck < pe {
+                let t = driver_lint_tok(tokens, ck)
+                if t == "(" || t == "[" || t == "{" { cdepth += 1 }
+                else if t == ")" || t == "]" || t == "}" { if cdepth > 0 { cdepth -= 1 } }
+                else if t == ":" && cdepth == 0 { colon = ck; break }
+                ck += 1
+            }
+            if colon > ps && colon + 1 < pe {
+                let pname = driver_lint_tok(tokens, colon - 1)
+                let (is_fn_ty, existing_mask) = driver_lint_scan_fn_param_type(tokens, colon + 1, pe)
+                if is_fn_ty {
+                    params.push(LegacyCbParamInfo {
+                        name: pname,
+                        type_offset: tokens.index_get(colon + 1).offset,
+                        existing_mask: existing_mask,
+                        add_mask: 0,
+                    })
+                }
+            }
+            ps = pe + 1
+        }
+
+        let mut all_valid = !params.is_empty()
+        let mut ai = 0
+        while ai < anns.len() && all_valid {
+            let a = anns.index_get(ai)
+            if a.name_len == 0 {
+                let mut pi = 0
+                while pi < params.len() {
+                    let mut pm = params.index_get(pi)
+                    pm.add_mask = pm.add_mask | a.kind
+                    params.set(pi, pm)
+                    pi += 1
+                }
+            } else {
+                let mut ni = 0
+                while ni < a.name_len {
+                    let target = ann_names.index_get(a.name_start + ni)
+                    let mut found = false
+                    let mut pi = 0
+                    while pi < params.len() {
+                        let mut pm = params.index_get(pi)
+                        if pm.name == target {
+                            pm.add_mask = pm.add_mask | a.kind
+                            params.set(pi, pm)
+                            found = true
+                            break
+                        }
+                        pi += 1
+                    }
+                    if !found { all_valid = false; break }
+                    ni += 1
+                }
+            }
+            ai += 1
+        }
+        if !all_valid { i = rp + 1; continue }
+
+        let fix_start = anns.index_get(0).start_byte
+        let rp_tok = tokens.index_get(rp)
+        let fix_end = rp_tok.offset + str_len(rp_tok.text)
+        if fix_start < 0 || fix_end <= fix_start || fix_end > str_len(source) { i = rp + 1; continue }
+
+        let mut replacement = ""
+        let mut cursor = fix_start
+        let mut ann_i = 0
+        let mut param_i = 0
+        while cursor < fix_end {
+            let next_ann = if ann_i < anns.len() { anns.index_get(ann_i).start_byte } else { fix_end + 1 }
+            let next_param = if param_i < params.len() { params.index_get(param_i).type_offset } else { fix_end + 1 }
+            if next_ann <= next_param && next_ann < fix_end {
+                let a = anns.index_get(ann_i)
+                if a.start_byte > cursor {
+                    replacement = replacement + str_slice(source, cursor, a.start_byte)
+                }
+                if a.end_byte > cursor { cursor = a.end_byte }
+                ann_i += 1
+            } else if next_param < fix_end {
+                let pm = params.index_get(param_i)
+                if pm.type_offset > cursor {
+                    replacement = replacement + str_slice(source, cursor, pm.type_offset)
+                    cursor = pm.type_offset
+                }
+                let missing = pm.add_mask & ~pm.existing_mask
+                if (missing & 1) != 0 { replacement = replacement + "scoped " }
+                if (missing & 2) != 0 { replacement = replacement + "send " }
+                if (missing & 4) != 0 { replacement = replacement + "sync " }
+                param_i += 1
+            } else {
+                replacement = replacement + str_slice(source, cursor, fix_end)
+                cursor = fix_end
+            }
+        }
+        if replacement == str_slice(source, fix_start, fix_end) { i = rp + 1; continue }
+
+        let mut param_desc = ""
+        let mut detail_desc = ""
+        let mut pi = 0
+        while pi < params.len() {
+            let pm = params.index_get(pi)
+            if pm.add_mask != 0 {
+                let pq = driver_lint_mask_qual_text(pm.add_mask)
+                param_desc = if param_desc == "" { pm.name } else { param_desc + ", " + pm.name }
+                let entry = "`" + pm.name + ": " + pq + " fn(...)`"
+                detail_desc = if detail_desc == "" { entry } else { detail_desc + ", " + entry }
+            }
+            pi += 1
+        }
+
+        let first_tok = tokens.index_get(anns.index_get(0).tok_idx)
+        let fn_line = tokens.index_get(i).line
+        let prefix_line = tokens.index_get(prefix).line
+        let fix_title = "migrate legacy callback annotation(s) on parameter `" + param_desc + "` to " + detail_desc
+        let mut attached = false
+        let mut fi = 0
+        while fi < items.items.len() {
+            let mut existing = items.items.index_get(fi)
+            if existing.code == "W0921" && existing.file == file &&
+                existing.line >= prefix_line && existing.line <= fn_line && existing.fix_title == "" {
+                existing.fix_title = fix_title
+                existing.fix_start = fix_start
+                existing.fix_end = fix_end
+                existing.fix_replacement = replacement
+                items.items.set(fi, existing)
+                attached = true
+                break
+            }
+            fi += 1
+        }
+        if !attached {
+            let mut item = driver_tool_error(file,
+                "legacy callback annotation on parameter `" + param_desc + "` of `" + name_tok.text +
+                "` is deprecated; use " + detail_desc + " directly on the callback parameter type")
+            item.code = "W0921"
+            item.rule = driver_lint_rule("W0921")
+            item.severity = "warning"
+            item.line = first_tok.line
+            item.col = first_tok.col
+            item.offset = first_tok.offset
+            item.length = str_len(first_tok.text)
+            if item.length == 0 { item.length = 1 }
+            item.end_line = item.line
+            item.end_col = item.col + item.length
+            item.fix_title = fix_title
+            item.fix_start = fix_start
+            item.fix_end = fix_end
+            item.fix_replacement = replacement
+            driver_push_finding(items, item)
+        }
+        i = rp + 1
+    }
+}
+
 fn driver_lint_progressive(check: DriverLintSourceCheck, file: String, source: String, tokens: DomainVec[DriverLintToken],
     symbols: DomainVec[DriverLintSymbol], items: DriverFindingIndex) {
     if (check.source_rules & LINT_SOURCE_ALLOW) != 0 {
+        driver_lint_legacy_callback_fixes(items, file, source, tokens)
         let (extra_syms, extra_tests) = driver_lint_doc_tag_pkg_context(file, source)
         let dt_report = doc_tags_analyze_file(file, source, "", extra_syms, extra_tests)
         for d in dt_report.diags.as_slice() {
