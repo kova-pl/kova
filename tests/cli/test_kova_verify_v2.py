@@ -396,6 +396,16 @@ class TestKovaVerifyV2(unittest.TestCase):
                 "    return r\n"
                 "}\n",
             ),
+            (
+                "mutate_real_via_mut_closure_in_ghost",
+                "package g17\n"
+                "pub fn f(x: i64) -> i64 {\n"
+                "    let mut r = x\n"
+                "    let mut c = || -> void { r = 99 }\n"
+                "    ghost { c() }\n"
+                "    return r\n"
+                "}\n",
+            ),
         ]
         with tempfile.TemporaryDirectory() as tmp:
             for name, src in bad_cases:
@@ -636,18 +646,49 @@ class TestKovaVerifyV2(unittest.TestCase):
                     r = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", fn_name, str(p_tt)])
                     self.assertEqual(r.returncode, 10, f"{fn_name} MUST fail: stdout={r.stdout}\nstderr={r.stderr}")
 
-            # 3. Unqualified user-defined `axiom_rc_is_unique` must NOT hijack `std.contracts.axioms`.
+            # 3. Unqualified user-defined `axiom_rc_is_unique` and free `contains(GhostSet, ...)`
+            #    must NOT hijack `std.contracts.axioms`; user GhostSet helpers & `@ghost fn` lemmas
+            #    with `return` inside `ghost { ... }` must inline and prove cleanly.
             p_hijack = Path(tmp) / "no_hijack.kova"
             p_hijack.write_text(
                 "package no_hijack\n"
+                "import std.contracts.axioms.{GhostSet}\n"
                 "@pure @no_suspend\n"
                 "pub fn axiom_rc_is_unique(rc: u64) -> bool { return false }\n"
                 "@ensures(res => res == true)\n"
-                "pub fn f() -> bool { return axiom_rc_is_unique(1) }\n",
+                "pub fn f() -> bool { return axiom_rc_is_unique(1) }\n"
+                "@ghost @pure @no_suspend\n"
+                "pub fn contains(s: GhostSet[u64], k: u64) -> bool { return false }\n"
+                "@ensures(res => res == 1)\n"
+                "pub fn hijack_free_contains(k: u64) -> i64 {\n"
+                "    @ghost let s = GhostSet[u64].empty().insert(k)\n"
+                "    ghost { assert(contains(s, k)) }\n"
+                "    return 1\n"
+                "}\n"
+                "@ghost @pure @no_suspend\n"
+                "pub fn make_pair(a: u64, b: u64) -> GhostSet[u64] {\n"
+                "    return GhostSet[u64].empty().insert(a).insert(b)\n"
+                "}\n"
+                "@ghost @pure @no_suspend\n"
+                "pub fn my_ghost_lemma(x: i64) -> bool { return x > 0 }\n"
+                "@requires(x > 0)\n"
+                "@ensures(res => res == x)\n"
+                "pub fn good_ghost_helpers(x: i64, a: u64, b: u64) -> i64 {\n"
+                "    @ghost let p = make_pair(a, b)\n"
+                "    ghost {\n"
+                "        assert(p.contains(a) && p.contains(b))\n"
+                "        assert(my_ghost_lemma(x))\n"
+                "    }\n"
+                "    return x\n"
+                "}\n",
                 encoding="utf-8",
             )
             r_hj = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", "f", str(p_hijack)])
             self.assertEqual(r_hj.returncode, 10, f"hijack MUST fail: stdout={r_hj.stdout}\nstderr={r_hj.stderr}")
+            r_hj2 = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", "hijack_free_contains", str(p_hijack)])
+            self.assertEqual(r_hj2.returncode, 10, f"free contains hijack MUST fail: stdout={r_hj2.stdout}\nstderr={r_hj2.stderr}")
+            r_ghelp = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", "good_ghost_helpers", str(p_hijack)])
+            self.assertEqual(r_ghelp.returncode, 0, f"good_ghost_helpers MUST prove: stdout={r_ghelp.stdout}\nstderr={r_ghelp.stderr}")
 
             # 4. Returning GhostMap/GhostSet works; raw GhostSet struct literal is private-field rejected.
             p_gret = Path(tmp) / "ghost_ret.kova"

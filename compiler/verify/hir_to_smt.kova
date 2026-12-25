@@ -1409,7 +1409,11 @@ fn hir_type_is_std_axioms(hir: TypedHir, tid: TypeId) -> bool {
 fn hir_fn_is_std_axioms(hir: TypedHir, f: HirFunc) -> bool {
     if f.is_extern { return false }
     let lstr = hir.pool.sym_text(f.link_sym)
-    return starts_with(lstr, "kova_fn_std_contracts_axioms__")
+    if starts_with(lstr, "kova_fn_std_contracts_axioms__") { return true }
+    if starts_with(lstr, "kova_fn_std_contracts_axioms$h") { return true }
+    if contains(lstr, "__std_contracts_axioms$h") { return true }
+    if f.owner_type_id != HIR_NONE && hir_type_is_std_axioms(hir, f.owner_type_id) { return true }
+    return false
 }
 
 fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (bool, SymVal, VerifyCtx) {
@@ -1418,14 +1422,17 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
         return (false, sym_void(), ctx)
     }
     let callee = ctx.hir.funcs.index_get(hir_i64(callee_id))
+    if !hir_fn_is_std_axioms(ctx.hir, callee) {
+        return (false, sym_void(), ctx)
+    }
     let raw_name = ctx.hir.pool.sym_text(callee.name_sym)
     let mname = verify_short_callable_name(raw_name)
     let astart = hir_i64(e.data1)
     let alen = hir_i64(e.data2)
     let ret_ty = smt_type_from_hir(ctx.hir, e.type_id)
 
-    let mut is_gset_owner = ret_ty.is_ghost_set
-    let mut is_gmap_owner = ret_ty.is_ghost_map
+    let mut is_gset_owner = starts_with(raw_name, "GhostSet.")
+    let mut is_gmap_owner = starts_with(raw_name, "GhostMap.")
     if !is_gset_owner && !is_gmap_owner && callee.owner_type_id != HIR_NONE &&
        hir_i64(callee.owner_type_id) < ctx.hir.pool.types.len() &&
        hir_type_is_std_axioms(ctx.hir, callee.owner_type_id) {
@@ -1435,14 +1442,6 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
         } else { ctx.hir.pool.sym_text(orow.name_sym) }
         if oname == "GhostSet" || starts_with(oname, "GhostSet$") { is_gset_owner = true }
         if oname == "GhostMap" || starts_with(oname, "GhostMap$") { is_gmap_owner = true }
-    }
-    if !is_gset_owner && !is_gmap_owner && alen >= 1 {
-        let a0_eid = ctx.hir.extra_u32.index_get(astart)
-        if a0_eid != HIR_NONE && hir_i64(a0_eid) < ctx.hir.exprs.len() {
-            let a0_ty = smt_type_from_hir(ctx.hir, ctx.hir.exprs.index_get(hir_i64(a0_eid)).type_id)
-            if a0_ty.is_ghost_set { is_gset_owner = true }
-            if a0_ty.is_ghost_map { is_gmap_owner = true }
-        }
     }
 
     // ── Native SMT Array Theory for `GhostSet[K]` ─────────────────────────────
@@ -1871,11 +1870,14 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
         callee_st.set(lk, bound)
         pi += 1
     }
-    // Isolate callee evaluation from any caller contract `self` / `result` overrides.
+    // Isolate callee evaluation from any caller contract `self` / `result` overrides
+    // and caller `in_ghost_eval` (callee `return` only exits the callee, never runtime CF).
     let saved_self_ov = ctx.has_self_override
     let saved_res_ov = ctx.has_param_result
+    let saved_ghost_eval = ctx.in_ghost_eval
     ctx.has_self_override = false
     ctx.has_param_result = false
+    ctx.in_ghost_eval = false
 
     // Check callee's `@requires` contracts at the call site!
     let mut ci: i64 = 0
@@ -1891,6 +1893,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
             if ctx.unsupported != "" {
                 ctx.has_self_override = saved_self_ov
                 ctx.has_param_result = saved_res_ov
+                ctx.in_ghost_eval = saved_ghost_eval
                 return (sym_void(), ctx)
             }
             ctx.add_vc(
@@ -1909,13 +1912,16 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
             if ctx.unsupported != "" {
                 ctx.has_self_override = saved_self_ov
                 ctx.has_param_result = saved_res_ov
+                ctx.in_ghost_eval = saved_ghost_eval
                 return (sym_void(), ctx)
             }
             ctx.script.add_assert(smt_implies(callee_st.path_cond, cv.expr))
+            let base_reason = "inlined callee `" + cname + "` @trusted_premise"
+            let full_reason = if c.reason != "" { base_reason + ": " + c.reason } else { base_reason }
             ctx.trusted_premises.push(TrustedPremiseRecord {
                 fn_name: ctx.cur_fn_name,
                 expr: c.source_text,
-                reason: "inlined callee `" + cname + "` @trusted_premise",
+                reason: full_reason,
                 span: c.span,
             })
         }
@@ -1930,6 +1936,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     ctx.inline_depth -= 1
     ctx.has_self_override = saved_self_ov
     ctx.has_param_result = saved_res_ov
+    ctx.in_ghost_eval = saved_ghost_eval
     defer end_st.destroy()
     if ctx.unsupported != "" { return (sym_void(), ctx) }
 
@@ -1949,7 +1956,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
         let (npfx, n0) = ctx.fresh_name("call_ret")
         ctx = n0
         copy_aggregate_fields_between(caller_st, npfx, end_st, final_val.prefix)
-        final_val.prefix = npfx
+        final_val = rebase_sym_val_prefix(final_val, final_val.prefix, npfx)
     }
     return (final_val, ctx)
 }
