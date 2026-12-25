@@ -27,7 +27,7 @@ import stage1.kova_hir_model.{
 }
 import stage1.kova_hir_pool.{
     HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
-    HIR_TY_DYN, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
+    HIR_TY_ARRAY, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_i64,
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
@@ -220,12 +220,56 @@ fn h2c_has_drop_glue(ctx: H2cCtx, hir_ty: u32, depth: i64) -> bool {
         } else { trow.second }
         return h2c_has_drop_glue(ctx, ok_ty, depth + 1) || h2c_has_drop_glue(ctx, err_ty, depth + 1)
     }
+    if trow.kind == HIR_TY_ARRAY {
+        return hir_i64(trow.second) > 0 && h2c_has_drop_glue(ctx, trow.first, depth + 1)
+    }
+    if trow.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(trow.extra_len) {
+            if h2c_has_drop_glue(ctx, ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ti)), depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+        return false
+    }
+    if trow.kind == HIR_TY_ENUM && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
+        defer targs.drop()
+        let mut ai: i64 = 0
+        while ai < hir_i64(trow.extra_len) {
+            targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ai)))
+            ai += 1
+        }
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = ctx.hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let raw_pty = ctx.hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                let pty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_pty, targs) } else { raw_pty }
+                if h2c_has_drop_glue(ctx, pty, depth + 1) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
+        return false
+    }
     if trow.kind == HIR_TY_STRUCT && trow.def_id != HIR_NONE && hir_i64(trow.def_id) < ctx.hir.types.len() {
         let td = ctx.hir.types.index_get(hir_i64(trow.def_id))
+        let targs = DomainVec[u32].with_capacity(hir_i64(trow.extra_len))
+        defer targs.drop()
+        let mut ai: i64 = 0
+        while ai < hir_i64(trow.extra_len) {
+            targs.push(ctx.hir.pool.extra_at(trow.extra_start + h2c_u32(ai)))
+            ai += 1
+        }
         let mut fi: i64 = 0
         while fi < hir_i64(td.field_len) {
             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
-            if h2c_has_drop_glue(ctx, fd.type_id, depth + 1) { return true }
+            let fty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
+            if h2c_has_drop_glue(ctx, fty, depth + 1) { return true }
             fi += 1
         }
     }
