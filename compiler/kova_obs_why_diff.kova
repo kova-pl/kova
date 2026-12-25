@@ -1,0 +1,1064 @@
+//! Offline `kova obs why` & two-capture version-guarded `kova obs diff` engine (KOV-1888).
+//!
+//! Consumes KOBS v2 recordings (including `#949` post-commit wait-chain & lock events)
+//! without depending on eBPF probes, enforcing RFC 0046 / RFC 0031 evidence honesty:
+//! 1. Complete causal chain -> `confirmed_causal` (`high` confidence)
+//! 2. Missing wakeup / broken edge -> distinguishes `candidate` vs `unknown` (never fabricates confirmed causality)
+//! 3. Clock / timestamp drift -> `clock_drift_degraded` (`low` confidence, timing delta withheld)
+//! 4. Incompatible build / schema / registry versions -> `diff` refuses and forbids numeric delta (`delta: null`)
+//! 5. Every explanation item carries a traceable `evidence_ref` pointing back to bundle/build/seq/event/task/resource/wait_gen/site.
+
+package kova_stage1
+
+import kova_obs_core.{
+    KovaObsHeader, KovaObsIdentity, KovaObsRecord, kova_obs_decode,
+    kova_obs_event_name, kova_obs_wire_identity,
+}
+import kova_obs_cards.{KovaObsLocEnrichment, kova_obs_sensitive}
+import obs_agent_stream.{obs_agent_quote}
+import obs_client
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+pub const KOVA_OBS_FLAG_CLOCK_DRIFT: u64 = 16
+
+pub struct KovaObsCompatHeader {
+    pub valid_magic: bool,
+    pub abi_major: u64,
+    pub abi_minor: u64,
+    pub header_bytes: u64,
+    pub slot_bytes: u64,
+    pub registry_version: u64,
+    pub machine: u64,
+    pub build_id_kind: u64,
+    pub build_id: String,
+    pub run_id: String,
+    pub worker_id: u64,
+    pub dropped_events: u64,
+    pub clock_kind: u64,
+    pub flags: u64,
+    pub bundle: String,
+}
+
+pub struct KovaObsWhyItem {
+    pub id: String,
+    pub classification: String,
+    pub confidence: String,
+    pub role: String,
+    pub summary: String,
+    pub ref_kind: String,
+    pub seq: u64,
+    pub event_name: String,
+    pub task_id: u32,
+    pub resource_id: u64,
+    pub wait_gen: u64,
+    pub site_id: u32,
+    pub peer_seq: u64,
+    pub drift_ns: i64,
+    pub loc: String,
+    pub fn_name: String,
+}
+
+pub struct KovaObsWhySummary {
+    pub bundle: String,
+    pub build_id: String,
+    pub run_id: String,
+    pub worker_id: u64,
+    pub schema_major: u64,
+    pub schema_minor: u64,
+    pub registry_version: u64,
+    pub mode: String,
+    pub target_task: u32,
+    pub root_blocker_task: u64,
+    pub classification: String,
+    pub confidence: String,
+    pub coverage: String,
+    pub dropped_events: u64,
+    pub missing_wakeup: bool,
+    pub broken_edges: u64,
+    pub clock_drift_detected: bool,
+    pub clock_drift_ns: i64,
+    pub wait_us_valid: bool,
+    pub wait_us: i64,
+    pub total_wait_us: i64,
+    pub wait_count: i64,
+    pub confirmed_waits: i64,
+    pub unresolved_waits: i64,
+    pub lock_contentions: i64,
+    pub alloc_bytes: i64,
+    pub primary_seq: u64,
+    pub primary_event: String,
+    pub primary_resource: u64,
+    pub primary_wait_gen: u64,
+    pub primary_site: u32,
+    pub primary_loc: String,
+    pub primary_fn: String,
+}
+
+fn kowd_quote(value: String) -> String {
+    if kova_obs_sensitive(value) { return "\"[REDACTED]\"" }
+    return obs_agent_quote(value)
+}
+
+fn kowd_ticks_to_ns_signed(from_ticks: u64, to_ticks: u64, rate: u64) -> i64 {
+    let eff_rate: u64 = if rate == 0 { 1000000000 } else { rate }
+    let neg = to_ticks < from_ticks
+    let diff = if neg { from_ticks - to_ticks } else { to_ticks - from_ticks }
+    let sec = diff / eff_rate
+    let rem = diff % eff_rate
+    let ns_u64: u64 = if sec > 9000000000 { 9000000000000000000 } else { sec * 1000000000 + (rem * 1000000000) / eff_rate }
+    let ns = builtin.lossy_to[i64](ns_u64)
+    return if neg { -ns } else { ns }
+}
+
+pub fn kova_obs_probe_compat(bundle: String, data: []u8) -> KovaObsCompatHeader {
+    if data.len() < 128 || obs_read_le(data, 0, 4) != 0x53424f4b {
+        return KovaObsCompatHeader {
+            valid_magic: false, abi_major: 0, abi_minor: 0, header_bytes: 0,
+            slot_bytes: 0, registry_version: 0, machine: 0, build_id_kind: 0, build_id: "",
+            run_id: "", worker_id: 0, dropped_events: 0, clock_kind: 0, flags: 0,
+            bundle: bundle,
+        }
+    }
+    let id = kova_obs_wire_identity(data, 8, 24) catch {
+        KovaObsIdentity { machine: obs_read_le(data, 8, 2), kind: obs_read_le(data, 10, 1), id: "" }
+    }
+    return KovaObsCompatHeader {
+        valid_magic: true,
+        abi_major: obs_read_le(data, 4, 1),
+        abi_minor: obs_read_le(data, 5, 1),
+        header_bytes: obs_read_le(data, 6, 2),
+        slot_bytes: obs_read_le(data, 120, 2),
+        registry_version: obs_read_le(data, 12, 4),
+        machine: id.machine,
+        build_id_kind: id.kind,
+        build_id: id.id,
+        run_id: obs_hex(data[88..104], 16),
+        worker_id: obs_read_le(data, 104, 4),
+        dropped_events: obs_read_le(data, 112, 8),
+        clock_kind: obs_read_le(data, 122, 2),
+        flags: obs_read_le(data, 124, 4),
+        bundle: bundle,
+    }
+}
+
+fn kowd_item_json(bundle: String, build_id: String, worker_id: u64, item: KovaObsWhyItem, compact: bool) -> String {
+    let mut loc_part = ""
+    if item.loc != "" { loc_part = ",\"loc\":" + kowd_quote(item.loc) }
+    if !compact && item.fn_name != "" { loc_part = loc_part + ",\"fn\":" + kowd_quote(item.fn_name) }
+    let summary_part = if compact { "" } else { ",\"summary\":" + kowd_quote(item.summary) }
+    return "{\"id\":" + kowd_quote(item.id) +
+        ",\"classification\":" + kowd_quote(item.classification) +
+        ",\"confidence\":" + kowd_quote(item.confidence) +
+        ",\"role\":" + kowd_quote(item.role) +
+        summary_part +
+        f",\"peer_event_id\":{item.peer_seq},\"drift_ns\":{item.drift_ns}" +
+        ",\"evidence_ref\":{\"kind\":" + kowd_quote(item.ref_kind) +
+        ",\"bundle\":" + kowd_quote(bundle) +
+        ",\"build_id\":" + kowd_quote(build_id) +
+        f",\"seq\":{item.seq},\"event_id\":{item.seq}" +
+        ",\"event\":" + kowd_quote(item.event_name) +
+        f",\"task_id\":{item.task_id},\"resource_id\":{item.resource_id},\"wait_gen\":{item.wait_gen},\"worker_id\":{worker_id},\"site_id\":{item.site_id}" +
+        loc_part + "}}"
+}
+
+fn kowd_analyze_recording(
+    bundle: String,
+    h: KovaObsHeader,
+    mut events: Vec[KovaObsRecord],
+    mode: String,
+    requested_task: u32,
+    resolve: fn(u32) -> KovaObsLocEnrichment,
+    mut items: Vec[KovaObsWhyItem],
+) -> KovaObsWhySummary {
+    let mut clock_drift = h.clock_kind == 0 || (h.flags & KOVA_OBS_FLAG_CLOCK_DRIFT) != 0
+    let mut worst_drift_ns: i64 = 0
+    let mut drift_seq: u64 = 0
+    let mut drift_peer_seq: u64 = 0
+    let mut drift_task: u32 = 0
+    let mut drift_site: u32 = 0
+    let mut drift_event_name = ""
+
+    let mut wait_count: i64 = 0
+    let mut confirmed_waits: i64 = 0
+    let mut unresolved_waits: i64 = 0
+    let mut lock_contentions: i64 = 0
+    let mut alloc_bytes: i64 = 0
+    let mut total_wait_ns: i64 = 0
+
+    // Pass 1: Detect sequential tick drift and compute aggregate behavioral counts.
+    let mut prev_ticks: u64 = 0
+    let mut have_prev = false
+    let n = events.len()
+    for i in 0..n {
+        let ev = events.index_get(i)
+        let seq = h.first_seq + builtin.lossy_to[u64](i)
+        if have_prev && ev.ticks < prev_ticks {
+            let d = kowd_ticks_to_ns_signed(prev_ticks, ev.ticks, h.ticks_per_second)
+            clock_drift = true
+            if d < worst_drift_ns || worst_drift_ns == 0 {
+                worst_drift_ns = d
+                drift_seq = seq
+                drift_peer_seq = if seq > 0 { seq - 1 } else { 0 }
+                drift_task = ev.task_id
+                drift_site = ev.loc_id
+                drift_event_name = kova_obs_event_name(ev.kind)
+            }
+        }
+        prev_ticks = ev.ticks
+        have_prev = true
+
+        if ev.kind == 0x1003 { wait_count += 1 }
+        if ev.kind == 0x1009 { lock_contentions += 1 }
+        if ev.kind == 0x2001 {
+            alloc_bytes += builtin.lossy_to[i64](ev.arg1)
+        }
+    }
+
+    // Pass 2: Pair all parks with strictly matching unparks (same task_id & wait_gen).
+    for i in 0..n {
+        let ev = events.index_get(i)
+        if ev.kind != 0x1003 { continue }
+        let mut matched = false
+        for j in 0..n {
+            if j == i { continue }
+            let cand = events.index_get(j)
+            if cand.kind == 0x1004 && cand.task_id == ev.task_id && cand.arg1 == ev.arg1 {
+                matched = true
+                let d = kowd_ticks_to_ns_signed(ev.ticks, cand.ticks, h.ticks_per_second)
+                if d < 0 {
+                    clock_drift = true
+                    if d < worst_drift_ns || worst_drift_ns == 0 {
+                        worst_drift_ns = d
+                        drift_seq = h.first_seq + builtin.lossy_to[u64](j)
+                        drift_peer_seq = h.first_seq + builtin.lossy_to[u64](i)
+                        drift_task = cand.task_id
+                        drift_site = cand.loc_id
+                        drift_event_name = kova_obs_event_name(cand.kind)
+                    }
+                } else {
+                    total_wait_ns += d
+                }
+                if cand.arg0 != 0 && h.dropped_events == 0 && !clock_drift {
+                    confirmed_waits += 1
+                } else {
+                    unresolved_waits += 1
+                }
+                break
+            }
+        }
+        if !matched {
+            unresolved_waits += 1
+        }
+    }
+
+    // Pass 3: Select primary target wait/stall event for `why`.
+    // Priority for waits: latest UNRESOLVED (active stuck) wait > latest drifted wait > latest completed wait,
+    // so an earlier completed wait (gen=1) never hides a later stuck wait (gen=2).
+    let mut best_unresolved_park: i64 = -1
+    let mut best_drifted_park: i64 = -1
+    let mut best_any_park: i64 = -1
+    let mut best_unresolved_contend: i64 = -1
+    let mut best_any_contend: i64 = -1
+    let mut target_orphan_unpark_idx: i64 = -1
+    let mut target_slow_idx: i64 = -1
+    let mut slowest_ns: u64 = 0
+    let mut target_mem_idx: i64 = -1
+    let mut largest_mem: u64 = 0
+
+    for i in 0..n {
+        let ev = events.index_get(i)
+        if requested_task != 0 && ev.task_id != requested_task { continue }
+        if ev.kind == 0x1003 {
+            best_any_park = i
+            let mut matched_wake: i64 = -1
+            for j in 0..n {
+                if j == i { continue }
+                let c = events.index_get(j)
+                if c.kind == 0x1004 && c.task_id == ev.task_id && c.arg1 == ev.arg1 {
+                    matched_wake = j
+                    break
+                }
+            }
+            if matched_wake < 0 {
+                best_unresolved_park = i
+            } else if events.index_get(matched_wake).ticks < ev.ticks {
+                best_drifted_park = i
+            }
+        }
+        if ev.kind == 0x1009 {
+            best_any_contend = i
+            let mut matched_wake: i64 = -1
+            for j in 0..n {
+                if j == i { continue }
+                let c = events.index_get(j)
+                if c.kind == 0x1004 && c.task_id == ev.task_id && c.arg1 == ev.arg1 {
+                    matched_wake = j
+                    break
+                }
+            }
+            if matched_wake < 0 {
+                best_unresolved_contend = i
+            }
+        }
+        if ev.kind == 0x1004 && target_orphan_unpark_idx < 0 { target_orphan_unpark_idx = i }
+        if ev.kind == 0x1002 && ev.arg0 >= slowest_ns {
+            slowest_ns = ev.arg0
+            target_slow_idx = i
+        }
+        if ev.kind == 0x2001 && ev.arg1 >= largest_mem {
+            largest_mem = ev.arg1
+            target_mem_idx = i
+        }
+    }
+    let target_park_idx: i64 = if best_unresolved_park >= 0 {
+        best_unresolved_park
+    } else if best_drifted_park >= 0 {
+        best_drifted_park
+    } else {
+        best_any_park
+    }
+    let target_contend_idx: i64 = if best_unresolved_contend >= 0 {
+        best_unresolved_contend
+    } else {
+        best_any_contend
+    }
+
+    let mut target_task: u32 = requested_task
+    let mut root_blocker: u64 = 0
+    let mut classification = "unknown"
+    let mut confidence = "low"
+    let mut coverage = if h.dropped_events == 0 { "complete" } else { "partial" }
+    let mut missing_wakeup = false
+    let mut broken_edges: u64 = 0
+    let mut wait_us_valid = false
+    let mut wait_us: i64 = 0
+    let mut primary_seq: u64 = h.first_seq
+    let mut primary_event = "bundle"
+    let mut primary_resource: u64 = 0
+    let mut primary_wait_gen: u64 = 0
+    let mut primary_site: u32 = 0
+    let mut primary_loc = ""
+    let mut primary_fn = ""
+
+    if mode == "mem" && target_mem_idx >= 0 {
+        let mev = events.index_get(target_mem_idx)
+        let mseq = h.first_seq + builtin.lossy_to[u64](target_mem_idx)
+        let enrich = resolve(mev.loc_id)
+        target_task = mev.task_id
+        primary_seq = mseq
+        primary_event = kova_obs_event_name(mev.kind)
+        primary_resource = mev.arg0 >> 32
+        primary_site = mev.loc_id
+        primary_loc = enrich.loc
+        primary_fn = enrich.fn_name
+        if clock_drift {
+            classification = "clock_drift_degraded"
+            confidence = "low"
+        } else if h.dropped_events == 0 {
+            classification = "confirmed_causal"
+            confidence = "high"
+        } else {
+            classification = "candidate"
+            confidence = "low"
+            coverage = "partial"
+        }
+        items.push(KovaObsWhyItem {
+            id: f"mem-{mseq}",
+            classification: classification,
+            confidence: confidence,
+            role: "memory_alloc",
+            summary: f"task {mev.task_id} borrowed {mev.arg1}B in arena {mev.arg0 >> 32}",
+            ref_kind: "event_record",
+            seq: mseq,
+            event_name: primary_event,
+            task_id: mev.task_id,
+            resource_id: primary_resource,
+            wait_gen: 0,
+            site_id: mev.loc_id,
+            peer_seq: 0,
+            drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+            loc: enrich.loc,
+            fn_name: enrich.fn_name,
+        })
+    } else if target_park_idx >= 0 || target_contend_idx >= 0 {
+        let wait_idx = if target_park_idx >= 0 { target_park_idx } else { target_contend_idx }
+        let wait_ev = events.index_get(wait_idx)
+        let wait_seq = h.first_seq + builtin.lossy_to[u64](wait_idx)
+        let wait_gen = wait_ev.arg1
+        target_task = wait_ev.task_id
+
+        // Find paired lock_contended if wait_ev is park, so we recover the exact lock_addr (from #949 rt_sched.c).
+        let mut lock_id = wait_ev.arg0
+        let mut contend_idx: i64 = if wait_ev.kind == 0x1009 { wait_idx } else { -1 }
+        if contend_idx < 0 {
+            for j in 0..n {
+                let c = events.index_get(j)
+                if c.kind == 0x1009 && c.task_id == wait_ev.task_id && c.arg1 == wait_gen {
+                    contend_idx = j
+                    lock_id = c.arg0
+                    break
+                }
+            }
+        }
+
+        // Track chronological active lock_acquire/lock_release state on lock_id BEFORE wait_idx,
+        // so released prior holders and future acquires after wait_idx are never falsely blamed.
+        let mut holder_idx: i64 = -1
+        let mut holder_task: u32 = 0
+        if lock_id != 0 {
+            for j in 0..wait_idx {
+                let c = events.index_get(j)
+                if c.arg0 != lock_id { continue }
+                if c.kind == 0x100a && c.task_id != 0 {
+                    if c.task_id != wait_ev.task_id {
+                        holder_idx = j
+                        holder_task = c.task_id
+                    } else {
+                        holder_idx = -1
+                        holder_task = 0
+                    }
+                } else if c.kind == 0x100b {
+                    if holder_idx >= 0 && (c.task_id == holder_task || c.task_id == 0) {
+                        holder_idx = -1
+                        holder_task = 0
+                    }
+                }
+            }
+        }
+
+        // Find lock_release by the active holder on lock_id AFTER wait_idx.
+        let mut release_idx: i64 = -1
+        if holder_idx >= 0 {
+            let htask = events.index_get(holder_idx).task_id
+            for j in (wait_idx + 1)..n {
+                let c = events.index_get(j)
+                if c.kind == 0x100b && c.arg0 == lock_id && c.task_id == htask {
+                    release_idx = j
+                    break
+                }
+            }
+        }
+
+        // Find strictly matching unpark (same task_id AND same wait_gen!).
+        let mut wake_idx: i64 = -1
+        for j in 0..n {
+            if j == wait_idx { continue }
+            let c = events.index_get(j)
+            if c.kind == 0x1004 && c.task_id == wait_ev.task_id && c.arg1 == wait_gen {
+                wake_idx = j
+                break
+            }
+        }
+
+        let wait_enrich = resolve(wait_ev.loc_id)
+        primary_seq = wait_seq
+        primary_event = kova_obs_event_name(wait_ev.kind)
+        primary_resource = lock_id
+        primary_wait_gen = wait_gen
+        primary_site = wait_ev.loc_id
+        primary_loc = wait_enrich.loc
+        primary_fn = wait_enrich.fn_name
+
+        if wake_idx >= 0 {
+            let wake_ev = events.index_get(wake_idx)
+            let wake_seq = h.first_seq + builtin.lossy_to[u64](wake_idx)
+            let wake_enrich = resolve(wake_ev.loc_id)
+            let delta_ns = kowd_ticks_to_ns_signed(wait_ev.ticks, wake_ev.ticks, h.ticks_per_second)
+            if delta_ns < 0 {
+                clock_drift = true
+                if delta_ns < worst_drift_ns || worst_drift_ns == 0 {
+                    worst_drift_ns = delta_ns
+                    drift_seq = wake_seq
+                    drift_peer_seq = wait_seq
+                    drift_task = wake_ev.task_id
+                    drift_site = wake_ev.loc_id
+                    drift_event_name = kova_obs_event_name(wake_ev.kind)
+                }
+            } else if !clock_drift {
+                wait_us = delta_ns / 1000
+                wait_us_valid = true
+            }
+
+            if wake_ev.arg0 != 0 {
+                root_blocker = wake_ev.arg0
+            } else if holder_idx >= 0 {
+                root_blocker = builtin.to[u64](events.index_get(holder_idx).task_id)
+            }
+
+            if clock_drift {
+                classification = "clock_drift_degraded"
+                confidence = "low"
+                wait_us_valid = false
+            } else if h.dropped_events == 0 && root_blocker != 0 {
+                classification = "confirmed_causal"
+                confidence = "high"
+            } else {
+                classification = "candidate"
+                confidence = "low"
+                coverage = "partial"
+                if root_blocker == 0 { broken_edges += 1 }
+            }
+
+            items.push(KovaObsWhyItem {
+                id: f"wait-{wait_seq}",
+                classification: classification,
+                confidence: confidence,
+                role: "wait_begin",
+                summary: f"task {wait_ev.task_id} parked on resource {lock_id} (wait_gen={wait_gen})",
+                ref_kind: "wait_chain_record",
+                seq: wait_seq,
+                event_name: kova_obs_event_name(wait_ev.kind),
+                task_id: wait_ev.task_id,
+                resource_id: lock_id,
+                wait_gen: wait_gen,
+                site_id: wait_ev.loc_id,
+                peer_seq: wake_seq,
+                drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+                loc: wait_enrich.loc,
+                fn_name: wait_enrich.fn_name,
+            })
+
+            if holder_idx >= 0 {
+                let holder_ev = events.index_get(holder_idx)
+                let holder_seq = h.first_seq + builtin.lossy_to[u64](holder_idx)
+                let holder_enrich = resolve(holder_ev.loc_id)
+                let peer = if release_idx >= 0 { h.first_seq + builtin.lossy_to[u64](release_idx) } else { wake_seq }
+                items.push(KovaObsWhyItem {
+                    id: f"holder-{holder_seq}",
+                    classification: classification,
+                    confidence: confidence,
+                    role: "lock_holder",
+                    summary: f"task {holder_ev.task_id} held lock {lock_id}",
+                    ref_kind: "wait_chain_record",
+                    seq: holder_seq,
+                    event_name: kova_obs_event_name(holder_ev.kind),
+                    task_id: holder_ev.task_id,
+                    resource_id: lock_id,
+                    wait_gen: holder_ev.arg1,
+                    site_id: holder_ev.loc_id,
+                    peer_seq: peer,
+                    drift_ns: 0,
+                    loc: holder_enrich.loc,
+                    fn_name: holder_enrich.fn_name,
+                })
+            }
+
+            items.push(KovaObsWhyItem {
+                id: f"wake-{wake_seq}",
+                classification: classification,
+                confidence: confidence,
+                role: "wake_edge",
+                summary: f"task {root_blocker} woke task {wake_ev.task_id} (wait_gen={wait_gen})",
+                ref_kind: "wait_chain_record",
+                seq: wake_seq,
+                event_name: kova_obs_event_name(wake_ev.kind),
+                task_id: wake_ev.task_id,
+                resource_id: lock_id,
+                wait_gen: wait_gen,
+                site_id: wake_ev.loc_id,
+                peer_seq: wait_seq,
+                drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+                loc: wake_enrich.loc,
+                fn_name: wake_enrich.fn_name,
+            })
+        } else {
+            // Wakeup edge is MISSING (or only mismatched wait_gen exists).
+            missing_wakeup = true
+            broken_edges += 1
+            coverage = "partial"
+            if holder_idx >= 0 {
+                let holder_ev = events.index_get(holder_idx)
+                let holder_seq = h.first_seq + builtin.lossy_to[u64](holder_idx)
+                let holder_enrich = resolve(holder_ev.loc_id)
+                root_blocker = builtin.to[u64](holder_ev.task_id)
+                classification = if clock_drift { "clock_drift_degraded" } else { "candidate" }
+                confidence = if h.dropped_events == 0 && !clock_drift { "medium" } else { "low" }
+                items.push(KovaObsWhyItem {
+                    id: f"candidate-wait-{wait_seq}",
+                    classification: classification,
+                    confidence: confidence,
+                    role: "candidate_blocker",
+                    summary: f"candidate blocker task {holder_ev.task_id} held lock {lock_id}, but matching wake (wait_gen={wait_gen}) is missing",
+                    ref_kind: "wait_chain_record",
+                    seq: wait_seq,
+                    event_name: kova_obs_event_name(wait_ev.kind),
+                    task_id: wait_ev.task_id,
+                    resource_id: lock_id,
+                    wait_gen: wait_gen,
+                    site_id: wait_ev.loc_id,
+                    peer_seq: holder_seq,
+                    drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+                    loc: wait_enrich.loc,
+                    fn_name: wait_enrich.fn_name,
+                })
+                items.push(KovaObsWhyItem {
+                    id: f"candidate-holder-{holder_seq}",
+                    classification: "candidate",
+                    confidence: confidence,
+                    role: "lock_holder_candidate",
+                    summary: f"task {holder_ev.task_id} acquired lock {lock_id}",
+                    ref_kind: "wait_chain_record",
+                    seq: holder_seq,
+                    event_name: kova_obs_event_name(holder_ev.kind),
+                    task_id: holder_ev.task_id,
+                    resource_id: lock_id,
+                    wait_gen: holder_ev.arg1,
+                    site_id: holder_ev.loc_id,
+                    peer_seq: wait_seq,
+                    drift_ns: 0,
+                    loc: holder_enrich.loc,
+                    fn_name: holder_enrich.fn_name,
+                })
+            } else {
+                classification = "unknown"
+                confidence = "low"
+                items.push(KovaObsWhyItem {
+                    id: f"unknown-wait-{wait_seq}",
+                    classification: "unknown",
+                    confidence: "low",
+                    role: "unclosed_wait",
+                    summary: f"UNKNOWN blocker: task {wait_ev.task_id} parked on resource {lock_id} (wait_gen={wait_gen}) with missing wake and no corroborated holder",
+                    ref_kind: "wait_chain_record",
+                    seq: wait_seq,
+                    event_name: kova_obs_event_name(wait_ev.kind),
+                    task_id: wait_ev.task_id,
+                    resource_id: lock_id,
+                    wait_gen: wait_gen,
+                    site_id: wait_ev.loc_id,
+                    peer_seq: 0,
+                    drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+                    loc: wait_enrich.loc,
+                    fn_name: wait_enrich.fn_name,
+                })
+            }
+            items.push(KovaObsWhyItem {
+                id: f"missing-wake-{wait_seq}",
+                classification: "unknown",
+                confidence: "low",
+                role: "missing_wakeup",
+                summary: f"matching unpark edge missing for park seq={wait_seq} (wait_gen={wait_gen}, dropped={h.dropped_events})",
+                ref_kind: "gap_record",
+                seq: wait_seq,
+                event_name: kova_obs_event_name(wait_ev.kind),
+                task_id: wait_ev.task_id,
+                resource_id: lock_id,
+                wait_gen: wait_gen,
+                site_id: wait_ev.loc_id,
+                peer_seq: 0,
+                drift_ns: 0,
+                loc: wait_enrich.loc,
+                fn_name: wait_enrich.fn_name,
+            })
+        }
+    } else if target_orphan_unpark_idx >= 0 {
+        let uev = events.index_get(target_orphan_unpark_idx)
+        let useq = h.first_seq + builtin.lossy_to[u64](target_orphan_unpark_idx)
+        let uenrich = resolve(uev.loc_id)
+        target_task = uev.task_id
+        missing_wakeup = true
+        broken_edges += 1
+        coverage = "partial"
+        classification = "unknown"
+        confidence = "low"
+        primary_seq = useq
+        primary_event = kova_obs_event_name(uev.kind)
+        primary_wait_gen = uev.arg1
+        primary_site = uev.loc_id
+        primary_loc = uenrich.loc
+        primary_fn = uenrich.fn_name
+        items.push(KovaObsWhyItem {
+            id: f"orphan-unpark-{useq}",
+            classification: "unknown",
+            confidence: "low",
+            role: "missing_wait_begin",
+            summary: f"UNKNOWN wait cause: orphan unpark seq={useq} for task {uev.task_id} (wait_gen={uev.arg1}) has no matching park edge",
+            ref_kind: "gap_record",
+            seq: useq,
+            event_name: primary_event,
+            task_id: uev.task_id,
+            resource_id: 0,
+            wait_gen: uev.arg1,
+            site_id: uev.loc_id,
+            peer_seq: 0,
+            drift_ns: 0,
+            loc: uenrich.loc,
+            fn_name: uenrich.fn_name,
+        })
+    } else if mode == "slow" && target_slow_idx >= 0 {
+        let sev = events.index_get(target_slow_idx)
+        let sseq = h.first_seq + builtin.lossy_to[u64](target_slow_idx)
+        let senrich = resolve(sev.loc_id)
+        target_task = sev.task_id
+        primary_seq = sseq
+        primary_event = kova_obs_event_name(sev.kind)
+        primary_site = sev.loc_id
+        primary_loc = senrich.loc
+        primary_fn = senrich.fn_name
+        wait_us = builtin.lossy_to[i64](sev.arg0 / 1000)
+        wait_us_valid = !clock_drift
+        if clock_drift {
+            classification = "clock_drift_degraded"
+            confidence = "low"
+        } else if h.dropped_events == 0 {
+            classification = "confirmed_causal"
+            confidence = "high"
+        } else {
+            classification = "candidate"
+            confidence = "low"
+            coverage = "partial"
+        }
+        items.push(KovaObsWhyItem {
+            id: f"slow-{sseq}",
+            classification: classification,
+            confidence: confidence,
+            role: "slow_poll",
+            summary: f"task {sev.task_id} slow poll {sev.arg0 / 1000}us",
+            ref_kind: "event_record",
+            seq: sseq,
+            event_name: primary_event,
+            task_id: sev.task_id,
+            resource_id: sev.arg1,
+            wait_gen: 0,
+            site_id: sev.loc_id,
+            peer_seq: 0,
+            drift_ns: if clock_drift { worst_drift_ns } else { 0 },
+            loc: senrich.loc,
+            fn_name: senrich.fn_name,
+        })
+    } else {
+        missing_wakeup = true
+        coverage = "partial"
+        classification = "unknown"
+        confidence = "low"
+        items.push(KovaObsWhyItem {
+            id: "unknown-no-wait-evidence",
+            classification: "unknown",
+            confidence: "low",
+            role: "missing_wait_begin",
+            summary: f"UNKNOWN: no matching wait or stall records retained in capture (dropped={h.dropped_events})",
+            ref_kind: "bundle_slice",
+            seq: h.first_seq,
+            event_name: "bundle",
+            task_id: requested_task,
+            resource_id: 0,
+            wait_gen: 0,
+            site_id: 0,
+            peer_seq: 0,
+            drift_ns: 0,
+            loc: "",
+            fn_name: "",
+        })
+    }
+
+    if clock_drift {
+        let denrich = resolve(drift_site)
+        items.push(KovaObsWhyItem {
+            id: f"clock-drift-{drift_seq}",
+            classification: "clock_drift_degraded",
+            confidence: "low",
+            role: "clock_drift",
+            summary: if worst_drift_ns < 0 {
+                f"timestamp regressed by {worst_drift_ns}ns at seq={drift_seq} (confidence downgraded)"
+            } else {
+                f"unreliable or drifted clock header (clock_kind={h.clock_kind}, flags={h.flags})"
+            },
+            ref_kind: if drift_event_name != "" { "wait_chain_record" } else { "bundle_slice" },
+            seq: if drift_event_name != "" { drift_seq } else { h.first_seq },
+            event_name: if drift_event_name != "" { drift_event_name } else { "header" },
+            task_id: drift_task,
+            resource_id: primary_resource,
+            wait_gen: primary_wait_gen,
+            site_id: drift_site,
+            peer_seq: drift_peer_seq,
+            drift_ns: worst_drift_ns,
+            loc: denrich.loc,
+            fn_name: denrich.fn_name,
+        })
+    }
+
+    if !wait_us_valid && !clock_drift && total_wait_ns > 0 {
+        wait_us = total_wait_ns / 1000
+        wait_us_valid = true
+    }
+
+    return KovaObsWhySummary {
+        bundle: bundle,
+        build_id: h.identity.id,
+        run_id: h.run_id,
+        worker_id: h.worker_id,
+        schema_major: 2,
+        schema_minor: 0,
+        registry_version: h.registry_version,
+        mode: mode,
+        target_task: target_task,
+        root_blocker_task: root_blocker,
+        classification: classification,
+        confidence: confidence,
+        coverage: coverage,
+        dropped_events: h.dropped_events,
+        missing_wakeup: missing_wakeup,
+        broken_edges: broken_edges,
+        clock_drift_detected: clock_drift,
+        clock_drift_ns: worst_drift_ns,
+        wait_us_valid: wait_us_valid,
+        wait_us: wait_us,
+        total_wait_us: if !clock_drift { total_wait_ns / 1000 } else { 0 },
+        wait_count: wait_count,
+        confirmed_waits: confirmed_waits,
+        unresolved_waits: unresolved_waits,
+        lock_contentions: lock_contentions,
+        alloc_bytes: alloc_bytes,
+        primary_seq: primary_seq,
+        primary_event: primary_event,
+        primary_resource: primary_resource,
+        primary_wait_gen: primary_wait_gen,
+        primary_site: primary_site,
+        primary_loc: primary_loc,
+        primary_fn: primary_fn,
+    }
+}
+
+pub fn kova_obs_render_why(
+    bundle: String,
+    h: KovaObsHeader,
+    mut events: Vec[KovaObsRecord],
+    mode: String,
+    requested_task: u32,
+    format: String,
+    tokens: i64,
+    resolve: fn(u32) -> KovaObsLocEnrichment,
+) -> String {
+    let mut items = Vec[KovaObsWhyItem].new()
+    defer items.drop()
+    let s = kowd_analyze_recording(bundle, h, mut events, mode, requested_task, resolve, mut items)
+    let limit = if tokens > 0 { tokens * 4 } else { 4800 }
+    let wait_field = if s.wait_us_valid { f"{s.wait_us}" } else { "null" }
+
+    if format == "text" {
+        let mut out = f"obs_why  mode={s.mode}  bundle=" + kowd_quote(s.bundle) +
+            f"\nclassification={s.classification}  confidence={s.confidence}  coverage={s.coverage}  lost={s.dropped_events}" +
+            f"\ntarget_task={s.target_task}  root_blocker={s.root_blocker_task}  wait_us={wait_field}" +
+            f"\nmissing_wakeup={s.missing_wakeup}  clock_drift={s.clock_drift_detected}  drift_ns={s.clock_drift_ns}"
+        if byte_len(out) > limit {
+            let brief = f"obs_why {s.classification} {s.confidence} lost={s.dropped_events} truncated=true"
+            return if byte_len(brief) <= limit { brief } else { "" }
+        }
+        for i in 0..items.len() {
+            let it = items.index_get(i)
+            let line = f"\n  [{it.classification}/{it.confidence}] {it.role}: {it.summary} (ref={it.ref_kind}:seq={it.seq},task={it.task_id},res={it.resource_id},gen={it.wait_gen})"
+            if byte_len(out) + byte_len(line) <= limit {
+                out = out + line
+            }
+        }
+        return out
+    }
+
+    let head = "{\"v\":2,\"schema\":\"kova.obs-why.v2\",\"kind\":\"obs_why\",\"mode\":" + kowd_quote(s.mode) +
+        ",\"capture\":" + kowd_quote(s.bundle) +
+        ",\"build_id\":" + kowd_quote(s.build_id) +
+        ",\"classification\":" + kowd_quote(s.classification) +
+        ",\"confidence\":" + kowd_quote(s.confidence) +
+        ",\"coverage\":" + kowd_quote(s.coverage) +
+        f",\"lost\":{s.dropped_events},\"target_task_id\":{s.target_task},\"root_blocker_task_id\":{s.root_blocker_task}" +
+        f",\"wait_us\":{wait_field},\"missing_wakeup\":{s.missing_wakeup},\"broken_edges\":{s.broken_edges}" +
+        f",\"clock_drift_detected\":{s.clock_drift_detected},\"clock_drift_ns\":{s.clock_drift_ns}"
+
+    // Try full explanations, then compact explanations, then primary item only.
+    for pass in 0..3 {
+        let compact = pass >= 1
+        let max_items = if pass == 2 && items.len() > 1 { 1 } else { items.len() }
+        let mut arr = ""
+        for i in 0..max_items {
+            if i > 0 { arr = arr + "," }
+            arr = arr + kowd_item_json(s.bundle, s.build_id, s.worker_id, items.index_get(i), compact)
+        }
+        let clipped = pass > 0 || max_items < items.len()
+        let candidate = head + ",\"explanations\":[" + arr + f"],\"truncated\":{clipped}}}"
+        if byte_len(candidate) <= limit { return candidate }
+    }
+    let minimal = head + ",\"explanations\":[],\"truncated\":true}"
+    return if byte_len(minimal) <= limit { minimal } else { "" }
+}
+
+pub struct KovaObsDiffPairResult {
+    pub output: String,
+    pub ok: bool,
+}
+
+fn kowd_compat_ref_json(c: KovaObsCompatHeader) -> String {
+    return "{\"kind\":\"bundle_slice\",\"bundle\":" + kowd_quote(c.bundle) +
+        ",\"build_id\":" + kowd_quote(c.build_id) +
+        f",\"schema_version\":\"{c.abi_major}.{c.abi_minor}\",\"registry_version\":{c.registry_version},\"worker_id\":{c.worker_id},\"dropped_events\":{c.dropped_events}}}"
+}
+
+pub fn kova_obs_render_diff_pair(
+    base_bundle: String,
+    base_data: []u8,
+    head_bundle: String,
+    head_data: []u8,
+    format: String,
+    tokens: i64,
+    resolve_base: fn(u32) -> KovaObsLocEnrichment,
+    resolve_head: fn(u32) -> KovaObsLocEnrichment,
+) -> Result[KovaObsDiffPairResult, String] {
+    let bc = kova_obs_probe_compat(base_bundle, base_data)
+    let hc = kova_obs_probe_compat(head_bundle, head_data)
+    if !bc.valid_magic { return Err("invalid base .kobs recording") }
+    if !hc.valid_magic { return Err("invalid head .kobs recording") }
+
+    let mut incompat = ""
+    if bc.abi_major != hc.abi_major || bc.abi_minor != hc.abi_minor ||
+        bc.abi_major != 2 || bc.abi_minor != 0 ||
+        bc.header_bytes != 128 || hc.header_bytes != 128 ||
+        bc.slot_bytes != 32 || hc.slot_bytes != 32 {
+        incompat = "incompatible_schema_version"
+    } else if bc.registry_version != hc.registry_version || bc.registry_version != 2 {
+        incompat = "incompatible_registry_version"
+    } else if bc.build_id == "" || hc.build_id == "" {
+        incompat = "missing_build_identity"
+    } else if bc.build_id != hc.build_id || bc.build_id_kind != hc.build_id_kind {
+        incompat = "incompatible_build_version"
+    }
+
+    let limit = if tokens > 0 { tokens * 4 } else { 4800 }
+
+    if incompat != "" {
+        if format == "text" {
+            let text = "obs_diff  status=incompatible  refused=true  reason=" + incompat +
+                "\nnumeric_delta_forbidden=true  delta=null\nbase=" + kowd_quote(bc.bundle) +
+                " build_id=" + kowd_quote(bc.build_id) + f" schema={bc.abi_major}.{bc.abi_minor} registry={bc.registry_version}" +
+                "\nhead=" + kowd_quote(hc.bundle) +
+                " build_id=" + kowd_quote(hc.build_id) + f" schema={hc.abi_major}.{hc.abi_minor} registry={hc.registry_version}"
+            if byte_len(text) <= limit { return Ok(KovaObsDiffPairResult { output: text, ok: false }) }
+            let brief = "obs_diff incompatible refused=true delta=null reason=" + incompat + " truncated=true"
+            return Ok(KovaObsDiffPairResult { output: if byte_len(brief) <= limit { brief } else { "" }, ok: false })
+        }
+        let prefix = "{\"v\":2,\"schema\":\"kova.obs-diff.v2\",\"kind\":\"obs_diff\",\"compatible\":false,\"refused\":true," +
+            "\"numeric_delta_emitted\":false,\"numeric_delta_forbidden\":true," +
+            "\"reason\":" + kowd_quote(incompat) +
+            ",\"classification\":\"incompatible\",\"confidence\":\"none\",\"coverage\":\"incompatible\",\"delta\":null," +
+            "\"base\":" + kowd_compat_ref_json(bc) +
+            ",\"head\":" + kowd_compat_ref_json(hc)
+        let full = prefix + ",\"explanations\":[" +
+            "{\"id\":\"diff-refused-base\",\"classification\":\"incompatible\",\"confidence\":\"none\",\"role\":" + kowd_quote(incompat) + ",\"evidence_ref\":" + kowd_compat_ref_json(bc) + "}," +
+            "{\"id\":\"diff-refused-head\",\"classification\":\"incompatible\",\"confidence\":\"none\",\"role\":" + kowd_quote(incompat) + ",\"evidence_ref\":" + kowd_compat_ref_json(hc) + "}" +
+            "],\"truncated\":false}"
+        if byte_len(full) <= limit { return Ok(KovaObsDiffPairResult { output: full, ok: false }) }
+        let compact = prefix + ",\"explanations\":[],\"truncated\":true}"
+        if byte_len(compact) <= limit { return Ok(KovaObsDiffPairResult { output: compact, ok: false }) }
+        let minimal = "{\"v\":2,\"kind\":\"obs_diff\",\"compatible\":false,\"refused\":true,\"numeric_delta_emitted\":false,\"reason\":" +
+            kowd_quote(incompat) + ",\"delta\":null,\"truncated\":true}"
+        return Ok(KovaObsDiffPairResult { output: if byte_len(minimal) <= limit { minimal } else { "" }, ok: false })
+    }
+
+    // Compatible builds & schemas: decode both and analyze wait/stall + drift + completeness.
+    let mut base_events = Vec[KovaObsRecord].new()
+    defer base_events.drop()
+    let bh = kova_obs_decode(base_data, mut base_events)?
+    let mut head_events = Vec[KovaObsRecord].new()
+    defer head_events.drop()
+    let hh = kova_obs_decode(head_data, mut head_events)?
+
+    let mut base_items = Vec[KovaObsWhyItem].new()
+    defer base_items.drop()
+    let bs = kowd_analyze_recording(base_bundle, bh, mut base_events, "stuck", 0, resolve_base, mut base_items)
+
+    let mut head_items = Vec[KovaObsWhyItem].new()
+    defer head_items.drop()
+    let hs = kowd_analyze_recording(head_bundle, hh, mut head_events, "stuck", 0, resolve_head, mut head_items)
+
+    let drift = bs.clock_drift_detected || hs.clock_drift_detected
+    let incomplete = bs.dropped_events > 0 || hs.dropped_events > 0 || bs.missing_wakeup || hs.missing_wakeup
+    let cls = if drift {
+        "clock_drift_degraded"
+    } else if incomplete {
+        "candidate"
+    } else {
+        "confirmed_causal"
+    }
+    let conf = if drift || incomplete { "low" } else { "high" }
+    let cov = if incomplete { "partial" } else { "complete" }
+
+    let d_waits = hs.wait_count - bs.wait_count
+    let d_confirmed = hs.confirmed_waits - bs.confirmed_waits
+    let d_unresolved = hs.unresolved_waits - bs.unresolved_waits
+    let d_contentions = hs.lock_contentions - bs.lock_contentions
+    let d_alloc = hs.alloc_bytes - bs.alloc_bytes
+    let timing_valid = !drift && bs.wait_us_valid && hs.wait_us_valid
+    let d_wait_us = if timing_valid { hs.total_wait_us - bs.total_wait_us } else { 0 }
+    let wait_us_delta_json = if timing_valid { f"{d_wait_us}" } else { "null" }
+
+    if format == "text" {
+        let text = f"obs_diff  compatible=true  classification={cls}  confidence={conf}  coverage={cov}" +
+            "\nbuild_id=" + kowd_quote(bs.build_id) + f"  schema=2.0  clock_drift={drift}" +
+            f"\ndelta: wait_count={d_waits} confirmed_waits={d_confirmed} unresolved_waits={d_unresolved} lock_contentions={d_contentions} wait_us={wait_us_delta_json} alloc_bytes={d_alloc}" +
+            "\nbase_ref: bundle=" + kowd_quote(bs.bundle) + f" seq={bs.primary_seq} event={bs.primary_event} task={bs.target_task}" +
+            "\nhead_ref: bundle=" + kowd_quote(hs.bundle) + f" seq={hs.primary_seq} event={hs.primary_event} task={hs.target_task}"
+        if byte_len(text) <= limit { return Ok(KovaObsDiffPairResult { output: text, ok: true }) }
+        let brief = f"obs_diff compatible=true {cls} {conf} wait_count={d_waits} wait_us={wait_us_delta_json} truncated=true"
+        return Ok(KovaObsDiffPairResult { output: if byte_len(brief) <= limit { brief } else { "" }, ok: true })
+    }
+
+    let base_item = KovaObsWhyItem {
+        id: "diff-base-evidence",
+        classification: bs.classification,
+        confidence: bs.confidence,
+        role: "base_evidence",
+        summary: f"base waits={bs.wait_count} contentions={bs.lock_contentions} lost={bs.dropped_events}",
+        ref_kind: "wait_chain_record",
+        seq: bs.primary_seq,
+        event_name: bs.primary_event,
+        task_id: bs.target_task,
+        resource_id: bs.primary_resource,
+        wait_gen: bs.primary_wait_gen,
+        site_id: bs.primary_site,
+        peer_seq: hs.primary_seq,
+        drift_ns: bs.clock_drift_ns,
+        loc: bs.primary_loc,
+        fn_name: bs.primary_fn,
+    }
+    let head_item = KovaObsWhyItem {
+        id: "diff-head-evidence",
+        classification: hs.classification,
+        confidence: hs.confidence,
+        role: "head_evidence",
+        summary: f"head waits={hs.wait_count} contentions={hs.lock_contentions} lost={hs.dropped_events}",
+        ref_kind: "wait_chain_record",
+        seq: hs.primary_seq,
+        event_name: hs.primary_event,
+        task_id: hs.target_task,
+        resource_id: hs.primary_resource,
+        wait_gen: hs.primary_wait_gen,
+        site_id: hs.primary_site,
+        peer_seq: bs.primary_seq,
+        drift_ns: hs.clock_drift_ns,
+        loc: hs.primary_loc,
+        fn_name: hs.primary_fn,
+    }
+
+    let head_json = "{\"v\":2,\"schema\":\"kova.obs-diff.v2\",\"kind\":\"obs_diff\",\"compatible\":true,\"refused\":false," +
+        "\"numeric_delta_emitted\":true,\"numeric_delta_forbidden\":false,\"reason\":\"compatible\"," +
+        "\"build_id\":" + kowd_quote(bs.build_id) +
+        ",\"schema_version\":\"2.0\",\"registry_version\":2" +
+        ",\"classification\":" + kowd_quote(cls) +
+        ",\"confidence\":" + kowd_quote(conf) +
+        ",\"coverage\":" + kowd_quote(cov) +
+        f",\"clock_drift_detected\":{drift},\"lost\":{bs.dropped_events + hs.dropped_events}" +
+        f",\"delta\":{{\"wait_count\":{d_waits},\"confirmed_waits\":{d_confirmed},\"unresolved_waits\":{d_unresolved},\"lock_contentions\":{d_contentions},\"alloc_bytes\":{d_alloc},\"wait_us\":{wait_us_delta_json}}}"
+
+    for pass in 0..2 {
+        let compact = pass == 1
+        let items_json = kowd_item_json(bs.bundle, bs.build_id, bs.worker_id, base_item, compact) + "," +
+            kowd_item_json(hs.bundle, hs.build_id, hs.worker_id, head_item, compact)
+        let candidate = head_json + ",\"explanations\":[" + items_json + f"],\"truncated\":{compact}}}"
+        if byte_len(candidate) <= limit {
+            return Ok(KovaObsDiffPairResult { output: candidate, ok: true })
+        }
+    }
+    let minimal = head_json + ",\"explanations\":[],\"truncated\":true}"
+    return Ok(KovaObsDiffPairResult {
+        output: if byte_len(minimal) <= limit { minimal } else { "" },
+        ok: true,
+    })
+}
