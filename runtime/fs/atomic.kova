@@ -1,8 +1,9 @@
 package rt.fs.atomic
 
 import rt.fs.beneath.{
-    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_mkdir, keel_pal_fs_rename, keel_pal_fs_sync,
-    keel_pal_fs_unlink, path_beneath, posix_status, regular, same_entry,
+    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_mkdir,
+    keel_pal_fs_rename, keel_pal_fs_sync, keel_pal_fs_unlink, path_beneath, posix_errno, posix_status,
+    regular, same_entry,
 }
 import rt.fs.file.{transfer, valid_range}
 import rt.fs.root.{acquire_handle, release_handle, root_of}
@@ -50,6 +51,52 @@ pub fn keel_pal_fs_chmod(fd: i64, mode: i32) -> i32 {
 }
 @no_suspend
 extern "C" fn fchmod(fd: i32, mode: u16) -> i32
+@no_suspend
+extern "C" fn fsync(fd: i32) -> i32
+
+@cfg(target_os: "macos")
+fn dir_fsync_ignorable(err: i32) -> bool {
+    // EBADF (9), EINVAL (22), EROFS (30), ENOTSUP (45), ENOSYS (78), EOPNOTSUPP (102).
+    return err == 9 || err == 22 || err == 30 || err == 45 || err == 78 || err == 102
+}
+
+@cfg(target_os: "linux")
+fn dir_fsync_ignorable(err: i32) -> bool {
+    // EBADF (9), EINVAL (22), EROFS (30), ENOSYS (38), EOPNOTSUPP/ENOTSUP (95).
+    return err == 9 || err == 22 || err == 30 || err == 38 || err == 95
+}
+
+@cfg(target_family: "unix")
+fn posix_sync_parent_dir(dir_fd: i64) -> i32 {
+    if dir_fd < 0 { return OK }
+    let fd = builtin.lossy_to[i32](dir_fd)
+    while true {
+        if unsafe { fsync(fd) } == 0 { return OK }
+        let err = posix_errno()
+        // EINTR is 4 on both macOS and Linux.
+        if err == 4 { continue }
+        if dir_fsync_ignorable(err) { return OK }
+        return unsafe { keel_pal_fs_errno() }
+    }
+    return OK
+}
+
+@cfg(target_os: "macos")
+pub fn sync_parent_dir_fd(dir_fd: i64) -> i32 {
+    return posix_sync_parent_dir(dir_fd)
+}
+
+@cfg(target_os: "linux")
+pub fn sync_parent_dir_fd(dir_fd: i64) -> i32 {
+    return posix_sync_parent_dir(dir_fd)
+}
+
+@cfg(target_os: "windows")
+pub fn sync_parent_dir_fd(_dir_fd: i64) -> i32 {
+    // NTFS rename metadata is journaled and FlushFileBuffers on directory handles
+    // requires elevated volume privileges, so parent-dir sync is a clean no-op.
+    return OK
+}
 
 const TEMP_ATTEMPTS: i64 = 16
 const TEMP_DIR_BYTES: usize = 23
@@ -179,8 +226,11 @@ pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size
     let mut status = transfer(temp.fd, 0, data, size, true, 0)
     if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
     if status == OK { status = publish(target, temp, target, false) }
-    if status != OK && discard(target, temp) == DENIED { return DENIED }
-    return status
+    if status != OK {
+        if discard(target, temp) == DENIED { return DENIED }
+        return status
+    }
+    return sync_parent_dir_fd(target.parent)
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {

@@ -1,0 +1,217 @@
+import rt.fs.atomic.{sync_parent_dir_fd}
+import rt.fs.views.{OK}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs, ScopedTempDir}
+import std.fs.capability.{FsErr}
+import std.testing.{assert, assert_eq, assert_msg}
+
+@cfg(target_family: "unix")
+extern "C" fn symlink(target: String, linkpath: String) -> i32
+@cfg(target_family: "unix")
+extern "C" fn pipe(fds: *mut i32) -> i32
+@cfg(target_family: "unix")
+extern "C" fn dup(fd: i32) -> i32
+@cfg(target_family: "unix")
+extern "C" fn close(fd: i32) -> i32
+
+@cfg(target_family: "unix")
+fn try_create_symlink(target: String, linkpath: String) -> bool {
+    let rc = unsafe { symlink(target, linkpath) }
+    assert_eq(rc, 0)
+    return true
+}
+
+@cfg(target_os: "windows")
+fn try_create_symlink(_target: String, _linkpath: String) -> bool {
+    return false
+}
+
+@cfg(target_family: "unix")
+fn probe_next_fd() -> i32 {
+    let fd = unsafe { dup(0) }
+    assert(fd >= 0)
+    let _ = unsafe { close(fd) }
+    return fd
+}
+
+@cfg(target_os: "windows")
+fn probe_next_fd() -> i32 {
+    return 0
+}
+
+@cfg(target_family: "unix")
+fn check_dir_fsync_ignorable_errors() -> void {
+    // Negative and invalid (EBADF) descriptors must be handled cleanly.
+    assert_eq(sync_parent_dir_fd(-1), OK)
+    assert_eq(sync_parent_dir_fd(999999), OK)
+
+    // Pipe fd returns EINVAL on fsync on macOS/Linux; must be treated as OK.
+    let mut fds: [2]i32 = [-1, -1]
+    let rc = unsafe { pipe(builtin.ptr_cast[*mut i32](builtin.stack_addr(fds))) }
+    assert_eq(rc, 0)
+    assert_eq(sync_parent_dir_fd(builtin.to[i64](fds[0])), OK)
+    let _ = unsafe { close(fds[0]) }
+    let _ = unsafe { close(fds[1]) }
+}
+
+@cfg(target_os: "windows")
+fn check_dir_fsync_ignorable_errors() -> void {
+    assert_eq(sync_parent_dir_fd(-1), OK)
+}
+
+fn make_bytes(text: String) -> Bytes {
+    let mut b = Bytes.try_with_capacity(text.len()) catch {
+        assert_msg(false, "alloc bytes")
+        return Bytes.new()
+    }
+    b.append_bytes(text.as_bytes()) catch { assert_msg(false, "append bytes") }
+    return move b
+}
+
+fn run_atomic_fs_checks(fs: OsFs, root_path: String) -> void {
+    let fd_before = probe_next_fd()
+
+    // 1. Relative filename "foo.txt" directly under root (parent dir is ".").
+    let mut payload1 = make_bytes("first-atomic-payload")
+    fs.write_bytes_atomic("foo.txt", mut payload1) catch {
+        assert_msg(false, "write_bytes_atomic foo.txt")
+        return
+    }
+    let read1 = fs.read_bytes("foo.txt", ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read foo.txt")
+        return
+    }
+    assert(read1.eq("first-atomic-payload".as_bytes()))
+
+    // 2. Overwrite existing file (larger, then smaller, then empty).
+    let mut payload2 = make_bytes("second-much-longer-atomic-payload-0123456789")
+    fs.write_bytes_atomic("foo.txt", mut payload2) catch {
+        assert_msg(false, "overwrite larger")
+        return
+    }
+    let read2 = fs.read_bytes("foo.txt", ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read larger")
+        return
+    }
+    assert(read2.eq("second-much-longer-atomic-payload-0123456789".as_bytes()))
+
+    let mut payload3 = make_bytes("tiny")
+    fs.write_bytes_atomic("foo.txt", mut payload3) catch {
+        assert_msg(false, "overwrite smaller")
+        return
+    }
+    let read3 = fs.read_bytes("foo.txt", ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read smaller")
+        return
+    }
+    assert(read3.eq("tiny".as_bytes()))
+
+    let mut empty_payload = make_bytes("")
+    fs.write_bytes_atomic("empty.bin", mut empty_payload) catch {
+        assert_msg(false, "write empty.bin")
+        return
+    }
+    let read_empty = fs.read_bytes("empty.bin", ByteSize.b(16 as u64)) catch {
+        assert_msg(false, "read empty.bin")
+        return
+    }
+    assert_eq(read_empty.len(), 0)
+
+    // 3. Nested directory path.
+    fs.mkdir_all("nested/deep/dir") catch {
+        assert_msg(false, "mkdir nested/deep/dir")
+        return
+    }
+    let mut nested_payload = make_bytes("nested-durable-bytes")
+    fs.write_bytes_atomic("nested/deep/dir/data.bin", mut nested_payload) catch {
+        assert_msg(false, "write nested/deep/dir/data.bin")
+        return
+    }
+    let read_nested = fs.read_bytes("nested/deep/dir/data.bin", ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read nested")
+        return
+    }
+    assert(read_nested.eq("nested-durable-bytes".as_bytes()))
+
+    // 4. Target is an existing directory -> rejected with InvalidPath, no temp leftover.
+    let mut dir_payload = make_bytes("nope")
+    match fs.write_bytes_atomic("nested/deep/dir", mut dir_payload) {
+        Err(FsErr.InvalidPath) => {},
+        Ok(_) => assert_msg(false, "write_bytes_atomic on directory must fail"),
+        Err(_) => assert_msg(false, "unexpected error on directory target"),
+    }
+
+    // 5. Symlink target must be rejected (Unix) with zero temp leftover.
+    if try_create_symlink("foo.txt", root_path + "/sym.txt") {
+        let mut sym_payload = make_bytes("blocked")
+        match fs.write_bytes_atomic("sym.txt", mut sym_payload) {
+            Err(FsErr.PermissionDenied) => {},
+            Ok(_) => assert_msg(false, "write_bytes_atomic on symlink must fail"),
+            Err(_) => assert_msg(false, "unexpected error on symlink target"),
+        }
+    }
+
+    // 6. Repeated atomic writes must leave zero temp files and leak zero fds.
+    for i in 0..64 {
+        let mut iter_data = make_bytes(f"iter-{i}")
+        fs.write_bytes_atomic("nested/deep/dir/data.bin", mut iter_data) catch {
+            assert_msg(false, "repeated write_bytes_atomic")
+            return
+        }
+    }
+    let read_last = fs.read_bytes("nested/deep/dir/data.bin", ByteSize.b(1024 as u64)) catch {
+        assert_msg(false, "read last iter")
+        return
+    }
+    assert(read_last.eq("iter-63".as_bytes()))
+
+    // Verify exact directory contents: zero leftover temp files in root or nested dir.
+    let nested_entries = fs.walk_dir("nested/deep/dir") catch {
+        assert_msg(false, "walk nested/deep/dir")
+        return
+    }
+    assert_eq(nested_entries.len(), 1)
+    assert_eq(nested_entries[0].path, "nested/deep/dir/data.bin")
+
+    let root_entries = fs.walk_dir(".") catch {
+        assert_msg(false, "walk root")
+        return
+    }
+    // Check no hidden temp files were left behind anywhere (root or subdirectories).
+    for i in 0..root_entries.len() {
+        let pb = root_entries[i].path.as_bytes()
+        assert(pb.len() > 0 && pb[0] != 46)
+        for j in 0..pb.len() {
+            if pb[j] == 47 && j + 1 < pb.len() {
+                assert(pb[j + 1] != 46)
+            }
+        }
+    }
+
+    // Verify zero fd leaks across all atomic writes (including nested walks).
+    let fd_after = probe_next_fd()
+    assert_eq(fd_after, fd_before)
+}
+
+@test("write_bytes_atomic parent dir fsync: normal, relative, nested, overwrite, and zero temp leftovers")
+fn test_write_bytes_atomic_and_parent_dir_fsync() -> void {
+    let tmp = ScopedTempDir.new(".") catch {
+        assert_msg(false, "create ScopedTempDir")
+        return
+    }
+    defer { tmp.close() catch {} }
+    let root_path = tmp.path()
+
+    let fs = OsFs.open(root_path) catch {
+        assert_msg(false, "open OsFs")
+        return
+    }
+    run_atomic_fs_checks(fs, root_path)
+    fs.destroy()
+}
+
+@test("sync_parent_dir_fd handles EBADF and EINVAL cleanly")
+fn test_sync_parent_dir_ignorable_errors() -> void {
+    check_dir_fsync_ignorable_errors()
+}

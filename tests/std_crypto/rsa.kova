@@ -1,0 +1,440 @@
+import std.bytes.{Bytes}
+import std.crypto.{
+    CryptoErr,
+    RsaPublicKey,
+    jwt_verify_rs256,
+    sha256_slice,
+    verify_rs256,
+    verify_rs256_digest,
+}
+import std.encoding.{hex_decode}
+import std.testing.{assert, assert_eq}
+import std.time.civil.{Timestamp}
+
+fn decode_hex(text: String) -> Result[Bytes, CryptoErr] {
+    let view = hex_decode(text) catch { return Err(CryptoErr.InvalidArgument) }
+    let bytes = view.to_bytes() catch { return Err(CryptoErr.System) }
+    return Ok(move bytes)
+}
+
+fn n2048_hex() -> String {
+    return "e249213184061b3490a02b3cdd8b261dd398c4f8204ff5c2ec8beb8c1531a977c684a6132ee3e04b" +
+        "b6d4ebe510c648b69a13d9e15215c8e4e09498871abb0a777501d1679fd3905c066eb5ce522fb526" +
+        "9424ff46ebfc699cb73352b897fdf0c6f76b12d2ca9e195c83527fdada7272c88227f14a71f27abf" +
+        "e0098bca838544d33f42c0f9e24af3f74a5deb12124aff409c26cee5970b039daa45806d29f30af8" +
+        "0aba4eaa63a6fec746a0ff7beda155c91c8611fa8100b00d75168af82a0231a5dfaab963be4616a8" +
+        "326c8b681a39c7b81dd11b4d9b091bf56d2a491a1bde722c919716d598e20b50ac904bbd2091d2d3" +
+        "856a3aa1aecf63e243038d054fc62dfb"
+}
+
+fn sig_valid_hex() -> String {
+    return "2526cf21af6bab5e06b54f4bf1f769090fb5386660b2b0cec4ec3d7165a2c4a55a5b1767bac764a7" +
+        "eef5514487b1e4bb20a2758d00831b6ccba9da1dce154178654744cceee831cb779d2a3050a33ea5" +
+        "9e6ad37eb0e21c5334e513db33e2dd82d7f8dfd4ee4d40070c4de3db8dbfbe643953770abdf21869" +
+        "c960096aae65718259c1e7311e62df383c71f5fbbc8207b53068a647a236bc87795f7bfc13ef8eb2" +
+        "0fbefadaf1fae8811014e516b0b54f012edb43062cda5c18ab6b5ba7f79515a498524cc02170825c" +
+        "32368c1286a0fa713348c42a8f5876a473ac8040b821cc5ef7a1d904e51fa5d9979423b433cc02b3" +
+        "7e299fc29fe1afeee8919006204e3cce"
+}
+
+fn sig_empty_hex() -> String {
+    return "65d1bf7a8448e8c2efd4c08caa3887f85dfb8f92578f479a4ef843437878811dec5990c04e22d06d" +
+        "a6406a3af52f2d588617c84c5c0d780f68fe1baa328aba98f639e62a69a8659a782fe5f428cb68f1" +
+        "3cb2dfe60e1df29ba13259819fbeba6b0bf6d351e710c5ddaf3bb945cd238a9492e492f092276999" +
+        "fdca647668d6eaabf2a161fc656e049cf2361fbdb23bd86d3381623b55e99456e086818a06f3302b" +
+        "81d100788ae7c8e8da47c19ef82279069365081ad1c5b6239f54426c92285d28aa7c7e0fe89cd3c3" +
+        "adc31f2b879c9da011920737cba4fc2fbb94c49aa4cc2d3782d4249d5e0e0ba398eb7af7a2210f33" +
+        "ed591e2a677c4beb70bee55566fa828a"
+}
+
+fn sig_bt2_hex() -> String {
+    return "a2aa1cc2a318308e82a6c1d446bd47d59a2dd5cbdebd8e1773e74e3fdb84b768239f1b6632389251" +
+        "0a7d06d1510ef10b41abf582b4871595208a91c218fe5cf2269168868051a6abcde0730a7ca60c14" +
+        "8edf66d3753fd68963985ad98d6b16ebb2ddde42fddf65238e36e300d22cdaf89615f2db40a47652" +
+        "12910a6d2e634a672dcf627b587a687e5acb67e52a5e4aa1b0adca7bbeccd8359209e41855732d50" +
+        "a36f842e6aad17c6f1b006015458a1bd16ba859e24884923b24e9ef3f31b45dded775aacd4b23c93" +
+        "60d353146410b3494ea3b8df371214da66bc65236ef9a2764c7a096f15e449757e1cc938bd332530" +
+        "f50188dea7e51ac53ec573143f8ea965"
+}
+
+fn sig_no_lead0_hex() -> String {
+    return "bd1fe084a19d33f539ed33f8faaae1043eb380b339d77628ce2491e4949f6566ab7dbc19ad388cf9" +
+        "6c7c4acdb2dd0a90eea6391f1d33cd9ff06cae4ffef4bcbda4e3825d182293eb9a4c4eb8c5f339b1" +
+        "e9a9c973e3be6c1df2ed999c73dfc89440079d3df9427139f64f4610c77530d9366267fd0ce08f04" +
+        "67033afe5e17780f2c663afbe5f7870bfde91dcb1e7416a083cfe30a2924c3689581d5511bd6b93a" +
+        "005fd4e06bd98645943c91b998b480642fb9e4022286cbcd138d8c982763059039996c7b8b72ea01" +
+        "a0ad3abf46d0997557274cf66aabbb1cfde167a5326471f6c9a4e77af303a5254825f1006f1f5fd1" +
+        "888f7505df4df311329c3c7302b62d91"
+}
+
+fn sig_bad_ps_hex() -> String {
+    return "84f14e51565c0378c6baeec0fd3c66774d02c7af952022a124823cbc2d6a6fea5fa936af7b353fd3" +
+        "cbfac9c08bf69475cb682b610673f481d34c7db28e95a5de245873427286bef0b5007c492c23f0fd" +
+        "b9b1d3bcfe614d260ceba6aa0d2678bd328994f76ca9698771e5e1353baee3fb3e6294ca831c7cba" +
+        "82bec59c40ff551aacd6d669a88c6bae81475ad0187254915c5c64086c13f2bd914c9c671ad4918f" +
+        "8f5b390a350c70616f06353ee74c342a7e3b23be92ba03215aaadd047dc07b06c89e8f859c85c99b" +
+        "0572dba986d7683ccfd873420b7c29407e283b87bd548fc2a0f0fc83f8ed1caa1550a021cf663bba" +
+        "a5991b29bfc3d007b9ec2f7ad9fa83c6"
+}
+
+fn sig_no_sep_hex() -> String {
+    return "bc9e1d589c7ab0f2f23be349e5da109535337567b1f9e120789ff4c619ec455cf11aadf07054c22e" +
+        "7ba57bd9e67679a52fd0b5ace7794c7f2259496fcbc55032141fc265b3b44e72acd5a273c25bd81b" +
+        "66bbd729af2ccf8e176c4e7fa82c5981b844e8e8c72fffefd833442c77a0dcf02e89453aa6ba6d7b" +
+        "b9fb513656a0b79ad131ab8dbf518f4cf8beb737c4689260ca9ee53580d5d9cbb922b8400c58d3e4" +
+        "df6948bc17d1088c6eaec02225d4602833cc87f30a9ed39e5327a79a612e77f787d7072f49345bc2" +
+        "03f53b8c07845fd0d4573728c853e386db9376462b0b1861f079f138b1b3d97b9f4658fbb4620cf4" +
+        "e1e3088ec763ebe3b70704abe5fbe2ec"
+}
+
+fn sig_no_null_hex() -> String {
+    return "916f07d6bb9b2f98e5598682a0bc8e153372ce091426128de5f6a3dfb3ad14a08da3b85d477815e2" +
+        "bb30cfadbbbe501a2d2d8cede6840b1897f204310816bae54652945285ba2c3c1e5286f8b5857b05" +
+        "103e4c09c4a795aeca2bc64dd4d283b271d82bdea481afe85caae17a1b1d8f3a7446aaea197fa97f" +
+        "9028b0b6989b31ea3b62c478988a4c68c292383509fe6de4d3d0838863679680f7dfc5fe74354070" +
+        "0f99750b20a136b92bbd56f7bc9f738cf15b8cb6798ef20863d96aeef8d04b6f4ef0b564e3f9e264" +
+        "fe47b6e4234c71aae9cc3a3c5f7fdb2e323881cf896272d67018242a9b8db887139fb5746c040baf" +
+        "9806239d018dc4bc405b332d49dc86a2"
+}
+
+fn sig_trailing_hex() -> String {
+    return "74a55673b699d8c9bb88fa9611939e843d69c53cca5da46cee5b4fcae33547c9f63abfb1ef818f41" +
+        "6ee3e5c07b95e98c2f438f8e0e4f6a939204178d464f6228d644081ecba467bada91381bd92263d7" +
+        "0e3a19328acd042869080deef206108e5ebae532e94dc625df0fe6a621adc8b3974b1df8ad6461cb" +
+        "9d3a7b6814e4fe1497508825b4ef74e1a4bb4783dd896900059e629ca051991b1d08f2e08da1705a" +
+        "17c48970d201e0a3672d3c1c51ee9cfc62407ee80f91a206050206bc9c4134d028c6d3c8bdb234dc" +
+        "e14d1452b9864151c6061f56550446219d9dc2dbe6fec409b2b6642e4cec9d048fe6ab75254f91d8" +
+        "d6429623b81ea4e766a4b5e2944c1d40"
+}
+
+fn sig_bad_oid_hex() -> String {
+    return "b9519cbd1068ecface2f6970bf5075b7c9f176b76a362a002641481c3e81945dfc53e6b4cdcf120c" +
+        "48fb456b8132bd27295e84123c0faabe5ae98803faa125a35337a998a58aef349a370fc9a9eaeb05" +
+        "ab2eaf9f1e0f323d273477d9fa316608c761e961821df0768ce01d3f4bcf020ffd5dd7d91e996d45" +
+        "0b37ca728de521bb41ab682441b934d644d751be123e0258c72831cd640880aac750eebc69918016" +
+        "f045a9c9718955cdb4fc8b3fd4ef29e09ad82cb48933c44c55653687d8875bcbff55fdadac98142f" +
+        "ec07c7870b4154aa59b37dd2c0dd2968ac47d6f1694522088502b10c0615816467c4835ec7dfd6ff" +
+        "954d7e55e7a5f1fe96f84bf625d32298"
+}
+
+fn n2048_b64url() -> String {
+    return "4kkhMYQGGzSQoCs83YsmHdOYxPggT_XC7IvrjBUxqXfGhKYTLuPgS7bU6-UQxki2mhPZ4VIVyOTglJiH" +
+        "GrsKd3UB0Wef05BcBm61zlIvtSaUJP9G6_xpnLczUriX_fDG92sS0sqeGVyDUn_a2nJyyIIn8Upx8nq_" +
+        "4AmLyoOFRNM_QsD54krz90pd6xISSv9AnCbO5ZcLA52qRYBtKfMK-Aq6Tqpjpv7HRqD_e-2hVckchhH6" +
+        "gQCwDXUWivgqAjGl36q5Y75GFqgybItoGjnHuB3RG02bCRv1bSpJGhveciyRlxbVmOILUKyQS70gkdLT" +
+        "hWo6oa7PY-JDA40FT8Yt-w"
+}
+
+fn e2048_b64url() -> String {
+    return "AQAB"
+}
+
+fn jwt_rs256_token() -> String {
+    return "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6Im9pZGMtMSJ9.eyJpc3MiOiJodHRwczovL2l" +
+        "zc3Vlci5leGFtcGxlIiwic3ViIjoidXNlci00MiIsImV4cCI6MjAwMCwibmJmIjoxMDAwfQ.D9TvKNeL" +
+        "gVZhTM0sFABUYXQRkbhfvV5UQ-BBtr3XjpB5Vqs7-TuQRdQcKbFcrjnhoF5rHdTMcet9xsqjfbJ64_Yz" +
+        "rQFgr2ezo53wZOVdcUD-sW54P1ySOq1rPg4lmuLfZCYSVQuGK3atgVb0bmUlcCh1Kzegr0aODRn52M8Y" +
+        "-SHsoWrtSWZOA8IGpynZfrAE5oAjJK0eK5J06FFB9tKN5P4qCvlhjJ1nprRe3sB3w80FpBYF0dkwRtsB" +
+        "h5Ec46YaH_gG6jiG5DTZfzbdIUE1XZpn1OTwgySDf5Ay-zAECc-aOmON5V34L2bnljFUoZ6YVE8MO-Ul" +
+        "y_SyrDiUQafutg"
+}
+
+fn n2048_e3_hex() -> String {
+    return "e13c8d58886c8d82a657c01ba373a051de6f58f3097ce050584b5ca481acbb34f883dd2934f721eb" +
+        "50fc582393dbff787cea3824e74b276f65f57852e38be516441701f7efb3cae8c4fe63093682d1b8" +
+        "44beda783b3214ab9e098146a9f882e3d79ccd953a66dfea3287ea7e3af0e485c4b0a841679e9d30" +
+        "7703453344dcce06a5199351984670b32c18706977449c9014f433bc101e33d0238dd89733942164" +
+        "a9a25e1ce99145d5d94efb6105be18b67723ae3bd9bb7f7632ff7a1a91b1dba30716c3c1f425cc83" +
+        "bcab5033df14305d4d5a7cf10f608a60f97eeff8804b22392f93684101be645686e12286b12c762b" +
+        "0faa2f44c2784603cf15b81807da4c0d"
+}
+
+fn sig_e3_valid_hex() -> String {
+    return "819e337f250eaf35e6a81afdb28b32bdb1b9a8df3c504cdcb324610c32c6fa2ba54092c61fd168d6" +
+        "3f7ab1d9367cff657bbba6893502861329dea7a0f4e28c73b0ac0a39b4f6897dedbbb0072f534031" +
+        "51cb3a068e2fd6b500b6fe648403a83085d5fd15f4e7961aaa747824a7096b2a7600ae010ffcb35a" +
+        "9ff1868790329f2316273df452ff2a9121a01e7db112e381a7194945234ef216f5a0b29d77659f65" +
+        "49cf181715288dc9d959c5ebf22293074b2a0f3c2773d7a5e6f6870f95e9368c9ad52b040fc7ef34" +
+        "19cac62f62b121de56fbfd685b1597e6fe59f091bcbf1c05bf42fd771fc44e02ae0c5905afdc88bb" +
+        "19e8dacceac1687971b07734e192771d"
+}
+
+fn sig_e3_bleichenbacher_hex() -> String {
+    return "00000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000032cbfd4a7adc7905583d767520f51640759176d37826f2ef63ae3dc7ad" +
+        "92dc3e911ba3b214c6e534fad3ce580deec6e6443334e6879e4bdc867ad7311c1a673b23b427d0b4" +
+        "5fa1ca5a231310440c68da8b33785535"
+}
+
+fn n4096_hex() -> String {
+    return "caa389850c55c0fabee6e9e72ea43f2ceeff15c9faf9991a1a91a2d979c6f60a019cf50cc6e2b5eb" +
+        "2e47b6bded217f89aa4beda3dd38eddadb9d1adef7d20a55280f23423a42092327509ce4bad65e27" +
+        "60f26e349169c030868a48322ee348099dda9a84f96683ec68c4509f8ce9cc9816f62c89cde2ce70" +
+        "b42319b7d85005303590fd0d0e08e0da7c6f7ccdb7d0ad883aa80e070d022a58d9629305009d3652" +
+        "9d9930069ecb7f7559f177d286a76f20fb3d16c54e12fbf4a21d4294d37bd626f745700d2a0ee6ba" +
+        "e0f3315ce5c3fcf3b02839402dd6ea4ae01b4bec611161848ddecb140c97e21e9b3d8f52dc0bbbac" +
+        "83cb0b06f04df99d15e567586e22b1c9c35b33b4108253f02d74af3f9be4a360b1552f4e6680c7c9" +
+        "0c6f54788cff3bb46fe66d81f34ecb5e2a36e69b6e98d5dcc5ac16188522f2b17dae91a26eead6e6" +
+        "a2e011ebd14e38f00d60f56c23587f3645fa0c6a5c5bb04f8be8fdfeb94878e9143cac2b946d199b" +
+        "d11e018458a1288415c6e03c786724cb7d9a5840cf6a02c623f66466851bd4e4d0835d2745510f2a" +
+        "33836c249c0091ff41719f6e319ebd2694b8388b97a0c15dcbdefc644d6e3c65b6f78a1efce89c4a" +
+        "6d05512fd75ed6ab90426dfd6c33622388f7767bc96dbc04489edcdcdcb938f424865b9bff5f9644" +
+        "1b3d736453dc17983f87d75c60a42c5234ad7250c117e0512a3f777b95dccf53"
+}
+
+fn sig_4096_hex() -> String {
+    return "90693c35f08ab388efcf11daaa9e052f36d616c0c4c08a2e7ec047679b6921a8c95d137c94334347" +
+        "c72b3a37fd48f9d2d1f03df4cd6eebfb2c549e641dec757c65a0952b4f15dd168f1b3197bdd6035d" +
+        "ebfa8fe8e37bd60a2255099901bf2cb3918fc2671d55cfcd5467c0d58055a086518f828b575283ef" +
+        "7f62e7b940d8985b4e15584abd3b6009875f0030794aef015e1d608bdb010a3c77a7a2ec837bfc0e" +
+        "148d80500e40b7c5eed416bf592a7a3987104428c4c5041fbdc52742475a0f1da030c2ca145e6b12" +
+        "fd30853899dc01d645c35348e537eb2dbada8bd18066d3c4072c4abce89af127120934df1377c163" +
+        "cc516110fc81c9e926b2ec8b9a4b3ccb498bea075a972cb319764e916fea8c9a00818b005c4c4e4a" +
+        "900f2a82e1e435ea9cb73308f78bbd1e7c3cfaea600c58575b38a8a2dc352e2e692151084caaac2c" +
+        "bab0627584e646d88f18e6c3509f44b4f558db27a534335b82b8dc313ac510651d177c9f8cbf3e1a" +
+        "c2debc60d37cf7245f4c52093bf824f3940e537df20ef65e90842d75bf25a6597f50a87ff0d8ef95" +
+        "d7ff5b93160d5cb09597d8005d1e6ec55f7133423eba23663ca0e8864d294861e7d42d6ebb25e927" +
+        "b18e9a67b3ebffe5c9e2ff6b44a424716664ff50e8835afb3ecb30d8929385824e3e7d60e2f7b4ae" +
+        "05e05d0eb01ed67f8b4acaf2192ba2e4b23452d722ac6c0a498e4bb1acea54dc"
+}
+
+fn expect_key_invalid(n: []u8, e: []u8) -> void {
+    match RsaPublicKey.from_components(n, e) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+}
+
+fn expect_jwt_err(token: String, key: RsaPublicKey, now: i64, expected: CryptoErr) -> void {
+    match jwt_verify_rs256(token, key, Timestamp.from_secs(now)) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, expected) },
+    }
+}
+
+@test("RS256 2048-bit verification, DER leading zero, digest API, and tamper checks")
+fn test_rs256_2048_positive_and_tamper() -> void {
+    let n = decode_hex(n2048_hex()) catch { assert(false); return }
+    let e = decode_hex("010001") catch { assert(false); return }
+    let mut sig = decode_hex(sig_valid_hex()) catch { assert(false); return }
+    let sig_empty = decode_hex(sig_empty_hex()) catch { assert(false); return }
+    let msg = "hello kova oidc rs256"
+
+    let key = RsaPublicKey.from_components(n.as_slice(), e.as_slice()) catch { assert(false); return }
+    assert_eq(key.bit_len(), 2048)
+    assert_eq(key.byte_len(), 256)
+
+    assert(key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+    assert(key.verify_rs256("".as_bytes(), sig_empty.as_slice()))
+
+    let one_shot = verify_rs256(n.as_slice(), e.as_slice(), msg.as_bytes(), sig.as_slice()) catch { assert(false); return }
+    assert(one_shot)
+
+    let digest = sha256_slice(msg.as_bytes())
+    assert(key.verify_rs256_digest(digest[0..32], sig.as_slice()))
+    let one_shot_d = verify_rs256_digest(n.as_slice(), e.as_slice(), digest[0..32], sig.as_slice()) catch { assert(false); return }
+    assert(one_shot_d)
+
+    // Wrong digest length rejected cleanly.
+    assert(!key.verify_rs256_digest(digest[0..31], sig.as_slice()))
+    match verify_rs256_digest(n.as_slice(), e.as_slice(), digest[0..31], sig.as_slice()) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+
+    // Leading 0x00 DER sign byte in modulus and exponent is accepted cleanly.
+    let mut n_der = Bytes.try_with_capacity(257) catch { assert(false); return }
+    n_der.push_byte(0x00) catch { assert(false); return }
+    n_der.append_bytes(n.as_slice()) catch { assert(false); return }
+    let mut e_der = Bytes.try_with_capacity(4) catch { assert(false); return }
+    e_der.push_byte(0x00) catch { assert(false); return }
+    e_der.append_bytes(e.as_slice()) catch { assert(false); return }
+    let der_key = RsaPublicKey.from_components(n_der.as_slice(), e_der.as_slice()) catch { assert(false); return }
+    assert_eq(der_key.bit_len(), 2048)
+    assert_eq(der_key.byte_len(), 256)
+    assert(der_key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+
+    // Tampered message must fail.
+    assert(!key.verify_rs256("hello kova oidc rs257".as_bytes(), sig.as_slice()))
+    assert(!key.verify_rs256("hello kova oidc rs256 ".as_bytes(), sig.as_slice()))
+
+    // Wrong signature lengths must fail.
+    assert(!key.verify_rs256(msg.as_bytes(), sig.as_slice()[0..255]))
+    assert(!key.verify_rs256(msg.as_bytes(), sig.as_slice()[0..0]))
+    let mut long_sig = Bytes.try_with_capacity(257) catch { assert(false); return }
+    long_sig.push_byte(0x00) catch { assert(false); return }
+    long_sig.append_bytes(sig.as_slice()) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), long_sig.as_slice()))
+
+    // Tampered signature bit must fail.
+    let orig_last = sig.at(255) ?? 0
+    sig.set(255, orig_last ^ 0x01) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+    sig.set(255, orig_last) catch { assert(false); return }
+    assert(key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+
+    // Out-of-range signature s == n, s == n + 1, s == 0, s == 1, s == n - 1 must fail.
+    assert(!key.verify_rs256(msg.as_bytes(), n.as_slice()))
+    let mut n_plus_1 = n.slice_copy(0, 256) catch { assert(false); return }
+    let low_n = n_plus_1.at(255) ?? 0
+    // n is odd, so low_n >= 1; toggling bit 0 gives n - 1, adding 1 if < 255 gives n + 1.
+    n_plus_1.set(255, low_n - 1) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), n_plus_1.as_slice()))
+    let mut all_ff = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut all_zero = Bytes.try_with_capacity(256) catch { assert(false); return }
+    let mut sig_one = Bytes.try_with_capacity(256) catch { assert(false); return }
+    for i in 0..256 {
+        all_ff.push_byte(0xff) catch { assert(false); return }
+        all_zero.push_byte(0x00) catch { assert(false); return }
+        sig_one.push_byte(if i == 255 { 0x01 } else { 0x00 }) catch { assert(false); return }
+    }
+    assert(!key.verify_rs256(msg.as_bytes(), all_ff.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), all_zero.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_one.as_slice()))
+
+    // Wrong modulus or wrong exponent must fail.
+    let e_alt = decode_hex("03") catch { assert(false); return }
+    let wrong_e_key = RsaPublicKey.from_components(n.as_slice(), e_alt.as_slice()) catch { assert(false); return }
+    assert(!wrong_e_key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+}
+
+@test("RS256 strict PKCS#1 v1.5 Bleichenbacher and malformed padding rejection")
+fn test_rs256_bleichenbacher_and_bad_padding_rejected() -> void {
+    let n = decode_hex(n2048_hex()) catch { assert(false); return }
+    let e = decode_hex("010001") catch { assert(false); return }
+    let key = RsaPublicKey.from_components(n.as_slice(), e.as_slice()) catch { assert(false); return }
+    let msg = "hello kova oidc rs256"
+
+    let sig_bt2 = decode_hex(sig_bt2_hex()) catch { assert(false); return }
+    let sig_no_lead0 = decode_hex(sig_no_lead0_hex()) catch { assert(false); return }
+    let sig_bad_ps = decode_hex(sig_bad_ps_hex()) catch { assert(false); return }
+    let sig_no_sep = decode_hex(sig_no_sep_hex()) catch { assert(false); return }
+    let sig_no_null = decode_hex(sig_no_null_hex()) catch { assert(false); return }
+    let sig_trailing = decode_hex(sig_trailing_hex()) catch { assert(false); return }
+    let sig_bad_oid = decode_hex(sig_bad_oid_hex()) catch { assert(false); return }
+
+    assert(!key.verify_rs256(msg.as_bytes(), sig_bt2.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_no_lead0.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_bad_ps.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_no_sep.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_no_null.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_trailing.as_slice()))
+    assert(!key.verify_rs256(msg.as_bytes(), sig_bad_oid.as_slice()))
+
+    // Real e=3 key: genuine PKCS#1 v1.5 signature passes, Bleichenbacher cube-root forgery fails!
+    let n_e3 = decode_hex(n2048_e3_hex()) catch { assert(false); return }
+    let e3 = decode_hex("03") catch { assert(false); return }
+    let key_e3 = RsaPublicKey.from_components(n_e3.as_slice(), e3.as_slice()) catch { assert(false); return }
+    let sig_e3_ok = decode_hex(sig_e3_valid_hex()) catch { assert(false); return }
+    let sig_e3_forged = decode_hex(sig_e3_bleichenbacher_hex()) catch { assert(false); return }
+    assert(key_e3.verify_rs256(msg.as_bytes(), sig_e3_ok.as_slice()))
+    assert(!key_e3.verify_rs256(msg.as_bytes(), sig_e3_forged.as_slice()))
+}
+
+@test("RS256 4096-bit verification")
+fn test_rs256_4096() -> void {
+    let n = decode_hex(n4096_hex()) catch { assert(false); return }
+    let e = decode_hex("010001") catch { assert(false); return }
+    let mut sig = decode_hex(sig_4096_hex()) catch { assert(false); return }
+    let msg = "hello kova oidc rs256"
+
+    let key = RsaPublicKey.from_components(n.as_slice(), e.as_slice()) catch { assert(false); return }
+    assert_eq(key.bit_len(), 4096)
+    assert_eq(key.byte_len(), 512)
+    assert(key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+
+    let orig = sig.at(0) ?? 0
+    sig.set(0, orig ^ 0x80) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+}
+
+@test("RS256 OIDC JWKS base64url key loading and JWT verification")
+fn test_rs256_jwks_and_jwt() -> void {
+    let key = RsaPublicKey.from_jwks_b64url(n2048_b64url(), e2048_b64url()) catch { assert(false); return }
+    assert_eq(key.bit_len(), 2048)
+
+    let token = jwt_rs256_token()
+    let payload = jwt_verify_rs256(token, key, Timestamp.from_secs(1500)) catch { assert(false); return }
+    assert_eq(payload, "{\"iss\":\"https://issuer.example\",\"sub\":\"user-42\",\"exp\":2000,\"nbf\":1000}")
+
+    // Exact time boundary checks.
+    let at_nbf = jwt_verify_rs256(token, key, Timestamp.from_secs(1000)) catch { assert(false); return }
+    assert_eq(at_nbf, payload)
+    expect_jwt_err(token, key, 999, CryptoErr.NotYetValid)
+    expect_jwt_err(token, key, 2000, CryptoErr.Expired)
+
+    // Algorithm confusion (alg: none and alg: HS256) rejected.
+    expect_jwt_err("eyJhbGciOiJub25lIn0.e30.", key, 1500, CryptoErr.UnsupportedAlgorithm)
+    expect_jwt_err("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQyIn0.AAAA", key, 1500, CryptoErr.UnsupportedAlgorithm)
+
+    // Tampered token and extra dot rejected.
+    let tampered = token[0..token.len() - 1] + "A"
+    expect_jwt_err(tampered, key, 1500, CryptoErr.AuthenticationFailed)
+    expect_jwt_err(token + ".extra", key, 1500, CryptoErr.AuthenticationFailed)
+    expect_jwt_err(token + "=", key, 1500, CryptoErr.AuthenticationFailed)
+
+    // Invalid base64url JWKS fields rejected.
+    match RsaPublicKey.from_jwks_b64url(n2048_b64url() + "=", e2048_b64url()) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+    match RsaPublicKey.from_jwks_b64url("", e2048_b64url()) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+}
+
+@test("RS256 invalid public key parameter rejection")
+fn test_rs256_invalid_keys() -> void {
+    let n = decode_hex(n2048_hex()) catch { assert(false); return }
+    let e = decode_hex("010001") catch { assert(false); return }
+
+    // Empty / zero modulus.
+    let empty: [0]u8 = []
+    let zeros: [256]u8 = [0; 256]
+    expect_key_invalid(empty[0..0], e.as_slice())
+    expect_key_invalid(zeros[0..256], e.as_slice())
+
+    // Undersized moduli: 1024-bit and 2047-bit.
+    let mut n1024: [128]u8 = [0xff; 128]
+    n1024[0] = 0x80
+    n1024[127] = 0x01
+    expect_key_invalid(n1024[0..128], e.as_slice())
+
+    let mut n2047: [256]u8 = [0xff; 256]
+    n2047[0] = 0x7f
+    n2047[255] = 0x01
+    expect_key_invalid(n2047[0..256], e.as_slice())
+
+    // Even 2048-bit modulus.
+    let mut n_even = n.slice_copy(0, 256) catch { assert(false); return }
+    let last = n_even.at(255) ?? 0
+    n_even.set(255, last & 0xfe) catch { assert(false); return }
+    expect_key_invalid(n_even.as_slice(), e.as_slice())
+
+    // Invalid exponents: empty, 0, 1, 2, 4, 65536, > 256-bit.
+    let e0: [1]u8 = [0x00]
+    let e1: [1]u8 = [0x01]
+    let e2: [1]u8 = [0x02]
+    let e4: [1]u8 = [0x04]
+    let e65536: [3]u8 = [0x01, 0x00, 0x00]
+    let mut e_huge: [33]u8 = [0x01; 33]
+    e_huge[0] = 0x01
+    expect_key_invalid(n.as_slice(), empty[0..0])
+    expect_key_invalid(n.as_slice(), e0[0..1])
+    expect_key_invalid(n.as_slice(), e1[0..1])
+    expect_key_invalid(n.as_slice(), e2[0..1])
+    expect_key_invalid(n.as_slice(), e4[0..1])
+    expect_key_invalid(n.as_slice(), e65536[0..3])
+    expect_key_invalid(n.as_slice(), e_huge[0..33])
+
+    // One-shot verify_rs256 also returns InvalidArgument for weak keys.
+    let sig = decode_hex(sig_valid_hex()) catch { assert(false); return }
+    match verify_rs256(n2047[0..256], e.as_slice(), "abc".as_bytes(), sig.as_slice()) {
+        Ok(_) => { assert(false) },
+        Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
+    }
+}
