@@ -3,14 +3,15 @@
 package stage1.direct_aarch64.arm64_abi
 
 import stage1.direct_common.direct_cbpir.{
-    CbpirCursor, direct_fn_uses_large_agg_abi, direct_is_large_kova_agg, enum_tag_size,
+    CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
+    direct_is_large_kova_agg, enum_tag_size,
 }
 import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, i64_to_u32, u32_to_i64}
 import stage1.direct_aarch64.arm64_isa.{CodeBuf, FP, FReg, Reg, SP, X14, X16}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_EXTERN, CBPIR_FN_SL_ENTRY,
     CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
-    CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TYF_PACKED, CbpirFuncDecl,
+    CBPIR_TY_OPT, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TYF_PACKED, CBPIR_TYF_TRANSPARENT, CbpirFuncDecl,
 }
 import stage1.storage.vec.{DomainVec}
 
@@ -82,23 +83,25 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         let first = u32_to_i64(t.extra_start)
         let count = u32_to_i64(t.extra_len)
         let packed = (t.flags & CBPIR_TYF_PACKED) != 0
-        let mut custom = packed && t.align > 1
-        for i in 0..count {
-            if (cur.field_row(first + i)?).align > 1 { custom = true; break }
+        let transparent = (t.flags & CBPIR_TYF_TRANSPARENT) != 0
+        let mut custom = !transparent && packed && t.align > 1
+        if !transparent && !custom {
+            for i in 0..count {
+                if (cur.field_row(first + i)?).align > 1 { custom = true; break }
+            }
         }
+        let fields = DomainVec[StructPhysicalField].with_capacity(count)
+        defer fields.destroy()
+        let _ = cur.struct_physical_fields(t, 0, direct_data_layout_for_abi(DirectAbi.Aapcs64Darwin), fields)?
         let mut end: i64 = 0
-        for i in 0..count {
+        for i in 0..fields.len() {
             if out.len() >= limit { break }
-            let f = cur.field_row(first + i)?
-            let fl = cur.payload_layout(f.type_id, 0)?
-            let trap = cur.trap_message(t, f)?
-            let mut alignment: i64 = if packed { 1 } else { fl.align }
-            if u32_to_i64(f.align) > alignment { alignment = u32_to_i64(f.align) }
-            let start = align_up(end, alignment)
-            if custom { byte_leaves(out, off + end, start - end, limit) }
-            if trap { out.push(gp_leaf(off + start, 8)) }
-            else { flatten(cur, out, f.type_id, off + start, limit, true)? }
-            end = start + (if trap { 8 } else { fl.size })
+            let f = fields.index_get(i)
+            if transparent && f.size == 0 { continue }
+            if custom && f.offset > end { byte_leaves(out, off + end, f.offset - end, limit) }
+            if f.is_trap_message { out.push(gp_leaf(off + f.offset, 8)) }
+            else { flatten(cur, out, f.type_id, off + f.offset, limit, true)? }
+            end = f.offset + f.size
         }
     } else if t.kind == CBPIR_TY_ARRAY {
         let el = cur.payload_layout(t.first, 0)?

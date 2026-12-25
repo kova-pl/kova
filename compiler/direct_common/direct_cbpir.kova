@@ -24,7 +24,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.text.{byte_len, byte_slice}
+import std.text.{byte_at, byte_len, byte_slice}
 
 pub struct TaggedArg {
     pub tag: u32,
@@ -97,6 +97,21 @@ pub struct FieldOffset {
     pub offset: i64,
     pub size: i64,
     pub align: i64,
+}
+
+// Physical layout row for a struct field after alignment-descending reordering,
+// transparent ZST handling, and native trap message rules. Shared by struct_layout,
+// AArch64 FCA flattening, SysV AMD64 eightbyte classification, and body lowering.
+pub struct StructPhysicalField {
+    pub decl_idx: i64,
+    pub name_sym: u32,
+    pub type_id: u32,
+    pub offset: i64,
+    pub size: i64,
+    pub align: i64,
+    pub natural_align: i64,
+    pub is_void: bool,
+    pub is_trap_message: bool,
 }
 
 // Zero-copy cursor over an in-memory CBPIR v1 blob.
@@ -278,6 +293,69 @@ impl CbpirCursor {
             return Err(DirectError.InvalidCbpir("invalid utf-8 in strtab"))
         }
         return Ok(s)
+    }
+
+    fn sym_slice_bounds(self, sym_id: u32) -> Result[(i64, i64), DirectError] {
+        if sym_id == CBPIR_NONE { return Ok((self.strtab_off, 0)) }
+        let idx = u32_to_i64(sym_id)
+        if idx < 0 || idx >= self.sym_count {
+            return Err(DirectError.InvalidCbpir("sym_id out of range"))
+        }
+        let at = self.syms_off + idx * 16
+        let off = u32_to_i64(raw_u32(self.base, at))
+        let len = u32_to_i64(raw_u32(self.base, at + 4))
+        if off < 0 || len < 0 || off > self.strtab_len || len > self.strtab_len - off {
+            return Err(DirectError.InvalidCbpir("string slice out of strtab bounds"))
+        }
+        return Ok((self.strtab_off + off, len))
+    }
+
+    pub fn sym_eq_ascii(self, sym_id: u32, needle: String) -> Result[bool, DirectError] {
+        let bounds = self.sym_slice_bounds(sym_id)?
+        let nlen = byte_len(needle)
+        if bounds.1 != nlen { return Ok(false) }
+        for i in 0..nlen {
+            if builtin.to[i64](raw_u8(self.base, bounds.0 + i)) != byte_at(needle, i) { return Ok(false) }
+        }
+        return Ok(true)
+    }
+
+    pub fn sym_starts_with_ascii(self, sym_id: u32, prefix: String) -> Result[bool, DirectError] {
+        let bounds = self.sym_slice_bounds(sym_id)?
+        let plen = byte_len(prefix)
+        if bounds.1 < plen { return Ok(false) }
+        for i in 0..plen {
+            if builtin.to[i64](raw_u8(self.base, bounds.0 + i)) != byte_at(prefix, i) { return Ok(false) }
+        }
+        return Ok(true)
+    }
+
+    pub fn sym_eq_sym(self, a: u32, b: u32) -> Result[bool, DirectError] {
+        if a == b { return Ok(true) }
+        let ba = self.sym_slice_bounds(a)?
+        let bb = self.sym_slice_bounds(b)?
+        if ba.1 != bb.1 { return Ok(false) }
+        for i in 0..ba.1 {
+            if raw_u8(self.base, ba.0 + i) != raw_u8(self.base, bb.0 + i) { return Ok(false) }
+        }
+        return Ok(true)
+    }
+
+    // Zero-allocation match of a struct field symbol against a tagged AGGREGATE key symbol
+    // (accepting either exact `name` or trailing-equals `name=`).
+    pub fn sym_eq_key_opt_eq(self, field_sym: u32, key_sym: u32) -> Result[bool, DirectError] {
+        if field_sym == key_sym { return Ok(true) }
+        let bf = self.sym_slice_bounds(field_sym)?
+        let bk = self.sym_slice_bounds(key_sym)?
+        let mut klen = bk.1
+        if klen > 0 && raw_u8(self.base, bk.0 + klen - 1) == 61 {
+            klen -= 1
+        }
+        if bf.1 != klen { return Ok(false) }
+        for i in 0..klen {
+            if raw_u8(self.base, bf.0 + i) != raw_u8(self.base, bk.0 + i) { return Ok(false) }
+        }
+        return Ok(true)
     }
 
     pub fn sym_str(self, sym_id: u32) -> Result[String, DirectError] {
@@ -623,7 +701,7 @@ impl CbpirCursor {
 
     pub fn trap_message(self, t: CbpirType, f: CbpirField) -> Result[bool, DirectError] {
         if !self.is_text(f.type_id) { return Ok(false) }
-        return Ok((self.sym_str(t.name_sym)?) == "$isolate.native_trap" && (self.sym_str(f.name_sym)?) == "message")
+        return Ok(self.sym_eq_ascii(t.name_sym, "$isolate.native_trap")? && self.sym_eq_ascii(f.name_sym, "message")?)
     }
 
     fn type_layout_depth(self, type_id: u32, depth: i64, dl: DirectDataLayout) -> Result[DirectTypeLayout, DirectError] {
@@ -765,23 +843,21 @@ impl CbpirCursor {
         return Err(DirectError.InvalidCbpir("struct field not found"))
     }
 
-    fn struct_layout(self, t: CbpirType, depth: i64, dl: DirectDataLayout,
-                     field_idx: u32, field_name_sym: u32) -> Result[(DirectTypeLayout, Option[FieldOffset]), DirectError] {
+    pub fn struct_physical_fields(self, t: CbpirType, depth: i64, dl: DirectDataLayout,
+                                  mut out: DomainVec[StructPhysicalField]) -> Result[DirectTypeLayout, DirectError] {
         let packed = (t.flags & CBPIR_TYF_PACKED) != 0
         let transparent = (t.flags & CBPIR_TYF_TRANSPARENT) != 0
         let fstart = u32_to_i64(t.extra_start)
         let flen = u32_to_i64(t.extra_len)
         let reorder = flen > 1 && (t.flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C |
             CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) == 0 &&
-            !str_starts_with_ascii(self.sym_str(t.name_sym)?, "$tuple_")
-        let by_name = field_idx == CBPIR_NONE && field_name_sym != CBPIR_NONE
-        let want_name = if by_name { self.sym_str(field_name_sym)? } else { "" }
+            !self.sym_starts_with_ascii(t.name_sym, "$tuple_")?
         let mut max_align: i64 = if !transparent && t.align > 0 { u32_to_i64(t.align) } else { 1 }
-        let mut fields = DomainVec[FieldOffset].with_capacity(flen)
-        defer fields.destroy()
+        let base_len = out.len()
         for i in 0..flen {
             let fld = self.field_row(fstart + i)?
-            let fl = if self.trap_message(t, fld)? {
+            let is_trap = self.trap_message(t, fld)?
+            let fl = if is_trap {
                 aggregate_layout(dl.ptr_size, dl.ptr_align)
             } else {
                 self.type_layout_depth(fld.type_id, depth + 1, dl)?
@@ -791,32 +867,79 @@ impl CbpirCursor {
             if !transparent && u32_to_i64(fld.align) > falign { falign = u32_to_i64(fld.align) }
             if transparent && fsize == 0 { falign = 1 }
             if falign > max_align { max_align = falign }
-            // Carry the declaration index until physical offsets are assigned.
-            let field = FieldOffset { name_sym: fld.name_sym, type_id: fld.type_id, offset: i, size: fsize, align: falign }
-            fields.push(field)
+            let field = StructPhysicalField {
+                decl_idx: i,
+                name_sym: fld.name_sym,
+                type_id: fld.type_id,
+                offset: 0,
+                size: fsize,
+                align: falign,
+                natural_align: fl.align,
+                is_void: fl.is_void,
+                is_trap_message: is_trap,
+            }
+            out.push(field)
             let mut j = i
-            while reorder && j > 0 && fields.index_get(j - 1).align < falign {
-                fields.index_set(j, fields.index_get(j - 1))
+            while reorder && j > 0 && out.index_get(base_len + j - 1).align < falign {
+                out.index_set(base_len + j, out.index_get(base_len + j - 1))
                 j -= 1
             }
-            if j != i { fields.index_set(j, field) }
+            if j != i { out.index_set(base_len + j, field) }
         }
         let mut offset: i64 = 0
-        let mut selected: Option[FieldOffset] = None
         for i in 0..flen {
-            let mut field = fields.index_get(i)
+            let mut field = out.index_get(base_len + i)
             offset = align_up(offset, field.align)
-            if field.offset == u32_to_i64(field_idx) ||
-                (by_name && (field.name_sym == field_name_sym || (self.sym_str(field.name_sym)?) == want_name)) {
-                if self.trap_message(t, self.field_row(fstart + field.offset)?)? {
-                    return Err(DirectError.Fallback("native trap C string field access"))
-                }
-                field.offset = if transparent && field.size == 0 { 0 } else { offset }
-                selected = Some(field)
-            }
+            field.offset = if transparent && field.size == 0 { 0 } else { offset }
+            out.index_set(base_len + i, field)
             offset += field.size
         }
-        return Ok((aggregate_layout(align_up(offset, max_align), max_align), selected))
+        return Ok(aggregate_layout(align_up(offset, max_align), max_align))
+    }
+
+    pub fn struct_fields_for_abi(self, struct_tid: u32, abi: DirectAbi,
+                                 out: DomainVec[StructPhysicalField]) -> Result[DirectTypeLayout, DirectError] {
+        let t = self.type_row(struct_tid)?
+        if t.kind != CBPIR_TY_STRUCT {
+            return Err(DirectError.Fallback("field access on non-struct type"))
+        }
+        return self.struct_physical_fields(t, 0, direct_data_layout_for_abi(abi), out)
+    }
+
+    pub fn struct_fields(self, struct_tid: u32,
+                         out: DomainVec[StructPhysicalField]) -> Result[DirectTypeLayout, DirectError] {
+        return self.struct_fields_for_abi(struct_tid, DirectAbi.Aapcs64Darwin, out)
+    }
+
+    fn struct_layout(self, t: CbpirType, depth: i64, dl: DirectDataLayout,
+                     field_idx: u32, field_name_sym: u32) -> Result[(DirectTypeLayout, Option[FieldOffset]), DirectError] {
+        let flen = u32_to_i64(t.extra_len)
+        let fields = DomainVec[StructPhysicalField].with_capacity(flen)
+        defer fields.destroy()
+        let agg = self.struct_physical_fields(t, depth, dl, fields)?
+        let by_idx = field_idx != CBPIR_NONE
+        let by_name = !by_idx && field_name_sym != CBPIR_NONE
+        let mut selected: Option[FieldOffset] = None
+        if by_idx || by_name {
+            let want_idx = u32_to_i64(field_idx)
+            for i in 0..fields.len() {
+                let f = fields.index_get(i)
+                if (by_idx && f.decl_idx == want_idx) ||
+                    (by_name && self.sym_eq_sym(f.name_sym, field_name_sym)?) {
+                    if f.is_trap_message {
+                        return Err(DirectError.Fallback("native trap C string field access"))
+                    }
+                    selected = Some(FieldOffset {
+                        name_sym: f.name_sym,
+                        type_id: f.type_id,
+                        offset: f.offset,
+                        size: f.size,
+                        align: f.align,
+                    })
+                }
+            }
+        }
+        return Ok((agg, selected))
     }
 
     pub fn struct_field_by_index_or_name(self, struct_tid: u32, field_idx: u32,
@@ -898,7 +1021,8 @@ pub fn direct_fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Resu
     if uses_c_abi || (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
         return Ok(false)
     }
-    let lname = cur.sym_str(fd.name_sym)?
-    if lname == "main" || lname == DIRECT_VTHREAD_ENTRY_NAME { return Ok(false) }
+    if cur.sym_eq_ascii(fd.name_sym, "main")? || cur.sym_eq_ascii(fd.name_sym, DIRECT_VTHREAD_ENTRY_NAME)? {
+        return Ok(false)
+    }
     return Ok(true)
 }
