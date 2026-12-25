@@ -81,6 +81,7 @@ struct PirLowerConfig {
     bool defines_vtables() const noexcept {
         return !has_shard || flag(KOVA_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES);
     }
+    bool defines_tls() const noexcept { return defines_vtables(); }
 };
 
 struct PirTypeLayout {
@@ -281,8 +282,14 @@ private:
     void init_memory_metadata();
     bool predeclare_functions(std::string& err);
     bool emit_globals(std::string& err);
+    llvm::GlobalVariable* create_tls_global(llvm::Type* slot_ty, uint64_t align,
+                                            const std::string& cell_name, bool is_imported);
+    bool find_tls_place(uint32_t sym, PirPlace& out);
     llvm::Function* emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id, std::string& err);
     bool lower_all_pods(std::string& err);
+    llvm::Function* get_or_declare_export_wrapper(uint32_t fn_id, std::string& err);
+    llvm::Function* get_or_emit_c_abi_thunk(uint32_t fn_id, std::string& err);
+    llvm::Value* resolve_c_abi_fn_ptr(llvm::Value* v, std::string& err);
     bool emit_export_wrapper(uint32_t fn_id, std::string& err);
     bool emit_entry_wrapper(std::string& err);
 
@@ -317,6 +324,7 @@ private:
     };
 
     CAbiFamily c_abi_family() const noexcept;
+    bool unwrap_transparent_type(uint32_t& tid, llvm::SmallVectorImpl<unsigned>& path, std::string& err);
     bool collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
                               std::vector<CAbiLeaf>& leaves, size_t limit, std::string& err);
     bool classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
@@ -325,8 +333,16 @@ private:
     bool build_c_abi_fn_type(const cbpir::CbpirFuncDecl& f, bool include_attrs,
                              llvm::FunctionType*& out_ft, CAbiArg& out_ret,
                              std::vector<CAbiArg>& out_params, std::string& err);
+    bool build_c_abi_fn_type(uint32_t ret_tid, const uint32_t* param_tids, uint32_t param_count,
+                             llvm::FunctionType*& out_ft, CAbiArg& out_ret,
+                             std::vector<CAbiArg>& out_params, std::string& err);
     void apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
                               const std::vector<CAbiArg>& param_abis);
+    void apply_c_abi_call_attrs(llvm::CallInst* call, const CAbiArg& ret_abi,
+                                const std::vector<CAbiArg>& param_abis);
+    bool emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper, const CAbiArg& ret_abi,
+                                 const std::vector<CAbiArg>& param_abis, bool guard_ffi_trap,
+                                 std::string& err);
 
     struct FnCtx;
     void apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name);

@@ -335,6 +335,17 @@ bool keel_rt_isolate_call_unwind(keel_isolated_fn fn, void* arg, keel_trap_unwin
 void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg);
 void keel_trap_rethrow(const keel_trap_info_t* info);
 
+/* FFI export trap boundary: masks any enclosing Kova isolation frame,
+ * ErrorManager handler, and outer cleanup chain across external C/C++ frames.
+ * Caller passes a 3-pointer stack guard buffer to enter/exit. */
+typedef struct kova_ffi_trap_guard {
+    void* saved_isolation_top;
+    void* saved_err_top;
+    void* saved_cleanup_floor;
+} kova_ffi_trap_guard_t;
+void kova_rt_ffi_trap_enter(void* guard);
+void kova_rt_ffi_trap_exit(void* guard);
+
 /* Runs fn(arg) under an active ErrorManager trap boundary. If fn traps:
  * - on_trap (or the innermost keel_err_mgr_push handler) decides the action.
  * - KEEL_TRAP_ISOLATE_TASK with holding_lock == 0 unwinds cleanly, restores
