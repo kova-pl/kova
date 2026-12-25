@@ -30,11 +30,8 @@ static bool configure_stream(keel_socket_t fd) {
 }
 
 int64_t kova_pal_socket_open(bool datagram) {
-    keel_socket_t fd = socket(AF_INET, datagram ? SOCK_DGRAM : SOCK_STREAM, 0);
-    if (fd == KEEL_INVALID_SOCKET) return -1;
-    if (socket_nonblocking(fd)) return (int64_t)fd;
-    socket_close_native(fd);
-    return -1;
+    keel_socket_t fd = socket_create_nonblocking(AF_INET, datagram ? SOCK_DGRAM : SOCK_STREAM, 0);
+    return fd == KEEL_INVALID_SOCKET ? -1 : (int64_t)fd;
 }
 
 bool kova_pal_socket_bind(int64_t fd, int64_t port, bool listener) {
@@ -66,9 +63,9 @@ bool kova_pal_socket_connected(int64_t fd) {
 }
 
 int64_t kova_pal_socket_accept(int64_t fd) {
-    keel_socket_t accepted = accept((keel_socket_t)fd, NULL, NULL);
+    keel_socket_t accepted = socket_accept_nonblocking((keel_socket_t)fd);
     if (accepted == KEEL_INVALID_SOCKET) return socket_status(socket_error());
-    if (socket_nonblocking(accepted) && configure_stream(accepted)) return (int64_t)accepted;
+    if (configure_stream(accepted)) return (int64_t)accepted;
     socket_close_native(accepted);
     return -1;
 }

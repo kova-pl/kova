@@ -78,7 +78,8 @@ pub struct ReactorWait {
     pub shard: *mut Shard,
     pub watch: *mut Watch,
     pub watch_next: *mut ReactorWait,
-    pub timer_next: *mut ReactorWait,
+    pub timer_child: *mut ReactorWait,
+    pub timer_sibling: *mut ReactorWait,
     pub timer_prev: *mut ReactorWait,
     pub wake_next: *mut ReactorWait,
     pub deadline: u64,
@@ -135,7 +136,6 @@ pub struct Shard {
     pub buckets: usize,
     pub count: usize,
     pub timers: *mut ReactorWait,
-    pub tail: *mut ReactorWait,
     pub canceled: *mut ReactorWait,
     pub changes: *mut Watch,
     pub change_tail: *mut Watch,
@@ -157,44 +157,44 @@ pub const CLOSE_WAIT_DONE: usize = 20
 pub const CLOSE_WAIT_RESULT: usize = 16
 pub const REACTOR_WAIT_CALLBACK: usize = 16
 pub const REACTOR_WAIT_CONTEXT: usize = 24
-pub const REACTOR_WAIT_RESULT: usize = 100
+pub const REACTOR_WAIT_RESULT: usize = 108
 pub const REACTOR_WAIT_SHARD: usize = 40
 pub const REACTOR_WAIT_TIMER: usize = 32
-pub const REACTOR_WAIT_TIMER_NEXT: usize = 64
-pub const REACTOR_WAIT_TIMER_PREV: usize = 72
+pub const REACTOR_WAIT_TIMER_CHILD: usize = 64
+pub const REACTOR_WAIT_TIMER_SIBLING: usize = 72
+pub const REACTOR_WAIT_TIMER_PREV: usize = 80
 pub const REACTOR_WAIT_WAKER: usize = 0
-pub const REACTOR_WAIT_WAKE_NEXT: usize = 80
+pub const REACTOR_WAIT_WAKE_NEXT: usize = 88
 pub const REACTOR_WAIT_WATCH: usize = 48
 pub const REACTOR_WAIT_WATCH_NEXT: usize = 56
 pub const SHARD_BUCKETS: usize = 88
 pub const SHARD_BY_FD: usize = 72
 pub const SHARD_BY_GEN: usize = 80
-pub const SHARD_CANCELED: usize = 120
-pub const SHARD_CHANGES: usize = 128
-pub const SHARD_CHANGE_TAIL: usize = 136
-pub const SHARD_CLOSE_DONE: usize = 144
-pub const SHARD_CONTROL_PENDING: usize = 191
+pub const SHARD_CANCELED: usize = 112
+pub const SHARD_CHANGES: usize = 120
+pub const SHARD_CHANGE_TAIL: usize = 128
+pub const SHARD_CLOSE_DONE: usize = 136
+pub const SHARD_CONTROL_PENDING: usize = 183
 pub const SHARD_COUNT: usize = 96
 pub const SHARD_DRAIN: usize = 32
-pub const SHARD_DRIVER_ALIVE: usize = 189
+pub const SHARD_DRIVER_ALIVE: usize = 181
 pub const SHARD_GATE: usize = 24
 pub const SHARD_GENERATION: usize = 64
-pub const SHARD_KIND: usize = 184
-pub const SHARD_PENDING_CLOSES: usize = 152
-pub const SHARD_POLLING: usize = 190
-pub const SHARD_POLL_CAPACITY: usize = 176
-pub const SHARD_POLL_EVENTS: usize = 160
-pub const SHARD_POLL_NATIVE: usize = 168
-pub const SHARD_STOPPING: usize = 188
-pub const SHARD_TAIL: usize = 112
+pub const SHARD_KIND: usize = 176
+pub const SHARD_PENDING_CLOSES: usize = 144
+pub const SHARD_POLLING: usize = 182
+pub const SHARD_POLL_CAPACITY: usize = 168
+pub const SHARD_POLL_EVENTS: usize = 152
+pub const SHARD_POLL_NATIVE: usize = 160
+pub const SHARD_STOPPING: usize = 180
 pub const SHARD_THREAD: usize = 48
 pub const SHARD_TIMERS: usize = 104
 pub const SHARD_USERS: usize = 56
-pub const TIMER_CALLBACK_DONE: usize = 120
-pub const TIMER_CALLBACK_IN_FLIGHT: usize = 144
-pub const TIMER_GATE: usize = 112
-pub const TIMER_OWNER: usize = 136
-pub const TIMER_SUBSCRIPTION: usize = 128
+pub const TIMER_CALLBACK_DONE: usize = 128
+pub const TIMER_CALLBACK_IN_FLIGHT: usize = 152
+pub const TIMER_GATE: usize = 120
+pub const TIMER_OWNER: usize = 144
+pub const TIMER_SUBSCRIPTION: usize = 136
 pub const TIMER_WAIT: usize = 0
 pub const WATCH_ARMED: usize = 37
 pub const WATCH_CHANGE_NEXT: usize = 56
@@ -224,7 +224,8 @@ pub fn wait_init(shard: *mut Shard, deadline: u64, events: u32, timeout: i32) ->
     return ReactorWait {
         waker: Wake { target: 0, ops: 0 }, callback: 0, ctx: 0, timer: 0,
         shard: shard, watch: nil[Watch](), watch_next: nil[ReactorWait](),
-        timer_next: nil[ReactorWait](), timer_prev: nil[ReactorWait](),
+        timer_child: nil[ReactorWait](), timer_sibling: nil[ReactorWait](),
+        timer_prev: nil[ReactorWait](),
         wake_next: nil[ReactorWait](), deadline: deadline, events: events,
         result: IO_OTHER, timer_result: timeout,
     }
@@ -319,17 +320,71 @@ pub fn wake_waiters(head: *mut ReactorWait) {
     }
 }
 
+// Zero-allocation intrusive pairing min-heap keyed by deadline.
+// Invariant: (*shard).timers always points to the minimum-deadline ReactorWait (or nil).
+fn timer_heap_link(a: *mut ReactorWait, b: *mut ReactorWait) -> *mut ReactorWait {
+    unsafe {
+        let parent = if (*a).deadline <= (*b).deadline { a } else { b }
+        let child = if (*a).deadline <= (*b).deadline { b } else { a }
+        let first = (*parent).timer_child
+        put[*mut ReactorWait](builtin.addr(child) + REACTOR_WAIT_TIMER_SIBLING, first)
+        put[*mut ReactorWait](builtin.addr(child) + REACTOR_WAIT_TIMER_PREV, parent)
+        if builtin.addr(first) != 0 {
+            put[*mut ReactorWait](builtin.addr(first) + REACTOR_WAIT_TIMER_PREV, child)
+        }
+        put[*mut ReactorWait](builtin.addr(parent) + REACTOR_WAIT_TIMER_CHILD, child)
+        return parent
+    }
+}
+
+fn timer_heap_merge_pairs(first: *mut ReactorWait) -> *mut ReactorWait {
+    unsafe {
+        if builtin.addr(first) == 0 { return nil[ReactorWait]() }
+        if builtin.addr((*first).timer_sibling) == 0 {
+            put[*mut ReactorWait](builtin.addr(first) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+            return first
+        }
+        let mut stack = nil[ReactorWait]()
+        let mut cur = first
+        while builtin.addr(cur) != 0 {
+            let a = cur
+            let b = (*a).timer_sibling
+            put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+            put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
+            if builtin.addr(b) != 0 {
+                cur = (*b).timer_sibling
+                put[*mut ReactorWait](builtin.addr(b) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+                put[*mut ReactorWait](builtin.addr(b) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
+                let merged = timer_heap_link(a, b)
+                put[*mut ReactorWait](builtin.addr(merged) + REACTOR_WAIT_TIMER_PREV, stack)
+                stack = merged
+            } else {
+                cur = nil[ReactorWait]()
+                put[*mut ReactorWait](builtin.addr(a) + REACTOR_WAIT_TIMER_PREV, stack)
+                stack = a
+            }
+        }
+        let mut acc = stack
+        let mut next = (*acc).timer_prev
+        put[*mut ReactorWait](builtin.addr(acc) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+        while builtin.addr(next) != 0 {
+            let item = next
+            next = (*item).timer_prev
+            put[*mut ReactorWait](builtin.addr(item) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+            acc = timer_heap_link(acc, item)
+        }
+        return acc
+    }
+}
+
 pub fn add_timer(shard: *mut Shard, wait: *mut ReactorWait) {
     unsafe {
-        let mut prev = (*shard).tail
-        while builtin.addr(prev) != 0 && (*prev).deadline > (*wait).deadline {
-            prev = (*prev).timer_prev
-        }
-        let next = if builtin.addr(prev) != 0 { (*prev).timer_next } else { (*shard).timers }
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, prev)
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_NEXT, next)
-        if builtin.addr(next) != 0 { put[*mut ReactorWait](builtin.addr(next) + REACTOR_WAIT_TIMER_PREV, wait) } else { put[*mut ReactorWait](builtin.addr(shard) + SHARD_TAIL, wait) }
-        if builtin.addr(prev) != 0 { put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_NEXT, wait) } else { put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, wait) }
+        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
+        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
+        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+        let root = (*shard).timers
+        let next_root = if builtin.addr(root) == 0 { wait } else { timer_heap_link(root, wait) }
+        put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
     }
 }
 
@@ -341,12 +396,35 @@ pub fn has_timer(wait: *mut ReactorWait) -> bool {
 pub fn remove_timer(wait: *mut ReactorWait) {
     unsafe {
         let shard = (*wait).shard
+        let root = (*shard).timers
+        let child = (*wait).timer_child
+        if builtin.addr(root) == builtin.addr(wait) {
+            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
+            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
+            put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
+            let next_root = timer_heap_merge_pairs(child)
+            put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
+            return
+        }
         let prev = (*wait).timer_prev
-        let next = (*wait).timer_next
-        if builtin.addr(prev) != 0 { put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_NEXT, next) } else { put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next) }
-        if builtin.addr(next) != 0 { put[*mut ReactorWait](builtin.addr(next) + REACTOR_WAIT_TIMER_PREV, prev) } else { put[*mut ReactorWait](builtin.addr(shard) + SHARD_TAIL, prev) }
+        if builtin.addr(prev) == 0 { return }
+        let sib = (*wait).timer_sibling
+        if builtin.addr((*prev).timer_child) == builtin.addr(wait) {
+            put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_CHILD, sib)
+        } else {
+            put[*mut ReactorWait](builtin.addr(prev) + REACTOR_WAIT_TIMER_SIBLING, sib)
+        }
+        if builtin.addr(sib) != 0 {
+            put[*mut ReactorWait](builtin.addr(sib) + REACTOR_WAIT_TIMER_PREV, prev)
+        }
+        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_CHILD, nil[ReactorWait]())
+        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_SIBLING, nil[ReactorWait]())
         put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_PREV, nil[ReactorWait]())
-        put[*mut ReactorWait](builtin.addr(wait) + REACTOR_WAIT_TIMER_NEXT, nil[ReactorWait]())
+        if builtin.addr(child) != 0 {
+            let merged = timer_heap_merge_pairs(child)
+            let next_root = timer_heap_link(root, merged)
+            put[*mut ReactorWait](builtin.addr(shard) + SHARD_TIMERS, next_root)
+        }
     }
 }
 

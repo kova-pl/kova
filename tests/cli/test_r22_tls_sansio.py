@@ -304,6 +304,114 @@ static void test_hostname_budget_and_validation(keel_tls_sansio_ctx_t* client_ve
     keel_tls_sansio_session_destroy(srv_nul);
 }
 
+
+static const char TEST_UNTRUSTED_CERT_PEM[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBljCCAT2gAwIBAgIUNaiLZzm7C7Z43Rx43vowjScpk5owCgYIKoZIzj0EAwIw\n"
+    "IDEeMBwGA1UEAwwVdW50cnVzdGVkLWNsaWVudC50ZXN0MCAXDTI2MTIyNTAzNTYy\n"
+    "NFoYDzIxMjYxMjAxMDM1NjI0WjAgMR4wHAYDVQQDDBV1bnRydXN0ZWQtY2xpZW50\n"
+    "LnRlc3QwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR5s3hOuNlTFw0tD31+muKt\n"
+    "pR/bhVg8Jb+EG3qXrprXcXhjK3jUBWYjsZBNEumQC1Y5LLWCIaQ8/1eD1fmXPpou\n"
+    "o1MwUTAdBgNVHQ4EFgQUlH3uq0qTfGWtbn+N2LrhxUruMr8wHwYDVR0jBBgwFoAU\n"
+    "lH3uq0qTfGWtbn+N2LrhxUruMr8wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD\n"
+    "AgNHADBEAiAoj/MnHYSjMKrmBBH0MrRfrS7AB4QLlL8oDEiwKAZZigIgNnLOtA9E\n"
+    "EmuDwuUmvCh1YD29WIprWLAs2+FubPkYtt8=\n"
+    "-----END CERTIFICATE-----\n";
+
+static const char TEST_UNTRUSTED_KEY_PEM[] =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYeQUE7NBerM3GRoe\n"
+    "6t/+oAuxJvN/xmJ4+hV7yikQHSehRANCAAR5s3hOuNlTFw0tD31+muKtpR/bhVg8\n"
+    "Jb+EG3qXrprXcXhjK3jUBWYjsZBNEumQC1Y5LLWCIaQ8/1eD1fmXPpou\n"
+    "-----END PRIVATE KEY-----\n";
+
+static int32_t drive_server_until_terminal(keel_tls_sansio_session_t* client,
+                                           keel_tls_sansio_session_t* server) {
+    int32_t s_rc = KEEL_TLS_SANSIO_WANT_READ;
+    int32_t c_rc = KEEL_TLS_SANSIO_WANT_READ;
+    for (int round = 0; round < 64; round++) {
+        if (c_rc != KEEL_TLS_SANSIO_COMPLETE && c_rc >= 0) {
+            c_rc = keel_tls_sansio_step_handshake(client);
+        }
+        pump(client, server);
+        if (s_rc != KEEL_TLS_SANSIO_COMPLETE && s_rc >= 0) {
+            s_rc = keel_tls_sansio_step_handshake(server);
+        }
+        pump(server, client);
+        if (s_rc < 0) return s_rc;
+        if (c_rc == KEEL_TLS_SANSIO_COMPLETE && s_rc == KEEL_TLS_SANSIO_COMPLETE) {
+            return KEEL_TLS_SANSIO_COMPLETE;
+        }
+    }
+    return s_rc;
+}
+
+static void test_mtls_verify_error_classification(void) {
+    int32_t err = 0;
+    keel_tls_sansio_ctx_t* mtls_server_ctx = keel_tls_sansio_server_ctx_create_pem(
+        (const uint8_t*)TEST_SERVER_CERT_PEM, sizeof(TEST_SERVER_CERT_PEM) - 1,
+        (const uint8_t*)TEST_SERVER_KEY_PEM, sizeof(TEST_SERVER_KEY_PEM) - 1,
+        (const uint8_t*)TEST_CA_PEM, sizeof(TEST_CA_PEM) - 1,
+        KEEL_TLS_SANSIO_VER_1_2,
+        NULL, 0,
+        1,
+        &err);
+    assert(mtls_server_ctx != NULL && err == KEEL_TLS_SANSIO_OK);
+
+    /* Case 1: Client presents no certificate -> server must report ERR_VERIFY (-4). */
+    keel_tls_sansio_ctx_t* client_nocert_ctx = keel_tls_sansio_client_ctx_create_pem(
+        (const uint8_t*)TEST_CA_PEM, sizeof(TEST_CA_PEM) - 1,
+        NULL, 0, NULL, 0,
+        KEEL_TLS_SANSIO_VER_1_2,
+        NULL, 0,
+        1,
+        &err);
+    assert(client_nocert_ctx != NULL && err == KEEL_TLS_SANSIO_OK);
+    keel_tls_sansio_session_t* c1 =
+        keel_tls_sansio_session_create(client_nocert_ctx, "sansio.test", 11, &err);
+    keel_tls_sansio_session_t* s1 =
+        keel_tls_sansio_session_create(mtls_server_ctx, NULL, 0, &err);
+    assert(c1 != NULL && s1 != NULL);
+    int32_t rc_missing = drive_server_until_terminal(c1, s1);
+    assert(rc_missing == KEEL_TLS_SANSIO_ERR_VERIFY);
+    keel_tls_sansio_session_destroy(c1);
+    keel_tls_sansio_session_destroy(s1);
+    keel_tls_sansio_ctx_destroy(client_nocert_ctx);
+
+    /* Case 2: Client presents untrusted self-signed cert -> server must report ERR_VERIFY (-4). */
+    keel_tls_sansio_ctx_t* client_badcert_ctx = keel_tls_sansio_client_ctx_create_pem(
+        (const uint8_t*)TEST_CA_PEM, sizeof(TEST_CA_PEM) - 1,
+        (const uint8_t*)TEST_UNTRUSTED_CERT_PEM, sizeof(TEST_UNTRUSTED_CERT_PEM) - 1,
+        (const uint8_t*)TEST_UNTRUSTED_KEY_PEM, sizeof(TEST_UNTRUSTED_KEY_PEM) - 1,
+        KEEL_TLS_SANSIO_VER_1_2,
+        NULL, 0,
+        1,
+        &err);
+    assert(client_badcert_ctx != NULL && err == KEEL_TLS_SANSIO_OK);
+    keel_tls_sansio_session_t* c2 =
+        keel_tls_sansio_session_create(client_badcert_ctx, "sansio.test", 11, &err);
+    keel_tls_sansio_session_t* s2 =
+        keel_tls_sansio_session_create(mtls_server_ctx, NULL, 0, &err);
+    assert(c2 != NULL && s2 != NULL);
+    int32_t rc_untrusted = drive_server_until_terminal(c2, s2);
+    assert(rc_untrusted == KEEL_TLS_SANSIO_ERR_VERIFY);
+    keel_tls_sansio_session_destroy(c2);
+    keel_tls_sansio_session_destroy(s2);
+    keel_tls_sansio_ctx_destroy(client_badcert_ctx);
+
+    /* Case 3: Corrupted/invalid TLS record bytes -> server must still report ERR_HANDSHAKE (-5). */
+    keel_tls_sansio_session_t* s3 =
+        keel_tls_sansio_session_create(mtls_server_ctx, NULL, 0, &err);
+    assert(s3 != NULL);
+    const uint8_t garbage[] = {0x16, 0x03, 0x01, 0x00, 0x05, 0xff, 0xff, 0xff, 0xff, 0xff};
+    assert(keel_tls_sansio_feed_ciphertext(s3, garbage, sizeof(garbage)) == (int64_t)sizeof(garbage));
+    int32_t rc_corrupt = keel_tls_sansio_step_handshake(s3);
+    assert(rc_corrupt == KEEL_TLS_SANSIO_ERR_HANDSHAKE);
+    keel_tls_sansio_session_destroy(s3);
+
+    keel_tls_sansio_ctx_destroy(mtls_server_ctx);
+}
+
 int main(void) {
     assert(keel_tls_sansio_is_handshake_complete(NULL) == KEEL_TLS_SANSIO_ERR_INVALID_ARG);
 
@@ -351,6 +459,9 @@ int main(void) {
 
     /* Hostname length budget (255 bytes), NUL rejection, IPv6, and server ignore rules. */
     test_hostname_budget_and_validation(client_verify_ctx, client_noverify_ctx, server_ctx);
+
+    /* mTLS missing/untrusted client cert -> ERR_VERIFY (-4); corrupt bytes -> ERR_HANDSHAKE (-5). */
+    test_mtls_verify_error_classification();
 
     keel_tls_sansio_ctx_destroy(client_noverify_ctx);
     keel_tls_sansio_ctx_destroy(client_verify_ctx);

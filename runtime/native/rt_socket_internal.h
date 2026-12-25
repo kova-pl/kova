@@ -17,6 +17,20 @@ static inline bool socket_nonblocking(keel_socket_t fd) {
     u_long enabled = 1;
     return ioctlsocket(fd, FIONBIO, &enabled) == 0;
 }
+static inline keel_socket_t socket_create_nonblocking(int domain, int type, int protocol) {
+    keel_socket_t fd = socket(domain, type, protocol);
+    if (fd == KEEL_INVALID_SOCKET) return KEEL_INVALID_SOCKET;
+    if (socket_nonblocking(fd)) return fd;
+    socket_close_native(fd);
+    return KEEL_INVALID_SOCKET;
+}
+static inline keel_socket_t socket_accept_nonblocking(keel_socket_t listener) {
+    keel_socket_t fd = accept(listener, NULL, NULL);
+    if (fd == KEEL_INVALID_SOCKET) return KEEL_INVALID_SOCKET;
+    if (socket_nonblocking(fd)) return fd;
+    socket_close_native(fd);
+    return KEEL_INVALID_SOCKET;
+}
 #else
 #include <errno.h>
 #include <fcntl.h>
@@ -33,6 +47,32 @@ static inline void socket_close_native(keel_socket_t fd) { close(fd); }
 static inline bool socket_nonblocking(keel_socket_t fd) {
     int flags = fcntl(fd, F_GETFL);
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+static inline keel_socket_t socket_create_nonblocking(int domain, int type, int protocol) {
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    return socket(domain, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
+#else
+    keel_socket_t fd = socket(domain, type, protocol);
+    if (fd == KEEL_INVALID_SOCKET) return KEEL_INVALID_SOCKET;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && socket_nonblocking(fd)) return fd;
+    int saved = errno;
+    socket_close_native(fd);
+    errno = saved;
+    return KEEL_INVALID_SOCKET;
+#endif
+}
+static inline keel_socket_t socket_accept_nonblocking(keel_socket_t listener) {
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK) && (defined(_GNU_SOURCE) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
+    return accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#else
+    keel_socket_t fd = accept(listener, NULL, NULL);
+    if (fd == KEEL_INVALID_SOCKET) return KEEL_INVALID_SOCKET;
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && socket_nonblocking(fd)) return fd;
+    int saved = errno;
+    socket_close_native(fd);
+    errno = saved;
+    return KEEL_INVALID_SOCKET;
+#endif
 }
 #endif
 

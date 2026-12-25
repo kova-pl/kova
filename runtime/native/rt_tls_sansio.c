@@ -80,6 +80,9 @@ enum {
     S_X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS = 4,
     S_BIO_CTRL_PENDING = 10,
     S_BIO_C_SET_BUF_MEM_EOF_RETURN = 130,
+    S_ERR_LIB_SSL = 20, S_ERR_LIB_OFFSET = 23, S_ERR_LIB_MASK = 0xFF,
+    S_ERR_REASON_MASK = 0x7FFFFF, S_SSL_R_CERTIFICATE_VERIFY_FAILED = 134,
+    S_SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE = 199,
 };
 
 #define SANSIO_SSL_SYMBOLS(X) \
@@ -960,6 +963,13 @@ static bool sansio_verify_failed(const keel_tls_sansio_session_t* session) {
     }
     return SSL_get_verify_result(session->ssl) != X509_V_OK;
 #else
+    unsigned long err = S_CALL(ERR_peek_last_error)();
+    if ((err & 0x80000000UL) == 0 && ((err >> S_ERR_LIB_OFFSET) & S_ERR_LIB_MASK) == S_ERR_LIB_SSL) {
+        unsigned long reason = err & S_ERR_REASON_MASK;
+        if (reason == S_SSL_R_CERTIFICATE_VERIFY_FAILED ||
+            (session->ctx->is_server && reason == S_SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE))
+            return true;
+    }
     return S_CALL(SSL_get_verify_result)(session->ssl) != S_X509_V_OK;
 #endif
 }

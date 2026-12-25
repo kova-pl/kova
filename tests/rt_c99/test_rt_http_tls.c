@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -2874,6 +2875,372 @@ static void test_prepared_tls(const certs_t* certs) {
     keel_tcp_close(listener);
 }
 
+
+static void test_https_moving_write_buffer(const certs_t* certs) {
+    const char head[] = "MOVE-BUF:";
+    const size_t head_len = sizeof(head) - 1;
+    const size_t body_size = 256 * 1024;
+    const size_t total = head_len + body_size;
+    char* payload = malloc(total);
+    require(payload != NULL, "allocate moving-buffer TLS payload");
+    memcpy(payload, head, head_len);
+    memset(payload + head_len, 'm', body_size);
+
+    tls_send_gate_t release_gate;
+    tls_send_gate_init(&release_gate);
+    peers_t peers = open_peers();
+    set_socket_buffer(peers.client, SO_SNDBUF, 16384);
+    set_socket_buffer(peers.server, SO_RCVBUF, 16384);
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = deadline,
+        .expected_total = total,
+        .read_chunk = 32768,
+        .initial_delay_us = 0,
+        .step_delay_us = 0,
+        .stall_only = false,
+        .expected_head = head,
+        .expected_head_len = head_len,
+        .expected_fill = 'm',
+        .release_gate = &release_gate,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls_fd = peers.client;
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "moving-buffer TLS handshake succeeds");
+    peers.client = -1;
+
+    size_t sent = 0;
+    bool moved_after_want_write = false;
+    char* current_buf = malloc(total);
+    require(current_buf != NULL, "allocate initial write buffer");
+    memcpy(current_buf, payload, total);
+    size_t current_len = total;
+
+    while (sent < total) {
+        const int64_t n = keel_tls_write_step(tls, current_buf, (int64_t)current_len, deadline);
+        if (n > 0) {
+            sent += (size_t)n;
+            if (sent < total) {
+                current_len = total - sent;
+                memmove(current_buf, payload + sent, current_len);
+            }
+            continue;
+        }
+        require(n == KEEL_TLS_WANT_WRITE || n == KEEL_TLS_WANT_READ,
+                "moving-buffer keel_tls_write_step returns waitable status");
+        if (n == KEEL_TLS_WANT_WRITE && !moved_after_want_write) {
+            /* Relocate the pending write slice to a fresh heap address and poison/free the old buffer. */
+            char* relocated = malloc(current_len);
+            require(relocated != NULL, "allocate relocated write buffer");
+            memcpy(relocated, current_buf, current_len);
+            memset(current_buf, 0xA5, current_len);
+            free(current_buf);
+            current_buf = relocated;
+            moved_after_want_write = true;
+            tls_send_gate_signal(&release_gate);
+        }
+        const unsigned ev = (n == KEEL_TLS_WANT_READ) ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE;
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)tls_fd, ev,
+                                     NULL, deadline) == KEEL_IO_OK,
+                "reactor wait succeeds for moving-buffer keel_tls_write_step");
+    }
+    require(moved_after_want_write, "moving-buffer test observed KEEL_TLS_WANT_WRITE and relocated buffer");
+    join_worker(&worker);
+    (void)keel_tls_close(tls, deadline);
+    tls_send_gate_destroy(&release_gate);
+    close_peers(&peers);
+    free(current_buf);
+    free(payload);
+}
+
+typedef struct {
+    int64_t* fd;
+    const char* cert;
+    const char* key;
+    uint64_t deadline;
+    bool expect_ok;
+} simple_tls_accept_t;
+
+static void simple_tls_accept_run(void* arg) {
+    simple_tls_accept_t* s = (simple_tls_accept_t*)arg;
+    const int64_t fd = *s->fd;
+    const int64_t tls = keel_tls_accept_fd(fd, s->cert, s->key, s->deadline);
+    if (s->expect_ok) {
+        require(tls > 0, "multi-host TLS server accept succeeds");
+        *s->fd = -1;
+        char buf[16];
+        const int64_t n = keel_tls_read(tls, buf, sizeof(buf), s->deadline);
+        require(n == 4 && memcmp(buf, "ping", 4) == 0, "multi-host TLS server reads ping");
+        require(keel_tls_write(tls, "pong", 4, s->deadline) == 4, "multi-host TLS server writes pong");
+        require(keel_tls_close(tls, s->deadline) == KEEL_TLS_OK, "multi-host TLS server close");
+    } else if (tls > 0) {
+        *s->fd = -1;
+        (void)keel_tls_close(tls, s->deadline);
+    }
+}
+
+static void test_https_default_trust_cache_multi_host_isolation(const certs_t* certs) {
+    const char* cli = "openssl";
+#ifdef __APPLE__
+    const char* candidates[] = {
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl"
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (access(candidates[i], F_OK) == 0) {
+            cli = candidates[i];
+            break;
+        }
+    }
+#endif
+    char ext_path[PATH_CAPACITY];
+    scratch_path(ext_path, sizeof(ext_path), "multi.ext");
+    FILE* ext = fopen(ext_path, "w");
+    require(ext != NULL, "open multi-host server ext");
+    require(fputs("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                  "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:*.multi.test\n", ext) != EOF &&
+            fclose(ext) == 0, "write multi-host server ext");
+    run_openssl(cli, "req -new -newkey rsa:2048 -nodes -subj /CN=multi.test",
+                (const openssl_file_t[]){{"-keyout", "multi.key"}, {"-out", "multi.csr"}, {0}});
+    run_openssl(cli, "x509 -req -set_serial 2 -days 1",
+                (const openssl_file_t[]){{"-in", "multi.csr"}, {"-CA", "ca.pem"},
+                                         {"-CAkey", "ca.key"}, {"-extfile", "multi.ext"},
+                                         {"-out", "multi.pem"}, {0}});
+    char multi_cert[PATH_CAPACITY];
+    char multi_key[PATH_CAPACITY];
+    scratch_path(multi_cert, sizeof(multi_cert), "multi.pem");
+    scratch_path(multi_key, sizeof(multi_key), "multi.key");
+
+    const char* prev_cert_file = getenv("SSL_CERT_FILE");
+    const char* prev_cert_dir = getenv("SSL_CERT_DIR");
+    char saved_cert_file[PATH_CAPACITY] = {0};
+    char saved_cert_dir[PATH_CAPACITY] = {0};
+    const bool had_cert_file = prev_cert_file != NULL;
+    const bool had_cert_dir = prev_cert_dir != NULL;
+    if (had_cert_file) snprintf(saved_cert_file, sizeof(saved_cert_file), "%s", prev_cert_file);
+    if (had_cert_dir) snprintf(saved_cert_dir, sizeof(saved_cert_dir), "%s", prev_cert_dir);
+
+#ifdef _WIN32
+    require(_putenv_s("SSL_CERT_FILE", certs->ca) == 0, "set SSL_CERT_FILE");
+    require(_putenv_s("SSL_CERT_DIR", "") == 0, "clear SSL_CERT_DIR");
+#else
+    require(setenv("SSL_CERT_FILE", certs->ca, 1) == 0, "set SSL_CERT_FILE");
+    require(unsetenv("SSL_CERT_DIR") == 0, "unset SSL_CERT_DIR");
+#endif
+
+    const uint64_t deadline = keel_monotonic_now_ns() + happy_path_deadline;
+    /* Connect to 20 distinct hostnames (> TLS_CACHE_CAPACITY=16) using default trust (ca_file == NULL). */
+    for (int i = 0; i < 20; ++i) {
+        char host[64];
+        snprintf(host, sizeof(host), "h%d.multi.test", i);
+        peers_t peers = open_peers();
+        simple_tls_accept_t srv = {
+            .fd = &peers.server,
+            .cert = multi_cert,
+            .key = multi_key,
+            .deadline = deadline,
+            .expect_ok = true,
+        };
+        worker_t worker;
+        start_worker(&worker, simple_tls_accept_run, &srv);
+        const int64_t tls = keel_tls_connect_fd(peers.client, host, NULL, deadline);
+        require(tls > 0, "multi-host default-trust TLS handshake succeeds");
+        peers.client = -1;
+        require(keel_tls_session_reused(tls) == 0,
+                "distinct hostnames must not share TLS session tickets");
+        require(keel_tls_write(tls, "ping", 4, deadline) == 4, "multi-host TLS write ping");
+        char reply[16] = {0};
+        require(keel_tls_read(tls, reply, sizeof(reply), deadline) == 4 &&
+                memcmp(reply, "pong", 4) == 0, "multi-host TLS read pong");
+        require(keel_tls_close(tls, deadline) == KEEL_TLS_OK, "multi-host TLS client close");
+        join_worker(&worker);
+        close_peers(&peers);
+    }
+
+    /* Hostname mismatch must still be rejected with KEEL_TLS_VERIFICATION_FAILED. */
+    {
+        peers_t peers = open_peers();
+        simple_tls_accept_t srv = {
+            .fd = &peers.server,
+            .cert = multi_cert,
+            .key = multi_key,
+            .deadline = deadline,
+            .expect_ok = false,
+        };
+        worker_t worker;
+        start_worker(&worker, simple_tls_accept_run, &srv);
+        const int64_t tls = keel_tls_connect_fd(peers.client, "wrong.other.test", NULL, deadline);
+        require(tls == KEEL_TLS_VERIFICATION_FAILED,
+                "mismatched hostname must fail verification with cached default trust store");
+        join_worker(&worker);
+        close_peers(&peers);
+    }
+
+#ifdef _WIN32
+    require(_putenv_s("SSL_CERT_FILE", had_cert_file ? saved_cert_file : "") == 0, "restore SSL_CERT_FILE");
+    require(_putenv_s("SSL_CERT_DIR", had_cert_dir ? saved_cert_dir : "") == 0, "restore SSL_CERT_DIR");
+#else
+    if (had_cert_file) require(setenv("SSL_CERT_FILE", saved_cert_file, 1) == 0, "restore SSL_CERT_FILE");
+    else require(unsetenv("SSL_CERT_FILE") == 0, "restore unset SSL_CERT_FILE");
+    if (had_cert_dir) require(setenv("SSL_CERT_DIR", saved_cert_dir, 1) == 0, "restore SSL_CERT_DIR");
+    else require(unsetenv("SSL_CERT_DIR") == 0, "restore unset SSL_CERT_DIR");
+#endif
+}
+
+#if !defined(_WIN32)
+static size_t capture_tls_timeout_stderr(const certs_t* certs, char* out, size_t out_cap) {
+    tls_send_gate_t release_gate;
+    tls_send_gate_init(&release_gate);
+    peers_t peers = open_peers();
+    const uint64_t handshake_deadline = keel_monotonic_now_ns() + happy_path_deadline;
+    https_send_server_t server = {
+        .fd = &peers.server,
+        .certs = certs,
+        .deadline = handshake_deadline,
+        .stall_only = true,
+        .release_gate = &release_gate,
+    };
+    worker_t worker;
+    start_worker(&worker, serve_https_send_test, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, handshake_deadline);
+    require(tls > 0, "timeout-debug TLS handshake succeeds");
+    peers.client = -1;
+
+    int pipe_fds[2];
+    require(pipe(pipe_fds) == 0, "create stderr capture pipe");
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    require(saved_stderr >= 0, "save stderr fd");
+    require(dup2(pipe_fds[1], STDERR_FILENO) >= 0, "redirect stderr to capture pipe");
+    close(pipe_fds[1]);
+
+    char buf[64];
+    const uint64_t short_deadline = keel_monotonic_now_ns() + UINT64_C(30) * 1000000ULL;
+    const int64_t rc = keel_tls_read(tls, buf, (int64_t)sizeof(buf), short_deadline);
+    fflush(stderr);
+
+    require(dup2(saved_stderr, STDERR_FILENO) >= 0, "restore stderr fd");
+    close(saved_stderr);
+
+    size_t total = 0;
+    while (total + 1 < out_cap) {
+        ssize_t n = read(pipe_fds[0], out + total, out_cap - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    out[total] = '\0';
+    close(pipe_fds[0]);
+
+    require(rc == KEEL_TLS_TIMED_OUT, "stalled TLS read hits KEEL_TLS_TIMED_OUT");
+    tls_send_gate_signal(&release_gate);
+    join_worker(&worker);
+    (void)keel_tls_close(tls, 1);
+    tls_send_gate_destroy(&release_gate);
+    close_peers(&peers);
+    return total;
+}
+
+static void test_https_timeout_debug_logging_dynamic(const certs_t* certs) {
+    char captured[1024];
+
+    /* 1. Unset: timeout slow path must stay silent on stderr. */
+    require(unsetenv("KOVA_TLS_DEBUG_TIMEOUT") == 0, "unset KOVA_TLS_DEBUG_TIMEOUT");
+    size_t n_unset = capture_tls_timeout_stderr(certs, captured, sizeof(captured));
+    require(n_unset == 0 && captured[0] == '\0',
+            "TLS timeout must not log to stderr when KOVA_TLS_DEBUG_TIMEOUT is unset");
+
+    /* 2. Dynamically set in the same process: timeout slow path must emit full diagnostic line. */
+    require(setenv("KOVA_TLS_DEBUG_TIMEOUT", "1", 1) == 0, "set KOVA_TLS_DEBUG_TIMEOUT=1");
+    size_t n_set = capture_tls_timeout_stderr(certs, captured, sizeof(captured));
+    require(n_set > 0, "TLS timeout must log diagnostic line when KOVA_TLS_DEBUG_TIMEOUT=1");
+    require(strstr(captured, "TLS timeout (input != NULL=false length=64 last_ssl_error=") != NULL,
+            "TLS timeout diagnostic must include input/length/last_ssl_error fields");
+    require(strstr(captured, "wait_iterations=") != NULL &&
+            strstr(captured, "bio_eagain_count=") != NULL &&
+            strstr(captured, "bio_partial_count=") != NULL,
+            "TLS timeout diagnostic must include wait/bio counters");
+
+    /* 3. Dynamically unset again: timeout slow path must return to silent. */
+    require(unsetenv("KOVA_TLS_DEBUG_TIMEOUT") == 0, "re-unset KOVA_TLS_DEBUG_TIMEOUT");
+    size_t n_reset = capture_tls_timeout_stderr(certs, captured, sizeof(captured));
+    require(n_reset == 0 && captured[0] == '\0',
+            "TLS timeout must be silent again after unsetting KOVA_TLS_DEBUG_TIMEOUT");
+}
+static volatile sig_atomic_t g_stdio_sigpipe_handler_hits = 0;
+
+static void stdio_sigpipe_test_handler(int signo) {
+    (void)signo;
+    g_stdio_sigpipe_handler_hits++;
+}
+
+static void run_stdio_broken_pipe_child(int mode) {
+    pid_t pid = fork();
+    require(pid >= 0, "fork for stdio SIGPIPE test");
+    if (pid == 0) {
+        int fds[2];
+        if (pipe(fds) != 0) _exit(11);
+        close(fds[0]);
+        if (dup2(fds[1], STDERR_FILENO) < 0) _exit(12);
+        close(fds[1]);
+        const char msg[] = "ping";
+        if (mode == 0) {
+            if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) _exit(10);
+            int64_t r1 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            int64_t r2 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            _exit((r1 == -1 && r2 == -1) ? 0 : 13);
+        } else if (mode == 1) {
+            if (signal(SIGPIPE, SIG_DFL) == SIG_ERR) _exit(10);
+            int64_t r1 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            int64_t r2 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            _exit((r1 == -1 && r2 == -1) ? 0 : 14);
+        } else if (mode == 2) {
+            /* Same-process SIG_IGN -> SIG_DFL transition must NOT crash with SIGPIPE. */
+            if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) _exit(10);
+            int64_t r1 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            if (r1 != -1) _exit(15);
+            if (signal(SIGPIPE, SIG_DFL) == SIG_ERR) _exit(16);
+            int64_t r2 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            int64_t r3 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            _exit((r2 == -1 && r3 == -1) ? 0 : 17);
+        } else {
+            /* Same-process SIG_IGN -> custom handler transition must NOT invoke handler. */
+            g_stdio_sigpipe_handler_hits = 0;
+            if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) _exit(10);
+            int64_t r1 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            if (r1 != -1) _exit(18);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = stdio_sigpipe_test_handler;
+            sigemptyset(&sa.sa_mask);
+            if (sigaction(SIGPIPE, &sa, NULL) != 0) _exit(19);
+            int64_t r2 = keel_stdio_transfer(2, (uintptr_t)msg, 4);
+            _exit((r2 == -1 && g_stdio_sigpipe_handler_hits == 0) ? 0 : 20);
+        }
+    }
+    int status = 0;
+    require(waitpid(pid, &status, 0) == pid, "waitpid for stdio SIGPIPE test");
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "stdio SIGPIPE child must exit cleanly without signal termination");
+}
+
+static void test_stdio_sigpipe_fast_path_and_dfl(void) {
+    run_stdio_broken_pipe_child(0);
+    run_stdio_broken_pipe_child(1);
+    run_stdio_broken_pipe_child(2);
+    run_stdio_broken_pipe_child(3);
+}
+#endif
+
 int main(void) {
     require(keel_net_dns_burst_for_test() == 256, "complete all 256 queued DNS requests");
     test_writer_after_wire_destroy();
@@ -2903,6 +3270,9 @@ int main(void) {
     test_stackless_close_delimited_scan_next();
     test_plain_step_send_no_progress_deadline();
     test_managed_wait_readable_shutdown();
+#if !defined(_WIN32)
+    test_stdio_sigpipe_fast_path_and_dfl();
+#endif
 
     const char* disabled = getenv("KEEL_TLS_DISABLE");
     if (disabled && strcmp(disabled, "1") == 0) {
@@ -2944,6 +3314,11 @@ int main(void) {
         test_relative_tls_paths();
         test_prepared_alpn(&certs);
         test_prepared_tls(&certs);
+        test_https_moving_write_buffer(&certs);
+        test_https_default_trust_cache_multi_host_isolation(&certs);
+#if !defined(_WIN32)
+        test_https_timeout_debug_logging_dynamic(&certs);
+#endif
     } else {
         puts("HTTPS skipped because the dynamic OpenSSL 3 backend is unavailable");
     }
