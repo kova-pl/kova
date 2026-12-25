@@ -1527,7 +1527,7 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
-    let cids = DomainVec[u32].with_capacity(2)
+    let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
     let mut ci_idx: i64 = 0
@@ -1545,12 +1545,30 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
                         "`; capture it with `move` or keep the closure within the enclosing scope")
                     return
                 }
-                if hir_type_may_hold_borrow(hir, cap.type_id, 0) &&
-                   !local_borrow_can_escape_return(hir, bs, cap.local_id) {
+                if hir_type_contains_borrowed_slice(hir, cap.type_id, 0) {
                     hir.diags.error("E0712", span,
-                        "cannot return closure that captures a borrowed slice from `" +
+                        "cannot return closure that captures a borrowed slice or reference from `" +
                         hir.pool.sym_text(cap.name_sym) + "`")
                     return
+                }
+                if cap.local_id != HIR_NONE && hir_i64(cap.local_id) < hir.locals.len() {
+                    let cap_cid = hir.locals.index_get(hir_i64(cap.local_id)).closure_id
+                    if cap_cid != HIR_NONE {
+                        push_unique_u32_b(cids, cap_cid)
+                    }
+                    let mut lci: i64 = 0
+                    while lci < bs.local_closure_lids.len() {
+                        if bs.local_closure_lids.index_get(lci) == cap.local_id {
+                            push_unique_u32_b(cids, bs.local_closure_cids.index_get(lci))
+                        }
+                        lci += 1
+                    }
+                }
+                if cap.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(cap.type_id) {
+                    let ctr = hir.pool.type_row(cap.type_id)
+                    if ctr.kind == HIR_TY_CLOSURE && ctr.second != HIR_NONE {
+                        push_unique_u32_b(cids, ctr.second)
+                    }
                 }
                 k += 1
             }

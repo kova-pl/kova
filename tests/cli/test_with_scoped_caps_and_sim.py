@@ -287,6 +287,84 @@ fn main() {
 }
 """
 
+COMPOSITE_REF_CLOSURE_ESCAPE_NEG_SOURCE = """\
+struct Row {
+    pub x: i64,
+}
+
+fn make_dangling() -> fn() -> i64 {
+    let row = Row { x: 42 }
+    let r = field(Row.x).borrow(row)
+    let pair = (r, 1)
+    return move || -> i64 { return *pair.0 }
+}
+
+fn main() {
+    let _ = make_dangling()
+}
+"""
+
+UNSAFE_CELL_SLICE_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+
+fn make_dangling() -> fn() -> i64 {
+    let mut v = Vec[i64].new()
+    defer v.drop()
+    v.push(42)
+    let cell = UnsafeCell[[]i64].new(v.as_slice())
+    return move || -> i64 { return cell.get()[0] }
+}
+
+fn main() {
+    let _ = make_dangling()
+}
+"""
+
+TRANSITIVE_NESTED_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+
+fn make_dangling() -> fn() -> i64 {
+    let mut v = Vec[i64].new()
+    defer v.drop()
+    v.push(42)
+    let s = v.as_slice()
+    let inner = move || -> i64 { return s[0] }
+    let outer = move || -> i64 { return inner() }
+    return outer
+}
+
+fn main() {
+    let _ = make_dangling()
+}
+"""
+
+NAMED_VIEW_AT_SLICE_CLOSURE_LEAK_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn leak_cb(elem: Bucket) -> fn() -> i64 {
+    let s = elem.items.as_slice()
+    return move || -> i64 { return s[0] }
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(42)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(f) = view_at(v.as_slice(), 0, leak_cb) else { return }
+    v.clear()
+    let _ = f()
+}
+"""
+
 NONCOPY_VIEW_AT_REENTRANT_MUT_NEG_SOURCE = """\
 import std.collections.{Vec}
 import std.core.slice.{view_at}
@@ -601,6 +679,26 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
             "noncopy_view_mut_at_subslice_move_closure_neg.kova",
             NONCOPY_VIEW_MUT_AT_SUBSLICE_MOVE_CLOSURE_ESCAPE_NEG_SOURCE,
             {"E0933", "E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "composite_ref_closure_escape_neg.kova",
+            COMPOSITE_REF_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "unsafe_cell_slice_closure_escape_neg.kova",
+            UNSAFE_CELL_SLICE_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "transitive_nested_closure_escape_neg.kova",
+            TRANSITIVE_NESTED_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "named_view_at_slice_closure_leak_neg.kova",
+            NAMED_VIEW_AT_SLICE_CLOSURE_LEAK_NEG_SOURCE,
+            {"E0712"},
         )
 
     def test_noncopy_view_at_reentrant_container_mut_rejected_with_e0944(self) -> None:
