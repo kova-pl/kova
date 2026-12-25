@@ -10,7 +10,8 @@ import stage1.opt.wasm32_direct_emitter.{
 import stage1.pir.cbpir_format.{
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_INT, CBPIR_FIELDF_BORROW_MUT_SELF,
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET,
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_INTOP_WRAPPING_ADD,
+    CBPIR_FLAG_NO_OVERFLOW, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_IF_AUX_A, CBPIR_IF_FP,
+    CBPIR_IF_NSW, CBPIR_IF_NUW, CBPIR_INTOP_WRAPPING_ADD,
     CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_MOD_CORO_SPLIT_DONE,
     CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
     CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
@@ -142,6 +143,8 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
     let pc_local = w32_u32(param_count)
     let first_val_local = param_count + 1
     locals.push(WasmLocalGroup { count: w32_u32(insts_len + 2), value_type: WasmValueType.I32 })
+    let ov_tmp = w32_u32(param_count + insts_len + 2)
+    let mut need_ov_tmp = false
 
     // Structured loop + nested block dispatch over `pc_local` (supports arbitrary CFG & `br_table`!)
     //   loop $dispatch
@@ -277,10 +280,91 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
                     emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + rhs_i)))?
                     emit_wasm_op(mut code, wop)?
                     emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
-                } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
-                          op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR ||
-                          op == CBPIR_OP_SHL || op == CBPIR_OP_SHR || op == CBPIR_OP_EQ ||
-                          op == CBPIR_OP_NE || op == CBPIR_OP_LT || op == CBPIR_OP_GE {
+                } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL {
+                    if (ins.flags & CBPIR_IF_FP) != 0 {
+                        return Err("direct_wasm32: floating-point operation not supported")
+                    }
+                    let lhs_i = check_val_id(ins.op0, insts_len)?
+                    let rhs_i = check_val_id(ins.op1, insts_len)?
+                    let lhs_tid = pool.insts.index_get(insts_start + lhs_i).type_id
+                    let rhs_tid = pool.insts.index_get(insts_start + rhs_i).type_id
+                    validate_i32_int_type(pool, lhs_tid)?
+                    validate_i32_int_type(pool, rhs_tid)?
+                    validate_i32_int_type(pool, ins.type_id)?
+                    let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
+                    let rhs_uns = cbpir_ty_is_unsigned(pool, rhs_tid)?
+                    if lhs_uns != rhs_uns {
+                        return Err("direct_wasm32: mismatched operand signedness in arithmetic")
+                    }
+                    let lhs_local = w32_u32(first_val_local + lhs_i)
+                    let rhs_local = w32_u32(first_val_local + rhs_i)
+                    let no_ov = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0
+                    let unchecked = if lhs_uns {
+                        (ins.flags & CBPIR_IF_NUW) != 0 || no_ov
+                    } else {
+                        (ins.flags & CBPIR_IF_NSW) != 0 || no_ov
+                    }
+                    if unchecked {
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(lhs_local))?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(rhs_local))?
+                        let wop = if op == CBPIR_OP_ADD { WasmInstruction.I32Add }
+                            else if op == CBPIR_OP_SUB { WasmInstruction.I32Sub }
+                            else { WasmInstruction.I32Mul }
+                        emit_wasm_op(mut code, wop)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
+                    } else {
+                        need_ov_tmp = true
+                        let ext_op = if lhs_uns { WasmInstruction.I64ExtendI32U } else { WasmInstruction.I64ExtendI32S }
+                        let op64 = if op == CBPIR_OP_ADD { WasmInstruction.I64Add }
+                            else if op == CBPIR_OP_SUB { WasmInstruction.I64Sub }
+                            else { WasmInstruction.I64Mul }
+                        emit_wasm_op(mut code, WasmInstruction.Block)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(lhs_local))?
+                        emit_wasm_op(mut code, ext_op)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(rhs_local))?
+                        emit_wasm_op(mut code, ext_op)?
+                        emit_wasm_op(mut code, op64)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalTee(ov_tmp))?
+                        emit_wasm_op(mut code, WasmInstruction.I32WrapI64)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalTee(dst))?
+                        emit_wasm_op(mut code, ext_op)?
+                        emit_wasm_op(mut code, WasmInstruction.LocalGet(ov_tmp))?
+                        emit_wasm_op(mut code, WasmInstruction.I64Eq)?
+                        emit_wasm_op(mut code, WasmInstruction.BranchIf(0))?
+                        code.push_byte(0x00) catch { return Err("direct_wasm32: oom unreachable") }
+                        emit_wasm_op(mut code, WasmInstruction.End)?
+                    }
+                } else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
+                    if (ins.flags & CBPIR_IF_FP) != 0 {
+                        return Err("direct_wasm32: floating-point operation not supported")
+                    }
+                    let lhs_i = check_val_id(ins.op0, insts_len)?
+                    let rhs_i = check_val_id(ins.op1, insts_len)?
+                    let lhs_tid = pool.insts.index_get(insts_start + lhs_i).type_id
+                    let rhs_tid = pool.insts.index_get(insts_start + rhs_i).type_id
+                    validate_i32_int_type(pool, lhs_tid)?
+                    validate_i32_int_type(pool, rhs_tid)?
+                    validate_i32_int_type(pool, ins.type_id)?
+                    let lhs_local = w32_u32(first_val_local + lhs_i)
+                    let rhs_local = w32_u32(first_val_local + rhs_i)
+                    emit_wasm_op(mut code, WasmInstruction.Block)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(rhs_local))?
+                    emit_wasm_op(mut code, WasmInstruction.I32Const(32))?
+                    emit_wasm_op(mut code, WasmInstruction.I32LtU)?
+                    emit_wasm_op(mut code, WasmInstruction.BranchIf(0))?
+                    code.push_byte(0x00) catch { return Err("direct_wasm32: oom unreachable") }
+                    emit_wasm_op(mut code, WasmInstruction.End)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(lhs_local))?
+                    emit_wasm_op(mut code, WasmInstruction.LocalGet(rhs_local))?
+                    let wop = if op == CBPIR_OP_SHL { WasmInstruction.I32Shl }
+                        else {
+                            let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
+                            if lhs_uns { WasmInstruction.I32ShrU } else { WasmInstruction.I32ShrS }
+                        }
+                    emit_wasm_op(mut code, wop)?
+                    emit_wasm_op(mut code, WasmInstruction.LocalSet(dst))?
+                } else if op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR ||
+                          op == CBPIR_OP_EQ || op == CBPIR_OP_NE || op == CBPIR_OP_LT || op == CBPIR_OP_GE {
                     if (ins.flags & CBPIR_IF_FP) != 0 {
                         return Err("direct_wasm32: floating-point operation not supported")
                     }
@@ -294,17 +378,10 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
 
                     emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + lhs_i)))?
                     emit_wasm_op(mut code, WasmInstruction.LocalGet(w32_u32(first_val_local + rhs_i)))?
-                    let wop = if op == CBPIR_OP_ADD { WasmInstruction.I32Add }
-                        else if op == CBPIR_OP_SUB { WasmInstruction.I32Sub }
-                        else if op == CBPIR_OP_MUL { WasmInstruction.I32Mul }
-                        else if op == CBPIR_OP_BIT_AND { WasmInstruction.I32And }
+                    let wop = if op == CBPIR_OP_BIT_AND { WasmInstruction.I32And }
                         else if op == CBPIR_OP_BIT_OR { WasmInstruction.I32Or }
                         else if op == CBPIR_OP_BIT_XOR { WasmInstruction.I32Xor }
-                        else if op == CBPIR_OP_SHL { WasmInstruction.I32Shl }
-                        else if op == CBPIR_OP_SHR {
-                            let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
-                            if lhs_uns { WasmInstruction.I32ShrU } else { WasmInstruction.I32ShrS }
-                        } else if op == CBPIR_OP_LT {
+                        else if op == CBPIR_OP_LT {
                             let lhs_uns = cbpir_ty_is_unsigned(pool, lhs_tid)?
                             let rhs_uns = cbpir_ty_is_unsigned(pool, rhs_tid)?
                             if lhs_uns != rhs_uns {
@@ -500,6 +577,9 @@ fn emit_pod_wasm_body(pool: CbpirInternPool, pod: CbpirPod, fn_to_wasm: DomainVe
         emit_wasm_op(mut code, WasmInstruction.End)?
     }
     if ret_ty.is_some() { emit_wasm_op(mut code, WasmInstruction.I32Const(0))? }
+    if need_ov_tmp {
+        locals.push(WasmLocalGroup { count: 1, value_type: WasmValueType.I64 })
+    }
     return Ok((move code, move locals))
 }
 
