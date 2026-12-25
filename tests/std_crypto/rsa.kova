@@ -276,12 +276,15 @@ fn test_rs256_2048_positive_and_tamper() -> void {
     sig.set(255, orig_last) catch { assert(false); return }
     assert(key.verify_rs256(msg.as_bytes(), sig.as_slice()))
 
-    // Out-of-range signature s == n, s == n + 1, s == 0, s == 1, s == n - 1 must fail.
+    // Out-of-range signature s == n, s == n + 1, s == n - 1, s == 0, s == 1 must fail.
     assert(!key.verify_rs256(msg.as_bytes(), n.as_slice()))
+    let low_n = n.at(255) ?? 0
+    // n2048 ends in 0xfb, so low_n - 1 gives n - 1 and low_n + 1 gives n + 1 without carry.
+    let mut n_minus_1 = n.slice_copy(0, 256) catch { assert(false); return }
+    n_minus_1.set(255, low_n - 1) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), n_minus_1.as_slice()))
     let mut n_plus_1 = n.slice_copy(0, 256) catch { assert(false); return }
-    let low_n = n_plus_1.at(255) ?? 0
-    // n is odd, so low_n >= 1; toggling bit 0 gives n - 1, adding 1 if < 255 gives n + 1.
-    n_plus_1.set(255, low_n - 1) catch { assert(false); return }
+    n_plus_1.set(255, low_n + 1) catch { assert(false); return }
     assert(!key.verify_rs256(msg.as_bytes(), n_plus_1.as_slice()))
     let mut all_ff = Bytes.try_with_capacity(256) catch { assert(false); return }
     let mut all_zero = Bytes.try_with_capacity(256) catch { assert(false); return }
@@ -370,9 +373,12 @@ fn test_rs256_jwks_and_jwt() -> void {
     expect_jwt_err("eyJhbGciOiJub25lIn0.e30.", key, 1500, CryptoErr.UnsupportedAlgorithm)
     expect_jwt_err("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQyIn0.AAAA", key, 1500, CryptoErr.UnsupportedAlgorithm)
 
-    // Tampered token and extra dot rejected.
+    // Tampered token, non-canonical base64url pad bits, and extra dot rejected.
     let tampered = token[0..token.len() - 1] + "A"
     expect_jwt_err(tampered, key, 1500, CryptoErr.AuthenticationFailed)
+    // Flip non-canonical trailing pad bit in the 342-char base64url 256-byte signature (342 % 4 == 2 -> low 4 bits must be 0).
+    let non_canon_sig = token[0..token.len() - 1] + "B"
+    expect_jwt_err(non_canon_sig, key, 1500, CryptoErr.AuthenticationFailed)
     expect_jwt_err(token + ".extra", key, 1500, CryptoErr.AuthenticationFailed)
     expect_jwt_err(token + "=", key, 1500, CryptoErr.AuthenticationFailed)
 
@@ -437,4 +443,45 @@ fn test_rs256_invalid_keys() -> void {
         Ok(_) => { assert(false) },
         Err(err) => { assert_eq(err, CryptoErr.InvalidArgument) },
     }
+}
+
+fn n2049_hex() -> String {
+    return "013cc126d3412c51330872db125d80c8768f0b94fdf8ede85741f97bb259d6f1ce322256c0fad8df" +
+        "dbf24ec2b597d1121ace27b165183f280f4ab1605fe3a93326add0d30aef8d0e39d10e263bae388e" +
+        "8a52eb7d5f00463d3042e97565f910cc90f07cc05aebc8de6e1281b1a9897f4fec2c297d26cc7368" +
+        "e43e5dff1cec20d552814f37e53a1f1bf2562a6c043f3f82030625c4e00deae6875253234c5978f7" +
+        "d7b9016d1c98644eb9fa56055e877223f22d1656f9422aa0b69b71495340e6e0daa99c70d076a9bf" +
+        "b7741defa900c3b50e6283a6848d6762bd57a9e62d42e45e1acb56b0436136c1606b462573092611" +
+        "9d22db14cb604bb9dbd9c4343455fb9581"
+}
+
+fn e256_hex() -> String {
+    return "deadbeefcafebabe0123456789abcdef112233445566778899aabbccddeeff01"
+}
+
+fn sig_2049_e256_hex() -> String {
+    return "0039b8c56754235470d4368e94a4202ee2e826c431baeee86c60810195bb387ce2f4ca93622a2954" +
+        "39e447891f5b1e3a46ebd693ba6018d3fa8d0958ce8848a57640fc1dbf992fc51e48a96ab20de546" +
+        "a3a6d13d264d4e2c0dd12173a9671e5f141fd13abda7cd9e91f3206e0741a32690e6675552e86566" +
+        "b80d9827e8738089bc9ac21e081d7fa59b1a59739d4b2e43d9e01ae109bcc3028d563226fbc3de12" +
+        "f151ecd6d404f7770a3ed2b314d4598006cd4afd6272d328b7e29d0e4f45478995539501acc77566" +
+        "fe2eb7e4ed86cb3cfd6b84afc511e7e1c382bb7b437a0cb9eadc119bc51f88dc9b458b6e6b05d314" +
+        "f75e9de39a154d0b117e7384b85d69be85"
+}
+
+@test("RS256 non-32-bit-aligned 2049-bit modulus with 256-bit odd exponent")
+fn test_rs256_2049_and_256bit_e() -> void {
+    let n = decode_hex(n2049_hex()) catch { assert(false); return }
+    let e = decode_hex(e256_hex()) catch { assert(false); return }
+    let mut sig = decode_hex(sig_2049_e256_hex()) catch { assert(false); return }
+    let msg = "hello kova oidc rs256"
+
+    let key = RsaPublicKey.from_components(n.as_slice(), e.as_slice()) catch { assert(false); return }
+    assert_eq(key.bit_len(), 2049)
+    assert_eq(key.byte_len(), 257)
+    assert(key.verify_rs256(msg.as_bytes(), sig.as_slice()))
+
+    let orig = sig.at(256) ?? 0
+    sig.set(256, orig ^ 0x01) catch { assert(false); return }
+    assert(!key.verify_rs256(msg.as_bytes(), sig.as_slice()))
 }
