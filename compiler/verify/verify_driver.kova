@@ -1,0 +1,398 @@
+//! Native Verification Orchestrator & Human/JSON Reporter (`kova verify`).
+//!
+//! Coordinates per-function VC generation (`hir_to_smt`), deterministic `.smt2`
+//! emission (`--emit-smt2 <dir>`), Z3 solving (`z3_runner`), concrete
+//! counterexample formatting with `file:line:col` spans, and exit codes:
+//!   - 0  : all verification conditions proved (or emitted when z3 is absent with --emit-smt2)
+//!   - 10 : verification failure (counterexample found) or unknown / timeout / unsupported
+//!   - 2  : invalid CLI usage, compile error, or missing z3 solver
+package stage1.verify.verify_driver
+
+import runtime_abi.{host_path_join}
+import stage1.kova_hir_model.{HirContract, TypedHir}
+import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{
+    FnVerifyBundle, VerifyVcGoal,
+    hir_build_fn_vcs, hir_fn_has_contracts,
+}
+import stage1.verify.smt_emit.{smt_sanitize_ident}
+import stage1.verify.z3_runner.{
+    CounterexampleBinding,
+    VERIFY_STATUS_EMITTED, VERIFY_STATUS_FAILED, VERIFY_STATUS_MISSING_SOLVER,
+    VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_UNKNOWN,
+    Z3RunResult, z3_missing_solver_hint, z3_resolve_solver, z3_run_smt2,
+    z3_status_name,
+}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder}
+
+pub const VERIFY_EXIT_OK: i64 = 0
+pub const VERIFY_EXIT_USAGE: i64 = 2
+pub const VERIFY_EXIT_FAILED: i64 = 10
+
+pub struct VerifyOptions {
+    pub json_output: bool,
+    pub emit_smt2_dir: String,
+    pub solver_path: String,
+    pub timeout_ms: i64,
+    pub fn_filter: String,
+    pub unroll_bound: i64,
+}
+
+pub struct VerifyGoalReport {
+    pub fn_name: String,
+    pub goal_name: String,
+    pub kind: String,
+    pub proof_mode: String,
+    pub detail: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub status: i64,
+    pub elapsed_ms: i64,
+    pub error_msg: String,
+    pub smt2_path: String,
+    pub counterexample: DomainVec[CounterexampleBinding],
+}
+
+impl VerifyGoalReport {
+    pub fn destroy(self) -> void {
+        self.counterexample.destroy()
+    }
+}
+
+pub struct VerifyReport {
+    pub exit_code: i64,
+    pub solver_resolved: String,
+    pub solver_available: bool,
+    pub functions_checked: i64,
+    pub goals_total: i64,
+    pub goals_proved: i64,
+    pub goals_failed: i64,
+    pub goals_unknown: i64,
+    pub goals_emitted: i64,
+    pub error_message: String,
+    pub results: DomainVec[VerifyGoalReport],
+}
+
+impl VerifyReport {
+    pub fn new() -> VerifyReport {
+        return VerifyReport {
+            exit_code: VERIFY_EXIT_OK,
+            solver_resolved: "",
+            solver_available: false,
+            functions_checked: 0,
+            goals_total: 0,
+            goals_failed: 0,
+            goals_proved: 0,
+            goals_unknown: 0,
+            goals_emitted: 0,
+            error_message: "",
+            results: DomainVec[VerifyGoalReport].with_capacity(16),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.results.len() {
+            self.results.index_get(i).destroy()
+            i += 1
+        }
+        self.results.destroy()
+    }
+}
+
+fn verify_file_stem(path: String) -> String {
+    let n = byte_len(path)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(path, i)
+        if c == 47 || c == 92 { start = i + 1 }
+        i += 1
+    }
+    let mut end = n
+    if end - start > 5 && byte_slice(path, end - 5, end) == ".kova" {
+        end = end - 5
+    }
+    if end <= start { return "file" }
+    return smt_sanitize_ident(byte_slice(path, start, end))
+}
+
+fn verify_file_for_id(file_paths: DomainVec[String], file_id: u16) -> String {
+    let idx = builtin.to[i64](file_id)
+    if idx >= 0 && idx < file_paths.len() {
+        return file_paths.index_get(idx)
+    }
+    if file_paths.len() > 0 { return file_paths.index_get(0) }
+    return "<input>"
+}
+
+fn clone_ce(src: DomainVec[CounterexampleBinding]) -> DomainVec[CounterexampleBinding] {
+    let dst = DomainVec[CounterexampleBinding].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        dst.push(src.index_get(i))
+        i += 1
+    }
+    return dst
+}
+
+pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
+                      file_paths: DomainVec[String], opts: VerifyOptions,
+                      write_file: fn(String, String) -> Result[void, String],
+                      mut report: VerifyReport) -> VerifyReport {
+    let solver_opt = z3_resolve_solver(opts.solver_path)
+    if let Some(sp) = solver_opt {
+        report.solver_resolved = sp
+        report.solver_available = true
+    } else {
+        report.solver_resolved = ""
+        report.solver_available = false
+        if opts.solver_path != "" {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "specified --solver `" + opts.solver_path + "` not found"
+            return report
+        }
+        if opts.emit_smt2_dir == "" {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = z3_missing_solver_hint()
+            return report
+        }
+    }
+
+    let timeout_ms = if opts.timeout_ms > 0 { opts.timeout_ms } else { 10000 }
+    let unroll = if opts.unroll_bound > 0 { opts.unroll_bound } else { 8 }
+
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        let fid = f.def_id
+        fi += 1
+        if f.is_imported || f.is_extern || (f.is_generic && f.type_param_len > 0) { continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        if opts.fn_filter != "" {
+            if fname != opts.fn_filter { continue }
+        } else {
+            if !hir_fn_has_contracts(contracts, fid, hir) { continue }
+        }
+
+        report.functions_checked += 1
+        let fpath = verify_file_for_id(file_paths, f.span.file_id)
+        let bundle = hir_build_fn_vcs(hir, contracts, fid, fpath, unroll)
+        defer bundle.destroy()
+
+        if bundle.unsupported_reason != "" {
+            report.goals_total += 1
+            report.goals_unknown += 1
+            report.results.push(VerifyGoalReport {
+                fn_name: fname,
+                goal_name: "translate",
+                kind: "unsupported",
+                proof_mode: bundle.proof_mode,
+                detail: bundle.unsupported_reason,
+                file: fpath,
+                line: builtin.to[i64](bundle.span.line),
+                col: builtin.to[i64](bundle.span.col),
+                status: VERIFY_STATUS_UNKNOWN,
+                elapsed_ms: 0,
+                error_msg: bundle.unsupported_reason,
+                smt2_path: "",
+                counterexample: DomainVec[CounterexampleBinding].new(),
+            })
+            continue
+        }
+
+        let mut gi: i64 = 0
+        while gi < bundle.goals.len() {
+            let g = bundle.goals.index_get(gi)
+            gi += 1
+            report.goals_total += 1
+            let gpath = verify_file_for_id(file_paths, g.span.file_id)
+            let mut smt_out_path = ""
+            if opts.emit_smt2_dir != "" {
+                let fstem = verify_file_stem(gpath)
+                let base_name = fstem + "__" + smt_sanitize_ident(fname) + "__" + smt_sanitize_ident(g.goal_name) + "_" + fmt_i64(gi) + ".smt2"
+                smt_out_path = host_path_join(opts.emit_smt2_dir, base_name)
+                write_file(smt_out_path, g.smt2) catch err {
+                    report.exit_code = VERIFY_EXIT_USAGE
+                    report.error_message = "failed to write SMT-LIB2 file `" + smt_out_path + "`: " + err
+                    return report
+                }
+            }
+
+            if !report.solver_available {
+                report.goals_emitted += 1
+                report.results.push(VerifyGoalReport {
+                    fn_name: fname,
+                    goal_name: g.goal_name,
+                    kind: g.kind,
+                    proof_mode: g.proof_mode,
+                    detail: g.detail,
+                    file: gpath,
+                    line: builtin.to[i64](g.span.line),
+                    col: builtin.to[i64](g.span.col),
+                    status: VERIFY_STATUS_EMITTED,
+                    elapsed_ms: 0,
+                    error_msg: "",
+                    smt2_path: smt_out_path,
+                    counterexample: DomainVec[CounterexampleBinding].new(),
+                })
+                continue
+            }
+
+            let zres = z3_run_smt2(report.solver_resolved, g.smt2, g.value_smt2, g.params, timeout_ms)
+            let ce_copy = clone_ce(zres.counterexample)
+            let st_code = zres.status
+            let el_ms = zres.elapsed_ms
+            let emsg = zres.error_msg
+            zres.destroy()
+
+            if st_code == VERIFY_STATUS_PROVED {
+                report.goals_proved += 1
+            } else if st_code == VERIFY_STATUS_FAILED {
+                report.goals_failed += 1
+            } else {
+                report.goals_unknown += 1
+            }
+
+            report.results.push(VerifyGoalReport {
+                fn_name: fname,
+                goal_name: g.goal_name,
+                kind: g.kind,
+                proof_mode: g.proof_mode,
+                detail: g.detail,
+                file: gpath,
+                line: builtin.to[i64](g.span.line),
+                col: builtin.to[i64](g.span.col),
+                status: st_code,
+                elapsed_ms: el_ms,
+                error_msg: emsg,
+                smt2_path: smt_out_path,
+                counterexample: ce_copy,
+            })
+        }
+    }
+
+    if report.goals_failed > 0 || report.goals_unknown > 0 {
+        report.exit_code = VERIFY_EXIT_FAILED
+    } else if report.error_message != "" {
+        report.exit_code = VERIFY_EXIT_USAGE
+    } else {
+        report.exit_code = VERIFY_EXIT_OK
+    }
+    return report
+}
+
+pub fn verify_format_human(report: VerifyReport) -> String {
+    if report.error_message != "" {
+        return "kova verify: error: " + report.error_message + "\n"
+    }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < report.results.len() {
+        let r = report.results.index_get(i)
+        i += 1
+        let tag = if r.status == VERIFY_STATUS_PROVED { "PROVED" }
+            else if r.status == VERIFY_STATUS_FAILED { "FAILED" }
+            else if r.status == VERIFY_STATUS_EMITTED { "EMITTED" }
+            else { "UNKNOWN" }
+        let loc = r.file + ":" + fmt_i64(r.line) + ":" + fmt_i64(r.col)
+        out = out + "  [" + tag + "] " + r.fn_name + "::" + r.goal_name +
+            " (" + r.proof_mode + ", " + loc + ") — " + r.detail
+        if r.status != VERIFY_STATUS_EMITTED {
+            out = out + " [" + fmt_i64(r.elapsed_ms) + " ms]"
+        }
+        out = out + "\n"
+        if r.smt2_path != "" {
+            out = out + "    smt2: " + r.smt2_path + "\n"
+        }
+        if r.status == VERIFY_STATUS_FAILED && r.counterexample.len() > 0 {
+            let mut ce_str = ""
+            let mut ci: i64 = 0
+            while ci < r.counterexample.len() {
+                let b = r.counterexample.index_get(ci)
+                if ci > 0 { ce_str = ce_str + ", " }
+                ce_str = ce_str + b.name + ": " + b.kova_type + " = " + b.value
+                ci += 1
+            }
+            out = out + "    counterexample: " + ce_str + "\n"
+        }
+        if r.error_msg != "" {
+            out = out + "    note: " + r.error_msg + "\n"
+        }
+    }
+    if !report.solver_available && report.goals_emitted > 0 {
+        out = out + "kova verify: emitted " + fmt_i64(report.goals_emitted) + " SMT-LIB2 goal(s) (" +
+            fmt_i64(report.functions_checked) + " function(s); z3 not installed)\n"
+    } else {
+        out = out + "kova verify: " + fmt_i64(report.goals_proved) + "/" + fmt_i64(report.goals_total) +
+            " goal(s) proved, " + fmt_i64(report.goals_failed) + " failed, " +
+            fmt_i64(report.goals_unknown) + " unknown (" + fmt_i64(report.functions_checked) +
+            " function(s), solver: " + (if report.solver_resolved != "" { report.solver_resolved } else { "none" }) + ")\n"
+    }
+    return out
+}
+
+pub fn verify_format_json(report: VerifyReport) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.v1")
+    jb.field_str("solver", report.solver_resolved)
+    let overall = if report.error_message != "" { "error" }
+        else if report.goals_failed > 0 { "failed" }
+        else if report.goals_unknown > 0 { "unknown" }
+        else if !report.solver_available && report.goals_emitted > 0 { "emitted" }
+        else { "proved" }
+    jb.field_str("status", overall)
+    jb.field_i64("exit_code", report.exit_code)
+    if report.error_message != "" {
+        jb.field_str("error", report.error_message)
+    }
+    jb.begin_field_object("summary")
+    jb.field_i64("functions", report.functions_checked)
+    jb.field_i64("goals_total", report.goals_total)
+    jb.field_i64("goals_proved", report.goals_proved)
+    jb.field_i64("goals_failed", report.goals_failed)
+    jb.field_i64("goals_unknown", report.goals_unknown)
+    jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.end_object()
+
+    jb.begin_field_array("results")
+    let mut i: i64 = 0
+    while i < report.results.len() {
+        let r = report.results.index_get(i)
+        i += 1
+        jb.begin_object()
+        jb.field_str("function", r.fn_name)
+        jb.field_str("goal", r.goal_name)
+        jb.field_str("kind", r.kind)
+        jb.field_str("proof_mode", r.proof_mode)
+        jb.field_str("detail", r.detail)
+        jb.field_str("file", r.file)
+        jb.field_i64("line", r.line)
+        jb.field_i64("col", r.col)
+        jb.field_str("status", z3_status_name(r.status))
+        jb.field_i64("elapsed_ms", r.elapsed_ms)
+        if r.smt2_path != "" { jb.field_str("smt2_path", r.smt2_path) }
+        if r.error_msg != "" { jb.field_str("error", r.error_msg) }
+        jb.begin_field_array("counterexample")
+        let mut ci: i64 = 0
+        while ci < r.counterexample.len() {
+            let b = r.counterexample.index_get(ci)
+            ci += 1
+            jb.begin_object()
+            jb.field_str("name", b.name)
+            jb.field_str("type", b.kova_type)
+            jb.field_str("value", b.value)
+            jb.end_object()
+        }
+        jb.end_array()
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+    return jb.finish() + "\n"
+}

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""FV2-03 (KOV-892): `kova.fv.typed_hir.v1` Export Schema, Integrity Checker & Direct Prover Bridge.
+"""DEPRECATED — Legacy offline Python regex source model (`kova.fv.typed_hir.v1`).
 
-Serializes the offline source model with a type-table digest. This tool has no
-compiler HIR exporter or proof of correspondence to compiler HIR.
+SUPERSEDED BY: native in-compiler `kova verify` (`compiler/verify/` + `compiler/driver_verify.kova`),
+which translates real compiler `TypedHir` directly to SMT-LIB2 (`QF_BV`/`QF_ABV`) and invokes Z3.
+
+This offline Python shell has NO compiler HIR exporter and NO proof of correspondence
+to compiler `TypedHir`. Retained temporarily only for legacy unit-test compatibility;
+do not add new verification logic here.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from typing import Any
 
 from tools.fv_verify.auto_vc_lean4 import verify_keel_function_end_to_end
@@ -30,7 +35,15 @@ def compute_type_table_sha256(params: list[dict[str, Any]], ret_type: dict[str, 
 
 
 def export_typed_hir_unit(source: str, *, package: str = "kova_app", source_file: str = "lib.kova") -> dict[str, Any]:
-    """Build deterministic `kova.fv.typed_hir.v1` JSON payload from parsed Kovar/Kova contract function."""
+    """DEPRECATED: Build offline `kova.fv.typed_hir.v1` JSON payload from regex-parsed source.
+
+    Use native `kova verify` (`compiler/verify/`) instead.
+    """
+    warnings.warn(
+        "tools.fv_verify.typed_hir_bridge is deprecated; use native `kova verify` (compiler/verify/) instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     fn = parse_structured_fn(source)
     typed_params = []
     for pname, pty in fn.params:

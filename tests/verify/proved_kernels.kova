@@ -1,0 +1,144 @@
+//! High-ROI Positive Verification Suite for Native `kova verify` (`TypedHir -> SMT-LIB2 -> Z3`).
+//! Every function here MUST be proved (`unsat`, exit 0) directly from compiler TypedHir.
+package verify_proved
+
+// 1. Checked / Overflow-Free Clamping & Midpoint Math (QF_BV, exact)
+
+@requires(lo <= hi)
+@ensures(res => res >= lo && res <= hi)
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+@requires(lo >= 0 && hi >= lo)
+@ensures(result >= lo && result <= hi)
+pub fn safe_midpoint_i64(lo: i64, hi: i64) -> i64 {
+    return lo + (hi - lo) / 2
+}
+
+@requires(x > -2147483647)
+@ensures(res => res >= 0)
+pub fn abs_i32_safe(x: i32) -> i32 {
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+@ensures(res => res >= a && res >= b)
+pub fn saturating_add_u32(a: u32, b: u32) -> u32 {
+    return builtin.saturating_add(a, b)
+}
+
+@requires(denom > 0)
+@ensures(res => res >= 0 && res < denom)
+pub fn positive_rem_i16(num: i16, denom: i16) -> i16 {
+    if num >= 0 {
+        return num % denom
+    }
+    return 0
+}
+
+// 2. Pure Helper Function Inlining with Callee Precondition Checking
+
+@requires(x >= 0 && x <= 1000)
+@ensures(res => res == x + x && res >= 0)
+fn double_small(x: i32) -> i32 {
+    return x + x
+}
+
+@requires(n >= 0 && n <= 500)
+@ensures(res => res == n * 4 && res >= 0)
+pub fn quadruple_small(n: i32) -> i32 {
+    let d = double_small(n)
+    return double_small(d)
+}
+
+// 3. Struct Invariant Verification
+
+@invariant(self.lo <= self.hi)
+pub struct IntRange {
+    pub lo: i32,
+    pub hi: i32,
+}
+
+@requires(a <= b)
+@ensures(res => res.lo == a && res.hi == b)
+pub fn make_range(a: i32, b: i32) -> IntRange {
+    return IntRange { lo: a, hi: b }
+}
+
+@requires(r.lo >= -1000000 && r.hi <= 1000000)
+@ensures(res => res >= 0)
+pub fn range_span(r: IntRange) -> i32 {
+    return r.hi - r.lo
+}
+
+// 4. Slice Bounds Safety & Array Theory (`QF_ABV`)
+
+@requires(idx >= 0 && idx < xs.len())
+@ensures(res => res == xs[idx])
+pub fn safe_slice_read(xs: []i64, idx: i64) -> i64 {
+    return xs[idx]
+}
+
+@requires(idx >= 0)
+@ensures(res => res >= 0)
+pub fn guarded_slice_read_nonneg(xs: []u32, idx: i64) -> i64 {
+    if idx < xs.len() {
+        let v: u32 = xs[idx]
+        return builtin.to[i64](v)
+    }
+    return 0
+}
+
+// 5. Enum State-Machine Transition Verification
+
+pub enum ConnState {
+    Idle,
+    Connecting,
+    Open,
+    Closed,
+}
+
+@requires(cur == ConnState.Closed)
+@ensures(res => res == ConnState.Closed)
+pub fn conn_closed_is_absorbing(cur: ConnState, ev: i32) -> ConnState {
+    return match cur {
+        ConnState.Idle => if ev == 1 { ConnState.Connecting } else { ConnState.Idle },
+        ConnState.Connecting => if ev == 2 { ConnState.Open } else { ConnState.Closed },
+        ConnState.Open => if ev == 3 { ConnState.Closed } else { ConnState.Open },
+        ConnState.Closed => ConnState.Closed,
+    }
+}
+
+// 6. Inductive `while` Loop Verification (`@loop_invariant` -> base + step!)
+
+@requires(n >= 0 && n <= 1000000)
+@ensures(res => res == n)
+pub fn count_to_n(n: i64) -> i64 {
+    let mut i: i64 = 0
+    @loop_invariant(i >= 0 && i <= n)
+    while i < n {
+        i = i + 1
+    }
+    return i
+}
+
+// 7. Bounded `for` Loop Verification (provably terminates within unroll bound)
+
+@requires(base >= 0 && base <= 1000)
+@ensures(res => res == base + 4)
+pub fn add_four_loop(base: i32) -> i32 {
+    let mut acc: i32 = base
+    for _i in 0..4 {
+        acc = acc + 1
+    }
+    return acc
+}
