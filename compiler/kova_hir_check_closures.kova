@@ -745,6 +745,10 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             is_cross_pkg = true
         }
         if let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) {
+            if !st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                hir.diags.error("E0988", node.span,
+                    "cannot project @ghost field `" + hop_name + "` in non-ghost runtime code")
+            }
             if td.is_imported && !fd.is_pub {
                 all_vis = false
                 hir.diags.error("E0961", node.span,
@@ -1934,6 +1938,10 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         let pty = if pn.data1 != AST_NONE {
             hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, pn.data1)
         } else if scoped { row.first } else { expected_param }
+        if !st.in_ghost && hir_type_contains_ghost(hir, pty, 0) {
+            hir.diags.error("E0988", pn.span,
+                "non-ghost closure cannot accept @ghost parameter `" + pname + "`")
+        }
         let pname_sym = hir.pool.intern_sym(pname)
         param_tys.push(if scoped { hir.pool.intern_ref(pty, HIR_REF_SCOPED_MUT) } else { pty })
         param_names.push(pname_sym)
@@ -1953,6 +1961,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             loan_owner_local: HIR_NONE,
             span: pn.span,
         })
+        if st.in_ghost { hir.mark_ghost_local(lid) }
         st.bind_local(pname, lid)
         i += 1
     }
@@ -2037,6 +2046,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
                 actual_ret = bty
             }
         }
+    }
+
+    if !st1.in_ghost && actual_ret != HIR_NONE && hir_type_contains_ghost(hir, actual_ret, 0) {
+        hir.diags.error("E0988", node.span,
+            "non-ghost closure cannot return @ghost type")
     }
 
     // Analyze checked closure body for consuming uses of captured linear values
@@ -2127,6 +2141,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if is_send { env_sema = env_sema | HIR_TSEMA_SEND } else { env_sema = env_sema | HIR_TSEMA_THREAD_BOUND }
     if is_sync { env_sema = env_sema | HIR_TSEMA_SYNC }
     if has_owned_unique { env_sema = env_sema | HIR_TSEMA_UNIQUE }
+    if st1.in_ghost { env_sema = env_sema | HIR_TSEMA_GHOST }
     ci = 0
     while ci < frame.captures.len() {
         let cap = frame.captures.index_get(ci)
@@ -2216,6 +2231,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if explicit_no_panic { lifted_eff = lifted_eff | HIR_EFF_NO_PANIC }
     if frame.is_impure { lifted_eff = lifted_eff | HIR_EFF_IMPURE }
     if frame.does_alloc { lifted_eff = lifted_eff | HIR_EFF_MAY_ALLOC }
+    if st1.in_ghost { lifted_eff = lifted_eff | HIR_EFF_GHOST }
     let lifted_param_len = if omit_env_param { hir_u32(param_tys.len()) } else { hir_u32(1 + param_tys.len()) }
     hir.funcs.push(HirFunc {
         def_id: lifted_fn_id,

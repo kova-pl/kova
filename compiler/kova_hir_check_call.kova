@@ -165,6 +165,7 @@ fn builtin_struct_layout(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, td:
     let mut max_align: i64 = if !transparent && row.align > 0 { hir_i64(row.align) } else { 1 }
     for i in 0..hir_i64(td.field_len) {
         let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
         let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
         let (fs, natural) = builtin_layout_of(hir, ctx, fty, depth + 1)
         if natural <= 0 { return (0, 0, 0, HIR_NONE) }
@@ -173,13 +174,14 @@ fn builtin_struct_layout(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, td:
         if transparent && fs == 0 { fa = 1 }
         if fa > max_align { max_align = fa }
         let field = BuiltinFieldLayout { index: i, tid: fty, size: fs, align: fa }
+        let last = fields.len()
         fields.push(field)
-        let mut j = i
+        let mut j = last
         while reorder && j > 0 && fields.index_get(j - 1).align < fa {
             fields.index_set(j, fields.index_get(j - 1))
             j -= 1
         }
-        if j != i { fields.index_set(j, field) }
+        if j != last { fields.index_set(j, field) }
     }
     let mut size: i64 = 0
     let mut offset: i64 = 0
@@ -207,6 +209,7 @@ pub fn validate_transparent_structs(hir: TypedHir, ctx: HirResolveContext) -> vo
         let mut count: i64 = 0
         for j in 0..hir_i64(td.field_len) {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + j)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
             if fd.align > 0 {
                 hir.diags.error("E0225", td.span, "transparent fields cannot have explicit alignment")
             }
@@ -262,6 +265,11 @@ fn builtin_offset_of_value(arena: AstArena, hir: TypedHir, ctx: HirResolveContex
         let td = hir.types.index_get(hir_i64(def_id))
         let fname = path.index_get(pi)
         if let Some(field) = hir_find_field_on_def(hir, def_id, fname) {
+            if (field.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                hir.diags.error("E0988", node.span,
+                    "cannot take `builtin.offset_of` of erased @ghost field `" + fname + "`")
+                return None
+            }
             if td.is_imported && td.pkg_sym != hir.module.pkg_sym && !field.is_pub {
                 hir.diags.error("E0961", node.span, "field `" + fname + "` of imported struct `" + hir.pool.sym_text(td.name_sym) + "` is private")
                 return None
@@ -444,6 +452,10 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     }
     let has_targ = targs.len() > 0
     let targ0: TypeId = if has_targ { targs.index_get(0) } else { HIR_TID_UNKNOWN }
+    if !st.in_ghost && has_targ && hir_type_contains_ghost(hir, targ0, 0) {
+        hir.diags.error("E0988", node.span,
+            "cannot pass @ghost type argument to builtin `" + bname + "` in non-ghost runtime code")
+    }
 
     if str_eq(bname, "builtin.offset_of") {
         if targs.len() != 1 || a_len != 1 {
@@ -1096,6 +1108,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir.attributes.contains(hir_attr_prefix(hir, hir.types.index_get(hir_i64(owner_def_id)), "") + "=json_derive") &&
                 (str_eq(mname, "from_json") || str_eq(mname, "from_json_typed") || str_eq(mname, "decode_json"))
             if method_fid == HIR_NONE && !is_deferred_generic_json && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
+                if !st.in_ghost && (hir.types.index_get(hir_i64(owner_def_id)).sema_flags & HIR_TSEMA_GHOST) != 0 {
+                    let ename = hir.pool.sym_text(hir.types.index_get(hir_i64(owner_def_id)).name_sym)
+                    hir.diags.error("E0988", node.span,
+                        "cannot construct @ghost enum `" + ename + "." + mname + "` in non-ghost runtime code")
+                }
                 if let Some(vd) = hir_find_variant_on_def(hir, owner_def_id, mname) {
                     if hir_i64(vd.payload_len) != a_len {
                         hir.diags.error("E0202", node.span,
@@ -1321,6 +1338,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             while fi_idx < hir_i64(td.field_len) {
                 let fld = hir.fields.index_get(hir_i64(td.field_start) + fi_idx)
                 if str_eq(hir.pool.sym_text(fld.name_sym), mname) && hir.pool.is_callable(fld.type_id) {
+                    if !cur_st.in_ghost && (fld.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                        hir.diags.error("E0988", field_node.span,
+                            "cannot access @ghost field `" + mname + "` in non-ghost runtime code")
+                    }
                     let mut fty = fld.type_id
                     let base_rrow0 = if rrow.kind == HIR_TY_REF || rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT {
                         hir.pool.type_row(rrow.first)
