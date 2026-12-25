@@ -1197,6 +1197,210 @@ fn main() -> void {}
         self.assertNotEqual(bad_budget.returncode, 0)
         self.assertIn("E0290", bad_budget.stderr)
 
+    # ── Round 3 Hardening Regressions ─────────────────────────────────────────
+
+    def test_state_machine_while_orelse_catch_break_and_written_mask(self):
+        cases = [
+            (
+                "while_orelse_break",
+                CONN_SM_BASE + """
+impl Connection {
+    pub fn sneaky(mut self) -> void {
+        while self.state != ConnState.Connected {
+            let opt: Option[i64] = None
+            let _ = opt ?? { break }
+        }
+        self.state = ConnState.Authed
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "while_catch_break",
+                CONN_SM_BASE + """
+fn fail_res() -> Result[i64, String] { return Err("e") }
+
+impl Connection {
+    pub fn sneaky(mut self) -> void {
+        while self.state != ConnState.Connected {
+            let _ = fail_res() catch { break }
+        }
+        self.state = ConnState.Authed
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "while_orelse_written_mask_escape",
+                """
+pub enum S { Active, Closed }
+
+@state_machine(
+    field: state,
+    initial: S.Active,
+    terminal: [S.Closed],
+    transitions: [
+        (Active, Active),
+        (Active, Closed),
+    ]
+)
+pub struct Worker { pub state: S }
+
+impl Worker {
+    pub fn sneaky(mut self, n: i64) -> void {
+        if self.state != S.Active { return }
+        let mut i: i64 = 0
+        while i < n {
+            self.state = S.Active
+            let opt: Option[i64] = None
+            let _ = opt ?? {
+                self.state = S.Closed
+                0
+            }
+            i += 1
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0293", res.stderr)
+
+    def test_state_machine_passing_mut_self_closure_to_fn_invalidates_guard(self):
+        cases = [
+            (
+                "closure_arg_in_if_body",
+                CONN_SM_BASE + """
+fn run_cb(mut f: fn() -> void) -> void { f() }
+
+impl Connection {
+    pub fn sneaky(mut self) -> void {
+        let mut f = || -> void {
+            if self.state == ConnState.Connected {
+                self.state = ConnState.Closed
+            }
+        }
+        if self.state == ConnState.Connected {
+            run_cb(mut f)
+            self.state = ConnState.Authed
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "closure_arg_in_short_circuit_cond",
+                CONN_SM_BASE + """
+fn run_bool(mut f: fn() -> void) -> bool {
+    f()
+    return true
+}
+
+impl Connection {
+    pub fn sneaky(mut self) -> void {
+        let mut f = || -> void {
+            if self.state == ConnState.Connected {
+                self.state = ConnState.Closed
+            }
+        }
+        if self.state == ConnState.Connected && run_bool(mut f) {
+            self.state = ConnState.Authed
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0293", res.stderr)
+
+    def test_budget_stack_bytes_nested_compound_generic_instantiation(self):
+        self.source.write_text("""
+pub struct Inner[U] {
+    pub buf: U,
+}
+
+pub struct OuterArr[T] {
+    pub inner: Inner[[T; 4096]],
+}
+
+@budget(max_stack_bytes: 256)
+pub fn read_outer(o: OuterArr[u8]) -> u8 {
+    let copy = o
+    return copy.inner.buf[0]
+}
+
+fn main() -> void {}
+""")
+        res = self.cli("check", self.source)
+        self.assertNotEqual(res.returncode, 0, "nested compound generic [T; 4096] must be rejected")
+        self.assertIn("E0291", res.stderr)
+
+    def test_budget_nonzero_heap_allocs_reassignment_invalidation_and_branch_merge(self):
+        # 1. Reassigning a preallocated Vec to Vec.new() must invalidate its old capacity and trap on push.
+        self.source.write_text("""
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 1)
+pub fn reassign_bypass() -> i64 {
+    let mut v = Vec[i64].with_capacity(4)
+    v.drop()
+    v = Vec[i64].new()
+    v.push(1)
+    let n = v.len()
+    v.drop()
+    return n
+}
+
+fn main() -> void {
+    println(reassign_bypass())
+}
+""")
+        trap = self.cli("run", self.source)
+        self.assertNotEqual(trap.returncode, 0, "reassigned Vec.new().push(1) must trap BudgetExceeded")
+        self.assertIn("BudgetExceeded", trap.stderr)
+
+        # 2. Mutually exclusive if/else branches must not false-trap on the else path.
+        self.source.write_text("""
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 1)
+pub fn branch_push(flag: bool) -> i64 {
+    let mut v = Vec[i64].with_capacity(1)
+    if flag {
+        v.push(10)
+    } else {
+        v.push(20)
+    }
+    let n = v.len()
+    v.drop()
+    return n
+}
+
+fn main() -> void {
+    assert(branch_push(true) == 1)
+    assert(branch_push(false) == 1)
+    println("branch_merge_ok")
+}
+""")
+        ok = self.cli("run", self.source)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "branch_merge_ok")
+
 
 if __name__ == "__main__":
     unittest.main()

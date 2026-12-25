@@ -485,29 +485,20 @@ fn budget_saturating_mul(a: i64, b: i64) -> i64 {
     return a * b
 }
 
-fn budget_resolve_param_type(hir: TypedHir, ty: TypeId, targs: []TypeId) -> TypeId {
-    if ty == HIR_NONE { return ty }
-    let row = hir.pool.type_row(ty)
-    if row.kind == HIR_TY_PARAM && !str_starts_with(hir.pool.sym_text(row.name_sym), "$const$") {
-        let idx = hir_i64(row.first)
-        if idx >= 0 && idx < targs.len() {
-            return targs[idx]
-        }
-    }
-    return ty
-}
-
-fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
-                                targs: []TypeId, depth: i64) -> BudgetLayout {
-    if raw_ty == HIR_NONE || raw_ty == HIR_TID_VOID || raw_ty == HIR_TID_ERROR || depth > 24 {
-        return BudgetLayout { size: 0, align: 1 }
-    }
-    let ty = budget_resolve_param_type(hir, raw_ty, targs)
-    if ty == HIR_NONE || ty == HIR_TID_VOID || ty == HIR_TID_ERROR {
+fn budget_type_layout_with_args(hir: TypedHir, ty: TypeId, ptr_size: i64,
+                                targ_layouts: []BudgetLayout, depth: i64) -> BudgetLayout {
+    if ty == HIR_NONE || ty == HIR_TID_VOID || ty == HIR_TID_ERROR || depth > 24 {
         return BudgetLayout { size: 0, align: 1 }
     }
     let row = hir.pool.type_row(ty)
     let k = row.kind
+    if k == HIR_TY_PARAM && !str_starts_with(hir.pool.sym_text(row.name_sym), "$const$") {
+        let idx = hir_i64(row.first)
+        if idx >= 0 && idx < targ_layouts.len() {
+            return targ_layouts[idx]
+        }
+        return BudgetLayout { size: ptr_size, align: ptr_size }
+    }
     if k == HIR_TY_VOID { return BudgetLayout { size: 0, align: 1 } }
     if k == HIR_TY_BOOL || k == HIR_TY_I8 || k == HIR_TY_U8 { return BudgetLayout { size: 1, align: 1 } }
     if k == HIR_TY_I16 || k == HIR_TY_U16 { return BudgetLayout { size: 2, align: 2 } }
@@ -528,22 +519,22 @@ fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
         if (row.second & 2147483648) != 0 {
             return BudgetLayout { size: ptr_size, align: ptr_size }
         }
-        let elem = budget_type_layout_with_args(hir, row.first, ptr_size, targs, depth + 1)
+        let elem = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
         let stride = budget_align_up(elem.size, elem.align)
         return BudgetLayout { size: budget_saturating_mul(stride, hir_i64(row.second)), align: elem.align }
     }
     if k == HIR_TY_MAYBE_UNINIT {
-        return budget_type_layout_with_args(hir, row.first, ptr_size, targs, depth + 1)
+        return budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
     }
     if k == HIR_TY_OPT {
-        let inner = budget_type_layout_with_args(hir, row.first, ptr_size, targs, depth + 1)
+        let inner = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
         let a = if inner.align > 1 { inner.align } else { 1 }
         let payload_off = budget_align_up(1, a)
         return BudgetLayout { size: budget_align_up(budget_saturating_add(payload_off, inner.size), a), align: a }
     }
     if k == HIR_TY_RES {
-        let ok_l = budget_type_layout_with_args(hir, row.first, ptr_size, targs, depth + 1)
-        let err_l = budget_type_layout_with_args(hir, row.second, ptr_size, targs, depth + 1)
+        let ok_l = budget_type_layout_with_args(hir, row.first, ptr_size, targ_layouts, depth + 1)
+        let err_l = budget_type_layout_with_args(hir, row.second, ptr_size, targ_layouts, depth + 1)
         let a = if ok_l.align >= err_l.align { ok_l.align } else { err_l.align }
         let sz = if ok_l.size >= err_l.size { ok_l.size } else { err_l.size }
         let payload_off = budget_align_up(1, a)
@@ -555,7 +546,7 @@ fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
         let mut ti: i64 = 0
         while ti < hir_i64(row.extra_len) {
             let ety = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ti)
-            let el = budget_type_layout_with_args(hir, ety, ptr_size, targs, depth + 1)
+            let el = budget_type_layout_with_args(hir, ety, ptr_size, targ_layouts, depth + 1)
             if el.align > max_a { max_a = el.align }
             off = budget_align_up(off, el.align)
             off = budget_saturating_add(off, el.size)
@@ -564,14 +555,16 @@ fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
         return BudgetLayout { size: budget_align_up(off, max_a), align: max_a }
     }
     if k == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
-        let mut sub_args = Vec[TypeId].with_capacity(hir_i64(row.extra_len))
+        // Compute concrete layouts for each generic argument in the outer scope so nested
+        // compound instantiations (e.g. Outer[T] -> Inner[[T; 4096]]) never capture outer params.
+        let mut sub_layouts = Vec[BudgetLayout].with_capacity(hir_i64(row.extra_len))
         let mut ai: i64 = 0
         while ai < hir_i64(row.extra_len) {
             let raw_arg = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ai)
-            sub_args.push(budget_resolve_param_type(hir, raw_arg, targs))
+            sub_layouts.push(budget_type_layout_with_args(hir, raw_arg, ptr_size, targ_layouts, depth + 1))
             ai += 1
         }
-        let sub_slice = sub_args.as_slice()
+        let sub_slice = sub_layouts.as_slice()
         let td = hir.types.index_get(hir_i64(row.def_id))
         let mut off: i64 = 0
         let mut max_a: i64 = if row.align > 0 { hir_i64(row.align) } else { 1 }
@@ -587,14 +580,14 @@ fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
         return BudgetLayout { size: budget_align_up(off, max_a), align: max_a }
     }
     if k == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
-        let mut sub_args = Vec[TypeId].with_capacity(hir_i64(row.extra_len))
+        let mut sub_layouts = Vec[BudgetLayout].with_capacity(hir_i64(row.extra_len))
         let mut ai: i64 = 0
         while ai < hir_i64(row.extra_len) {
             let raw_arg = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ai)
-            sub_args.push(budget_resolve_param_type(hir, raw_arg, targs))
+            sub_layouts.push(budget_type_layout_with_args(hir, raw_arg, ptr_size, targ_layouts, depth + 1))
             ai += 1
         }
-        let sub_slice = sub_args.as_slice()
+        let sub_slice = sub_layouts.as_slice()
         let td = hir.types.index_get(hir_i64(row.def_id))
         let mut max_payload: i64 = 0
         let mut max_a: i64 = 4
@@ -622,7 +615,7 @@ fn budget_type_layout_with_args(hir: TypedHir, raw_ty: TypeId, ptr_size: i64,
 }
 
 fn budget_type_layout(hir: TypedHir, ty: TypeId, ptr_size: i64) -> BudgetLayout {
-    let empty = Vec[TypeId].new()
+    let empty = Vec[BudgetLayout].new()
     return budget_type_layout_with_args(hir, ty, ptr_size, empty.as_slice(), 0)
 }
 
@@ -1006,6 +999,70 @@ fn budget_wrap_expr_with_guard(hir: TypedHir, expr_id: ExprId, info: BudgetGuard
     })
 }
 
+fn budget_clone_rem(src: HashMap[i64, i64], keys: Vec[i64], count: i64) -> HashMap[i64, i64] {
+    let mut dst = HashMap[i64, i64].with_capacity(count + 4)
+    let mut i: i64 = 0
+    while i < count {
+        let k = keys.get_or(i, -1)
+        if k >= 0 {
+            let _ = dst.insert(k, budget_map_get(src, k, 0))
+        }
+        i += 1
+    }
+    return dst
+}
+
+fn budget_merge_min_rem(mut dst: HashMap[i64, i64], other: HashMap[i64, i64], keys: Vec[i64], count: i64) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        let k = keys.get_or(i, -1)
+        if k >= 0 {
+            let a = budget_map_get(dst, k, 0)
+            let b = budget_map_get(other, k, 0)
+            if b < a {
+                let _ = dst.insert(k, b)
+            }
+        }
+        i += 1
+    }
+}
+
+fn budget_invalidate_mut_call_args(hir: TypedHir, e: HirExpr, skip_recv: bool,
+                                   mut prealloc_rem: HashMap[i64, i64]) -> void {
+    let argc = hir_i64(e.data2)
+    let mut ai: i64 = if skip_recv { 1 } else { 0 }
+    while ai < argc {
+        let aid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+        if aid != HIR_NONE && hir_i64(aid) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(aid))
+            if ae.kind == HIR_EXPR_LOCAL {
+                let mut invalid = (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_DEFERRED_MUT_ARG)) != 0
+                if !invalid && (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+                   e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+                    let callee = hir.funcs.index_get(hir_i64(e.data0))
+                    let nm = hir.pool.sym_text(callee.name_sym)
+                    if ai == 0 && (str_eq(nm, "drop") || str_eq(nm, "destroy") || str_eq(nm, "clear") ||
+                                   str_eq(nm, "shrink_to_fit") || str_eq(nm, "truncate") ||
+                                   str_eq(nm, "extend") || str_eq(nm, "append") || str_eq(nm, "resize") ||
+                                   str_eq(nm, "into_slice") || str_eq(nm, "into_string")) {
+                        invalid = true
+                    } else if ai < hir_i64(callee.param_len) &&
+                              hir.params.index_get(hir_i64(callee.param_start) + ai).is_mut {
+                        invalid = true
+                    }
+                }
+                if invalid {
+                    let lid_k = hir_i64(ae.data0)
+                    if budget_map_get(prealloc_rem, lid_k, 0) > 0 {
+                        let _ = prealloc_rem.insert(lid_k, 0)
+                    }
+                }
+            }
+        }
+        ai += 1
+    }
+}
+
 fn budget_expr_alloc_cost(hir: TypedHir, e: HirExpr, fn_may_alloc: []bool,
                           fn_min_allocs: []i64, loop_depth: i64,
                           mut prealloc_rem: HashMap[i64, i64],
@@ -1024,9 +1081,13 @@ fn budget_expr_alloc_cost(hir: TypedHir, e: HirExpr, fn_may_alloc: []bool,
     }
     if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
         let cls = budget_classify_call_expr(hir, e)
-        if cls == 1 { return 1 }
+        if cls == 1 {
+            budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
+            return 1
+        }
         if cls == 2 {
             if budget_is_single_push_method(hir, e) {
+                budget_invalidate_mut_call_args(hir, e, true, mut prealloc_rem)
                 let recv_lid = budget_call_receiver_local(hir, e)
                 if recv_lid != HIR_NONE {
                     let lid_k = hir_i64(recv_lid)
@@ -1037,9 +1098,12 @@ fn budget_expr_alloc_cost(hir: TypedHir, e: HirExpr, fn_may_alloc: []bool,
                         return 0
                     }
                 }
+            } else {
+                budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
             }
             return 1
         }
+        budget_invalidate_mut_call_args(hir, e, false, mut prealloc_rem)
         if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
            e.data0 != HIR_NONE && hir_i64(e.data0) < fn_may_alloc.len() {
             let cid = hir_i64(e.data0)
@@ -1055,12 +1119,13 @@ fn budget_expr_alloc_cost(hir: TypedHir, e: HirExpr, fn_may_alloc: []bool,
 fn budget_rewrite_exprs(hir: TypedHir, start: u32, count: u32, info: BudgetGuardInfo,
                         fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
                         mut prealloc_rem: HashMap[i64, i64],
-                        mut prealloc_depth: HashMap[i64, i64]) -> void {
+                        mut prealloc_depth: HashMap[i64, i64],
+                        mut prealloc_keys: Vec[i64]) -> void {
     let mut i: i64 = 0
     while i < hir_i64(count) {
         budget_rewrite_expr(
             hir, hir.extra_u32.index_get(hir_i64(start) + i), info,
-            fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth,
+            fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys,
         )
         i += 1
     }
@@ -1069,62 +1134,74 @@ fn budget_rewrite_exprs(hir: TypedHir, start: u32, count: u32, info: BudgetGuard
 fn budget_rewrite_expr(hir: TypedHir, id: ExprId, info: BudgetGuardInfo,
                        fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
                        mut prealloc_rem: HashMap[i64, i64],
-                       mut prealloc_depth: HashMap[i64, i64]) -> void {
+                       mut prealloc_depth: HashMap[i64, i64],
+                       mut prealloc_keys: Vec[i64]) -> void {
     if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(id))
     let k = e.kind
     if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
-        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_SUSPEND {
         if k == HIR_EXPR_INDIRECT_CALL {
-            budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         }
-        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
-        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
-        budget_rewrite_block(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_block(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_IF {
-        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-        budget_rewrite_block(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        let snap_len = prealloc_keys.len()
+        let mut then_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
+        let mut else_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
+        budget_rewrite_block(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut then_rem, mut prealloc_depth, mut prealloc_keys)
+        if e.data2 != HIR_NONE {
+            budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut else_rem, mut prealloc_depth, mut prealloc_keys)
+        }
+        budget_merge_min_rem(mut prealloc_rem, then_rem, prealloc_keys, snap_len)
+        budget_merge_min_rem(mut prealloc_rem, else_rem, prealloc_keys, snap_len)
     } else if k == HIR_EXPR_MATCH {
-        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        let snap_len = prealloc_keys.len()
+        let base_rem = budget_clone_rem(prealloc_rem, prealloc_keys, snap_len)
         let mut i: i64 = 0
         while i < hir_i64(e.data2) {
             let arm = hir_i64(e.data1) + 3 * i
-            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 1), info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 2), info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+            let mut arm_rem = budget_clone_rem(base_rem, prealloc_keys, snap_len)
+            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 1), info, fn_may_alloc, fn_min_allocs, loop_depth, mut arm_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, hir.extra_u32.index_get(arm + 2), info, fn_may_alloc, fn_min_allocs, loop_depth, mut arm_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_merge_min_rem(mut prealloc_rem, arm_rem, prealloc_keys, snap_len)
             i += 1
         }
     } else if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
-        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
-            budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         }
     } else if k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_FIELD || k == HIR_EXPR_NEW {
-        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_UNARY {
-        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_STRUCT_LIT {
-        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_ENUM_CTOR {
         if e.data2 > 1 {
-            budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_exprs(hir, e.data1, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
             let ek = hir.pool.type_row(e.type_id).kind
             let tag = hir.pool.sym_text(e.data0)
             if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
                (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
-                budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+                budget_rewrite_expr(hir, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
             }
         }
     } else if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_expr(hir, e.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     } else if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
-        budget_rewrite_exprs(hir, e.data0, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+        budget_rewrite_exprs(hir, e.data0, e.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
     }
 
     let cost = budget_expr_alloc_cost(
@@ -1139,7 +1216,8 @@ fn budget_rewrite_expr(hir: TypedHir, id: ExprId, info: BudgetGuardInfo,
 fn budget_rewrite_block(hir: TypedHir, blk_id: u32, info: BudgetGuardInfo,
                         fn_may_alloc: []bool, fn_min_allocs: []i64, loop_depth: i64,
                         mut prealloc_rem: HashMap[i64, i64],
-                        mut prealloc_depth: HashMap[i64, i64]) -> void {
+                        mut prealloc_depth: HashMap[i64, i64],
+                        mut prealloc_keys: Vec[i64]) -> void {
     if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
     let mut needs_rebuild = false
@@ -1149,18 +1227,32 @@ fn budget_rewrite_block(hir: TypedHir, blk_id: u32, info: BudgetGuardInfo,
         let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
         let st = hir.stmts.index_get(hir_i64(sid))
         if st.kind == HIR_STMT_LET {
-            if st.data2 != HIR_NONE {
-                let cap = budget_const_with_capacity(hir, st.data1)
-                if cap > 0 {
-                    let _ = prealloc_rem.insert(hir_i64(st.data2), cap)
-                    let _ = prealloc_depth.insert(hir_i64(st.data2), loop_depth)
+            let cap = if st.data2 != HIR_NONE { budget_const_with_capacity(hir, st.data1) } else { 0 }
+            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            if st.data2 != HIR_NONE && cap > 0 {
+                let lk = hir_i64(st.data2)
+                let _ = prealloc_rem.insert(lk, cap)
+                let _ = prealloc_depth.insert(lk, loop_depth)
+                prealloc_keys.push(lk)
+            }
+            budget_rewrite_block(hir, st.data3, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+        } else if st.kind == HIR_STMT_ASSIGN {
+            let rhs_cap = budget_const_with_capacity(hir, st.data2)
+            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+                let lhs = hir.exprs.index_get(hir_i64(st.data1))
+                if lhs.kind == HIR_EXPR_LOCAL {
+                    let lk = hir_i64(lhs.data0)
+                    if rhs_cap > 0 {
+                        let _ = prealloc_rem.insert(lk, rhs_cap)
+                        let _ = prealloc_depth.insert(lk, loop_depth)
+                        prealloc_keys.push(lk)
+                    } else {
+                        let _ = prealloc_rem.insert(lk, 0)
+                    }
                 }
             }
-            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_block(hir, st.data3, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-        } else if st.kind == HIR_STMT_ASSIGN {
-            budget_rewrite_expr(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
             if hir_i64(st.data0) == TOK_PLUS_EQ &&
                st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
                hir.exprs.index_get(hir_i64(st.data1)).type_id == HIR_TID_STRING {
@@ -1170,15 +1262,15 @@ fn budget_rewrite_block(hir: TypedHir, blk_id: u32, info: BudgetGuardInfo,
                 needs_rebuild = true
             }
         } else if st.kind == HIR_STMT_WHILE {
-            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         } else if st.kind == HIR_STMT_FOR {
-            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
-            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_expr(hir, st.data2, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
+            budget_rewrite_block(hir, st.data1, info, fn_may_alloc, fn_min_allocs, loop_depth + 1, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
                   st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+            budget_rewrite_expr(hir, st.data0, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
         }
         new_stmts.push(sid)
         i += 1
@@ -1197,7 +1289,7 @@ fn budget_rewrite_block(hir: TypedHir, blk_id: u32, info: BudgetGuardInfo,
         let mut blks = hir.blocks
         blks.index_set(hir_i64(blk_id), updated)
     }
-    budget_rewrite_expr(hir, blk.tail_expr, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth)
+    budget_rewrite_expr(hir, blk.tail_expr, info, fn_may_alloc, fn_min_allocs, loop_depth, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
 }
 
 fn budget_inject_runtime_guard(hir: TypedHir, fn_id: DefId, fn_name: String, limit: i64,
@@ -1209,6 +1301,7 @@ fn budget_inject_runtime_guard(hir: TypedHir, fn_id: DefId, fn_name: String, lim
 
     let mut prealloc_rem = HashMap[i64, i64].with_capacity(8)
     let mut prealloc_depth = HashMap[i64, i64].with_capacity(8)
+    let mut prealloc_keys = Vec[i64].with_capacity(8)
 
     let counter_lid = hir_u32(hir.locals.len())
     hir.locals.push(HirLocal {
@@ -1227,7 +1320,7 @@ fn budget_inject_runtime_guard(hir: TypedHir, fn_id: DefId, fn_name: String, lim
     })
 
     let info = BudgetGuardInfo { fn_name: fn_name, limit: limit, counter_lid: counter_lid }
-    budget_rewrite_block(hir, body.root_block, info, fn_may_alloc, fn_min_allocs, 0, mut prealloc_rem, mut prealloc_depth)
+    budget_rewrite_block(hir, body.root_block, info, fn_may_alloc, fn_min_allocs, 0, mut prealloc_rem, mut prealloc_depth, mut prealloc_keys)
 
     let zero_e = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, f.span, hir.pool.intern_sym("0"), 0, 0, 0)
     let let_stmt = hir.alloc_stmt(HIR_STMT_LET, 0, HIR_TID_I64, f.span, HIR_NONE, zero_e, counter_lid, HIR_NONE)
