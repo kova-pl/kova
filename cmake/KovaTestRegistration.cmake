@@ -610,3 +610,15 @@ set_tests_properties(kova_kov1699_string_snapshot_vs_borrowed_view PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 240)
+
+foreach(_obs_unit IN ITEMS
+    obs_causal_identity_test
+    obs_control_plane_test
+    obs_event_ring_test
+    obs_watch_capture_test)
+    keel_source_path(_obs_unit_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/obs/${_obs_unit}")
+    add_test(NAME kova_${_obs_unit} COMMAND "${_keel_public_exe}" test
+        "${_obs_unit_src}" --sanitize=mem)
+    set_tests_properties(kova_${_obs_unit} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+endforeach()

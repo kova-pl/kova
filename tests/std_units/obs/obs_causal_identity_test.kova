@@ -1,0 +1,135 @@
+//! KOV-1879: Build identity & strict causal event correlation tests.
+//! Covers cross-worker task migration, reused resource ID/generation, out-of-order
+//! arrival across SPAN, WAIT_WAKE, MEM, BOUNDARY, missing-parent explicit gaps,
+//! and zero wall-clock causal fabrication.
+
+package tests.std_units.obs.obs_causal_identity_test
+
+import std.collections.{Vec}
+import std.obs.causal_graph.{
+    BoundaryOp, BuildIdentity, CausalEdgeKind, CausalGapReason, CausalKey,
+    DomainId, MemOp, ObsEventRecord, RecordedCausalEvent, SourceLocEntry,
+    SourceResolutionStatus, TaskId, WaitWakeOp, causal_gap_reason_name,
+    correlate_causal_recording, source_resolution_name,
+}
+
+@test("KOV-1879: cross-worker migration, reused resource gen, out-of-order arrival, explicit gaps, zero wall-clock fabrication")
+fn test_causal_identity_strict_correlation() {
+    let build_a = BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)
+    let build_b = BuildIdentity.new("build-sha-bbbb2222", "epoch-2", 0x2000)
+    assert(build_a.matches(BuildIdentity.new("build-sha-aaaa1111", "epoch-1", 0x1000)))
+    assert(!build_a.matches(build_b))
+
+    let dom_orders = DomainId.new(10)
+    let dom_billing = DomainId.new(20)
+    let task_a = TaskId.from_parts(101, 1)
+    let task_a_reused_gen2 = TaskId.from_parts(101, 2)
+    let task_b = TaskId.from_parts(202, 1)
+
+    assert(CausalKey.new(build_a.build_id, dom_orders, task_a, 7).matches(
+        CausalKey.new(build_a.build_id, dom_orders, task_a, 7),
+    ))
+    assert(!CausalKey.new(build_a.build_id, dom_orders, task_a, 7).matches(
+        CausalKey.new(build_a.build_id, dom_orders, task_a, 8),
+    ))
+    assert(!CausalKey.new(build_a.build_id, dom_orders, task_a, 7).matches(
+        CausalKey.new(build_a.build_id, dom_orders, task_a_reused_gen2, 7),
+    ))
+
+    let mut symbols = Vec[SourceLocEntry].new()
+    symbols.push(SourceLocEntry { build_id: build_a.build_id, site_id: 100, symbol: "orders::handle_req", file: "orders.kova", line: 42 })
+    symbols.push(SourceLocEntry { build_id: build_a.build_id, site_id: 101, symbol: "orders::acquire_book", file: "orders.kova", line: 88 })
+    symbols.push(SourceLocEntry { build_id: build_a.build_id, site_id: 102, symbol: "orders::alloc_batch", file: "orders.kova", line: 120 })
+    symbols.push(SourceLocEntry { build_id: build_a.build_id, site_id: 103, symbol: "orders::check_premise", file: "orders.kova", line: 155 })
+    symbols.push(SourceLocEntry { build_id: build_b.build_id, site_id: 200, symbol: "billing::charge", file: "billing.kova", line: 19 })
+
+    let mut events = Vec[RecordedCausalEvent].new()
+
+    // 1. Out-of-order arrival: child SPAN on worker 2 arrives BEFORE its parent SPAN on worker 0 (migration 0 -> 2)!
+    let mut sp_child = ObsEventRecord.span_enter(101, task_a, 1, 2, 5002, 5001, "acquire_book", 2_000)
+    sp_child.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(2, 1, build_a.build_id, 2, 0, 1, 1, sp_child))
+
+    let mut sp_root = ObsEventRecord.span_enter(100, task_a, 1, 2, 5001, 0, "handle_req", 1_000)
+    sp_root.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(1, 0, build_a.build_id, 0, 0, 1, 2, sp_root))
+
+    // 2. WAIT/WAKE with REUSED resource_id=9001 across gen=1 vs gen=2, arriving out-of-order!
+    //    Wake for (task_a, res=9001, gen=2) arrives BEFORE its WaitBegin; an earlier WaitBegin for (task_a, res=9001, gen=1)
+    //    MUST NOT alias or match gen=2!
+    let mut wait_gen1 = ObsEventRecord.wait_edge(101, task_a, task_b, WaitWakeOp.LockContended, 9001, 1, "book_lock", 1_100)
+    wait_gen1.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(10, 0, build_a.build_id, 0, 9001, 1, 3, wait_gen1))
+
+    let mut wake_gen2 = ObsEventRecord.wake_edge(101, task_a, task_b, 9001, 300, "book_lock", 2_500)
+    wake_gen2.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(12, 0, build_a.build_id, 1, 9001, 2, 4, wake_gen2))
+
+    let mut wait_gen2 = ObsEventRecord.wait_edge(101, task_a, task_b, WaitWakeOp.LockContended, 9001, 2, "book_lock", 2_200)
+    wait_gen2.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(11, 0, build_a.build_id, 2, 9001, 2, 5, wait_gen2))
+
+    // 3. MEM event on worker 3 with explicit parent_event_id=2 (migrated 2 -> 3)
+    let mem_ev = ObsEventRecord.mem_event(102, task_a, dom_orders, MemOp.Alloc, 4096, 65536, "order_arena", 2_600)
+    events.push(RecordedCausalEvent.new(20, 2, build_a.build_id, 3, 0, 1, 6, mem_ev))
+
+    // 4. BOUNDARY event on worker 3 referencing a MISSING parent_event_id=9999 -> explicit gap!
+    let mut bnd_ev = ObsEventRecord.boundary_event(103, task_a, BoundaryOp.TrustedPremise, "positive_qty", "ok", 1, 0, 10, 2_700)
+    bnd_ev.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(30, 9999, build_a.build_id, 3, 0, 1, 7, bnd_ev))
+
+    // 5. Unrelated task_b in dom_billing on worker 1 at mono_ns=1_001 (1 ns after sp_root!)
+    //    AND using site_id=200 from build_b under build_a -> must report BuildIdMismatch and ZERO causal edges to task_a!
+    let mut unrelated = ObsEventRecord.span_enter(200, task_b, 9, 9, 7001, 0, "billing_step", 1_001)
+    unrelated.domain_id = dom_billing
+    events.push(RecordedCausalEvent.new(40, 0, build_a.build_id, 1, 0, 1, 8, unrelated))
+
+    // 6. Orphan Wake with no matching WaitBegin -> explicit MissingWaitBegin gap!
+    let mut orphan_wake = ObsEventRecord.wake_edge(101, task_a_reused_gen2, task_b, 9001, 50, "book_lock", 2_800)
+    orphan_wake.domain_id = dom_orders
+    events.push(RecordedCausalEvent.new(50, 0, build_a.build_id, 1, 9001, 3, 9, orphan_wake))
+
+    let report = correlate_causal_recording(events.as_slice(), symbols.as_slice())
+
+    // Zero wall-clock causal fabrication!
+    assert_eq(report.wall_clock_fabricated_edges, 0)
+    assert(!report.has_edge(1, 40))
+    assert(!report.has_edge(40, 1))
+    assert(!report.has_edge(40, 2))
+
+    // Out-of-order parent->child SPAN + migration (worker 0 -> 2) and MEM migration (worker 2 -> 3) resolved!
+    assert(report.has_edge_kind(1, 2, CausalEdgeKind.ParentEvent))
+    assert(report.has_edge_kind(1, 2, CausalEdgeKind.SpanParentChild))
+    assert(report.has_edge_kind(1, 2, CausalEdgeKind.TaskMigration))
+    assert(report.has_edge_kind(2, 20, CausalEdgeKind.ParentEvent))
+    assert(report.has_edge_kind(2, 20, CausalEdgeKind.TaskMigration))
+    assert(report.migration_count >= 2)
+    assert(report.out_of_order_resolved >= 2)
+
+    // Reused resource_id=9001: wake_gen2 (12) MUST link ONLY to wait_gen2 (11), NEVER to wait_gen1 (10)!
+    assert(report.has_edge_kind(11, 12, CausalEdgeKind.WaitToWake))
+    assert(!report.has_edge(10, 12))
+    assert(report.reused_resource_rejections >= 1)
+
+    // Explicit gaps preserved for missing parent event (30 -> 9999) and missing wait begin (50 -> 9001)!
+    assert(report.has_gap_for(30, 9999))
+    assert(report.has_gap_for(50, 9001))
+
+    // Source symbol resolution respects build_id strictly!
+    let Some(n1) = report.find_node(1) else { assert(false); return }
+    assert(source_resolution_name(n1.resolution) == "resolved")
+    assert(n1.symbol == "orders::handle_req")
+    assert(n1.file == "orders.kova")
+    assert_eq(n1.line, 42)
+
+    let Some(n40) = report.find_node(40) else { assert(false); return }
+    assert(source_resolution_name(n40.resolution) == "build_id_mismatch")
+    assert(n40.symbol == "")
+
+    assert(causal_gap_reason_name(CausalGapReason.MissingParentEvent) == "missing_parent_event")
+    assert(causal_gap_reason_name(CausalGapReason.MissingWaitBegin) == "missing_wait_begin")
+
+    drop(move report)
+    events.drop()
+    symbols.drop()
+}

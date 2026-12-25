@@ -1,0 +1,561 @@
+//! Bounded OBS Event Ring with Shutdown, Wraparound, Migration & Drop Accounting (KOV-1881).
+//!
+//! Supports tiny capacities (cap >= 1), both `KeepOldest` (drop-newest) and
+//! `KeepNewest` (drop-oldest) overflow policies, in-flight writer leases with
+//! late-commit handling across shutdown, idempotent shutdown with zero double-free,
+//! exact conservation (`produced == consumed + pending + dropped`), and explicit
+//! `UNKNOWN` status for records outside the active retention window.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.event_ring
+
+import std.collections.{Vec}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+
+/// Ring overflow retention policy when full.
+@repr(.u8)
+pub enum RingOverflowPolicy {
+    /// Reject incoming records when full so older unread records remain intact.
+    KeepOldest,
+    /// Evict the oldest unread record when full so the freshest tail is retained.
+    KeepNewest,
+}
+
+/// Lifecycle state of a bounded event ring.
+@repr(.u8)
+pub enum RingLifecycleState {
+    Open,
+    Draining,
+    Closed,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn ring_state_name(state: RingLifecycleState) -> String {
+    return match state {
+        RingLifecycleState.Open => "open",
+        RingLifecycleState.Draining => "draining",
+        RingLifecycleState.Closed => "closed",
+    }
+}
+
+/// Outcome of attempting to publish a record into `ObsEventRing`.
+@repr(.u8)
+pub enum RingPublishStatus {
+    Admitted,
+    AdmittedAfterEvictingOldest,
+    DroppedRingFull,
+    DroppedTruncated,
+    RejectedClosed,
+}
+
+/// Receipt returned on every publish or commit attempt.
+pub struct RingPublishReceipt {
+    pub status: RingPublishStatus,
+    pub seq: u64,
+    pub worker_id: u32,
+    pub evicted_seq: u64,
+}
+
+/// Reservation token for an in-flight writer (used to test late commits during shutdown).
+pub struct RingWriteReservation {
+    pub lease_id: u64,
+    pub epoch: u64,
+    pub worker_id: u32,
+    pub active: bool,
+}
+
+/// Lookup result for querying a record by sequence number.
+pub enum RingRecordLookup {
+    Found(ObsEventRecord),
+    /// Record is outside the retained ring window (evicted, consumed, dropped, or closed).
+    Unknown(u64, u64, u64),
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn lookup_status_label(lookup: RingRecordLookup) -> String {
+    return match lookup {
+        RingRecordLookup.Found(_) => "FOUND",
+        RingRecordLookup.Unknown(_, _, _) => "UNKNOWN",
+    }
+}
+
+/// Exact accounting snapshot enforcing `produced == consumed + pending + dropped_total`.
+pub struct RingAccounting {
+    pub produced: u64,
+    pub consumed: u64,
+    pub pending: u64,
+    pub dropped_overflow: u64,
+    pub dropped_truncated: u64,
+    pub dropped_closed: u64,
+    pub dropped_total: u64,
+    pub wraps: u64,
+    pub worker_migrations: u64,
+    pub late_commits_rejected: u64,
+    pub in_flight_writers: u64,
+    pub close_calls: u64,
+    pub storage_freed_count: u64,
+    pub oldest_retained_seq: u64,
+    pub newest_retained_seq: u64,
+    pub state: RingLifecycleState,
+}
+
+impl RingAccounting {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_conserved(self) -> bool {
+        let sum_drops = self.dropped_overflow
+            .wrapping_add(self.dropped_truncated)
+            .wrapping_add(self.dropped_closed)
+        if sum_drops != self.dropped_total {
+            return false
+        }
+        let rhs = self.consumed
+            .wrapping_add(self.pending)
+            .wrapping_add(self.dropped_total)
+        return self.produced == rhs
+    }
+}
+
+struct RingSlotEntry {
+    pub seq: u64,
+    pub worker_id: u32,
+    pub occupied: bool,
+    pub record: ObsEventRecord,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn empty_slot_entry() -> RingSlotEntry {
+    return RingSlotEntry {
+        seq: 0,
+        worker_id: 0,
+        occupied: false,
+        record: ObsEventRecord.empty(ObsEventKind.Span, 0, 0, TaskId.root(), 0),
+    }
+}
+
+/// Managed bounded circular event ring with explicit shutdown, migration, and accounting conservation.
+@unique
+pub struct ObsEventRing {
+    slots: Vec[RingSlotEntry],
+    capacity: i64,
+    head: i64,
+    count: i64,
+    policy: RingOverflowPolicy,
+    state: RingLifecycleState,
+    epoch: u64,
+    next_seq: u64,
+    next_lease_id: u64,
+    in_flight_writers: u64,
+    last_worker_id: u32,
+    has_last_worker: bool,
+    produced: u64,
+    consumed: u64,
+    dropped_overflow: u64,
+    dropped_truncated: u64,
+    dropped_closed: u64,
+    wraps: u64,
+    worker_migrations: u64,
+    late_commits_rejected: u64,
+    close_calls: u64,
+    storage_freed_count: u64,
+    storage_live: bool,
+}
+
+impl ObsEventRing {
+    pub fn new(capacity: i64, policy: RingOverflowPolicy) -> ObsEventRing {
+        let cap = if capacity > 0 { capacity } else { 1 }
+        let mut slots = Vec[RingSlotEntry].with_capacity(cap)
+        let blank = empty_slot_entry()
+        let mut i: i64 = 0
+        while i < cap {
+            slots.push(blank)
+            i += 1
+        }
+        return ObsEventRing {
+            slots: move slots,
+            capacity: cap,
+            head: 0,
+            count: 0,
+            policy: policy,
+            state: RingLifecycleState.Open,
+            epoch: 1,
+            next_seq: 1,
+            next_lease_id: 1,
+            in_flight_writers: 0,
+            last_worker_id: 0,
+            has_last_worker: false,
+            produced: 0,
+            consumed: 0,
+            dropped_overflow: 0,
+            dropped_truncated: 0,
+            dropped_closed: 0,
+            wraps: 0,
+            worker_migrations: 0,
+            late_commits_rejected: 0,
+            close_calls: 0,
+            storage_freed_count: 0,
+            storage_live: true,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        return self.capacity
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn pending_len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn state(self) -> RingLifecycleState {
+        return self.state
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_closed(self) -> bool {
+        return match self.state {
+            RingLifecycleState.Closed => true,
+            _ => false,
+        }
+    }
+
+    fn record_migration(mut self, worker_id: u32) -> void {
+        if self.has_last_worker && self.last_worker_id != worker_id {
+            self.worker_migrations = self.worker_migrations.wrapping_add(1)
+        }
+        self.last_worker_id = worker_id
+        self.has_last_worker = true
+    }
+
+    fn commit_internal(
+        mut self,
+        worker_id: u32,
+        mut record: ObsEventRecord,
+        allow_draining: bool,
+    ) -> RingPublishReceipt {
+        self.produced = self.produced.wrapping_add(1)
+        let seq = self.next_seq
+        self.next_seq = self.next_seq.wrapping_add(1)
+
+        let writable = match self.state {
+            RingLifecycleState.Open => true,
+            RingLifecycleState.Draining => allow_draining,
+            RingLifecycleState.Closed => false,
+        }
+        if !writable || !self.storage_live {
+            self.dropped_closed = self.dropped_closed.wrapping_add(1)
+            self.late_commits_rejected = self.late_commits_rejected.wrapping_add(1)
+            return RingPublishReceipt {
+                status: RingPublishStatus.RejectedClosed,
+                seq: seq,
+                worker_id: worker_id,
+                evicted_seq: 0,
+            }
+        }
+
+        self.record_migration(worker_id)
+        record.seq = seq
+
+        if self.count >= self.capacity {
+            match self.policy {
+                RingOverflowPolicy.KeepOldest => {
+                    self.dropped_overflow = self.dropped_overflow.wrapping_add(1)
+                    return RingPublishReceipt {
+                        status: RingPublishStatus.DroppedRingFull,
+                        seq: seq,
+                        worker_id: worker_id,
+                        evicted_seq: 0,
+                    }
+                },
+                RingOverflowPolicy.KeepNewest => {
+                    let evicted = self.slots.index_get(self.head)
+                    let entry = RingSlotEntry {
+                        seq: seq,
+                        worker_id: worker_id,
+                        occupied: true,
+                        record: record,
+                    }
+                    let _ = self.slots.set(self.head, entry)
+                    let next_head = self.head + 1
+                    if next_head >= self.capacity {
+                        self.head = 0
+                        self.wraps = self.wraps.wrapping_add(1)
+                    } else {
+                        self.head = next_head
+                    }
+                    self.dropped_overflow = self.dropped_overflow.wrapping_add(1)
+                    return RingPublishReceipt {
+                        status: RingPublishStatus.AdmittedAfterEvictingOldest,
+                        seq: seq,
+                        worker_id: worker_id,
+                        evicted_seq: evicted.seq,
+                    }
+                },
+            }
+        }
+
+        let tail_raw = self.head + self.count
+        let tail = if tail_raw >= self.capacity {
+            self.wraps = self.wraps.wrapping_add(1)
+            tail_raw - self.capacity
+        } else {
+            tail_raw
+        }
+        let entry = RingSlotEntry {
+            seq: seq,
+            worker_id: worker_id,
+            occupied: true,
+            record: record,
+        }
+        let _ = self.slots.set(tail, entry)
+        self.count += 1
+        return RingPublishReceipt {
+            status: RingPublishStatus.Admitted,
+            seq: seq,
+            worker_id: worker_id,
+            evicted_seq: 0,
+        }
+    }
+
+    /// Publish a record directly on `worker_id`.
+    @no_alloc
+    @no_suspend
+    pub fn publish_on_worker(mut self, worker_id: u32, record: ObsEventRecord) -> RingPublishReceipt {
+        return self.commit_internal(worker_id, record, false)
+    }
+
+    /// Publish a record on default worker 0.
+    @no_alloc
+    @no_suspend
+    pub fn publish(mut self, record: ObsEventRecord) -> RingPublishReceipt {
+        return self.commit_internal(0, record, false)
+    }
+
+    /// Acquire a writer lease before committing (used to model concurrent in-flight writers & late commits).
+    @no_alloc
+    @no_suspend
+    pub fn begin_write(mut self, worker_id: u32) -> RingWriteReservation {
+        let open = match self.state {
+            RingLifecycleState.Open => true,
+            _ => false,
+        }
+        if !open || !self.storage_live {
+            return RingWriteReservation {
+                lease_id: 0,
+                epoch: self.epoch,
+                worker_id: worker_id,
+                active: false,
+            }
+        }
+        let id = self.next_lease_id
+        self.next_lease_id = self.next_lease_id.wrapping_add(1)
+        self.in_flight_writers = self.in_flight_writers.wrapping_add(1)
+        return RingWriteReservation {
+            lease_id: id,
+            epoch: self.epoch,
+            worker_id: worker_id,
+            active: true,
+        }
+    }
+
+    /// Commit a previously acquired writer lease.
+    /// If the ring closed before commit, the commit is cleanly rejected & accounted without corruption.
+    @no_alloc
+    @no_suspend
+    pub fn commit_write(
+        mut self,
+        res: RingWriteReservation,
+        record: ObsEventRecord,
+    ) -> RingPublishReceipt {
+        if !res.active || res.lease_id == 0 {
+            self.produced = self.produced.wrapping_add(1)
+            self.dropped_closed = self.dropped_closed.wrapping_add(1)
+            self.late_commits_rejected = self.late_commits_rejected.wrapping_add(1)
+            return RingPublishReceipt {
+                status: RingPublishStatus.RejectedClosed,
+                seq: 0,
+                worker_id: res.worker_id,
+                evicted_seq: 0,
+            }
+        }
+        if self.in_flight_writers > 0 {
+            self.in_flight_writers = self.in_flight_writers.wrapping_sub(1)
+        }
+        if res.epoch != self.epoch {
+            self.produced = self.produced.wrapping_add(1)
+            self.dropped_closed = self.dropped_closed.wrapping_add(1)
+            self.late_commits_rejected = self.late_commits_rejected.wrapping_add(1)
+            return RingPublishReceipt {
+                status: RingPublishStatus.RejectedClosed,
+                seq: 0,
+                worker_id: res.worker_id,
+                evicted_seq: 0,
+            }
+        }
+        let receipt = self.commit_internal(res.worker_id, record, true)
+        return receipt
+    }
+
+    /// Abort an in-flight writer reservation without producing a record.
+    @no_alloc
+    @no_suspend
+    pub fn abort_write(mut self, res: RingWriteReservation) -> void {
+        if res.active && res.lease_id != 0 && self.in_flight_writers > 0 {
+            self.in_flight_writers = self.in_flight_writers.wrapping_sub(1)
+        }
+    }
+
+    /// Pop the oldest retained record, advancing the consumer cursor and accounting.
+    @no_alloc
+    @no_suspend
+    pub fn pop_oldest(mut self) -> Option[ObsEventRecord] {
+        if self.count <= 0 || !self.storage_live {
+            return None
+        }
+        let entry = self.slots.index_get(self.head)
+        let _ = self.slots.set(self.head, empty_slot_entry())
+        let next_head = self.head + 1
+        if next_head >= self.capacity {
+            self.head = 0
+            self.wraps = self.wraps.wrapping_add(1)
+        } else {
+            self.head = next_head
+        }
+        self.count -= 1
+        self.consumed = self.consumed.wrapping_add(1)
+        return Some(entry.record)
+    }
+
+    /// Snapshot all currently retained records oldest-first without consuming them.
+    pub fn snapshot_retained(self) -> Vec[ObsEventRecord] {
+        let mut out = Vec[ObsEventRecord].new()
+        if !self.storage_live || self.count <= 0 {
+            return move out
+        }
+        let mut i: i64 = 0
+        while i < self.count {
+            let idx = (self.head + i) % self.capacity
+            out.push(self.slots.index_get(idx).record)
+            i += 1
+        }
+        return move out
+    }
+
+    /// Look up a record by sequence number.
+    /// Any sequence outside the active retention window explicitly reports `RingRecordLookup.Unknown`.
+    @no_alloc
+    @no_suspend
+    pub fn lookup_by_seq(self, seq: u64) -> RingRecordLookup {
+        if !self.storage_live || self.count <= 0 || seq == 0 {
+            return RingRecordLookup.Unknown(seq, 0, 0)
+        }
+        let oldest = self.slots.index_get(self.head).seq
+        let newest_idx = (self.head + self.count - 1) % self.capacity
+        let newest = self.slots.index_get(newest_idx).seq
+        if seq < oldest || seq > newest {
+            return RingRecordLookup.Unknown(seq, oldest, newest)
+        }
+        let mut i: i64 = 0
+        while i < self.count {
+            let idx = (self.head + i) % self.capacity
+            let entry = self.slots.index_get(idx)
+            if entry.occupied && entry.seq == seq {
+                return RingRecordLookup.Found(entry.record)
+            }
+            i += 1
+        }
+        return RingRecordLookup.Unknown(seq, oldest, newest)
+    }
+
+    /// Begin graceful drain: rejects new writers while allowing existing in-flight writers to commit.
+    @no_alloc
+    @no_suspend
+    pub fn begin_shutdown(mut self) -> void {
+        match self.state {
+            RingLifecycleState.Open => {
+                self.state = RingLifecycleState.Draining
+            },
+            _ => {},
+        }
+    }
+
+    /// Complete shutdown: bumps epoch, truncates any remaining unread records into `dropped_truncated`,
+    /// and releases slot storage AT MOST ONCE (idempotent; zero double-free on repeated calls or Drop).
+    pub fn shutdown(mut self) -> RingAccounting {
+        self.close_calls = self.close_calls.wrapping_add(1)
+        if self.storage_live {
+            if self.count > 0 {
+                self.dropped_truncated = self.dropped_truncated.wrapping_add(builtin.lossy_to[u64](self.count))
+                self.count = 0
+                self.head = 0
+            }
+            let next_epoch = self.epoch.wrapping_add(1)
+            self.epoch = if next_epoch == 0 { 1 } else { next_epoch }
+            self.state = RingLifecycleState.Closed
+            self.slots.clear()
+            self.storage_live = false
+            self.storage_freed_count = self.storage_freed_count.wrapping_add(1)
+        } else {
+            self.state = RingLifecycleState.Closed
+        }
+        return self.accounting()
+    }
+
+    /// Return the exact accounting snapshot with conservation verification.
+    @no_alloc
+    @no_suspend
+    pub fn accounting(self) -> RingAccounting {
+        let mut oldest: u64 = 0
+        let mut newest: u64 = 0
+        if self.storage_live && self.count > 0 {
+            oldest = self.slots.index_get(self.head).seq
+            let newest_idx = (self.head + self.count - 1) % self.capacity
+            newest = self.slots.index_get(newest_idx).seq
+        }
+        let dropped_total = self.dropped_overflow
+            .wrapping_add(self.dropped_truncated)
+            .wrapping_add(self.dropped_closed)
+        return RingAccounting {
+            produced: self.produced,
+            consumed: self.consumed,
+            pending: builtin.lossy_to[u64](self.count),
+            dropped_overflow: self.dropped_overflow,
+            dropped_truncated: self.dropped_truncated,
+            dropped_closed: self.dropped_closed,
+            dropped_total: dropped_total,
+            wraps: self.wraps,
+            worker_migrations: self.worker_migrations,
+            late_commits_rejected: self.late_commits_rejected,
+            in_flight_writers: self.in_flight_writers,
+            close_calls: self.close_calls,
+            storage_freed_count: self.storage_freed_count,
+            oldest_retained_seq: oldest,
+            newest_retained_seq: newest,
+            state: self.state,
+        }
+    }
+}
+
+impl Drop for ObsEventRing {
+    fn drop(move self) -> void {
+        let ObsEventRing { slots: move slots, .. } = move self
+        slots.drop()
+    }
+}

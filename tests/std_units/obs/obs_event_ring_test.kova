@@ -1,0 +1,208 @@
+//! KOV-1881: Tiny-capacity event ring shutdown, wraparound, concurrent R/W,
+//! migration, late commits, both KeepOldest & KeepNewest policies, accounting
+//! conservation (`produced == consumed + pending + dropped`), zero double-free
+//! on shutdown, and explicit `UNKNOWN` for records outside the retention window.
+
+package tests.std_units.obs.obs_event_ring_test
+
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{ObsEventKind, ObsEventRecord, TaskId}
+import std.obs.event_ring.{
+    ObsEventRing, RingLifecycleState, RingOverflowPolicy, RingPublishStatus,
+    RingRecordLookup, lookup_status_label, ring_state_name,
+}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+fn make_rec(id: u32, ts: u64) -> ObsEventRecord {
+    return ObsEventRecord.empty(ObsEventKind.Span, 1, id, TaskId.from_parts(id, 1), ts)
+}
+
+@test("KOV-1881: tiny-capacity KeepOldest and KeepNewest wrap, migration, conservation, and UNKNOWN retention window")
+fn test_tiny_ring_policies_wrap_migration_and_unknown_lookup() {
+    // 1. KeepOldest (drop-newest) with tiny capacity = 3
+    let mut oldest_ring = ObsEventRing.new(3, RingOverflowPolicy.KeepOldest)
+    let r1 = oldest_ring.publish_on_worker(0, make_rec(1, 100))
+    let r2 = oldest_ring.publish_on_worker(1, make_rec(2, 200))
+    let r3 = oldest_ring.publish_on_worker(2, make_rec(3, 300))
+    let r4 = oldest_ring.publish_on_worker(0, make_rec(4, 400))
+    let r5 = oldest_ring.publish_on_worker(1, make_rec(5, 500))
+    assert_eq(r1.seq, 1)
+    assert_eq(r3.seq, 3)
+    match r4.status {
+        RingPublishStatus.DroppedRingFull => {},
+        _ => { assert(false) },
+    }
+    match r5.status {
+        RingPublishStatus.DroppedRingFull => {},
+        _ => { assert(false) },
+    }
+
+    let acct_old = oldest_ring.accounting()
+    assert(acct_old.is_conserved())
+    assert_eq(acct_old.produced, 5)
+    assert_eq(acct_old.consumed, 0)
+    assert_eq(acct_old.pending, 3)
+    assert_eq(acct_old.dropped_overflow, 2)
+    assert_eq(acct_old.oldest_retained_seq, 1)
+    assert_eq(acct_old.newest_retained_seq, 3)
+    assert(acct_old.worker_migrations >= 2)
+
+    // Records 1..=3 are FOUND; dropped records 4, 5 report UNKNOWN!
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(1)) == "FOUND")
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(3)) == "FOUND")
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(4)) == "UNKNOWN")
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(5)) == "UNKNOWN")
+
+    // Pop 2, wrap around by publishing 2 more -> seq 6, 7 occupy wrapped slots!
+    let Some(p1) = oldest_ring.pop_oldest() else { assert(false); return }
+    assert_eq(p1.seq, 1)
+    let Some(p2) = oldest_ring.pop_oldest() else { assert(false); return }
+    assert_eq(p2.seq, 2)
+    // Consumed seq 1 & 2 are now outside retention window -> UNKNOWN!
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(1)) == "UNKNOWN")
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(2)) == "UNKNOWN")
+    assert(lookup_status_label(oldest_ring.lookup_by_seq(3)) == "FOUND")
+
+    let r6 = oldest_ring.publish_on_worker(2, make_rec(6, 600))
+    let r7 = oldest_ring.publish_on_worker(0, make_rec(7, 700))
+    assert_eq(r6.seq, 6)
+    assert_eq(r7.seq, 7)
+    let acct_old2 = oldest_ring.accounting()
+    assert(acct_old2.is_conserved())
+    assert(acct_old2.wraps >= 1)
+    assert_eq(acct_old2.produced, 7)
+    assert_eq(acct_old2.consumed, 2)
+    assert_eq(acct_old2.pending, 3)
+    assert_eq(acct_old2.dropped_total, 2)
+    drop(move oldest_ring)
+
+    // 2. KeepNewest (drop-oldest) with tiny capacity = 3
+    let mut newest_ring = ObsEventRing.new(3, RingOverflowPolicy.KeepNewest)
+    for i in 1..8 {
+        let _ = newest_ring.publish_on_worker(builtin.truncate[u32](i % 3), make_rec(builtin.truncate[u32](i), builtin.lossy_to[u64](i) * 100))
+    }
+    let acct_new = newest_ring.accounting()
+    assert(acct_new.is_conserved())
+    assert_eq(acct_new.produced, 7)
+    assert_eq(acct_new.consumed, 0)
+    assert_eq(acct_new.pending, 3)
+    assert_eq(acct_new.dropped_overflow, 4)
+    assert_eq(acct_new.oldest_retained_seq, 5)
+    assert_eq(acct_new.newest_retained_seq, 7)
+    assert(acct_new.wraps >= 1)
+
+    // Evicted seqs 1..=4 MUST report UNKNOWN; retained 5..=7 report FOUND!
+    assert(lookup_status_label(newest_ring.lookup_by_seq(1)) == "UNKNOWN")
+    assert(lookup_status_label(newest_ring.lookup_by_seq(4)) == "UNKNOWN")
+    assert(lookup_status_label(newest_ring.lookup_by_seq(5)) == "FOUND")
+    assert(lookup_status_label(newest_ring.lookup_by_seq(7)) == "FOUND")
+
+    drop(move newest_ring)
+}
+
+@test("KOV-1881: shutdown, in-flight drain, late commits, zero double-free, and concurrent R/W conservation")
+fn test_ring_shutdown_late_commits_and_concurrent_rw() {
+    // 1. In-flight writer lease + begin_shutdown + late commit after shutdown + repeated shutdown (zero double-free!)
+    let mut ring = ObsEventRing.new(4, RingOverflowPolicy.KeepNewest)
+    let _ = ring.publish_on_worker(0, make_rec(1, 10))
+    let _ = ring.publish_on_worker(1, make_rec(2, 20))
+
+    let inflight_ok = ring.begin_write(2)
+    let inflight_late = ring.begin_write(3)
+    assert(inflight_ok.active && inflight_late.active)
+
+    // Begin drain: new reservations are rejected while existing in-flight writer can still commit!
+    ring.begin_shutdown()
+    assert(ring_state_name(ring.state()) == "draining")
+    let rejected_new = ring.begin_write(0)
+    assert(!rejected_new.active)
+
+    let ok_receipt = ring.commit_write(inflight_ok, make_rec(3, 30))
+    match ok_receipt.status {
+        RingPublishStatus.Admitted => {},
+        _ => { assert(false) },
+    }
+
+    // Complete shutdown: unread 3 records truncated cleanly; storage released ONCE!
+    let acct1 = ring.shutdown()
+    assert(ring.is_closed())
+    assert(acct1.is_conserved())
+    assert_eq(acct1.dropped_truncated, 3)
+    assert_eq(acct1.pending, 0)
+    assert_eq(acct1.storage_freed_count, 1)
+    assert_eq(acct1.close_calls, 1)
+
+    // Late commit from inflight_late + direct publish after shutdown: cleanly rejected & accounted!
+    let late_res = ring.commit_write(inflight_late, make_rec(4, 40))
+    match late_res.status {
+        RingPublishStatus.RejectedClosed => {},
+        _ => { assert(false) },
+    }
+    let after_close = ring.publish_on_worker(0, make_rec(5, 50))
+    match after_close.status {
+        RingPublishStatus.RejectedClosed => {},
+        _ => { assert(false) },
+    }
+
+    // Repeated shutdown must be idempotent (zero double-free: storage_freed_count stays 1!)
+    let acct2 = ring.shutdown()
+    let acct3 = ring.shutdown()
+    assert(acct2.is_conserved())
+    assert(acct3.is_conserved())
+    assert_eq(acct3.storage_freed_count, 1)
+    assert_eq(acct3.close_calls, 3)
+    assert_eq(acct3.late_commits_rejected, 2)
+    assert(lookup_status_label(ring.lookup_by_seq(1)) == "UNKNOWN")
+    drop(move ring)
+
+    // 2. Concurrent multi-task R/W over tiny-capacity ring (cap=4) with TaskMgr.work_stealing
+    let shared = SharedHandle[ObsEventRing].new(ObsEventRing.new(4, RingOverflowPolicy.KeepNewest))
+    let p1 = shared.clone_handle()
+    let p2 = shared.clone_handle()
+    let c1 = shared.clone_handle()
+
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let deadline = monotonic_now_ns() + 10_000_000_000
+
+    assert(mgr.spawn(move || {
+        for i in 0..40 {
+            let _ = p1.with_lock(|mut r| -> void {
+                let _ = r.publish_on_worker(0, make_rec(builtin.truncate[u32](i + 1), builtin.lossy_to[u64](i) * 10))
+            })
+        }
+        p1.drop()
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        for i in 0..40 {
+            let _ = p2.with_lock(|mut r| -> void {
+                let _ = r.publish_on_worker(1, make_rec(builtin.truncate[u32](100 + i), builtin.lossy_to[u64](i) * 10 + 5))
+            })
+        }
+        p2.drop()
+    }).is_ok())
+
+    assert(mgr.spawn(move || {
+        for _ in 0..50 {
+            let _ = c1.with_lock(|mut r| -> void {
+                let _ = r.pop_oldest()
+            })
+        }
+        c1.drop()
+    }).is_ok())
+
+    assert(mgr.join(Deadline.at_ns(deadline)))
+
+    let conserved = shared.with_lock(|mut r| -> bool {
+        let a_open = r.accounting()
+        if !a_open.is_conserved() || a_open.produced != 80 {
+            return false
+        }
+        let a_closed = r.shutdown()
+        return a_closed.is_conserved() && a_closed.produced == 80 && a_closed.storage_freed_count == 1
+    }) catch { false }
+    assert(conserved)
+    shared.drop()
+}
