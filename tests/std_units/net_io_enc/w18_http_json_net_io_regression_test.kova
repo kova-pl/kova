@@ -192,6 +192,88 @@ fn test_json_format_arena_budget_and_ownership() {
     }
 }
 
+@test("json_minify and json_pretty handle 10000-element dense array and 2000-key object")
+fn test_json_format_dense_array_and_large_object() {
+    // 10000-element dense array ([0,0,...,0]): worst-case 2 bytes per element.
+    let mut arr_min_buf = Bytes.try_with_capacity(20004) catch { return }
+    defer arr_min_buf.drop()
+    let mut arr_pretty_buf = Bytes.try_with_capacity(50016) catch { return }
+    defer arr_pretty_buf.drop()
+    let _ = arr_min_buf.append_str("[")
+    let _ = arr_pretty_buf.append_str("[\n")
+    for i in 0..10000 {
+        if i > 0 {
+            let _ = arr_min_buf.append_str(",")
+            let _ = arr_pretty_buf.append_str(",\n")
+        }
+        let _ = arr_min_buf.append_str("0")
+        let _ = arr_pretty_buf.append_str("  0")
+    }
+    let _ = arr_min_buf.append_str("]")
+    let _ = arr_pretty_buf.append_str("\n]\n")
+    let dense_arr = arr_min_buf.to_str() catch { return }
+    let expected_arr_pretty = arr_pretty_buf.to_str() catch { return }
+
+    let got_arr_min = json_minify(dense_arr) catch {
+        assert_msg(false, "10000-element json_minify failed")
+        return
+    }
+    assert_eq(got_arr_min, dense_arr)
+    let got_arr_pretty = json_pretty(dense_arr, 2) catch {
+        assert_msg(false, "10000-element json_pretty failed")
+        return
+    }
+    assert_eq(got_arr_pretty, expected_arr_pretty)
+    let got_arr_roundtrip = json_minify(got_arr_pretty) catch {
+        assert_msg(false, "10000-element roundtrip json_minify failed")
+        return
+    }
+    assert_eq(got_arr_roundtrip, dense_arr)
+
+    // 2000-key dense object ({"k0":0,...,"k1999":1999}).
+    let mut obj_min_buf = Bytes.try_with_capacity(32768) catch { return }
+    defer obj_min_buf.drop()
+    let mut obj_pretty_buf = Bytes.try_with_capacity(49152) catch { return }
+    defer obj_pretty_buf.drop()
+    let _ = obj_min_buf.append_str("{")
+    let _ = obj_pretty_buf.append_str("{\n")
+    for i in 0..2000 {
+        if i > 0 {
+            let _ = obj_min_buf.append_str(",")
+            let _ = obj_pretty_buf.append_str(",\n")
+        }
+        let num = fmt_i64(i)
+        let _ = obj_min_buf.append_str("\"k")
+        let _ = obj_min_buf.append_str(num)
+        let _ = obj_min_buf.append_str("\":")
+        let _ = obj_min_buf.append_str(num)
+        let _ = obj_pretty_buf.append_str("  \"k")
+        let _ = obj_pretty_buf.append_str(num)
+        let _ = obj_pretty_buf.append_str("\": ")
+        let _ = obj_pretty_buf.append_str(num)
+    }
+    let _ = obj_min_buf.append_str("}")
+    let _ = obj_pretty_buf.append_str("\n}\n")
+    let large_obj = obj_min_buf.to_str() catch { return }
+    let expected_obj_pretty = obj_pretty_buf.to_str() catch { return }
+
+    let got_obj_min = json_minify(large_obj) catch {
+        assert_msg(false, "2000-key json_minify failed")
+        return
+    }
+    assert_eq(got_obj_min, large_obj)
+    let got_obj_pretty = json_pretty(large_obj, 2) catch {
+        assert_msg(false, "2000-key json_pretty failed")
+        return
+    }
+    assert_eq(got_obj_pretty, expected_obj_pretty)
+    let got_obj_roundtrip = json_minify(got_obj_pretty) catch {
+        assert_msg(false, "2000-key roundtrip json_minify failed")
+        return
+    }
+    assert_eq(got_obj_roundtrip, large_obj)
+}
+
 // ---------------------------------------------------------------------------
 // FINDING-3: classify_tcp_slowpath_evidence cross-platform errno constants
 // ---------------------------------------------------------------------------
@@ -351,6 +433,31 @@ fn verify_ws_roundtrip(size: i64, masked: bool, mask_key: u32) -> void {
         return
     }
     defer wire.drop()
+    // Independently verify encoded wire payload bytes against RFC 6455 scalar XOR so symmetric bugs cannot cancel.
+    let mut header_len: i64 = 2
+    if size > 125 {
+        header_len += if size <= 65535 { 2 } else { 8 }
+    }
+    if masked {
+        header_len += 4
+    }
+    assert_eq(wire.len(), header_len + size)
+    let wire_bytes = wire.as_slice()
+    let orig_bytes = orig.as_slice()
+    let m0 = builtin.truncate[u8]((mask_key >> 24) & 255)
+    let m1 = builtin.truncate[u8]((mask_key >> 16) & 255)
+    let m2 = builtin.truncate[u8]((mask_key >> 8) & 255)
+    let m3 = builtin.truncate[u8](mask_key & 255)
+    for i in 0..size {
+        let expected_wire = if masked {
+            let lane = i & 3
+            let mk = if lane == 0 { m0 } else if lane == 1 { m1 } else if lane == 2 { m2 } else { m3 }
+            orig_bytes[i] ^ mk
+        } else {
+            orig_bytes[i]
+        }
+        assert_eq(wire_bytes[header_len + i], expected_wire)
+    }
     let mut decoded = ws_decode_frame(mut wire, 0) catch {
         assert_msg(false, "ws_decode_frame failed")
         return
@@ -406,6 +513,158 @@ fn test_ws_bulk_codec_and_masking() {
     let _ = bad_utf8.push_byte(0xfe)
     assert(match ws_decode_frame(mut bad_utf8, 0) {
         Err(WsErr.InvalidUtf8) => true,
+        _ => false,
+    })
+}
+
+@test("ws_encode_frame and ws_decode_frame match RFC 6455 wire bytes, 19B multi-lane mask, and non-zero offset")
+fn test_ws_rfc6455_wire_bytes_multilane_and_nonzero_offset() {
+    // 1. RFC 6455 Section 5.7 unmasked text frame "Hello": 81 05 48 65 6c 6c 6f
+    let mut f_unmasked = WsFrame.text("Hello") catch {
+        assert_msg(false, "WsFrame.text failed")
+        return
+    }
+    let mut w_unmasked = ws_encode_frame(mut f_unmasked) catch {
+        assert_msg(false, "ws_encode_frame unmasked Hello failed")
+        return
+    }
+    defer w_unmasked.drop()
+    let exp_unmasked: [7]u8 = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    assert_eq(w_unmasked.len(), 7)
+    let got_unmasked = w_unmasked.as_slice()
+    for i in 0..7 {
+        assert_eq(got_unmasked[i], exp_unmasked[i])
+    }
+
+    let mut raw_unmasked = Bytes.try_with_capacity(7) catch { return }
+    defer raw_unmasked.drop()
+    for i in 0..7 {
+        let _ = raw_unmasked.push_byte(exp_unmasked[i])
+    }
+    let mut dec_unmasked = ws_decode_frame(mut raw_unmasked, 0) catch {
+        assert_msg(false, "ws_decode_frame unmasked Hello failed")
+        return
+    }
+    defer dec_unmasked.frame.payload.drop()
+    assert_eq(dec_unmasked.consumed, 7)
+    assert(dec_unmasked.frame.fin)
+    assert(dec_unmasked.frame.opcode == WsOpcode.Text)
+    assert(!dec_unmasked.frame.masked)
+    assert_eq(dec_unmasked.frame.payload_text() catch { "" }, "Hello")
+
+    // 2. RFC 6455 Section 5.7 masked text frame "Hello" (mask key 0x37fa213d):
+    //    81 85 37 fa 21 3d 7f 9f 4d 51 58
+    let hello_payload = Bytes.from_str("Hello") catch { return }
+    let mut f_masked = WsFrame {
+        fin: true,
+        opcode: WsOpcode.Text,
+        masked: true,
+        mask_key: 0x37fa213d,
+        payload: move hello_payload,
+    }
+    let mut w_masked = ws_encode_frame(mut f_masked) catch {
+        assert_msg(false, "ws_encode_frame masked Hello failed")
+        return
+    }
+    defer w_masked.drop()
+    let exp_masked: [11]u8 = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    assert_eq(w_masked.len(), 11)
+    let got_masked = w_masked.as_slice()
+    for i in 0..11 {
+        assert_eq(got_masked[i], exp_masked[i])
+    }
+
+    let mut raw_masked = Bytes.try_with_capacity(11) catch { return }
+    defer raw_masked.drop()
+    for i in 0..11 {
+        let _ = raw_masked.push_byte(exp_masked[i])
+    }
+    let mut dec_masked = ws_decode_frame(mut raw_masked, 0) catch {
+        assert_msg(false, "ws_decode_frame masked Hello failed")
+        return
+    }
+    defer dec_masked.frame.payload.drop()
+    assert_eq(dec_masked.consumed, 11)
+    assert(dec_masked.frame.fin)
+    assert(dec_masked.frame.opcode == WsOpcode.Text)
+    assert(dec_masked.frame.masked)
+    assert_eq(dec_masked.frame.mask_key, 0x37fa213d)
+    assert_eq(dec_masked.frame.payload_text() catch { "" }, "Hello")
+
+    // 3. 19-byte multi-lane byte-by-byte masking check (exercises 8B unrolled loops + 3B scalar tail).
+    let mask_lanes: [4]u8 = [0x37, 0xfa, 0x21, 0x3d]
+    let mut p19_orig: [19]u8 = [0; 19]
+    let mut p19_payload = Bytes.try_with_capacity(19) catch { return }
+    for i in 0..19 {
+        let b = builtin.truncate[u8]((i * 19 + 7) & 255)
+        p19_orig[i] = b
+        let _ = p19_payload.push_byte(b)
+    }
+    let mut f19 = WsFrame {
+        fin: true,
+        opcode: WsOpcode.Binary,
+        masked: true,
+        mask_key: 0x37fa213d,
+        payload: move p19_payload,
+    }
+    let mut w19 = ws_encode_frame(mut f19) catch {
+        assert_msg(false, "ws_encode_frame 19B failed")
+        return
+    }
+    defer w19.drop()
+    assert_eq(w19.len(), 25)
+    let w19_slice = w19.as_slice()
+    assert_eq(w19_slice[0], 0x82)
+    assert_eq(w19_slice[1], 0x93)
+    assert_eq(w19_slice[2], 0x37)
+    assert_eq(w19_slice[3], 0xfa)
+    assert_eq(w19_slice[4], 0x21)
+    assert_eq(w19_slice[5], 0x3d)
+    for i in 0..19 {
+        assert_eq(w19_slice[6 + i], p19_orig[i] ^ mask_lanes[i & 3])
+    }
+
+    // 4. Concatenated two-frame buffer: decode Frame 1 at offset=0 and Frame 2 at non-zero offset=11.
+    let mut combined = Bytes.try_with_capacity(36) catch { return }
+    defer combined.drop()
+    let _ = combined.append(w_masked.as_slice())
+    let _ = combined.append(w19.as_slice())
+    assert_eq(combined.len(), 36)
+
+    let mut d1 = ws_decode_frame(mut combined, 0) catch {
+        assert_msg(false, "decode combined frame 1 failed")
+        return
+    }
+    defer d1.frame.payload.drop()
+    assert_eq(d1.consumed, 11)
+    assert(d1.frame.opcode == WsOpcode.Text)
+    assert(d1.frame.masked)
+    assert_eq(d1.frame.mask_key, 0x37fa213d)
+    assert_eq(d1.frame.payload_text() catch { "" }, "Hello")
+
+    let mut d2 = ws_decode_frame(mut combined, d1.consumed) catch {
+        assert_msg(false, "decode combined frame 2 at non-zero offset failed")
+        return
+    }
+    defer d2.frame.payload.drop()
+    assert_eq(d2.consumed, 25)
+    assert_eq(d1.consumed + d2.consumed, combined.len())
+    assert(d2.frame.opcode == WsOpcode.Binary)
+    assert(d2.frame.masked)
+    assert_eq(d2.frame.mask_key, 0x37fa213d)
+    assert_eq(d2.frame.payload.len(), 19)
+    let d2_bytes = d2.frame.payload.as_slice()
+    for i in 0..19 {
+        assert_eq(d2_bytes[i], p19_orig[i])
+    }
+
+    // Boundary checks at exact end offset and negative offset.
+    assert(match ws_decode_frame(mut combined, 36) {
+        Err(WsErr.IncompleteFrame) => true,
+        _ => false,
+    })
+    assert(match ws_decode_frame(mut combined, -1) {
+        Err(WsErr.BufferError) => true,
         _ => false,
     })
 }
