@@ -505,9 +505,9 @@ impl[W: Writer] BufWriter[W] {
 
     pub fn write_byte(mut self, b: u8) -> Result[void, IoErr] {
         if self.buffer.len() >= self.capacity {
-            self.flush()?
+            io_buffered_drain(mut self.inner, mut self.buffer)?
         }
-        self.buffer.push_byte(b) catch { return Err(IoErr.Other) }
+        self.buffer.push_byte(b) catch { return Err(IoErr.OutOfMemory) }
         return Ok(void)
     }
 
@@ -581,7 +581,7 @@ pub fn read_append[R: Reader](mut reader: R, mut dst: Bytes, limit: i64) -> Resu
 /// Borrow the unique buffer for the duration of the write.
 pub fn write_buffer[W: Writer](mut writer: W, mut src: Bytes) -> Result[void, IoErr] {
     let length = src.len()
-    return write_scratch(mut writer, builtin.addr(src.as_mut_ptr()), length)
+    return write_scratch(mut writer, builtin.addr(src.__as_uninit_mut_ptr()), length)
 }
 
 // The caller holds exclusive access to stable storage. Reborrow for each suspending call.
@@ -615,21 +615,21 @@ pub fn io_buffered_write[W: Writer](mut writer: W, mut buffer: Bytes, capacity: 
     let count = src.len()
     if count == 0 { return Ok(0) }
     if count > capacity - buffer.len() && buffer.len() > 0 {
-        io_buffered_flush(mut writer, mut buffer)?
+        io_buffered_drain(mut writer, mut buffer)?
     }
     if count >= capacity {
         return writer.write(src)
     }
-    // A full buffer is flushed on the next request or explicit flush.
+    // A full buffer is drained on the next request or flushed on explicit flush.
     // Once appended, the caller must see the accepted count.
     io_append(mut buffer, src)?
     return Ok(builtin.lossy_to[usize](count))
 }
 
 @internal
-pub fn io_buffered_flush[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[void, IoErr] {
+pub fn io_buffered_drain[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[void, IoErr] {
     let total = buffer.len()
-    let base = builtin.addr(buffer.as_mut_ptr())
+    let base = builtin.addr(buffer.__as_uninit_mut_ptr())
     let mut offset = 0
     let mut failure: Option[IoErr] = None
     while offset < total {
@@ -644,7 +644,7 @@ pub fn io_buffered_flush[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[
             break
         }
     }
-    // Preserve just the unwritten suffix in place across a failed flush.
+    // Preserve just the unwritten suffix in place across a failed drain.
     if offset > 0 {
         if offset < total {
             // The destination precedes the source, so forward copying is safe
@@ -657,6 +657,12 @@ pub fn io_buffered_flush[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[
         buffer.set_len(total - offset)
     }
     if let Some(error) = failure { return Err(error) }
+    return Ok(void)
+}
+
+@internal
+pub fn io_buffered_flush[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[void, IoErr] {
+    io_buffered_drain(mut writer, mut buffer)?
     return writer.flush()
 }
 

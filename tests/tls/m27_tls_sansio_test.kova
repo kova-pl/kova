@@ -10,6 +10,7 @@ import std.bytes.{Bytes}
 import std.tls.sansio.{
     HandshakeStep,
     PlaintextRead,
+    PlaintextReadInto,
     PlaintextWrite,
     SansIoTlsClientConfig,
     SansIoTlsErr,
@@ -249,6 +250,129 @@ fn test_wrong_sni_rejected() -> i64 {
     return 0
 }
 
+fn pump_bytes_into(mut from: SansIoTlsSession, mut to: SansIoTlsSession) -> Result[i64, SansIoTlsErr] {
+    let mut total: i64 = 0
+    let mut chunk = Bytes.try_with_capacity(4096) catch { return Err(SansIoTlsErr.OutOfMemory) }
+    defer chunk.drop()
+    chunk.set_len(4096)
+    while true {
+        let n = from.drain_ciphertext_into(chunk.as_mut_slice())?
+        if n == 0 { break }
+        let s = chunk.as_slice()
+        let _ = to.feed_ciphertext(s[0..n])?
+        total += n
+    }
+    return Ok(total)
+}
+
+fn drive_handshake_into(mut client: SansIoTlsSession, mut server: SansIoTlsSession) -> Result[void, SansIoTlsErr] {
+    let mut rounds = 0
+    while rounds < 32 {
+        if !client.is_handshake_complete() {
+            let _ = client.step_handshake()?
+        }
+        let _ = pump_bytes_into(mut client, mut server)?
+        if !server.is_handshake_complete() {
+            let _ = server.step_handshake()?
+        }
+        let _ = pump_bytes_into(mut server, mut client)?
+        if client.is_handshake_complete() && server.is_handshake_complete() {
+            return Ok(void)
+        }
+        rounds += 1
+    }
+    return Err(SansIoTlsErr.HandshakeFailed)
+}
+
+fn test_tls13_caller_buffer_apis() -> i64 {
+    if !backend_available() { return 1 }
+    let ca_pem = test_ca_pem()
+    let srv_cert = test_server_cert_pem()
+    let srv_key = test_server_key_pem()
+    let empty_alpn = Bytes.new()
+    defer empty_alpn.drop()
+
+    let server_cfg = SansIoTlsServerConfig.from_pem(
+        srv_cert.as_bytes(), srv_key.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice()) catch { return 2 }
+    let client_cfg = SansIoTlsClientConfig.from_pem(
+        ca_pem.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice(), true) catch { return 3 }
+
+    let mut server = server_cfg.create_session() catch { return 4 }
+    let mut client = client_cfg.create_session("sansio.test") catch { return 5 }
+
+    // Trigger ClientHello so pending ciphertext > 0, then verify empty dst returns Ok(0) without draining.
+    let _ = client.step_handshake() catch { return 6 }
+    let pending_before = client.pending_ciphertext() catch { return 7 }
+    if pending_before <= 0 { return 8 }
+    let mut empty_dst = Bytes.new()
+    defer empty_dst.drop()
+    let drained_zero = client.drain_ciphertext_into(empty_dst.as_mut_slice()) catch { return 9 }
+    if drained_zero != 0 { return 10 }
+    let pending_after = client.pending_ciphertext() catch { return 11 }
+    if pending_after != pending_before { return 12 }
+
+    // Complete handshake using drain_ciphertext_into
+    drive_handshake_into(mut client, mut server) catch { return 13 }
+
+    // read_plaintext_into with no pending application data returns WantRead
+    let mut rx_buf = Bytes.try_with_capacity(256) catch { return 14 }
+    defer rx_buf.drop()
+    rx_buf.set_len(256)
+    match server.read_plaintext_into(rx_buf.as_mut_slice()) {
+        Ok(PlaintextReadInto.WantRead) => {},
+        _ => { return 15 },
+    }
+
+    // Send plaintext from client -> server and read via read_plaintext_into
+    let msg = "caller-buffer-sansio-tls13-payload"
+    match client.write_plaintext(msg.as_bytes()) {
+        Ok(PlaintextWrite.Written(n)) => {
+            if n != msg.len() { return 16 }
+        },
+        _ => { return 17 },
+    }
+    let _ = pump_bytes_into(mut client, mut server) catch { return 18 }
+
+    // Zero-length read_plaintext_into must return Read(0) and preserve unread plaintext
+    match server.read_plaintext_into(empty_dst.as_mut_slice()) {
+        Ok(PlaintextReadInto.Read(0)) => {},
+        _ => { return 19 },
+    }
+
+    let mut got = Bytes.try_with_capacity(msg.len()) catch { return 20 }
+    defer got.drop()
+    let mut iters = 0
+    while got.len() < msg.len() && iters < 32 {
+        let _ = pump_bytes_into(mut client, mut server) catch { return 21 }
+        match server.read_plaintext_into(rx_buf.as_mut_slice()) {
+            Ok(PlaintextReadInto.Read(n)) => {
+                if n > 0 {
+                    let rs = rx_buf.as_slice()
+                    got.append_bytes(rs[0..n]) catch { return 22 }
+                }
+            },
+            Ok(PlaintextReadInto.WantRead) => {},
+            Ok(PlaintextReadInto.WantWrite) => {
+                let _ = pump_bytes_into(mut server, mut client) catch { return 23 }
+            },
+            _ => { return 24 },
+        }
+        iters += 1
+    }
+    if !got.eq(msg.as_bytes()) { return 25 }
+
+    // Close-notify shutdown -> read_plaintext_into must report Eof
+    let _ = client.shutdown() catch { return 26 }
+    let _ = pump_bytes_into(mut client, mut server) catch { return 27 }
+    match server.read_plaintext_into(rx_buf.as_mut_slice()) {
+        Ok(PlaintextReadInto.Eof) => {},
+        _ => { return 28 },
+    }
+    return 0
+}
+
 fn main() -> i64 {
     let r1 = test_tls13_full_flow()
     if r1 != 0 {
@@ -259,6 +383,11 @@ fn main() -> i64 {
     if r2 != 0 {
         println("FAIL test_wrong_sni_rejected")
         return 100 + r2
+    }
+    let r3 = test_tls13_caller_buffer_apis()
+    if r3 != 0 {
+        println("FAIL test_tls13_caller_buffer_apis")
+        return 200 + r3
     }
     println("M27 Sans-IO TLS 1.3 tests PASSED (backend=" + backend_name() + ", ALPN=h2, 0 sockets)")
     return 0
