@@ -168,6 +168,10 @@ class Rfc22DocTagsTests(unittest.TestCase):
         # Verify objective compiler-derived provenance (never author-asserted):
         pop_inv = [t for t in dt["positive"] if t["symbol"] == "pop_slot"][0]
         self.assertEqual(pop_inv["provenance"], "verified_test")
+        # Explicit .unverified MUST remain provenance="unverified" even with sibling @verify!
+        pop_conc = [t for t in dt["negative"] if t["symbol"] == "pop_slot" and t.get("hazard_kind") == "concurrency"][0]
+        self.assertTrue(pop_conc["unverified"])
+        self.assertEqual(pop_conc["provenance"], "unverified")
         mod_inv = [t for t in dt["positive"] if t["symbol"] == "<module>"][0]
         self.assertEqual(mod_inv["provenance"], "unverified")
         self.assertTrue(mod_inv["unverified"])
@@ -435,6 +439,315 @@ fn main() {{
         self.assertEqual(bmeta1, bmeta2, ".bmeta must NOT change when editing /// @hazard/@invariant comments")
         self.assertEqual(obj_hash1, obj_hash2, "release .o must be byte-identical when editing /// @hazard/@invariant comments")
         self.assertEqual(bin_hash1, bin_hash2, "release binary must be byte-identical when editing /// @hazard/@invariant comments")
+
+    def test_lint_agent_experimental_doc_diag_and_relative_paths(self) -> None:
+        sentinel = "LINT_PAGE0_BODY_SENTINEL_NEVER_LEAK_7788"
+        rel_src = self.write(
+            "subdir/rel_lint_case.kova",
+            f"""\
+package rel_lint_case
+
+/// @hazard(.concurrency, .unverified): {sentinel}
+/// @invariant: missing verifiable anchor triggers W1402 lint warning.
+pub fn guarded_warn() -> i64 {{
+    return 1
+}}
+
+fn main() {{ let _ = guarded_warn() }}
+""",
+        )
+        # Reject --experimental-doc-diag without --format=agent on kova lint.
+        self.run_kova("lint", "--experimental-doc-diag", "--no-baseline", "subdir/rel_lint_case.kova", check_status=2)
+
+        # Run from parent directory using a relative path with --preset=agent so W1203 fires on guarded_warn!
+        res = self.run_kova(
+            "lint",
+            "--preset=agent",
+            "--format=agent",
+            "--experimental-doc-diag",
+            "--no-baseline",
+            "subdir/rel_lint_case.kova",
+            check_status=None,
+        )
+        self.assertIn(res.returncode, (0, 1), f"unexpected lint exit={res.returncode}\nstdout={res.stdout}\nstderr={res.stderr}")
+        self.assertLessEqual(len(res.stdout.encode("utf-8")), 1024)
+        self.assertNotIn(sentinel, res.stdout)
+        recs = [json.loads(line) for line in res.stdout.strip().splitlines()]
+        diag_recs = [r for r in recs if "code" in r]
+        self.assertTrue(diag_recs, f"expected lint agent diagnostics: {recs}")
+        self.assertTrue(
+            any("doc_ref" in r or "doc_guardrails" in r for r in diag_recs),
+            f"expected doc_ref/doc_guardrails on relative-path lint agent output: {diag_recs}",
+        )
+        _ = rel_src
+
+    def test_multipkg_resolution_and_path_invariant_digest(self) -> None:
+        a_src = """\
+package multi_demo
+
+/// @invariant(refs: [HelperB]): delegates state invariants to sibling file type.
+/// @verify([test_from_b])
+pub fn use_helper(h: HelperB) -> i64 {
+    return h.val
+}
+"""
+        b_src = """\
+package multi_demo
+
+pub struct HelperB {
+    pub val: i64,
+}
+
+@test
+fn test_from_b() {
+    let h = HelperB { val: 9 }
+    assert_eq(use_helper(h), 9)
+}
+
+fn main() {
+    let h = HelperB { val: 3 }
+    let _ = use_helper(h)
+}
+"""
+        a1 = self.write("pkg_one/a.kova", a_src)
+        b1 = self.write("pkg_one/b.kova", b_src)
+        a2 = self.write("pkg_two_renamed/a.kova", a_src)
+        b2 = self.write("pkg_two_renamed/b.kova", b_src)
+
+        # 1) kova lint --preset=agent resolves cross-file ref & @verify target cleanly.
+        lint_res = self.run_kova("lint", a1, "--preset=agent", "--format=json", "--no-baseline", check_status=0)
+        lint_data = json.loads(lint_res.stdout)
+        w14 = [w for w in lint_data["warnings"] if w["code"] in ("W1400", "W1401")]
+        self.assertEqual(w14, [], f"unexpected cross-file W1400/W1401 in lint: {w14}")
+
+        # 2) kova doc --json across package directory resolves cross-file ref & @verify cleanly.
+        doc_data = json.loads(self.run_kova("doc", a1.parent, "--json").stdout)
+        doc_mods = doc_data["payload"]["modules"]
+        self.assertTrue(doc_mods)
+        for m in doc_mods:
+            diags = m.get("doc_tags", {}).get("diagnostics", [])
+            bad = [d for d in diags if d["code"] in ("W1400", "W1401")]
+            self.assertEqual(bad, [], f"unexpected cross-file W1400/W1401 in kova doc: {bad}")
+
+        # 3) sema_json contract_digest MUST be identical across distinct directory paths!
+        # Pass the package entry file (b.kova has fn main()) so QueryDb loads both a.kova and b.kova.
+        sema1 = json.loads(self.run_kova("check", b1, "--emit-sema-json").stdout)
+        sema2 = json.loads(self.run_kova("check", b2, "--emit-sema-json").stdout)
+        self.assertEqual(len(sema1["files"]), 2, sema1["files"])
+        w14_sema = [d for d in sema1["diagnostics"] if d["code"] in ("W1400", "W1401")]
+        self.assertEqual(w14_sema, [], f"unexpected cross-file W1400/W1401 in sema_json: {w14_sema}")
+        self.assertEqual(
+            sema1["doc_tags"]["contract_digest"],
+            sema2["doc_tags"]["contract_digest"],
+            "multi-file doc_tags.contract_digest must be independent of absolute directory paths",
+        )
+        _ = a2
+
+    def test_parser_edge_cases_impl_owners_and_verify_names(self) -> None:
+        src_text = r'''package edge_demo
+
+pub trait Codec {
+    fn encode(self) -> i64
+}
+
+pub struct Msg {
+    pub id: i64,
+}
+
+impl Codec for Msg {
+    /// @invariant(.unverified): returns non-negative wire id.
+    pub fn encode(self) -> i64 {
+        return self.id
+    }
+}
+
+pub struct Box[T] {
+    pub item: T,
+}
+
+impl[T] Box[T] {
+    /// @hazard(.bounds, .unverified): caller ensures box is initialized.
+    pub fn get(self) -> T {
+        return self.item
+    }
+}
+
+/// @rejected(reason: "cannot use \"foo)\", see \\bar", .unverified)
+/// @invariant(refs: [Msg.encode, Box.get]): resolves trait impl and generic impl methods.
+/// @verify([edge_demo.verified_case])
+/// @hazard(kind: .bounds, kind: .perf, .unverified): duplicate kind attribute must emit W1404.
+/// @hazard(.bounds, kind: .perf, .unverified): positional + named duplicate kind must emit W1404.
+pub fn driver_fn(m: Msg) -> i64 {
+    let b = Box[i64] { item: m.encode() }
+    return b.get()
+}
+
+@test
+fn verified_case() {
+    let m = Msg { id: 4 }
+    assert_eq(driver_fn(m), 4)
+}
+
+fn main() {
+    let m = Msg { id: 1 }
+    let _ = driver_fn(m)
+}
+'''
+        src = self.write("edge_cases.kova", src_text)
+        sema = json.loads(self.run_kova("check", src, "--emit-sema-json").stdout)
+        diags = sema["diagnostics"]
+        w1400 = [d for d in diags if d["code"] == "W1400"]
+        w1401 = [d for d in diags if d["code"] == "W1401"]
+        w1404 = [d for d in diags if d["code"] == "W1404"]
+        self.assertEqual(w1400, [], f"trait/generic impl refs must resolve: {w1400}")
+        self.assertEqual(w1401, [], f"qualified .verified_case test target must resolve: {w1401}")
+        # Exactly the 2 duplicate-kind hazards should trigger W1404 (NOT @verify([edge_demo.verified_case]) and NOT escaped quote!).
+        self.assertEqual(len(w1404), 2, f"expected exactly 2 duplicate-kind W1404 diagnostics, got: {w1404}")
+        self.assertTrue(all("duplicate" in d["message"] for d in w1404), w1404)
+
+        # Escaped-quote @rejected parsed cleanly with unescaped reason as body!
+        rej = [t for t in sema["doc_tags"]["negative"] if t["tag"] == "rejected"]
+        self.assertEqual(len(rej), 1, rej)
+        self.assertEqual(rej[0]["body"], 'cannot use "foo)", see \\bar')
+        # Explicit .unverified on @rejected MUST stay provenance="unverified" even with sibling @verify!
+        self.assertTrue(rej[0]["unverified"])
+        self.assertEqual(rej[0]["provenance"], "unverified")
+
+        # kova doc --json retains method doc_tags inside struct members for `impl Codec for Msg` and `impl[T] Box[T]`.
+        doc = json.loads(self.run_kova("doc", src, "--json").stdout)
+        top_by_name = {s["name"]: s for s in doc["payload"]["symbols"]}
+        msg_encode = [m for m in top_by_name["Msg"]["members"] if m["name"] == "encode"][0]
+        box_get = [m for m in top_by_name["Box"]["members"] if m["name"] == "get"][0]
+        self.assertIn("doc_tags", msg_encode, f"missing doc_tags on Msg.encode: {msg_encode}")
+        self.assertIn("doc_tags", box_get, f"missing doc_tags on Box.get: {box_get}")
+
+    def test_symbol_collision_isolation_and_inspect_notes(self) -> None:
+        # 1) Same method name on two structs: error in PlainBox.run MUST NOT inherit SafeBox.run hazard.
+        coll_err_src = self.write(
+            "method_collision.kova",
+            """\
+package coll_err
+
+pub struct SafeBox { pub x: i64 }
+pub struct PlainBox { pub x: i64 }
+
+impl SafeBox {
+    /// @hazard(.security, .unverified): SAFE_BOX_ONLY_HAZARD
+    pub fn run(self) -> i64 {
+        return self.x
+    }
+}
+
+impl PlainBox {
+    pub fn run(self) -> i64 {
+        return missing_plain_var_999
+    }
+}
+
+fn main() {}
+""",
+        )
+        diag_res = self.run_kova("check", "--format=agent", "--experimental-doc-diag", coll_err_src, check_status=1)
+        self.assertNotIn("hazard.security", diag_res.stdout)
+        self.assertNotIn("SafeBox", diag_res.stdout)
+
+        # 2) Free function `clash` vs `Holder.clash` in sema_json and kova doc --json.
+        clash_src = self.write(
+            "free_vs_method.kova",
+            """\
+package clash_pkg
+
+pub struct Holder { pub v: i64 }
+
+impl Holder {
+    /// Method doc.
+    /// @hazard(.perf, .unverified): method only perf hazard.
+    pub fn clash(self) -> i64 {
+        return self.v
+    }
+}
+
+/// Free function doc.
+/// @invariant(.unverified): free function only invariant.
+pub fn clash() -> i64 {
+    return 1
+}
+
+fn main() {
+    let h = Holder { v: clash() }
+    let _ = h.clash()
+}
+""",
+        )
+        sema = json.loads(self.run_kova("check", clash_src, "--emit-sema-json").stdout)
+        free_syms = [s for s in sema["symbols"] if s["name"] == "clash" and not s.get("owner")]
+        meth_syms = [s for s in sema["symbols"] if s["name"] == "clash" and s.get("owner") == "Holder"]
+        self.assertEqual(len(free_syms), 1, free_syms)
+        self.assertEqual(len(meth_syms), 1, meth_syms)
+        self.assertIn("Free function doc.", free_syms[0]["doc"])
+        self.assertEqual(free_syms[0]["doc_tags"]["negative"], [], f"method hazard leaked onto free fn: {free_syms[0]}")
+        self.assertEqual(len(free_syms[0]["doc_tags"]["positive"]), 1)
+        self.assertIn("Method doc.", meth_syms[0]["doc"])
+        self.assertEqual(meth_syms[0]["doc_tags"]["positive"], [])
+        self.assertEqual(len(meth_syms[0]["doc_tags"]["negative"]), 1)
+
+        doc = json.loads(self.run_kova("doc", clash_src, "--json").stdout)
+        doc_top = {s["name"]: s for s in doc["payload"]["symbols"]}
+        doc_free = doc_top["clash"]
+        doc_meth = [m for m in doc_top["Holder"]["members"] if m["name"] == "clash"][0]
+        self.assertEqual(doc_free["doc_tags"]["negative"], [])
+        self.assertEqual(len(doc_free["doc_tags"]["positive"]), 1)
+        self.assertEqual(doc_meth["doc_tags"]["positive"], [])
+        self.assertEqual(len(doc_meth["doc_tags"]["negative"]), 1)
+
+        # 3) Note 1: inspect --slim --doc-tags returns explicit usage error (exit 2).
+        slim_res = self.run_kova("inspect", "ai-context", clash_src, "--slim", "--doc-tags", check_status=2)
+        self.assertIn("--slim", slim_res.stderr + slim_res.stdout)
+
+        # 4) Note 2: inspect --symbol filters diagnostics to the requested symbol only.
+        diag_filter_src = self.write(
+            "filter_diags.kova",
+            """\
+package filter_diags
+
+/// @invariant(.unverified): clean symbol.
+pub fn good_sym() -> i64 { return 1 }
+
+/// @invariant(refs: [MissingOtherSym]): broken symbol.
+pub fn bad_sym() -> i64 { return 2 }
+
+fn main() { let _ = good_sym() + bad_sym() }
+""",
+        )
+        insp_good = json.loads(
+            self.run_kova("inspect", "ai-context", diag_filter_src, "--symbol", "good_sym", "--doc-tags", "--format=json").stdout
+        )
+        self.assertEqual(insp_good["doc_tags"]["diagnostics"], [], f"other symbol's diagnostics leaked: {insp_good['doc_tags']}")
+        insp_bad = json.loads(
+            self.run_kova("inspect", "ai-context", diag_filter_src, "--symbol", "bad_sym", "--doc-tags", "--format=json").stdout
+        )
+        self.assertTrue(insp_bad["doc_tags"]["diagnostics"])
+
+        # 5) Note 3 & Note 4: no-package file emits exported fn once AND non-contiguous //! lines keep exact line numbers.
+        nopkg_src = self.write(
+            "nopkg_noncontig.kova",
+            """\
+//! @invariant(.unverified): first module invariant on line 1.
+
+//! @hazard(.perf, .unverified): second module hazard on line 3.
+
+pub fn standalone_fn() -> i64 { return 42 }
+
+fn main() { let _ = standalone_fn() }
+""",
+        )
+        nopkg_sema = json.loads(self.run_kova("check", nopkg_src, "--emit-sema-json").stdout)
+        standalone_syms = [s for s in nopkg_sema["symbols"] if s["name"] == "standalone_fn"]
+        self.assertEqual(len(standalone_syms), 1, f"duplicate no-package symbol in sema_json: {standalone_syms}")
+        mod_pos = [t for t in nopkg_sema["doc_tags"]["positive"] if t["symbol"] == "<module>"][0]
+        mod_neg = [t for t in nopkg_sema["doc_tags"]["negative"] if t["symbol"] == "<module>"][0]
+        self.assertEqual(mod_pos["line"], 1)
+        self.assertEqual(mod_neg["line"], 3)
 
 
 if __name__ == "__main__":

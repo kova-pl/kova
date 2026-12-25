@@ -1,21 +1,22 @@
 //! RFC-0022: Semantic JSON (`--emit-sema-json`) emission with unified `doc_tags/1`.
 //!
 //! Emits `schema_version: 1`, `files`, `symbols`, polarity-separated `doc_tags`
-//! (`positive` / `negative` / `verify`) with pure `doc_tags_contract_digest()`,
-//! and anti-rot diagnostics `W1400`–`W1404` alongside HIR diagnostics.
+//! (`positive` / `negative` / `verify`) with pure path-independent
+//! `doc_tags_contract_digest()`, and anti-rot diagnostics `W1400`–`W1404`
+//! alongside HIR diagnostics.
 package kova_stage1
 
 import doc_tags.{
     DOC_TAGS_SCHEMA, DocTagDecl, DocTagEntry, DocTagReport,
-    doc_tags_analyze_file, doc_tags_contract_digest, doc_tags_has_for_symbol,
-    doc_tags_render_json,
+    doc_tags_analyze_file, doc_tags_append_canonical_records, doc_tags_decl_qualified,
+    doc_tags_has_exact, doc_tags_hash_canonical_records, doc_tags_owner_short,
+    doc_tags_render_json, doc_tags_render_json_exact,
 }
 import kova_query_graph.{QueryDb}
 import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
 import std.collections.{Vec}
-import std.crypto.{blake3_hex}
 import std.json.{JsonBuilder}
-import std.text.{contains, ends_with, replace_all}
+import std.text.{contains}
 
 fn sema_nl_add_unique(list: String, item: String) -> String {
     if item == "" { return list }
@@ -64,49 +65,23 @@ fn sema_json_tag_object(mut json: JsonBuilder, t: DocTagEntry) {
     json.end_object()
 }
 
-fn sema_find_decl(decls: []DocTagDecl, name: String, qualified: String) -> Option[DocTagDecl] {
+// Match exported function/method strictly against declarations with matching owner.
+fn sema_find_exported_fn_decl(decls: []DocTagDecl, name: String, owner_short: String, qualified: String) -> Option[DocTagDecl] {
     for d in decls {
-        if d.qualified_name == qualified || d.name == name { return Some(d) }
+        if d.kind == "fn" && doc_tags_owner_short(d.owner) == owner_short && d.qualified_name == qualified { return Some(d) }
+    }
+    for d in decls {
+        if d.kind == "fn" && doc_tags_owner_short(d.owner) == owner_short && d.name == name { return Some(d) }
     }
     return None
 }
 
-fn sema_str_less(a: String, b: String) -> bool {
-    let la = str_len(a)
-    let lb = str_len(b)
-    let mut i: i64 = 0
-    while i < la && i < lb {
-        let ca = str_at(a, i)
-        let cb = str_at(b, i)
-        if ca != cb { return ca < cb }
-        i += 1
-    }
-    return la < lb
-}
-
 fn sema_digest_records(reports: []DocTagReport) -> String {
-    let mut combined = "kova.doc_tags.pkg.v1\n"
-    if reports.len() == 1 {
-        return doc_tags_contract_digest(reports[0])
-    }
-    let mut keys = Vec[String].new()
+    let mut records = Vec[String].new()
     for r in reports {
-        keys.push(r.file + "|" + doc_tags_contract_digest(r))
+        doc_tags_append_canonical_records(r, "", false, mut records)
     }
-    let n = keys.len()
-    let mut i: i64 = 1
-    while i < n {
-        let mut j = i
-        while j > 0 {
-            let s = keys.as_slice()
-            if !sema_str_less(s[j], s[j - 1]) { break }
-            let _ = keys.swap(j - 1, j)
-            j -= 1
-        }
-        i += 1
-    }
-    for k in keys.as_slice() { combined = combined + k + "\n" }
-    return blake3_hex(combined)
+    return doc_tags_hash_canonical_records(mut records)
 }
 
 pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) -> String {
@@ -120,19 +95,19 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     let mut pkg_tests_nl = ""
     for f in exports.exports.funcs {
         pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, f.name)
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, f.pkg_name + "." + f.name)
+        if f.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, f.pkg_name + "." + f.name) }
     }
     for ty in exports.exports.types {
         pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, ty.name)
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, ty.pkg_name + "." + ty.name)
+        if ty.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, ty.pkg_name + "." + ty.name) }
     }
     for tr in exports.exports.traits {
         pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, tr.name)
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, tr.pkg_name + "." + tr.name)
+        if tr.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, tr.pkg_name + "." + tr.name) }
     }
     for c in exports.exports.consts {
         pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, c.name)
-        pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, c.pkg_name + "." + c.name)
+        if c.pkg_name != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, c.pkg_name + "." + c.name) }
     }
 
     let mut fi: i64 = 0
@@ -143,10 +118,12 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
         for d in pre.decls.as_slice() {
             pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, d.name)
             pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, d.qualified_name)
-            if d.owner != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, d.owner + "." + d.name) }
+            let short_owner = doc_tags_owner_short(d.owner)
+            if short_owner != "" { pkg_syms_nl = sema_nl_add_unique(pkg_syms_nl, short_owner + "." + d.name) }
             if d.is_test {
                 pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, d.name)
                 pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, d.qualified_name)
+                if short_owner != "" { pkg_tests_nl = sema_nl_add_unique(pkg_tests_nl, short_owner + "." + d.name) }
             }
         }
         fi += 1
@@ -179,17 +156,20 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     }
     json.end_array()
 
-    // Symbols array: preserve all exported funcs, attach unified doc_tags, and append
-    // scanned declarations (structs/enums/traits/private/test fns) not yet emitted.
+    // Symbols array: preserve all exported funcs, attach unified doc_tags via exact
+    // qualified match, and append remaining scanned declarations without duplicates.
     let mut emitted_nl = ""
     json.begin_field_array("symbols")
     for f in exports.exports.funcs {
         let name = f.name
-        let qualified = f.pkg_name + "." + name
+        let owner_short = doc_tags_owner_short(f.owner_type)
+        let qualified = doc_tags_decl_qualified(f.pkg_name, owner_short, name)
+        if contains("\n" + emitted_nl + "\n", "\n" + qualified + "\n") { continue }
         emitted_nl = sema_nl_add_unique(emitted_nl, qualified)
         json.begin_object()
         json.field_str("kind", "fn")
         json.field_str("name", name)
+        if owner_short != "" { json.field_str("owner", owner_short) }
         json.field_str("qualified_name", qualified)
         json.field_str("link_name", name)
         json.field_str("type", f.ret_key)
@@ -199,12 +179,13 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
         let mut matched_file = ""
         let mut matched_line: i64 = 0
         for r in reports.as_slice() {
-            if let Some(d) = sema_find_decl(r.decls.as_slice(), name, qualified) {
+            if let Some(d) = sema_find_exported_fn_decl(r.decls.as_slice(), name, owner_short, qualified) {
+                emitted_nl = sema_nl_add_unique(emitted_nl, d.qualified_name)
                 matched_doc = d.raw_doc
                 matched_file = r.file
                 matched_line = d.line
-                if doc_tags_has_for_symbol(r, qualified) {
-                    matched_tags = doc_tags_render_json(r, qualified, false)
+                if doc_tags_has_exact(r, d.qualified_name) {
+                    matched_tags = doc_tags_render_json_exact(r, d.qualified_name, false)
                 }
                 break
             }
@@ -231,15 +212,15 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
             json.field_bool("is_pub", d.is_pub)
             if d.is_test { json.field_bool("is_test", true) }
             if d.raw_doc != "" { json.field_str("doc", d.raw_doc) }
-            if doc_tags_has_for_symbol(r, d.qualified_name) {
-                json.field_raw("doc_tags", doc_tags_render_json(r, d.qualified_name, false))
+            if doc_tags_has_exact(r, d.qualified_name) {
+                json.field_raw("doc_tags", doc_tags_render_json_exact(r, d.qualified_name, false))
             }
             json.end_object()
         }
     }
     json.end_array()
 
-    // Top-level polarity-separated `doc_tags/1` object with deterministic `contract_digest`.
+    // Top-level polarity-separated `doc_tags/1` object with deterministic, path-independent `contract_digest`.
     let pkg_digest = sema_digest_records(reports.as_slice())
     json.begin_field_object("doc_tags")
     json.field_str("schema", DOC_TAGS_SCHEMA)
