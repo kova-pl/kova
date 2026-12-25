@@ -214,11 +214,10 @@ int32_t kova_deflate_codec_decompress_alloc(void* handle, int32_t format, const 
 #include <lz4hc.h>
 #define LZ4F_STATIC_LINKING_ONLY
 #include <lz4frame.h>
-#ifdef LZ4HC_CLEVEL_MIN
-#define KOVA_LZ4_HC_MIN_LEVEL LZ4HC_CLEVEL_MIN
-#else
+/* Align LZ4 block fast vs HC threshold with LZ4F_compressFrame: levels 0..2
+ * use fast LZ4_compress_default and levels 3..12 use LZ4_compress_HC (vendored
+ * lz4 1.10.0 sets LZ4HC_CLEVEL_MIN=2, which would otherwise route level 2 to HC). */
 #define KOVA_LZ4_HC_MIN_LEVEL 3
-#endif
 #endif
 
 #if defined(KOVA_HAS_NATIVE_LIBDEFLATE) && KOVA_HAS_NATIVE_LIBDEFLATE
