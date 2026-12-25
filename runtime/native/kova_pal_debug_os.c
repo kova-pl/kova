@@ -12,6 +12,7 @@
 #include "kova/runtime/rt_debug.h"
 #include "kova/runtime/rt_collections.h"
 #include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_conc.h"
 #include "rt_atomic.h"
 #include "kova_pal_debug_os.h"
 
@@ -620,10 +621,20 @@ static bool kova_rt_proc_append(kova_rt_proc_result_t* res, int stream,
                                 size_t* remaining) {
     if (count == 0 || *remaining == 0) return true;
     size_t kept = count < *remaining ? count : *remaining;
+    if (kept > SIZE_MAX - res->lens[stream]) return false;
     size_t needed = res->lens[stream] + kept;
     if (needed > res->caps[stream]) {
-        size_t cap = res->caps[stream] ? res->caps[stream] * 2 : 1024;
-        while (cap < needed) cap *= 2;
+        size_t cap = res->caps[stream];
+        if (cap == 0) {
+            cap = 1024;
+        } else {
+            if (cap > SIZE_MAX / 2) return false;
+            cap *= 2;
+        }
+        while (cap < needed) {
+            if (cap > SIZE_MAX / 2) return false;
+            cap *= 2;
+        }
         uint8_t* grown = realloc(res->streams[stream], cap);
         if (!grown) return false;
         res->streams[stream] = grown;
@@ -633,6 +644,30 @@ static bool kova_rt_proc_append(kova_rt_proc_result_t* res, int stream,
     res->lens[stream] = needed;
     *remaining -= kept;
     return true;
+}
+
+static bool kova_rt_proc_is_canceled(uintptr_t cancel_handle, _Atomic int* cancel_flag,
+                                     uint64_t cancel_deadline_ns, uint64_t now_ns,
+                                     uint64_t cmd_deadline_ns) {
+    if (cancel_flag != NULL &&
+        atomic_load_explicit(cancel_flag, memory_order_acquire) != 0) {
+        return true;
+    }
+    if (cancel_handle != 0 &&
+        keel_cancel_is_canceled((const keel_cancel_state_t*)cancel_handle)) {
+        return true;
+    }
+    if (cancel_deadline_ns != 0 && now_ns >= cancel_deadline_ns &&
+        (cmd_deadline_ns == 0 || cancel_deadline_ns <= cmd_deadline_ns)) {
+        return true;
+    }
+    return false;
+}
+
+static uint64_t kova_rt_proc_next_deadline(uint64_t a, uint64_t b) {
+    if (a == 0) return b;
+    if (b == 0) return a;
+    return a < b ? a : b;
 }
 
 static bool kova_rt_unpack_strings(const uint8_t* packed, size_t packed_len,
@@ -793,6 +828,27 @@ static void kova_rt_posix_child_kill_if_owned(kova_rt_posix_child_t* child) {
     child->group_killed = true;
     kova_posix_kill_process_tree(child->pid, SIGKILL);
 }
+
+static bool kova_rt_posix_check_limits(
+    kova_rt_proc_result_t* res,
+    kova_rt_posix_child_t* child_state,
+    uintptr_t cancel_handle,
+    _Atomic int* cancel_flag,
+    uint64_t cancel_deadline_ns,
+    uint64_t deadline,
+    int32_t* status_code) {
+    uint64_t now = (deadline || cancel_deadline_ns) ? kova_rt_proc_now_ns() : 0;
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_flag, cancel_deadline_ns, now,
+                                 res->timed_out ? 0 : deadline)) {
+        *status_code = -4;
+        return false;
+    }
+    if (deadline && now >= deadline && !res->timed_out) {
+        res->timed_out = 1;
+        kova_rt_posix_child_kill_if_owned(child_state);
+    }
+    return true;
+}
 #else
 typedef struct {
     HANDLE pipe;
@@ -834,13 +890,14 @@ static void kova_rt_win_stdin_stop_and_join(HANDLE* writer_thread, kova_rt_win_s
 }
 #endif
 
-int32_t kova_rt_process_run_ext(
+static int32_t kova_rt_process_run_ext_impl(
     const uint8_t* argv_packed, size_t argv_bytes, size_t argc,
     const char* directory,
     const uint8_t* env_packed, size_t env_bytes, size_t envc,
     uint32_t stdio_flags,
     const uint8_t* stdin_data, size_t stdin_len,
     int64_t max_bytes, int64_t timeout_ns,
+    uintptr_t cancel_handle, _Atomic int* cancel_flag, uint64_t cancel_deadline_ns,
     int64_t* out_handle) {
     if (!out_handle) return -2;
     *out_handle = 0;
@@ -904,6 +961,11 @@ int32_t kova_rt_process_run_ext(
     wchar_t* environment = env_ops ? child_environment(env_ops) : NULL;
     wchar_t* cwd = (directory && directory[0]) ? process_widen(directory) : NULL;
     wchar_t* executable = malloc(32768 * sizeof(*executable));
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_flag, cancel_deadline_ns,
+                                 cancel_deadline_ns ? keel_monotonic_now_ns() : 0, 0)) {
+        status_code = -4;
+        goto win_done;
+    }
     if (env_ops && !environment) goto win_done;
     if (!line || !program || !executable || ((directory && directory[0]) && !cwd) || wcschr(program, L'"')) goto win_done;
     wchar_t* filename = NULL;
@@ -987,10 +1049,12 @@ int32_t kova_rt_process_run_ext(
             goto win_done;
         }
     }
-    uint64_t start_ms = GetTickCount64();
-    uint64_t timeout_ms = timeout_ns > 0
-        ? (((uint64_t)timeout_ns + UINT64_C(999999)) / UINT64_C(1000000))
-        : 0;
+    uint64_t win_cmd_deadline_ns = 0;
+    if (timeout_ns > 0) {
+        uint64_t mono_start = keel_monotonic_now_ns();
+        win_cmd_deadline_ns = mono_start + (uint64_t)timeout_ns;
+        if (win_cmd_deadline_ns < mono_start) win_cmd_deadline_ns = UINT64_MAX;
+    }
     CloseHandle(info.hThread);
     for (int i = 0; i < 3; ++i) {
         if (own_child_io[i] && child_io[i] != INVALID_HANDLE_VALUE) {
@@ -1014,7 +1078,13 @@ int32_t kova_rt_process_run_ext(
     }
     uint8_t buf[8192];
     for (;;) {
-        if (timeout_ms > 0 && !res->timed_out && (GetTickCount64() - start_ms) >= timeout_ms) {
+        uint64_t win_now = (win_cmd_deadline_ns || cancel_deadline_ns) ? keel_monotonic_now_ns() : 0;
+        if (kova_rt_proc_is_canceled(cancel_handle, cancel_flag, cancel_deadline_ns, win_now,
+                                     res->timed_out ? 0 : win_cmd_deadline_ns)) {
+            status_code = -4;
+            goto win_abort;
+        }
+        if (win_cmd_deadline_ns && !res->timed_out && win_now >= win_cmd_deadline_ns) {
             res->timed_out = 1;
             if (writer_thread) {
                 InterlockedExchange(&stdin_ctx.stop, 1);
@@ -1101,6 +1171,11 @@ win_done:
     bool env_ok = true;
     kova_rt_posix_child_t child_state = { -1, false, false, false, false };
 
+    if (kova_rt_proc_is_canceled(cancel_handle, cancel_flag, cancel_deadline_ns,
+                                 cancel_deadline_ns ? kova_rt_proc_now_ns() : 0, 0)) {
+        status_code = -4;
+        goto posix_done;
+    }
     if (stdin_pipe && !kova_rt_make_stdin_pipe(in_pipe)) goto posix_done;
     if (!stdout_inherit && !make_pipe(out_pipes[0], false)) goto posix_done;
     if (!stderr_inherit && !make_pipe(out_pipes[1], false)) goto posix_done;
@@ -1192,10 +1267,9 @@ win_done:
     uint8_t buf[8192];
 
     for (;;) {
-        uint64_t now = deadline ? kova_rt_proc_now_ns() : 0;
-        if (deadline && now >= deadline && !res->timed_out) {
-            res->timed_out = 1;
-            kova_rt_posix_child_kill_if_owned(&child_state);
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
         }
 
         if (!child_state.exited && kova_rt_posix_child_owned(&child_state)) {
@@ -1249,32 +1323,70 @@ win_done:
 
         if (nfds == 0) {
             /* Waiting for child with inherited stdio. */
-            struct timespec nap = {0, 2000000};
-            nanosleep(&nap, NULL);
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
+            uint64_t sleep_ns = UINT64_C(2000000);
+            uint64_t next_dl = kova_rt_proc_next_deadline(res->timed_out ? 0 : deadline,
+                                                          cancel_deadline_ns);
+            if (next_dl) {
+                uint64_t cur = kova_rt_proc_now_ns();
+                if (cur >= next_dl) {
+                    sleep_ns = 0;
+                } else if (next_dl - cur < sleep_ns) {
+                    sleep_ns = next_dl - cur;
+                }
+            }
+            if (sleep_ns > 0) {
+                struct timespec nap = {0, (long)sleep_ns};
+                nanosleep(&nap, NULL);
+            }
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
             continue;
         }
 
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
+        }
+
         int wait_ms = 20;
-        if (deadline && !res->timed_out) {
+        uint64_t next_dl = kova_rt_proc_next_deadline(res->timed_out ? 0 : deadline,
+                                                      cancel_deadline_ns);
+        if (next_dl) {
             uint64_t cur = kova_rt_proc_now_ns();
-            if (cur >= deadline) {
+            if (cur >= next_dl) {
                 wait_ms = 0;
             } else {
-                uint64_t rem_ms = (deadline - cur + 999999) / 1000000;
+                uint64_t rem_ms = (next_dl - cur + 999999) / 1000000;
                 if (rem_ms < (uint64_t)wait_ms) wait_ms = (int)rem_ms;
             }
         }
 
         int prc = poll(pfds, nfds, wait_ms);
+        if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                        deadline, &status_code)) {
+            goto posix_done;
+        }
         if (prc < 0 && errno != EINTR) goto posix_done;
         if (prc <= 0) continue;
 
         for (nfds_t k = 0; k < nfds; ++k) {
             if (pfds[k].revents == 0) continue;
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
+            }
             if (pmap[k] == 2) {
-                if (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                    close(in_pipe[1]);
-                    in_pipe[1] = -1;
+                if (res->timed_out || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    if (in_pipe[1] >= 0) {
+                        close(in_pipe[1]);
+                        in_pipe[1] = -1;
+                    }
                 } else if (pfds[k].revents & POLLOUT) {
                     ssize_t n = kova_rt_write_stdin(in_pipe[1], stdin_data + stdin_written,
                                                     stdin_len - stdin_written);
@@ -1298,6 +1410,10 @@ win_done:
                     close(out_pipes[s][0]);
                     out_pipes[s][0] = -1;
                 }
+            }
+            if (!kova_rt_posix_check_limits(res, &child_state, cancel_handle, cancel_flag, cancel_deadline_ns,
+                                            deadline, &status_code)) {
+                goto posix_done;
             }
         }
     }
@@ -1342,6 +1458,292 @@ posix_done:
     }
     *out_handle = (int64_t)(intptr_t)res;
     return 0;
+}
+
+int32_t kova_rt_process_run_ext(
+    const uint8_t* argv_packed, size_t argv_bytes, size_t argc,
+    const char* directory,
+    const uint8_t* env_packed, size_t env_bytes, size_t envc,
+    uint32_t stdio_flags,
+    const uint8_t* stdin_data, size_t stdin_len,
+    int64_t max_bytes, int64_t timeout_ns,
+    int64_t* out_handle) {
+    return kova_rt_process_run_ext_impl(
+        argv_packed, argv_bytes, argc,
+        directory,
+        env_packed, env_bytes, envc,
+        stdio_flags,
+        stdin_data, stdin_len,
+        max_bytes, timeout_ns,
+        0, NULL, 0,
+        out_handle);
+}
+
+extern void* kova_offload_default_pool(void);
+extern int32_t kova_offload_arm_async(void* pool, void* callback, void* arg, void* cancel,
+                                      bool wait_admission, void* notify_cb, void* notify_ctx,
+                                      void** out_job);
+extern bool kova_offload_release_async_detached(void* job);
+extern int64_t keel_sync_completion_create(void);
+extern void keel_sync_completion_complete(int64_t completion);
+extern void keel_sync_completion_destroy(int64_t completion);
+
+enum {
+    KOVA_PROC_EXT_JOB_CALLER_DONE = 1u << 0,
+    KOVA_PROC_EXT_JOB_WORKER_DONE = 1u << 1,
+};
+
+typedef struct {
+    _Atomic uint32_t state;
+    _Atomic int canceled;
+    keel_cancel_subscription_t* sub;
+    void* offload_job;
+    int64_t done_completion;
+    int32_t status;
+    size_t argv_bytes;
+    size_t argc;
+    size_t dir_len;
+    size_t env_bytes;
+    size_t envc;
+    uint32_t stdio_flags;
+    size_t stdin_len;
+    int64_t max_bytes;
+    int64_t timeout_ns;
+    uint64_t cancel_deadline_ns;
+    int64_t out_handle;
+    uint8_t data[];
+} kova_rt_proc_ext_job_t;
+
+static void kova_rt_proc_ext_job_cancel_cb(void* arg) {
+    kova_rt_proc_ext_job_t* job = (kova_rt_proc_ext_job_t*)arg;
+    if (!job) return;
+    atomic_store_explicit(&job->canceled, 1, memory_order_release);
+}
+
+static void kova_rt_proc_ext_notify_cb(void* ctx, int32_t status) {
+    (void)status;
+    int64_t done = (int64_t)(intptr_t)ctx;
+    if (done != 0) {
+        keel_sync_completion_complete(done);
+    }
+}
+
+int64_t kova_rt_process_ext_job_run(uintptr_t job_addr);
+
+int64_t kova_rt_process_ext_job_create(
+    const uint8_t* argv_packed, size_t argv_bytes, size_t argc,
+    const char* directory,
+    const uint8_t* env_packed, size_t env_bytes, size_t envc,
+    uint32_t stdio_flags,
+    const uint8_t* stdin_data, size_t stdin_len,
+    int64_t max_bytes, int64_t timeout_ns,
+    uintptr_t cancel_handle, uint64_t cancel_deadline_ns) {
+    if (argv_bytes > 0 && !argv_packed) return 0;
+    if (env_bytes > 0 && !env_packed) return 0;
+    if (stdin_len > 0 && !stdin_data) return 0;
+    size_t dir_len = (directory && directory[0]) ? strlen(directory) : 0;
+
+    size_t total = sizeof(kova_rt_proc_ext_job_t);
+    if (argv_bytes > SIZE_MAX - total) return 0;
+    total += argv_bytes;
+    if (dir_len + 1 > SIZE_MAX - total) return 0;
+    total += dir_len + 1;
+    if (env_bytes > SIZE_MAX - total) return 0;
+    total += env_bytes;
+    if (stdin_len > SIZE_MAX - total) return 0;
+    total += stdin_len;
+
+    kova_rt_proc_ext_job_t* job = (kova_rt_proc_ext_job_t*)malloc(total);
+    if (!job) return 0;
+
+    atomic_init(&job->state, 0u);
+    atomic_init(&job->canceled, 0);
+    job->sub = NULL;
+    job->offload_job = NULL;
+    job->done_completion = 0;
+    job->status = -1;
+    job->argv_bytes = argv_bytes;
+    job->argc = argc;
+    job->dir_len = dir_len;
+    job->env_bytes = env_bytes;
+    job->envc = envc;
+    job->stdio_flags = stdio_flags;
+    job->stdin_len = stdin_len;
+    job->max_bytes = max_bytes;
+    job->timeout_ns = timeout_ns;
+    job->cancel_deadline_ns = cancel_deadline_ns;
+    job->out_handle = 0;
+
+    size_t off = 0;
+    if (argv_bytes > 0) {
+        memcpy(job->data + off, argv_packed, argv_bytes);
+        off += argv_bytes;
+    }
+    if (dir_len > 0) {
+        memcpy(job->data + off, directory, dir_len);
+    }
+    job->data[off + dir_len] = '\0';
+    off += dir_len + 1;
+    if (env_bytes > 0) {
+        memcpy(job->data + off, env_packed, env_bytes);
+        off += env_bytes;
+    }
+    if (stdin_len > 0) {
+        memcpy(job->data + off, stdin_data, stdin_len);
+    }
+
+    if (cancel_handle != 0) {
+        job->sub = keel_cancel_subscribe((keel_cancel_state_t*)cancel_handle,
+                                         kova_rt_proc_ext_job_cancel_cb, job);
+    }
+
+    void* pool = kova_offload_default_pool();
+    if (pool) {
+        job->done_completion = keel_sync_completion_create();
+        if (job->done_completion == 0) {
+            if (job->sub) {
+                keel_cancel_unsubscribe(job->sub);
+                job->sub = NULL;
+            }
+            free(job);
+            return 0;
+        }
+        void* offload_job = NULL;
+        (void)kova_offload_arm_async(
+            pool,
+            (void*)(uintptr_t)kova_rt_process_ext_job_run,
+            job,
+            NULL,
+            true,
+            (void*)(uintptr_t)kova_rt_proc_ext_notify_cb,
+            (void*)(intptr_t)job->done_completion,
+            &offload_job);
+        if (!offload_job) {
+            if (job->sub) {
+                keel_cancel_unsubscribe(job->sub);
+                job->sub = NULL;
+            }
+            keel_sync_completion_destroy(job->done_completion);
+            job->done_completion = 0;
+            free(job);
+            return 0;
+        }
+        job->offload_job = offload_job;
+    } else {
+        (void)kova_rt_process_ext_job_run((uintptr_t)job);
+    }
+    return (int64_t)(intptr_t)job;
+}
+
+int64_t kova_rt_process_ext_job_completion(int64_t job_addr) {
+    if (!job_addr) return 0;
+    return ((const kova_rt_proc_ext_job_t*)(intptr_t)job_addr)->done_completion;
+}
+
+void kova_rt_process_ext_job_cancel(int64_t job_addr) {
+    if (!job_addr) return;
+    kova_rt_proc_ext_job_t* job = (kova_rt_proc_ext_job_t*)(intptr_t)job_addr;
+    atomic_store_explicit(&job->canceled, 1, memory_order_release);
+}
+
+int64_t kova_rt_process_ext_job_run(uintptr_t job_addr) {
+    kova_rt_proc_ext_job_t* job = (kova_rt_proc_ext_job_t*)job_addr;
+    if (!job) return -2;
+
+    const uint8_t* argv_packed = job->argv_bytes > 0 ? job->data : NULL;
+    size_t off = job->argv_bytes;
+    const char* directory = (const char*)(job->data + off);
+    off += job->dir_len + 1;
+    const uint8_t* env_packed = job->env_bytes > 0 ? (job->data + off) : NULL;
+    off += job->env_bytes;
+    const uint8_t* stdin_data = job->stdin_len > 0 ? (job->data + off) : NULL;
+
+    int64_t out_handle = 0;
+    int32_t status = kova_rt_process_run_ext_impl(
+        argv_packed, job->argv_bytes, job->argc,
+        directory,
+        env_packed, job->env_bytes, job->envc,
+        job->stdio_flags,
+        stdin_data, job->stdin_len,
+        job->max_bytes, job->timeout_ns,
+        0, &job->canceled, job->cancel_deadline_ns,
+        &out_handle);
+
+    job->status = status;
+    job->out_handle = out_handle;
+    uint32_t prev = atomic_fetch_or_explicit(&job->state, KOVA_PROC_EXT_JOB_WORKER_DONE,
+                                             memory_order_acq_rel);
+    if ((prev & KOVA_PROC_EXT_JOB_CALLER_DONE) != 0u) {
+        if (job->out_handle != 0) {
+            kova_rt_proc_result_free((kova_rt_proc_result_t*)(intptr_t)job->out_handle);
+            job->out_handle = 0;
+        }
+        free(job);
+        return -4;
+    }
+    return (int64_t)status;
+}
+
+int32_t kova_rt_process_ext_job_take_and_release(int64_t job_addr, int32_t run_completed,
+                                                 int64_t* out_handle) {
+    if (out_handle) *out_handle = 0;
+    if (!job_addr) return -1;
+    kova_rt_proc_ext_job_t* job = (kova_rt_proc_ext_job_t*)(intptr_t)job_addr;
+    keel_cancel_subscription_t* sub = job->sub;
+    job->sub = NULL;
+    if (sub) {
+        keel_cancel_unsubscribe(sub);
+    }
+    bool was_canceled = atomic_exchange_explicit(&job->canceled, 1, memory_order_acq_rel) != 0;
+
+    bool detached = false;
+    if (job->offload_job) {
+        void* offload_job = job->offload_job;
+        job->offload_job = NULL;
+        detached = kova_offload_release_async_detached(offload_job);
+    }
+    if (job->done_completion != 0) {
+        int64_t done = job->done_completion;
+        job->done_completion = 0;
+        keel_sync_completion_destroy(done);
+    }
+
+    if (!detached) {
+        /* Worker either never started (removed while QUEUED) or already finished (DONE). */
+        uint32_t st = atomic_load_explicit(&job->state, memory_order_acquire);
+        int32_t status = was_canceled ? -4 : -1;
+        if (run_completed && (st & KOVA_PROC_EXT_JOB_WORKER_DONE) != 0u) {
+            status = job->status;
+            if (out_handle) {
+                *out_handle = job->out_handle;
+                job->out_handle = 0;
+            }
+        }
+        if (job->out_handle != 0) {
+            kova_rt_proc_result_free((kova_rt_proc_result_t*)(intptr_t)job->out_handle);
+            job->out_handle = 0;
+        }
+        free(job);
+        return status;
+    }
+
+    /* Worker is still running (or just finished concurrently): hand off ownership atomically. */
+    uint32_t prev = atomic_fetch_or_explicit(&job->state, KOVA_PROC_EXT_JOB_CALLER_DONE,
+                                             memory_order_acq_rel);
+    if ((prev & KOVA_PROC_EXT_JOB_WORKER_DONE) != 0u) {
+        int32_t status = run_completed ? job->status : -4;
+        if (run_completed && out_handle) {
+            *out_handle = job->out_handle;
+            job->out_handle = 0;
+        }
+        if (job->out_handle != 0) {
+            kova_rt_proc_result_free((kova_rt_proc_result_t*)(intptr_t)job->out_handle);
+            job->out_handle = 0;
+        }
+        free(job);
+        return status;
+    }
+    return -4;
 }
 
 int64_t kova_rt_process_result_exit_code(int64_t handle) {
