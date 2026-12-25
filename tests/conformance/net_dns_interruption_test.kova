@@ -1,0 +1,88 @@
+import std.net.{NetErr, dns_resolve, dns_resolve_all}
+import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, deadline}
+import std.text.scan.{byte_slice, find_byte_offset}
+import std.time.{Deadline, Duration}
+
+@test("dns_resolve_all preserves canceled interruption error")
+fn dns_resolve_all_preserves_canceled() {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let group = TaskScope.new(manager, Deadline.after(Duration.from_ms(2000)))
+    defer group.destroy()
+    assert(group.spawn(move || {
+        cancel_current()
+        assert(dns_resolve_all("localhost") == Err(NetErr.Canceled))
+        assert(dns_resolve("localhost") == Err(NetErr.Canceled))
+        assert(dns_resolve_all("127.0.0.1") == Err(NetErr.Canceled))
+    }).is_ok())
+    assert(group.join().is_ok())
+}
+
+@test("dns_resolve_all preserves timeout interruption error")
+fn dns_resolve_all_preserves_timeout() {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let group = TaskScope.new(manager, Deadline.after(Duration.from_ms(5)))
+    defer group.destroy()
+    assert(group.spawn(move || {
+        let limit = deadline() ?? Deadline.none()
+        while !limit.expired() {}
+        assert(dns_resolve_all("localhost") == Err(NetErr.Timeout))
+        assert(dns_resolve("localhost") == Err(NetErr.Timeout))
+    }).is_ok())
+    assert(group.join() == Err(SpawnErr.TimedOut))
+}
+
+@test("dns_resolve_all maps normal failure to BadDns and preserves normal output")
+fn dns_resolve_all_normal_and_bad_dns() {
+    assert(dns_resolve_all("") == Err(NetErr.BadDns))
+    assert(dns_resolve("") == Err(NetErr.BadDns))
+    let resolved = dns_resolve_all("localhost") catch {
+        assert(false)
+        return
+    }
+    let has_v4 = (find_byte_offset(resolved, "127.0.0.1", 0) ?? -1) >= 0
+    let has_v6 = (find_byte_offset(resolved, "::1", 0) ?? -1) >= 0
+    assert(has_v4 || has_v6)
+    let first = dns_resolve("localhost") catch {
+        assert(false)
+        return
+    }
+    assert(first == "127.0.0.1" || first == "::1")
+    let sep = find_byte_offset(resolved, "\n", 0) ?? -1
+    let expected_first = if sep < 0 { resolved } else { byte_slice(resolved, 0, sep) }
+    assert(first == expected_first)
+}
+
+@test("scoped concurrent dns resolution succeeds and respects scope timeout")
+fn dns_resolve_scoped_concurrent_and_timeout() {
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let ok_group = TaskScope.new(manager, Deadline.after(Duration.from_ms(5000)))
+    defer ok_group.destroy()
+    for _ in 0..4 {
+        assert(ok_group.spawn(move || {
+            let resolved = dns_resolve_all("localhost") catch {
+                assert(false)
+                return
+            }
+            let first = dns_resolve("localhost") catch {
+                assert(false)
+                return
+            }
+            let sep = find_byte_offset(resolved, "\n", 0) ?? -1
+            let expected_first = if sep < 0 { resolved } else { byte_slice(resolved, 0, sep) }
+            assert(first == expected_first)
+        }).is_ok())
+    }
+    assert(ok_group.join().is_ok())
+
+    let timeout_group = TaskScope.new(manager, Deadline.after(Duration.from_ms(10)))
+    defer timeout_group.destroy()
+    assert(timeout_group.spawn(move || {
+        let limit = deadline() ?? Deadline.none()
+        while !limit.expired() {}
+        assert(dns_resolve_all("127.0.0.1") == Err(NetErr.Timeout))
+    }).is_ok())
+    assert(timeout_group.join() == Err(SpawnErr.TimedOut))
+}
