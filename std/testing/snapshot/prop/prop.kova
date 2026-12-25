@@ -280,7 +280,7 @@ pub struct PropFailure {
 }
 
 struct ShrinkState {
-    best: PropReplay,
+    best: Vec[PropReplay],
     tested: i64,
     accepted: i64,
     budget: i64,
@@ -299,6 +299,9 @@ fn smaller_tape(candidate: []Choice, best: []Choice) -> bool {
 }
 
 impl ShrinkState {
+    fn best_len(self) -> i64 { return self.best.as_slice()[0].len() }
+    fn best_choice(self, index: i64) -> Choice { return self.best.as_slice()[0].log.index_get(index) }
+
     // A missing replacement deletes the block. During the trial, choices
     // missing from the edited tape fall back to zero. run_case records the
     // actual choices so an accepted trial always supports strict replay.
@@ -310,13 +313,13 @@ impl ShrinkState {
         replacement: Option[u64],
     ) -> bool {
         if self.tested >= self.budget { return false }
-        let mut edited = Vec[Choice].with_capacity(self.best.len())
+        let best_len = self.best_len()
+        let mut edited = Vec[Choice].with_capacity(best_len)
         defer edited.drop()
         let mut changed = false
         let mut index = 0
-        let best_len = self.best.len()
         while index < best_len {
-            let decision = self.best.log.index_get(index)
+            let decision = self.best_choice(index)
             let in_block = index >= start && index < start + count
             if !in_block || replacement != None {
                 let value = if in_block { replacement ?? 0 } else { decision.value }
@@ -330,26 +333,32 @@ impl ShrinkState {
         if !changed { return false }
 
         self.tested += 1
-        let trial = run_edited_case(self.best.seed, edited, property) catch {
+        let trial = run_edited_case(self.best.as_slice()[0].seed, edited, property) catch {
             return false
         }
         let passed = trial.passed
         let replay = trial.replay
-        if passed || !is_smaller_replay(replay, self.best) {
+        if passed || !is_smaller_replay(replay, self.best.as_slice()[0]) {
             replay.destroy()
             return false
         }
-        self.best = replay
+        match self.best.replace(0, move replay) {
+            Ok(old_best) => old_best.destroy(),
+            Err(rejected) => {
+                rejected.value.destroy()
+                return false
+            },
+        }
         self.accepted += 1
         return true
     }
 
     fn shrink_structure(mut self, property: Property) -> void {
-        let mut width = self.best.len()
+        let mut width = self.best_len()
         while width > 0 && self.tested < self.budget {
             let mut start = 0
-            while start < self.best.len() && self.tested < self.budget {
-                let remaining = self.best.len() - start
+            while start < self.best_len() && self.tested < self.budget {
+                let remaining = self.best_len() - start
                 let size = if width < remaining { width } else { remaining }
                 if self.attempt(property, start, size, None) ||
                 (size > 1 && self.attempt(property, start, size, Some(0))) {
@@ -363,16 +372,16 @@ impl ShrinkState {
     }
 
     fn shrink_values(mut self, property: Property) -> void {
-        let length = self.best.len()
+        let length = self.best_len()
         let mut index = 0
         while index < length && self.tested < self.budget {
-            let choice = self.best.log.index_get(index)
+            let choice = self.best_choice(index)
             if choice.value > 0 && !self.attempt(property, index, 1, Some(0)) {
                 let mut low: u64 = 0
                 let mut high = choice.value
                 if high > 1 {
                     if self.attempt(property, index, 1, Some(1)) {
-                        if self.best.len() < length { return }
+                        if self.best_len() < length { return }
                         high = 1
                     } else {
                         low = 1
@@ -384,14 +393,14 @@ impl ShrinkState {
                 while high - low > 1 && self.tested < self.budget {
                     let middle = low + (high - low) / 2
                     if self.attempt(property, index, 1, Some(middle)) {
-                        if self.best.len() < length { return }
+                        if self.best_len() < length { return }
                         high = middle
                     } else {
                         low = middle
                     }
                 }
             }
-            if self.best.len() < length { return }
+            if self.best_len() < length { return }
             index += 1
         }
     }
@@ -400,10 +409,10 @@ impl ShrinkState {
     // to skip values already tested on that tape. Try each gap in ascending
     // order, since a passing value can have smaller failing neighbors.
     fn probe_skipped_values(mut self, property: Property) -> bool {
-        let tape_len = self.best.len()
+        let tape_len = self.best_len()
         let mut index = 0
         while index < tape_len && self.tested < self.budget {
-            let choice = self.best.log.index_get(index)
+            let choice = self.best_choice(index)
             let high = choice.value
             if high > 2 {
                 let mut probed = 1 + (high - 1) / 2
@@ -480,8 +489,10 @@ pub fn check_property(
         let replay = run.replay
         if !passed {
             let original_choices = replay.len()
+            let mut best_slot = Vec[PropReplay].with_capacity(1)
+            best_slot.push(move replay)
             let mut state = ShrinkState {
-                best: replay,
+                best: move best_slot,
                 tested: 0,
                 accepted: 0,
                 budget: shrink_budget,
@@ -492,12 +503,14 @@ pub fn check_property(
                 state.shrink_values(property)
                 if state.accepted == before && !state.probe_skipped_values(property) { break }
             }
-            report_property(prefix, case_index, state.best)
+            let Some(final_best) = state.best.pop() else { return Err(PropError.InvalidConfig) }
+            state.best.drop()
+            report_property(prefix, case_index, final_best)
             return Ok(Some(PropFailure {
                 case_index: case_index,
                 original_choices: original_choices,
                 candidates_tested: state.tested,
-                replay: state.best,
+                replay: final_best,
             }))
         }
         replay.destroy()

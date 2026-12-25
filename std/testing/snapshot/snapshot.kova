@@ -5,10 +5,9 @@
 package std.testing.snapshot
 
 import std.bytes.{Bytes, BytesErr}
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 import std.fmt.{fmt_i64}
 import std.fs.{path_dirname, path_join}
-import std.json.{JsonBuilder, json_pretty}
 import std.process.{env_get}
 import std.text.{byte_at, byte_slice, ends_with, split_vec, starts_with}
 
@@ -376,6 +375,63 @@ fn json_quote_text(value: String) -> Result[String, BytesErr] {
     return buffer.to_str()
 }
 
+fn append_json_quoted_canonical(mut buffer: Bytes, value: String) -> Result[void, BytesErr] {
+    buffer.push_byte(34)?
+    let mut index = 0
+    let length = value.len()
+    while index < length {
+        let run_start = index
+        while index < length {
+            let ch = builtin.to[i64](value[index])
+            if ch < 32 || ch == 34 || ch == 92 { break }
+            index += 1
+        }
+        if index > run_start {
+            buffer.append_slice(value.as_bytes()[run_start..index])?
+        }
+        if index >= length { break }
+        let ch = builtin.to[i64](value[index])
+        if ch == 34 || ch == 92 {
+            buffer.push_byte(92)?
+            buffer.push_byte(builtin.truncate[u8](ch))?
+        } else if ch == 8 {
+            buffer.append_str("\\b")?
+        } else if ch == 9 {
+            buffer.append_str("\\t")?
+        } else if ch == 10 {
+            buffer.append_str("\\n")?
+        } else if ch == 12 {
+            buffer.append_str("\\f")?
+        } else if ch == 13 {
+            buffer.append_str("\\r")?
+        } else {
+            let high = ch >> 4
+            let low = ch & 15
+            let high_char = if high < 10 { high + 48 } else { high + 55 }
+            let low_char = if low < 10 { low + 48 } else { low + 55 }
+            buffer.append_str("\\u00")?
+            buffer.push_byte(builtin.truncate[u8](high_char))?
+            buffer.push_byte(builtin.truncate[u8](low_char))?
+        }
+        index += 1
+    }
+    buffer.push_byte(34)?
+    return Ok(void)
+}
+
+fn json_write_indent_bytes(mut buffer: Bytes, depth: i64) -> Result[void, BytesErr] {
+    let spaces = "                "
+    let mut remaining = depth * 2
+    while remaining >= 16 {
+        buffer.append_str(spaces)?
+        remaining -= 16
+    }
+    if remaining > 0 {
+        buffer.append_slice(spaces.as_bytes()[0..remaining])?
+    }
+    return Ok(void)
+}
+
 fn text_less(left: String, right: String) -> bool {
     let left_length = left.len()
     let right_length = right.len()
@@ -707,6 +763,8 @@ fn snapshot_json_parse_value(
     }
     if ch == 123 {
         let mut children = Vec[JsonEntry].new()
+        let mut seen = HashSet[String].new()
+        let mut use_seen = false
         let mut cursor = json_skip_space(source, pos + 1)
         if cursor < source.len() && byte_at(source, cursor) == 125 {
             return Ok(JsonParseResult {
@@ -728,7 +786,29 @@ fn snapshot_json_parse_value(
                 destroy_json_entries(move children)
                 return Err(error)
             }
-            let duplicate = json_entry_key_exists(children.as_slice(), key.node.scalar)
+            if !use_seen && children.len() >= 16 {
+                let mut set = HashSet[String].try_with_capacity(32) catch {
+                    json_node_destroy(move key.node)
+                    destroy_json_entries(move children)
+                    return Err(json_allocation_error(cursor, "out of memory storing JSON keys"))
+                }
+                let existing = children.as_slice()
+                for idx in 0..existing.len() {
+                    set.try_reserve(1) catch {
+                        json_node_destroy(move key.node)
+                        destroy_json_entries(move children)
+                        return Err(json_allocation_error(cursor, "out of memory storing JSON keys"))
+                    }
+                    let _ = set.insert(existing[idx].key)
+                }
+                seen = move set
+                use_seen = true
+            }
+            let duplicate = if use_seen {
+                seen.contains(key.node.scalar)
+            } else {
+                json_entry_key_exists(children.as_slice(), key.node.scalar)
+            }
             if duplicate {
                 json_node_destroy(move key.node)
                 destroy_json_entries(move children)
@@ -748,10 +828,20 @@ fn snapshot_json_parse_value(
             let key_text = key.node.scalar
             key.node.children.drop()
             cursor = json_skip_space(source, value.next)
+            if use_seen {
+                seen.try_reserve(1) catch {
+                    json_node_destroy(move value.node)
+                    destroy_json_entries(move children)
+                    return Err(json_allocation_error(cursor, "out of memory storing JSON keys"))
+                }
+            }
             children.try_push(JsonEntry { key: key_text, value: move value.node }) catch rejected {
                 json_node_destroy(move rejected.value.value)
                 destroy_json_entries(move children)
                 return Err(json_allocation_error(cursor, "out of memory storing JSON child"))
+            }
+            if use_seen {
+                let _ = seen.insert(key_text)
             }
             if cursor < source.len() && byte_at(source, cursor) == 125 {
                 return Ok(JsonParseResult {
@@ -1090,34 +1180,48 @@ impl SnapshotJsonNode {
         return Ok(void)
     }
 
-    fn emit(mut self, mut builder: JsonBuilder, key: Option[String]) -> void {
-        if let Some(field) = key {
-            if self.kind == SnapshotJsonKind.Null { builder.field_null(field) }
-            else if self.kind == SnapshotJsonKind.Bool { builder.field_bool(field, self.scalar == "true") }
-            else if self.kind == SnapshotJsonKind.Number { builder.field_raw(field, self.scalar) }
-            else if self.kind == SnapshotJsonKind.String { builder.field_str(field, self.scalar) }
-            else if self.kind == SnapshotJsonKind.Array { builder.begin_field_array(field) }
-            else { builder.begin_field_object(field) }
-        } else {
-            if self.kind == SnapshotJsonKind.Null { builder.elem_null() }
-            else if self.kind == SnapshotJsonKind.Bool { builder.elem_bool(self.scalar == "true") }
-            else if self.kind == SnapshotJsonKind.Number { builder.elem_raw(self.scalar) }
-            else if self.kind == SnapshotJsonKind.String { builder.elem_str(self.scalar) }
-            else if self.kind == SnapshotJsonKind.Array { builder.begin_array() }
-            else { builder.begin_object() }
+    fn emit_pretty(self, mut buffer: Bytes, depth: i64) -> Result[void, BytesErr] {
+        if self.kind == SnapshotJsonKind.Null {
+            buffer.append_str("null")?
+            return Ok(void)
+        }
+        if self.kind == SnapshotJsonKind.Bool {
+            buffer.append_str(if self.scalar == "true" { "true" } else { "false" })?
+            return Ok(void)
+        }
+        if self.kind == SnapshotJsonKind.Number {
+            buffer.append_str(self.scalar)?
+            return Ok(void)
+        }
+        if self.kind == SnapshotJsonKind.String {
+            append_json_quoted_canonical(mut buffer, self.scalar)?
+            return Ok(void)
         }
         let object = self.kind == SnapshotJsonKind.Object
-        if !object && self.kind != SnapshotJsonKind.Array { return }
-        let mut children = self.children.as_mut_slice()
-        for index in 0..children.len() {
-            if object {
-                let field = children[index].key
-                children[index].value.emit(mut builder, Some(field))
-            } else {
-                children[index].value.emit(mut builder, None)
-            }
+        buffer.push_byte(if object { 123 } else { 91 })?
+        let children = self.children.as_slice()
+        if children.len() == 0 {
+            buffer.push_byte(if object { 125 } else { 93 })?
+            return Ok(void)
         }
-        if object { builder.end_object() } else { builder.end_array() }
+        buffer.push_byte(10)?
+        for index in 0..children.len() {
+            if index > 0 {
+                buffer.push_byte(44)?
+                buffer.push_byte(10)?
+            }
+            json_write_indent_bytes(mut buffer, depth + 1)?
+            if object {
+                append_json_quoted_canonical(mut buffer, children[index].key)?
+                buffer.push_byte(58)?
+                buffer.push_byte(32)?
+            }
+            children[index].value.emit_pretty(mut buffer, depth + 1)?
+        }
+        buffer.push_byte(10)?
+        json_write_indent_bytes(mut buffer, depth)?
+        buffer.push_byte(if object { 125 } else { 93 })?
+        return Ok(void)
     }
 }
 
@@ -1213,15 +1317,23 @@ fn canonicalize_with_rules(
         json_node_destroy(move root)
         return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not allocate JSON redaction path"))
     }
-    let mut builder = JsonBuilder.new()
-    root.emit(mut builder, None)
-    let compact = builder.finish()
-    builder.close()
-    json_node_destroy(move root)
-    let pretty = json_pretty(compact, 2) catch {
-        return Err(failure(SnapshotErrorKind.InvalidJson, name, "", "", "could not render canonical JSON"))
+    let mut buffer = Bytes.try_with_capacity(actual.len() + actual.len() / 2 + 64) catch {
+        json_node_destroy(move root)
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not render canonical JSON"))
     }
-    return Ok(trim_trailing_newlines(pretty) + "\n")
+    defer buffer.drop()
+    root.emit_pretty(mut buffer, 0) catch {
+        json_node_destroy(move root)
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not render canonical JSON"))
+    }
+    json_node_destroy(move root)
+    buffer.push_byte(10) catch {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not render canonical JSON"))
+    }
+    let rendered = buffer.to_str() catch {
+        return Err(failure(SnapshotErrorKind.Io, name, "", "", "could not render canonical JSON"))
+    }
+    return Ok(rendered)
 }
 
 fn build_snapshot_text(
