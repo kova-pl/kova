@@ -66,8 +66,9 @@ class SemanticTokenPositions(unittest.TestCase):
                 0, 0, 2, 10, 0, 0, 3, 4, 5, 1, 0, 7, 2, 14, 0,
                 1, 4, 7, 13, 0, 1, 4, 3, 10, 0, 0, 4, 4, 8, 1,
                 0, 5, 1, 14, 0, 0, 2, 6, 11, 0, 1, 4, 7, 13, 0,
-                2, 4, 3, 10, 0, 0, 4, 4, 8, 1, 0, 5, 1, 14, 0,
-                0, 2, 4, 8, 0, 1, 4, 6, 10, 0, 0, 7, 1, 12, 0,
+                1, 0, 21, 13, 0, 1, 4, 3, 10, 0, 0, 4, 4, 8, 1,
+                0, 5, 1, 14, 0, 0, 2, 4, 8, 0, 1, 4, 6, 10, 0,
+                0, 7, 1, 12, 0,
             ])
             self.assertEqual(len(data) % 5, 0)
             tokens = []
@@ -80,6 +81,7 @@ class SemanticTokenPositions(unittest.TestCase):
             self.assertIn((1, 4, 7, 13, 0), tokens)
             self.assertIn((2, 15, 6, 11, 0), tokens)
             self.assertIn((3, 4, 7, 13, 0), tokens)
+            self.assertIn((4, 0, 21, 13, 0), tokens)
             self.assertTrue(any(token[:2] == (5, 4) for token in tokens))
 
 

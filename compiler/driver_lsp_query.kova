@@ -234,8 +234,45 @@ impl LspQueryEngine {
         mb.index_set(0, m)
     }
 
-    fn is_graph_dirty(self) -> bool {
+    pub fn is_graph_dirty(self) -> bool {
         return self.graph_dirty.index_get(0)
+    }
+
+    pub fn affected_paths_for(self, path: String) -> Option[DomainVec[String]] {
+        if self.is_graph_dirty() || str_eq(path, "") { return None }
+        let Some(fid) = self.db.file_by_path.get(path) else { return None }
+        let fidx = qdb_i64(fid)
+        if fidx < 0 || fidx >= self.file_metas.len() { return None }
+        let fmeta = self.file_metas.index_get(fidx)
+        if !fmeta.active || fmeta.pkg_id == QDB_NONE { return None }
+        let root_pid = fmeta.pkg_id
+        let ridx = qdb_i64(root_pid)
+        if ridx < 0 || ridx >= self.db.pkgs.len() { return None }
+        let affected = DomainVec[String].with_capacity(8)
+        let root_pkg = self.db.pkgs.index_get(ridx)
+        let mut i: i64 = 0
+        while i < root_pkg.file_ids.len() {
+            let p = self.db.files.index_get(qdb_i64(root_pkg.file_ids.index_get(i))).path
+            affected.push(p)
+            i += 1
+        }
+        let dep_pkgs = self.db.collect_transitive_dependents(root_pid)
+        defer dep_pkgs.drop()
+        let mut di: i64 = 0
+        while di < dep_pkgs.len() {
+            let dpid = qdb_i64(dep_pkgs.index_get(di))
+            if dpid >= 0 && dpid < self.db.pkgs.len() {
+                let dpkg = self.db.pkgs.index_get(dpid)
+                let mut fi: i64 = 0
+                while fi < dpkg.file_ids.len() {
+                    let p = self.db.files.index_get(qdb_i64(dpkg.file_ids.index_get(fi))).path
+                    affected.push(p)
+                    fi += 1
+                }
+            }
+            di += 1
+        }
+        return Some(affected)
     }
 
     fn set_graph_dirty(self, dirty: bool) -> void {
@@ -384,7 +421,14 @@ impl LspQueryEngine {
     pub fn did_save(self, path: String, opt_text: Option[String]) -> void {
         if str_eq(path, "") { return }
         if let Some(text) = opt_text {
-            let _changed = self.did_change(path, 0, text)
+            let mut version: i64 = 0
+            if let Some(fid) = self.db.file_by_path.get(path) {
+                let idx = qdb_i64(fid)
+                if idx >= 0 && idx < self.file_metas.len() {
+                    version = self.file_metas.index_get(idx).version
+                }
+            }
+            let _changed = self.did_change(path, version, text)
             return
         }
         if let Some(fid) = self.db.file_by_path.get(path) {

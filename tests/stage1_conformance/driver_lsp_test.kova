@@ -3,7 +3,9 @@ package driver_lsp_tests
 import stage1.driver_lsp.{
     LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES, LSP_QUERY_ARENA_ROTATE_BYTES,
     LspFrame, LspPosition, LspDocument, LspServer,
-    lsp_decode_frame, lsp_encode_frame, lsp_position, lsp_position_json,
+    lsp_decode_frame, lsp_encode_frame, lsp_position, lsp_position_json, lsp_range_json,
+    LspLineIndex, lsp_line_index_build, lsp_line_index_destroy,
+    lsp_line_index_position, lsp_line_index_range_json,
     lsp_path_for, lsp_server_new, lsp_server_destroy, lsp_server_ensure_engine,
     lsp_exited, lsp_exit_status, lsp_dispatch, lsp_dispatch_default,
     lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena,
@@ -510,5 +512,32 @@ fn test_cross_pkg_exact_owner_name_resolution() {
         let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}")
         let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
         assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown after cross-pkg nav")
+    }
+}
+
+@test("8. LspLineIndex matches lsp_position/lsp_range_json across LF, CRLF, UTF-8, emoji, and bounds")
+fn test_line_index_parity() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let samples: [3]String = [
+            "",
+            "abc\ndef\nghi",
+            "fn f() {\r\n    // 中文😀\r\n    let s = \"😀中文\"\r\n}\r\n",
+        ]
+        for si in 0..3 {
+            let text = samples[si]
+            let idx = lsp_line_index_build(text); defer lsp_line_index_destroy(idx)
+            let n = byte_len(text)
+            for off in -2..n + 3 {
+                let expected = lsp_position(text, off)
+                let actual = lsp_line_index_position(idx, text, off)
+                assert_eq(actual.line, expected.line)
+                assert_eq(actual.character, expected.character)
+                assert_eq(
+                    lsp_line_index_range_json(idx, text, off, 5),
+                    lsp_range_json(text, off, 5),
+                )
+            }
+        }
     }
 }
