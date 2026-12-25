@@ -2,6 +2,7 @@
 package kova_stage1
 
 import runtime_abi
+import session_config.{CompileSessionConfig, compile_session_config_default, compile_session_config_resolve}
 import build_dag
 import build_cas
 import stage1.pir.cbpir_cgu.{
@@ -96,6 +97,7 @@ pub struct LilBackendOptions {
     pub release_cgus: bool = false,
     pub macho_hotpatch: bool = false,
     pub direct_backend: String = "",
+    pub session: CompileSessionConfig = compile_session_config_default(),
 }
 
 pub struct LilCacheConfig {
@@ -208,12 +210,13 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
         package_object: options.package_object,
         freestanding_archive: options.freestanding_archive,
         wasm_debug: options.target.kind != 1 && options.line_tables,
+        session: compile_session_config_resolve(compile_session_config_default()),
     }
     let cgu = lil_cgu_open(backend_opts, options.wasm_layered || options.freestanding_archive == "layered", storage) catch message {
         return LilLowerResult { ll: "", diagnostic: message }
     }
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
-    let coro = unsafe { keel_env_get("KOVA_CORO_MODE") }
+    let coro = backend_opts.session.coro_mode
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, backend_opts.opt_level, false)
     let blob_addr = lil_bytes_addr(blob)
     let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob.len(), options, backend_opts,
@@ -235,7 +238,9 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
 pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, output: String,
                                options: LilBackendOptions, kind: u32) -> LilBackendResult {
     lil_reset(backend)
-    let configured = lil_configured_cgus() catch message { return lil_backend_status(1, message) }
+    let mut options = options
+    options.session = compile_session_config_resolve(options.session)
+    let configured = lil_configured_cgus_for(options.session) catch message { return lil_backend_status(1, message) }
     let target_kind = lil_target_kind(options.target)
     let mode = lil_cgu_mode(options, target_kind, configured) catch message { return lil_backend_status(1, message) }
     let freestanding = kind == 0 && options.freestanding_archive != ""
@@ -260,7 +265,7 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
     if sidecar && backend.hooks.release_sidecar.is_none() {
         return lil_backend_status(1, "release line tables require a release sidecar adapter")
     }
-    let coro = unsafe { keel_env_get("KOVA_CORO_MODE") }
+    let coro = options.session.coro_mode
     lil_check_cbpir_coro_mode(input.blob, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
@@ -287,13 +292,13 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
         cache.fingerprint = cache.fingerprint + "\nbench-profile"
     }
     if cache.fingerprint != "" && mode != "" { cache.fingerprint = cache.fingerprint + "\ncgu-mode=" + mode }
-    let direct_mode = direct_resolve_mode(options.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
+    let direct_mode = direct_resolve_mode(options.direct_backend, options.session.debug_backend)
     if cache.fingerprint != "" && direct_mode != DirectMode.Off {
         let tag = if direct_mode == DirectMode.DirectStrict { "strict" } else { "fallback" }
         cache.fingerprint = cache.fingerprint + "\ndirect-backend=" + tag
     }
     let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
-        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
+        lazy_dwarf_cgu_mode(options.session.compiler_dev) == "split-dwarf"
 
     backend.timings.index_set(7, 1)
     let blob_addr = lil_bytes_addr(input.blob)
@@ -371,10 +376,12 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
 pub fn lil_backend_emit_native_cbpir(mut backend: LilBackend, input: LilBlobInput,
                                      output: String, options: LilBackendOptions) -> LilBackendResult {
     lil_reset(backend)
+    let mut options = options
+    options.session = compile_session_config_resolve(options.session)
     if output == "" || (lil_target_kind(options.target) != 1 && options.freestanding_archive == "") {
         return lil_backend_status(1, "native object emission requires a native target and output path")
     }
-    let coro = unsafe { keel_env_get("KOVA_CORO_MODE") }
+    let coro = options.session.coro_mode
     lil_check_cbpir_coro_mode(input.blob, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
@@ -398,11 +405,13 @@ pub fn lil_backend_emit_native_cbpir(mut backend: LilBackend, input: LilBlobInpu
 pub fn lil_backend_inspect_cbpir(mut backend: LilBackend, input: LilBlobInput, options: LilBackendOptions,
                                  request: LilInspectOptions) -> Result[LilInspectOutput, String] {
     lil_reset(backend)
+    let mut options = options
+    options.session = compile_session_config_resolve(options.session)
     backend.timings.index_set(7, 1)
     let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
     if request.header_path != "" { return Err("C header emission uses kova emit-header") }
     if request.emit_llvm {
-        let coro = unsafe { keel_env_get("KOVA_CORO_MODE") }
+        let coro = options.session.coro_mode
         lil_check_cbpir_coro_mode(input.blob, coro)?
         let storage = DomainVec[DomainBytes].new()
         defer lil_free_storage(storage)

@@ -24,6 +24,7 @@ import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
 import build_fetch
 import driver_cli
+import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import driver_stdio
 import driver_sysroot
 import host_platform
@@ -138,18 +139,20 @@ struct QbuildBackendConfig {
     is_test: bool,
     compiler_id: String,
     env: BackendEnvOptions,
+    session: CompileSessionConfig,
 }
 
 struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
 
+@unique
 struct QbuildGraphInfo {
     entry_file: String, entry_pkg_id: u32, project_root: String,
     topo_order: DomainVec[u32], user_pkg_ids: DomainVec[u32],
     has_allow_unsafe: bool, allow_unsafe_ffi: bool, allow_unsafe_mem: bool,
 }
 
-impl QbuildGraphInfo {
-    fn destroy(self) -> void { self.topo_order.destroy(); self.user_pkg_ids.destroy() }
+impl Drop for QbuildGraphInfo {
+    fn drop(move self) -> void { self.topo_order.destroy(); self.user_pkg_ids.destroy() }
 }
 
 fn qbuild_destroy_discovered(pkgs: DomainVec[QbuildDiscoveredPkg]) -> void {
@@ -163,8 +166,8 @@ fn qbuild_err(msg: String) -> i64 {
     return 1
 }
 
-fn qbuild_emit_trace(cmd: String, mode: String, rep: DagExecReport, hits: i64, misses: i64) -> void {
-    if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } != "1" { return }
+fn qbuild_emit_trace(cmd: String, mode: String, rep: DagExecReport, hits: i64, misses: i64, zero_kir_trace: bool) -> void {
+    if !zero_kir_trace { return }
     let _ = stage1_stderr(
         "[zero-kir] cmd=" + cmd +
         (if !str_eq(mode, "") { " mode=" + mode } else { "" }) +
@@ -246,7 +249,7 @@ fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
     let triple = qbuild_resolve_direct_triple(cfg.target_triple)
     return cfg.opt_level == 0 && unsafe { keel_rt_host_os() } == "linux" &&
         !starts_with(triple, "wasm") && !contains(triple, "-windows-") && !contains(triple, "-apple-") &&
-        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
+        lazy_dwarf_cgu_mode(cfg.session.compiler_dev) == "split-dwarf"
 }
 
 // Hash the discovered inputs before DAG workers can lower any package.
@@ -364,8 +367,8 @@ fn qbuild_cas_rel_obj(key: String, mono: bool) -> String {
 
 fn qbuild_cgu_cache_enabled(cfg: QbuildBackendConfig) -> bool {
     return !cfg.no_cache && !str_eq(cfg.cache_root, "") &&
-        unsafe { keel_env_get("KOVA_CGU_CACHE") } != "0" &&
-        unsafe { keel_env_get("KEEL_CGU_CACHE") } != "0"
+        !cfg.session.cgu_cache_disabled &&
+        (cfg.session.populated || unsafe { keel_env_get("KEEL_CGU_CACHE") } != "0")
 }
 
 fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
@@ -420,6 +423,7 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
+        session: cfg.session,
     }
 }
 
@@ -429,7 +433,7 @@ fn qbuild_profile_cgu(raw: String, options: LilBackendOptions, storage: DomainVe
                    pkg: String, profile: KpgoIndex, pic: bool) -> Result[LilCgu, String] {
     let ir = kpgo_annotate(raw, pkg, profile, None)?
     let loaded = lil_cgu_open(options, pic, storage)?
-    lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir) catch err {
+    lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir, compile_session_config_resolve(options.session).llvm_ir_trace) catch err {
         unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) }
         return Err(err)
     }
@@ -527,7 +531,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
         let trained = lil_cgu_open(backend_opts, true, storage)?
         defer { unsafe { kova_llvm_bridge_cgu_destroy(trained.handle) } }
-        lil_cgu_parse(trained, ir)?
+        lil_cgu_parse(trained, ir, cfg.session.llvm_ir_trace)?
         if need_opt { lil_cgu_optimize(trained, backend_opts.opt_level, backend_opts.sanitizer)? }
         return lil_emit_loaded_object(trained, backend_opts, out_obj_path, storage)
     }
@@ -1136,22 +1140,22 @@ fn qbuild_cstr_table(items: DomainVec[String], allow_empty: bool,
     return Ok(table)
 }
 
-fn qbuild_find_jit_runtime_dylib(roots: LilRoots) -> String {
-    let libs = lil_find_native_runtime_libs(roots, false) catch { return "" }
+fn qbuild_find_jit_runtime_dylib(roots: LilRoots, sess: CompileSessionConfig) -> String {
+    let libs = lil_find_native_runtime_libs_for(roots, false, sess) catch { return "" }
     let os = unsafe { keel_rt_host_os() }
-    if os == "macos" || os == "darwin" { return lil_find_debug_runtime_dylib(libs) }
-    let configured = unsafe { keel_env_get("KOVA_RT_DYLIB") }
+    if os == "macos" || os == "darwin" { return lil_find_debug_runtime_dylib_for(libs, sess) }
+    let configured = sess.rt_dylib
     if !str_eq(configured, "") && scan_file_exists(configured) { return configured }
     let sibling = host_path_join(host_path_dirname(libs.full), "libkova_rt.so")
     return if scan_file_exists(sibling) { sibling } else { "" }
 }
 
 fn qbuild_try_jit_run(objects: DomainVec[String], roots: LilRoots, entry_file: String,
-                      program_args: DomainVec[String]) -> Option[i64] {
+                      program_args: DomainVec[String], sess: CompileSessionConfig) -> Option[i64] {
     let os = unsafe { keel_rt_host_os() }
     if os != "macos" && os != "darwin" && os != "linux" { return None }
-    if unsafe { keel_env_get("KOVA_JIT_RUN") } == "0" || unsafe { keel_env_get("KOVA_JIT_RUN") } == "0" { return None }
-    let dylib = qbuild_find_jit_runtime_dylib(roots)
+    if sess.jit_run_disabled { return None }
+    let dylib = qbuild_find_jit_runtime_dylib(roots, sess)
     if str_eq(dylib, "") { return None }
 
     let storage = DomainVec[DomainBytes].new()
@@ -1260,7 +1264,7 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
 
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
                            direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> String {
-    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(backend_opts.libraries, unsafe { keel_env_get("KOVA_RT_LIB") })
+    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(backend_opts.libraries, cfg.session.rt_lib)
     defer { ext_files.destroy(); ext_dirs.destroy() }
     let digests = DomainVec[String].new()
     digests.reserve(objects.len() + ext_files.len())
@@ -1419,14 +1423,14 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     let exe_path = if !str_eq(exe_real, "") { exe_real } else { exe_raw }
     let exe_st = query_stat_file(exe_path)
 
-    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let sysroot_override = cfg.session.std_sysroot
     let bundle = if !str_eq(sysroot_override, "") { sysroot_override } else { sysroot_find_existing_bundle(compiler_exe) }
     let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { exists: false, size: 0, mtime_ns: 0 } }
 
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
     buf_push_str(b, "kova-m31-noop-v5\n" + cfg.codegen_mode + "\n")
-    buf_push_str(b, "share=" + unsafe { keel_env_get("KOVA_SHARE_GENERICS") } + "\n")
+    buf_push_str(b, "share=" + cfg.session.share_generics + "\n")
     buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
     buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
     buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
@@ -1441,13 +1445,13 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }))
     buf_push_str(b, "\ncoro=" + cfg.coro_mode + "\nbackend=" + qbuild_direct_tag(cfg))
     buf_push_str(b, "\nlibs=" + libraries_str + "\nlibc=" + libc_mode)
-    buf_push_str(b, "\ne_kstd=" + unsafe { keel_env_get("KOVA_STD_DIR") })
-    buf_push_str(b, "\ne_std=" + unsafe { keel_env_get("KOVA_STD_DIR") })
-    buf_push_str(b, "\ne_rt=" + unsafe { keel_env_get("KOVA_RT_LIB") })
-    buf_push_str(b, "\ne_cgu=" + unsafe { keel_env_get("KOVA_CGU_COUNT") })
-    buf_push_str(b, "\ne_prune=" + unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") })
-    buf_push_str(b, "\ne_src=" + unsafe { keel_env_get("KOVA_SOURCE_ROOT") })
-    buf_push_str(b, "\ne_inst=" + unsafe { keel_env_get("KOVA_INSTALLED_ROOT") })
+    buf_push_str(b, "\ne_kstd=" + cfg.session.std_dir)
+    buf_push_str(b, "\ne_std=" + cfg.session.std_dir)
+    buf_push_str(b, "\ne_rt=" + cfg.session.rt_lib)
+    buf_push_str(b, "\ne_cgu=" + cfg.session.cgu_count)
+    buf_push_str(b, "\ne_prune=" + cfg.session.prune_reachable)
+    buf_push_str(b, "\ne_src=" + cfg.session.source_root)
+    buf_push_str(b, "\ne_inst=" + cfg.session.installed_root)
     return blake3_hex(buf_as_str(b))
 }
 
@@ -1455,9 +1459,9 @@ fn qbuild_noop_manifest_rel(mf_key: String) -> String {
     return "m22-noop/" + mf_key + ".mf"
 }
 
-fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String) -> Option[(i64, i64)] {
+fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, sess: CompileSessionConfig) -> Option[(i64, i64)] {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return None }
-    if unsafe { keel_env_get("KOVA_NOOP_FASTPATH") } == "0" { return None }
+    if sess.noop_fastpath_disabled { return None }
     let out_st = query_stat_file(output)
     if !out_st.exists || out_st.size <= 0 { return None }
 
@@ -1531,7 +1535,7 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String) ->
 }
 
 fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, db: QueryDb,
-                              graph: QbuildGraphInfo, libraries_str: String, total_pkgs: i64, total_hits: i64) -> void {
+                              graph: QbuildGraphInfo, libraries_str: String, rt_lib: String, total_pkgs: i64, total_hits: i64) -> void {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return }
     let out_st = query_stat_file(output)
     if !out_st.exists || out_st.size <= 0 { return }
@@ -1599,7 +1603,7 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         }
     }
 
-    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(libraries_str, unsafe { keel_env_get("KOVA_RT_LIB") })
+    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(libraries_str, rt_lib)
     defer { ext_files.destroy(); ext_dirs.destroy() }
     i = 0
     while i < ext_dirs.len() {
@@ -2034,7 +2038,7 @@ fn qbuild_wasm_link(inputs: DomainVec[String], name: String,
     }
     let path = host_path_join(cache, "wasm/" + blake3_hex(key) + ".wasm")
     let hit = cache != "" && options.libraries == "" && scan_file_exists(path)
-    if unsafe { keel_env_get("KOVA_DEBUG_WASM_CACHE") } == "1" {
+    if options.session.debug_wasm_cache {
         let _ = stage1_stderr("[wasm-cache] " + (if hit { "hit " } else { "miss " }) + name + "\n")
     }
     if hit { return qbuild_read_file_bytes(path) }
@@ -2261,10 +2265,10 @@ fn qbuild_link_native_timed(objects: DomainVec[String], output: String, kind: u3
     return result
 }
 
-fn qbuild_worker_count(pkg_count: i64) -> i64 {
+fn qbuild_worker_count(pkg_count: i64, sess: CompileSessionConfig) -> i64 {
     if pkg_count <= 1 { return 1 }
-    let mut cfg = unsafe { keel_env_get("KOVA_QUERY_JOBS") }
-    if str_eq(cfg, "") { cfg = unsafe { keel_env_get("KOVA_CGU_JOBS") } }
+    let mut cfg = sess.query_jobs
+    if str_eq(cfg, "") { cfg = sess.cgu_jobs }
     let mut w: i64 = 0
     if !str_eq(cfg, "") && !str_eq(cfg, "auto") {
         if let Some(parsed) = driver_unsigned(cfg) { w = builtin.lossy_to[i64](parsed) }
@@ -2485,7 +2489,7 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
                                     mut all_paths: DomainVec[String]) -> Result[void, String] {
     let count = tasks.len()
     if count == 0 { return Ok(void) }
-    let workers = qbuild_worker_count(count)
+    let workers = qbuild_worker_count(count, cfg.session)
     if workers <= 1 {
         let mut ti: i64 = 0
         while ti < count {
@@ -2678,9 +2682,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
 
     let t_reach0 = unsafe { keel_monotonic_now_ns() }
     let reach = cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)?
-    defer reach.destroy()
     let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
-    if unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1" {
+    if cfg.session.cgu_timings {
         let _ = stage1_stderr(
             "[zero-kir-prune] pkgs=" + i64_text(pkgs.len()) +
             " live=" + i64_text(reach.live_pkg_count) +
@@ -2984,13 +2987,19 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
 pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, progress: ReplayProgress) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
-    let prior_opt_remarks = unsafe { keel_env_get("KOVA_OPT_REMARKS") }
+    let prior_opt_remarks = compile_session_config_from_env().opt_remarks
     let opt_remarks_arg = driver_option(plan, "--opt-remarks") ?? { "" }
-    if opt_remarks_arg != "" {
-        unsafe { keel_rt_set_env("KOVA_OPT_REMARKS", opt_remarks_arg) }
+    let effective_opt_remarks = if opt_remarks_arg != "" {
+        opt_remarks_arg
+    } else {
+        compile_session_config_resolve(plan.session.config).opt_remarks
+    }
+    let opt_remarks_changed = effective_opt_remarks != prior_opt_remarks
+    if opt_remarks_changed {
+        unsafe { keel_rt_set_env("KOVA_OPT_REMARKS", effective_opt_remarks) }
     }
     defer {
-        if opt_remarks_arg != "" {
+        if opt_remarks_changed {
             unsafe { keel_rt_set_env("KOVA_OPT_REMARKS", prior_opt_remarks) }
         }
     }
@@ -3363,10 +3372,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
     // codegen_mode feeds object, link and early no-op keys. Older bridges
     // cannot identify native features, so bypass reuse in that case.
+    let sess = compile_session_config_resolve(plan.session.config)
     let cpu_profile = if resolved_cpu == "native" { lil_host_cpu_profile() } else { "" }
-    let opt_remarks_val = driver_option(plan, "--opt-remarks") ?? { unsafe { keel_env_get("KOVA_OPT_REMARKS") } }
+    let opt_remarks_val = driver_option(plan, "--opt-remarks") ?? { sess.opt_remarks }
     let opt_remarks_active = opt_remarks_val != "" && opt_remarks_val != "none"
-    let no_cache = unsafe { keel_env_get("KOVA_NO_CACHE") } == "1" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || (resolved_cpu == "native" && cpu_profile == "") || opt_remarks_active
+    let no_cache = sess.no_cache || (!plan.session.config.populated && unsafe { keel_env_get("KEEL_NO_CACHE") } == "1") || (resolved_cpu == "native" && cpu_profile == "") || opt_remarks_active
 
     let libraries_buf = buf_new()
     defer { unsafe { keel_buf_free(libraries_buf) } }
@@ -3381,7 +3391,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return qbuild_err("--obs=train requires a native LLVM executable")
         }
         if plan.command != "check" && !emit_obj && !driver_has_option(plan, "--emit-llvm") {
-            let runtime = lil_find_native_runtime_libs(host_llvm_default_roots(), false) catch err { return qbuild_err(err) }
+            let runtime = lil_find_native_runtime_libs_for(host_llvm_default_roots_for(sess), false, sess) catch err { return qbuild_err(err) }
             let archive = host_path_join(host_path_dirname(runtime.full), "libkova_train.a")
             if !scan_file_exists(archive) { return qbuild_err("training runtime not found: " + archive) }
             buf_push_str(libraries_buf, archive + "\n")
@@ -3441,14 +3451,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let wasm_debug = is_wasm_target && driver_has_option(plan, "--wasm-debug")
     let archive = driver_option(plan, "--freestanding-archive") ?? { "" }
-    let bridge = driver_option(plan, "--wasm-bridge") ?? { unsafe { keel_env_get("KOVA_WASM_BRIDGE") } }
+    let bridge = driver_option(plan, "--wasm-bridge") ?? { sess.wasm_bridge }
     let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if wasm_layered { 4 } else { 3 } } else if shared { 2 } else { 1 }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
-        "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } +
+        "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + sess.no_merge_functions +
         pgo_key +
-        "\nprofile=" + unsafe { keel_env_get("KOVA_BENCH_PROFILE_BUILD") } +
-        "\ncgus=" + unsafe { keel_env_get("KOVA_CGU_COUNT") } +
+        "\nprofile=" + sess.bench_profile_build +
+        "\ncgus=" + sess.cgu_count +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
     let is_test_cmd = plan.command == "test"
     let exe_raw_early = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
@@ -3466,6 +3476,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         is_test: is_test_cmd,
         compiler_id: compiler_id,
         env: backend_env,
+        session: sess,
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
@@ -3477,14 +3488,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_early = qbuild_noop_manifest_key(
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
         )
-        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
+        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, sess) {
             kova_obs_cache_stat(mf_hits, 0)
             host_set_build_timing_metric(timings, 7, 0)
             host_set_build_timing_metric(timings, 8, 0)
             host_set_build_timing_metric(timings, 6, 0)
             host_set_build_timing_metric(timings, 9, 1)
             if link_kind_early == 1 { kova_obs_cached_symbols(output_early, obs_mode, release_symbols) }
-            if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
+            if sess.zero_kir_trace {
                 let _ = stage1_stderr(
                     "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
                     " recomputed=0 green=" + i64_text(mf_pkgs) +
@@ -3526,7 +3537,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session) catch err_msg { return qbuild_err(err_msg) }
-    defer graph.destroy()
 
     if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).pkg_name) } }
     defer { if is_test_cmd { unsafe { keel_rt_set_env("KOVA_TEST_PACKAGE", "") } } }
@@ -3545,7 +3555,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let emit_contracts = is_test_cmd || opt_level == 0
     // Concurrent native/Wasm compiles must not replace one another's lazy
     // CBPIR between sidecar validation and object collection.
-    let mut qdb_namespace = if unsafe { keel_env_get("KOVA_SHARE_GENERICS") } == "0" {
+    let mut qdb_namespace = if sess.share_generics == "0" {
         "m22-qdb-local"
     } else { "m22-qdb" }
     if !emit_contracts {
@@ -3563,8 +3573,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Consistent-hash builds must keep Mach-O N_OSO debug-map paths stable
     // across the stage-2/stage-3 fixed-point build. The random fallback
     // directory name otherwise changes LC_UUID and the linker-signed image.
-    let deterministic_fallback = unsafe { keel_env_get("KOVA_CGU_MODE") } == "consistent-hash" ||
-        unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
+    let deterministic_fallback = sess.cgu_mode == "consistent-hash" ||
+        sess.keep_self_link_archive
     let fallback_obj_dir = if deterministic_fallback {
         let tmpdir = unsafe { keel_env_get("TMPDIR") }
         let tmp = unsafe { keel_env_get("TMP") }
@@ -3610,7 +3620,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     defer cfg_alloc.free(cfg_addr, cfg_lay)
     unsafe { ptr_store[QbuildBackendConfig](cfg_addr, 0, cfg) }
 
-    worker_cnt = qbuild_worker_count(graph.user_pkg_ids.len())
+    worker_cnt = qbuild_worker_count(graph.user_pkg_ids.len(), sess)
     if worker_cnt > 1 {
         let wa_lay = Layout { size: builtin.size_of[ArenaMgr]() * worker_cnt, align: builtin.align_of[ArenaMgr]() }
         worker_arenas_addr = wa_alloc.alloc(wa_lay) catch { 0 }
@@ -3625,7 +3635,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let whole_program_prune = !hot_reload && need_objects && !emit_obj && !shared && !export_only &&
         // Retain the same reachable objects that feed the executable link.
-        (base.packs.len() > 0 || unsafe { keel_env_get("KOVA_PRUNE_REACHABLE") } != "0")
+        (base.packs.len() > 0 || sess.prune_reachable != "0")
 
     let mut exec_opts = DagExecOptions.parallel(worker_cnt)
     exec_opts.worker_arenas_addr = worker_arenas_addr
@@ -3771,7 +3781,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             triple: target_triple,
             data_layout: "",
         }
-        let emit_llvm_dir = unsafe { keel_env_get("KOVA_EMIT_LLVM_DIR") }
+        let emit_llvm_dir = sess.emit_llvm_dir
         if emit_llvm_dir == "" {
             let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
             if llvm_only && plan.output_specified {
@@ -3781,7 +3791,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             } else { println(rendered) }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
-            let emit_bootstrap_runtime = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } == "1"
+            let emit_bootstrap_runtime = sess.bootstrap_without_rt_core
             let mut package_index: i64 = 0
             let mut ti: i64 = 0
             while ti < graph.topo_order.len() {
@@ -3825,7 +3835,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                     ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
             } else { println(wire) }
         }
-        qbuild_emit_trace("check", "", rep, 0, 0)
+        qbuild_emit_trace("check", "", rep, 0, 0, sess.zero_kir_trace)
         return 0
     }
 
@@ -3846,7 +3856,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     kova_obs_cache_stat(total_hits, total_misses)
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
 
-    let roots = host_llvm_default_roots()
+    let roots = host_llvm_default_roots_for(sess)
     let test_budget = is_test_cmd && (qbuild_has_test_budget(
         db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
     ) catch err { return qbuild_err(err) })
@@ -3856,12 +3866,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
+        session: sess,
     }
 
     if plan.command == "run" || is_test_cmd {
-        if !hot_reload && !is_test_cmd && opt_level == 0 && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
-            if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args) {
-                qbuild_emit_trace("run", "jit", rep, total_hits, total_misses)
+        let need_obs_env_inject = sess.obs_runtime_dir != "" && ((sess.obs_runtime_dir_injected && sess.daemon_sock != "") || sess.from_daemon)
+        if !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
+            if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args, sess) {
+                qbuild_emit_trace("run", "jit", rep, total_hits, total_misses, sess.zero_kir_trace)
                 return rc
             }
         }
@@ -3870,7 +3882,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let exe_path = host_path_join(run_dir, "program" + unsafe { host_executable_suffix() })
         defer { let _sym = unsafe { keel_remove_file(exe_path + ".kova_sym") }; let _ = unsafe { keel_remove_file(exe_path) }; let _ = unsafe { keel_remove_dir(run_dir) } }
         qbuild_link_native_timed(objects, exe_path, 1, backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
-        qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
+        qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses, sess.zero_kir_trace)
         if sanitize_mem { unsafe { keel_rt_set_env("KOVA_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KOVA_SANITIZE_QUARANTINE", "1") } }
         let replay = driver_option(plan, "--replay") ?? { "" }
@@ -3934,7 +3946,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr + diagnostic) + "}}")
             return status
         }
-        return host_run_inherited(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" })
+        return host_run_inherited_with_obs(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" }, sess.obs_runtime_dir)
     }
 
     let output = output_early
@@ -3953,9 +3965,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         host_set_build_timing_metric(timings, 8, total_misses)
         if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
         if !str_eq(noop_mf_key, "") {
-            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, libraries_str, rep.total_pkgs, total_hits)
+            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits)
         }
-        qbuild_emit_trace("build", "", rep, total_hits, total_misses)
+        qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
         return 0
     }
     if !str_eq(keep_obj_path, "") {
@@ -3969,6 +3981,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
                 libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
+                session: sess,
             }
             qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         }
@@ -4004,7 +4017,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         } else {
             qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
         }
-        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, libraries_str, rep.total_pkgs, objects.len())
+        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()
@@ -4024,6 +4037,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         defer df_bytes.drop()
         qbuild_write_file_bytes(emit_depfile_path, df_bytes) catch werr { return qbuild_err(werr) }
     }
-    qbuild_emit_trace("build", "", rep, total_hits, total_misses)
+    qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
     return 0
 }

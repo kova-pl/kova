@@ -1,10 +1,12 @@
 //! Immutable compiler invocation state shared by the driver and backend.
 package kova_stage1
 
-import std.process.{env_get}
 import std.text.{starts_with, byte_slice}
 import stage1.storage.manifest.{domain_manifest_cpu}
-import runtime_abi.{keel_read_file, keel_rt_host_arch, keel_rt_host_os}
+import runtime_abi.{keel_env_get, keel_read_file, keel_rt_host_arch, keel_rt_host_os}
+import session_config.{
+    CompileSessionConfig, compile_session_config_default, compile_session_config_from_lookup,
+}
 import kova_query_scan.{scan_find_project_root, scan_path_join}
 import daemon_protocol
 import stage1.storage.vec.{DomainVec}
@@ -25,6 +27,7 @@ pub struct CompileSession {
     pub sysroot: String,
     pub target_triple: String,
     pub opts: BackendEnvOptions,
+    pub config: CompileSessionConfig,
 }
 
 pub fn backend_env_options_default() -> BackendEnvOptions {
@@ -43,11 +46,12 @@ pub fn compile_session_new(cwd: String, sysroot: String, target_triple: String) 
         sysroot: sysroot,
         target_triple: target_triple,
         opts: backend_env_options_default(),
+        config: compile_session_config_default(),
     }
 }
 
 fn session_env(name: String) -> String {
-    return env_get(name) ?? { "" }
+    return unsafe { keel_env_get(name) }
 }
 
 fn session_cwd() -> String {
@@ -122,23 +126,40 @@ pub fn compile_session_from_plan_with_env(plan: DriverCommandPlan,
                                           request_env: DomainVec[DaemonEnvPair],
                                           has_request_env: bool) -> CompileSession {
     defer request_env.drop()
-    let target = driver_option(plan, "--target") ?? { session_request_env("KOVA_TARGET", request_env, has_request_env) }
-    let sysroot = session_request_env("KOVA_STD_SYSROOT", request_env, has_request_env)
+    let mut config = compile_session_config_from_lookup(|name: String| {
+        return session_request_env(name, request_env, has_request_env)
+    })
+    config.from_daemon = has_request_env
+    if !config.no_cache && session_request_env("KEEL_NO_CACHE", request_env, has_request_env) == "1" {
+        config.no_cache = true
+    }
+    if !config.cgu_cache_disabled && session_request_env("KEEL_CGU_CACHE", request_env, has_request_env) == "0" {
+        config.cgu_cache_disabled = true
+    }
+    if config.global_cache_dir == "" {
+        config.global_cache_dir = session_request_env("KEEL_GLOBAL_CACHE_DIR", request_env, has_request_env)
+    }
+    let target = driver_option(plan, "--target") ?? { config.target_triple }
+    config.target_triple = target
+    let sysroot = config.std_sysroot
+    if let Some(value) = driver_option(plan, "--backend") { config.debug_backend = value }
+    if let Some(value) = driver_option(plan, "--opt-remarks") { config.opt_remarks = value }
+    if let Some(value) = driver_option(plan, "--wasm-bridge") { config.wasm_bridge = value }
     let mut opts = backend_env_options_default()
     opts.cpu = driver_option(plan, "--cpu") ?? { "" }
-    opts.debug_backend = session_request_env("KOVA_DEBUG_BACKEND", request_env, has_request_env)
-    opts.direct_trace = session_request_env("KOVA_DIRECT_TRACE", request_env, has_request_env) == "1" || session_request_env("KOVA_CGU_TIMINGS", request_env, has_request_env) == "1"
-    let cgu_text = session_request_env("KOVA_CGU_COUNT", request_env, has_request_env)
+    opts.debug_backend = config.debug_backend
+    opts.direct_trace = config.direct_trace || config.cgu_timings
+    let cgu_text = config.cgu_count
     if cgu_text != "" && cgu_text != "auto" {
         opts.cgu_count = builtin.lossy_to[i64](driver_unsigned(cgu_text) ?? 0)
     }
-    opts.std_prune = session_request_env("KOVA_STD_PRUNE", request_env, has_request_env) != "0"
-    if let Some(value) = driver_option(plan, "--backend") { opts.debug_backend = value }
+    opts.std_prune = config.std_prune
     return CompileSession {
         cwd: session_cwd(),
         sysroot: sysroot,
         target_triple: target,
         opts: opts,
+        config: config,
     }
 }
 

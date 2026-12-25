@@ -506,7 +506,7 @@ fn dev_stop_child(child: i64) {
     unsafe { kova_pal_host_stop(child, true) }
 }
 
-fn dev_spawn_child(bin_path: String, cwd: String, program_args: DomainVec[String]) -> i64 {
+fn dev_spawn_child(bin_path: String, cwd: String, program_args: DomainVec[String], obs_runtime_dir: String) -> i64 {
     let args = DomainVec[String].new()
     defer args.drop()
     let abs_bin = hps_absolute(bin_path)
@@ -516,9 +516,18 @@ fn dev_spawn_child(bin_path: String, cwd: String, program_args: DomainVec[String
     let c_argv = dev_build_c_argv(args, storage)
     defer dev_free_c_argv(c_argv, storage)
     if c_argv == 0 { return -1 }
-    let envp = unsafe { keel_rt_host_environ() }
     let use_cwd = if cwd != "" { cwd } else { "." }
-    return unsafe { kova_pal_host_spawn(abs_bin, use_cwd, c_argv, envp, 0) }
+    if obs_runtime_dir == "" {
+        let envp = unsafe { keel_rt_host_environ() }
+        return unsafe { kova_pal_host_spawn(abs_bin, use_cwd, c_argv, envp, 0) }
+    }
+    let changes = DomainVec[HpsEnvironment].new()
+    defer changes.drop()
+    changes.push(HpsEnvironment { name: "KOVA_OBS_RUNTIME_DIR", value: obs_runtime_dir })
+    let custom_envp = hps_child_env(changes, storage)
+    if custom_envp == 0 { return -1 }
+    defer { unsafe { free(custom_envp) } }
+    return unsafe { kova_pal_host_spawn(abs_bin, use_cwd, c_argv, custom_envp, 0) }
 }
 
 fn dev_emit_start(json_mode: bool, out: fn(String) -> bool, entry: String, workspace_root: String,
@@ -725,6 +734,11 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         if exe != "" { exe } else { hps_compiler_path(compiler) }
     }
     let daemon_sock = daemon_resolve_socket(opts.daemon_sock, daemon_compiler_digest(compiler_exe))
+    let obs_runtime_dir = if daemon_env_get("KOVA_OBS_RUNTIME_DIR").is_some() {
+        ""
+    } else {
+        kova_obs_prepare_registration(daemon_sock) ?? { "" }
+    }
     let daemon_session_id = "dev-" + i64_text(unsafe { keel_rt_host_get_pid() })
     let mut events = dev_subscribe(compiler_exe, daemon_sock, daemon_session_id, workspace_root, opts, watch_roots)
     if events < 0 {
@@ -837,7 +851,7 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
                 if active_bin != "" && opts.output == "" && active_bin != built_bin {
                     let _ = unsafe { keel_rt_host_unlink(active_bin) }
                 }
-                let new_pid = dev_spawn_child(built_bin, cwd, opts.program_args)
+                let new_pid = dev_spawn_child(built_bin, cwd, opts.program_args, obs_runtime_dir)
                 let r_elapsed = driver_daemon_now_ms() - rt0
                 if new_pid > 0 {
                     active_pid = new_pid

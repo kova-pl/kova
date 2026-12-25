@@ -7,6 +7,7 @@ import cli_check_governance
 import std.sys.workspace.{ManifestOption, ManifestEntry, manifest_lower_hex, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, domain_manifest_release, domain_workspace_release}
 import runtime_abi
+import session_config.{CompileSessionConfig, compile_session_config_resolve}
 import compile_baseline.s0_perf_baseline.{s0_compile_timing_json}
 import llvm_ir_lower
 import host_platform
@@ -359,7 +360,7 @@ fn hps_gov_fixture(raw: String) -> Result[String, String] {
 }
 
 fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path: String, compiler: String, ack_all: bool,
-    findings: DomainVec[HpsGovFinding]) -> Result[void, String] {
+    findings: DomainVec[HpsGovFinding], sess: CompileSessionConfig) -> Result[void, String] {
     let entry = hps_canonical(if input == "" { "." } else { input })
     let dir = if hps_is_dir(entry) { entry } else { host_path_dirname(entry) }
     let changes = DomainVec[HpsGovChange].new()
@@ -374,7 +375,7 @@ fn hps_gov_evaluate(input: String, ref: String, exact_base: bool, evidence_path:
         changes.push(HpsGovChange { path: hps_gov_field(item, "path"), before: lsp_raw(item, "before"), after: lsp_raw(item, "after") })
     }
     let reviewed = if diff == "" && ref == "" { hps_gov_field(evidence, "diff") } else { diff }
-    let trusted_path = unsafe { keel_env_get("KOVA_CI_GOVERNANCE_ACKS") }
+    let trusted_path = sess.ci_governance_acks
     let acks = DomainVec[String].new()
     defer acks.drop()
     if trusted_path != "" {
@@ -452,7 +453,8 @@ pub fn host_run_governance(plan: DriverCommandPlan, compiler: String, out_stream
         return hps_governance_write("usage: kova check [file|project] --ci-governance [--base-ref <ref>] [--governance-base=<ref>] " +
             "[--governance-evidence=<path>] [--json]\n", out_stream, 0)
     }
-    let mut base = unsafe { keel_env_get("KOVA_CI_GOVERNANCE_BASE") }
+    let sess = compile_session_config_resolve(plan.session.config)
+    let mut base = sess.ci_governance_base
     if base == "" { base = unsafe { keel_env_get("GITHUB_BASE_SHA") } }
     if base == "" {
         let branch = unsafe { keel_env_get("GITHUB_BASE_REF") }
@@ -461,11 +463,11 @@ pub fn host_run_governance(plan: DriverCommandPlan, compiler: String, out_stream
     base = driver_option(plan, "--governance-base") ?? { base }
     let exact = driver_option(plan, "--base-ref")
     if let Some(ref) = exact { base = ref }
-    let evidence = driver_option(plan, "--governance-evidence") ?? { unsafe { keel_env_get("KOVA_CI_GOVERNANCE_EVIDENCE") } }
+    let evidence = driver_option(plan, "--governance-evidence") ?? { sess.ci_governance_evidence }
     let findings = DomainVec[HpsGovFinding].new()
     defer findings.drop()
     let input = plan.inputs.get(0) ?? { "" }
-    hps_gov_evaluate(input, base, exact.is_some(), evidence, compiler, driver_has_option(plan, "--ack-all"), findings) catch error {
+    hps_gov_evaluate(input, base, exact.is_some(), evidence, compiler, driver_has_option(plan, "--ack-all"), findings, sess) catch error {
         return hps_governance_write("error: " + error + "\n", err_stream, 2)
     }
     let status = if findings.is_empty() { 0 } else { 1 }
