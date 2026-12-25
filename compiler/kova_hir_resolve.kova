@@ -299,6 +299,8 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
         eff_flags = eff_flags | HIR_EFF_NO_SUSPEND
     }
 
+    let fn_is_ghost = (eff_flags & HIR_EFF_GHOST) != 0 ||
+        (owner_type_id != HIR_NONE && hir_type_contains_ghost(hir, owner_type_id, 0))
     let p_start = hir_u32(hir.params.len())
     let mut i: i64 = 0
     let mut has_mut_self = false
@@ -313,6 +315,10 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
             eff_self_ty
         } else {
             hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, eff_self_ty, pn.data1)
+        }
+        if !fn_is_ghost && !is_self && hir_type_contains_ghost(hir, pty, 0) {
+            hir.diags.error("E0988", pn.span,
+                "non-ghost function `" + name + "` cannot accept @ghost parameter `" + pname + "`; mark function `@ghost`")
         }
         hir.params.push(HirParam {
             name_sym: hir.pool.intern_sym(pname),
@@ -334,6 +340,10 @@ fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[Syntax
     let effects_of_mask: u64 = hir_resolve_effects_of_mask(hir, p_start, p_len_ast, ann, name, fn_node.span)
 
     let ret_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, eff_self_ty, ret_node)
+    if !fn_is_ghost && hir_type_contains_ghost(hir, ret_ty, 0) {
+        hir.diags.error("E0988", fn_node.span,
+            "non-ghost function `" + name + "` cannot return @ghost type; mark function `@ghost`")
+    }
     let def_id = hir_u32(hir.funcs.len())
     let name_sym = hir.pool.intern_sym(name)
     let export_sym = if !str_eq(ann.export_name, "") {
@@ -2193,6 +2203,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     total_abi += fann.abi_count
                     let fty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, fn_ast.data1)
                     if !fann.is_ghost {
+                        if (td.sema_flags & HIR_TSEMA_GHOST) == 0 && hir_type_contains_ghost(hir, fty, 0) {
+                            hir.diags.error("E0988", fn_ast.span,
+                                "non-ghost field `" + fname + "` cannot have @ghost type; mark field `@ghost`")
+                        }
                         if hir.pool.is_unique(fty) { any_unique = true }
                         if !hir_type_preserves_send(hir, fty, 0) { all_send = false }
                         if !hir_type_preserves_sync(hir, fty, 0) { all_sync = false }

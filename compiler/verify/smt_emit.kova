@@ -176,10 +176,16 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
     }
     if row.kind == HIR_TY_STRUCT {
         let raw_name = hir.pool.sym_text(row.name_sym)
+        let row_pkg = hir.pool.sym_text(row.pkg_sym)
         let def_name = if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
             hir.pool.sym_text(hir.types.index_get(hir_i64(row.def_id)).name_sym)
         } else { raw_name }
-        if (def_name == "GhostSet" || raw_name == "GhostSet" || starts_with(raw_name, "GhostSet$")) && row.extra_len == 1 {
+        let def_pkg = if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+            let dp = hir.pool.sym_text(hir.types.index_get(hir_i64(row.def_id)).pkg_sym)
+            if dp != "" { dp } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+        } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+        let is_axioms_pkg = def_pkg == "std.contracts.axioms"
+        if is_axioms_pkg && (def_name == "GhostSet" || raw_name == "GhostSet" || starts_with(raw_name, "GhostSet$")) && row.extra_len == 1 {
             let ktid = hir.pool.extra_at(row.extra_start)
             let kty = smt_type_from_hir(hir, ktid)
             if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map {
@@ -195,7 +201,7 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
             }
             return smt_type_unsupported("GhostSet[unsupported]")
         }
-        if (def_name == "GhostMap" || raw_name == "GhostMap" || starts_with(raw_name, "GhostMap$")) && row.extra_len == 2 {
+        if is_axioms_pkg && (def_name == "GhostMap" || raw_name == "GhostMap" || starts_with(raw_name, "GhostMap$")) && row.extra_len == 2 {
             let ktid = hir.pool.extra_at(row.extra_start)
             let vtid = hir.pool.extra_at(row.extra_start + 1)
             let kty = smt_type_from_hir(hir, ktid)
@@ -622,7 +628,7 @@ impl SmtScript {
         self.params.push(info)
     }
 
-    pub fn render_base(self, goal_expr: String) -> String {
+    pub fn render_base_prefix(self, goal_expr: String, assert_limit: i64) -> String {
         let mut out = ""
         let mut i: i64 = 0
         while i < self.comments.len() {
@@ -647,8 +653,9 @@ impl SmtScript {
             out = out + "(declare-const " + d.name + " " + d.sort + ")\n"
             i += 1
         }
+        let limit = if assert_limit < 0 || assert_limit > self.asserts.len() { self.asserts.len() } else { assert_limit }
         i = 0
-        while i < self.asserts.len() {
+        while i < limit {
             out = out + "(assert " + self.asserts.index_get(i) + ")\n"
             i += 1
         }
@@ -658,8 +665,12 @@ impl SmtScript {
         return out
     }
 
-    pub fn render_with_get_value(self, goal_expr: String) -> String {
-        let base = self.render_base(goal_expr)
+    pub fn render_base(self, goal_expr: String) -> String {
+        return self.render_base_prefix(goal_expr, self.asserts.len())
+    }
+
+    pub fn render_with_get_value_prefix(self, goal_expr: String, assert_limit: i64) -> String {
+        let base = self.render_base_prefix(goal_expr, assert_limit)
         if self.params.len() == 0 {
             return base + "(get-model)\n"
         }
@@ -671,5 +682,9 @@ impl SmtScript {
             i += 1
         }
         return base + "(get-value (" + vars + "))\n"
+    }
+
+    pub fn render_with_get_value(self, goal_expr: String) -> String {
+        return self.render_with_get_value_prefix(goal_expr, self.asserts.len())
     }
 }

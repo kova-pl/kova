@@ -16,15 +16,17 @@ import stage1.kova_hir_model.{
     HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CHAR, HIR_EXPR_ENUM_CTOR,
-    HIR_EXPR_FIELD, HIR_EXPR_GHOST, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
+    HIR_EXPR_FIELD, HIR_EXPR_FLOAT, HIR_EXPR_GHOST, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_MATCH, HIR_EXPR_METHOD_CALL,
-    HIR_EXPR_ORELSE, HIR_EXPR_STRUCT_LIT, HIR_EXPR_TUPLE_LIT,
+    HIR_EXPR_ORELSE, HIR_EXPR_STR, HIR_EXPR_STRUCT_LIT, HIR_EXPR_TUPLE_LIT,
     HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
     HIR_PAT_BIND, HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE,
     HIR_PAT_VARIANT, HIR_PAT_WILDCARD,
+    HIR_SFLAG_GHOST,
     HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
     HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
     HIR_STMT_RETURN, HIR_STMT_TRUSTED_PREMISE, HIR_STMT_WHILE,
+    hir_expr_targets_ghost,
 }
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
@@ -186,6 +188,7 @@ struct PendingVc {
     pco_fact_kind: String,
     span: AstSpan,
     goal_expr: String,
+    assert_count: i64,
 }
 
 struct SymState {
@@ -300,6 +303,7 @@ struct VerifyCtx {
     unroll_bound: i64,
     inline_depth: i64,
     in_contract_eval: bool,
+    in_ghost_eval: bool,
     proof_mode: String,
     unsupported: String,
     call_stack: DomainVec[u32],
@@ -347,6 +351,7 @@ impl VerifyCtx {
             pco_fact_kind: pco_kind,
             span: span,
             goal_expr: goal_expr,
+            assert_count: self.script.asserts.len(),
         })
     }
 
@@ -379,6 +384,28 @@ fn tuple_key(prefix: String, idx: i64) -> String {
     return prefix + ".t." + fmt_i64(idx)
 }
 
+fn rebase_sym_val_prefix(val: SymVal, src_prefix: String, dst_prefix: String) -> SymVal {
+    if val.prefix == "" || src_prefix == "" || dst_prefix == "" || src_prefix == dst_prefix {
+        return val
+    }
+    if val.prefix == src_prefix {
+        let mut out = val
+        out.prefix = dst_prefix
+        if out.expr == src_prefix { out.expr = dst_prefix }
+        return out
+    }
+    let tag = src_prefix + "."
+    if starts_with(val.prefix, tag) {
+        let mut out = val
+        let suffix = byte_slice(val.prefix, byte_len(tag), byte_len(val.prefix))
+        let new_pfx = dst_prefix + "." + suffix
+        out.prefix = new_pfx
+        if out.expr == val.prefix { out.expr = new_pfx }
+        return out
+    }
+    return val
+}
+
 fn copy_aggregate_fields_between(dst_st: SymState, dst_prefix: String,
                                  src_st: SymState, src_prefix: String) -> void {
     if src_prefix == "" || dst_prefix == "" { return }
@@ -390,7 +417,7 @@ fn copy_aggregate_fields_between(dst_st: SymState, dst_prefix: String,
         let k = src_st.keys.index_get(i)
         if starts_with(k, tag) {
             let suffix = byte_slice(k, tag_len, byte_len(k))
-            let val = src_st.vals.index_get(i)
+            let val = rebase_sym_val_prefix(src_st.vals.index_get(i), src_prefix, dst_prefix)
             dst_st.set(dst_prefix + "." + suffix, val)
         }
         i += 1
@@ -631,7 +658,7 @@ fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
                     ctx = nc
                     dst_st.set(pfx + "." + suf, mv)
                 } else {
-                    dst_st.set(pfx + "." + suf, va)
+                    dst_st.set(pfx + "." + suf, rebase_sym_val_prefix(va, a.prefix, pfx))
                 }
             }
             i += 1
@@ -644,7 +671,7 @@ fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
                 if starts_with(kb, tag_b) {
                     let suf = byte_slice(kb, byte_len(tag_b), byte_len(kb))
                     if dst_st.get(pfx + "." + suf).is_none() {
-                        dst_st.set(pfx + "." + suf, st_b.vals.index_get(i))
+                        dst_st.set(pfx + "." + suf, rebase_sym_val_prefix(st_b.vals.index_get(i), b.prefix, pfx))
                     }
                 }
                 i += 1
@@ -768,8 +795,7 @@ fn assign_sym_val_guarded(mut ctx: VerifyCtx, mut st: SymState, key: String,
     if active == "true" || st.get(key).is_none() {
         if new_val.ty.is_struct || new_val.ty.is_tuple || new_val.ty.is_option || new_val.ty.is_result || new_val.ty.is_ghost_map {
             copy_aggregate_fields(st, key, new_val.prefix)
-            let mut bound = new_val
-            bound.prefix = key
+            let bound = rebase_sym_val_prefix(new_val, new_val.prefix, key)
             st.set(key, bound)
         } else if new_val.ty.is_array || new_val.ty.is_ghost_set || new_val.ty.is_void {
             st.set(key, new_val)
@@ -939,9 +965,11 @@ fn eval_pattern_match(mut ctx: VerifyCtx, mut st: SymState, pat_id: u32,
     if p.kind == HIR_PAT_BIND {
         if p.local_id != HIR_NONE {
             let lk = local_key(p.local_id)
-            st.set(lk, scrut)
             if scrut.prefix != "" && scrut.prefix != lk {
                 copy_aggregate_fields(st, lk, scrut.prefix)
+                st.set(lk, rebase_sym_val_prefix(scrut, scrut.prefix, lk))
+            } else {
+                st.set(lk, scrut)
             }
         }
         return ("true", ctx)
@@ -1367,6 +1395,23 @@ fn make_ghost_map_val(mut ctx: VerifyCtx, st: SymState, ty: SmtType, tid: TypeId
     return (SymVal { expr: dom_s, len_expr: "", prefix: pfx, ty: ty, hir_tid: tid }, ctx)
 }
 
+fn hir_type_is_std_axioms(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.type_row(tid)
+    let row_pkg = hir.pool.sym_text(row.pkg_sym)
+    let def_pkg = if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let dp = hir.pool.sym_text(hir.types.index_get(hir_i64(row.def_id)).pkg_sym)
+        if dp != "" { dp } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+    } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+    return def_pkg == "std.contracts.axioms"
+}
+
+fn hir_fn_is_std_axioms(hir: TypedHir, f: HirFunc) -> bool {
+    if f.is_extern { return false }
+    let lstr = hir.pool.sym_text(f.link_sym)
+    return starts_with(lstr, "kova_fn_std_contracts_axioms__")
+}
+
 fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (bool, SymVal, VerifyCtx) {
     let callee_id = e.data0
     if callee_id == HIR_NONE || hir_i64(callee_id) >= ctx.hir.funcs.len() {
@@ -1381,7 +1426,9 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
 
     let mut is_gset_owner = ret_ty.is_ghost_set
     let mut is_gmap_owner = ret_ty.is_ghost_map
-    if !is_gset_owner && !is_gmap_owner && callee.owner_type_id != HIR_NONE && hir_i64(callee.owner_type_id) < ctx.hir.pool.types.len() {
+    if !is_gset_owner && !is_gmap_owner && callee.owner_type_id != HIR_NONE &&
+       hir_i64(callee.owner_type_id) < ctx.hir.pool.types.len() &&
+       hir_type_is_std_axioms(ctx.hir, callee.owner_type_id) {
         let orow = ctx.hir.pool.type_row(callee.owner_type_id)
         let oname = if orow.def_id != HIR_NONE && hir_i64(orow.def_id) < ctx.hir.types.len() {
             ctx.hir.pool.sym_text(ctx.hir.types.index_get(hir_i64(orow.def_id)).name_sym)
@@ -1539,7 +1586,7 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
     }
 
     // ── Native 16-Axiom Kernel (`std.contracts.axioms`) ───────────────────────
-    if starts_with(mname, "axiom_") {
+    if starts_with(mname, "axiom_") && hir_fn_is_std_axioms(ctx.hir, callee) {
         let u64_max = "(_ bv18446744073709551615 64)"
         let u64_0 = "(_ bv0 64)"
         let u64_1 = "(_ bv1 64)"
@@ -2071,6 +2118,10 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let fstart = hir_i64(e.data1)
         let flen = hir_i64(e.data2)
         let tid = smt_unwrap_ref(ctx.hir, e.type_id)
+        let ty = smt_type_from_hir(ctx.hir, tid)
+        if ty.is_ghost_set || ty.is_ghost_map {
+            return (sym_void(), ctx.fail_unsupported("cannot construct GhostSet/GhostMap with raw struct literal; use `.empty()` / `.with_default(...)`"))
+        }
         let trow = ctx.hir.pool.type_row(tid)
         if trow.def_id == HIR_NONE || hir_i64(trow.def_id) >= ctx.hir.types.len() {
             return (sym_void(), ctx.fail_unsupported("missing struct def for struct literal"))
@@ -2087,11 +2138,14 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
             ctx = nc
             if ctx.unsupported != "" { return (sym_void(), ctx) }
             let fk = field_key(pfx, fname)
-            st.set(fk, fv)
-            if fv.prefix != "" { copy_aggregate_fields(st, fk, fv.prefix) }
+            if fv.prefix != "" {
+                copy_aggregate_fields(st, fk, fv.prefix)
+                st.set(fk, rebase_sym_val_prefix(fv, fv.prefix, fk))
+            } else {
+                st.set(fk, fv)
+            }
             fi += 1
         }
-        let ty = smt_type_from_hir(ctx.hir, tid)
         return (SymVal { expr: pfx, len_expr: "", prefix: pfx, ty: ty, hir_tid: tid }, ctx)
     }
     if e.kind == HIR_EXPR_TUPLE_LIT {
@@ -2106,8 +2160,12 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
             ctx = nc
             if ctx.unsupported != "" { return (sym_void(), ctx) }
             let tk = tuple_key(pfx, ti)
-            st.set(tk, fv)
-            if fv.prefix != "" { copy_aggregate_fields(st, tk, fv.prefix) }
+            if fv.prefix != "" {
+                copy_aggregate_fields(st, tk, fv.prefix)
+                st.set(tk, rebase_sym_val_prefix(fv, fv.prefix, tk))
+            } else {
+                st.set(tk, fv)
+            }
             ti += 1
         }
         let ty = smt_type_from_hir(ctx.hir, e.type_id)
@@ -2169,8 +2227,12 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
                 ctx = nc
                 if ctx.unsupported != "" { return (sym_void(), ctx) }
                 let sub_k = if vname == "Err" { pfx + ".err" } else { pfx + ".val" }
-                st.set(sub_k, pv)
-                if pv.prefix != "" { copy_aggregate_fields(st, sub_k, pv.prefix) }
+                if pv.prefix != "" {
+                    copy_aggregate_fields(st, sub_k, pv.prefix)
+                    st.set(sub_k, rebase_sym_val_prefix(pv, pv.prefix, sub_k))
+                } else {
+                    st.set(sub_k, pv)
+                }
             }
             return (SymVal { expr: tag_s, len_expr: "", prefix: pfx, ty: ty, hir_tid: e.type_id }, ctx)
         }
@@ -2361,7 +2423,25 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         acc_st.destroy()
         return (acc_val, ctx)
     }
-    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
+    if e.kind == HIR_EXPR_GHOST {
+        let saved_g = ctx.in_ghost_eval
+        let pre_ret = st.returned
+        let pre_brk = st.broken
+        let pre_cont = st.continued
+        ctx.in_ghost_eval = true
+        let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
+        ctx = nc
+        ctx.in_ghost_eval = saved_g
+        if ctx.unsupported == "" &&
+           (end_st.returned != pre_ret || end_st.broken != pre_brk || end_st.continued != pre_cont) {
+            end_st.destroy()
+            return (sym_void(), ctx.fail_unsupported("ghost block cannot alter runtime control flow"))
+        }
+        copy_state_into(mut st, end_st)
+        end_st.destroy()
+        return (bv, ctx)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE {
         let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
         ctx = nc
         copy_state_into(mut st, end_st)
@@ -2774,7 +2854,13 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
         return (st, ctx)
     }
 
+    if ctx.in_ghost_eval && (s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_BREAK || s.kind == HIR_STMT_CONTINUE) {
+        return (st, ctx.fail_unsupported("ghost block cannot execute runtime control-flow jump"))
+    }
     if s.kind == HIR_STMT_LET {
+        if (s.flags & HIR_SFLAG_GHOST) != 0 && s.data3 != HIR_NONE {
+            return (st, ctx.fail_unsupported("@ghost let cannot have a diverging `else` branch"))
+        }
         let (iv, nc) = eval_expr(ctx, mut st, s.data1)
         ctx = nc
         if ctx.unsupported != "" { return (st, ctx) }
@@ -2833,6 +2919,9 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
     }
 
     if s.kind == HIR_STMT_ASSIGN {
+        if ctx.in_ghost_eval && (s.flags & HIR_SFLAG_GHOST) == 0 && !hir_expr_targets_ghost(ctx.hir, s.data1, 0) {
+            return (st, ctx.fail_unsupported("ghost block cannot mutate non-ghost runtime state"))
+        }
         let op = hir_i64(s.data0)
         let lhs_e = ctx.hir.exprs.index_get(hir_i64(s.data1))
         let (rv, n1) = eval_expr(ctx, mut st, s.data2)
@@ -2915,9 +3004,7 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
                 st.has_ret = true
                 if rv.prefix != "" {
                     copy_aggregate_fields(st, "RET", rv.prefix)
-                    let mut bound = rv
-                    bound.prefix = "RET"
-                    st.ret_val = bound
+                    st.ret_val = rebase_sym_val_prefix(rv, rv.prefix, "RET")
                 } else {
                     st.ret_val = rv
                 }
@@ -3028,97 +3115,247 @@ fn u64_to_hex16(v: u64) -> String {
     return out
 }
 
-fn hash_hir_expr(hir: TypedHir, eid: u32, mut h: u64, depth: i64) -> u64 {
+fn hash_hir_pat(hir: TypedHir, pid: u32, mut h: u64, depth: i64) -> u64 {
+    if depth > 32 || pid == HIR_NONE || hir_i64(pid) >= hir.pats.len() { return fnv64_mix(h, 0) }
+    let p = hir.pats.index_get(hir_i64(pid))
+    h = fnv64_mix(h, builtin.to[u64](p.kind))
+    h = fnv64_mix(h, builtin.to[u64](p.flags))
+    h = fnv64_mix(h, builtin.to[u64](p.type_id))
+    if p.kind == HIR_PAT_LIT {
+        h = fnv64_mix(h, builtin.to[u64](p.data0))
+        if p.data0 != HIR_NONE && hir_i64(p.data0) < hir.exprs.len() {
+            let le = hir.exprs.index_get(hir_i64(p.data0))
+            if le.kind == HIR_EXPR_INT || le.kind == HIR_EXPR_CHAR || le.kind == HIR_EXPR_STR {
+                h = fnv64_str(h, hir.pool.sym_text(le.data0))
+            } else {
+                h = fnv64_mix(h, builtin.to[u64](le.data0))
+            }
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_VARIANT {
+        h = fnv64_str(h, hir.pool.sym_text(p.data0))
+        let slen = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < slen {
+            h = hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data1) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR {
+        let plen = hir_i64(p.data1)
+        let mut i: i64 = 0
+        while i < plen {
+            h = hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let pcnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < pcnt {
+            h = fnv64_str(h, hir.pool.sym_text(hir.extra_u32.index_get(hir_i64(p.data0) + i * 2)))
+            h = hash_hir_pat(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    return fnv64_mix(h, builtin.to[u64](p.local_id))
+}
+
+fn fn_vec_contains(v: DomainVec[u32], id: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == id { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                 eid: u32, mut h: u64, depth: i64) -> u64 {
     if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return fnv64_mix(h, 0) }
     let e = hir.exprs.index_get(hir_i64(eid))
     h = fnv64_mix(h, builtin.to[u64](e.kind))
     h = fnv64_mix(h, builtin.to[u64](e.flags))
     h = fnv64_mix(h, builtin.to[u64](e.type_id))
-    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR {
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_FLOAT {
         return fnv64_str(h, hir.pool.sym_text(e.data0))
     }
     if e.kind == HIR_EXPR_BOOL {
         return fnv64_mix(h, builtin.to[u64](e.data0))
     }
-    if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL {
+    if e.kind == HIR_EXPR_LOCAL {
         return fnv64_mix(h, builtin.to[u64](e.data0))
+    }
+    if e.kind == HIR_EXPR_GLOBAL {
+        h = fnv64_mix(h, builtin.to[u64](e.data0))
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+            let g = hir.globals.index_get(hir_i64(e.data0))
+            h = fnv64_str(h, hir.pool.sym_text(g.name_sym))
+            h = fnv64_mix(h, if g.is_const { 1 } else { 0 })
+            h = fnv64_mix(h, if g.has_const_int { 1 } else { 0 })
+            h = fnv64_mix(h, builtin.bitcast[u64](g.const_int))
+            if g.const_str_sym != HIR_NONE {
+                h = fnv64_str(h, hir.pool.sym_text(g.const_str_sym))
+            }
+            if g.init_expr != HIR_NONE {
+                h = hash_hir_expr(hir, contracts, visited_fns, g.init_expr, h, depth + 1)
+            }
+        }
+        return h
     }
     if e.kind == HIR_EXPR_UNARY {
         h = fnv64_mix(h, builtin.to[u64](e.data0))
-        return hash_hir_expr(hir, e.data1, h, depth + 1)
+        return hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
     }
     if e.kind == HIR_EXPR_BINARY {
         h = fnv64_mix(h, builtin.to[u64](e.data0))
-        h = hash_hir_expr(hir, e.data1, h, depth + 1)
-        return hash_hir_expr(hir, e.data2, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+        return hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
     }
     if e.kind == HIR_EXPR_FIELD {
-        h = hash_hir_expr(hir, e.data0, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
         return fnv64_str(h, hir.pool.sym_text(e.data1))
     }
     if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE {
-        h = hash_hir_expr(hir, e.data0, h, depth + 1)
-        return hash_hir_expr(hir, e.data1, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        return hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
     }
     if e.kind == HIR_EXPR_CAST {
-        return hash_hir_expr(hir, e.data0, h, depth + 1)
+        return hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
     }
     if e.kind == HIR_EXPR_IF {
-        h = hash_hir_expr(hir, e.data0, h, depth + 1)
-        h = hash_hir_block(hir, e.data1, h, depth + 1)
-        return hash_hir_expr(hir, e.data2, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        h = hash_hir_block(hir, contracts, visited_fns, e.data1, h, depth + 1)
+        return hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        let astart = hir_i64(e.data1)
+        let alen = hir_i64(e.data2)
+        h = fnv64_mix(h, builtin.to[u64](e.data2))
+        let mut ai: i64 = 0
+        while ai < alen {
+            h = hash_hir_pat(hir, hir.extra_u32.index_get(astart + ai * 3), h, depth + 1)
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 1), h, depth + 1)
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(astart + ai * 3 + 2), h, depth + 1)
+            ai += 1
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        h = fnv64_str(h, hir.pool.sym_text(e.data0))
+        return hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT {
+        h = fnv64_mix(h, builtin.to[u64](e.data1))
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT {
+        h = fnv64_mix(h, builtin.to[u64](e.data1))
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data1) {
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data0) + i), h, depth + 1)
+            i += 1
+        }
+        return h
     }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
-        return hash_hir_block(hir, e.data0, h, depth + 1)
+        return hash_hir_block(hir, contracts, visited_fns, e.data0, h, depth + 1)
     }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
         h = fnv64_mix(h, builtin.to[u64](e.data0))
         h = fnv64_mix(h, builtin.to[u64](e.data2))
         let mut i: i64 = 0
         while i < hir_i64(e.data2) {
-            h = hash_hir_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), h, depth + 1)
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data1) + i), h, depth + 1)
             i += 1
+        }
+        if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
+           (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() &&
+           visited_fns.len() < 16 && !fn_vec_contains(visited_fns, e.data0) {
+            visited_fns.push(e.data0)
+            let cf = hir.funcs.index_get(hir_i64(e.data0))
+            h = fnv64_str(h, hir.pool.sym_text(cf.link_sym))
+            if cf.body_id != HIR_NONE && hir_i64(cf.body_id) < hir.bodies.len() {
+                let cbody = hir.bodies.index_get(hir_i64(cf.body_id))
+                h = hash_hir_block(hir, contracts, visited_fns, cbody.root_block, h, depth + 1)
+            }
+            let mut ci: i64 = 0
+            while ci < contracts.len() {
+                let c = contracts.index_get(ci)
+                if c.owner_id == e.data0 {
+                    h = fnv64_mix(h, builtin.to[u64](c.kind))
+                    h = fnv64_str(h, c.source_text)
+                    h = hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, depth + 1)
+                }
+                ci += 1
+            }
         }
         return h
     }
     return h
 }
 
-fn hash_hir_stmt(hir: TypedHir, sid: u32, mut h: u64, depth: i64) -> u64 {
+fn hash_hir_stmt(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                 sid: u32, mut h: u64, depth: i64) -> u64 {
     if depth > 48 || sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { return h }
     let s = hir.stmts.index_get(hir_i64(sid))
     h = fnv64_mix(h, builtin.to[u64](s.kind))
     h = fnv64_mix(h, builtin.to[u64](s.flags))
     if s.kind == HIR_STMT_LET {
-        h = hash_hir_expr(hir, s.data1, h, depth + 1)
-        if s.data3 != HIR_NONE { h = hash_hir_block(hir, s.data3, h, depth + 1) }
+        h = hash_hir_pat(hir, s.data0, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data1, h, depth + 1)
+        if s.data3 != HIR_NONE { h = hash_hir_block(hir, contracts, visited_fns, s.data3, h, depth + 1) }
     } else if s.kind == HIR_STMT_ASSIGN {
         h = fnv64_mix(h, builtin.to[u64](s.data0))
-        h = hash_hir_expr(hir, s.data1, h, depth + 1)
-        h = hash_hir_expr(hir, s.data2, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data1, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data2, h, depth + 1)
     } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_TRUSTED_PREMISE {
-        h = hash_hir_expr(hir, s.data0, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
     } else if s.kind == HIR_STMT_WHILE {
-        h = hash_hir_expr(hir, s.data0, h, depth + 1)
-        h = hash_hir_block(hir, s.data1, h, depth + 1)
+        let mut ci: i64 = 0
+        while ci < contracts.len() {
+            let c = contracts.index_get(ci)
+            if c.kind == HIR_CONTRACT_LOOP_INVARIANT && c.owner_id == sid {
+                h = fnv64_mix(h, builtin.to[u64](c.kind))
+                h = fnv64_str(h, c.source_text)
+                h = hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, depth + 1)
+            }
+            ci += 1
+        }
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
+        h = hash_hir_block(hir, contracts, visited_fns, s.data1, h, depth + 1)
     } else if s.kind == HIR_STMT_FOR {
-        h = hash_hir_expr(hir, s.data0, h, depth + 1)
-        h = hash_hir_expr(hir, s.data2, h, depth + 1)
-        h = hash_hir_block(hir, s.data1, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data0, h, depth + 1)
+        h = hash_hir_expr(hir, contracts, visited_fns, s.data2, h, depth + 1)
+        h = hash_hir_block(hir, contracts, visited_fns, s.data1, h, depth + 1)
     }
     return h
 }
 
-fn hash_hir_block(hir: TypedHir, blk_id: u32, mut h: u64, depth: i64) -> u64 {
+fn hash_hir_block(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: DomainVec[u32],
+                  blk_id: u32, mut h: u64, depth: i64) -> u64 {
     if depth > 48 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return h }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
     h = fnv64_mix(h, builtin.to[u64](blk.stmt_len))
     let mut i: i64 = 0
     while i < hir_i64(blk.stmt_len) {
-        h = hash_hir_stmt(hir, hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i), h, depth + 1)
+        h = hash_hir_stmt(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i), h, depth + 1)
         i += 1
     }
-    return hash_hir_expr(hir, blk.tail_expr, h, depth + 1)
+    return hash_hir_expr(hir, contracts, visited_fns, blk.tail_expr, h, depth + 1)
 }
 
 pub fn hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32) -> String {
@@ -3135,9 +3372,11 @@ pub fn hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_i
         pi += 1
     }
     h = fnv64_mix(h, builtin.to[u64](f.ret_type))
+    let visited_fns = DomainVec[u32].with_capacity(8)
+    visited_fns.push(fn_id)
     if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
         let body = hir.bodies.index_get(hir_i64(f.body_id))
-        h = hash_hir_block(hir, body.root_block, h, 0)
+        h = hash_hir_block(hir, contracts, visited_fns, body.root_block, h, 0)
     }
     let mut ci: i64 = 0
     while ci < contracts.len() {
@@ -3145,9 +3384,11 @@ pub fn hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_i
         if c.owner_id == fn_id || c.kind == HIR_CONTRACT_INVARIANT {
             h = fnv64_mix(h, builtin.to[u64](c.kind))
             h = fnv64_str(h, c.source_text)
+            h = hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, 0)
         }
         ci += 1
     }
+    visited_fns.destroy()
     return u64_to_hex16(h)
 }
 
@@ -3162,8 +3403,75 @@ fn hir_vc_expr_fingerprint(fn_fp: String, vc_name: String, detail: String, span:
     return u64_to_hex16(h)
 }
 
+fn expr_has_trusted_premise(hir: TypedHir, eid: u32, depth: i64) -> bool {
+    if depth > 48 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let ex = hir.exprs.index_get(hir_i64(eid))
+    if ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_GHOST || ex.kind == HIR_EXPR_WITH {
+        return block_has_trusted_premise(hir, ex.data0, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_IF {
+        return expr_has_trusted_premise(hir, ex.data0, depth + 1) ||
+            block_has_trusted_premise(hir, ex.data1, depth + 1) ||
+            expr_has_trusted_premise(hir, ex.data2, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_MATCH {
+        if expr_has_trusted_premise(hir, ex.data0, depth + 1) { return true }
+        let astart = hir_i64(ex.data1)
+        let alen = hir_i64(ex.data2)
+        let mut ai: i64 = 0
+        while ai < alen {
+            if expr_has_trusted_premise(hir, hir.extra_u32.index_get(astart + ai * 3 + 1), depth + 1) ||
+               expr_has_trusted_premise(hir, hir.extra_u32.index_get(astart + ai * 3 + 2), depth + 1) {
+                return true
+            }
+            ai += 1
+        }
+        return false
+    }
+    if ex.kind == HIR_EXPR_ORELSE || ex.kind == HIR_EXPR_INDEX {
+        return expr_has_trusted_premise(hir, ex.data0, depth + 1) || expr_has_trusted_premise(hir, ex.data1, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_BINARY {
+        return expr_has_trusted_premise(hir, ex.data1, depth + 1) || expr_has_trusted_premise(hir, ex.data2, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_UNARY || ex.kind == HIR_EXPR_ENUM_CTOR {
+        return expr_has_trusted_premise(hir, ex.data1, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
+        return expr_has_trusted_premise(hir, ex.data0, depth + 1)
+    }
+    if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(ex.data2) {
+            if expr_has_trusted_premise(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), depth + 1) { return true }
+            ai += 1
+        }
+        return false
+    }
+    if ex.kind == HIR_EXPR_TUPLE_LIT {
+        let mut ai: i64 = 0
+        while ai < hir_i64(ex.data1) {
+            if expr_has_trusted_premise(hir, hir.extra_u32.index_get(hir_i64(ex.data0) + ai), depth + 1) { return true }
+            ai += 1
+        }
+        return false
+    }
+    if ex.kind == HIR_EXPR_ARRAY_LIT {
+        if (ex.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return expr_has_trusted_premise(hir, ex.data2, depth + 1)
+        }
+        let mut ai: i64 = 0
+        while ai < hir_i64(ex.data1) {
+            if expr_has_trusted_premise(hir, hir.extra_u32.index_get(hir_i64(ex.data0) + ai), depth + 1) { return true }
+            ai += 1
+        }
+        return false
+    }
+    return false
+}
+
 fn block_has_trusted_premise(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
-    if depth > 32 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    if depth > 48 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
     let mut i: i64 = 0
     while i < hir_i64(blk.stmt_len) {
@@ -3172,17 +3480,228 @@ fn block_has_trusted_premise(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
         if sid == HIR_NONE || hir_i64(sid) >= hir.stmts.len() { continue }
         let s = hir.stmts.index_get(hir_i64(sid))
         if s.kind == HIR_STMT_TRUSTED_PREMISE { return true }
-        if s.kind == HIR_STMT_EXPR && s.data0 != HIR_NONE && hir_i64(s.data0) < hir.exprs.len() {
-            let ex = hir.exprs.index_get(hir_i64(s.data0))
-            if ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_GHOST || ex.kind == HIR_EXPR_WITH {
-                if block_has_trusted_premise(hir, ex.data0, depth + 1) { return true }
-            }
-        }
-        if s.kind == HIR_STMT_WHILE || s.kind == HIR_STMT_FOR {
-            if block_has_trusted_premise(hir, s.data1, depth + 1) { return true }
+        if s.kind == HIR_STMT_LET {
+            if expr_has_trusted_premise(hir, s.data1, depth + 1) { return true }
+            if s.data3 != HIR_NONE && block_has_trusted_premise(hir, s.data3, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_ASSIGN {
+            if expr_has_trusted_premise(hir, s.data1, depth + 1) || expr_has_trusted_premise(hir, s.data2, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN {
+            if expr_has_trusted_premise(hir, s.data0, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_WHILE {
+            if expr_has_trusted_premise(hir, s.data0, depth + 1) || block_has_trusted_premise(hir, s.data1, depth + 1) { return true }
+        } else if s.kind == HIR_STMT_FOR {
+            if expr_has_trusted_premise(hir, s.data0, depth + 1) ||
+               expr_has_trusted_premise(hir, s.data2, depth + 1) ||
+               block_has_trusted_premise(hir, s.data1, depth + 1) { return true }
         }
     }
+    return expr_has_trusted_premise(hir, blk.tail_expr, depth + 1)
+}
+
+fn type_has_any_invariant(hir: TypedHir, contracts: DomainVec[HirContract], raw_tid: TypeId, depth: i64) -> bool {
+    if depth > 6 || raw_tid == HIR_NONE { return false }
+    let tid = smt_unwrap_ref(hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let invs = find_struct_invariants(contracts, row.def_id)
+        let has = invs.len() > 0
+        invs.destroy()
+        if has { return true }
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if type_has_any_invariant(hir, contracts, fd.type_id, depth + 1) { return true }
+            fi += 1
+        }
+        return false
+    }
+    if row.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(row.extra_len) {
+            if type_has_any_invariant(hir, contracts, hir.pool.extra_at(row.extra_start + builtin.truncate[u32](ti)), depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+        return false
+    }
+    if row.kind == HIR_TY_OPT {
+        return type_has_any_invariant(hir, contracts, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_RES {
+        return type_has_any_invariant(hir, contracts, row.first, depth + 1) ||
+            type_has_any_invariant(hir, contracts, row.second, depth + 1)
+    }
     return false
+}
+
+fn assume_nested_struct_invariants(mut ctx: VerifyCtx, mut st: SymState, raw_tid: TypeId,
+                                   val: SymVal, path_guard: String, depth: i64) -> VerifyCtx {
+    if depth > 6 || raw_tid == HIR_NONE || ctx.unsupported != "" { return ctx }
+    let tid = smt_unwrap_ref(ctx.hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= ctx.hir.pool.types.len() { return ctx }
+    let row = ctx.hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
+        let invs = find_struct_invariants(ctx.contracts, row.def_id)
+        let mut ii: i64 = 0
+        while ii < invs.len() {
+            let ic = ctx.contracts.index_get(invs.index_get(ii))
+            ctx.in_contract_eval = true
+            ctx.has_self_override = true
+            ctx.self_override_local = ic.result_local
+            ctx.self_override_val = val
+            let (iv, n2) = eval_expr(ctx, mut st, ic.expr_id)
+            ctx = n2
+            ctx.has_self_override = false
+            ctx.in_contract_eval = false
+            if ctx.unsupported != "" {
+                invs.destroy()
+                return ctx
+            }
+            ctx.script.add_assert(smt_implies(path_guard, iv.expr))
+            ii += 1
+        }
+        invs.destroy()
+        if val.prefix != "" {
+            let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                if let Some(fv) = st.get(field_key(val.prefix, fname)) {
+                    ctx = assume_nested_struct_invariants(ctx, mut st, fd.type_id, fv, path_guard, depth + 1)
+                    if ctx.unsupported != "" { return ctx }
+                }
+                fi += 1
+            }
+        }
+        return ctx
+    }
+    if row.kind == HIR_TY_TUPLE && val.prefix != "" {
+        let mut ti: i64 = 0
+        while ti < hir_i64(row.extra_len) {
+            let etid = ctx.hir.pool.extra_at(row.extra_start + builtin.truncate[u32](ti))
+            if let Some(ev) = st.get(tuple_key(val.prefix, ti)) {
+                ctx = assume_nested_struct_invariants(ctx, mut st, etid, ev, path_guard, depth + 1)
+                if ctx.unsupported != "" { return ctx }
+            }
+            ti += 1
+        }
+        return ctx
+    }
+    if (row.kind == HIR_TY_OPT || row.kind == HIR_TY_RES) && val.prefix != "" {
+        let tag_v = st.get(val.prefix + ".tag") ?? { sym_bool(val.expr) }
+        if row.first != HIR_NONE && row.first != HIR_TID_VOID {
+            if let Some(ov) = st.get(val.prefix + ".val") {
+                ctx = assume_nested_struct_invariants(ctx, mut st, row.first, ov, smt_and(path_guard, tag_v.expr), depth + 1)
+                if ctx.unsupported != "" { return ctx }
+            }
+        }
+        if row.kind == HIR_TY_RES && row.second != HIR_NONE && row.second != HIR_TID_VOID {
+            if let Some(ev) = st.get(val.prefix + ".err") {
+                ctx = assume_nested_struct_invariants(ctx, mut st, row.second, ev, smt_and(path_guard, smt_not(tag_v.expr)), depth + 1)
+                if ctx.unsupported != "" { return ctx }
+            }
+        }
+    }
+    return ctx
+}
+
+fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_tid: TypeId,
+                                    val: SymVal, vc_prefix: String, label_prefix: String,
+                                    path_guard: String, depth: i64) -> VerifyCtx {
+    if depth > 6 || raw_tid == HIR_NONE || ctx.unsupported != "" { return ctx }
+    let tid = smt_unwrap_ref(ctx.hir, raw_tid)
+    if tid == HIR_NONE || hir_i64(tid) >= ctx.hir.pool.types.len() { return ctx }
+    let row = ctx.hir.pool.type_row(tid)
+    if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
+        let invs = find_struct_invariants(ctx.contracts, row.def_id)
+        let mut ii: i64 = 0
+        while ii < invs.len() {
+            let ic = ctx.contracts.index_get(invs.index_get(ii))
+            ctx.in_contract_eval = true
+            ctx.has_self_override = true
+            ctx.self_override_local = ic.result_local
+            ctx.self_override_val = val
+            let (iv, n2) = eval_expr(ctx, mut st, ic.expr_id)
+            ctx = n2
+            ctx.has_self_override = false
+            ctx.in_contract_eval = false
+            if ctx.unsupported != "" {
+                invs.destroy()
+                return ctx
+            }
+            ctx.add_vc(
+                vc_prefix + "_" + fmt_i64(ii + 1),
+                "struct_invariant",
+                label_prefix + "@invariant(" + ic.source_text + ")",
+                ic.span,
+                smt_implies(path_guard, iv.expr),
+            )
+            ii += 1
+        }
+        invs.destroy()
+        if val.prefix != "" {
+            let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                let fname = ctx.hir.pool.sym_text(fd.name_sym)
+                if let Some(fv) = st.get(field_key(val.prefix, fname)) {
+                    ctx = emit_nested_struct_invariant_vcs(
+                        ctx, mut st, fd.type_id, fv,
+                        vc_prefix + "_" + fname, label_prefix + "." + fname + " ",
+                        path_guard, depth + 1,
+                    )
+                    if ctx.unsupported != "" { return ctx }
+                }
+                fi += 1
+            }
+        }
+        return ctx
+    }
+    if row.kind == HIR_TY_TUPLE && val.prefix != "" {
+        let mut ti: i64 = 0
+        while ti < hir_i64(row.extra_len) {
+            let etid = ctx.hir.pool.extra_at(row.extra_start + builtin.truncate[u32](ti))
+            if let Some(ev) = st.get(tuple_key(val.prefix, ti)) {
+                ctx = emit_nested_struct_invariant_vcs(
+                    ctx, mut st, etid, ev,
+                    vc_prefix + "_" + fmt_i64(ti), label_prefix + "." + fmt_i64(ti) + " ",
+                    path_guard, depth + 1,
+                )
+                if ctx.unsupported != "" { return ctx }
+            }
+            ti += 1
+        }
+        return ctx
+    }
+    if (row.kind == HIR_TY_OPT || row.kind == HIR_TY_RES) && val.prefix != "" {
+        let tag_v = st.get(val.prefix + ".tag") ?? { sym_bool(val.expr) }
+        if row.first != HIR_NONE && row.first != HIR_TID_VOID {
+            if let Some(ov) = st.get(val.prefix + ".val") {
+                ctx = emit_nested_struct_invariant_vcs(
+                    ctx, mut st, row.first, ov,
+                    vc_prefix + "_val", label_prefix + ".val ",
+                    smt_and(path_guard, tag_v.expr), depth + 1,
+                )
+                if ctx.unsupported != "" { return ctx }
+            }
+        }
+        if row.kind == HIR_TY_RES && row.second != HIR_NONE && row.second != HIR_TID_VOID {
+            if let Some(ev) = st.get(val.prefix + ".err") {
+                ctx = emit_nested_struct_invariant_vcs(
+                    ctx, mut st, row.second, ev,
+                    vc_prefix + "_err", label_prefix + ".err ",
+                    smt_and(path_guard, smt_not(tag_v.expr)), depth + 1,
+                )
+                if ctx.unsupported != "" { return ctx }
+            }
+        }
+    }
+    return ctx
 }
 
 pub fn hir_fn_has_contracts(contracts: DomainVec[HirContract], fn_id: u32, hir: TypedHir) -> bool {
@@ -3194,34 +3713,16 @@ pub fn hir_fn_has_contracts(contracts: DomainVec[HirContract], fn_id: u32, hir: 
         }
         i += 1
     }
-    // Also verify functions whose return type or `mut` params carry a struct `@invariant`,
+    // Also verify functions whose return type or `mut` params carry a struct `@invariant` (including nested),
     // or whose body contains a `@trusted_premise`.
     if hir_i64(fn_id) < hir.funcs.len() {
         let f = hir.funcs.index_get(hir_i64(fn_id))
-        let rtid = smt_unwrap_ref(hir, f.ret_type)
-        if rtid != HIR_NONE && hir_i64(rtid) < hir.pool.types.len() {
-            let rrow = hir.pool.type_row(rtid)
-            if rrow.kind == HIR_TY_STRUCT && rrow.def_id != HIR_NONE {
-                let invs = find_struct_invariants(contracts, rrow.def_id)
-                let has = invs.len() > 0
-                invs.destroy()
-                if has { return true }
-            }
-        }
+        if type_has_any_invariant(hir, contracts, f.ret_type, 0) { return true }
         let mut pi: i64 = 0
         while pi < hir_i64(f.param_len) {
             let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
-            if pm.is_mut {
-                let ptid = smt_unwrap_ref(hir, pm.type_id)
-                if ptid != HIR_NONE && hir_i64(ptid) < hir.pool.types.len() {
-                    let prow = hir.pool.type_row(ptid)
-                    if prow.kind == HIR_TY_STRUCT && prow.def_id != HIR_NONE {
-                        let invs = find_struct_invariants(contracts, prow.def_id)
-                        let has = invs.len() > 0
-                        invs.destroy()
-                        if has { return true }
-                    }
-                }
+            if pm.is_mut && type_has_any_invariant(hir, contracts, pm.type_id, 0) {
+                return true
             }
             pi += 1
         }
@@ -3265,6 +3766,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         unroll_bound: if unroll_bound > 0 { unroll_bound } else { 8 },
         inline_depth: 0,
         in_contract_eval: false,
+        in_ghost_eval: false,
         proof_mode: "exact",
         unsupported: "",
         call_stack: DomainVec[u32].with_capacity(8),
@@ -3295,38 +3797,18 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
             ctx.call_stack.destroy()
             return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
         }
-        // Assume struct `@invariant` for struct parameters.
-        let ptid = smt_unwrap_ref(hir, pm.type_id)
-        let prow = hir.pool.type_row(ptid)
-        if prow.kind == HIR_TY_STRUCT && prow.def_id != HIR_NONE {
-            let invs = find_struct_invariants(contracts, prow.def_id)
-            let mut ii: i64 = 0
-            while ii < invs.len() {
-                let ic = contracts.index_get(invs.index_get(ii))
-                if let Some(pval) = st.get(local_key(pm.local_id)) {
-                    ctx.in_contract_eval = true
-                    ctx.has_self_override = true
-                    ctx.self_override_local = ic.result_local
-                    ctx.self_override_val = pval
-                    let (iv, n2) = eval_expr(ctx, mut st, ic.expr_id)
-                    ctx = n2
-                    ctx.has_self_override = false
-                    ctx.in_contract_eval = false
-                    if ctx.unsupported != "" {
-                        let reason = ctx.unsupported
-                        let tps = ctx.trusted_premises
-                        invs.destroy()
-                        st.destroy()
-                        ctx.script.destroy()
-                        ctx.vcs.destroy()
-                        ctx.call_stack.destroy()
-                        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
-                    }
-                    ctx.script.add_assert(iv.expr)
-                }
-                ii += 1
+        // Assume struct `@invariant` for parameters (including nested structs/tuples/Option/Result).
+        if let Some(pval) = st.get(local_key(pm.local_id)) {
+            ctx = assume_nested_struct_invariants(ctx, mut st, pm.type_id, pval, "true", 0)
+            if ctx.unsupported != "" {
+                let reason = ctx.unsupported
+                let tps = ctx.trusted_premises
+                st.destroy()
+                ctx.script.destroy()
+                ctx.vcs.destroy()
+                ctx.call_stack.destroy()
+                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
             }
-            invs.destroy()
         }
         pi += 1
     }
@@ -3355,7 +3837,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
                 ctx.trusted_premises.push(TrustedPremiseRecord {
                     fn_name: fn_name,
                     expr: c.source_text,
-                    reason: "",
+                    reason: c.reason,
                     span: c.span,
                 })
             }
@@ -3390,7 +3872,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
             }
         }
         // Bind `result` to a named SMT constant so counterexamples print `result = ...`!
-        if !ret_ty.is_struct && !ret_ty.is_tuple && !ret_ty.is_array && !ret_ty.is_option && !ret_ty.is_result {
+        if !ret_ty.is_struct && !ret_ty.is_tuple && !ret_ty.is_array && !ret_ty.is_option && !ret_ty.is_result && !ret_ty.is_ghost_map && !ret_ty.is_ghost_set {
             let (res_sym, nr) = ctx.bind_ssa("result", smt_sort(ret_ty), final_ret.expr)
             ctx = nr
             final_ret = sym_scalar(res_sym, ret_ty, f.ret_type)
@@ -3404,7 +3886,7 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
             })
         } else if final_ret.prefix != "" && final_ret.prefix != "RET" {
             copy_aggregate_fields(end_st, "RET", final_ret.prefix)
-            final_ret.prefix = "RET"
+            final_ret = rebase_sym_val_prefix(final_ret, final_ret.prefix, "RET")
         }
     }
 
@@ -3450,94 +3932,44 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         }
     }
 
-    // 5. Emit return-type struct `@invariant` VCs.
-    let rtid = smt_unwrap_ref(hir, f.ret_type)
-    if rtid != HIR_NONE && hir_i64(rtid) < hir.pool.types.len() {
-        let rrow = hir.pool.type_row(rtid)
-        if rrow.kind == HIR_TY_STRUCT && rrow.def_id != HIR_NONE {
-            let invs = find_struct_invariants(contracts, rrow.def_id)
-            let mut ii: i64 = 0
-            while ii < invs.len() {
-                let ic = contracts.index_get(invs.index_get(ii))
-                ctx.in_contract_eval = true
-                ctx.has_self_override = true
-                ctx.self_override_local = ic.result_local
-                ctx.self_override_val = final_ret
-                let (iv, n2) = eval_expr(ctx, mut end_st, ic.expr_id)
-                ctx = n2
-                ctx.has_self_override = false
-                ctx.in_contract_eval = false
-                if ctx.unsupported != "" {
-                    let reason = ctx.unsupported
-                    let tps = ctx.trusted_premises
-                    invs.destroy()
-                    end_st.destroy()
-                    ctx.script.destroy()
-                    ctx.vcs.destroy()
-                    ctx.call_stack.destroy()
-                    return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
-                }
-                ctx.add_vc(
-                    "struct_invariant_" + fmt_i64(ii + 1),
-                    "struct_invariant",
-                    "@invariant(" + ic.source_text + ")",
-                    ic.span,
-                    iv.expr,
-                )
-                ii += 1
-            }
-            invs.destroy()
-        }
+    // 5. Emit return-type struct `@invariant` VCs (including nested structs/tuples/Option/Result).
+    ctx = emit_nested_struct_invariant_vcs(ctx, mut end_st, f.ret_type, final_ret, "struct_invariant", "", "true", 0)
+    if ctx.unsupported != "" {
+        let reason = ctx.unsupported
+        let tps = ctx.trusted_premises
+        end_st.destroy()
+        ctx.script.destroy()
+        ctx.vcs.destroy()
+        ctx.call_stack.destroy()
+        return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
     }
 
-    // 5b. Emit struct `@invariant` preservation VCs for every `mut` struct parameter (e.g. `mut self`).
+    // 5b. Emit struct `@invariant` preservation VCs for every `mut` parameter (including nested).
     pi = 0
     while pi < hir_i64(f.param_len) {
         let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
         pi += 1
         if !pm.is_mut { continue }
-        let ptid = smt_unwrap_ref(hir, pm.type_id)
-        if ptid == HIR_NONE || hir_i64(ptid) >= hir.pool.types.len() { continue }
-        let prow = hir.pool.type_row(ptid)
-        if prow.kind != HIR_TY_STRUCT || prow.def_id == HIR_NONE { continue }
-        let invs = find_struct_invariants(contracts, prow.def_id)
-        let mut ii: i64 = 0
-        while ii < invs.len() {
-            let ic = contracts.index_get(invs.index_get(ii))
-            if let Some(pval) = end_st.get(local_key(pm.local_id)) {
-                ctx.in_contract_eval = true
-                ctx.has_self_override = true
-                ctx.self_override_local = ic.result_local
-                ctx.self_override_val = pval
-                let (iv, n2) = eval_expr(ctx, mut end_st, ic.expr_id)
-                ctx = n2
-                ctx.has_self_override = false
-                ctx.in_contract_eval = false
-                if ctx.unsupported != "" {
-                    let reason = ctx.unsupported
-                    let tps = ctx.trusted_premises
-                    invs.destroy()
-                    end_st.destroy()
-                    ctx.script.destroy()
-                    ctx.vcs.destroy()
-                    ctx.call_stack.destroy()
-                    return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
-                }
-                let pname = hir.pool.sym_text(pm.name_sym)
-                ctx.add_vc(
-                    "mut_" + pname + "_invariant_" + fmt_i64(ii + 1),
-                    "struct_invariant",
-                    "mut `" + pname + "` @invariant(" + ic.source_text + ")",
-                    ic.span,
-                    iv.expr,
-                )
+        if let Some(pval) = end_st.get(local_key(pm.local_id)) {
+            let pname = hir.pool.sym_text(pm.name_sym)
+            ctx = emit_nested_struct_invariant_vcs(
+                ctx, mut end_st, pm.type_id, pval,
+                "mut_" + pname + "_invariant", "mut `" + pname + "` ",
+                "true", 0,
+            )
+            if ctx.unsupported != "" {
+                let reason = ctx.unsupported
+                let tps = ctx.trusted_premises
+                end_st.destroy()
+                ctx.script.destroy()
+                ctx.vcs.destroy()
+                ctx.call_stack.destroy()
+                return FnVerifyBundle { fn_name: fn_name, proof_mode: ctx.proof_mode, unsupported_reason: reason, fn_hir_fingerprint: fn_fp, uses_builtin_assume: ctx.uses_builtin_assume, span: f.span, goals: goals, trusted_premises: tps }
             }
-            ii += 1
         }
-        invs.destroy()
     }
 
-    // 6. Render deterministic standalone `.smt2` script for each VC goal.
+    // 6. Render deterministic standalone `.smt2` script for each VC goal (respecting vc.assert_count).
     let mut vi: i64 = 0
     while vi < ctx.vcs.len() {
         let vc = ctx.vcs.index_get(vi)
@@ -3546,8 +3978,8 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
         ctx.script.add_comment("source: " + file_path + ":" + fmt_i64(builtin.to[i64](vc.span.line)) + ":" + fmt_i64(builtin.to[i64](vc.span.col)))
         ctx.script.add_comment("kind: " + vc.kind + " | proof_mode: " + ctx.proof_mode)
         ctx.script.add_comment("detail: " + vc.detail)
-        let smt2 = ctx.script.render_base(vc.goal_expr)
-        let val_smt2 = ctx.script.render_with_get_value(vc.goal_expr)
+        let smt2 = ctx.script.render_base_prefix(vc.goal_expr, vc.assert_count)
+        let val_smt2 = ctx.script.render_with_get_value_prefix(vc.goal_expr, vc.assert_count)
         let efp = hir_vc_expr_fingerprint(fn_fp, vc.name, vc.detail, vc.span)
         goals.push(VerifyVcGoal {
             fn_name: fn_name,

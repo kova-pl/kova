@@ -1309,9 +1309,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
 
     if node.kind == AST_EXPR_GHOST {
         let prev_ghost = st.in_ghost
+        let prev_ghost_blk = st.in_ghost_block
         st.in_ghost = true
+        st.in_ghost_block = true
         let (blk_id, _blk_ty, mut st1) = st.invoke_check_block(arena, stream_opt, hir, ctx, node.data0, HIR_TID_VOID)
         st1.in_ghost = prev_ghost
+        st1.in_ghost_block = prev_ghost_blk
         let eid = hir.alloc_expr(HIR_EXPR_GHOST, HIR_EFLAG_NONE, HIR_TID_VOID, node.span, blk_id, 0, 0, 0)
         return (eid, st1)
     }
@@ -1375,6 +1378,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if let Some(fid) = ctx.func_by_name.get(name) {
             let f = hir.funcs.index_get(hir_i64(fid))
+            if !st.in_ghost && hir_fn_is_ghost(hir, f) {
+                hir.diags.error("E0988", node.span,
+                    "cannot reference @ghost function `" + name + "` in non-ghost runtime code")
+            }
             let ps = DomainVec[u32].with_capacity(hir_i64(f.param_len))
             let mut pi: i64 = 0
             while pi < hir_i64(f.param_len) {
@@ -2033,10 +2040,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     }
                 }
                 let prev_g = cur_st.in_ghost
-                if is_ghost_field { cur_st.in_ghost = true }
+                let prev_gb = cur_st.in_ghost_block
+                if is_ghost_field {
+                    cur_st.in_ghost = true
+                    cur_st.in_ghost_block = true
+                }
                 let (val_e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, sf.data1, fexp)
                 cur_st = next_st
                 cur_st.in_ghost = prev_g
+                cur_st.in_ghost_block = prev_gb
                 // `@effects_of` and `scoped fn` callbacks cannot be stored in a struct field!
                 hir_check_effects_of_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")
                 hir_check_scoped_fn_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")

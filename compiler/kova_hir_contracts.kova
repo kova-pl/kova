@@ -121,7 +121,7 @@ fn is_synthetic_const_getter(hir: TypedHir, ctx: HirResolveContext, cname: Strin
     return false
 }
 
-fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: i64, stmt_start: i64,
+pub fn check_contract_purity(hir: TypedHir, ctx: HirResolveContext, expr_start: i64, stmt_start: i64,
                          pat_start: i64, kind_name: String) -> bool {
     let mut ok = true
     let mut pi_pat = pat_start
@@ -326,6 +326,42 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         }
     }
 
+    let mut expr_tok_end = end
+    let mut reason_txt = ""
+    if kind == HIR_CONTRACT_TRUSTED_PREMISE {
+        let mut depth: i64 = 0
+        let mut ti = expr_tok_start
+        while ti < end {
+            let k = stream.kinds.index_get(ti)
+            if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE { depth += 1 }
+            else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE { if depth > 0 { depth -= 1 } }
+            else if k == TOK_COMMA && depth == 0 {
+                expr_tok_end = ti
+                if ti + 2 == end && stream.kinds.index_get(ti + 1) == TOK_STR {
+                    reason_txt = hir_strip_quotes(stream.texts.index_get(ti + 1))
+                } else if ti + 4 == end &&
+                          stream.kinds.index_get(ti + 1) == TOK_IDENT &&
+                          str_eq(stream.texts.index_get(ti + 1), "reason") &&
+                          stream.kinds.index_get(ti + 2) == TOK_COLON &&
+                          stream.kinds.index_get(ti + 3) == TOK_STR {
+                    reason_txt = hir_strip_quotes(stream.texts.index_get(ti + 3))
+                } else {
+                    if pushed_scope { st.pop_scope() }
+                    hir.diags.error("E0891", ann.span,
+                        "invalid trailing syntax in @trusted_premise; expected `, \"reason\"` or `, reason: \"...\"`")
+                    return st
+                }
+                break
+            }
+            ti += 1
+        }
+        if expr_tok_start >= expr_tok_end {
+            if pushed_scope { st.pop_scope() }
+            hir.diags.error("E0891", ann.span, "@trusted_premise requires one boolean expression")
+            return st
+        }
+    }
+
     let mut parser = syntax_parser_from_stream(stream, expr_tok_start, ann.span.file_id)
     defer parser.destroy_state()
     defer parser.arena.destroy()
@@ -333,7 +369,7 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
     parser.expr_hook = Some(parse_expr)
     let ast = parse_expr(parser, 1, false, false)
 
-    if parser.arena.error_count() != 0 || parser.pos() != end {
+    if parser.arena.error_count() != 0 || parser.pos() != expr_tok_end {
         if pushed_scope { st.pop_scope() }
         hir.diags.error("E0891", ann.span,
             "invalid syntax in @" + kind_name + " contract expression")
@@ -345,10 +381,13 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
     let pat_start = hir.pats.len()
     let before_errs = hir.error_count()
     let prev_ghost = st.in_ghost
+    let prev_ghost_blk = st.in_ghost_block
     st.in_ghost = true
+    st.in_ghost_block = true
     let (cond, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_TID_BOOL)
     st = next
     st.in_ghost = prev_ghost
+    st.in_ghost_block = prev_ghost_blk
     if pushed_scope { st.pop_scope() }
 
     if hir.error_count() != before_errs {
@@ -369,7 +408,8 @@ fn check_one_fn_contract(stream: SyntaxTokenStream, ann: AstNode, kind: u32, kin
         expr_id: cond,
         result_local: result_local,
         span: ann.span,
-        source_text: contract_source_text(stream, start, end),
+        source_text: contract_source_text(stream, expr_tok_start, expr_tok_end),
+        reason: reason_txt,
     })
     return st
 }
@@ -506,6 +546,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
             let local_start = hir_u32(hir.locals.len())
             let mut st = FnCheckState.new(HIR_NONE, HIR_NONE, dummy_fn, dummy_meta, local_start)
             st.in_ghost = true
+            st.in_ghost_block = true
             let mut tpi: i64 = 0
             while tpi < hir_i64(td.type_param_len) {
                 let tid = hir.extra_u32.index_get(hir_i64(td.type_param_start) + tpi)
@@ -618,6 +659,7 @@ pub fn check_struct_invariants(asts: DomainVec[AstArena], streams: DomainVec[Syn
                     result_local: HIR_NONE,
                     span: ann.span,
                     source_text: contract_source_text(stream, start, end),
+                    reason: "",
                 })
             }
 
