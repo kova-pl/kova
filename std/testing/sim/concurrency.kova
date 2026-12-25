@@ -1,0 +1,1847 @@
+//! Deterministic bounded concurrency & cancellation verification fixtures
+//! (KOV-1876 / RFC-0037 / RFC-0023, built on `std.testing.sim`).
+//!
+//! Provides a finite, deterministic two-task / one-lock / cancellable-await
+//! schedule explorer that:
+//! - Enumerates schedules across release-before-suspend vs release-after-suspend,
+//!   task migration across suspend points, concurrent interleaving / race /
+//!   lock-order paths, and cancellation at the cancellable await point.
+//! - Explicitly separates **shared invariant** checking (`check_shared_invariants`)
+//!   from **per-task ownership** checking (`check_per_task_ownership`).
+//! - Preserves reproducible traces (`sim-v1:...` replay tokens + `ReplayEnvelope`
+//!   JSON + `SimWorld` hashes) for all 3 outcome classes:
+//!   1) `ReorderedRaceViolation`
+//!   2) `CancellationResourceLeak`
+//!   3) `CleanCompletion`
+//! - Integrates with `shrink_verified_schedule` to minimize violating schedules
+//!   while preserving exact failing `PredicateIdentity`.
+//! - Reports honest bounded-exploration metadata (`exploration_depth`,
+//!   `fairness_policy`, `fairness_bound`, `unexplored_schedule_count`,
+//!   `is_bounded_exploration = true`, `is_universal_proof = false`,
+//!   `uses_external_certificates = false`) so bounded exploration is NEVER
+//!   falsely presented as an unbounded universal concurrency proof (`KOV-1815`).
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.concurrency
+
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_bool, fmt_i64, fmt_u64}
+import std.testing.sim.{
+    DecisionLog,
+    DecisionLogView,
+    INJECT_CANCEL,
+    INJECT_LOCK_CONTEND,
+    STEP_TASK,
+    YIELD_JITTER,
+}
+import std.testing.sim.contract_bridge.{
+    PredicateGuardHandle,
+    PredicateIdentity,
+    PredicateKind,
+    ShrinkRejectionReason,
+    VerifiedContractShrink,
+    predicate_kind_name,
+    shrink_verified_schedule,
+}
+import std.testing.sim.replay.{ReplayEnvelope}
+import std.testing.sim.scoped.{
+    SimWorld,
+    clock_cap_slot,
+    obs_cap_slot,
+    rng_cap_slot,
+}
+import std.text.{parse_u64, split_vec, strip_prefix}
+import std.time.{now_mono_ns}
+
+pub const BOUNDED_CONCURRENCY_SCHEMA: String = "kova.sim.bounded_concurrency.v1"
+
+pub const INITIAL_BALANCE_A: i64 = 100
+pub const INITIAL_BALANCE_B: i64 = 100
+pub const CONSERVATION_TOTAL: i64 = 200
+pub const TASK_A_TRANSFER: i64 = 25
+pub const TASK_B_TRANSFER: i64 = 10
+
+pub const TASK_A_ID: u64 = 1
+pub const TASK_B_ID: u64 = 2
+pub const SHARED_LOCK_ID: u64 = 1
+pub const TASK_A_TOKEN_ID: u64 = 101
+
+// Distinct predicate IDs separating shared-invariant violations from per-task ownership violations.
+pub const INV_SHARED_RACE_CONSERVATION: u64 = 8761
+pub const SITE_SHARED_RACE_CONSERVATION: u64 = 9761
+pub const INV_SHARED_LOCK_ACROSS_SUSPEND: u64 = 8762
+pub const SITE_SHARED_LOCK_ACROSS_SUSPEND: u64 = 9762
+pub const INV_OWNERSHIP_CANCEL_LEAK: u64 = 8763
+pub const SITE_OWNERSHIP_CANCEL_LEAK: u64 = 9763
+pub const INV_OWNERSHIP_ALIAS_OR_GUARD: u64 = 8764
+pub const SITE_OWNERSHIP_ALIAS_OR_GUARD: u64 = 9764
+
+// Task execution phases for the two-task / one-lock / cancellable-await fixture.
+pub const PHASE_READY: i64 = 0
+pub const PHASE_LOCK_ACQUIRED: i64 = 1
+pub const PHASE_STAGED_WORK: i64 = 2
+pub const PHASE_SUSPENDED_AWAIT: i64 = 3
+pub const PHASE_RESUMED: i64 = 4
+pub const PHASE_COMPLETED_CLEAN: i64 = 5
+pub const PHASE_CANCELLED_UNWOUND: i64 = 6
+pub const PHASE_CANCELLED_LEAKED: i64 = 7
+
+/// Whether Task A releases the shared lock before or after its cancellable await point.
+pub enum ReleasePolicy {
+    ReleaseBeforeSuspend,
+    ReleaseAfterSuspend,
+}
+
+pub fn release_policy_name(policy: ReleasePolicy) -> String {
+    return match policy {
+        ReleasePolicy.ReleaseBeforeSuspend => "release_before_suspend",
+        ReleasePolicy.ReleaseAfterSuspend => "release_after_suspend",
+    }
+}
+
+fn release_policy_code(policy: ReleasePolicy) -> u32 {
+    return match policy {
+        ReleasePolicy.ReleaseBeforeSuspend => 0,
+        ReleasePolicy.ReleaseAfterSuspend => 1,
+    }
+}
+
+fn release_policy_from_code(code: u32) -> ReleasePolicy {
+    if code == 1 {
+        return ReleasePolicy.ReleaseAfterSuspend
+    }
+    return ReleasePolicy.ReleaseBeforeSuspend
+}
+
+/// Whether cancellation at the await point runs RAII/lock/resource cleanup or leaks.
+pub enum CancelCleanupPolicy {
+    CleanCleanup,
+    LeakyCancel,
+}
+
+pub fn cancel_policy_name(policy: CancelCleanupPolicy) -> String {
+    return match policy {
+        CancelCleanupPolicy.CleanCleanup => "clean_cleanup",
+        CancelCleanupPolicy.LeakyCancel => "leaky_cancel",
+    }
+}
+
+fn cancel_policy_code(policy: CancelCleanupPolicy) -> u32 {
+    return match policy {
+        CancelCleanupPolicy.CleanCleanup => 0,
+        CancelCleanupPolicy.LeakyCancel => 1,
+    }
+}
+
+fn cancel_policy_from_code(code: u32) -> CancelCleanupPolicy {
+    if code == 1 {
+        return CancelCleanupPolicy.LeakyCancel
+    }
+    return CancelCleanupPolicy.CleanCleanup
+}
+
+/// Whether shared-state updates preserve conservation atomically under lock or
+/// split across the suspend point, exposing a race/reordering hazard.
+pub enum SyncDiscipline {
+    GuardedAtomic,
+    RacyReordered,
+}
+
+pub fn sync_discipline_name(disc: SyncDiscipline) -> String {
+    return match disc {
+        SyncDiscipline.GuardedAtomic => "guarded_atomic",
+        SyncDiscipline.RacyReordered => "racy_reordered",
+    }
+}
+
+fn sync_discipline_code(disc: SyncDiscipline) -> u32 {
+    return match disc {
+        SyncDiscipline.GuardedAtomic => 0,
+        SyncDiscipline.RacyReordered => 1,
+    }
+}
+
+fn sync_discipline_from_code(code: u32) -> SyncDiscipline {
+    if code == 1 {
+        return SyncDiscipline.RacyReordered
+    }
+    return SyncDiscipline.GuardedAtomic
+}
+
+/// Bounded fairness / pruning policy for deterministic schedule exploration.
+pub enum FairnessPolicy {
+    RoundRobinBounded,
+    PreemptionBounded,
+    DepthBoundedExhaustive,
+}
+
+pub fn fairness_policy_name(policy: FairnessPolicy) -> String {
+    return match policy {
+        FairnessPolicy.RoundRobinBounded => "round_robin_bounded",
+        FairnessPolicy.PreemptionBounded => "preemption_bounded",
+        FairnessPolicy.DepthBoundedExhaustive => "depth_bounded_exhaustive",
+    }
+}
+
+/// Explicit separation between shared-state invariant checks and per-task ownership checks.
+pub enum CheckDomain {
+    None,
+    SharedInvariant,
+    PerTaskOwnership,
+}
+
+pub fn check_domain_name(domain: CheckDomain) -> String {
+    return match domain {
+        CheckDomain.None => "none",
+        CheckDomain.SharedInvariant => "shared_invariant",
+        CheckDomain.PerTaskOwnership => "per_task_ownership",
+    }
+}
+
+/// The three canonical outcome classes preserved with reproducible traces.
+pub enum OutcomeClass {
+    CleanCompletion,
+    ReorderedRaceViolation,
+    CancellationResourceLeak,
+    DepthTruncated,
+}
+
+pub fn outcome_class_name(cls: OutcomeClass) -> String {
+    return match cls {
+        OutcomeClass.CleanCompletion => "clean_completion",
+        OutcomeClass.ReorderedRaceViolation => "reordered_race_violation",
+        OutcomeClass.CancellationResourceLeak => "cancellation_resource_leak",
+        OutcomeClass.DepthTruncated => "depth_truncated",
+    }
+}
+
+/// Configuration for deterministic bounded two-task / one-lock / cancellable-await exploration.
+pub struct ConcurrencyFixtureConfig {
+    pub seed: u64,
+    pub release_policy: ReleasePolicy,
+    pub cancel_policy: CancelCleanupPolicy,
+    pub sync_discipline: SyncDiscipline,
+    pub allow_migration: bool,
+    pub inject_cancel_at_await: bool,
+    pub forbid_lock_across_suspend: bool,
+    pub inject_migration_alias_bug: bool,
+    pub max_depth: i64,
+    pub fairness_policy: FairnessPolicy,
+    pub fairness_bound: i64,
+    pub max_schedules: i64,
+}
+
+impl ConcurrencyFixtureConfig {
+    /// Clean fixture: release lock before suspend, atomic guarded transfer,
+    /// clean cancellation unwind, task migration enabled.
+    pub fn clean_release_before_suspend(seed: u64) -> ConcurrencyFixtureConfig {
+        return ConcurrencyFixtureConfig {
+            seed: seed,
+            release_policy: ReleasePolicy.ReleaseBeforeSuspend,
+            cancel_policy: CancelCleanupPolicy.CleanCleanup,
+            sync_discipline: SyncDiscipline.GuardedAtomic,
+            allow_migration: true,
+            inject_cancel_at_await: true,
+            forbid_lock_across_suspend: true,
+            inject_migration_alias_bug: false,
+            max_depth: 16,
+            fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+            fairness_bound: 16,
+            max_schedules: 256,
+        }
+    }
+
+    /// Clean release-after-suspend fixture (with clean cancellation rollback & unlock).
+    pub fn clean_release_after_suspend(seed: u64) -> ConcurrencyFixtureConfig {
+        return ConcurrencyFixtureConfig {
+            seed: seed,
+            release_policy: ReleasePolicy.ReleaseAfterSuspend,
+            cancel_policy: CancelCleanupPolicy.CleanCleanup,
+            sync_discipline: SyncDiscipline.GuardedAtomic,
+            allow_migration: true,
+            inject_cancel_at_await: true,
+            forbid_lock_across_suspend: false,
+            inject_migration_alias_bug: false,
+            max_depth: 16,
+            fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+            fairness_bound: 16,
+            max_schedules: 256,
+        }
+    }
+
+    /// Race/reordering fixture: Task A releases lock mid-transfer before suspend,
+    /// allowing Task B to interleave and observe broken conservation (`SharedInvariant`).
+    pub fn racy_reordered(seed: u64) -> ConcurrencyFixtureConfig {
+        return ConcurrencyFixtureConfig {
+            seed: seed,
+            release_policy: ReleasePolicy.ReleaseBeforeSuspend,
+            cancel_policy: CancelCleanupPolicy.CleanCleanup,
+            sync_discipline: SyncDiscipline.RacyReordered,
+            allow_migration: true,
+            inject_cancel_at_await: true,
+            forbid_lock_across_suspend: true,
+            inject_migration_alias_bug: false,
+            max_depth: 16,
+            fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+            fairness_bound: 16,
+            max_schedules: 256,
+        }
+    }
+
+    /// Cancellation lock/resource leak fixture: Task A holds lock across await
+    /// and leaks both lock and linear token when cancelled (`PerTaskOwnership`).
+    pub fn leaky_cancel_after_suspend(seed: u64) -> ConcurrencyFixtureConfig {
+        return ConcurrencyFixtureConfig {
+            seed: seed,
+            release_policy: ReleasePolicy.ReleaseAfterSuspend,
+            cancel_policy: CancelCleanupPolicy.LeakyCancel,
+            sync_discipline: SyncDiscipline.GuardedAtomic,
+            allow_migration: true,
+            inject_cancel_at_await: true,
+            forbid_lock_across_suspend: false,
+            inject_migration_alias_bug: false,
+            max_depth: 16,
+            fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+            fairness_bound: 16,
+            max_schedules: 256,
+        }
+    }
+
+    /// Combined fixture exercising all 3 outcome classes in one bounded exploration run:
+    /// - Clean completion (non-interleaved, non-cancelled schedule),
+    /// - Reordered/race violation (Task B interleaves across Task A's suspend window),
+    /// - Cancellation resource leak (Task A cancelled at await point leaks linear resource).
+    pub fn combined_all_three_classes(seed: u64) -> ConcurrencyFixtureConfig {
+        return ConcurrencyFixtureConfig {
+            seed: seed,
+            release_policy: ReleasePolicy.ReleaseBeforeSuspend,
+            cancel_policy: CancelCleanupPolicy.LeakyCancel,
+            sync_discipline: SyncDiscipline.RacyReordered,
+            allow_migration: true,
+            inject_cancel_at_await: true,
+            forbid_lock_across_suspend: true,
+            inject_migration_alias_bug: false,
+            max_depth: 16,
+            fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+            fairness_bound: 16,
+            max_schedules: 256,
+        }
+    }
+}
+
+/// Shared lock-protected state — verified exclusively by `check_shared_invariants`.
+pub struct SharedLockState {
+    pub lock_owner: i64,
+    pub lock_epoch: i64,
+    pub lock_held_across_suspend: bool,
+    pub balance_a: i64,
+    pub balance_b: i64,
+    pub expected_total: i64,
+    pub commit_seq: i64,
+    pub last_committer: i64,
+    pub mid_transfer_dirty: bool,
+    pub torn_read_observed: bool,
+    pub lock_order_violated: bool,
+}
+
+/// Per-task linear ownership & cleanup state for one task.
+pub struct TaskSlot {
+    pub task_id: i64,
+    pub phase: i64,
+    pub worker_lane: i64,
+    pub migrations: i64,
+    pub holds_lock_guard: bool,
+    pub owns_linear_token: bool,
+    pub linear_token_id: u64,
+    pub observed_total: i64,
+    pub cancel_pending: bool,
+    pub cancel_delivered: bool,
+    pub cleanup_ran: bool,
+    pub leaked_lock: bool,
+    pub leaked_resource: bool,
+}
+
+/// Per-task ownership state — verified exclusively by `check_per_task_ownership`.
+pub struct PerTaskOwnershipState {
+    pub task_a: TaskSlot,
+    pub task_b: TaskSlot,
+    pub shared_token_owner: i64,
+    pub double_ownership_detected: bool,
+    pub unauthorized_release_detected: bool,
+}
+
+/// Full simulation model state separating shared lock state from per-task ownership state.
+pub struct ConcurrencyModelState {
+    pub shared: SharedLockState,
+    pub ownership: PerTaskOwnershipState,
+}
+
+impl ConcurrencyModelState {
+    pub fn initial() -> ConcurrencyModelState {
+        return ConcurrencyModelState {
+            shared: SharedLockState {
+                lock_owner: 0,
+                lock_epoch: 0,
+                lock_held_across_suspend: false,
+                balance_a: INITIAL_BALANCE_A,
+                balance_b: INITIAL_BALANCE_B,
+                expected_total: CONSERVATION_TOTAL,
+                commit_seq: 0,
+                last_committer: 0,
+                mid_transfer_dirty: false,
+                torn_read_observed: false,
+                lock_order_violated: false,
+            },
+            ownership: PerTaskOwnershipState {
+                task_a: TaskSlot {
+                    task_id: 1,
+                    phase: PHASE_READY,
+                    worker_lane: 0,
+                    migrations: 0,
+                    holds_lock_guard: false,
+                    owns_linear_token: false,
+                    linear_token_id: TASK_A_TOKEN_ID,
+                    observed_total: CONSERVATION_TOTAL,
+                    cancel_pending: false,
+                    cancel_delivered: false,
+                    cleanup_ran: false,
+                    leaked_lock: false,
+                    leaked_resource: false,
+                },
+                task_b: TaskSlot {
+                    task_id: 2,
+                    phase: PHASE_READY,
+                    worker_lane: 1,
+                    migrations: 0,
+                    holds_lock_guard: false,
+                    owns_linear_token: false,
+                    linear_token_id: 0,
+                    observed_total: CONSERVATION_TOTAL,
+                    cancel_pending: false,
+                    cancel_delivered: false,
+                    cleanup_ran: false,
+                    leaked_lock: false,
+                    leaked_resource: false,
+                },
+                shared_token_owner: 0,
+                double_ownership_detected: false,
+                unauthorized_release_detected: false,
+            },
+        }
+    }
+}
+
+/// Result of checking shared lock/data invariants (distinct from per-task ownership).
+pub struct SharedInvariantCheckResult {
+    pub ok: bool,
+    pub predicate: PredicateIdentity,
+    pub observed_total: i64,
+    pub expected_total: i64,
+    pub detail: String,
+}
+
+/// Result of checking per-task linear ownership & cancellation cleanup (distinct from shared invariants).
+pub struct TaskOwnershipCheckResult {
+    pub ok: bool,
+    pub predicate: PredicateIdentity,
+    pub leaked_count: i64,
+    pub owner_tag: i64,
+    pub detail: String,
+}
+
+pub fn shared_race_predicate() -> PredicateIdentity {
+    return PredicateIdentity.invariant(
+        INV_SHARED_RACE_CONSERVATION,
+        SITE_SHARED_RACE_CONSERVATION,
+        "shared_invariant:conservation_and_no_reordered_torn_read",
+    )
+}
+
+pub fn shared_lock_across_suspend_predicate() -> PredicateIdentity {
+    return PredicateIdentity.invariant(
+        INV_SHARED_LOCK_ACROSS_SUSPEND,
+        SITE_SHARED_LOCK_ACROSS_SUSPEND,
+        "shared_invariant:no_lock_held_across_suspend_barrier",
+    )
+}
+
+pub fn ownership_cancel_leak_predicate() -> PredicateIdentity {
+    return PredicateIdentity.contract(
+        INV_OWNERSHIP_CANCEL_LEAK,
+        SITE_OWNERSHIP_CANCEL_LEAK,
+        "per_task_ownership:no_cancel_lock_or_resource_leak",
+    )
+}
+
+pub fn ownership_alias_predicate() -> PredicateIdentity {
+    return PredicateIdentity.contract(
+        INV_OWNERSHIP_ALIAS_OR_GUARD,
+        SITE_OWNERSHIP_ALIAS_OR_GUARD,
+        "per_task_ownership:exclusive_linear_token_and_guard_owner",
+    )
+}
+
+/// Explicitly checks ONLY shared invariants over `SharedLockState`.
+///
+/// Does not inspect per-task ownership structs (`TaskSlot`); verifies:
+/// - No torn read or broken conservation observed across concurrent interleaving.
+/// - No lock-order / out-of-order commit violation.
+/// - If `forbid_lock_across_suspend`, the shared lock is never held across a suspend point.
+/// - At terminal completion (when lock is unlocked), conservation holds cleanly.
+pub fn check_shared_invariants(
+    shared: SharedLockState,
+    forbid_lock_across_suspend: bool,
+    terminal: bool,
+) -> SharedInvariantCheckResult {
+    let total = shared.balance_a + shared.balance_b
+    if shared.torn_read_observed {
+        return SharedInvariantCheckResult {
+            ok: false,
+            predicate: shared_race_predicate(),
+            observed_total: total,
+            expected_total: shared.expected_total,
+            detail: "concurrent interleaving observed torn/uncommitted shared balance across suspend window",
+        }
+    }
+    if shared.lock_order_violated {
+        return SharedInvariantCheckResult {
+            ok: false,
+            predicate: shared_race_predicate(),
+            observed_total: total,
+            expected_total: shared.expected_total,
+            detail: "reordered commit violated lock-order serialization across suspend boundary",
+        }
+    }
+    if forbid_lock_across_suspend && shared.lock_held_across_suspend {
+        return SharedInvariantCheckResult {
+            ok: false,
+            predicate: shared_lock_across_suspend_predicate(),
+            observed_total: total,
+            expected_total: shared.expected_total,
+            detail: "shared lock remained held across cancellable suspend barrier (RFC-0023 Axiom 15)",
+        }
+    }
+    if terminal && shared.lock_owner == 0 && (total != shared.expected_total || shared.mid_transfer_dirty) {
+        return SharedInvariantCheckResult {
+            ok: false,
+            predicate: shared_race_predicate(),
+            observed_total: total,
+            expected_total: shared.expected_total,
+            detail: "terminal shared state violated conservation invariant after unlock",
+        }
+    }
+    return SharedInvariantCheckResult {
+        ok: true,
+        predicate: shared_race_predicate(),
+        observed_total: total,
+        expected_total: shared.expected_total,
+        detail: "ok",
+    }
+}
+
+/// Explicitly checks ONLY per-task ownership & cancellation resource cleanup.
+///
+/// Separate from `check_shared_invariants`; verifies:
+/// - Cancellation at await point leaked neither the lock guard nor per-task linear token.
+/// - Exclusive lock-guard ownership and agreement with `shared_lock_owner`.
+/// - Exclusive linear token ownership (no aliasing/double-ownership across task migration).
+/// - Zero unreturned linear tokens or lock guards when tasks terminate.
+pub fn check_per_task_ownership(
+    ownership: PerTaskOwnershipState,
+    shared_lock_owner: i64,
+    terminal: bool,
+) -> TaskOwnershipCheckResult {
+    let a = ownership.task_a
+    let b = ownership.task_b
+    let mut leaks: i64 = 0
+    if a.leaked_lock { leaks += 1 }
+    if a.leaked_resource { leaks += 1 }
+    if b.leaked_lock { leaks += 1 }
+    if b.leaked_resource { leaks += 1 }
+
+    if leaks > 0 {
+        return TaskOwnershipCheckResult {
+            ok: false,
+            predicate: ownership_cancel_leak_predicate(),
+            leaked_count: leaks,
+            owner_tag: shared_lock_owner,
+            detail: "cancellation at await leaked held lock guard and/or per-task linear resource token",
+        }
+    }
+    if ownership.double_ownership_detected || (a.owns_linear_token && b.owns_linear_token) || ownership.shared_token_owner < 0 {
+        return TaskOwnershipCheckResult {
+            ok: false,
+            predicate: ownership_alias_predicate(),
+            leaked_count: 0,
+            owner_tag: ownership.shared_token_owner,
+            detail: "per-task linear ownership aliased across tasks during migration or handoff",
+        }
+    }
+    if ownership.unauthorized_release_detected || (a.holds_lock_guard && b.holds_lock_guard) {
+        return TaskOwnershipCheckResult {
+            ok: false,
+            predicate: ownership_alias_predicate(),
+            leaked_count: 0,
+            owner_tag: shared_lock_owner,
+            detail: "exclusive lock-guard ownership violated (dual holders or unauthorized release)",
+        }
+    }
+    let expected_owner: i64 = if a.holds_lock_guard {
+        1
+    } else if b.holds_lock_guard {
+        2
+    } else {
+        0
+    }
+    if expected_owner != shared_lock_owner {
+        return TaskOwnershipCheckResult {
+            ok: false,
+            predicate: ownership_cancel_leak_predicate(),
+            leaked_count: 1,
+            owner_tag: shared_lock_owner,
+            detail: "lock owner diverged from per-task lock-guard ownership (orphaned lock)",
+        }
+    }
+    if terminal {
+        if a.holds_lock_guard || b.holds_lock_guard || a.owns_linear_token || b.owns_linear_token || ownership.shared_token_owner != 0 {
+            return TaskOwnershipCheckResult {
+                ok: false,
+                predicate: ownership_cancel_leak_predicate(),
+                leaked_count: 1,
+                owner_tag: ownership.shared_token_owner,
+                detail: "terminal state retained unreleased per-task lock guard or linear resource",
+            }
+        }
+    }
+    return TaskOwnershipCheckResult {
+        ok: true,
+        predicate: ownership_cancel_leak_predicate(),
+        leaked_count: 0,
+        owner_tag: shared_lock_owner,
+        detail: "ok",
+    }
+}
+
+/// One deterministic scheduling action encoded identically into `DecisionLog`.
+pub struct ScheduleAction {
+    pub kind: u32,
+    pub subject: u64,
+    pub value: u64,
+}
+
+fn task_is_done(phase: i64) -> bool {
+    return phase == PHASE_COMPLETED_CLEAN || phase == PHASE_CANCELLED_UNWOUND || phase == PHASE_CANCELLED_LEAKED
+}
+
+fn model_is_terminal(st: ConcurrencyModelState) -> bool {
+    return task_is_done(st.ownership.task_a.phase) && task_is_done(st.ownership.task_b.phase)
+}
+
+/// Applies one deterministic schedule action to `st`. Returns `false` if the action is illegal.
+pub fn apply_schedule_action(
+    cfg: ConcurrencyFixtureConfig,
+    mut st: ConcurrencyModelState,
+    action: ScheduleAction,
+) -> (bool, ConcurrencyModelState) {
+    if action.kind == STEP_TASK && action.subject == TASK_A_ID {
+        let p = st.ownership.task_a.phase
+        if p == PHASE_READY {
+            if st.shared.lock_owner != 0 {
+                return (false, st)
+            }
+            st.shared.lock_owner = 1
+            st.shared.lock_epoch += 1
+            st.ownership.task_a.holds_lock_guard = true
+            st.ownership.task_a.owns_linear_token = true
+            st.ownership.shared_token_owner = 1
+            st.ownership.task_a.phase = PHASE_LOCK_ACQUIRED
+            return (true, st)
+        }
+        if p == PHASE_LOCK_ACQUIRED {
+            match cfg.sync_discipline {
+                SyncDiscipline.GuardedAtomic => {
+                    match cfg.release_policy {
+                        ReleasePolicy.ReleaseBeforeSuspend => {
+                            st.shared.balance_a -= TASK_A_TRANSFER
+                            st.shared.balance_b += TASK_A_TRANSFER
+                            st.shared.commit_seq += 1
+                            st.shared.last_committer = 1
+                            st.shared.mid_transfer_dirty = false
+                        },
+                        ReleasePolicy.ReleaseAfterSuspend => {
+                            st.shared.balance_a -= TASK_A_TRANSFER
+                            st.shared.mid_transfer_dirty = true
+                        },
+                    }
+                },
+                SyncDiscipline.RacyReordered => {
+                    // Buggy split transfer: debit before suspend, defer credit until resume.
+                    st.shared.balance_a -= TASK_A_TRANSFER
+                    st.shared.mid_transfer_dirty = true
+                },
+            }
+            st.ownership.task_a.phase = PHASE_STAGED_WORK
+            return (true, st)
+        }
+        if p == PHASE_STAGED_WORK {
+            match cfg.release_policy {
+                ReleasePolicy.ReleaseBeforeSuspend => {
+                    if !st.ownership.task_a.holds_lock_guard || st.shared.lock_owner != 1 {
+                        st.ownership.unauthorized_release_detected = true
+                        return (true, st)
+                    }
+                    st.shared.lock_owner = 0
+                    st.ownership.task_a.holds_lock_guard = false
+                    st.shared.lock_held_across_suspend = false
+                },
+                ReleasePolicy.ReleaseAfterSuspend => {
+                    st.shared.lock_held_across_suspend = true
+                },
+            }
+            st.ownership.task_a.phase = PHASE_SUSPENDED_AWAIT
+            return (true, st)
+        }
+        if p == PHASE_SUSPENDED_AWAIT {
+            st.ownership.task_a.phase = PHASE_RESUMED
+            return (true, st)
+        }
+        if p == PHASE_RESUMED {
+            match cfg.release_policy {
+                ReleasePolicy.ReleaseAfterSuspend => {
+                    if st.shared.mid_transfer_dirty {
+                        st.shared.balance_b += TASK_A_TRANSFER
+                        st.shared.mid_transfer_dirty = false
+                        st.shared.commit_seq += 1
+                        st.shared.last_committer = 1
+                    }
+                    if !st.ownership.task_a.holds_lock_guard || st.shared.lock_owner != 1 {
+                        st.ownership.unauthorized_release_detected = true
+                        return (true, st)
+                    }
+                    st.shared.lock_owner = 0
+                    st.ownership.task_a.holds_lock_guard = false
+                    st.shared.lock_held_across_suspend = false
+                },
+                ReleasePolicy.ReleaseBeforeSuspend => {
+                    if st.shared.mid_transfer_dirty {
+                        if st.shared.commit_seq > 0 {
+                            st.shared.lock_order_violated = true
+                        }
+                        st.shared.balance_b += TASK_A_TRANSFER
+                        st.shared.mid_transfer_dirty = false
+                        st.shared.commit_seq += 1
+                        st.shared.last_committer = 1
+                    }
+                },
+            }
+            st.ownership.task_a.owns_linear_token = false
+            if st.ownership.shared_token_owner == 1 {
+                st.ownership.shared_token_owner = 0
+            }
+            st.ownership.task_a.cleanup_ran = true
+            st.ownership.task_a.phase = PHASE_COMPLETED_CLEAN
+            return (true, st)
+        }
+        return (false, st)
+    }
+
+    if action.kind == YIELD_JITTER && action.subject == TASK_A_ID {
+        if st.ownership.task_a.phase != PHASE_SUSPENDED_AWAIT || !cfg.allow_migration {
+            return (false, st)
+        }
+        st.ownership.task_a.worker_lane = 1 - st.ownership.task_a.worker_lane
+        st.ownership.task_a.migrations += 1
+        if cfg.inject_migration_alias_bug && st.ownership.task_a.owns_linear_token {
+            st.ownership.task_b.owns_linear_token = true
+            st.ownership.double_ownership_detected = true
+            st.ownership.shared_token_owner = -1
+        }
+        return (true, st)
+    }
+
+    if action.kind == INJECT_CANCEL && action.subject == TASK_A_ID {
+        if st.ownership.task_a.phase != PHASE_SUSPENDED_AWAIT || !cfg.inject_cancel_at_await {
+            return (false, st)
+        }
+        st.ownership.task_a.cancel_pending = true
+        st.ownership.task_a.cancel_delivered = true
+        match cfg.cancel_policy {
+            CancelCleanupPolicy.CleanCleanup => {
+                // Clean cancellation unwind: rollback dirty staged state, release held lock,
+                // and drop per-task linear resource token.
+                if st.shared.mid_transfer_dirty {
+                    st.shared.balance_a += TASK_A_TRANSFER
+                    st.shared.mid_transfer_dirty = false
+                }
+                if st.ownership.task_a.holds_lock_guard {
+                    st.shared.lock_owner = 0
+                    st.ownership.task_a.holds_lock_guard = false
+                    st.shared.lock_held_across_suspend = false
+                }
+                st.ownership.task_a.owns_linear_token = false
+                if st.ownership.shared_token_owner == 1 {
+                    st.ownership.shared_token_owner = 0
+                }
+                st.ownership.task_a.cleanup_ran = true
+                st.ownership.task_a.phase = PHASE_CANCELLED_UNWOUND
+            },
+            CancelCleanupPolicy.LeakyCancel => {
+                // Buggy cancellation path: early exit leaks per-task linear resource
+                // (and any lock held across the await point!).
+                if st.ownership.task_a.holds_lock_guard {
+                    st.ownership.task_a.leaked_lock = true
+                }
+                if st.ownership.task_a.owns_linear_token {
+                    st.ownership.task_a.leaked_resource = true
+                }
+                st.ownership.task_a.cleanup_ran = false
+                st.ownership.task_a.phase = PHASE_CANCELLED_LEAKED
+            },
+        }
+        return (true, st)
+    }
+
+    if action.kind == INJECT_LOCK_CONTEND && action.subject == TASK_B_ID {
+        if st.ownership.task_b.phase != PHASE_READY || st.shared.lock_owner != 1 {
+            return (false, st)
+        }
+        // Explicitly models Task B contending on the lock held by Task A across suspend.
+        return (true, st)
+    }
+
+    if action.kind == STEP_TASK && action.subject == TASK_B_ID {
+        let p = st.ownership.task_b.phase
+        if p == PHASE_READY {
+            if st.shared.lock_owner != 0 {
+                return (false, st)
+            }
+            st.shared.lock_owner = 2
+            st.shared.lock_epoch += 1
+            st.ownership.task_b.holds_lock_guard = true
+            st.ownership.task_b.phase = PHASE_LOCK_ACQUIRED
+            return (true, st)
+        }
+        if p == PHASE_LOCK_ACQUIRED {
+            let total = st.shared.balance_a + st.shared.balance_b
+            st.ownership.task_b.observed_total = total
+            if total != st.shared.expected_total || st.shared.mid_transfer_dirty {
+                st.shared.torn_read_observed = true
+            }
+            st.shared.balance_a += TASK_B_TRANSFER
+            st.shared.balance_b -= TASK_B_TRANSFER
+            st.shared.commit_seq += 1
+            st.shared.last_committer = 2
+            st.ownership.task_b.phase = PHASE_STAGED_WORK
+            return (true, st)
+        }
+        if p == PHASE_STAGED_WORK {
+            if !st.ownership.task_b.holds_lock_guard || st.shared.lock_owner != 2 {
+                st.ownership.unauthorized_release_detected = true
+                return (true, st)
+            }
+            st.shared.lock_owner = 0
+            st.ownership.task_b.holds_lock_guard = false
+            st.ownership.task_b.cleanup_ran = true
+            st.ownership.task_b.phase = PHASE_COMPLETED_CLEAN
+            return (true, st)
+        }
+        return (false, st)
+    }
+
+    return (false, st)
+}
+
+fn collect_enabled_actions(cfg: ConcurrencyFixtureConfig, st: ConcurrencyModelState) -> Vec[ScheduleAction] {
+    let mut actions = Vec[ScheduleAction].new()
+    let pa = st.ownership.task_a.phase
+    let pb = st.ownership.task_b.phase
+
+    // Task A enabled transitions.
+    if pa == PHASE_READY && st.shared.lock_owner == 0 {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_A_ID, value: 1 })
+    } else if pa == PHASE_LOCK_ACQUIRED {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_A_ID, value: 2 })
+    } else if pa == PHASE_STAGED_WORK {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_A_ID, value: 3 })
+    } else if pa == PHASE_SUSPENDED_AWAIT {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_A_ID, value: 4 })
+        if cfg.allow_migration && st.ownership.task_a.migrations == 0 {
+            let target_lane = builtin.to[u64](1 - st.ownership.task_a.worker_lane)
+            actions.push(ScheduleAction { kind: YIELD_JITTER, subject: TASK_A_ID, value: target_lane })
+        }
+        if cfg.inject_cancel_at_await && !st.ownership.task_a.cancel_delivered {
+            actions.push(ScheduleAction { kind: INJECT_CANCEL, subject: TASK_A_ID, value: 1 })
+        }
+    } else if pa == PHASE_RESUMED {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_A_ID, value: 5 })
+    }
+
+    // Task B enabled transitions.
+    if pb == PHASE_READY && st.shared.lock_owner == 0 {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_B_ID, value: 1 })
+    } else if pb == PHASE_LOCK_ACQUIRED {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_B_ID, value: 2 })
+    } else if pb == PHASE_STAGED_WORK {
+        actions.push(ScheduleAction { kind: STEP_TASK, subject: TASK_B_ID, value: 5 })
+    }
+
+    return actions
+}
+
+/// Deterministic outcome of replaying a single concrete schedule trace.
+pub struct TraceReplayOutcome {
+    pub legal: bool,
+    pub outcome_class: OutcomeClass,
+    pub check_domain: CheckDomain,
+    pub predicate: PredicateIdentity,
+    pub steps_executed: i64,
+    pub task_migrations: i64,
+    pub cancel_injected_at_await: bool,
+    pub shared_invariant_checks: i64,
+    pub ownership_checks: i64,
+    pub transcript_hash: u64,
+    pub sim_world_hash: u64,
+    pub detail: String,
+}
+
+/// Replays a `DecisionLogView` deterministically inside a seeded `SimWorld`,
+/// running separated `check_shared_invariants` and `check_per_task_ownership`
+/// after every step.
+pub fn replay_concurrency_log(
+    cfg: ConcurrencyFixtureConfig,
+    view: DecisionLogView,
+) -> TraceReplayOutcome {
+    let sim = SimWorld.seeded(cfg.seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let mut st = ConcurrencyModelState.initial()
+    let mut shared_checks: i64 = 0
+    let mut owner_checks: i64 = 0
+    let mut steps_done: i64 = 0
+    let mut cancel_seen = false
+
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(dec) = view.get(i) else {
+                return TraceReplayOutcome {
+                    legal: false,
+                    outcome_class: OutcomeClass.DepthTruncated,
+                    check_domain: CheckDomain.None,
+                    predicate: shared_race_predicate(),
+                    steps_executed: steps_done,
+                    task_migrations: st.ownership.task_a.migrations,
+                    cancel_injected_at_await: cancel_seen,
+                    shared_invariant_checks: shared_checks,
+                    ownership_checks: owner_checks,
+                    transcript_hash: view.transcript_hash(),
+                    sim_world_hash: sim.transcript_hash(),
+                    detail: "missing decision entry in log",
+                }
+            }
+            let _ = now_mono_ns()
+            if dec.kind == INJECT_CANCEL {
+                cancel_seen = true
+            }
+            let (ok, next_st) = apply_schedule_action(
+                cfg,
+                st,
+                ScheduleAction { kind: dec.kind, subject: dec.subject, value: dec.value },
+            )
+            if !ok {
+                return TraceReplayOutcome {
+                    legal: false,
+                    outcome_class: OutcomeClass.DepthTruncated,
+                    check_domain: CheckDomain.None,
+                    predicate: shared_race_predicate(),
+                    steps_executed: steps_done,
+                    task_migrations: st.ownership.task_a.migrations,
+                    cancel_injected_at_await: cancel_seen,
+                    shared_invariant_checks: shared_checks,
+                    ownership_checks: owner_checks,
+                    transcript_hash: view.transcript_hash(),
+                    sim_world_hash: sim.transcript_hash(),
+                    detail: "illegal transition in schedule replay",
+                }
+            }
+            st = next_st
+            steps_done += 1
+
+            let terminal = model_is_terminal(st)
+            shared_checks += 1
+            let sres = check_shared_invariants(st.shared, cfg.forbid_lock_across_suspend, terminal)
+            if !sres.ok {
+                return TraceReplayOutcome {
+                    legal: true,
+                    outcome_class: OutcomeClass.ReorderedRaceViolation,
+                    check_domain: CheckDomain.SharedInvariant,
+                    predicate: sres.predicate,
+                    steps_executed: steps_done,
+                    task_migrations: st.ownership.task_a.migrations,
+                    cancel_injected_at_await: cancel_seen,
+                    shared_invariant_checks: shared_checks,
+                    ownership_checks: owner_checks,
+                    transcript_hash: view.transcript_hash(),
+                    sim_world_hash: sim.transcript_hash(),
+                    detail: sres.detail,
+                }
+            }
+
+            owner_checks += 1
+            let ores = check_per_task_ownership(st.ownership, st.shared.lock_owner, terminal)
+            if !ores.ok {
+                return TraceReplayOutcome {
+                    legal: true,
+                    outcome_class: OutcomeClass.CancellationResourceLeak,
+                    check_domain: CheckDomain.PerTaskOwnership,
+                    predicate: ores.predicate,
+                    steps_executed: steps_done,
+                    task_migrations: st.ownership.task_a.migrations,
+                    cancel_injected_at_await: cancel_seen,
+                    shared_invariant_checks: shared_checks,
+                    ownership_checks: owner_checks,
+                    transcript_hash: view.transcript_hash(),
+                    sim_world_hash: sim.transcript_hash(),
+                    detail: ores.detail,
+                }
+            }
+            i += 1
+        }
+    }
+
+    let final_terminal = model_is_terminal(st)
+    if !final_terminal {
+        return TraceReplayOutcome {
+            legal: true,
+            outcome_class: OutcomeClass.DepthTruncated,
+            check_domain: CheckDomain.None,
+            predicate: shared_race_predicate(),
+            steps_executed: steps_done,
+            task_migrations: st.ownership.task_a.migrations,
+            cancel_injected_at_await: cancel_seen,
+            shared_invariant_checks: shared_checks,
+            ownership_checks: owner_checks,
+            transcript_hash: view.transcript_hash(),
+            sim_world_hash: sim.transcript_hash(),
+            detail: "schedule ended before both tasks reached terminal state",
+        }
+    }
+    return TraceReplayOutcome {
+        legal: true,
+        outcome_class: OutcomeClass.CleanCompletion,
+        check_domain: CheckDomain.None,
+        predicate: shared_race_predicate(),
+        steps_executed: steps_done,
+        task_migrations: st.ownership.task_a.migrations,
+        cancel_injected_at_await: cancel_seen,
+        shared_invariant_checks: shared_checks,
+        ownership_checks: owner_checks,
+        transcript_hash: view.transcript_hash(),
+        sim_world_hash: sim.transcript_hash(),
+        detail: "clean completion: all shared invariants and per-task ownership checks passed",
+    }
+}
+
+/// Parses a `sim-v1:<inv_id>:<fail_site>:<kind,subj,val>.(...)` token into a fresh `DecisionLog`.
+pub fn parse_replay_token_to_log(token: String) -> Option[DecisionLog] {
+    let Some(rest) = strip_prefix(token, "sim-v1:") else { return None }
+    let parts = split_vec(rest, ":")
+    defer parts.drop()
+    if parts.len() != 3 {
+        return None
+    }
+    let body = parts.index_get(2)
+    let log = DecisionLog.new()
+    if body != "" {
+        let records = split_vec(body, ".")
+        defer records.drop()
+        for i in 0..records.len() {
+            let fields = split_vec(records.index_get(i), ",")
+            defer fields.drop()
+            if fields.len() != 3 {
+                log.destroy()
+                return None
+            }
+            let Some(kind) = parse_u64(fields.index_get(0)) else {
+                log.destroy()
+                return None
+            }
+            let Some(subj) = parse_u64(fields.index_get(1)) else {
+                log.destroy()
+                return None
+            }
+            let Some(val) = parse_u64(fields.index_get(2)) else {
+                log.destroy()
+                return None
+            }
+            if !log.push(builtin.truncate[u32](kind), subj, val) {
+                log.destroy()
+                return None
+            }
+        }
+    }
+    return Some(move log)
+}
+
+/// Replays a preserved `sim-v1:...` token against `cfg` to confirm bit-for-bit reproducibility.
+pub fn replay_preserved_token(cfg: ConcurrencyFixtureConfig, token: String) -> Option[TraceReplayOutcome] {
+    let Some(move log) = parse_replay_token_to_log(token) else { return None }
+    defer log.destroy()
+    return Some(replay_concurrency_log(cfg, log.view()))
+}
+
+/// POD context passed through `PredicateShrinkGuard.user_ctx` for `shrink_verified_schedule`.
+@repr(.c)
+struct ConcurrencyReplayCtx {
+    seed: u64,
+    release_code: u32,
+    cancel_code: u32,
+    sync_code: u32,
+    allow_migration: u32,
+    inject_cancel: u32,
+    forbid_lock_across_suspend: u32,
+    inject_migration_alias_bug: u32,
+}
+
+fn concurrency_shrink_replay_cb(candidate_handle: i64, ctx_addr: i64, outcome: i64) -> i32 {
+    let guard = PredicateGuardHandle.from_ctx(ctx_addr)
+    guard.begin_replay()
+    let raw_ctx = guard.user_ctx()
+    if raw_ctx == 0 {
+        return guard.finish_replay(false)
+    }
+    let packed = unsafe { *ptr.from_addr[*mut ConcurrencyReplayCtx](builtin.lossy_to[usize](raw_ctx)) }
+    let cfg = ConcurrencyFixtureConfig {
+        seed: packed.seed,
+        release_policy: release_policy_from_code(packed.release_code),
+        cancel_policy: cancel_policy_from_code(packed.cancel_code),
+        sync_discipline: sync_discipline_from_code(packed.sync_code),
+        allow_migration: packed.allow_migration != 0,
+        inject_cancel_at_await: packed.inject_cancel != 0,
+        forbid_lock_across_suspend: packed.forbid_lock_across_suspend != 0,
+        inject_migration_alias_bug: packed.inject_migration_alias_bug != 0,
+        max_depth: 32,
+        fairness_policy: FairnessPolicy.DepthBoundedExhaustive,
+        fairness_bound: 32,
+        max_schedules: 256,
+    }
+    let view = DecisionLogView.from_replay(candidate_handle)
+    let sim = SimWorld.seeded(cfg.seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut st = ConcurrencyModelState.initial()
+        let n = view.len()
+        let mut i: i64 = 0
+        while i < n {
+            let Some(dec) = view.get(i) else { return guard.finish_replay(false) }
+            let _ = now_mono_ns()
+            let (ok, next_st) = apply_schedule_action(
+                cfg,
+                st,
+                ScheduleAction { kind: dec.kind, subject: dec.subject, value: dec.value },
+            )
+            if !ok {
+                return guard.finish_replay(false)
+            }
+            st = next_st
+            let terminal = model_is_terminal(st)
+            let sres = check_shared_invariants(st.shared, cfg.forbid_lock_across_suspend, terminal)
+            let s_out = guard.check_predicate(
+                sres.ok,
+                outcome,
+                sres.predicate,
+                builtin.bitcast[u64](sres.observed_total),
+                builtin.bitcast[u64](sres.expected_total),
+            )
+            if s_out.violated {
+                return guard.finish_replay(true)
+            }
+            let ores = check_per_task_ownership(st.ownership, st.shared.lock_owner, terminal)
+            let o_out = guard.check_predicate(
+                ores.ok,
+                outcome,
+                ores.predicate,
+                builtin.bitcast[u64](ores.leaked_count),
+                builtin.bitcast[u64](ores.owner_tag),
+            )
+            if o_out.violated {
+                return guard.finish_replay(true)
+            }
+            i += 1
+        }
+    }
+    return guard.finish_replay(true)
+}
+
+/// Minimizes a violating concurrency schedule using `#960`'s `shrink_verified_schedule`,
+/// preserving exact failing `PredicateIdentity` (separating shared invariants from
+/// per-task ownership violations).
+pub fn shrink_concurrency_counterexample(
+    cfg: ConcurrencyFixtureConfig,
+    log: DecisionLog,
+    expected: PredicateIdentity,
+) -> Result[VerifiedContractShrink, ShrinkRejectionReason] {
+    let mut packed = ConcurrencyReplayCtx {
+        seed: cfg.seed,
+        release_code: release_policy_code(cfg.release_policy),
+        cancel_code: cancel_policy_code(cfg.cancel_policy),
+        sync_code: sync_discipline_code(cfg.sync_discipline),
+        allow_migration: if cfg.allow_migration { 1 } else { 0 },
+        inject_cancel: if cfg.inject_cancel_at_await { 1 } else { 0 },
+        forbid_lock_across_suspend: if cfg.forbid_lock_across_suspend { 1 } else { 0 },
+        inject_migration_alias_bug: if cfg.inject_migration_alias_bug { 1 } else { 0 },
+    }
+    let ctx_addr = builtin.lossy_to[i64](unsafe { builtin.addr(&packed) })
+    return shrink_verified_schedule(log, cfg.seed, expected, ctx_addr, concurrency_shrink_replay_cb)
+}
+
+/// Preserved reproducible trace for one of the 3 canonical outcome classes.
+pub struct PreservedTrace {
+    pub present: bool,
+    pub outcome_class: OutcomeClass,
+    pub check_domain: CheckDomain,
+    pub predicate: PredicateIdentity,
+    pub seed: u64,
+    pub schedule_index: i64,
+    pub steps_executed: i64,
+    pub task_migrations: i64,
+    pub cancel_injected_at_await: bool,
+    pub release_before_suspend: bool,
+    pub shared_invariant_checks: i64,
+    pub ownership_checks: i64,
+    pub transcript_hash: u64,
+    pub sim_world_hash: u64,
+    pub replay_token: String,
+    pub envelope_json: String,
+    pub detail: String,
+}
+
+fn empty_preserved_trace(cls: OutcomeClass) -> PreservedTrace {
+    return PreservedTrace {
+        present: false,
+        outcome_class: cls,
+        check_domain: CheckDomain.None,
+        predicate: shared_race_predicate(),
+        seed: 0,
+        schedule_index: -1,
+        steps_executed: 0,
+        task_migrations: 0,
+        cancel_injected_at_await: false,
+        release_before_suspend: true,
+        shared_invariant_checks: 0,
+        ownership_checks: 0,
+        transcript_hash: 0,
+        sim_world_hash: 0,
+        replay_token: "",
+        envelope_json: "",
+        detail: "",
+    }
+}
+
+/// Honest bounded-exploration metadata (NEVER falsely claiming an unbounded universal proof).
+pub struct BoundedExplorationMeta {
+    pub exploration_depth: i64,
+    pub max_depth_reached: i64,
+    pub fairness_policy: FairnessPolicy,
+    pub fairness_bound: i64,
+    pub max_schedules_budget: i64,
+    pub explored_schedules: i64,
+    pub truncated_schedules: i64,
+    pub unexplored_schedule_count: i64,
+    pub unexplored_by_depth_bound: i64,
+    pub unexplored_by_fairness_bound: i64,
+    pub unexplored_by_schedule_budget: i64,
+    pub is_bounded_exploration: bool,
+    pub is_universal_proof: bool,
+    pub uses_external_certificates: bool,
+    pub honesty_notice: String,
+}
+
+/// Full deterministic report produced by `explore_bounded_concurrency`.
+pub struct BoundedExplorationReport {
+    pub seed: u64,
+    pub release_policy: ReleasePolicy,
+    pub cancel_policy: CancelCleanupPolicy,
+    pub sync_discipline: SyncDiscipline,
+    pub meta: BoundedExplorationMeta,
+    pub clean_completion_count: i64,
+    pub race_violation_count: i64,
+    pub cancel_leak_count: i64,
+    pub total_shared_invariant_checks: i64,
+    pub total_ownership_checks: i64,
+    pub schedules_with_migration: i64,
+    pub schedules_with_cancel: i64,
+    pub clean_trace: PreservedTrace,
+    pub race_trace: PreservedTrace,
+    pub cancel_leak_trace: PreservedTrace,
+}
+
+fn json_quote_str(s: String) -> String {
+    let bytes = s.as_bytes()
+    let mut out = Buf.with_capacity(builtin.lossy_to[usize](bytes.len() + 2))
+    out.push_str("\"")
+    let mut seg: i64 = 0
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > seg { out.push_str(s[seg..i]) }
+            if b == 34 { out.push_str("\\\"") }
+            else if b == 92 { out.push_str("\\\\") }
+            else if b == 10 { out.push_str("\\n") }
+            else if b == 13 { out.push_str("\\r") }
+            else { out.push_str("\\t") }
+            seg = i + 1
+        }
+        i += 1
+    }
+    if bytes.len() > seg { out.push_str(s[seg..bytes.len()]) }
+    out.push_str("\"")
+    return out.into_string()
+}
+
+fn format_trace_json(t: PreservedTrace) -> String {
+    if !t.present {
+        return "null"
+    }
+    let mut out = Buf.with_capacity(256)
+    out.push_str("{\"outcome_class\":")
+    out.push_str(json_quote_str(outcome_class_name(t.outcome_class)))
+    out.push_str(",\"check_domain\":")
+    out.push_str(json_quote_str(check_domain_name(t.check_domain)))
+    out.push_str(",\"predicate_kind\":")
+    out.push_str(json_quote_str(predicate_kind_name(t.predicate.kind)))
+    out.push_str(",\"predicate_id\":")
+    out.push_str(fmt_u64(t.predicate.invariant_id))
+    out.push_str(",\"predicate_site\":")
+    out.push_str(fmt_u64(t.predicate.fail_site))
+    out.push_str(",\"predicate_label\":")
+    out.push_str(json_quote_str(t.predicate.label))
+    out.push_str(",\"seed\":")
+    out.push_str(fmt_u64(t.seed))
+    out.push_str(",\"schedule_index\":")
+    out.push_str(fmt_i64(t.schedule_index))
+    out.push_str(",\"steps_executed\":")
+    out.push_str(fmt_i64(t.steps_executed))
+    out.push_str(",\"task_migrations\":")
+    out.push_str(fmt_i64(t.task_migrations))
+    out.push_str(",\"cancel_injected_at_await\":")
+    out.push_str(fmt_bool(t.cancel_injected_at_await))
+    out.push_str(",\"release_before_suspend\":")
+    out.push_str(fmt_bool(t.release_before_suspend))
+    out.push_str(",\"shared_invariant_checks\":")
+    out.push_str(fmt_i64(t.shared_invariant_checks))
+    out.push_str(",\"ownership_checks\":")
+    out.push_str(fmt_i64(t.ownership_checks))
+    out.push_str(",\"transcript_hash\":")
+    out.push_str(fmt_u64(t.transcript_hash))
+    out.push_str(",\"sim_world_hash\":")
+    out.push_str(fmt_u64(t.sim_world_hash))
+    out.push_str(",\"replay_token\":")
+    out.push_str(json_quote_str(t.replay_token))
+    out.push_str(",\"detail\":")
+    out.push_str(json_quote_str(t.detail))
+    out.push_str(",\"replay_envelope\":")
+    if t.envelope_json != "" {
+        out.push_str(t.envelope_json)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}")
+    return out.into_string()
+}
+
+impl BoundedExplorationReport {
+    /// Serializes the bounded exploration report (including honest depth/fairness/unexplored
+    /// metadata and preserved reproducible traces) to canonical deterministic JSON.
+    pub fn to_json(self) -> String {
+        let mut out = Buf.with_capacity(1024)
+        out.push_str("{\"schema\":")
+        out.push_str(json_quote_str(BOUNDED_CONCURRENCY_SCHEMA))
+        out.push_str(",\"seed\":")
+        out.push_str(fmt_u64(self.seed))
+        out.push_str(",\"fixture\":{\"tasks\":2,\"locks\":1,\"cancellable_await_points\":1,\"release_policy\":")
+        out.push_str(json_quote_str(release_policy_name(self.release_policy)))
+        out.push_str(",\"cancel_policy\":")
+        out.push_str(json_quote_str(cancel_policy_name(self.cancel_policy)))
+        out.push_str(",\"sync_discipline\":")
+        out.push_str(json_quote_str(sync_discipline_name(self.sync_discipline)))
+        out.push_str("},\"bounded_exploration\":{\"exploration_depth\":")
+        out.push_str(fmt_i64(self.meta.exploration_depth))
+        out.push_str(",\"max_depth_reached\":")
+        out.push_str(fmt_i64(self.meta.max_depth_reached))
+        out.push_str(",\"fairness_policy\":")
+        out.push_str(json_quote_str(fairness_policy_name(self.meta.fairness_policy)))
+        out.push_str(",\"fairness_bound\":")
+        out.push_str(fmt_i64(self.meta.fairness_bound))
+        out.push_str(",\"max_schedules_budget\":")
+        out.push_str(fmt_i64(self.meta.max_schedules_budget))
+        out.push_str(",\"explored_schedules\":")
+        out.push_str(fmt_i64(self.meta.explored_schedules))
+        out.push_str(",\"truncated_schedules\":")
+        out.push_str(fmt_i64(self.meta.truncated_schedules))
+        out.push_str(",\"unexplored_schedule_count\":")
+        out.push_str(fmt_i64(self.meta.unexplored_schedule_count))
+        out.push_str(",\"unexplored_by_depth_bound\":")
+        out.push_str(fmt_i64(self.meta.unexplored_by_depth_bound))
+        out.push_str(",\"unexplored_by_fairness_bound\":")
+        out.push_str(fmt_i64(self.meta.unexplored_by_fairness_bound))
+        out.push_str(",\"unexplored_by_schedule_budget\":")
+        out.push_str(fmt_i64(self.meta.unexplored_by_schedule_budget))
+        out.push_str(",\"is_bounded_exploration\":")
+        out.push_str(fmt_bool(self.meta.is_bounded_exploration))
+        out.push_str(",\"is_universal_proof\":")
+        out.push_str(fmt_bool(self.meta.is_universal_proof))
+        out.push_str(",\"uses_external_certificates\":")
+        out.push_str(fmt_bool(self.meta.uses_external_certificates))
+        out.push_str(",\"honesty_notice\":")
+        out.push_str(json_quote_str(self.meta.honesty_notice))
+        out.push_str("},\"outcomes\":{\"clean_completion\":")
+        out.push_str(fmt_i64(self.clean_completion_count))
+        out.push_str(",\"reordered_race_violation\":")
+        out.push_str(fmt_i64(self.race_violation_count))
+        out.push_str(",\"cancellation_resource_leak\":")
+        out.push_str(fmt_i64(self.cancel_leak_count))
+        out.push_str(",\"schedules_with_migration\":")
+        out.push_str(fmt_i64(self.schedules_with_migration))
+        out.push_str(",\"schedules_with_cancel\":")
+        out.push_str(fmt_i64(self.schedules_with_cancel))
+        out.push_str(",\"shared_invariant_checks\":")
+        out.push_str(fmt_i64(self.total_shared_invariant_checks))
+        out.push_str(",\"per_task_ownership_checks\":")
+        out.push_str(fmt_i64(self.total_ownership_checks))
+        out.push_str("},\"preserved_traces\":{\"clean_completion\":")
+        out.push_str(format_trace_json(self.clean_trace))
+        out.push_str(",\"reordered_race_violation\":")
+        out.push_str(format_trace_json(self.race_trace))
+        out.push_str(",\"cancellation_resource_leak\":")
+        out.push_str(format_trace_json(self.cancel_leak_trace))
+        out.push_str("}}")
+        return out.into_string()
+    }
+}
+
+fn build_preserved_trace(
+    cfg: ConcurrencyFixtureConfig,
+    path: []ScheduleAction,
+    schedule_index: i64,
+    outcome_class: OutcomeClass,
+    check_domain: CheckDomain,
+    predicate: PredicateIdentity,
+    migrations: i64,
+    cancel_seen: bool,
+    shared_checks: i64,
+    owner_checks: i64,
+    detail: String,
+) -> PreservedTrace {
+    let log = DecisionLog.new()
+    defer log.destroy()
+    let mut i: i64 = 0
+    while i < path.len() {
+        let a = path[i]
+        assert(log.push(a.kind, a.subject, a.value))
+        i += 1
+    }
+
+    let sim = SimWorld.seeded(cfg.seed)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+
+    let mut env_json = ""
+    let mut world_hash: u64 = 0
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut env = ReplayEnvelope.new(cfg.seed)
+        defer env.destroy()
+        let mut j: i64 = 0
+        while j < path.len() {
+            let a = path[j]
+            let _ = env.record_clock_tick("step")
+            let _ = env.record_input(
+                outcome_class_name(outcome_class),
+                a.subject,
+                builtin.bitcast[i64](a.value),
+                check_domain_name(check_domain),
+            )
+            j += 1
+        }
+        env.attach_decision_log(log.view())
+        world_hash = sim.transcript_hash()
+        env.attach_sim_world_hash(world_hash)
+        env_json = env.to_json()
+    }
+
+    let token_inv: u64 = match outcome_class {
+        OutcomeClass.CleanCompletion => 0,
+        _ => predicate.invariant_id,
+    }
+    let token_site: u64 = match outcome_class {
+        OutcomeClass.CleanCompletion => 0,
+        _ => predicate.fail_site,
+    }
+    let rel_before = match cfg.release_policy {
+        ReleasePolicy.ReleaseBeforeSuspend => true,
+        ReleasePolicy.ReleaseAfterSuspend => false,
+    }
+
+    return PreservedTrace {
+        present: true,
+        outcome_class: outcome_class,
+        check_domain: check_domain,
+        predicate: predicate,
+        seed: cfg.seed,
+        schedule_index: schedule_index,
+        steps_executed: path.len(),
+        task_migrations: migrations,
+        cancel_injected_at_await: cancel_seen,
+        release_before_suspend: rel_before,
+        shared_invariant_checks: shared_checks,
+        ownership_checks: owner_checks,
+        transcript_hash: log.transcript_hash(),
+        sim_world_hash: world_hash,
+        replay_token: log.view().replay_token(token_inv, token_site),
+        envelope_json: env_json,
+        detail: detail,
+    }
+}
+
+struct ExplorerAccum {
+    max_depth_reached: i64,
+    explored_schedules: i64,
+    truncated_schedules: i64,
+    unexplored_by_depth: i64,
+    unexplored_by_fairness: i64,
+    unexplored_by_budget: i64,
+    clean_count: i64,
+    race_count: i64,
+    leak_count: i64,
+    total_shared_checks: i64,
+    total_owner_checks: i64,
+    schedules_with_migration: i64,
+    schedules_with_cancel: i64,
+    clean_trace: PreservedTrace,
+    race_trace: PreservedTrace,
+    leak_trace: PreservedTrace,
+}
+
+fn has_other_task_enabled(actions: []ScheduleAction, task_id: u64) -> bool {
+    let mut i: i64 = 0
+    while i < actions.len() {
+        if actions[i].subject != task_id {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn dfs_explore(
+    cfg: ConcurrencyFixtureConfig,
+    st: ConcurrencyModelState,
+    mut path: Vec[ScheduleAction],
+    depth: i64,
+    last_task: u64,
+    consecutive_steps: i64,
+    preemptions: i64,
+    shared_checks_so_far: i64,
+    owner_checks_so_far: i64,
+    cancel_seen: bool,
+    mut acc: ExplorerAccum,
+) -> ExplorerAccum {
+    if depth > acc.max_depth_reached {
+        acc.max_depth_reached = depth
+    }
+
+    // Check if terminal state reached.
+    if model_is_terminal(st) {
+        let s_idx = acc.explored_schedules
+        acc.explored_schedules += 1
+        acc.clean_count += 1
+        if st.ownership.task_a.migrations > 0 {
+            acc.schedules_with_migration += 1
+        }
+        if cancel_seen {
+            acc.schedules_with_cancel += 1
+        }
+        if !acc.clean_trace.present {
+            acc.clean_trace = build_preserved_trace(
+                cfg,
+                path.as_slice(),
+                s_idx,
+                OutcomeClass.CleanCompletion,
+                CheckDomain.None,
+                shared_race_predicate(),
+                st.ownership.task_a.migrations,
+                cancel_seen,
+                shared_checks_so_far,
+                owner_checks_so_far,
+                "clean completion across bounded concurrency schedule",
+            )
+        }
+        return acc
+    }
+
+    let enabled = collect_enabled_actions(cfg, st)
+    defer enabled.drop()
+    let en_slice = enabled.as_slice()
+
+    if en_slice.len() == 0 {
+        // Deadlocked / stalled non-terminal state (e.g. Task B blocked on leaked lock).
+        let s_idx = acc.explored_schedules
+        acc.explored_schedules += 1
+        acc.leak_count += 1
+        if !acc.leak_trace.present {
+            acc.leak_trace = build_preserved_trace(
+                cfg,
+                path.as_slice(),
+                s_idx,
+                OutcomeClass.CancellationResourceLeak,
+                CheckDomain.PerTaskOwnership,
+                ownership_cancel_leak_predicate(),
+                st.ownership.task_a.migrations,
+                cancel_seen,
+                shared_checks_so_far,
+                owner_checks_so_far,
+                "stalled non-terminal schedule: remaining task blocked on unreleased lock",
+            )
+        }
+        return acc
+    }
+
+    if depth >= cfg.max_depth {
+        // Honest truncation: NEVER classify a depth-truncated path as CleanCompletion!
+        acc.truncated_schedules += 1
+        acc.unexplored_by_depth += en_slice.len()
+        return acc
+    }
+
+    let mut i: i64 = 0
+    while i < en_slice.len() {
+        let act = en_slice[i]
+        if acc.explored_schedules >= cfg.max_schedules {
+            acc.unexplored_by_budget += en_slice.len() - i
+            break
+        }
+
+        // Apply configured fairness policy pruning and count every pruned branch honestly.
+        let mut next_consecutive: i64 = 1
+        let mut next_preemptions = preemptions
+        if last_task != 0 {
+            if act.subject == last_task {
+                next_consecutive = consecutive_steps + 1
+            } else {
+                next_preemptions = preemptions + 1
+            }
+        }
+
+        let fairness_pruned = match cfg.fairness_policy {
+            FairnessPolicy.RoundRobinBounded =>
+                last_task != 0 &&
+                act.subject == last_task &&
+                consecutive_steps >= cfg.fairness_bound &&
+                has_other_task_enabled(en_slice, act.subject),
+            FairnessPolicy.PreemptionBounded =>
+                last_task != 0 &&
+                act.subject != last_task &&
+                preemptions >= cfg.fairness_bound,
+            FairnessPolicy.DepthBoundedExhaustive => false,
+        }
+
+        if fairness_pruned {
+            acc.unexplored_by_fairness += 1
+            i += 1
+            continue
+        }
+
+        let (ok, next_st) = apply_schedule_action(cfg, st, act)
+        if !ok {
+            i += 1
+            continue
+        }
+
+        path.push(act)
+        let next_cancel = cancel_seen || act.kind == INJECT_CANCEL
+        let next_terminal = model_is_terminal(next_st)
+
+        // 1. Separated shared-invariant check.
+        acc.total_shared_checks += 1
+        let next_shared_checks = shared_checks_so_far + 1
+        let sres = check_shared_invariants(next_st.shared, cfg.forbid_lock_across_suspend, next_terminal)
+        if !sres.ok {
+            let s_idx = acc.explored_schedules
+            acc.explored_schedules += 1
+            acc.race_count += 1
+            if next_st.ownership.task_a.migrations > 0 {
+                acc.schedules_with_migration += 1
+            }
+            if next_cancel {
+                acc.schedules_with_cancel += 1
+            }
+            if depth + 1 > acc.max_depth_reached {
+                acc.max_depth_reached = depth + 1
+            }
+            if !acc.race_trace.present {
+                acc.race_trace = build_preserved_trace(
+                    cfg,
+                    path.as_slice(),
+                    s_idx,
+                    OutcomeClass.ReorderedRaceViolation,
+                    CheckDomain.SharedInvariant,
+                    sres.predicate,
+                    next_st.ownership.task_a.migrations,
+                    next_cancel,
+                    next_shared_checks,
+                    owner_checks_so_far,
+                    sres.detail,
+                )
+            }
+            let _ = path.pop()
+            i += 1
+            continue
+        }
+
+        // 2. Separated per-task ownership check.
+        acc.total_owner_checks += 1
+        let next_owner_checks = owner_checks_so_far + 1
+        let ores = check_per_task_ownership(next_st.ownership, next_st.shared.lock_owner, next_terminal)
+        if !ores.ok {
+            let s_idx = acc.explored_schedules
+            acc.explored_schedules += 1
+            acc.leak_count += 1
+            if next_st.ownership.task_a.migrations > 0 {
+                acc.schedules_with_migration += 1
+            }
+            if next_cancel {
+                acc.schedules_with_cancel += 1
+            }
+            if depth + 1 > acc.max_depth_reached {
+                acc.max_depth_reached = depth + 1
+            }
+            if !acc.leak_trace.present {
+                acc.leak_trace = build_preserved_trace(
+                    cfg,
+                    path.as_slice(),
+                    s_idx,
+                    OutcomeClass.CancellationResourceLeak,
+                    CheckDomain.PerTaskOwnership,
+                    ores.predicate,
+                    next_st.ownership.task_a.migrations,
+                    next_cancel,
+                    next_shared_checks,
+                    next_owner_checks,
+                    ores.detail,
+                )
+            }
+            let _ = path.pop()
+            i += 1
+            continue
+        }
+
+        acc = dfs_explore(
+            cfg,
+            next_st,
+            mut path,
+            depth + 1,
+            act.subject,
+            next_consecutive,
+            next_preemptions,
+            next_shared_checks,
+            next_owner_checks,
+            next_cancel,
+            acc,
+        )
+        let _ = path.pop()
+        i += 1
+    }
+
+    return acc
+}
+
+/// Runs deterministic bounded schedule exploration for the two-task / one-lock /
+/// cancellable-await fixture and returns an honest report with preserved traces
+/// and bounded-exploration metadata.
+pub fn explore_bounded_concurrency(cfg: ConcurrencyFixtureConfig) -> BoundedExplorationReport {
+    let init = ConcurrencyModelState.initial()
+    let mut path = Vec[ScheduleAction].with_capacity(32)
+    defer path.drop()
+    let acc0 = ExplorerAccum {
+        max_depth_reached: 0,
+        explored_schedules: 0,
+        truncated_schedules: 0,
+        unexplored_by_depth: 0,
+        unexplored_by_fairness: 0,
+        unexplored_by_budget: 0,
+        clean_count: 0,
+        race_count: 0,
+        leak_count: 0,
+        total_shared_checks: 0,
+        total_owner_checks: 0,
+        schedules_with_migration: 0,
+        schedules_with_cancel: 0,
+        clean_trace: empty_preserved_trace(OutcomeClass.CleanCompletion),
+        race_trace: empty_preserved_trace(OutcomeClass.ReorderedRaceViolation),
+        leak_trace: empty_preserved_trace(OutcomeClass.CancellationResourceLeak),
+    }
+
+    let acc = dfs_explore(
+        cfg,
+        init,
+        mut path,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        false,
+        acc0,
+    )
+
+    let unexplored_total = acc.unexplored_by_depth + acc.unexplored_by_fairness + acc.unexplored_by_budget
+    let notice = "Bounded schedule exploration only (depth=" + fmt_i64(cfg.max_depth) +
+        ", fairness=" + fairness_policy_name(cfg.fairness_policy) + ":" + fmt_i64(cfg.fairness_bound) +
+        ", unexplored_schedules=" + fmt_i64(unexplored_total) +
+        "); NOT an unbounded universal concurrency proof (general concurrency proof is tracked separately in KOV-1815) and does NOT consume experimental external certificates."
+
+    return BoundedExplorationReport {
+        seed: cfg.seed,
+        release_policy: cfg.release_policy,
+        cancel_policy: cfg.cancel_policy,
+        sync_discipline: cfg.sync_discipline,
+        meta: BoundedExplorationMeta {
+            exploration_depth: cfg.max_depth,
+            max_depth_reached: acc.max_depth_reached,
+            fairness_policy: cfg.fairness_policy,
+            fairness_bound: cfg.fairness_bound,
+            max_schedules_budget: cfg.max_schedules,
+            explored_schedules: acc.explored_schedules,
+            truncated_schedules: acc.truncated_schedules,
+            unexplored_schedule_count: unexplored_total,
+            unexplored_by_depth_bound: acc.unexplored_by_depth,
+            unexplored_by_fairness_bound: acc.unexplored_by_fairness,
+            unexplored_by_schedule_budget: acc.unexplored_by_budget,
+            is_bounded_exploration: true,
+            is_universal_proof: false,
+            uses_external_certificates: false,
+            honesty_notice: notice,
+        },
+        clean_completion_count: acc.clean_count,
+        race_violation_count: acc.race_count,
+        cancel_leak_count: acc.leak_count,
+        total_shared_invariant_checks: acc.total_shared_checks,
+        total_ownership_checks: acc.total_owner_checks,
+        schedules_with_migration: acc.schedules_with_migration,
+        schedules_with_cancel: acc.schedules_with_cancel,
+        clean_trace: acc.clean_trace,
+        race_trace: acc.race_trace,
+        cancel_leak_trace: acc.leak_trace,
+    }
+}
