@@ -951,6 +951,40 @@ pub const HINDSIGHT_RING_MAX_BYTES: i64 = 16384
 pub const HINDSIGHT_RATE_WINDOW_NS: i64 = 30000000000
 pub const HINDSIGHT_MAX_TRIGGERS_PER_WINDOW: i64 = 3
 pub const HINDSIGHT_DROPPED_RANGE_BYTES: i64 = 48
+const HINDSIGHT_MAX_DROPPED_RANGES: i64 = 64
+
+fn hindsight_push_dropped_range(mut ranges: Vec[DroppedRange], next: DroppedRange) -> void {
+    let n = ranges.len()
+    if n > 0 {
+        let last_idx = n - 1
+        let last = ranges.index_get(last_idx)
+        if last.shard_id == next.shard_id && last.reason == next.reason && last.end_seq + 1 == next.start_seq {
+            let _set = ranges.set(last_idx, DroppedRange {
+                shard_id: last.shard_id,
+                start_seq: last.start_seq,
+                end_seq: next.end_seq,
+                dropped_count: last.dropped_count + next.dropped_count,
+                reason: last.reason,
+            })
+            return
+        }
+    }
+    if n >= HINDSIGHT_MAX_DROPPED_RANGES {
+        let r0 = ranges.index_get(0)
+        let r1 = ranges.index_get(1)
+        let merged_start = if r0.start_seq < r1.start_seq { r0.start_seq } else { r1.start_seq }
+        let merged_end = if r0.end_seq > r1.end_seq { r0.end_seq } else { r1.end_seq }
+        let _set = ranges.set(0, DroppedRange {
+            shard_id: r0.shard_id,
+            start_seq: merged_start,
+            end_seq: merged_end,
+            dropped_count: r0.dropped_count + r1.dropped_count,
+            reason: r0.reason,
+        })
+        let _removed = ranges.remove(1)
+    }
+    ranges.push(next)
+}
 
 fn hindsight_accounted_bytes(
     payload_bytes: i64,
@@ -1062,7 +1096,7 @@ impl HindsightFlightRecorder {
         let entry_bytes = hindsight_accounted_bytes(payload_bytes, trace_id, span_id, parent_id, event_kind)
         if entry_bytes > self.max_bytes {
             self.evicted_total += 1
-            self.dropped_ranges.push(DroppedRange {
+            hindsight_push_dropped_range(mut self.dropped_ranges, DroppedRange {
                 shard_id: worker_id,
                 start_seq: seq,
                 end_seq: seq,
@@ -1092,7 +1126,7 @@ impl HindsightFlightRecorder {
             }
         }
         if drop_count > 0 {
-            self.dropped_ranges.push(DroppedRange {
+            hindsight_push_dropped_range(mut self.dropped_ranges, DroppedRange {
                 shard_id: drop_shard,
                 start_seq: drop_start,
                 end_seq: drop_end,

@@ -252,14 +252,26 @@ pub struct ObsSlice {
     envelope: ObsEnvelope, lease: u64, tag: u64, deadline: u64, history_gap: bool, edges: Vec[String],
     entities: Vec[String], correlated: Vec[String], state: Vec[ObsPageState],
 }
+struct ObsIndexedEvent {
+    event: ObsEvent,
+    index: i64,
+}
+fn obs_indexed_event_less(left: ObsIndexedEvent, right: ObsIndexedEvent) -> bool {
+    if left.event.time != right.event.time { return left.event.time < right.event.time }
+    return left.index < right.index
+}
 fn obs_sort_events(mut events: Vec[ObsEvent]) {
     // Keep equal timestamps in capture order, as the native stable_sort does.
-    for i in 1..events.len() {
-        let value = events.index_get(i); let mut j = i
-        while j > 0 && value.time < events.index_get(j - 1).time {
-            let _shift = events.set(j, events.index_get(j - 1)); j -= 1
-        }
-        let _value = events.set(j, value)
+    let n = events.len()
+    if n <= 1 { return }
+    let mut indexed = Vec[ObsIndexedEvent].new()
+    defer indexed.drop()
+    for i in 0..n {
+        indexed.push(ObsIndexedEvent { event: events.index_get(i), index: i })
+    }
+    indexed.sort_by(obs_indexed_event_less)
+    for i in 0..n {
+        let _set = events.set(i, indexed.index_get(i).event)
     }
 }
 fn obs_resource_less(left: ObsEvent, right: ObsEvent) -> bool {
@@ -300,17 +312,12 @@ fn obs_lock_endpoint_less(left: ObsLockEndpoint, right: ObsLockEndpoint) -> bool
 // A duplicate endpoint makes an interval ambiguous. Matching timestamps alone
 // never prove a causal edge. I/O keys are token/generation; lock keys also
 // include entity/generation and the nonzero interval id.
-fn obs_endpoint(events: []ObsEvent, event: ObsEvent, kind: u64, lock: bool) -> i64 {
-    let mut found = -1
-    for i in 0..events.len() {
-        let other = events[i]
-        if other.kind == kind && obs_valid_peer(other) && other.peer == event.peer && other.peer_generation == event.peer_generation &&
-            (!lock || (other.entity == event.entity && other.generation == event.generation && other.interval == event.interval)) {
-            if found >= 0 { return -1 }
-            found = i
-        }
+fn obs_io_endpoint_less(left: ObsLockEndpoint, right: ObsLockEndpoint) -> bool {
+    if left.event.peer != right.event.peer || left.event.peer_generation != right.event.peer_generation {
+        return obs_resource_less(left.event, right.event)
     }
-    return found
+    if left.event.kind != right.event.kind { return left.event.kind < right.event.kind }
+    return left.index < right.index
 }
 pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u64, missing: String) -> ObsSlice {
     let mut state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: 0, remaining: 0, cursor: "", started: false })
@@ -335,30 +342,45 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
             let _mark = proved.set(i, true)
         }
     }
-    let mut io_order = Vec[ObsEvent].new()
+    let mut io_endpoints = Vec[ObsLockEndpoint].new()
     let mut lock_endpoints = Vec[ObsLockEndpoint].new()
-    defer io_order.drop()
+    defer io_endpoints.drop()
     defer lock_endpoints.drop()
     for i in 0..events.len() {
         let event = events.index_get(i)
         if !obs_valid_peer(event) { continue }
-        if event.kind == 262 { io_order.push(event) }
-        else if event.interval != 0 && event.kind >= 258 && event.kind <= 261 {
+        if event.kind == 262 || event.kind == 263 {
+            io_endpoints.push(ObsLockEndpoint { event: event, index: i })
+        } else if event.interval != 0 && event.kind >= 258 && event.kind <= 261 {
             lock_endpoints.push(ObsLockEndpoint { event: event, index: i })
         }
     }
-    io_order.sort_by(obs_resource_less)
+    io_endpoints.sort_by(obs_io_endpoint_less)
     lock_endpoints.sort_by(obs_lock_endpoint_less)
-    for start in io_order.as_slice() {
-        let i = obs_endpoint(events.as_slice(), start, 262, false)
-        if i < 0 { continue }
-        let end_index = obs_endpoint(events.as_slice(), start, 263, false)
-        if end_index < 0 { continue }
-        let end = events.index_get(end_index)
-        if start.tag != tag || end.tag != tag || start.time > end.time { continue }
-        slice.edges.push(f"{{\"kind\":\"io_token_match\",\"token_id\":{start.peer},\"token_generation\":{start.peer_generation},\"from\":" +
-            obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
-        let _start = proved.set(i, true); let _end = proved.set(end_index, true)
+    let mut io_idx: i64 = 0
+    while io_idx < io_endpoints.len() {
+        let group_event = io_endpoints.index_get(io_idx).event
+        let mut start_count: i64 = 0
+        let mut start_index: i64 = -1
+        let mut end_count: i64 = 0
+        let mut end_index: i64 = -1
+        while io_idx < io_endpoints.len() &&
+            io_endpoints.index_get(io_idx).event.peer == group_event.peer &&
+            io_endpoints.index_get(io_idx).event.peer_generation == group_event.peer_generation {
+            let ep = io_endpoints.index_get(io_idx)
+            if ep.event.kind == 262 { start_count += 1; start_index = ep.index }
+            else if ep.event.kind == 263 { end_count += 1; end_index = ep.index }
+            io_idx += 1
+        }
+        if start_count == 1 && end_count == 1 {
+            let start = events.index_get(start_index)
+            let end = events.index_get(end_index)
+            if start.tag == tag && end.tag == tag && start.time <= end.time {
+                slice.edges.push(f"{{\"kind\":\"io_token_match\",\"token_id\":{start.peer},\"token_generation\":{start.peer_generation},\"from\":" +
+                    obs_event_json(start) + ",\"to\":" + obs_event_json(end) + "}")
+                let _start = proved.set(start_index, true); let _end = proved.set(end_index, true)
+            }
+        }
     }
     let mut resolved_waits = Vec[ObsLockInterval].new()
     let mut resolved_holds = Vec[ObsLockInterval].new()
@@ -437,14 +459,34 @@ pub fn obs_slice(mut e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline
         wait_group_start = wait_group_end
         hold_group_start = hold_group_end
     }
+    let mut tag_indices = Vec[i64].new()
+    defer tag_indices.drop()
+    for k in 0..events.len() {
+        if events.index_get(k).tag == tag { tag_indices.push(k) }
+    }
+    let mut lo: i64 = 0
     for i in 0..events.len() {
         if proved.index_get(i) { continue }
         let event = events.index_get(i)
-        for j in 0..events.len() {
-            let other = events.index_get(j)
-            if i == j || other.tag != tag { continue }
-            let distance = if event.time > other.time { event.time - other.time } else { other.time - event.time }
-            if distance <= 1000000 { slice.correlated.push(obs_event_json(event)); break }
+        while lo < tag_indices.len() {
+            let t_lo = events.index_get(tag_indices.index_get(lo)).time
+            if t_lo < event.time && event.time - t_lo > 1000000 {
+                lo += 1
+            } else {
+                break
+            }
+        }
+        if lo < tag_indices.len() {
+            let cand = if tag_indices.index_get(lo) != i {
+                tag_indices.index_get(lo)
+            } else if lo + 1 < tag_indices.len() {
+                tag_indices.index_get(lo + 1)
+            } else { -1 }
+            if cand >= 0 {
+                let other = events.index_get(cand)
+                let distance = if event.time > other.time { event.time - other.time } else { other.time - event.time }
+                if distance <= 1000000 { slice.correlated.push(obs_event_json(event)) }
+            }
         }
     }
     return slice
