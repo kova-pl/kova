@@ -4,12 +4,14 @@
 #define _POSIX_C_SOURCE 200809L
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <stdatomic.h>
 #include <kova/runtime/kova_obs.h>
 #include <stdlib.h>
 #include <string.h>
@@ -309,6 +311,80 @@ static void kova_obs_check_linux_storage_reservation(void) {
 
 extern void kova_obs_emit_compile_cache_stat(uint64_t hits, uint64_t misses);
 
+
+typedef struct {
+    uint32_t worker_id;
+    atomic_bool *stop;
+} kova_obs_close_race_arg_t;
+
+static void kova_obs_close_race_loop(kova_obs_close_race_arg_t *arg) {
+    uint64_t seq = 0;
+    while (!atomic_load_explicit(arg->stop, memory_order_acquire)) {
+        (void)kova_obs_ring_acquire_worker(arg->worker_id);
+        for (unsigned i = 0; i < 64; ++i)
+            kova_obs_emit(KOVA_OBS_EV_TASK_PARK, 0, arg->worker_id, 0, ++seq, i);
+    }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI kova_obs_close_race_worker(LPVOID raw) {
+    kova_obs_close_race_loop((kova_obs_close_race_arg_t *)raw);
+    return 0;
+}
+#else
+static void *kova_obs_close_race_worker(void *raw) {
+    kova_obs_close_race_loop((kova_obs_close_race_arg_t *)raw);
+    return NULL;
+}
+#endif
+
+static void kova_obs_check_concurrent_close_and_emit(void) {
+    /* Clear KOVA_OBS_RING_SLOTS so each reset uses the compact default ring. */
+#ifdef _WIN32
+    _putenv_s("KOVA_OBS_RING_SLOTS", "");
+#else
+    unsetenv("KOVA_OBS_RING_SLOTS");
+#endif
+    kova_obs_ring_test_reset();
+    atomic_bool stop = false;
+    enum { WORKERS = 4, ROUNDS = 240 };
+    kova_obs_close_race_arg_t args[WORKERS];
+#ifdef _WIN32
+    HANDLE threads[WORKERS];
+#else
+    pthread_t threads[WORKERS];
+#endif
+    for (unsigned i = 0; i < WORKERS; ++i) {
+        args[i].worker_id = i;
+        args[i].stop = &stop;
+#ifdef _WIN32
+        threads[i] = CreateThread(NULL, 0, kova_obs_close_race_worker, &args[i], 0, NULL);
+        assert(threads[i] != NULL);
+#else
+        assert(pthread_create(&threads[i], NULL, kova_obs_close_race_worker, &args[i]) == 0);
+#endif
+    }
+    for (unsigned r = 0; r < ROUNDS; ++r) {
+        (void)kova_obs_ring_acquire_worker(WORKERS + (r & 1u));
+        kova_obs_emit(KOVA_OBS_EV_TASK_PARK, 0, r, 0, r, 0);
+        if (r & 1u)
+            kova_obs_ring_shutdown();
+        else
+            kova_obs_ring_test_reset();
+    }
+    atomic_store_explicit(&stop, true, memory_order_release);
+    for (unsigned i = 0; i < WORKERS; ++i) {
+#ifdef _WIN32
+        assert(WaitForSingleObject(threads[i], INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(threads[i]);
+#else
+        assert(pthread_join(threads[i], NULL) == 0);
+#endif
+    }
+    kova_obs_ring_test_reset();
+    assert(!kova_obs_ring_mapped_bytes());
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--emit")) {
         assert(!kova_obs_ring_mapped_bytes());
@@ -385,5 +461,6 @@ int main(int argc, char **argv) {
         kova_obs_ring_test_reset();
         assert(!kova_obs_ring_mapped_bytes());
     }
+    kova_obs_check_concurrent_close_and_emit();
     return 0;
 }
