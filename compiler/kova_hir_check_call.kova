@@ -752,12 +752,19 @@ pub fn meta_type_query(hir: TypedHir, tid: TypeId, op: String, span: AstSpan) ->
         let sym = if row.def_id != HIR_NONE { row.name_sym } else { hir.pool.intern_sym(hir.pool.canonical_type_key(tid)) }
         return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, sym, 0, 0, 0)
     }
-    if op == "field_count" || op == "variant_count" {
+    if op == "type_pkg" {
+        let def = hir_base_type_def_id(hir, tid)
+        let pkg = if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+            hir.pool.sym_text(hir.types.index_get(hir_i64(def)).pkg_sym)
+        } else { "" }
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(pkg), 0, 0, 0)
+    }
+    if op == "field_count" || op == "variant_count" || op == "type_param_count" {
         let def = hir_base_type_def_id(hir, tid)
         let mut count: u32 = 0
         if def != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def))
-            count = if op == "variant_count" { td.variant_len } else { td.field_len }
+            count = if op == "variant_count" { td.variant_len } else if op == "type_param_count" { td.type_param_len } else { td.field_len }
         }
         return hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_u32(count)), 0, 0, 0)
     }
@@ -772,10 +779,68 @@ pub fn meta_type_query(hir: TypedHir, tid: TypeId, op: String, span: AstSpan) ->
         else if op == "is_string" { row.kind == HIR_TY_STRING }
         else if op == "is_bool" { row.kind == HIR_TY_BOOL }
         else if op == "is_int" { hir.pool.is_int(tid) }
+        else if op == "is_signed_int" { row.kind == HIR_TY_I8 || row.kind == HIR_TY_I16 || row.kind == HIR_TY_I32 || row.kind == HIR_TY_I64 || row.kind == HIR_TY_I128 || row.kind == HIR_TY_ISIZE }
+        else if op == "is_unsigned_int" { row.kind == HIR_TY_U8 || row.kind == HIR_TY_U16 || row.kind == HIR_TY_U32 || row.kind == HIR_TY_U64 || row.kind == HIR_TY_U128 || row.kind == HIR_TY_USIZE }
         else if op == "is_float" { hir.pool.is_float(tid) }
         else if op == "is_tuple" { row.kind == HIR_TY_TUPLE }
         else if op == "is_slice" { row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT }
         else if op == "is_array" { row.kind == HIR_TY_ARRAY }
+        else if op == "is_secret_string" { row.def_id != HIR_NONE && hir.pool.sym_text(row.name_sym) == "SecretString" }
+        else if op == "is_unit_only_enum" {
+            let def = hir_base_type_def_id(hir, tid)
+            let mut unit_only = false
+            if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def))
+                if td.kind == HIR_TY_ENUM && td.variant_len > 0 {
+                    unit_only = true
+                    for vi in 0..hir_i64(td.variant_len) {
+                        if hir.variants.index_get(hir_i64(td.variant_start) + vi).payload_len != 0 {
+                            unit_only = false
+                            break
+                        }
+                    }
+                }
+            }
+            unit_only
+        }
+        else if op == "is_transparent" {
+            let def = hir_base_type_def_id(hir, tid)
+            if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def))
+                td.kind == HIR_TY_STRUCT && td.field_len == 1 &&
+                    (hir.attributes.get(hir_attr_prefix(hir, td, "") + "json.transparent") ?? "") == "true"
+            } else { false }
+        }
+        else if op == "has_unreflected_members" {
+            let def = hir_base_type_def_id(hir, tid)
+            if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def))
+                (hir.attributes.get(hir_attr_prefix(hir, td, "") + "json.unreflected") ?? "") == "true"
+            } else { false }
+        }
+        else if op == "has_flattened_field" {
+            let def = hir_base_type_def_id(hir, tid)
+            let mut has_flat = false
+            if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def))
+                if td.kind == HIR_TY_STRUCT {
+                    for fi in 0..hir_i64(td.field_len) {
+                        let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                        let fname = hir.pool.sym_text(f.name_sym)
+                        let prefix = hir_attr_prefix(hir, td, fname)
+                        let key = prefix + "json."
+                        let skip = (hir.attributes.get(key + "skip_deserializing") ?? "") == "true" ||
+                            (hir.attributes.get(key + "skip") ?? "") == "true"
+                        let flat = (hir.attributes.get(key + "flatten") ?? "") == "true"
+                        let sens = hir.attributes.contains(prefix + "sensitive") ||
+                            (hir.pool.type_row(f.type_id).def_id != HIR_NONE &&
+                             hir.pool.sym_text(hir.pool.type_row(f.type_id).name_sym) == "SecretString")
+                        if !skip && flat && !sens { has_flat = true; break }
+                    }
+                }
+            }
+            has_flat
+        }
         else { return HIR_NONE }
     return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if flag { 1 } else { 0 }, 0, 0, 0)
 }
@@ -914,7 +979,42 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if arena.node(field_node.data0).kind == AST_EXPR_INDEX {
                 validate_explicit_call_targs(arena, hir, field_node.data0, recv_targs, 0, node.span)
             }
-            let method_fid = hir.find_method_on_type(static_owner_tid, mname)
+            let mut method_fid = hir.find_method_on_type(static_owner_tid, mname)
+            // Disambiguate multiple `impl From[Inner] for T` methods on `T.from(arg)`.
+            if method_fid != HIR_NONE && str_eq(mname, "from") && a_len == 1 {
+                let mut from_candidates: i64 = 0
+                for fi in 0..hir.funcs.len() {
+                    let cf = hir.funcs.index_get(fi)
+                    if cf.is_method && cf.owner_type_id == static_owner_tid &&
+                       str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
+                        from_candidates += 1
+                    }
+                }
+                if from_candidates >= 2 {
+                    let (a0_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                    let err_mark = hir.error_count()
+                    let diag_mark = hir.diags.items.len()
+                    let (probe_e, probe_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0_ast, HIR_NONE)
+                    if hir.error_count() > err_mark {
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), probe_st)
+                    }
+                    while hir.diags.items.len() > diag_mark {
+                        let _ = hir.diags.items.pop()
+                    }
+                    let probe_ty = hir.exprs.index_get(hir_i64(probe_e)).type_id
+                    for fi in 0..hir.funcs.len() {
+                        let cf = hir.funcs.index_get(fi)
+                        if cf.is_method && cf.owner_type_id == static_owner_tid &&
+                           str_eq(hir.pool.sym_text(cf.name_sym), "from") && cf.param_len == 1 {
+                            let pty = hir.params.index_get(hir_i64(cf.param_start)).type_id
+                            if hir.pool.types_compatible(pty, probe_ty) {
+                                method_fid = cf.def_id
+                                break
+                            }
+                        }
+                    }
+                }
+            }
             // Static trait method on generic type parameter (`T.decode_local(value)` for `T: LocalValue`)
             if method_fid == HIR_NONE && hir.pool.type_row(static_owner_tid).kind == HIR_TY_PARAM {
                 let tp_idx = hir.pool.type_row(static_owner_tid).first

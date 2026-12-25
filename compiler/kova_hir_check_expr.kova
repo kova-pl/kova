@@ -14,7 +14,7 @@ import kova_hir_check_closures
 import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
 
-import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args}
+import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args, derive_snake_case}
 import stage1.storage.map.{DomainMap}
 import std.text.{to_upper, replace_all}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
@@ -115,7 +115,9 @@ pub fn hir_meta_call(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Ty
     }
     if operand == AST_NONE {
         let op = arena.str_at(callee.data1)
-        if op == "field_get" || op == "payload_get" || op == "match_variant" || op == "match_variant_pair" { return (op, HIR_NONE) }
+        if op == "field_get" || op == "payload_get" || op == "match_variant" || op == "match_variant_pair" ||
+           op == "variant_payloads" || op == "comptime_error" || op == "compile_error" ||
+           op == "trait_in_scope" || op == "type_in_scope" || op == "snake_case" { return (op, HIR_NONE) }
         return ("", HIR_NONE)
     }
     return (arena.str_at(callee.data1), hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, operand))
@@ -222,18 +224,163 @@ fn hir_synthesize_default_field_expr(hir: TypedHir, ctx: HirResolveContext, st: 
     return (HIR_NONE, st)
 }
 
+fn meta_descriptor_prefix(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
+                          st: FnCheckState, expr_id: u32) -> String {
+    let n = arena.node(expr_id)
+    if n.kind == AST_EXPR_IDENT {
+        let name = arena.str_at(n.data0)
+        let mut i = st.descriptors.len()
+        while i > 0 {
+            i -= 1
+            let d = st.descriptors.index_get(i)
+            if d.name == name { return d.prefix }
+        }
+    }
+    return ""
+}
+
+fn meta_const_str_arg(arena: AstArena, node: AstNode, idx: u32) -> Option[String] {
+    if idx >= node.data2 { return None }
+    let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1 + idx))
+    let an = arena.node(arg)
+    if an.kind == AST_EXPR_STR { return Some(hir_unescape_str(arena.str_at(an.data0))) }
+    return None
+}
+
+fn meta_const_int_arg(arena: AstArena, ctx: HirResolveContext, node: AstNode, idx: u32) -> Option[i64] {
+    if idx >= node.data2 { return None }
+    let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1 + idx))
+    let ev = hir_eval_const_int_checked(arena, ctx, arg)
+    if ev.status == HIR_CONST_EVAL_OK && !ev.is_unsigned_hi { return Some(ev.value) }
+    return None
+}
+
+fn meta_eval_attr_query(hir: TypedHir, prefix: String, op: String, ann: String, key: String, span: AstSpan) -> ExprId {
+    let base = prefix + ann
+    if op == "has_attr" {
+        let present = hir.attributes.contains(base)
+        return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if present { 1 } else { 0 }, 0, 0, 0)
+    }
+    if op == "attr_raw" {
+        let raw = hir.attributes.get(base) ?? ""
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(raw), 0, 0, 0)
+    }
+    if op == "attr_argc" {
+        let raw = hir.attributes.get(base + ".#argc") ?? "0"
+        return hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(raw), 0, 0, 0)
+    }
+    if op == "attr_bool" {
+        let flag = (hir.attributes.get(base + "." + key) ?? "") == "true"
+        return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if flag { 1 } else { 0 }, 0, 0, 0)
+    }
+    if op == "attr_list" {
+        let raw = hir.attributes.get(base + "." + key) ?? "[]"
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(raw), 0, 0, 0)
+    }
+    if op == "attr_str" || op == "attr_pos" {
+        let opt = hir.pool.intern_opt(HIR_TID_STRING)
+        if let Some(val) = hir.attributes.get(base + "." + key) {
+            let payload = hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(val), 0, 0, 0)
+            return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, span, hir.pool.intern_sym("Some"), payload, 1, 0)
+        }
+        return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, span, hir.pool.intern_sym("None"), 0, 0, 0)
+    }
+    if op == "attr_int" {
+        let opt = hir.pool.intern_opt(HIR_TID_I64)
+        if let Some(val) = hir.attributes.get(base + "." + key) {
+            if let Some(parsed) = hir_parse_int_literal(val) {
+                let payload = meta_literal(hir, HIR_TID_I64, i64_text(parsed), span)
+                return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, span, hir.pool.intern_sym("Some"), payload, 1, 0)
+            }
+            if str_len(val) > 1 && str_at(val, 0) == 45 {
+                if let Some(_) = hir_parse_int_literal(str_slice(val, 1, str_len(val))) {
+                    let payload = meta_literal(hir, HIR_TID_I64, val, span)
+                    return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, span, hir.pool.intern_sym("Some"), payload, 1, 0)
+                }
+            }
+        }
+        return hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, opt, span, hir.pool.intern_sym("None"), 0, 0, 0)
+    }
+    return HIR_NONE
+}
+
 fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
              st: FnCheckState, node: AstNode) -> ExprId {
     let idx = arena.node(node.data0)
-    if idx.kind == AST_EXPR_FIELD && arena.str_at(idx.data1) == "has_attr" && node.data2 == 1 {
-        let base = arena.node(idx.data0)
-        let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
-        let key = arena.node(arg)
-        if base.kind == AST_EXPR_IDENT && key.kind == AST_EXPR_STR {
-            for d in st.descriptors {
-                if d.name == arena.str_at(base.data0) {
-                    let present = hir.attributes.contains(d.prefix + hir_unescape_str(arena.str_at(key.data0)))
-                    return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if present { 1 } else { 0 }, 0, 0, 0)
+    // Support descriptor methods: d.has_attr/attr_str/attr_bool/attr_int/attr_list/attr_argc/attr_pos/attr_raw
+    // AND meta namespace calls: meta.has_attr(d, ...), meta.attr_str(d, ...), meta.has_attr[T](...), meta.attr_str[T](...)
+    if idx.kind == AST_EXPR_FIELD {
+        let op = arena.str_at(idx.data1)
+        let is_q = op == "has_attr" || op == "attr_str" || op == "attr_bool" || op == "attr_int" ||
+            op == "attr_list" || op == "attr_argc" || op == "attr_pos" || op == "attr_raw"
+        if is_q {
+            let base = arena.node(idx.data0)
+            if base.kind == AST_EXPR_IDENT {
+                let bname = arena.str_at(base.data0)
+                if bname == "meta" && node.data2 >= 2 {
+                    let (d_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+                    let d_prefix = meta_descriptor_prefix(arena, stream, hir, ctx, st, d_arg)
+                    if d_prefix != "" {
+                        if let Some(ann) = meta_const_str_arg(arena, node, 1) {
+                            if op == "has_attr" || op == "attr_raw" || op == "attr_argc" {
+                                if node.data2 == 2 { return meta_eval_attr_query(hir, d_prefix, op, ann, "", node.span) }
+                            } else if op == "attr_pos" && node.data2 == 3 {
+                                if let Some(pidx) = meta_const_int_arg(arena, ctx, node, 2) {
+                                    return meta_eval_attr_query(hir, d_prefix, op, ann, i64_text(pidx), node.span)
+                                }
+                            } else if node.data2 == 3 {
+                                if let Some(key) = meta_const_str_arg(arena, node, 2) {
+                                    return meta_eval_attr_query(hir, d_prefix, op, ann, key, node.span)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let d_prefix = meta_descriptor_prefix(arena, stream, hir, ctx, st, idx.data0)
+                    if d_prefix != "" {
+                        if let Some(ann) = meta_const_str_arg(arena, node, 0) {
+                            if op == "has_attr" || op == "attr_raw" || op == "attr_argc" {
+                                if node.data2 == 1 { return meta_eval_attr_query(hir, d_prefix, op, ann, "", node.span) }
+                            } else if op == "attr_pos" && node.data2 == 2 {
+                                if let Some(pidx) = meta_const_int_arg(arena, ctx, node, 1) {
+                                    return meta_eval_attr_query(hir, d_prefix, op, ann, i64_text(pidx), node.span)
+                                }
+                            } else if node.data2 == 2 {
+                                if let Some(key) = meta_const_str_arg(arena, node, 1) {
+                                    return meta_eval_attr_query(hir, d_prefix, op, ann, key, node.span)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if idx.kind == AST_EXPR_INDEX && idx.data2 == 1 {
+        let fnode = arena.node(idx.data0)
+        if fnode.kind == AST_EXPR_FIELD {
+            let op = arena.str_at(fnode.data1)
+            let is_q = op == "has_attr" || op == "attr_str" || op == "attr_bool" || op == "attr_int" ||
+                op == "attr_list" || op == "attr_argc" || op == "attr_pos" || op == "attr_raw"
+            let base = arena.node(fnode.data0)
+            if is_q && base.kind == AST_EXPR_IDENT && arena.str_at(base.data0) == "meta" {
+                let owner = hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, arena.extra_at(idx.data1))
+                let did = hir_base_type_def_id(hir, owner)
+                if did != HIR_NONE && hir_i64(did) < hir.types.len() {
+                    let t_prefix = hir_attr_prefix(hir, hir.types.index_get(hir_i64(did)), "")
+                    if let Some(ann) = meta_const_str_arg(arena, node, 0) {
+                        if op == "has_attr" || op == "attr_raw" || op == "attr_argc" {
+                            if node.data2 == 1 { return meta_eval_attr_query(hir, t_prefix, op, ann, "", node.span) }
+                        } else if op == "attr_pos" && node.data2 == 2 {
+                            if let Some(pidx) = meta_const_int_arg(arena, ctx, node, 1) {
+                                return meta_eval_attr_query(hir, t_prefix, op, ann, i64_text(pidx), node.span)
+                            }
+                        } else if node.data2 == 2 {
+                            if let Some(key) = meta_const_str_arg(arena, node, 1) {
+                                return meta_eval_attr_query(hir, t_prefix, op, ann, key, node.span)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -358,8 +505,25 @@ fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> 
             else { hir.attributes.get(key + "aliases") ?? "[]" }
         return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(text), 0, 0, 0)
     }
-    if prop == "name" || prop == "type_name" {
-        let text = if prop == "type_name" { hir_meta_name(hir, d.type_id) } else { d.member }
+    if prop == "is_struct_payload" && d.operation == "variants" {
+        let def = hir_base_type_def_id(hir, d.owner)
+        let mut is_sp = false
+        if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def))
+            if d.index < td.variant_len {
+                is_sp = hir.variants.index_get(hir_i64(td.variant_start + d.index)).is_struct_payload
+            }
+        }
+        return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if is_sp { 1 } else { 0 }, 0, 0, 0)
+    }
+    if prop == "name" || prop == "type_name" || prop == "type_pkg" || prop == "type_key" {
+        let text = if prop == "type_name" { hir_meta_name(hir, d.type_id) }
+            else if prop == "type_key" { hir.pool.canonical_type_key(d.type_id) }
+            else if prop == "type_pkg" {
+                let def = hir_base_type_def_id(hir, d.type_id)
+                if def != HIR_NONE && hir_i64(def) < hir.types.len() { hir.pool.sym_text(hir.types.index_get(hir_i64(def)).pkg_sym) } else { "" }
+            }
+            else { d.member }
         return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(text), 0, 0, 0)
     }
     if prop == "index" || prop == "arity" {
@@ -1356,7 +1520,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let inner_ty = if lrow.kind == HIR_TY_OPT { lrow.first } else { expected }
             let (rhs, st2) = check_expr(arena, stream_opt, hir, ctx, st1, node.data2, inner_ty)
             let left = hir.exprs.index_get(hir_i64(lhs))
-            if st.descriptors.len() > 0 && left.kind == HIR_EXPR_ENUM_CTOR && lrow.kind == HIR_TY_OPT {
+            if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && left.kind == HIR_EXPR_ENUM_CTOR && lrow.kind == HIR_TY_OPT {
                 return (if hir.pool.sym_text(left.data0) == "Some" { left.data1 } else { rhs }, st2)
             }
             let rty = hir.exprs.index_get(hir_i64(rhs)).type_id
@@ -1490,15 +1654,21 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             }
         }
-        if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && (is_log || op == TOK_EQEQ || op == TOK_NE || op == 62) {
+        if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && (is_log || op == TOK_EQEQ || op == TOK_NE || op == 62 || op == 60 || op == TOK_LE || op == TOK_GE || op == TOK_PLUS) {
             let a = hir.exprs.index_get(hir_i64(lhs))
             let b = hir.exprs.index_get(hir_i64(rhs))
+            if op == TOK_PLUS && a.kind == HIR_EXPR_STR && b.kind == HIR_EXPR_STR {
+                let joined = hir.pool.sym_text(a.data0) + hir.pool.sym_text(b.data0)
+                return (hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, node.span, hir.pool.intern_sym(joined), 0, 0, 0), st2)
+            }
             let mut folded: Option[bool] = None
             if a.kind == HIR_EXPR_BOOL && b.kind == HIR_EXPR_BOOL && is_log {
                 folded = Some(if op == TOK_ANDAND { a.data0 != 0 && b.data0 != 0 } else { a.data0 != 0 || b.data0 != 0 })
-            } else if op == 62 && lty == HIR_TID_I64 {
+            } else if (op == 62 || op == 60 || op == TOK_LE || op == TOK_GE) && lty == HIR_TID_I64 {
                 if let Some(x) = reflection_int(hir, a) {
-                    if let Some(y) = reflection_int(hir, b) { folded = Some(x > y) }
+                    if let Some(y) = reflection_int(hir, b) {
+                        folded = Some(if op == 62 { x > y } else if op == 60 { x < y } else if op == TOK_LE { x <= y } else { x >= y })
+                    }
                 }
             } else if (op == TOK_EQEQ || op == TOK_NE) && a.kind == b.kind {
                 if a.kind == HIR_EXPR_ENUM_CTOR &&
@@ -2226,9 +2396,104 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_CALL {
+        let callee_n = arena.node(node.data0)
+        if callee_n.kind == AST_EXPR_IDENT && arena.str_at(callee_n.data0) == "comptime_error" && node.data2 == 1 {
+            let (msg_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+            let (msg_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, msg_arg, HIR_TID_STRING)
+            let me = hir.exprs.index_get(hir_i64(msg_e))
+            let msg_text = if me.kind == HIR_EXPR_STR { hir.pool.sym_text(me.data0) } else { "compile-time error" }
+            let err_span = st1.meta_origin_span ?? node.span
+            let dedup_key = hir.module.pkg_name + "$$cterr$" + hir_fmt_i64(builtin.to[i64](err_span.file_id)) + ":" + hir_fmt_u32(err_span.tok_start) + ":" + msg_text
+            if !hir.attributes.contains(dedup_key) {
+                let _ = hir.attributes.insert(dedup_key, "1")
+                hir.diags.error("E0827", err_span, msg_text)
+            }
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+        }
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if (op == "comptime_error" || op == "compile_error") && node.data2 == 1 {
+            let (msg_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+            let (msg_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, msg_arg, HIR_TID_STRING)
+            let me = hir.exprs.index_get(hir_i64(msg_e))
+            let msg_text = if me.kind == HIR_EXPR_STR { hir.pool.sym_text(me.data0) } else { "compile-time error" }
+            let err_span = st1.meta_origin_span ?? node.span
+            let dedup_key = hir.module.pkg_name + "$$cterr$" + hir_fmt_i64(builtin.to[i64](err_span.file_id)) + ":" + hir_fmt_u32(err_span.tok_start) + ":" + msg_text
+            if !hir.attributes.contains(dedup_key) {
+                let _ = hir.attributes.insert(dedup_key, "1")
+                hir.diags.error("E0827", err_span, msg_text)
+            }
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st1)
+        }
+        if op == "snake_case" && node.data2 == 1 {
+            let (s_arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+            let (s_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, s_arg, HIR_TID_STRING)
+            let se = hir.exprs.index_get(hir_i64(s_e))
+            if se.kind == HIR_EXPR_STR {
+                let sc = derive_snake_case(hir.pool.sym_text(se.data0))
+                return (hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, node.span, hir.pool.intern_sym(sc), 0, 0, 0), st1)
+            }
+        }
+        if op == "trait_in_scope" && node.data2 == 1 {
+            if let Some(tname) = meta_const_str_arg(arena, node, 0) {
+                let scope_pkg = hir.module.pkg_name + "$"
+                let ok = hir.attributes.contains(scope_pkg + "$tr_local$" + tname) ||
+                    hir.attributes.contains(scope_pkg + "$tr_imp$" + tname)
+                return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if ok { 1 } else { 0 }, 0, 0, 0), st)
+            }
+        }
+        if op == "type_in_scope" && node.data2 == 1 {
+            if let Some(tname) = meta_const_str_arg(arena, node, 0) {
+                let ok = ctx.type_by_name.contains(tname)
+                return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if ok { 1 } else { 0 }, 0, 0, 0), st)
+            }
+        }
+        if (op == "has_method" || op == "method_contract" || op == "has_field") && tid != HIR_NONE && node.data2 == 1 {
+            if let Some(mname) = meta_const_str_arg(arena, node, 0) {
+                let def = hir_base_type_def_id(hir, tid)
+                if op == "has_field" {
+                    let mut has_f = false
+                    if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                        let td = hir.types.index_get(hir_i64(def))
+                        if td.kind == HIR_TY_STRUCT {
+                            for fi in 0..hir_i64(td.field_len) {
+                                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                                if str_eq(hir.pool.sym_text(fd.name_sym), mname) { has_f = true; break }
+                            }
+                        }
+                    }
+                    return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if has_f { 1 } else { 0 }, 0, 0, 0), st)
+                }
+                let owner_tid = if def != HIR_NONE && hir_i64(def) < hir.types.len() {
+                    hir.types.index_get(hir_i64(def)).type_id
+                } else { tid }
+                let mut found_id: DefId = HIR_NONE
+                for fi in 0..hir.funcs.len() {
+                    let f = hir.funcs.index_get(fi)
+                    if f.owner_type_id == owner_tid && str_eq(hir.pool.sym_text(f.name_sym), mname) {
+                        found_id = f.def_id
+                        break
+                    }
+                }
+                if op == "has_method" {
+                    return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if found_id != HIR_NONE { 1 } else { 0 }, 0, 0, 0), st)
+                }
+                let mut status = "missing"
+                if found_id != HIR_NONE {
+                    let f = hir.funcs.index_get(hir_i64(found_id))
+                    if f.param_len != 1 { status = "extra_param" }
+                    else {
+                        let p0 = hir.params.index_get(hir_i64(f.param_start))
+                        if !p0.is_self { status = "non_self" }
+                        else if p0.is_mut || p0.is_move { status = "mut_or_move" }
+                        else if hir.pool.type_row(f.ret_type).kind != HIR_TY_STRING { status = "wrong_return" }
+                        else { status = "valid" }
+                    }
+                }
+                return (hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, node.span, hir.pool.intern_sym(status), 0, 0, 0), st)
+            }
+        }
         if op == "construct_struct" || op == "construct_variant" {
             return check_meta_construct(arena, stream_opt, hir, ctx, st, node, tid, op == "construct_variant")
         }
