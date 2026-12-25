@@ -1,7 +1,7 @@
 """End-to-end CLI regression tests for:
 - FINDING-1: host_fetch_project solver application, kova.lock population, Git staging publication,
   and multi-member workspace links_native singleton conflict detection.
-- FINDING-2: unified global cache path p/<xx>/<hex> and KOVA_GLOBAL_CACHE / KEEL_GLOBAL_CACHE fallback.
+- FINDING-2: unified global cache path p/<xx>/<hex> and KOVA_GLOBAL_CACHE opt-in.
 """
 from __future__ import annotations
 
@@ -37,14 +37,8 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 def _run_kova(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["KEEL_NO_CACHE"] = "1"
-    env.pop("KOVA_GLOBAL_CACHE", None)
-    env.pop("KEEL_GLOBAL_CACHE", None)
-    env.pop("KOVA_CACHE_DIR", None)
-    env.pop("KOVA_GLOBAL_CACHE_DIR", None)
-    env.pop("KEEL_CACHE_DIR", None)
-    env.pop("KEEL_GLOBAL_CACHE_DIR", None)
+    env = {k: v for k, v in os.environ.items() if "CACHE" not in k.upper()}
+    env["KOVA_NO_CACHE"] = "1"
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
@@ -222,8 +216,8 @@ def test_workspace_earlier_member_vs_transitive_dep_links_native_rejected(tmp_pa
     assert "native pre-link conflict" in (res.stdout + res.stderr)
 
 
-@pytest.mark.parametrize("root_var", ["KOVA_GLOBAL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"])
-def test_explicit_cas_root_dir_and_cas_layout_hit_without_reclone(tmp_path: Path, root_var: str):
+def test_explicit_cas_root_dir_and_cas_layout_hit_without_reclone(tmp_path: Path):
+    root_var = "KOVA_GLOBAL_CACHE_DIR"
     repo = tmp_path / f"repo_{root_var}"
     rev = _create_git_pkg(repo, "cached_lib", 77)
 
@@ -269,10 +263,10 @@ def test_explicit_cas_root_dir_and_cas_layout_hit_without_reclone(tmp_path: Path
     assert run.returncode == 0
 
 
-@pytest.mark.parametrize("env_var", ["KOVA_GLOBAL_CACHE", "KEEL_GLOBAL_CACHE"])
-def test_global_cache_env_fallback_without_explicit_root(tmp_path: Path, env_var: str):
-    """Verify KOVA_GLOBAL_CACHE=1 and KEEL_GLOBAL_CACHE=1 enable the default global CAS
+def test_global_cache_env_fallback_without_explicit_root(tmp_path: Path):
+    """Verify KOVA_GLOBAL_CACHE=1 enables the default global CAS
     without any BUILD_CAS_ROOT_VARIABLES set (no short-circuit from explicit root vars)."""
+    env_var = "KOVA_GLOBAL_CACHE"
     repo = tmp_path / f"repo_default_{env_var}"
     rev = _create_git_pkg(repo, "cached_lib", 77)
 
@@ -324,37 +318,3 @@ def test_global_cache_env_fallback_without_explicit_root(tmp_path: Path, env_var
     assert built.returncode == 0, built.stdout + built.stderr
     run = subprocess.run([str(app / "bin_out")], capture_output=True, text=True, timeout=30)
     assert run.returncode == 0
-
-
-def test_kova_global_cache_zero_overrides_keel_global_cache(tmp_path: Path):
-    """Verify KOVA_GLOBAL_CACHE=0 takes precedence over KEEL_GLOBAL_CACHE=1
-    when no BUILD_CAS_ROOT_VARIABLES are set."""
-    repo = tmp_path / "repo_override"
-    rev = _create_git_pkg(repo, "cached_lib", 77)
-
-    app = tmp_path / "app_override"
-    app.mkdir()
-    (app / "mod.kova").write_text(
-        f'Mod {{\n  name: "app",\n  version: "0.1.0",\n  deps: {{\n'
-        f'    cached_lib: {{ git: "{repo.as_posix()}", rev: "{rev}" }}\n  }}\n}}\n',
-        encoding="utf-8",
-    )
-
-    isolated_home = tmp_path / "home_override"
-    isolated_home.mkdir()
-    default_cas_dir = isolated_home / ".cache" / "kova"
-    env_override = {
-        "KOVA_GLOBAL_CACHE": "0",
-        "KEEL_GLOBAL_CACHE": "1",
-        "HOME": str(isolated_home),
-        "USERPROFILE": str(isolated_home),
-        "XDG_CACHE_HOME": str(isolated_home / ".cache"),
-        "LOCALAPPDATA": str(isolated_home / "AppData" / "Local"),
-    }
-
-    fetched = _run_kova(app, "fetch", env_extra=env_override)
-    assert fetched.returncode == 0, fetched.stdout + fetched.stderr
-
-    # KOVA_GLOBAL_CACHE=0 disables global cache even when KEEL_GLOBAL_CACHE=1
-    assert (app / ".kova-cache" / f"cached_lib@{rev}" / "cached_lib.kova").is_file()
-    assert not (default_cas_dir / "p").exists()
