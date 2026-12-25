@@ -46,9 +46,10 @@ int32_t kova_rt_crc32_ieee_update(uint32_t remainder, const uint8_t* data, size_
 #endif
 #endif
 
-#define KOVA_CRC32_IEEE_POLY 0xedb88320u
-#define KOVA_CRC32C_POLY     0x82f63b78u
-#define KOVA_CRC_STRIPE_LEN  1024u
+#define KOVA_CRC32_IEEE_POLY     0xedb88320u
+#define KOVA_CRC32C_POLY         0x82f63b78u
+#define KOVA_CRC_STRIPE_LEN      1024u
+#define KOVA_CRC_MID_STRIPE_LEN  256u
 
 static inline uint32_t load_le32(const uint8_t* p) {
     return (uint32_t)p[0]
@@ -75,10 +76,9 @@ static uint32_t g_crc32c_shift_1k[32];
 
 static uint32_t gf2_matrix_times(const uint32_t mat[32], uint32_t vec) {
     uint32_t sum = 0;
-    for (int i = 0; vec != 0 && i < 32; ++i) {
-        if (vec & 1u) {
-            sum ^= mat[i];
-        }
+    for (int i = 0; i < 32; ++i) {
+        uint32_t mask = 0u - (vec & 1u);
+        sum ^= mat[i] & mask;
         vec >>= 1;
     }
     return sum;
@@ -324,18 +324,86 @@ static uint32_t crc32_ieee_arm64_hw(uint32_t crc, const uint8_t* p, size_t len) 
 #endif /* ARM64 */
 
 /* ========================================================================== */
-/* x86_64 Hardware CRC32C (SSE4.2) & CRC32-IEEE (SSE4.1 + PCLMULQDQ)          */
+/* x86_64 Hardware CRC32C (SSE4.2 / PCLMULQDQ) & CRC32-IEEE (PCLMULQDQ)       */
 /* ========================================================================== */
 
 #if defined(__x86_64__) || defined(_M_X64)
 
 #if defined(__GNUC__) || defined(__clang__)
-#define KOVA_X86_SSE42_ATTR  __attribute__((target("sse4.2")))
-#define KOVA_X86_PCLMUL_ATTR __attribute__((target("sse4.1,pclmul")))
+#define KOVA_X86_SSE42_ATTR        __attribute__((target("sse4.2")))
+#define KOVA_X86_PCLMUL_ATTR       __attribute__((target("sse4.1,pclmul")))
+#define KOVA_X86_SSE42_PCLMUL_ATTR __attribute__((target("sse4.2,pclmul")))
 #else
 #define KOVA_X86_SSE42_ATTR
 #define KOVA_X86_PCLMUL_ATTR
+#define KOVA_X86_SSE42_PCLMUL_ATTR
 #endif
+
+KOVA_X86_SSE42_PCLMUL_ATTR
+static uint32_t crc32c_x86_sse42_pclmul(uint32_t crc, const uint8_t* p, size_t len) {
+    /* Reflected GF(2) shift constants for CRC-32C:
+     * low 64-bit lane = 2N-byte shift, high 64-bit lane = N-byte shift. */
+    const __m128i k_1k = _mm_set_epi64x((long long)0x170076faULL, (long long)0xa51b6135ULL);
+    const __m128i k_256 = _mm_set_epi64x((long long)0xb9e02b86ULL, (long long)0xdd7e3b0cULL);
+    uint64_t acc = crc;
+
+    while (len >= 3 * KOVA_CRC_STRIPE_LEN) {
+        uint64_t c0 = acc;
+        uint64_t c1 = 0;
+        uint64_t c2 = 0;
+        const uint8_t* p0 = p;
+        const uint8_t* p1 = p + KOVA_CRC_STRIPE_LEN;
+        const uint8_t* p2 = p + 2 * KOVA_CRC_STRIPE_LEN;
+        for (size_t i = 0; i < KOVA_CRC_STRIPE_LEN; i += 8) {
+            c0 = _mm_crc32_u64(c0, load_le64(p0 + i));
+            c1 = _mm_crc32_u64(c1, load_le64(p1 + i));
+            c2 = _mm_crc32_u64(c2, load_le64(p2 + i));
+        }
+        __m128i p0_prod = _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), k_1k, 0x00);
+        __m128i p1_prod = _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), k_1k, 0x10);
+        uint64_t combined = (uint64_t)_mm_cvtsi128_si64(_mm_xor_si128(p0_prod, p1_prod));
+        acc = _mm_crc32_u64(0, combined) ^ c2;
+        p += 3 * KOVA_CRC_STRIPE_LEN;
+        len -= 3 * KOVA_CRC_STRIPE_LEN;
+    }
+
+    while (len >= 3 * KOVA_CRC_MID_STRIPE_LEN) {
+        uint64_t c0 = acc;
+        uint64_t c1 = 0;
+        uint64_t c2 = 0;
+        const uint8_t* p0 = p;
+        const uint8_t* p1 = p + KOVA_CRC_MID_STRIPE_LEN;
+        const uint8_t* p2 = p + 2 * KOVA_CRC_MID_STRIPE_LEN;
+        for (size_t i = 0; i < KOVA_CRC_MID_STRIPE_LEN; i += 8) {
+            c0 = _mm_crc32_u64(c0, load_le64(p0 + i));
+            c1 = _mm_crc32_u64(c1, load_le64(p1 + i));
+            c2 = _mm_crc32_u64(c2, load_le64(p2 + i));
+        }
+        __m128i p0_prod = _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c0), k_256, 0x00);
+        __m128i p1_prod = _mm_clmulepi64_si128(_mm_cvtsi64_si128((long long)c1), k_256, 0x10);
+        uint64_t combined = (uint64_t)_mm_cvtsi128_si64(_mm_xor_si128(p0_prod, p1_prod));
+        acc = _mm_crc32_u64(0, combined) ^ c2;
+        p += 3 * KOVA_CRC_MID_STRIPE_LEN;
+        len -= 3 * KOVA_CRC_MID_STRIPE_LEN;
+    }
+
+    while (len >= 8) {
+        acc = _mm_crc32_u64(acc, load_le64(p));
+        p += 8;
+        len -= 8;
+    }
+    uint32_t rem = (uint32_t)acc;
+    if (len >= 4) {
+        rem = _mm_crc32_u32(rem, load_le32(p));
+        p += 4;
+        len -= 4;
+    }
+    while (len > 0) {
+        rem = _mm_crc32_u8(rem, *p++);
+        --len;
+    }
+    return rem;
+}
 
 KOVA_X86_SSE42_ATTR
 static uint32_t crc32c_x86_sse42(uint32_t crc, const uint8_t* p, size_t len) {
@@ -465,6 +533,10 @@ int32_t kova_rt_crc32c_update(uint32_t remainder, const uint8_t* data, size_t le
         return KOVA_CRC_OK;
     }
 #elif defined(__x86_64__) || defined(_M_X64)
+    if (g_has_x86_sse42 && g_has_x86_pclmul) {
+        *out = crc32c_x86_sse42_pclmul(remainder, data, len);
+        return KOVA_CRC_OK;
+    }
     if (g_has_x86_sse42) {
         *out = crc32c_x86_sse42(remainder, data, len);
         return KOVA_CRC_OK;
