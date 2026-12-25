@@ -436,6 +436,12 @@ fn tar_path_dotdot(path: String, start: i64, end: i64) -> bool {
     return end - start == 2 && byte_at(path, start) == 46 && byte_at(path, start + 1) == 46
 }
 
+fn tar_path_octet_unsafe(octet: i64) -> bool {
+    // Reject NUL (0), control chars (<= 31, 127), backslash '\' (92), and colon ':' (58),
+    // matching std.compress archive path safety rules.
+    return octet <= 31 || octet == 127 || octet == 92 || octet == 58
+}
+
 // Archive paths are relative to the extraction root and cannot contain a
 // parent-directory component. Empty components and single dots are harmless.
 pub fn tar_path_safe(path: String) -> bool {
@@ -448,7 +454,7 @@ pub fn tar_path_safe(path: String) -> bool {
     while index <= size {
         let at_end = index == size
         let octet = if at_end { 0 } else { byte_at(path, index) }
-        if !at_end && octet == 0 {
+        if !at_end && tar_path_octet_unsafe(octet) {
             return false
         }
         if at_end || octet == 47 {
@@ -469,13 +475,18 @@ pub fn tar_link_target_safe(path: String, target: String) -> bool {
     if target_size == 0 || byte_at(target, 0) == 47 {
         return false
     }
-    let path_size = byte_len(path)
+    // Strip trailing slashes before computing parent directory depth so a
+    // symlink path like "link/" or "a/b///" cannot inflate its own depth.
+    let mut path_size = byte_len(path)
+    while path_size > 0 && byte_at(path, path_size - 1) == 47 {
+        path_size -= 1
+    }
     let mut depth = 0
     let mut start = 0
     let mut index = 0
     while index < path_size {
         let octet = byte_at(path, index)
-        if octet == 0 {
+        if tar_path_octet_unsafe(octet) {
             return false
         }
         if octet == 47 {
@@ -492,7 +503,7 @@ pub fn tar_link_target_safe(path: String, target: String) -> bool {
     while index <= target_size {
         let at_end = index == target_size
         let octet = if at_end { 0 } else { byte_at(target, index) }
-        if !at_end && octet == 0 {
+        if !at_end && tar_path_octet_unsafe(octet) {
             return false
         }
         if at_end || octet == 47 {
@@ -516,10 +527,12 @@ pub fn tar_entry_paths_valid(path: String, link_path: String, kind: TarType) -> 
     if !tar_path_safe(path) {
         return false
     }
+    let has_trailing_slash = byte_len(path) > 0 && byte_at(path, byte_len(path) - 1) == 47
     return match kind {
-        TarType.Symlink => tar_link_target_safe(path, link_path),
-        TarType.HardLink => tar_path_safe(link_path),
-        _ => true,
+        TarType.Directory => true,
+        TarType.Symlink => !has_trailing_slash && tar_link_target_safe(path, link_path),
+        TarType.HardLink => !has_trailing_slash && tar_path_safe(link_path),
+        _ => !has_trailing_slash,
     }
 }
 

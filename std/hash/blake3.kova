@@ -460,7 +460,7 @@ impl B3FallbackState {
 
     @no_alloc
     @no_suspend
-    fn finalize_xof_seek(self, seek: u64, out: []mut u8) -> void {
+    fn root_output(self) -> B3Output {
         let mut output = b3_chunk_output_raw(
             self.cv,
             self.buf,
@@ -481,7 +481,36 @@ impl B3FallbackState {
             ]
             output = b3_parent_output(left, b3_output_cv(output), self.key, self.flags)
         }
-        b3_output_root_bytes(output, seek, out)
+        return output
+    }
+
+    @no_alloc
+    @no_suspend
+    fn finalize_32(self) -> [32]u8 {
+        let output = self.root_output()
+        let words = b3_compress(
+            output.input_cv,
+            output.block_words,
+            0,
+            output.block_len,
+            output.flags | B3_FLAG_ROOT,
+        )
+        let mut out: [32]u8 = [0; 32]
+        for i in 0..8 {
+            let word = words[i]
+            let base = i * 4
+            out[base] = builtin.truncate[u8](word)
+            out[base + 1] = builtin.truncate[u8](word >> 8)
+            out[base + 2] = builtin.truncate[u8](word >> 16)
+            out[base + 3] = builtin.truncate[u8](word >> 24)
+        }
+        return out
+    }
+
+    @no_alloc
+    @no_suspend
+    fn finalize_xof_seek(self, seek: u64, out: []mut u8) -> void {
+        b3_output_root_bytes(self.root_output(), seek, out)
     }
 
     @no_alloc
@@ -526,8 +555,7 @@ impl B3FallbackState {
 fn b3_derive_context_key_pure(ctx_bytes: []u8) -> [8]u32 {
     let mut ctx_hasher = B3FallbackState.new_internal(B3_IV, B3_FLAG_DERIVE_KEY_CONTEXT)
     ctx_hasher.update(ctx_bytes)
-    let mut key_bytes: [32]u8 = [0; 32]
-    ctx_hasher.finalize_xof_seek(0, key_bytes.as_mut_slice())
+    let mut key_bytes = ctx_hasher.finalize_32()
     ctx_hasher.zeroize()
     let words = b3_key_words(key_bytes)
     for i in 0..32 {
@@ -541,8 +569,7 @@ fn b3_derive_context_key_pure(ctx_bytes: []u8) -> [8]u32 {
 fn b3_hash_pure(data: []u8) -> [32]u8 {
     let mut state = B3FallbackState.new_internal(B3_IV, 0)
     state.update(data)
-    let mut out: [32]u8 = [0; 32]
-    state.finalize_xof_seek(0, out.as_mut_slice())
+    let out = state.finalize_32()
     state.zeroize()
     return out
 }
@@ -552,8 +579,7 @@ fn b3_hash_pure(data: []u8) -> [32]u8 {
 fn b3_keyed_pure(key: [32]u8, data: []u8) -> [32]u8 {
     let mut state = B3FallbackState.new_internal(b3_key_words(key), B3_FLAG_KEYED_HASH)
     state.update(data)
-    let mut out: [32]u8 = [0; 32]
-    state.finalize_xof_seek(0, out.as_mut_slice())
+    let out = state.finalize_32()
     state.zeroize()
     return out
 }
@@ -564,8 +590,7 @@ fn b3_derive_key_pure(ctx_bytes: []u8, key_material: []u8) -> [32]u8 {
     let context_key = b3_derive_context_key_pure(ctx_bytes)
     let mut state = B3FallbackState.new_internal(context_key, B3_FLAG_DERIVE_KEY_MATERIAL)
     state.update(key_material)
-    let mut out: [32]u8 = [0; 32]
-    state.finalize_xof_seek(0, out.as_mut_slice())
+    let out = state.finalize_32()
     state.zeroize()
     return out
 }
@@ -756,8 +781,7 @@ impl Blake3Hasher {
             }
             return out
         }
-        self.fallback.finalize_xof_seek(0, out.as_mut_slice())
-        return out
+        return self.fallback.finalize_32()
     }
 
     /// Fill `out` with arbitrary-length extendable output (XOF) bytes without
