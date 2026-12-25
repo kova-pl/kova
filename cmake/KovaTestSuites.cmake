@@ -957,6 +957,28 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1;LSAN_OPTIONS=exitcode=23")
 endif()
 kova_add_runtime_test(mem_arena_obs)
+kova_add_runtime_test(mem_arena_obs_conformance)
+if(APPLE)
+    target_link_options(kova_rt_mem_arena_obs_conformance_tests PRIVATE "LINKER:-dead_strip")
+endif()
+set_tests_properties(kova_rt_mem_arena_obs_conformance_tests PROPERTIES TIMEOUT 60)
+add_library(kova_rt_mem_wasm_minimal_obj OBJECT runtime/native/rt_mem_storage.c)
+set_target_properties(kova_rt_mem_wasm_minimal_obj PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+target_include_directories(kova_rt_mem_wasm_minimal_obj PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native")
+target_compile_definitions(kova_rt_mem_wasm_minimal_obj PRIVATE KEEL_WASM_MINIMAL=1)
+keel_enable_warnings(kova_rt_mem_wasm_minimal_obj)
+add_executable(kova_rt_mem_wasm_minimal_obs_tests tests/rt_c99/test_rt_mem_wasm_minimal_obs.c)
+set_target_properties(kova_rt_mem_wasm_minimal_obs_tests PROPERTIES
+    C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
+target_include_directories(kova_rt_mem_wasm_minimal_obs_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native")
+target_compile_definitions(kova_rt_mem_wasm_minimal_obs_tests PRIVATE KEEL_WASM_MINIMAL=1)
+keel_enable_warnings(kova_rt_mem_wasm_minimal_obs_tests)
+add_dependencies(kova_rt_mem_wasm_minimal_obs_tests kova_rt_mem_wasm_minimal_obj)
+add_test(NAME kova_rt_mem_wasm_minimal_obs_tests COMMAND kova_rt_mem_wasm_minimal_obs_tests)
 kova_add_runtime_test(debug)
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_dependencies(kova kova_rt_debug_tests)
@@ -972,7 +994,7 @@ add_test(NAME kova_pal_windows_env_tests COMMAND kova_pal_windows_env_tests)
 kova_add_runtime_test(collections)
 kova_add_runtime_test(obs_stub kova_rt_obs_stub)
 kova_enable_csprng_fault_test(kova_rt_obs_stub_tests)
-add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests)
+add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests kova_rt_mem_arena_obs_conformance_tests kova_rt_mem_wasm_minimal_obs_tests)
 if(UNIX)
     add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -1274,6 +1296,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
         kova_rt_mem_arena_obs_tests
+        kova_rt_mem_arena_obs_conformance_tests
+        kova_rt_mem_wasm_minimal_obs_tests
         kova_rt_debug_tests
         kova_pal_windows_env_tests
         kova_rt_collections_tests

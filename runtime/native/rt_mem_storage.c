@@ -170,25 +170,40 @@ static struct {
     uintptr_t quarantined[8], quarantine_next;
     KEEL_RT_ATOMIC(uint64_t) next_generation;
 } pool_storage = {.next_generation = 1};
+#if !defined(KEEL_WASM_MINIMAL)
 static struct {
     KEEL_RT_ATOMIC(uint32_t) mode;
     KEEL_RT_ATOMIC(int64_t) warn_bytes;
     KEEL_RT_ATOMIC(uint64_t) stacks[KEEL_MEM_PC_SLOTS][KEEL_MEM_PC_DEPTH];
 } obs_storage = {.warn_bytes = -1};
+#endif
 static void* dma_pins;
 
 void* keel_mem_pool_storage(void) { return &pool_storage; }
+#if !defined(KEEL_WASM_MINIMAL)
 void* keel_mem_obs_storage(void) { return &obs_storage; }
+#endif
 void* keel_mem_dma_slot(void) { return &dma_pins; }
 keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
 chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
 arena_cache_t** keel_mem_cache_list_slot(void) { return &keel_mem_arena_caches; }
 
+#if !defined(KEEL_WASM_MINIMAL)
 _Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(keel_chunk_hdr_t) == 48 &&
                sizeof(keel_chunk_birth_t) == 16, "native arena ABI");
 _Static_assert(sizeof(obs_storage) + (sizeof(keel_chunk_birth_t) + sizeof(uint16_t) +
                2 * sizeof(uint32_t)) * ((1ULL << 30) / KEEL_CHUNK_SIZE) <= 512 * 1024,
                "arena observation metadata budget");
+_Static_assert(sizeof(kova_arena_site_attribution_t) == 40 &&
+               sizeof(kova_arena_attribution_report_t) == 176,
+               "arena attribution report ABI");
+_Static_assert(sizeof(keel_island_t) == 88 &&
+               offsetof(keel_island_t, chunk_mgr) == 16 &&
+               offsetof(keel_island_t, pin_depth) == 32 &&
+               offsetof(keel_island_t, island_refs) == 40 &&
+               offsetof(keel_island_t, import_count) == 56,
+               "native island census ABI");
+#endif
 
 #if defined(_WIN32)
 static keel_os_mutex_t chunk_gate;
@@ -525,6 +540,7 @@ void keel_mem_print_stage(const char* phase, uint64_t rss, uint64_t peak, int64_
             phase, rss, peak, used, bytes, objects);
 }
 
+#if !defined(KEEL_WASM_MINIMAL)
 void keel_mem_print_site(const char* phase, unsigned id, uint64_t bytes, size_t chunks, size_t largest) {
     fprintf(stderr, "kova stage memory site: %s chunk_bytes=%" PRIu64
             " chunks=%zu largest_large_bump_bytes=%zu stack=", phase, bytes, chunks, largest);
@@ -544,6 +560,58 @@ void keel_mem_print_site(const char* phase, unsigned id, uint64_t bytes, size_t 
         fputs(id == 0 ? "unattributed" : "census-overflow", stderr);
     }
     fputc('\n', stderr);
+}
+
+uint64_t kova_mem_obs_per_chunk_metadata_bytes(void) {
+    return (uint64_t)(sizeof(keel_chunk_birth_t) + sizeof(uint16_t) + 2 * sizeof(uint32_t));
+}
+
+uint64_t kova_mem_obs_metadata_bytes_1gib(void) {
+    return (uint64_t)sizeof(obs_storage) +
+           kova_mem_obs_per_chunk_metadata_bytes() * ((1ULL << 30) / KEEL_CHUNK_SIZE);
+}
+
+void kova_mem_attribution_classify(kova_arena_attribution_report_t* report,
+                                   uint64_t growth_threshold_bytes,
+                                   uint64_t observed_resets,
+                                   uint64_t dropped_release_events,
+                                   uint64_t tracker_dropped_events) {
+    if (!report) return;
+    report->dropped_release_events = dropped_release_events;
+    if (dropped_release_events > 0) {
+        report->uncertainty_flags |= KOVA_ARENA_UNCERTAINTY_MISSING_RELEASE;
+    }
+    if (tracker_dropped_events > 0) {
+        report->uncertainty_flags |= KOVA_ARENA_UNCERTAINTY_TRACKER_DROPPED;
+    }
+    /* Strict safety invariant: diagnostic attribution is never a license to free/reclaim. */
+    report->is_reclamation_license = false;
+    report->is_confirmed_leak = false;
+
+    if ((report->uncertainty_flags &
+         (KOVA_ARENA_UNCERTAINTY_MISSING_RELEASE | KOVA_ARENA_UNCERTAINTY_TRACKER_DROPPED)) != 0) {
+        report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_UNCERTAIN;
+        return;
+    }
+    if (report->island_mode == (uint32_t)KEEL_ISLAND_FROZEN_RO || report->frozen_refs > 0) {
+        report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_INTENTIONAL_FROZEN;
+        return;
+    }
+    if (report->pin_depth > 0 || report->active_borrows > 0) {
+        report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_INTENTIONAL_PINNED;
+        return;
+    }
+    if (growth_threshold_bytes > 0 &&
+        report->committed_chunk_bytes >= growth_threshold_bytes &&
+        observed_resets == 0) {
+        if (report->unattributed_bytes > report->attributed_bytes) {
+            report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_UNCERTAIN;
+        } else {
+            report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_SUSPECT_GROWTH;
+        }
+        return;
+    }
+    report->retention_class = (uint32_t)KOVA_ARENA_RETENTION_BOUNDED_LIVE;
 }
 
 #if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)
@@ -606,6 +674,7 @@ uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
     }
     return keel_mem_pc_intern(pcs);
 }
+#endif /* !defined(KEEL_WASM_MINIMAL) */
 #else
 int64_t keel_mem_arena_bloat_threshold(void) { return 0; }
 bool keel_mem_arena_tracking_active(void) { return false; }

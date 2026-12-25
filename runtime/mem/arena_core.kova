@@ -3,7 +3,7 @@
 package rt.mem.arena_core
 
 import rt.atomic.{atomic_cmpxchg_i32_raw, atomic_cmpxchg_u32_raw, atomic_fetch_and_u32,
-    atomic_load_i32, atomic_store_i32, atomic_store_u32}
+    atomic_load_i32, atomic_load_u64, atomic_store_i32, atomic_store_u32}
 import rt.mem.allocation.{calloc, free, memset}
 import rt.mem.arena_layout.{at, store, align_to, zero_chain, contains, is_arena, ManagedRef,
     Arena, ArenaCache, Birth, Chain, ChunkPool, ChunkRecord, Header, Lease, Manager, Stats,
@@ -16,7 +16,8 @@ import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, asan_active, as
     keel_mem_current_cache, keel_mem_lock_chunks, keel_mem_unlock_chunks, keel_perf_count,
     pool_global, quarantine_enabled, release_lease, remove, return_arena_chunk, return_borrowed_chunk, sanitize_enabled,
     set_cache_count, take_cached_chunk, take_cached_manager, thread_cache}
-import rt.mem.arena_observation.{observe_growth, set_obs_mode, warn_high_watermark, warn_arena_bloat}
+import rt.mem.arena_observation.{PC_OVERFLOW, depot_used_slots, get_obs_mode, observe_growth,
+    set_obs_mode, warn_high_watermark, warn_arena_bloat}
 
 const ARENA_CACHE_CHUNKS_OFFSET: usize = 8
 const CHUNK_POOL_CHECKED_OUT_OFFSET: usize = 1072
@@ -959,6 +960,340 @@ extern "C" fn keel_mem_resident_bytes() -> u64
 extern "C" fn keel_mem_peak_resident_bytes() -> u64
 extern "C" fn keel_mem_print_stage(phase: String, rss: u64, peak: u64, used: i64, bytes: u64, objects: i64)
 extern "C" fn keel_mem_print_site(phase: String, id: u32, bytes: u64, chunks: usize, largest: usize)
+extern "C" fn kova_mem_obs_per_chunk_metadata_bytes() -> u64
+extern "C" fn kova_mem_obs_metadata_bytes_1gib() -> u64
+extern "C" fn keel_island_is_frozen(island: usize) -> bool
+
+@repr(.c)
+struct IslandIdentity {
+    mode: u32,
+    mgr_id: u64,
+    chunk_mgr: usize,
+}
+
+@repr(.c)
+struct IslandPin {
+    pinned_fiber: u64,
+    pin_depth: u32,
+}
+
+@repr(.c)
+struct IslandImports {
+    islands: usize,
+    count: usize,
+    capacity: usize,
+}
+
+@repr(.c)
+struct IslandView {
+    identity: IslandIdentity,
+    pin: IslandPin,
+    refs: u64,
+    imports: IslandImports,
+    root: usize,
+    release_next: usize,
+}
+
+@repr(.c)
+struct ArenaSiteAttribution {
+    origin_mgr_id: u64,
+    committed_bytes: u64,
+    live_used_bytes: u64,
+    grow_stack_id: u32,
+    chunk_count: u32,
+    transferred_chunks: u32,
+    reserved: u32,
+}
+
+@repr(.c)
+struct ArenaAttributionReport {
+    owner_mgr_id: u64,
+    generation: u64,
+    frozen_refs: u64,
+    live_used_bytes: u64,
+    committed_chunk_bytes: u64,
+    attributed_bytes: u64,
+    unattributed_bytes: u64,
+    transferred_bytes: u64,
+    metadata_bytes_this: u64,
+    metadata_bytes_1gib: u64,
+    top_site_bytes: u64,
+    dropped_release_events: u64,
+    island_mode: u32,
+    pin_depth: u32,
+    active_borrows: u32,
+    imported_frozen_count: u32,
+    total_chunks: u32,
+    observed_chunks: u32,
+    unattributed_chunks: u32,
+    overflow_chunks: u32,
+    transferred_chunks: u32,
+    sampling_stride_bytes: u32,
+    sampling_rate_ppm: u32,
+    obs_mode: u32,
+    depot_used_slots: u32,
+    depot_capacity_slots: u32,
+    top_grow_stack_id: u32,
+    site_count: u32,
+    retention_class: u32,
+    uncertainty_flags: u32,
+    is_confirmed_leak: bool,
+    is_reclamation_license: bool,
+    reserved: [6]u8,
+}
+
+fn record_census_chunk(entry: *mut ChunkRecord, report: *mut ArenaAttributionReport,
+                       out_sites: usize, sites_cap: usize, site_totals: usize) {
+    unsafe {
+        let base = (*entry).base
+        let hdr = at[Header](base)
+        let span = (*entry).span_bytes as u64
+        let used: u64 = if (*hdr).used_bytes > 0 { (*hdr).used_bytes as u64 } else { 0 }
+        let birth = *at[Birth](base + builtin.size_of[Header]() as usize)
+        let owner_id = (*report).owner_mgr_id
+        let origin_id = if birth.origin_mgr_id != 0 { birth.origin_mgr_id } else { owner_id }
+        let transferred = birth.origin_mgr_id != 0 && birth.origin_mgr_id != owner_id
+
+        let mut r = *report
+        r.total_chunks += 1
+        r.committed_chunk_bytes += span
+        if transferred {
+            r.transferred_chunks += 1
+            r.transferred_bytes += span
+        }
+        if birth.origin_mgr_id == 0 || birth.pc_stack_id == 0 {
+            r.unattributed_chunks += 1
+            r.unattributed_bytes += span
+        } else if birth.pc_stack_id == PC_OVERFLOW {
+            r.observed_chunks += 1
+            r.overflow_chunks += 1
+            r.unattributed_bytes += span
+        } else {
+            r.observed_chunks += 1
+            r.attributed_bytes += span
+            if site_totals != 0 && birth.pc_stack_id <= 2048 {
+                let slot = at[u64](site_totals + birth.pc_stack_id as usize * builtin.size_of[u64]() as usize)
+                *slot = *slot + span
+            }
+        }
+
+        if out_sites != 0 && sites_cap != 0 {
+            let mut found = false
+            let stride = builtin.size_of[ArenaSiteAttribution]() as usize
+            for i in 0..(r.site_count as i64) {
+                let slot = at[ArenaSiteAttribution](out_sites + i as usize * stride)
+                let mut cur = *slot
+                if cur.grow_stack_id == birth.pc_stack_id && cur.origin_mgr_id == origin_id {
+                    cur.committed_bytes += span
+                    cur.live_used_bytes += used
+                    cur.chunk_count += 1
+                    if transferred { cur.transferred_chunks += 1 }
+                    *slot = cur
+                    found = true
+                    break
+                }
+            }
+            if !found && (r.site_count as usize) < sites_cap {
+                let idx = r.site_count as usize
+                store[ArenaSiteAttribution](out_sites + idx * stride, ArenaSiteAttribution {
+                    origin_mgr_id: origin_id,
+                    committed_bytes: span,
+                    live_used_bytes: used,
+                    grow_stack_id: birth.pc_stack_id,
+                    chunk_count: 1,
+                    transferred_chunks: if transferred { 1 } else { 0 },
+                    reserved: 0,
+                })
+                r.site_count += 1
+            }
+        }
+        *report = r
+    }
+}
+
+fn scan_census_chain(chain: Chain, report: *mut ArenaAttributionReport,
+                     out_sites: usize, sites_cap: usize, site_totals: usize) {
+    let mut address = chain.first
+    unsafe {
+        while address != 0 {
+            let entry = at[ChunkRecord](address)
+            record_census_chunk(entry, report, out_sites, sites_cap, site_totals)
+            address = (*entry).arena_next
+        }
+    }
+}
+
+fn sort_census_sites(out_sites: usize, count: u32) {
+    if out_sites == 0 || count <= 1 { return }
+    let stride = builtin.size_of[ArenaSiteAttribution]() as usize
+    unsafe {
+        for i in 1..(count as i64) {
+            let key = *at[ArenaSiteAttribution](out_sites + i as usize * stride)
+            let mut j = i - 1
+            while j >= 0 {
+                let cur = *at[ArenaSiteAttribution](out_sites + j as usize * stride)
+                let should_move = cur.committed_bytes < key.committed_bytes ||
+                    (cur.committed_bytes == key.committed_bytes && cur.grow_stack_id > key.grow_stack_id)
+                if !should_move { break }
+                store[ArenaSiteAttribution](out_sites + (j + 1) as usize * stride, cur)
+                j -= 1
+            }
+            store[ArenaSiteAttribution](out_sites + (j + 1) as usize * stride, key)
+        }
+    }
+}
+
+@export("kova_mem_arena_census")
+@io
+fn arena_census(manager: usize, out_report: usize, out_sites: usize, sites_cap: usize) -> bool {
+    if manager == 0 || out_report == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let mgr = at[Manager](manager)
+    let address = lease_addr(manager)
+    let state = admit_manager(mgr)
+    if !live(state) { return false }
+    defer { leave(address, state) }
+
+    unsafe {
+        let lease = at[Lease](address)
+        let obs_mode = get_obs_mode()
+        let report = at[ArenaAttributionReport](out_report)
+        *report = ArenaAttributionReport {
+            owner_mgr_id: (*mgr).arena.mgr_id,
+            generation: (*mgr).arena.generation,
+            frozen_refs: 0,
+            live_used_bytes: if (*lease).stats.used_bytes > 0 { (*lease).stats.used_bytes as u64 } else { 0 },
+            committed_chunk_bytes: 0,
+            attributed_bytes: 0,
+            unattributed_bytes: 0,
+            transferred_bytes: 0,
+            metadata_bytes_this: 0,
+            metadata_bytes_1gib: kova_mem_obs_metadata_bytes_1gib(),
+            top_site_bytes: 0,
+            dropped_release_events: 0,
+            island_mode: if ((*mgr).island_flags & ISLAND_FROZEN) != 0 { 1 } else { 0 },
+            pin_depth: 0,
+            active_borrows: if (*lease).stats.active_borrows > 0 { (*lease).stats.active_borrows as u32 } else { 0 },
+            imported_frozen_count: 0,
+            total_chunks: 0,
+            observed_chunks: 0,
+            unattributed_chunks: 0,
+            overflow_chunks: 0,
+            transferred_chunks: 0,
+            sampling_stride_bytes: CHUNK_BYTES as u32,
+            sampling_rate_ppm: 0,
+            obs_mode: obs_mode,
+            depot_used_slots: depot_used_slots(),
+            depot_capacity_slots: 2048,
+            top_grow_stack_id: 0,
+            site_count: 0,
+            retention_class: if ((*mgr).island_flags & ISLAND_FROZEN) != 0 { 1 }
+                else if (*lease).stats.active_borrows > 0 { 2 }
+                else { 0 },
+            uncertainty_flags: 0,
+            is_confirmed_leak: false,
+            is_reclamation_license: false,
+            reserved: [0, 0, 0, 0, 0, 0],
+        }
+
+        let site_totals = calloc(2050, builtin.size_of[u64]() as usize)
+        defer { free(site_totals) }
+
+        scan_census_chain((*lease).available, report, out_sites, sites_cap, site_totals)
+        scan_census_chain((*lease).oversized, report, out_sites, sites_cap, site_totals)
+        if (*lease).stats.active_borrows > 0 {
+            let mut cursor = (*pool_global()).owned_chunks
+            while cursor != 0 {
+                let entry = at[ChunkRecord](cursor)
+                let binding = builtin.addr(entry) + CHUNK_RECORD_BINDING_OFFSET
+                if atomic_cmpxchg_u32_raw(binding, BOUND, BOUND | PINNED, 0) {
+                    let owned = (*entry).arena == address
+                    let _ = atomic_fetch_and_u32(binding, ~PINNED)
+                    if owned && is_arena(entry) && (*at[Header]((*entry).base)).active_borrows > 0 {
+                        record_census_chunk(entry, report, out_sites, sites_cap, site_totals)
+                    }
+                }
+                cursor = (*entry).pool_next
+            }
+        }
+
+        let mut r = *report
+        sort_census_sites(out_sites, r.site_count)
+        if site_totals != 0 {
+            let mut best_id: u32 = 0
+            let mut best_bytes: u64 = 0
+            for id in 1..2049 {
+                let bytes = *at[u64](site_totals + id as usize * builtin.size_of[u64]() as usize)
+                if bytes > best_bytes {
+                    best_bytes = bytes
+                    best_id = id as u32
+                }
+            }
+            r.top_grow_stack_id = best_id
+            r.top_site_bytes = best_bytes
+        } else if out_sites != 0 && r.site_count > 0 {
+            let stride = builtin.size_of[ArenaSiteAttribution]() as usize
+            for i in 0..(r.site_count as i64) {
+                let cur = *at[ArenaSiteAttribution](out_sites + i as usize * stride)
+                if cur.grow_stack_id > 0 && cur.grow_stack_id <= 2048 {
+                    r.top_grow_stack_id = cur.grow_stack_id
+                    r.top_site_bytes = cur.committed_bytes
+                    break
+                }
+            }
+        }
+        r.metadata_bytes_this = (r.total_chunks as u64) * kova_mem_obs_per_chunk_metadata_bytes()
+        if r.total_chunks > 0 {
+            r.sampling_rate_ppm = ((r.observed_chunks as u64 * 1000000) / (r.total_chunks as u64)) as u32
+        }
+        let mut flags: u32 = 0
+        if r.unattributed_chunks > 0 {
+            flags = flags | 1
+            if r.unattributed_chunks > 1 || (obs_mode == 0 && r.total_chunks > 1) {
+                flags = flags | 2
+            }
+        }
+        if r.overflow_chunks > 0 {
+            flags = flags | 4
+        }
+        r.uncertainty_flags = flags
+        r.is_confirmed_leak = false
+        r.is_reclamation_license = false
+        *report = r
+        return true
+    }
+}
+
+@export("kova_mem_island_census")
+@io
+fn island_census(island: usize, out_report: usize, out_sites: usize, sites_cap: usize) -> bool {
+    if island == 0 || out_report == 0 { return false }
+    unsafe {
+        let view = at[IslandView](island)
+        if !arena_census((*view).identity.chunk_mgr, out_report, out_sites, sites_cap) {
+            return false
+        }
+        let frozen = keel_island_is_frozen(island)
+        let refs_addr = island + builtin.size_of[IslandIdentity]() as usize + builtin.size_of[IslandPin]() as usize
+        let frozen_refs = if frozen { atomic_load_u64(refs_addr, .Acquire) } else { 0 }
+        let report = at[ArenaAttributionReport](out_report)
+        let mut r = *report
+        r.island_mode = if frozen { 1 } else { 0 }
+        r.frozen_refs = frozen_refs
+        r.pin_depth = (*view).pin.pin_depth
+        r.imported_frozen_count = (*view).imports.count as u32
+        if frozen {
+            r.retention_class = 1
+        } else if r.pin_depth > 0 || r.active_borrows > 0 {
+            r.retention_class = 2
+        }
+        r.is_confirmed_leak = false
+        r.is_reclamation_license = false
+        *report = r
+        return true
+    }
+}
 
 fn census(chain: Chain, sites: usize) -> u64 {
     let mut total: u64 = 0
