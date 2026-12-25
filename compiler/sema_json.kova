@@ -1,0 +1,301 @@
+//! RFC-0022: Semantic JSON (`--emit-sema-json`) emission with unified `doc_tags/1`.
+//!
+//! Emits `schema_version: 1`, `files`, `symbols`, polarity-separated `doc_tags`
+//! (`positive` / `negative` / `verify`) with pure path-independent
+//! `doc_tags_contract_digest()`, and anti-rot diagnostics `W1400`–`W1404`
+//! alongside HIR diagnostics.
+package kova_stage1
+
+import doc_tags.{
+    DOC_TAGS_SCHEMA, DocTagDecl, DocTagEntry, DocTagReport,
+    doc_tags_analyze_file, doc_tags_append_canonical_records, doc_tags_collect_pkg_symbols,
+    doc_tags_decl_qualified, doc_tags_has_exact, doc_tags_hash_canonical_records,
+    doc_tags_owner_short, doc_tags_render_json, doc_tags_render_json_exact,
+}
+import kova_query_graph.{QueryDb}
+import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
+import std.bytes.{Bytes}
+import std.collections.{HashSet, Vec}
+import std.json.{JsonBuilder}
+
+fn sema_buf_add_unique(mut seen: HashSet[String], mut buf: Bytes, item: String) {
+    if item == "" { return }
+    if !seen.insert(item) { return }
+    if !buf.is_empty() { let _ = buf.push_byte(10) }
+    let _ = buf.append_str(item)
+}
+
+fn sema_buf_add_nl_list(mut seen: HashSet[String], mut buf: Bytes, nl_list: String) {
+    let n = str_len(nl_list)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || str_at(nl_list, i) == 10 {
+            if i > start {
+                sema_buf_add_unique(mut seen, mut buf, str_slice(nl_list, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+fn sema_json_str_array(mut json: JsonBuilder, field: String, nl_list: String) {
+    json.begin_field_array(field)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    let n = str_len(nl_list)
+    while i <= n {
+        if i == n || str_at(nl_list, i) == 10 {
+            if i > start {
+                json.elem_str(str_slice(nl_list, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    json.end_array()
+}
+
+fn sema_json_tag_object(mut json: JsonBuilder, t: DocTagEntry) {
+    json.begin_object()
+    json.field_str("tag", t.tag)
+    json.field_str("polarity", t.polarity)
+    if t.hazard_kind != "" { json.field_str("hazard_kind", t.hazard_kind) }
+    json.field_str("symbol", t.symbol)
+    json.field_str("qualified_symbol", t.qualified_symbol)
+    json.field_str("file", t.file)
+    json.field_i64("line", t.line)
+    if t.id != "" { json.field_str("id", t.id) }
+    if t.tag == "verify" {
+        sema_json_str_array(mut json, "targets", t.verify_nl)
+        if t.body != "" { json.field_str("note", t.body) }
+    } else {
+        json.field_str("body", t.body)
+        sema_json_str_array(mut json, "refs", t.refs_nl)
+        if t.tag == "rejected" { sema_json_str_array(mut json, "blocked_by", t.blocked_by_nl) }
+        sema_json_str_array(mut json, "verify", t.verify_nl)
+        json.field_bool("unverified", t.explicit_unverified)
+    }
+    json.field_str("provenance", t.provenance)
+    json.end_object()
+}
+
+// Match exported function/method strictly against declarations with matching owner.
+fn sema_find_exported_fn_decl(decls: []DocTagDecl, name: String, owner_short: String, qualified: String) -> Option[DocTagDecl] {
+    for d in decls {
+        if d.kind == "fn" && doc_tags_owner_short(d.owner) == owner_short && d.qualified_name == qualified { return Some(d) }
+    }
+    for d in decls {
+        if d.kind == "fn" && doc_tags_owner_short(d.owner) == owner_short && d.name == name { return Some(d) }
+    }
+    return None
+}
+
+fn sema_digest_records(reports: []DocTagReport) -> String {
+    let mut records = Vec[String].new()
+    for r in reports {
+        doc_tags_append_canonical_records(r, "", false, mut records)
+    }
+    return doc_tags_hash_canonical_records(mut records)
+}
+
+pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) -> String {
+    let pid = qdb_i64(graph.entry_pkg_id)
+    let pkg_rec = db.pkgs.index_get(pid)
+    let exports = db.pkg_exports.index_get(pid)
+    let he = db.pkg_hirs.index_get(pid)
+
+    // First pass: gather cross-file symbols and @test names in O(N) using HashSet + Bytes.
+    let mut seen_syms = HashSet[String].new()
+    let mut seen_tests = HashSet[String].new()
+    let mut pkg_syms_buf = Bytes.new()
+    let mut pkg_tests_buf = Bytes.new()
+    for f in exports.exports.funcs {
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, f.name)
+        if f.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, f.pkg_name + "." + f.name) }
+    }
+    for ty in exports.exports.types {
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, ty.name)
+        if ty.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, ty.pkg_name + "." + ty.name) }
+    }
+    for tr in exports.exports.traits {
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, tr.name)
+        if tr.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, tr.pkg_name + "." + tr.name) }
+    }
+    for c in exports.exports.consts {
+        sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, c.name)
+        if c.pkg_name != "" { sema_buf_add_unique(mut seen_syms, mut pkg_syms_buf, c.pkg_name + "." + c.name) }
+    }
+
+    if pkg_rec.file_ids.len() > 1 {
+        let mut fi: i64 = 0
+        while fi < pkg_rec.file_ids.len() {
+            let fid = qdb_i64(pkg_rec.file_ids.index_get(fi))
+            let f_rec = db.files.index_get(fid)
+            let (_, f_syms, f_tests) = doc_tags_collect_pkg_symbols(f_rec.content, pkg_rec.pkg_name)
+            sema_buf_add_nl_list(mut seen_syms, mut pkg_syms_buf, f_syms)
+            sema_buf_add_nl_list(mut seen_tests, mut pkg_tests_buf, f_tests)
+            fi += 1
+        }
+    }
+    let pkg_syms_nl = pkg_syms_buf.to_str() catch { "" }
+    let pkg_tests_nl = pkg_tests_buf.to_str() catch { "" }
+
+    // Second pass: analyze each entry file with full package symbol + @test resolution.
+    let mut reports = Vec[DocTagReport].new()
+    let mut fi2: i64 = 0
+    while fi2 < pkg_rec.file_ids.len() {
+        let fid = qdb_i64(pkg_rec.file_ids.index_get(fi2))
+        let f_rec = db.files.index_get(fid)
+        reports.push(doc_tags_analyze_file(f_rec.path, f_rec.content, pkg_rec.pkg_name, pkg_syms_nl, pkg_tests_nl))
+        fi2 += 1
+    }
+
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_i64("schema_version", 1)
+
+    // Files array with module_doc and file-scoped doc_tags/1.
+    json.begin_field_array("files")
+    for r in reports.as_slice() {
+        json.begin_object()
+        json.field_str("path", r.file)
+        json.field_str("package", r.package_name)
+        json.field_str("module_doc", r.module_doc)
+        json.field_raw("doc_tags", doc_tags_render_json(r, "", false))
+        json.end_object()
+    }
+    json.end_array()
+
+    // Symbols array: preserve all exported funcs, attach unified doc_tags via exact
+    // qualified match, and append remaining scanned declarations without duplicates.
+    let mut emitted = HashSet[String].new()
+    json.begin_field_array("symbols")
+    for f in exports.exports.funcs {
+        let name = f.name
+        let owner_short = doc_tags_owner_short(f.owner_type)
+        let qualified = doc_tags_decl_qualified(f.pkg_name, owner_short, name)
+        if !emitted.insert(qualified) { continue }
+        json.begin_object()
+        json.field_str("kind", "fn")
+        json.field_str("name", name)
+        if owner_short != "" { json.field_str("owner", owner_short) }
+        json.field_str("qualified_name", qualified)
+        json.field_str("link_name", name)
+        json.field_str("type", f.ret_key)
+        json.field_bool("is_pub", true)
+        let mut matched_doc = ""
+        let mut matched_tags = ""
+        let mut matched_file = ""
+        let mut matched_line: i64 = 0
+        for r in reports.as_slice() {
+            if let Some(d) = sema_find_exported_fn_decl(r.decls.as_slice(), name, owner_short, qualified) {
+                let _ = emitted.insert(d.qualified_name)
+                matched_doc = d.raw_doc
+                matched_file = r.file
+                matched_line = d.line
+                if doc_tags_has_exact(r, d.qualified_name) {
+                    matched_tags = doc_tags_render_json_exact(r, d.qualified_name, false)
+                }
+                break
+            }
+        }
+        if matched_file != "" { json.field_str("file", matched_file) }
+        if matched_line > 0 { json.field_i64("line", matched_line) }
+        if matched_doc != "" { json.field_str("doc", matched_doc) }
+        if matched_tags != "" { json.field_raw("doc_tags", matched_tags) }
+        json.end_object()
+    }
+    for r in reports.as_slice() {
+        for d in r.decls.as_slice() {
+            if d.kind == "field" || d.kind == "variant" { continue }
+            if !emitted.insert(d.qualified_name) { continue }
+            json.begin_object()
+            json.field_str("kind", d.kind)
+            json.field_str("name", d.name)
+            json.field_str("qualified_name", d.qualified_name)
+            json.field_str("link_name", d.name)
+            json.field_str("signature", d.signature)
+            json.field_str("file", r.file)
+            json.field_i64("line", d.line)
+            json.field_bool("is_pub", d.is_pub)
+            if d.is_test { json.field_bool("is_test", true) }
+            if d.raw_doc != "" { json.field_str("doc", d.raw_doc) }
+            if doc_tags_has_exact(r, d.qualified_name) {
+                json.field_raw("doc_tags", doc_tags_render_json_exact(r, d.qualified_name, false))
+            }
+            json.end_object()
+        }
+    }
+    json.end_array()
+
+    // Top-level polarity-separated `doc_tags/1` object with deterministic, path-independent `contract_digest`.
+    let pkg_digest = sema_digest_records(reports.as_slice())
+    json.begin_field_object("doc_tags")
+    json.field_str("schema", DOC_TAGS_SCHEMA)
+    json.field_str("contract_digest", pkg_digest)
+    json.begin_field_array("positive")
+    for r in reports.as_slice() {
+        for t in r.tags.as_slice() {
+            if t.polarity == "positive" { sema_json_tag_object(mut json, t) }
+        }
+    }
+    json.end_array()
+    json.begin_field_array("negative")
+    for r in reports.as_slice() {
+        for t in r.tags.as_slice() {
+            if t.polarity == "negative" { sema_json_tag_object(mut json, t) }
+        }
+    }
+    json.end_array()
+    json.begin_field_array("verify")
+    for r in reports.as_slice() {
+        for t in r.tags.as_slice() {
+            if t.polarity == "verify" { sema_json_tag_object(mut json, t) }
+        }
+    }
+    json.end_array()
+    json.end_object()
+
+    // Diagnostics: HIR diagnostics + W1400-W1404 doc_tag warnings.
+    json.begin_field_array("diagnostics")
+    if he.has_hir {
+        let mut di: i64 = 0
+        while di < he.hir.diags.items.len() {
+            let d = he.hir.diags.items.index_get(di)
+            let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+            let dfid = builtin.to[i64](d.span.file_id)
+            let dfile = if dfid >= 0 && dfid < db.files.len() { db.files.index_get(dfid).path } else { input }
+            let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
+            let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+            json.begin_object()
+            json.field_str("code", d.code)
+            json.field_str("severity", sev)
+            json.field_str("file", dfile)
+            json.field_i64("line", dline)
+            json.field_i64("col", dcol)
+            json.field_str("message", d.msg)
+            json.end_object()
+            di += 1
+        }
+    }
+    for r in reports.as_slice() {
+        for d in r.diags.as_slice() {
+            json.begin_object()
+            json.field_str("code", d.code)
+            json.field_str("rule", d.rule)
+            json.field_str("severity", "warning")
+            json.field_str("file", d.file)
+            json.field_i64("line", d.line)
+            json.field_i64("col", d.col)
+            json.field_str("message", d.message)
+            json.end_object()
+        }
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}

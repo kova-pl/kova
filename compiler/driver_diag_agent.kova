@@ -1,8 +1,10 @@
 package kova_stage1
 
+import doc_tags.{doc_tags_enclosing_site_ref}
 import stage1.diagnostics.repair
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainSet}
+import host_platform.{driver_tool_read}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_at, byte_len, byte_slice, contains, split, split_once, trim}
 
@@ -17,6 +19,7 @@ struct AgentDiagnostic {
     origin_code: String = "",
     code: String,
     file: String,
+    source_file: String = "",
     line: i64,
     col: i64,
     message: String,
@@ -112,6 +115,10 @@ fn agent_summary(ok: bool, errors: i64, warnings: i64, shown: i64, suppressed: i
 }
 
 pub fn agent_report(output: String, success: bool, page: i64) -> String {
+    return agent_report_with_doc_diag(output, success, page, false)
+}
+
+pub fn agent_report_with_doc_diag(output: String, success: bool, page: i64, experimental_doc_diag: bool) -> String {
     let mut diagnostics = DomainVec[AgentDiagnostic].new()
     defer diagnostics.drop()
     agent_read_output(output, mut diagnostics)
@@ -119,7 +126,7 @@ pub fn agent_report(output: String, success: bool, page: i64) -> String {
     for i in 0..diagnostics.len() { if !diagnostics.index_get(i).warning { errors += 1 } }
     let ok = success && errors == 0
     let report = if page > 0 { agent_page(mut diagnostics, errors, ok, page) }
-        else { agent_compact(mut diagnostics, errors, ok) }
+        else { agent_compact_with_doc_diag(mut diagnostics, errors, ok, experimental_doc_diag) }
     return report
 }
 
@@ -324,13 +331,58 @@ fn agent_prefix(mut diagnostics: DomainVec[AgentDiagnostic], mut candidates: Dom
     return output + summary
 }
 
+fn agent_read_doc_source(path: String) -> String {
+    if path == "" || path == "<cli>" { return "" }
+    return driver_tool_read(path) catch { "" }
+}
+
+fn agent_doc_ref_suffix(source: String, line: i64) -> (String, String) {
+    if source == "" { return ("", "") }
+    let site = doc_tags_enclosing_site_ref(source, line)
+    if !site.found || site.count <= 0 { return ("", "") }
+    let degraded = f",\"doc_guardrails\":{site.count}"
+    let mut tags_json = "["
+    let mut cursor = split(site.kinds_csv, ",")
+    let mut first = true
+    while let Some(part) = cursor.next() {
+        cursor = part.rest
+        if part.value == "" { continue }
+        if !first { tags_json = tags_json + "," }
+        first = false
+        tags_json = tags_json + agent_quote(part.value)
+    }
+    tags_json = tags_json + "]"
+    let full = ",\"doc_ref\":{\"sym\":" + agent_quote(site.symbol) +
+        f",\"line\":{site.doc_line},\"n\":{site.count},\"tags\":" + tags_json + "}"
+    return (full, degraded)
+}
+
+fn agent_inject_before_close(line: String, suffix: String) -> String {
+    let n = byte_len(line)
+    if suffix == "" || n < 2 || byte_at(line, n - 2) != 125 || byte_at(line, n - 1) != 10 { return line }
+    return byte_slice(line, 0, n - 2) + suffix + "}\n"
+}
+
 fn agent_compact(mut diagnostics: DomainVec[AgentDiagnostic], errors: i64, ok: bool) -> String {
+    return agent_compact_with_doc_sources(mut diagnostics, errors, ok, false, agent_read_doc_source)
+}
+
+pub fn agent_compact_with_doc_diag(mut diagnostics: DomainVec[AgentDiagnostic], errors: i64, ok: bool,
+                                   experimental_doc_diag: bool) -> String {
+    return agent_compact_with_doc_sources(mut diagnostics, errors, ok, experimental_doc_diag, agent_read_doc_source)
+}
+
+pub fn agent_compact_with_doc_sources(mut diagnostics: DomainVec[AgentDiagnostic], errors: i64, ok: bool,
+                                      experimental_doc_diag: bool, read_source: fn(String) -> String) -> String {
     let mut candidates = DomainVec[AgentDiagnostic].new()
     defer candidates.drop()
     agent_representatives(mut diagnostics, mut candidates)
     let total = diagnostics.len()
     let mut report = agent_summary(ok, errors, total - errors, 0, total, if total > 0 { 1 } else { 0 })
-    // Only emit a prefix so a cheaper repeat cannot leapfrog a new group.
+    let mut best_count: i64 = 0
+    let mut best_include_lines = true
+    let mut best_summary = report
+    // Pass 1: select prefix so a cheaper repeat cannot leapfrog a new group.
     for index in 0..candidates.len() {
         let count = index + 1
         let suppressed = total - count
@@ -340,9 +392,42 @@ fn agent_compact(mut diagnostics: DomainVec[AgentDiagnostic], errors: i64, ok: b
             else { agent_prefix(mut diagnostics, mut candidates, count, false, summary) }
         if output == "" { break }
         report = output
+        best_count = count
+        best_include_lines = with_lines != ""
+        best_summary = summary
         if count == 5 { break }
     }
-    return report
+    if !experimental_doc_diag || best_count == 0 { return report }
+    // Pass 2 (`--experimental-doc-diag`): spend ONLY remaining Page-0 budget on
+    // compact structured `doc_ref` pointers (0 bytes of doc body; never touches "hint"),
+    // degrading to `doc_guardrails:N` when budget is tight.
+    let mut lines = DomainVec[String].new()
+    defer lines.drop()
+    let mut used = byte_len(best_summary)
+    for i in 0..best_count {
+        let group = agent_group_summary(mut diagnostics, mut candidates, i, best_count, best_include_lines)
+        let line = agent_compact_line(candidates.index_get(i), group)
+        used += byte_len(line)
+        lines.push(line)
+    }
+    let mut rem = AGENT_BYTES - used
+    if rem <= 0 { return report }
+    let mut enriched = ""
+    for i in 0..best_count {
+        let d = candidates.index_get(i)
+        let mut line = lines.index_get(i)
+        let read_path = if d.source_file != "" { d.source_file } else { d.file }
+        let (full_ref, degraded_ref) = agent_doc_ref_suffix(read_source(read_path), d.line)
+        if full_ref != "" && byte_len(full_ref) <= rem {
+            line = agent_inject_before_close(line, full_ref)
+            rem -= byte_len(full_ref)
+        } else if degraded_ref != "" && byte_len(degraded_ref) <= rem {
+            line = agent_inject_before_close(line, degraded_ref)
+            rem -= byte_len(degraded_ref)
+        }
+        enriched = enriched + line
+    }
+    return enriched + best_summary
 }
 
 fn agent_expanded(d: AgentDiagnostic) -> String {

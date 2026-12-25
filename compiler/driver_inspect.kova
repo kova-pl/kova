@@ -1,5 +1,9 @@
 package kova_stage1
 
+import doc_tags.{
+    doc_tags_analyze_file, doc_tags_has_for_symbol, doc_tags_render_json,
+    doc_tags_render_text_summary,
+}
 import host_project_build
 import stage1.storage.manifest.{domain_manifest_release, domain_workspace_release}
 import host_platform_services
@@ -370,10 +374,10 @@ fn inspect_decl(in_file: String, row: String, evidence: InspectEvidence) -> Stri
         ",\"allocation_sites\":" + (if allocations_known { "[" + hps_join_rows(allocations) + "]" } else { INSPECT_UNKNOWN }) + "}"
 }
 
-struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, help: bool, }
+struct InspectOptions { path: String, filter: String, profile: String, manifest: String, json: bool, slim: bool, doc_tags: bool, help: bool, }
 
 fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
-    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, help: false }
+    let mut opts = InspectOptions { path: "", filter: "", profile: "", manifest: "", json: false, slim: false, doc_tags: false, help: false }
     let mut profile_option = ""
     let mut i = 1
     while i < args.len() {
@@ -381,6 +385,7 @@ fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
         if arg == "--help" || arg == "-h" { opts.help = true; continue }
         if arg == "--json" { opts.json = true; continue }
         if arg == "--slim" { opts.slim = true; continue }
+        if arg == "--doc-tags" { opts.doc_tags = true; continue }
         if arg == "--" { continue }
         if !starts_with(arg, "-") {
             if opts.path != "" { return Err("inspect ai-context accepts exactly one source file") }
@@ -400,6 +405,7 @@ fn inspect_options(args: DomainVec[String]) -> Result[InspectOptions, String] {
         else { return Err("unknown ai-context option " + key) }
     }
     if opts.slim && profile_option != "" { return Err("--slim cannot be used with " + profile_option) }
+    if opts.slim && opts.doc_tags { return Err("--slim cannot be used with --doc-tags") }
     if !opts.help && opts.path == "" { return Err("inspect ai-context requires a .kova source file") }
     if opts.manifest != "" && opts.profile == "" { return Err("--obs-manifest requires --with-profile <file>") }
     return Ok(opts)
@@ -435,7 +441,7 @@ fn inspect_slim(path: String, package: String, filter: String, declarations: Dom
 fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> Result[String, String]) -> Result[i64, String] {
     let opts = inspect_options(args)?
     if opts.help {
-        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--format=json] [--slim | --with-profile <file> [--obs-manifest <file>]]")
+        println("usage: kova inspect ai-context <file.kova> [--symbol <name>] [--doc-tags] [--format=json] [--slim | --with-profile <file> [--obs-manifest <file>]]")
         return Ok(0)
     }
     let path = canonical_file(opts.path)
@@ -509,6 +515,32 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
             risks.push(name + ": " + rule + " at line " + inspect_json_raw_field(warning, "line", "0"))
         }
     }
+    let mut doc_tags_json_field = ""
+    let mut doc_tags_text = ""
+    if opts.doc_tags {
+        let dt_report = doc_tags_analyze_file(path, source, package, "", "")
+        if package == "" && dt_report.package_name != "" { package = dt_report.package_name }
+        doc_tags_json_field = ",\"doc_tags\":" + doc_tags_render_json(dt_report, opts.filter, true)
+        doc_tags_text = doc_tags_render_text_summary(dt_report, opts.filter)
+        if symbols.is_empty() {
+            for d in dt_report.decls.as_slice() {
+                if d.kind == "field" || d.kind == "variant" { continue }
+                if opts.filter != "" && d.name != opts.filter && d.qualified_name != opts.filter { continue }
+                let sym_tags = if doc_tags_has_for_symbol(dt_report, d.qualified_name) {
+                    ",\"doc_tags\":" + doc_tags_render_json(dt_report, d.qualified_name, false)
+                } else { "" }
+                symbols.push("{\"name\":" + bmeta_quote(d.name) +
+                    ",\"qualified_name\":" + bmeta_quote(d.qualified_name) +
+                    ",\"kind\":" + bmeta_quote(d.kind) +
+                    ",\"signature\":" + bmeta_quote(d.signature) +
+                    ",\"line\":" + i64_text(d.line) +
+                    ",\"annotations\":[]" +
+                    ",\"estimated_bytes\":0,\"context_slots_touched\":" + INSPECT_UNKNOWN +
+                    ",\"calls\":" + INSPECT_UNKNOWN + ",\"callers\":" + INSPECT_UNKNOWN +
+                    ",\"allocation_sites\":" + INSPECT_UNKNOWN + sym_tags + "}")
+            }
+        }
+    }
     let attribution = if opts.profile == "" { InspectProfile { json: "", text: "" } }
         else { inspect_profile(opts.profile, opts.manifest, files, warnings, opts.filter) }
     if opts.json {
@@ -521,7 +553,7 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
             ",\"call_graph\":" + graph +
             ",\"context_uses\":" + uses +
             ",\"mgr_graph\":" + inspect_body_field(snapshot, "mgr_graph") +
-            ",\"inferred_effects\":" + inferred + attribution.json + "}")
+            ",\"inferred_effects\":" + inferred + doc_tags_json_field + attribution.json + "}")
     } else {
         println("file: " + path)
         println("package: " + package)
@@ -532,6 +564,7 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
             println("  " + driver_lint_text(symbol, "kind") + " " + driver_lint_text(symbol, "name") +
                 " @ line " + inspect_json_raw_field(symbol, "line", "0"))
         }
+        if doc_tags_text != "" { let _dt_written = stage1_stdout(doc_tags_text) }
         println("findings: " + i64_text(findings.len()) + " unacked, " + i64_text(report.acked_count) + " acked")
         for warning in findings {
             println("  " + driver_lint_text(warning, "rule") + " " + driver_lint_text(warning, "message"))

@@ -46,6 +46,7 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import sema_json.{sema_json_emit_entry}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
 import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
@@ -3046,8 +3047,12 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
             let dfile = if dfid >= 0 && dfid < db.files.len() {
                 db.files.index_get(dfid).path
             } else { input }
+            let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
+            let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
             buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
+                ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
+                ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
                 ",\"message\":" + bmeta_quote(d.msg) + "}")
         }
@@ -3204,27 +3209,7 @@ fn qbuild_rts_cli_plan(
 }
 
 fn qbuild_sema_json(db: QueryDb, graph: QbuildGraphInfo, input: String) {
-    let pid = qdb_i64(graph.entry_pkg_id)
-    let exports = db.pkg_exports.index_get(pid)
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    buf_push_str(out, "{\"schema_version\":1,\"files\":[],\"symbols\":[")
-    let mut first = true
-    for f in exports.exports.funcs {
-            if !first { buf_push_str(out, ",") }
-            first = false
-            let name = f.name
-            let qualified = f.pkg_name + "." + name
-            let link = name
-            let ty = f.ret_key
-            buf_push_str(out, "{\"kind\":\"fn\",\"name\":" + bmeta_quote(name) +
-                ",\"qualified_name\":" + bmeta_quote(qualified) +
-                ",\"link_name\":" + bmeta_quote(link) +
-                ",\"type\":" + bmeta_quote(ty) +
-                ",\"is_pub\":true}")
-    }
-    buf_push_str(out, "],\"diagnostics\":[]}")
-    println(buf_as_str(out))
+    println(sema_json_emit_entry(db, graph, input))
 }
 
 fn qbuild_wire_input(target: String) -> Result[String, String] {
@@ -3830,7 +3815,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let wire = qbuild_wire_json(he.hir, pkg)
             if metadata {
                 let decls = hir_wire_declarations(he.hir, pkg)
-                let digest = blake3_hex(unsafe { keel_read_file(graph.entry_file) })
+                let exp_digest = db.pkg_exports.index_get(pid).meta.value_digest
+                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fmt_u64(exp_digest))
                 println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
                     ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
             } else { println(wire) }
