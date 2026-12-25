@@ -121,10 +121,15 @@ static void stop(Root *r) {
 #else
 static _Thread_local int notify_fd;
 static int add_dir(const char *p, const struct stat *s, int type, struct FTW *info) {
-    (void)s; (void)info;
+    (void)s;
     if (type != FTW_D) return 0;
-    return inotify_add_watch(notify_fd, p, IN_CREATE | IN_DELETE | IN_MOVED_FROM |
-        IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF) < 0 ? -1 : 0;
+    if (inotify_add_watch(notify_fd, p, IN_CREATE | IN_DELETE | IN_MOVED_FROM |
+        IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+        if (info->level == 0 || errno == ENOSPC || errno == ENOMEM) return -1;
+        if (errno == ENOENT || errno == ENOTDIR || errno == EACCES || errno == ELOOP) return 0;
+        return -1;
+    }
+    return 0;
 }
 static int scan(Root *r) {
     notify_fd = r->notify;
@@ -153,7 +158,7 @@ static void *watch(void *data) {
             if (ev->mask & IN_CLOSE_WRITE) bits |= MODIFIED;
             if (ev->mask & (IN_DELETE | IN_MOVED_FROM)) bits |= REMOVED;
             if (ev->mask & (IN_Q_OVERFLOW | IN_MOVE_SELF | IN_DELETE_SELF)) bits |= RESCAN;
-            if (ev->mask & (IN_Q_OVERFLOW | IN_ISDIR)) refresh = 1;
+            if ((ev->mask & IN_Q_OVERFLOW) || ((ev->mask & IN_ISDIR) && (ev->mask & (IN_CREATE | IN_MOVED_TO)))) refresh = 1;
             i += sizeof *ev + ev->len;
         }
         if (refresh && scan(r)) bits |= RESCAN;

@@ -89,6 +89,7 @@ enum {
     SSL_CTRL_SET_VERIFY_CERT_STORE = 106,
     SSL_CTRL_SET_MIN_PROTO_VERSION = 123,
     SSL_MODE_ENABLE_PARTIAL_WRITE = 1,
+    SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER = 0x2,
     SSL_SESS_CACHE_CLIENT = 1,
     SSL_SESS_CACHE_SERVER = 2,
     SSL_SESS_CACHE_NO_INTERNAL_STORE = 0x200,
@@ -168,6 +169,7 @@ enum {
     X(X509*, PEM_read_bio_X509_AUX, (BIO*, X509**, int (*)(char*, int, int, void*), void*)) \
     X(X509_STORE*, X509_STORE_new, (void)) \
     X(void, X509_STORE_free, (X509_STORE*)) \
+    X(int, X509_STORE_up_ref, (X509_STORE*)) \
     X(const char*, X509_get_default_cert_file, (void)) \
     X(const char*, X509_get_default_cert_file_env, (void)) \
     X(const char*, X509_get_default_cert_dir, (void)) \
@@ -249,7 +251,16 @@ static struct {
 static keel_os_mutex_t tls_cache_gate;
 static bool tls_cache_available;
 static bool tls_cache_closed;
+static struct {
+    X509_STORE* store;
+    char* default_ca_file;
+    char* default_ca_dirs;
+    bool explicit_default_trust;
+    uint64_t expires;
+} tls_trust_cache;
 static void tls_cache_clear(void);
+static bool tls_same_text(const char* left, const char* right);
+static bool tls_path_cacheable(const char* path, size_t length);
 
 #if !defined(KEEL_TLS_STATIC_OPENSSL) && !defined(KEEL_TLS_STATIC_AWS_LC)
 static tls_module_t tls_open_in(const char* directory, const char* name) {
@@ -471,7 +482,7 @@ int32_t keel_tls_backend_status(void) {
 
 #if defined(_WIN32)
 /* OpenSSL's file defaults do not consult the Windows ROOT store. */
-static bool tls_windows_roots(SSL_CTX* ctx) {
+static bool tls_windows_roots(X509_STORE* roots) {
     HMODULE crypto_api = LoadLibraryExA("crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!crypto_api) return false;
     HCERTSTORE (WINAPI *open_store)(HCRYPTPROV_LEGACY, LPCSTR);
@@ -488,7 +499,6 @@ static bool tls_windows_roots(SSL_CTX* ctx) {
         HCERTSTORE store = open_store(0, "ROOT");
         if (store) {
             PCCERT_CONTEXT cert = NULL;
-            X509_STORE* roots = TLS_CALL(SSL_CTX_get_cert_store)(ctx);
             while ((cert = next_cert(store, cert)) != NULL) {
                 if (cert->cbCertEncoded > LONG_MAX) continue;
                 const unsigned char* der = cert->pbCertEncoded;
@@ -593,35 +603,137 @@ static void tls_default_trust_paths(tls_settings_t* settings) {
     settings->default_ca_dirs = (default_dirs && default_dirs[0]) ? default_dirs : NULL;
 }
 
+static char* tls_dup_text(const char* text) {
+    if (!text) return NULL;
+    size_t size = strlen(text) + 1;
+    char* copy = malloc(size);
+    if (copy) memcpy(copy, text, size);
+    return copy;
+}
+
+static bool tls_store_load_file(X509_STORE* store, const char* path) {
+#if defined(KEEL_TLS_STATIC_AWS_LC)
+    return X509_STORE_load_locations(store, path, NULL) == 1;
+#else
+    return TLS_CALL(X509_STORE_load_file)(store, path) == 1;
+#endif
+}
+
+static bool tls_ctx_set1_verify_store(SSL_CTX* ctx, X509_STORE* store) {
+#if defined(KEEL_TLS_STATIC_AWS_LC)
+    return SSL_CTX_set1_verify_cert_store(ctx, store) == 1;
+#else
+    return TLS_CALL(SSL_CTX_ctrl)(ctx, SSL_CTRL_SET_VERIFY_CERT_STORE, 1, store) == 1;
+#endif
+}
+
+static bool tls_default_trust_cacheable(const tls_settings_t* settings) {
+    if (settings->default_ca_file &&
+        !tls_path_cacheable(settings->default_ca_file, strlen(settings->default_ca_file))) {
+        return false;
+    }
+    const char* dir = settings->default_ca_dirs;
+    while (dir && *dir) {
+        const char* end = strchr(dir, TLS_CA_DIR_SEPARATOR);
+        if (!tls_path_cacheable(dir, end ? (size_t)(end - dir) : strlen(dir))) return false;
+        dir = end ? end + 1 : NULL;
+    }
+    return true;
+}
+
+static X509_STORE* tls_trust_cache_get(const tls_settings_t* settings, X509_STORE* candidate) {
+    X509_STORE* chosen = NULL;
+    X509_STORE* evicted_store = NULL;
+    char* evicted_file = NULL;
+    char* evicted_dirs = NULL;
+    const uint64_t now = keel_monotonic_now_ns();
+    keel_os_mutex_lock(&tls_cache_gate);
+    if (!tls_cache_closed) {
+        if (tls_trust_cache.store && tls_trust_cache.expires > now &&
+            tls_trust_cache.explicit_default_trust == settings->explicit_default_trust &&
+            tls_same_text(tls_trust_cache.default_ca_file, settings->default_ca_file) &&
+            tls_same_text(tls_trust_cache.default_ca_dirs, settings->default_ca_dirs)) {
+            if (TLS_CALL(X509_STORE_up_ref)(tls_trust_cache.store) == 1) {
+                chosen = tls_trust_cache.store;
+            }
+        } else if (candidate) {
+            char* file_copy = tls_dup_text(settings->default_ca_file);
+            char* dirs_copy = tls_dup_text(settings->default_ca_dirs);
+            bool dup_ok = (!settings->default_ca_file || file_copy) &&
+                          (!settings->default_ca_dirs || dirs_copy);
+            if (dup_ok && TLS_CALL(X509_STORE_up_ref)(candidate) == 1) {
+                evicted_store = tls_trust_cache.store;
+                evicted_file = tls_trust_cache.default_ca_file;
+                evicted_dirs = tls_trust_cache.default_ca_dirs;
+                tls_trust_cache.store = candidate;
+                tls_trust_cache.default_ca_file = file_copy;
+                tls_trust_cache.default_ca_dirs = dirs_copy;
+                tls_trust_cache.explicit_default_trust = settings->explicit_default_trust;
+                tls_trust_cache.expires = now + tls_cache_ttl_ns;
+            } else {
+                free(file_copy);
+                free(dirs_copy);
+            }
+        }
+    }
+    keel_os_mutex_unlock(&tls_cache_gate);
+    if (evicted_store) TLS_CALL(X509_STORE_free)(evicted_store);
+    free(evicted_file);
+    free(evicted_dirs);
+    return chosen;
+}
+
+static X509_STORE* tls_build_default_trust_store(const tls_settings_t* settings) {
+    X509_STORE* store = TLS_CALL(X509_STORE_new)();
+    if (!store) return NULL;
+    bool loaded = false;
+    if (settings->default_ca_file && settings->default_ca_file[0]) {
+        loaded = tls_store_load_file(store, settings->default_ca_file);
+    }
+    const char* dirs = settings->default_ca_dirs;
+    if (dirs && dirs[0]) {
+        for (const char* end; *dirs; dirs = end + 1) {
+            end = strchr(dirs, TLS_CA_DIR_SEPARATOR);
+            size_t length = end ? (size_t)(end - dirs) : strlen(dirs);
+            if (length && tls_load_ca_dir(store, dirs, length)) loaded = true;
+            if (!end) break;
+        }
+    }
+    if (!settings->explicit_default_trust) {
+#if defined(__APPLE__)
+        if (tls_store_load_file(store, "/etc/ssl/cert.pem")) loaded = true;
+#elif defined(_WIN32)
+        if (tls_windows_roots(store)) loaded = true;
+#endif
+    }
+    if (!loaded) {
+        TLS_CALL(X509_STORE_free)(store);
+        return NULL;
+    }
+    return store;
+}
+
 static bool tls_trust(SSL_CTX* ctx, const tls_settings_t* settings) {
     if (settings->ca_file) {
         return settings->ca_file[0] &&
                TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->ca_file, NULL) == 1;
     }
-    bool loaded = false;
-    if (settings->default_ca_file && settings->default_ca_file[0]) {
-        loaded = TLS_CALL(SSL_CTX_load_verify_locations)(ctx, settings->default_ca_file, NULL) == 1;
-    }
-    const char* dirs = settings->default_ca_dirs;
-    if (dirs && dirs[0]) {
-        X509_STORE* store = TLS_CALL(SSL_CTX_get_cert_store)(ctx);
-        if (store) {
-            for (const char* end; *dirs; dirs = end + 1) {
-                end = strchr(dirs, TLS_CA_DIR_SEPARATOR);
-                size_t length = end ? (size_t)(end - dirs) : strlen(dirs);
-                if (length && tls_load_ca_dir(store, dirs, length)) loaded = true;
-                if (!end) break;
+    const bool cacheable = tls_cache_available && tls_default_trust_cacheable(settings);
+    X509_STORE* store = cacheable ? tls_trust_cache_get(settings, NULL) : NULL;
+    if (!store) {
+        store = tls_build_default_trust_store(settings);
+        if (!store) return false;
+        if (cacheable) {
+            X509_STORE* existing = tls_trust_cache_get(settings, store);
+            if (existing) {
+                TLS_CALL(X509_STORE_free)(store);
+                store = existing;
             }
         }
     }
-    if (!settings->explicit_default_trust) {
-#if defined(__APPLE__)
-        if (TLS_CALL(SSL_CTX_load_verify_locations)(ctx, "/etc/ssl/cert.pem", NULL) == 1) loaded = true;
-#elif defined(_WIN32)
-        if (tls_windows_roots(ctx)) loaded = true;
-#endif
-    }
-    return loaded;
+    bool ok = tls_ctx_set1_verify_store(ctx, store);
+    TLS_CALL(X509_STORE_free)(store);
+    return ok;
 }
 
 static bool tls_trust_client_certificates(SSL_CTX* ctx, const char* ca_file) {
@@ -843,10 +955,10 @@ static int64_t tls_config_create(const tls_settings_t* settings, const char* alp
     if (!ctx) goto fail;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
     if (SSL_CTX_set_min_proto_version(ctx, (uint16_t)settings->minimum_version) != 1) goto fail;
-    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 #else
     if (TLS_CALL(SSL_CTX_ctrl)(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, settings->minimum_version, NULL) != 1) goto fail;
-    TLS_CALL(SSL_CTX_ctrl)(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE, NULL);
+    TLS_CALL(SSL_CTX_ctrl)(ctx, SSL_CTRL_MODE, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER, NULL);
 #endif
     if (cert_file) {
         TLS_CALL(SSL_CTX_set_default_passwd_cb)(ctx, tls_no_password);
@@ -1014,14 +1126,26 @@ int64_t keel_tls_selected_alpn(int64_t handle, char* output, int64_t capacity) {
 
 static void tls_cache_clear(void) {
     tls_config_t* configs[TLS_CACHE_CAPACITY];
+    X509_STORE* trust_store = NULL;
+    char* trust_file = NULL;
+    char* trust_dirs = NULL;
     keel_os_mutex_lock(&tls_cache_gate);
     tls_cache_closed = true;
     for (size_t i = 0; i < TLS_CACHE_CAPACITY; ++i) {
         configs[i] = tls_cache[i].config;
         tls_cache[i].config = NULL;
     }
+    trust_store = tls_trust_cache.store;
+    trust_file = tls_trust_cache.default_ca_file;
+    trust_dirs = tls_trust_cache.default_ca_dirs;
+    tls_trust_cache.store = NULL;
+    tls_trust_cache.default_ca_file = NULL;
+    tls_trust_cache.default_ca_dirs = NULL;
     keel_os_mutex_unlock(&tls_cache_gate);
     for (size_t i = 0; i < TLS_CACHE_CAPACITY; ++i) tls_config_release(configs[i]);
+    if (trust_store) TLS_CALL(X509_STORE_free)(trust_store);
+    free(trust_file);
+    free(trust_dirs);
 }
 
 static bool tls_same_text(const char* left, const char* right) {
@@ -1184,8 +1308,7 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
     if (stream->failed) return KEEL_TLS_IO_FAILED;
     if (!length) return 0;
     tls_transfer_debug_t debug = {0};
-    const bool debug_timeout = getenv("KOVA_TLS_DEBUG_TIMEOUT") != NULL;
-    if (debug_timeout) stream->transfer_debug = &debug;
+    stream->transfer_debug = &debug;
     size_t transfer_length = (size_t)length;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
     /* AWS-LC 5.16 forwards the _ex calls to int-sized read and write. */
@@ -1201,21 +1324,21 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
         int result = input ? TLS_CALL(SSL_write_ex)(stream->ssl, input, transfer_length, &count)
                            : TLS_CALL(SSL_read_ex)(stream->ssl, output, transfer_length, &count);
         if (result == 1) {
-            if (debug_timeout) stream->transfer_debug = NULL;
+            stream->transfer_debug = NULL;
             return (int64_t)count;
         }
         int error = TLS_CALL(SSL_get_error)(stream->ssl, result);
         debug.last_ssl_error = error;
         if (!input && error == SSL_ERROR_ZERO_RETURN) {
-            if (debug_timeout) stream->transfer_debug = NULL;
+            stream->transfer_debug = NULL;
             return 0;
         }
         if (!wait && error == SSL_ERROR_WANT_READ) {
-            if (debug_timeout) stream->transfer_debug = NULL;
+            stream->transfer_debug = NULL;
             return KEEL_TLS_WANT_READ;
         }
         if (!wait && error == SSL_ERROR_WANT_WRITE) {
-            if (debug_timeout) stream->transfer_debug = NULL;
+            stream->transfer_debug = NULL;
             return KEEL_TLS_WANT_WRITE;
         }
         debug.wait_iterations++;
@@ -1223,8 +1346,8 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
         if (status != KEEL_TLS_OK) break;
     }
     stream->failed = true;
-    if (debug_timeout) stream->transfer_debug = NULL;
-    if (status == KEEL_TLS_TIMED_OUT && debug_timeout) {
+    stream->transfer_debug = NULL;
+    if (status == KEEL_TLS_TIMED_OUT && getenv("KOVA_TLS_DEBUG_TIMEOUT") != NULL) {
         fprintf(stderr,
                 "TLS timeout (input != NULL=%s length=%lld last_ssl_error=%d "
                 "wait_iterations=%zu bio_eagain_count=%zu bio_partial_count=%zu)\n",
