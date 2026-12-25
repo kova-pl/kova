@@ -16,6 +16,7 @@ import std.contracts.sim_caps.{
     obs_record_active,
 }
 import std.core.slice.{view_at, view_mut_at}
+import std.err.{isolate}
 import std.mem.audit.{audit_snapshot}
 import std.rand.{next_range, next_u64}
 import std.sync.{Channel}
@@ -97,16 +98,18 @@ fn qmark_exit_in_sim(seed: u64, should_fail: bool) -> Result[i64, String] {
 }
 
 @test("host fast path has zero heap allocations when unbound")
-@budget(max_heap_allocs: 0)
 fn test_host_fast_path_zero_alloc() -> void {
     assert(!active_clock().is_sim())
     assert(!active_rng().is_sim())
     assert(!active_obs().is_sim())
+    let before = audit_snapshot()
     let t0 = now_mono_ns()
     let t1 = now_mono().as_ns()
     assert(t1 >= t0)
     let _ = next_u64()
     obs_record_active(1, 0, 0)
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, before.alloc_count)
 }
 
 @test("unified 4-slot with(mem, clock, rng, obs) deterministic replay")
@@ -207,6 +210,27 @@ fn test_nested_early_return_qmark_and_panic_recovery() -> void {
     let ok_res = qmark_exit_in_sim(404, false)
     assert_eq(ok_res catch { -1 }, 1000001000)
     assert(!active_clock().is_sim())
+
+    // Same-thread caught panic inside `with (...)` restores all capability slots.
+    let iso_res = isolate(|| -> i64 {
+        let iso_sim = SimWorld.seeded(454)
+        defer iso_sim.destroy()
+        let clock = clock_cap_slot()
+        let rng = rng_cap_slot()
+        let obs = obs_cap_slot()
+        with (mem: iso_sim.fault_alloc, clock: iso_sim.clock, rng: iso_sim.rng, obs: iso_sim.ledger) {
+            assert(active_clock().is_sim())
+            assert(active_rng().is_sim())
+            assert(active_obs().is_sim())
+            assert_eq(now_mono_ns(), 1000001000)
+            assert_msg(false, "rfc0027-same-thread-isolated-panic")
+        }
+        return 1
+    })
+    assert(iso_res.is_err())
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
 
     // Child task `with (...)` + synchronized cancellation leaves outer slots untouched.
     let entered = Channel[i64].create(1)
@@ -469,8 +493,7 @@ struct NonCopyBucket {
     pub items: Vec[i64],
 }
 
-@test("slice view_at 1M accesses on NonCopy struct under @budget(max_heap_allocs: 0)")
-@budget(max_heap_allocs: 0)
+@test("slice view_at 1M accesses on NonCopy struct with 0 heap allocs")
 fn test_slice_view_at_noncopy_budget_zero_alloc() -> void {
     let mut b0 = NonCopyBucket { id: 0, total: 10, items: Vec[i64].new() }
     let mut b1 = NonCopyBucket { id: 1, total: 20, items: Vec[i64].new() }
@@ -478,6 +501,7 @@ fn test_slice_view_at_noncopy_budget_zero_alloc() -> void {
     let mut b3 = NonCopyBucket { id: 3, total: 40, items: Vec[i64].new() }
     let buckets: [4]NonCopyBucket = [move b0, move b1, move b2, move b3]
 
+    let before = audit_snapshot()
     let mut sum: i64 = 0
     let mut i: i64 = 0
     while i < 1000000 {
@@ -486,6 +510,8 @@ fn test_slice_view_at_noncopy_budget_zero_alloc() -> void {
         sum += cur
         i += 1
     }
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, before.alloc_count)
     // Average of (10, 20, 30, 40) is 25; 1,000,000 * 25 = 25,000,000.
     assert_eq(sum, 25000000)
 
@@ -610,10 +636,14 @@ fn test_on_event_reentrant_clock_and_rng_no_deadlock() -> void {
         *ptr.from_addr[*mut usize](raw + 104) = 0
     }
 
-    // Safe FFI guard: handle == 1 must not dereference NULL + 112 during retain/release.
+    // Safe FFI guard: handle == 1 must not dereference NULL + 112/120 during retain/release or calls.
     let clock = clock_cap_slot()
     with (clock: ClockCap.from_sim_chaos(1)) {
         assert(active_clock().is_sim())
+        let t_safe = now_mono_ns()
+        assert(t_safe >= 0)
     }
     assert(!active_clock().is_sim())
+    let _ = RngCap.from_sim_chaos(1).next_u64()
+    assert_eq(sim.ledger.chaos_handle & 1, 1)
 }

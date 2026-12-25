@@ -33,10 +33,11 @@ def resolve_kova() -> str:
     found = shutil.which("kova")
     if found:
         return found
-    fallback = ROOT / "build/kova"
+    exe_name = "kova.exe" if os.name == "nt" else "kova"
+    fallback = ROOT / "build" / exe_name
     if fallback.exists():
         return str(fallback)
-    raise AssertionError("kova compiler binary not found (set KOVA_BIN or build/kova)")
+    raise AssertionError(f"kova compiler binary not found (set KOVA_BIN or build/{exe_name})")
 
 
 NONCOPY_MOVE_NEG_SOURCE = """\
@@ -112,6 +113,161 @@ fn main() {
     items.push(1)
     v.push(Bucket { id: 1, items: move items })
     let _ = view_mut_at(v.as_mut_slice(), 0, |mut elem| { return move elem.items })
+}
+"""
+
+NONCOPY_VIEW_AT_NESTED_CLOSURE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(1)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(f) = view_at(v.as_slice(), 0, |elem| { || -> i64 { elem.items.len() } }) else { return }
+    v.clear()
+    let _ = f()
+}
+"""
+
+NONCOPY_VIEW_AT_NAMED_MOVE_FN_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn steal(move b: Bucket) -> Bucket {
+    return move b
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(1)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(stolen) = view_at(v.as_slice(), 0, steal) else { return }
+    stolen.items.drop()
+}
+"""
+
+NONCOPY_VIEW_AT_REENTRANT_MUT_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(1)
+    v.push(Bucket { id: 1, items: move items })
+    let _ = view_at(v.as_slice(), 0, |elem| { v.clear(); return elem.items.len() })
+}
+"""
+
+NONCOPY_VIEW_AT_TAIL_SLICE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(1)
+    v.push(Bucket { id: 1, items: move items })
+    let _ = view_at(v.as_slice(), 0, |elem| elem.items.as_slice())
+}
+"""
+
+NONCOPY_VIEW_AT_STRUCT_SLICE_ESCAPE_NEG_SOURCE = """\
+import std.collections.{Vec}
+import std.core.slice.{view_at}
+
+struct Bucket {
+    pub id: i64,
+    pub items: Vec[i64],
+}
+
+struct View {
+    pub s: []i64,
+}
+
+fn main() {
+    let mut v = Vec[Bucket].new()
+    defer v.drop()
+    let mut items = Vec[i64].new()
+    items.push(1)
+    v.push(Bucket { id: 1, items: move items })
+    let Some(w) = view_at(v.as_slice(), 0, |elem| View { s: elem.items.as_slice() }) else { return }
+    v.clear()
+    let _ = w.s[0]
+}
+"""
+
+POSIX_BUDGET_ZERO_ALLOC_SOURCE = """\
+import std.collections.{Vec}
+import std.contracts.sim_caps.{active_clock, active_obs, active_rng, obs_record_active}
+import std.core.slice.{view_at}
+import std.rand.{next_u64}
+import std.time.{now_mono, now_mono_ns}
+
+struct NonCopyBucket {
+    pub id: i64,
+    pub total: i64,
+    pub items: Vec[i64],
+}
+
+@test("host fast path under @budget(max_heap_allocs: 0)")
+@budget(max_heap_allocs: 0)
+fn test_host_fast_path_budget_zero_alloc() -> void {
+    assert(!active_clock().is_sim())
+    assert(!active_rng().is_sim())
+    assert(!active_obs().is_sim())
+    let t0 = now_mono_ns()
+    let t1 = now_mono().as_ns()
+    assert(t1 >= t0)
+    let _ = next_u64()
+    obs_record_active(1, 0, 0)
+}
+
+@test("slice view_at 1M accesses on NonCopy struct under @budget(max_heap_allocs: 0)")
+@budget(max_heap_allocs: 0)
+fn test_slice_view_at_noncopy_budget_zero_alloc() -> void {
+    let mut b0 = NonCopyBucket { id: 0, total: 10, items: Vec[i64].new() }
+    let mut b1 = NonCopyBucket { id: 1, total: 20, items: Vec[i64].new() }
+    let mut b2 = NonCopyBucket { id: 2, total: 30, items: Vec[i64].new() }
+    let mut b3 = NonCopyBucket { id: 3, total: 40, items: Vec[i64].new() }
+    let buckets: [4]NonCopyBucket = [move b0, move b1, move b2, move b3]
+
+    let mut sum: i64 = 0
+    let mut i: i64 = 0
+    while i < 1000000 {
+        let idx = i & 3
+        let cur = view_at(buckets[0..4], idx, |elem| { elem.total + elem.items.len() }) ?? -1
+        sum += cur
+        i += 1
+    }
+    assert_eq(sum, 25000000)
 }
 """
 
@@ -203,7 +359,6 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
             check=False,
         )
 
-    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "native allocator hooks")
     def test_rfc0027_unit_suite_passes_all_pillars(self) -> None:
         run = self.run_cli("test", str(UNIT_SUITE))
         self.assertEqual(run.returncode, 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
@@ -219,6 +374,16 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
         ]
         for name in expected_tests:
             self.assertIn(f"[PASS] {name}", run.stdout, run.stdout)
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "native allocator hooks")
+    def test_posix_budget_max_heap_allocs_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rfc0027-budget-") as tmpdir:
+            src = Path(tmpdir) / "budget_zero_alloc_test.kova"
+            src.write_text(POSIX_BUDGET_ZERO_ALLOC_SOURCE, encoding="utf-8")
+            run = self.run_cli("test", str(src), cwd=Path(tmpdir))
+            self.assertEqual(run.returncode, 0, f"stdout:\n{run.stdout}\nstderr:\n{run.stderr}")
+            self.assertIn("[PASS] test_host_fast_path_budget_zero_alloc", run.stdout)
+            self.assertIn("[PASS] test_slice_view_at_noncopy_budget_zero_alloc", run.stdout)
 
     def test_contract_shrink_emits_deterministic_replay_token(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rfc0027-shrink-") as tmpdir:
@@ -242,7 +407,7 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
             self.assertNotEqual(replay.returncode, 0)
             self.assertIn(f"[replay] {token1}", replay.stderr)
 
-    def _assert_check_rejects_with_e0713(self, filename: str, source: str) -> None:
+    def _assert_check_rejects_with_codes(self, filename: str, source: str, expected_codes: set[str]) -> None:
         with tempfile.TemporaryDirectory(prefix="rfc0027-neg-") as tmpdir:
             src = Path(tmpdir) / filename
             src.write_text(source, encoding="utf-8")
@@ -252,7 +417,10 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
             diags = report.get("diagnostics", [])
             for target in report.get("targets", []):
                 diags.extend(target.get("diagnostics", []))
-            self.assertTrue(any(d.get("code") == "E0713" for d in diags), diags)
+            self.assertTrue(any(d.get("code") in expected_codes for d in diags), diags)
+
+    def _assert_check_rejects_with_e0713(self, filename: str, source: str) -> None:
+        self._assert_check_rejects_with_codes(filename, source, {"E0713"})
 
     def test_noncopy_slice_value_move_rejected_with_e0713(self) -> None:
         self._assert_check_rejects_with_e0713("noncopy_move_neg.kova", NONCOPY_MOVE_NEG_SOURCE)
@@ -269,6 +437,38 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
         self._assert_check_rejects_with_e0713(
             "noncopy_view_mut_at_field_escape_neg.kova",
             NONCOPY_VIEW_MUT_AT_FIELD_ESCAPE_NEG_SOURCE,
+        )
+
+    def test_noncopy_view_at_nested_closure_escape_rejected(self) -> None:
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_nested_closure_escape_neg.kova",
+            NONCOPY_VIEW_AT_NESTED_CLOSURE_ESCAPE_NEG_SOURCE,
+            {"E0933", "E0713"},
+        )
+
+    def test_noncopy_view_at_named_move_fn_rejected_with_e0713(self) -> None:
+        self._assert_check_rejects_with_e0713(
+            "noncopy_view_at_named_move_fn_neg.kova",
+            NONCOPY_VIEW_AT_NAMED_MOVE_FN_NEG_SOURCE,
+        )
+
+    def test_noncopy_view_at_reentrant_container_mut_rejected_with_e0944(self) -> None:
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_reentrant_mut_neg.kova",
+            NONCOPY_VIEW_AT_REENTRANT_MUT_NEG_SOURCE,
+            {"E0944"},
+        )
+
+    def test_noncopy_view_at_subslice_and_struct_escape_rejected_with_e0712(self) -> None:
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_tail_slice_escape_neg.kova",
+            NONCOPY_VIEW_AT_TAIL_SLICE_ESCAPE_NEG_SOURCE,
+            {"E0712"},
+        )
+        self._assert_check_rejects_with_codes(
+            "noncopy_view_at_struct_slice_escape_neg.kova",
+            NONCOPY_VIEW_AT_STRUCT_SLICE_ESCAPE_NEG_SOURCE,
+            {"E0712"},
         )
 
 

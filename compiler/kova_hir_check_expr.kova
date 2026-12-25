@@ -1384,8 +1384,35 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let ps = DomainVec[u32].with_capacity(hir_i64(f.param_len))
             let mut pi: i64 = 0
+            let mut allow_concrete_move_cb = false
+            if expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) &&
+               hir.pool.is_callable(expected) {
+                let er = hir.pool.type_row(expected)
+                if (er.tag_bits & HIR_FN_KIND_SCOPED) == 0 &&
+                   hir.pool.type_row(er.first).kind != HIR_TY_PARAM {
+                    allow_concrete_move_cb = true
+                    let mut epi: i64 = 0
+                    while epi < hir_i64(er.extra_len) {
+                        let ep = hir.pool.extra_at(er.extra_start + hir_u32(epi))
+                        let epr = hir.pool.type_row(ep)
+                        if epr.kind == HIR_TY_PARAM ||
+                           (epr.kind == HIR_TY_REF && hir.pool.type_row(epr.first).kind == HIR_TY_PARAM) {
+                            allow_concrete_move_cb = false
+                            break
+                        }
+                        epi += 1
+                    }
+                }
+            }
             while pi < hir_i64(f.param_len) {
                 let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+                if !f.is_extern && pm.is_move && !allow_concrete_move_cb &&
+                   (hir.pool.is_unique(pm.type_id) || hir.pool.type_row(pm.type_id).kind == HIR_TY_PARAM) {
+                    hir.diags.error("E0713", node.span,
+                        "cannot use function `" + name + "` with `move` non-Copy parameter `" +
+                        hir.pool.sym_text(pm.name_sym) +
+                        "` as a borrowed `fn` value; call it directly or borrow the parameter instead")
+                }
                 let scoped = !f.is_extern && pm.is_mut && !pm.is_move && !pm.is_self
                 ps.push(if scoped { hir.pool.intern_ref(pm.type_id, HIR_REF_SCOPED_MUT) } else { pm.type_id })
                 pi += 1

@@ -8,6 +8,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_conc.h"
+#define KEEL_RT_WASM_INTERNAL
 #include "kova/runtime/rt_wasm.h"
 #include "task_envelope.h"
 #include <stdlib.h>
@@ -99,23 +100,23 @@ KEEL_WASM_ABI uint64_t kova_sim_chaos_cell_alloc(void) {
     uint8_t* raw = (uint8_t*)malloc(KOVA_SIM_CHAOS_CELL_BYTES);
     if (!raw) return 0;
     memset(raw, 0, KOVA_SIM_CHAOS_CELL_BYTES);
-    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
-    atomic_init(refs, UINT64_C(1));
+    KEEL_RT_ATOMIC(uint64_t)* refs = (KEEL_RT_ATOMIC(uint64_t)*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    keel_rt_atomic_init(refs, UINT64_C(1));
     return ((uint64_t)(uintptr_t)raw) | UINT64_C(1);
 }
 
 KEEL_WASM_ABI void kova_sim_chaos_cell_retain(uint64_t handle) {
     if (handle <= UINT64_C(1) || (handle & UINT64_C(1)) == 0) return;
     uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
-    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
-    atomic_fetch_add_explicit(refs, UINT64_C(1), memory_order_relaxed);
+    KEEL_RT_ATOMIC(uint64_t)* refs = (KEEL_RT_ATOMIC(uint64_t)*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    keel_rt_atomic_add(refs, UINT64_C(1), memory_order_relaxed);
 }
 
 KEEL_WASM_ABI void kova_sim_chaos_cell_release(uint64_t handle) {
     if (handle <= UINT64_C(1) || (handle & UINT64_C(1)) == 0) return;
     uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
-    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
-    if (atomic_fetch_sub_explicit(refs, UINT64_C(1), memory_order_acq_rel) == UINT64_C(1)) {
+    KEEL_RT_ATOMIC(uint64_t)* refs = (KEEL_RT_ATOMIC(uint64_t)*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    if (keel_rt_atomic_sub(refs, UINT64_C(1), memory_order_acq_rel) == UINT64_C(1)) {
         free(raw);
     }
 }

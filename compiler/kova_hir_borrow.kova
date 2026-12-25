@@ -1527,6 +1527,29 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
         }
         i += 1
     }
+    let cids = DomainVec[u32].with_capacity(2)
+    defer cids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
+    let mut ci_idx: i64 = 0
+    while ci_idx < cids.len() {
+        let cid = cids.index_get(ci_idx)
+        if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+            let ci = hir.closures.index_get(hir_i64(cid))
+            let mut k: i64 = 0
+            while k < hir_i64(ci.capture_len) && hir_i64(ci.capture_start) + k < hir.captures.len() {
+                let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
+                if !cap.by_move && hir.pool.is_unique(cap.type_id) {
+                    hir.diags.error("E0713", span,
+                        "cannot return closure that borrows non-Copy `" +
+                        hir.pool.sym_text(cap.name_sym) +
+                        "`; capture it with `move` or keep the closure within the enclosing scope")
+                    return
+                }
+                k += 1
+            }
+        }
+        ci_idx += 1
+    }
 }
 
 fn local_borrows_from(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, target_owner: LocalId) -> bool {
@@ -3384,6 +3407,10 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
     defer shared.destroy()
     let shared_args = DomainVec[i64].with_capacity(4)
     defer shared_args.destroy()
+    let shared_slices = DomainVec[LoanedPlace].with_capacity(2)
+    defer shared_slices.destroy()
+    let shared_slice_args = DomainVec[i64].with_capacity(2)
+    defer shared_slice_args.destroy()
     let steps = DomainVec[PlaceStep].with_capacity(8)
     defer steps.destroy()
 
@@ -3457,12 +3484,42 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                         }
                     }
                 }
+            } else if !consumes_arg && ae.type_id != HIR_NONE && !hir.pool.is_error_or_unknown(ae.type_id) &&
+                (hir.pool.type_row(ae.type_id).kind == HIR_TY_SLICE ||
+                 hir_type_contains_any_slice_depth(hir, ae.type_id, 0)) {
+                let step_start = steps.len()
+                let root = extract_place_path(hir, ae_id, steps)
+                if root != HIR_NONE {
+                    shared_slices.push(LoanedPlace {
+                        root_id: root,
+                        step_start: step_start,
+                        step_len: steps.len() - step_start,
+                    })
+                    shared_slice_args.push(i)
+                } else {
+                    while steps.len() > step_start {
+                        let _ = steps.pop()
+                    }
+                    let owners = DomainVec[u32].with_capacity(2)
+                    defer owners.destroy()
+                    collect_expr_borrow_owners(hir, ae_id, owners, true, true, 0)
+                    let mut oi: i64 = 0
+                    while oi < owners.len() {
+                        shared_slices.push(LoanedPlace {
+                            root_id: owners.index_get(oi),
+                            step_start: 0,
+                            step_len: 0,
+                        })
+                        shared_slice_args.push(i)
+                        oi += 1
+                    }
+                }
             }
         }
         i += 1
     }
 
-    if loaned.len() == 0 && moved.len() == 0 && shared.len() == 0 { return }
+    if loaned.len() == 0 && moved.len() == 0 && shared.len() == 0 && shared_slices.len() == 0 { return }
 
     for m in moved {
         for loan in loaned {
@@ -3533,7 +3590,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
         j += 1
     }
 
-    if loaned.len() == 0 && shared.len() == 0 { return }
+    if loaned.len() == 0 && shared.len() == 0 && shared_slices.len() == 0 { return }
 
     // 2. Check every closure argument (including wrapped block/branch/match/aggregate closures) against loaned and shared root locals.
     let cids = DomainVec[u32].with_capacity(4)
@@ -3558,6 +3615,9 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
         }
         if shared.len() > 0 {
             check_closure_against_shared_places(hir, bs, e.span, cid, shared, shared_args, -1)
+        }
+        if shared_slices.len() > 0 {
+            check_closure_against_shared_places(hir, bs, e.span, cid, shared_slices, shared_slice_args, -1)
         }
         ci_idx += 1
     }
@@ -4137,6 +4197,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             i += 1
         }
         inner = borrow_check_expr(hir, inner, e.data1, true)
+        check_return_borrow_escape(hir, inner, e.data1, e.span)
         validate_live_loans(hir, inner, e.span)
         inner.destroy()
         return bs

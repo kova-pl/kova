@@ -1,6 +1,6 @@
 package rt.debug.sim
 
-import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_store_u64}
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_spin_hint, atomic_store_u64}
 import rt.mem.allocation.{memset}
 import rt.mem.arena_layout.{at, store}
 
@@ -39,13 +39,15 @@ struct Chaos {
 }
 
 fn cell_is_managed(state: usize) -> bool {
-    return (state & 1) != 0
+    return state > 1 && (state & 1) != 0
 }
 
 fn cell_lock(raw: usize) {
     let lock_addr = raw + CHAOS_CELL_LOCK_OFFSET
     while !atomic_cmpxchg_u64_raw(lock_addr, 0, 1, 0) {
-        while atomic_load_u64(lock_addr, .Relaxed) != 0 {}
+        while atomic_load_u64(lock_addr, .Relaxed) != 0 {
+            atomic_spin_hint()
+        }
     }
 }
 
@@ -76,6 +78,7 @@ fn trace_event_unlocked(raw: usize, event: u64, subject: u64, detail: u64) {
 
 @io
 pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
+    if state <= 1 { return }
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
@@ -96,6 +99,7 @@ pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
 
 @io
 pub fn init_chaos(state: usize, seed: u64) {
+    if state <= 1 { return }
     let raw = if cell_is_managed(state) { state - 1 } else { state }
     unsafe { let _ = memset(raw, 0, builtin.size_of[Chaos]() as usize) }
     store[u64](raw, if seed == 0 { 0x517cc1b727220a95 } else { seed })
@@ -104,7 +108,7 @@ pub fn init_chaos(state: usize, seed: u64) {
 }
 
 pub fn chaos_chance(state: usize, ppm: u32) -> bool {
-    if ppm == 0 { return false }
+    if ppm == 0 || state <= 1 { return false }
     let managed = cell_is_managed(state)
     let raw = if managed { state - 1 } else { state }
     if managed { cell_lock(raw) }
@@ -119,6 +123,7 @@ pub fn chaos_chance(state: usize, ppm: u32) -> bool {
 }
 
 pub fn replay_hash(state: usize) -> u64 {
+    if state <= 1 { return 0 }
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
@@ -130,7 +135,7 @@ pub fn replay_hash(state: usize) -> u64 {
 }
 
 pub fn cancels_delivered(state: usize) -> u64 {
-    if state == 0 { return 0 }
+    if state <= 1 { return 0 }
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
@@ -154,6 +159,7 @@ fn observe_event_unlocked(raw: usize, event: u32, subject: u64, detail: u64) {
 
 @io
 pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
+    if state <= 1 { return }
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
@@ -180,7 +186,7 @@ pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
 
 @io
 pub fn sim_clock(state: u64) -> u64 {
-    if state == 0 { return unsafe { keel_monotonic_now_ns() } }
+    if state <= 1 { return unsafe { keel_monotonic_now_ns() } }
     let address = builtin.lossy_to[usize](state)
     let managed = cell_is_managed(address)
     let raw = if managed { address - 1 } else { address }
@@ -212,7 +218,7 @@ fn mix_random(input: u64) -> u64 {
 
 @io
 pub fn sim_random(state: u64) -> u64 {
-    if state == 0 {
+    if state <= 1 {
         let now = unsafe { keel_monotonic_now_ns() }
         return mix_random(now)
     }
