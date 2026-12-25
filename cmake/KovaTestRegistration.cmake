@@ -389,6 +389,8 @@ foreach(_suite IN ITEMS
     contract_ensures_and_comptime_hof
     progressive_lint_phase2_cfg
     lsp_semantic_tokens_positions
+    fmt_layout_and_imports_regressions
+    lsp_batch_multiline_and_pruning
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
     llvm_zero_ll_bootstrap)

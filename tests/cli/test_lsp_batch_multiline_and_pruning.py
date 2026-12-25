@@ -3,13 +3,15 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
-
-
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tests.migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
 COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).absolute()
 
 
@@ -67,14 +69,14 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
             ])
 
     def test_outline_inlay_and_references_exact_positions_with_line_index(self):
-        source = (
+        demo_source = (
             "package demo\n"
-            "struct Point {\n"
-            "    x: i64,\n"
-            "    y: i64,\n"
+            "pub struct Point {\n"
+            "    pub x: i64,\n"
+            "    pub y: i64,\n"
             "}\n"
             "impl Point {\n"
-            "    fn sum(self) -> i64 { return self.x + self.y }\n"
+            "    pub fn sum(self) -> i64 { return self.x + self.y }\n"
             "}\n"
             "enum Color { Red, Blue }\n"
             "fn run() -> i64 {\n"
@@ -83,23 +85,49 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
             "    return total\n"
             "}\n"
         )
+        caller_source = (
+            "package caller\n"
+            "import demo\n"
+            "fn compute_total() -> i64 {\n"
+            "    let a = Point { x: 3, y: 4 }\n"
+            "    let b = Point { x: 5, y: 6 }\n"
+            "    return a.sum() + b.sum()\n"
+            "}\n"
+        )
         with tempfile.TemporaryDirectory(prefix="kova-lsp-batch-index-") as directory:
-            path = Path(directory) / "demo.kova"
-            path.write_text(source, encoding="utf-8")
-            doc = {"uri": path.as_uri()}
+            demo_path = Path(directory) / "demo.kova"
+            caller_path = Path(directory) / "caller.kova"
+            demo_path.write_text(demo_source, encoding="utf-8")
+            caller_path.write_text(caller_source, encoding="utf-8")
+            demo_doc = {"uri": demo_path.as_uri()}
+            caller_doc = {"uri": caller_path.as_uri()}
+            point_pos = {"line": 1, "character": 11}
             session = (
                 lsp_frame("initialize", request_id=1, params={})
                 + lsp_frame("initialized", params={})
                 + lsp_frame("textDocument/didOpen", params={
-                    "textDocument": {**doc, "version": 1, "languageId": "kova", "text": source}
+                    "textDocument": {**demo_doc, "version": 1, "languageId": "kova", "text": demo_source}
                 })
-                + lsp_frame("textDocument/documentSymbol", request_id=2, params={"textDocument": doc})
+                + lsp_frame("textDocument/didOpen", params={
+                    "textDocument": {**caller_doc, "version": 1, "languageId": "kova", "text": caller_source}
+                })
+                + lsp_frame("textDocument/documentSymbol", request_id=2, params={"textDocument": demo_doc})
                 + lsp_frame("textDocument/inlayHint", request_id=3, params={
-                    "textDocument": doc,
+                    "textDocument": demo_doc,
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 14, "character": 0}},
                 })
                 + lsp_frame("workspace/symbol", request_id=4, params={"query": "Point"})
-                + lsp_frame("shutdown", request_id=5)
+                + lsp_frame("textDocument/references", request_id=5, params={
+                    "textDocument": demo_doc,
+                    "position": point_pos,
+                    "context": {"includeDeclaration": True},
+                })
+                + lsp_frame("textDocument/rename", request_id=6, params={
+                    "textDocument": demo_doc,
+                    "position": point_pos,
+                    "newName": "Vec2",
+                })
+                + lsp_frame("shutdown", request_id=7)
                 + lsp_frame("exit")
             )
             result = subprocess.run([COMPILER, "lsp"], input=session, cwd=directory,
@@ -131,9 +159,51 @@ class LspBatchMultilineAndPruningTests(unittest.TestCase):
             ws_syms = msgs[4]["result"]
             self.assertEqual([s["name"] for s in ws_syms], ["Point"])
             self.assertEqual(ws_syms[0]["location"]["range"], {
-                "start": {"line": 1, "character": 7},
-                "end": {"line": 1, "character": 12},
+                "start": {"line": 1, "character": 11},
+                "end": {"line": 1, "character": 16},
             })
+
+            def _rng(line, start_col, end_col):
+                return {
+                    "start": {"line": line, "character": start_col},
+                    "end": {"line": line, "character": end_col},
+                }
+
+            expected_demo_ranges = [
+                _rng(1, 11, 16),
+                _rng(5, 5, 10),
+                _rng(10, 12, 17),
+            ]
+            expected_caller_ranges = [
+                _rng(3, 12, 17),
+                _rng(4, 12, 17),
+            ]
+            def _loc_key(loc):
+                s = loc["range"]["start"]
+                return (loc["uri"], s["line"], s["character"])
+
+            def _edit_key(edit):
+                s = edit["range"]["start"]
+                return (s["line"], s["character"])
+
+            expected_refs = sorted(
+                [{"uri": demo_doc["uri"], "range": r} for r in expected_demo_ranges]
+                + [{"uri": caller_doc["uri"], "range": r} for r in expected_caller_ranges],
+                key=_loc_key,
+            )
+            self.assertEqual(sorted(msgs[5]["result"], key=_loc_key), expected_refs)
+
+            actual_rename = msgs[6]["result"]
+            self.assertEqual(sorted(actual_rename.keys()), ["changes"])
+            actual_changes = {
+                uri: sorted(edits, key=_edit_key)
+                for uri, edits in actual_rename["changes"].items()
+            }
+            expected_changes = {
+                demo_doc["uri"]: [{"range": r, "newText": "Vec2"} for r in expected_demo_ranges],
+                caller_doc["uri"]: [{"range": r, "newText": "Vec2"} for r in expected_caller_ranges],
+            }
+            self.assertEqual(actual_changes, expected_changes)
 
     def test_diagnostics_pruning_skips_unrelated_packages_but_preserves_importers_and_close_e0151(self):
         with tempfile.TemporaryDirectory(prefix="kova-lsp-prune-") as directory:
