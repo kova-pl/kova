@@ -508,7 +508,7 @@ class KovaQueryTests(unittest.TestCase):
             paths = recipe_sources(ROOT)
             self.assertEqual({p.relative_to(ROOT).as_posix() for p in paths if ROOT / "x" in p.parents},
                              {"x/config/recipes/x_config_toml.kova", "x/resilience/recipes/x_resilience.kova"})
-            self.assertEqual(len(paths), 20)
+            self.assertEqual(len(paths), 21)
 
             def run_recipe(path):
                 header, body = path.read_text().split("package main", 1)
