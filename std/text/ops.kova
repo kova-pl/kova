@@ -109,53 +109,124 @@ pub fn trim_end(s: String) -> String {
     return byte_slice(s, 0, end)
 }
 
-fn ascii_lower_byte(ch: i64) -> i64 {
-    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
-}
-
-fn ascii_upper_byte(ch: i64) -> i64 {
-    return if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+@no_suspend
+fn buf_push_bytes(buf: i64, bytes: []u8, start: i64, end: i64) -> void {
+    let count = end - start
+    if count <= 0 {
+        return
+    }
+    let addr = slice_address(bytes) + start
+    unsafe { keel_buf_push_span(buf, addr, builtin.lossy_to[usize](count)) }
 }
 
 pub fn to_lower(s: String) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut pos = 0
-    while pos < bytes.size {
-        unsafe { keel_buf_push_byte(buffer, ascii_lower_byte(bytes.byte(pos))) }
+    let bytes = s.as_bytes()
+    let size = bytes.len()
+    let mut first: i64 = 0
+    while first < size {
+        let ch = bytes[first]
+        if ch >= 65 && ch <= 90 {
+            break
+        }
+        first += 1
+    }
+    if first == size {
+        return s
+    }
+    let buf = unsafe { keel_buf_text_reserve(0, size) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    buf_push_bytes(buf, bytes, 0, size)
+    let dst = unsafe { keel_buf_data_address(buf) }
+    let mut pos = first
+    while pos < size {
+        let ch = unsafe { ptr_load[u8](dst, pos) }
+        if ch >= 65 && ch <= 90 {
+            unsafe { ptr_store[u8](dst, pos, ch + 32) }
+        }
         pos += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
 }
 
 pub fn to_upper(s: String) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut pos = 0
-    while pos < bytes.size {
-        unsafe { keel_buf_push_byte(buffer, ascii_upper_byte(bytes.byte(pos))) }
+    let bytes = s.as_bytes()
+    let size = bytes.len()
+    let mut first: i64 = 0
+    while first < size {
+        let ch = bytes[first]
+        if ch >= 97 && ch <= 122 {
+            break
+        }
+        first += 1
+    }
+    if first == size {
+        return s
+    }
+    let buf = unsafe { keel_buf_text_reserve(0, size) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    buf_push_bytes(buf, bytes, 0, size)
+    let dst = unsafe { keel_buf_data_address(buf) }
+    let mut pos = first
+    while pos < size {
+        let ch = unsafe { ptr_load[u8](dst, pos) }
+        if ch >= 97 && ch <= 122 {
+            unsafe { ptr_store[u8](dst, pos, ch - 32) }
+        }
         pos += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
 }
 
 pub fn join(items: Vec[String], sep: String) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index = 0
-    while index < items.len() {
-        if index > 0 {
-            unsafe { keel_buf_push_str(buffer, sep) }
+    let count = items.len()
+    if count == 0 {
+        return ""
+    }
+    if count == 1 {
+        return items[0]
+    }
+    let sep_bytes = sep.as_bytes()
+    let sep_len = sep_bytes.len()
+    let mut total: i64 = 0
+    let mut index: i64 = 0
+    while index < count {
+        let item_len = items[index].as_bytes().len()
+        let Some(next_total) = total.checked_add(item_len) else {
+            assert_msg(false, "text buffer size overflow")
+            return ""
         }
-        let item = items[index]
-        unsafe { keel_buf_push_str(buffer, item) }
+        total = next_total
         index += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    if sep_len > 0 {
+        let Some(sep_total) = sep_len.checked_mul(count - 1) else {
+            assert_msg(false, "text buffer size overflow")
+            return ""
+        }
+        let Some(next_total) = total.checked_add(sep_total) else {
+            assert_msg(false, "text buffer size overflow")
+            return ""
+        }
+        total = next_total
+    }
+    if total == 0 {
+        return ""
+    }
+    let buf = unsafe { keel_buf_text_reserve(0, total) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    index = 0
+    while index < count {
+        if index > 0 {
+            buf_push_bytes(buf, sep_bytes, 0, sep_len)
+        }
+        let item_bytes = items[index].as_bytes()
+        buf_push_bytes(buf, item_bytes, 0, item_bytes.len())
+        index += 1
+    }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
 }
 
 pub fn strip_prefix(s: String, prefix: String) -> Option[String] {
@@ -179,17 +250,27 @@ pub fn split_once(s: String, sep: String) -> Option[(String, String)] {
 }
 
 pub fn repeat(s: String, count: i64) -> String {
-    if count <= 0 || s == "" {
+    let bytes = s.as_bytes()
+    let s_len = bytes.len()
+    if count <= 0 || s_len == 0 {
         return ""
     }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut index = 0
+    if count == 1 {
+        return s
+    }
+    let Some(total) = s_len.checked_mul(count) else {
+        assert_msg(false, "text buffer size overflow")
+        return ""
+    }
+    let buf = unsafe { keel_buf_text_reserve(0, total) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut index: i64 = 0
     while index < count {
-        unsafe { keel_buf_push_str(buffer, s) }
+        buf_push_bytes(buf, bytes, 0, s_len)
         index += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
 }
 
 pub fn parse_i64(s: String) -> Option[i64] {
@@ -234,6 +315,7 @@ pub struct Split {
     input: String,
     address: i64,
     delimiter: String,
+    delimiter_address: i64,
     size: i64,
     delimiter_size: i64,
     pos: i64,
@@ -246,9 +328,15 @@ pub struct SplitPart {
 
 pub fn split(s: String, delimiter: String) -> Split {
     let size = byte_len(s)
+    let delimiter_size = byte_len(delimiter)
     return Split {
-        input: s, address: string_base(s), delimiter: delimiter,
-        size: size, delimiter_size: byte_len(delimiter), pos: 0,
+        input: s,
+        address: if size > 0 { string_base(s) } else { 0 },
+        delimiter: delimiter,
+        delimiter_address: if delimiter_size > 0 { string_base(delimiter) } else { 0 },
+        size: size,
+        delimiter_size: delimiter_size,
+        pos: 0,
     }
 }
 
@@ -266,12 +354,16 @@ impl Split {
                 return None
             }
             let bytes = TextBytes { address: self.address, size: self.size }
-            defer bytes.close()
             end = start + decode_scalar(bytes, start).width
             self.pos = end
         } else {
-            let bytes = TextBytes { address: self.address, size: self.size }
-            match find_bytes(bytes, TextBytes.open(self.delimiter), start) {
+            match find_bytes_from(
+                self.address,
+                self.size,
+                self.delimiter_address,
+                self.delimiter_size,
+                start,
+            ) {
                 Some(found) => {
                     end = found
                     self.pos = end + self.delimiter_size
@@ -327,38 +419,49 @@ pub fn lines(s: String) -> Vec[String] {
 }
 
 pub fn replace_all(s: String, old: String, replacement: String) -> String {
-    let bytes = TextBytes.open(s)
-    defer bytes.close()
-    let size = bytes.size
-    let old_size = byte_len(old)
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let mut pos = 0
+    let src = s.as_bytes()
+    let size = src.len()
+    let needle = old.as_bytes()
+    let old_size = needle.len()
+    let rep = replacement.as_bytes()
+    let rep_size = rep.len()
     if old_size == 0 {
-        unsafe { keel_buf_push_str(buffer, replacement) }
-        while pos < size {
-            let limit = pos + decode_scalar(bytes, pos).width
-            while pos < limit {
-                unsafe { keel_buf_push_byte(buffer, bytes.byte(pos)) }
-                pos += 1
-            }
-            unsafe { keel_buf_push_str(buffer, replacement) }
+        if rep_size == 0 {
+            return s
         }
-    } else {
-        let needle = TextBytes.open(old)
+        let buf = unsafe { keel_buf_text_reserve(0, size) }
+        assert_msg(buf != 0, "text buffer allocation failed")
+        defer { unsafe { keel_buf_free(buf) } }
+        let raw = TextBytes { address: slice_address(src), size: size }
+        buf_push_bytes(buf, rep, 0, rep_size)
+        let mut pos: i64 = 0
         while pos < size {
-            let end = find_bytes(bytes, needle, pos) ?? size
-            while pos < end {
-                unsafe { keel_buf_push_byte(buffer, bytes.byte(pos)) }
-                pos += 1
-            }
-            if end < size {
-                unsafe { keel_buf_push_str(buffer, replacement) }
-                pos += old_size
-            }
+            let limit = pos + decode_scalar(raw, pos).width
+            buf_push_bytes(buf, src, pos, limit)
+            pos = limit
+            buf_push_bytes(buf, rep, 0, rep_size)
+        }
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
+    }
+    let Some(first_hit) = find_slice_from(src, needle, 0) else {
+        return s
+    }
+    let buf = unsafe { keel_buf_text_reserve(0, size) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos: i64 = 0
+    let mut hit: i64 = first_hit
+    while true {
+        buf_push_bytes(buf, src, pos, hit)
+        buf_push_bytes(buf, rep, 0, rep_size)
+        pos = hit + old_size
+        match find_slice_from(src, needle, pos) {
+            Some(next_hit) => { hit = next_hit },
+            None => { break },
         }
     }
-    return unsafe { keel_buf_as_str(buffer) } + ""
+    buf_push_bytes(buf, src, pos, size)
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
 }
 
 pub fn parse_bool(text: String) -> Option[bool] {
@@ -411,7 +514,7 @@ struct DecimalParts {
 }
 
 const F32_INFINITY_BITS: u32 = 0x7f800000
-const DECIMAL_EXPONENT_TRACKING_LIMIT: i64 = 1000000
+const F32_MAX_SIGNIFICANT_DIGITS: i64 = 128
 
 fn valid_decimal(text: String) -> bool {
     let bytes = text.as_bytes()
@@ -458,14 +561,18 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
 
     let mut digit_count: i64 = 0
     let mut significant_ordinal: i64 = 0
+    let mut last_nonzero_ordinal: i64 = 0
     let mut fraction_digits: i64 = 0
     let mut first_nonzero: i64 = -1
+    let mut last_nonzero: i64 = -1
     while pos < size && bytes[pos] >= 48 && bytes[pos] <= 57 {
         if bytes[pos] != 48 {
             if first_nonzero < 0 {
                 first_nonzero = pos
                 significant_ordinal = digit_count
             }
+            last_nonzero = pos
+            last_nonzero_ordinal = digit_count
         }
         digit_count += 1
         pos += 1
@@ -478,6 +585,8 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
                     first_nonzero = pos
                     significant_ordinal = digit_count
                 }
+                last_nonzero = pos
+                last_nonzero_ordinal = digit_count
             }
             digit_count += 1
             fraction_digits += 1
@@ -486,7 +595,6 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
     }
     if digit_count == 0 { return Err(ParseNumberError.Invalid) }
 
-    let digits_end = pos
     let exponent_bound: i64 = 9223372036854775807
     let mut explicit_exponent: i64 = 0
     if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
@@ -518,12 +626,13 @@ fn decimal_parts(bytes: []u8) -> Result[DecimalParts, ParseNumberError] {
         })
     }
 
-    let exponent = explicit_exponent.checked_sub(fraction_digits) ??
+    let trailing_zeros = digit_count - 1 - last_nonzero_ordinal
+    let exponent = explicit_exponent.checked_add(trailing_zeros - fraction_digits) ??
         if explicit_exponent < 0 { -9223372036854775807 } else { 9223372036854775807 }
 
     return Ok(DecimalParts {
-        negative: negative, digits_start: first_nonzero, digits_end: digits_end,
-        significant_digits: digit_count - significant_ordinal, exponent: exponent,
+        negative: negative, digits_start: first_nonzero, digits_end: last_nonzero + 1,
+        significant_digits: last_nonzero_ordinal - significant_ordinal + 1, exponent: exponent,
     })
 }
 
@@ -618,14 +727,31 @@ impl DecimalBigUint {
     }
 }
 
-fn decimal_big_uint(bytes: []u8, start: i64, end: i64) -> DecimalBigUint {
+fn decimal_big_uint(bytes: []u8, start: i64, end: i64, max_digits: i64) -> (DecimalBigUint, i64) {
     let mut value = DecimalBigUint.zero()
+    let mut kept: i64 = 0
+    let mut dropped: i64 = 0
+    let mut has_nonzero_tail = false
     for i in start..end {
-        if bytes[i] == 46 { continue }
-        value.mul(10)
-        value.add(builtin.to[u32](bytes[i] - 48))
+        let ch = bytes[i]
+        if ch == 46 { continue }
+        if kept < max_digits {
+            value.mul(10)
+            value.add(builtin.to[u32](ch - 48))
+            kept += 1
+        } else {
+            dropped += 1
+            if ch != 48 {
+                has_nonzero_tail = true
+            }
+        }
     }
-    return value
+    if has_nonzero_tail {
+        value.mul(10)
+        value.add(1)
+        dropped -= 1
+    }
+    return (value, dropped)
 }
 
 fn ratio_ge_power_of_two(numerator: DecimalBigUint, denominator: DecimalBigUint, exponent: i64) -> bool {
@@ -699,12 +825,19 @@ fn exact_f32_parse(text: String) -> Result[f32, ParseNumberError] {
         return Ok(builtin.bitcast[f32](zero_bits))
     }
 
-    let mut coefficient = decimal_big_uint(bytes, parts.digits_start, parts.digits_end)
+    let (mut coefficient, dropped) = decimal_big_uint(
+        bytes,
+        parts.digits_start,
+        parts.digits_end,
+        F32_MAX_SIGNIFICANT_DIGITS,
+    )
+    let effective_exponent = parts.exponent.checked_add(dropped) ??
+        if parts.exponent < 0 { -9223372036854775807 } else { 9223372036854775807 }
     let mut denominator = DecimalBigUint.one()
-    if parts.exponent >= 0 {
-        for _ in 0..parts.exponent { coefficient.mul(10) }
+    if effective_exponent >= 0 {
+        for _ in 0..effective_exponent { coefficient.mul(10) }
     } else {
-        for _ in 0..(-parts.exponent) { denominator.mul(10) }
+        for _ in 0..(-effective_exponent) { denominator.mul(10) }
     }
     return round_exact_ratio(coefficient, denominator, parts.negative)
 }

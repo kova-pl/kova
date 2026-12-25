@@ -549,38 +549,57 @@ impl AhoCorasick {
     pub fn replace_all(self, text: String, replacements: []String) -> String {
         let bytes = text.as_bytes()
         let size = bytes.len()
-        let buffer = unsafe { keel_buf_new() }
-        if buffer == 0 {
-            return ""
-        }
-        defer { unsafe { keel_buf_free(buffer) } }
         let matches = self.collect_non_overlapping(bytes)
         defer matches.drop()
+        if matches.len() == 0 {
+            return text
+        }
+        let buffer = unsafe { keel_buf_text_reserve(0, size) }
+        assert_msg(buffer != 0, "text buffer allocation failed")
+        defer { unsafe { keel_buf_free(buffer) } }
+        let base = builtin.lossy_to[i64](builtin.addr(bytes.as_ptr()))
         let mut pos: i64 = 0
         let mut idx: i64 = 0
         while idx < matches.len() {
             let matched = matches[idx]
-            let mut copy = pos
-            while copy < matched.start {
-                unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[copy])) }
-                copy += 1
+            if matched.start > pos {
+                unsafe {
+                    keel_buf_push_span(
+                        buffer,
+                        base + pos,
+                        builtin.lossy_to[usize](matched.start - pos),
+                    )
+                }
             }
             if matched.pattern_id >= 0 && matched.pattern_id < replacements.len() {
-                unsafe { keel_buf_push_str(buffer, replacements[matched.pattern_id]) }
-            } else {
-                let mut orig = matched.start
-                while orig < matched.end {
-                    unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[orig])) }
-                    orig += 1
+                let rep = replacements[matched.pattern_id].as_bytes()
+                let rep_len = rep.len()
+                if rep_len > 0 {
+                    unsafe {
+                        keel_buf_push_span(
+                            buffer,
+                            builtin.lossy_to[i64](builtin.addr(rep.as_ptr())),
+                            builtin.lossy_to[usize](rep_len),
+                        )
+                    }
+                }
+            } else if matched.end > matched.start {
+                unsafe {
+                    keel_buf_push_span(
+                        buffer,
+                        base + matched.start,
+                        builtin.lossy_to[usize](matched.end - matched.start),
+                    )
                 }
             }
             pos = matched.end
             idx += 1
         }
-        while pos < size {
-            unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[pos])) }
-            pos += 1
+        if pos < size {
+            unsafe {
+                keel_buf_push_span(buffer, base + pos, builtin.lossy_to[usize](size - pos))
+            }
         }
-        return unsafe { keel_buf_as_str(buffer) } + ""
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
     }
 }

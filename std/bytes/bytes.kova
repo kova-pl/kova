@@ -9,6 +9,10 @@ import std.mem.buffer
 extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
 @no_suspend
 extern "C" fn memmove(dst: i64, src: i64, bytes: i64) -> i64
+@pure
+@no_alloc
+@no_suspend
+extern "C" fn memcmp(a: i64, b: i64, n: usize) -> i32
 extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
 
 @repr(.c)
@@ -332,7 +336,17 @@ impl Bytes {
     }
 
     pub fn push_byte(mut self, byte: u8) -> Result[void, BytesErr] {
-        self.try_reserve(1) catch kind { return Err(kind) }
+        if self.capacity() == 0 && !self.is_arena_backed() {
+            match self.try_reserve(16) {
+                Ok(_) => {},
+                Err(BytesErr.OutOfMemory) => {
+                    self.try_reserve(1) catch kind { return Err(kind) }
+                },
+                Err(kind) => { return Err(kind) },
+            }
+        } else {
+            self.try_reserve(1) catch kind { return Err(kind) }
+        }
         unsafe { ptr_store[u8](self.data, self.count, byte) }
         self.publish_len(self.count + 1)
         return Ok(void)
@@ -408,22 +422,20 @@ impl Bytes {
     }
 
     pub fn starts_with(self, prefix: []u8) -> bool {
-        if prefix.len() > self.count { return false }
-        let data = self.as_slice()
-        for i in 0..prefix.len() {
-            if data[i] != prefix[i] { return false }
-        }
-        return true
+        let n = prefix.len()
+        if n > self.count { return false }
+        if n == 0 { return true }
+        let b = unsafe { builtin.lossy_to[i64](builtin.addr(prefix.as_ptr())) }
+        return unsafe { memcmp(self.data, b, builtin.lossy_to[usize](n)) } == 0
     }
 
     pub fn ends_with(self, suffix: []u8) -> bool {
-        let offset = self.count - suffix.len()
+        let n = suffix.len()
+        let offset = self.count - n
         if offset < 0 { return false }
-        let data = self.as_slice()
-        for i in 0..suffix.len() {
-            if data[offset + i] != suffix[i] { return false }
-        }
-        return true
+        if n == 0 { return true }
+        let b = unsafe { builtin.lossy_to[i64](builtin.addr(suffix.as_ptr())) }
+        return unsafe { memcmp(self.data + offset, b, builtin.lossy_to[usize](n)) } == 0
     }
 
     pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
