@@ -1205,6 +1205,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_llvm_bridge_worker_cache
         kova_stage2_no_stage0
         kova_diagnostic_registry
+        kova_effect_report_cli
+        kova_effect_diff_escape_hatches
+        kova_public_effect_compat
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_rt_atomic_nosuspend

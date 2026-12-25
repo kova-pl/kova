@@ -244,6 +244,19 @@ fn eff_is_known_io_extern(name: String) -> bool {
     return false
 }
 
+fn eff_is_trusted_pure_ffi(hir: TypedHir, name: String) -> bool {
+    if str_eq(name, "") || eff_str_contains(name, "|") { return false }
+    if eff_is_known_io_extern(name) || eff_is_known_impure_extern(name) ||
+       eff_is_known_alloc_extern(name) || eff_is_known_panic_extern(name) ||
+       eff_is_suspend_extern(name) {
+        return false
+    }
+    if let Some(csv) = hir.attributes.get("$trusted_pure_ffi_csv$") {
+        return eff_str_contains(csv, "|" + name + "|")
+    }
+    return false
+}
+
 fn eff_is_known_impure_extern(name: String) -> bool {
     if eff_is_known_io_extern(name) { return true }
     if eff_str_contains(name, "_task_local_") {
@@ -1555,6 +1568,9 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                             if (tm_eff & HIR_EFF_IO) != 0 {
                                 eff_mark_io(st, owner_idx, "trait call `" + tm_name + "`")
                             }
+                            if (tm_eff & HIR_EFF_MUT_GLOBAL) != 0 {
+                                eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`")
+                            }
                             let mut ai: i64 = 0
                             while ai < alen && (astart + ai) < hir.extra_u32.len() {
                                 let ae_id = hir.extra_u32.index_get(astart + ai)
@@ -2380,6 +2396,8 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         let f = hir.funcs.index_get(i)
         let fname = hir.pool.sym_text(f.name_sym)
         if f.is_extern {
+            let trusted_pure = (f.effect_flags & (HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) == 0 &&
+                eff_is_trusted_pure_ffi(hir, fname)
             if eff_is_known_alloc_extern(fname) {
                 eff_mark_alloc(st, i, fname)
             } else if (f.effect_flags & HIR_EFF_NO_ALLOC) == 0 && !eff_is_known_non_alloc_intrinsic(fname) {
@@ -2389,14 +2407,16 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 eff_mark_io(st, i, fname)
             } else if (f.effect_flags & HIR_EFF_IO) != 0 {
                 eff_mark_io(st, i, "@io extern \"" + fname + "\"")
-            } else if (f.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 &&
+            } else if (f.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 && !trusted_pure &&
                       !eff_is_known_pure_math_extern(fname) && !eff_is_known_non_alloc_intrinsic(fname) &&
                       !eff_is_known_alloc_extern(fname) {
                 eff_mark_io(st, i, "extern \"" + fname + "\"")
             }
             if eff_is_known_impure_extern(fname) {
                 eff_mark_impure(st, i, fname)
-            } else if (f.effect_flags & HIR_EFF_PURE) == 0 && !eff_is_known_pure_math_extern(fname) {
+            } else if (f.effect_flags & HIR_EFF_MUT_GLOBAL) != 0 {
+                eff_mark_impure(st, i, "@mut_global extern \"" + fname + "\"")
+            } else if (f.effect_flags & HIR_EFF_PURE) == 0 && !trusted_pure && !eff_is_known_pure_math_extern(fname) {
                 eff_mark_impure(st, i, "extern \"" + fname + "\"")
             }
             if eff_is_suspend_extern(fname) {
@@ -2417,7 +2437,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             if (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 {
                 eff_mark_io(st, i, dname)
             }
-            if (f.effect_flags & (HIR_EFF_IMPURE | HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 {
+            if (f.effect_flags & (HIR_EFF_IMPURE | HIR_EFF_MAY_IO | HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) != 0 {
                 eff_mark_impure(st, i, dname)
             }
             if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
@@ -2432,6 +2452,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             }
             if (f.effect_flags & HIR_EFF_IO) != 0 {
                 eff_mark_io(st, i, "@io function `" + fname + "`")
+            }
+            if (f.effect_flags & HIR_EFF_MUT_GLOBAL) != 0 {
+                eff_mark_impure(st, i, "@mut_global function `" + fname + "`")
             }
             if eff_is_closure_fn(hir, i) {
                 if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
@@ -2731,7 +2754,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not perform I/O beyond its callback (call chain: " + chain + ")")
                         violated = true
-                    } else if impure.index_get(i) && (tm_eff & HIR_EFF_IO) == 0 {
+                    } else if impure.index_get(i) && (tm_eff & (HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) == 0 {
                         let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
                         hir.diags.error("E0724", f.span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not mutate external state beyond its callback (call chain: " + chain + ")")

@@ -1,0 +1,683 @@
+//! CLI driver for `kova explain <symbol> <metadata.json>` and
+//! `kova diff effects <before.json> <after.json> [<before-src> <after-src>]`.
+//! Separates public effect guarantees from inferred effect facts (RFC 0035 / RFC-0026)
+//! and reports explainable diffs, counterexamples, escape-hatch deltas, and `--top-unknowns`.
+package kova_stage1
+
+import diagnostics.registry.{diagnostic_registry_lookup}
+import stage1.diagnostics.effect_diff_cli.{
+    TOP_UNKNOWNS_DEFAULT_LIMIT,
+    EFF_MASK_NO_SUSPEND, EFF_MASK_NO_ALLOC, EFF_MASK_PURE, EFF_MASK_NO_IO, EFF_MASK_NO_PANIC,
+    EFF_POS_IO, EFF_POS_MUT_GLOBAL,
+    EFF_INF_MAY_SUSPEND, EFF_INF_MAY_ALLOC, EFF_INF_IMPURE, EFF_INF_MAY_IO, EFF_INF_MAY_PANIC, EFF_INF_UNKNOWN_FFI,
+    FnRichEffectSnapshot, EscapeHatchCounts, UnknownCallEdge, EffectDiffChange, PublicEffectCompatReport,
+    count_escape_hatches_in_source, compute_public_effect_compat, rank_top_unknown_blockers,
+}
+import stage1.cli.explain.{
+    CrossSuspendVarFact, SuspendPointSiteFact, MvsCopyFact, FnL2BmetaExplainRecord,
+    build_explain_report_from_l2_bmeta, format_explain_report_json,
+}
+import driver_cli.{DriverCommandPlan, DRIVER_USAGE}
+import host_frontend_cache.{hfc_read_text}
+import host_platform.{hps_json_string, hps_json_items, lsp_raw, lsp_integer, hps_unsigned, host_path_dirname, host_path_join}
+import kova_query_scan.{scan_parse_mod_kova, scan_file_exists}
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder}
+import std.text.{starts_with, contains, trim}
+
+fn der_err(message: String) -> i64 {
+    let _w = stage1_stderr("kova: error: " + message + "\n")
+    return 1
+}
+
+fn der_usage(message: String) -> i64 {
+    let _w = stage1_stderr("kova: error: " + message + "\n")
+    return DRIVER_USAGE
+}
+
+fn der_json_str(raw: String, key: String) -> String {
+    return hps_json_string(lsp_raw(raw, key)) ?? { "" }
+}
+
+fn der_json_bool(raw: String, key: String) -> bool {
+    return lsp_raw(raw, key) == "true"
+}
+
+fn der_json_i64(raw: String, key: String) -> i64 {
+    return lsp_integer(raw, key) ?? { 0 }
+}
+
+fn der_json_items(raw: String, key: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    let field = lsp_raw(raw, key)
+    if field != "" { hps_json_items(field, out) catch { out.clear() } }
+    return out
+}
+
+fn der_has_str(items: DomainVec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items.index_get(i) == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+// ── `kova explain` (L2 bmeta symbol cost bill + diagnostic registry card) ────
+
+fn der_explain_bmeta_symbol(symbol: String, metadata_path: String) -> i64 {
+    let raw = hfc_read_text(metadata_path, 67108864) catch error {
+        return der_err("cannot read metadata " + metadata_path + ": " + error)
+    }
+    let summary = lsp_raw(raw, "summary")
+    let explain_root = if summary != "" { summary } else { raw }
+    let entries = der_json_items(explain_root, "explain")
+    defer entries.drop()
+    let mut matched = ""
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let item = entries.index_get(i)
+        if der_json_str(item, "symbol") == symbol {
+            matched = item
+            break
+        }
+        i += 1
+    }
+    if matched == "" {
+        return der_err("symbol `" + symbol + "` not found in " + metadata_path)
+    }
+    let vars_raw = der_json_items(matched, "cross_suspend_vars")
+    defer vars_raw.drop()
+    let vars = DomainVec[CrossSuspendVarFact].new()
+    defer vars.drop()
+    i = 0
+    while i < vars_raw.len() {
+        let v = vars_raw.index_get(i)
+        vars.push(CrossSuspendVarFact {
+            var_name: der_json_str(v, "var_name"),
+            type_name: der_json_str(v, "type_name"),
+            size_bytes: der_json_i64(v, "size_bytes"),
+            crossed_suspend_count: der_json_i64(v, "crossed_suspend_count"),
+        })
+        i += 1
+    }
+    let sites_raw = der_json_items(matched, "suspend_sites")
+    defer sites_raw.drop()
+    let sites = DomainVec[SuspendPointSiteFact].new()
+    defer sites.drop()
+    i = 0
+    while i < sites_raw.len() {
+        let s = sites_raw.index_get(i)
+        let sid = der_json_i64(s, "site_id")
+        sites.push(SuspendPointSiteFact {
+            site_id: builtin.truncate[u32](sid),
+            callee_symbol: der_json_str(s, "callee_symbol"),
+            source_line: der_json_i64(s, "source_line"),
+        })
+        i += 1
+    }
+    let copies_raw = der_json_items(matched, "mvs_copies")
+    defer copies_raw.drop()
+    let copies = DomainVec[MvsCopyFact].new()
+    defer copies.drop()
+    i = 0
+    while i < copies_raw.len() {
+        let c = copies_raw.index_get(i)
+        copies.push(MvsCopyFact {
+            site_id: builtin.truncate[u32](der_json_i64(c, "site_id")),
+            value_expr: der_json_str(c, "value_expr"),
+            type_name: der_json_str(c, "type_name"),
+            size_bytes: der_json_i64(c, "size_bytes"),
+            lowering_tier: der_json_str(c, "lowering_tier"),
+            blocking_alias_edge: der_json_str(c, "blocking_alias_edge"),
+        })
+        i += 1
+    }
+    let rec = FnL2BmetaExplainRecord {
+        symbol: symbol,
+        l2_digest: der_json_str(matched, "l2_digest"),
+        is_stackless: der_json_bool(matched, "is_stackless"),
+        stackful_fallback_reason: der_json_str(matched, "stackful_fallback_reason"),
+        stackless_frame_bytes: der_json_i64(matched, "stackless_frame_bytes"),
+        cross_suspend_vars: vars,
+        suspend_sites: sites,
+        mvs_copies: copies,
+    }
+    let report = build_explain_report_from_l2_bmeta(rec)
+    println(format_explain_report_json(move report))
+    return 0
+}
+
+pub fn driver_explain_cli(plan: DriverCommandPlan) -> i64 {
+    let mut force_diag = false
+    let pos = DomainVec[String].new()
+    defer pos.drop()
+    let mut ai: i64 = 0
+    while ai < plan.program_args.len() {
+        let arg = plan.program_args.index_get(ai)
+        ai += 1
+        if arg == "--help" || arg == "-h" {
+            println("usage: kova explain [--diagnostic] <CODE>")
+            println("       kova explain <symbol> <metadata.json>")
+            return 0
+        }
+        if arg == "--diagnostic" {
+            force_diag = true
+        } else {
+            pos.push(arg)
+        }
+    }
+    if pos.is_empty() && !plan.inputs.is_empty() {
+        pos.push(plan.inputs.index_get(0))
+    }
+    if pos.is_empty() {
+        return der_usage("explain requires a diagnostic code or <symbol> <metadata.json>")
+    }
+    if !force_diag && pos.len() == 2 {
+        return der_explain_bmeta_symbol(pos.index_get(0), pos.index_get(1))
+    }
+    if pos.len() > 1 {
+        return der_usage("explain accepts one diagnostic code or <symbol> <metadata.json>")
+    }
+    let code = pos.index_get(0)
+    let rule = diagnostic_registry_lookup(code)
+    if rule.status == "active" {
+        println("{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(rule.code) +
+            ",\"slug\":" + bmeta_quote(rule.slug) +
+            ",\"category\":" + bmeta_quote(rule.category) +
+            ",\"status\":\"active\",\"invariant\":" + bmeta_quote(rule.invariant) +
+            ",\"wrong\":" + bmeta_quote(rule.wrong) +
+            ",\"right\":" + bmeta_quote(rule.right) + "}")
+        return 0
+    }
+    if rule.status == "retired" {
+        println("{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(rule.code) +
+            ",\"slug\":" + bmeta_quote(rule.slug) +
+            ",\"category\":" + bmeta_quote(rule.category) +
+            ",\"status\":\"retired\",\"error\":\"retired diagnostic code\"}")
+        return 1
+    }
+    println("{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(code) +
+        ",\"status\":\"unknown\",\"error\":\"unknown diagnostic code\"}")
+    return 1
+}
+
+// ── `kova diff effects` Snapshot Parsing & Reporting ──────────────────────────
+
+fn der_parse_fn_abi_sig(fn_json: String) -> String {
+    let params = der_json_items(fn_json, "params")
+    defer params.drop()
+    let mut sig = "("
+    let mut i: i64 = 0
+    while i < params.len() {
+        if i > 0 { sig = sig + "," }
+        let p = params.index_get(i)
+        if der_json_bool(p, "move") { sig = sig + "move " }
+        if der_json_bool(p, "mut") { sig = sig + "mut " }
+        let ty = der_json_str(p, "type_ref")
+        sig = sig + (if ty != "" { ty } else { der_json_str(p, "type") })
+        i += 1
+    }
+    let ret = der_json_str(fn_json, "return_type_ref")
+    let ret_eff = if ret != "" { ret } else { der_json_str(fn_json, "return_type") }
+    return sig + ")->" + ret_eff
+}
+
+fn der_parse_effects_of_ann(ann_json: String) -> String {
+    let args = der_json_items(ann_json, "arguments")
+    defer args.drop()
+    if args.is_empty() { return "*" }
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args.index_get(i)
+        let src = trim(der_json_str(a, "source"))
+        if src != "" {
+            out = if out == "" { src } else { out + "," + src }
+        }
+        i += 1
+    }
+    return if out == "" { "*" } else { out }
+}
+
+fn der_parse_analysis_snapshots(raw: String, out: DomainVec[FnRichEffectSnapshot],
+                                unknowns: DomainVec[UnknownCallEdge]) -> Result[void, String] {
+    let has_functions_field = lsp_raw(raw, "functions") != ""
+    let functions = der_json_items(raw, "functions")
+    defer functions.drop()
+    if has_functions_field {
+        let extern_names = DomainVec[String].new()
+        defer extern_names.drop()
+        let mut ei: i64 = 0
+        while ei < functions.len() {
+            let f = functions.index_get(ei)
+            if der_json_bool(f, "is_extern") {
+                let qn = der_json_str(f, "qualified_name")
+                if qn != "" { extern_names.push(qn) }
+                let nm = der_json_str(f, "name")
+                if nm != "" { extern_names.push(nm) }
+            }
+            ei += 1
+        }
+        let mut i: i64 = 0
+        while i < functions.len() {
+            let f = functions.index_get(i)
+            i += 1
+            if der_json_bool(f, "synthetic") || der_json_bool(f, "is_extern") { continue }
+            let qname = der_json_str(f, "qualified_name")
+            let symbol = if qname != "" { qname } else { der_json_str(f, "name") }
+            if symbol == "" { continue }
+            let is_pub = der_json_bool(f, "pub")
+            let mut g_mask: i64 = 0
+            let mut p_mask: i64 = 0
+            let mut inf_mask: i64 = 0
+            let mut effects_of_spec = ""
+
+            let anns = der_json_items(f, "annotations")
+            defer anns.drop()
+            let mut ai: i64 = 0
+            while ai < anns.len() {
+                let ann = anns.index_get(ai)
+                let aname = der_json_str(ann, "name")
+                if aname == "no_suspend" { g_mask = g_mask | EFF_MASK_NO_SUSPEND }
+                else if aname == "no_alloc" { g_mask = g_mask | EFF_MASK_NO_ALLOC }
+                else if aname == "pure" { g_mask = g_mask | EFF_MASK_PURE }
+                else if aname == "no_io" { g_mask = g_mask | EFF_MASK_NO_IO }
+                else if aname == "no_panic" { g_mask = g_mask | EFF_MASK_NO_PANIC }
+                else if aname == "io" { p_mask = p_mask | EFF_POS_IO }
+                else if aname == "mut_global" { p_mask = p_mask | EFF_POS_MUT_GLOBAL }
+                else if aname == "effects_of" { effects_of_spec = der_parse_effects_of_ann(ann) }
+                ai += 1
+            }
+
+            let eff_obj = lsp_raw(f, "effects")
+            if eff_obj != "" {
+                let eff_of_pmask = der_json_i64(eff_obj, "effects_of_param_mask")
+                if eff_of_pmask != 0 {
+                    effects_of_spec = "mask:" + i64_text(eff_of_pmask)
+                }
+                if der_json_bool(eff_obj, "is_pure") { g_mask = g_mask | EFF_MASK_PURE }
+                if der_json_bool(eff_obj, "may_suspend") { inf_mask = inf_mask | EFF_INF_MAY_SUSPEND }
+                if der_json_bool(eff_obj, "may_alloc") { inf_mask = inf_mask | EFF_INF_MAY_ALLOC }
+                if der_json_bool(eff_obj, "impure") { inf_mask = inf_mask | EFF_INF_IMPURE }
+                if der_json_bool(eff_obj, "may_io") { inf_mask = inf_mask | EFF_INF_MAY_IO }
+                if der_json_bool(eff_obj, "may_panic") { inf_mask = inf_mask | EFF_INF_MAY_PANIC }
+                if der_json_bool(eff_obj, "has_extern_c") { inf_mask = inf_mask | EFF_INF_UNKNOWN_FFI }
+
+                let p_guars = der_json_items(eff_obj, "public_guarantees")
+                defer p_guars.drop()
+                let mut gi: i64 = 0
+                while gi < p_guars.len() {
+                    let g = hps_json_string(p_guars.index_get(gi)) ?? { "" }
+                    if g == "no_suspend" { g_mask = g_mask | EFF_MASK_NO_SUSPEND }
+                    else if g == "no_alloc" { g_mask = g_mask | EFF_MASK_NO_ALLOC }
+                    else if g == "pure" { g_mask = g_mask | EFF_MASK_PURE }
+                    else if g == "no_io" { g_mask = g_mask | EFF_MASK_NO_IO }
+                    else if g == "no_panic" { g_mask = g_mask | EFF_MASK_NO_PANIC }
+                    gi += 1
+                }
+                let p_effs = der_json_items(eff_obj, "public_effects")
+                defer p_effs.drop()
+                let mut pei: i64 = 0
+                while pei < p_effs.len() {
+                    let pe = hps_json_string(p_effs.index_get(pei)) ?? { "" }
+                    if pe == "io" { p_mask = p_mask | EFF_POS_IO }
+                    else if pe == "mut_global" { p_mask = p_mask | EFF_POS_MUT_GLOBAL }
+                    pei += 1
+                }
+                let inf_arr = der_json_items(eff_obj, "inferred_effects")
+                defer inf_arr.drop()
+                let mut ii: i64 = 0
+                while ii < inf_arr.len() {
+                    let ie = hps_json_string(inf_arr.index_get(ii)) ?? { "" }
+                    if ie == "may_suspend" { inf_mask = inf_mask | EFF_INF_MAY_SUSPEND }
+                    else if ie == "may_alloc" { inf_mask = inf_mask | EFF_INF_MAY_ALLOC }
+                    else if ie == "impure" { inf_mask = inf_mask | EFF_INF_IMPURE }
+                    else if ie == "may_io" { inf_mask = inf_mask | EFF_INF_MAY_IO }
+                    else if ie == "may_panic" { inf_mask = inf_mask | EFF_INF_MAY_PANIC }
+                    ii += 1
+                }
+            }
+
+            let explicit_l3 = der_json_str(f, "l3_entry_abi")
+            let eff_l3 = if eff_obj != "" { der_json_str(eff_obj, "l3_entry_abi") } else { "" }
+            let base_l3 = if explicit_l3 != "" {
+                explicit_l3
+            } else if eff_l3 != "" {
+                eff_l3
+            } else if (inf_mask & EFF_INF_MAY_SUSPEND) != 0 {
+                "resumable_l1_anchored"
+            } else {
+                "direct"
+            }
+            let abi_sig = der_parse_fn_abi_sig(f)
+            let l3_class = if explicit_l3 != "" { explicit_l3 } else { base_l3 + ":" + abi_sig }
+
+            let kir_raw = lsp_raw(f, "kir_body")
+            let l2_hash = if kir_raw != "" && kir_raw != "null" { sha256_hex(kir_raw) } else { "" }
+            let covered = lsp_raw(f, "analysis_covered") != "false"
+
+            let calls = der_json_items(f, "calls")
+            defer calls.drop()
+            let mut ci: i64 = 0
+            while ci < calls.len() {
+                let c = calls.index_get(ci)
+                let callee = der_json_str(c, "callee")
+                if callee != "" && der_has_str(extern_names, callee) {
+                    unknowns.push(UnknownCallEdge {
+                        caller_symbol: symbol,
+                        callee_symbol: callee,
+                        is_unmodeled_ffi: true,
+                        caller_negative_contract_mask: g_mask,
+                        transitive_blocked_callers: 1,
+                        sample_call_chain: symbol + " -> " + callee,
+                    })
+                }
+                ci += 1
+            }
+
+            out.push(FnRichEffectSnapshot {
+                symbol: symbol,
+                is_public: is_pub,
+                public_guarantee_mask: g_mask,
+                public_positive_mask: p_mask,
+                inferred_effect_mask: inf_mask,
+                effects_of_spec: effects_of_spec,
+                l2_impl_hash: l2_hash,
+                l3_abi_class: l3_class,
+                analysis_covered: covered,
+            })
+        }
+        return Ok(void)
+    }
+
+    // Fallback: `.bmeta` summary format (`summary.fns` / `summary.methods` + `summary.bmeta_layers`).
+    let summary = lsp_raw(raw, "summary")
+    if summary == "" {
+        return Err("expected analysis snapshot with `functions` or bmeta `summary`")
+    }
+    let pkg = der_json_str(summary, "package")
+    let layers = lsp_raw(summary, "bmeta_layers")
+    let pkg_l2 = if layers != "" { der_json_str(layers, "l2_private_impl_summary") } else { "" }
+    let pkg_l3 = if layers != "" { der_json_str(layers, "l3_entry_abi") } else { "" }
+    let sections = ["fns", "methods"]
+    for sec in sections {
+        let items = der_json_items(summary, sec)
+        defer items.drop()
+        let mut i: i64 = 0
+        while i < items.len() {
+            let f = items.index_get(i)
+            i += 1
+            let nm = der_json_str(f, "name")
+            if nm == "" { continue }
+            let symbol = if pkg != "" { pkg + "." + nm } else { nm }
+            let mask_u64 = hps_unsigned(lsp_raw(f, "effect_mask")) ?? { 0 }
+            let raw_m = builtin.lossy_to[i64](mask_u64)
+            let mut g_mask: i64 = 0
+            if (raw_m & 1) != 0 || der_json_bool(f, "no_suspend") { g_mask = g_mask | EFF_MASK_NO_SUSPEND }
+            if (raw_m & 2) != 0 { g_mask = g_mask | EFF_MASK_NO_ALLOC }
+            if (raw_m & 4) != 0 { g_mask = g_mask | EFF_MASK_PURE }
+            if (raw_m & 16) != 0 { g_mask = g_mask | EFF_MASK_NO_IO }
+            if (raw_m & 32) != 0 { g_mask = g_mask | EFF_MASK_NO_PANIC }
+            let mut p_mask: i64 = 0
+            if (raw_m & 64) != 0 || der_json_bool(f, "io") { p_mask = p_mask | EFF_POS_IO }
+            if (raw_m & 128) != 0 || der_json_bool(f, "mut_global") { p_mask = p_mask | EFF_POS_MUT_GLOBAL }
+            let eff_of_items = der_json_items(f, "effects_of")
+            defer eff_of_items.drop()
+            let mut eff_of_spec = ""
+            let mut ei: i64 = 0
+            while ei < eff_of_items.len() {
+                let s = hps_json_string(eff_of_items.index_get(ei)) ?? { "" }
+                if s != "" { eff_of_spec = if eff_of_spec == "" { s } else { eff_of_spec + "," + s } }
+                ei += 1
+            }
+            let fn_l3 = der_json_str(f, "l3_entry_abi")
+            let l3_class = if fn_l3 != "" { fn_l3 } else { pkg_l3 }
+            out.push(FnRichEffectSnapshot {
+                symbol: symbol,
+                is_public: true,
+                public_guarantee_mask: g_mask,
+                public_positive_mask: p_mask,
+                inferred_effect_mask: 0,
+                effects_of_spec: eff_of_spec,
+                l2_impl_hash: pkg_l2,
+                l3_abi_class: l3_class,
+                analysis_covered: true,
+            })
+        }
+    }
+    return Ok(void)
+}
+
+fn der_parse_trusted_ffi_list(mod_path: String) -> DomainVec[String] {
+    let out = DomainVec[String].new()
+    if mod_path == "" || !scan_file_exists(mod_path) { return out }
+    let src = hfc_read_text(mod_path, 4194304) catch { return out }
+    let man = scan_parse_mod_kova(src, host_path_dirname(mod_path))
+    let csv = man.trusted_pure_ffi_csv
+    man.destroy()
+    if csv == "" { return out }
+    let parts = domain_split(csv, "|")
+    defer parts.drop()
+    let mut i: i64 = 0
+    while i < parts.len() {
+        let sym = trim(parts.index_get(i))
+        if sym != "" && !der_has_str(out, sym) { out.push(sym) }
+        i += 1
+    }
+    return out
+}
+
+fn der_emit_guarantee_array(mut j: JsonBuilder, mask: i64) -> void {
+    if (mask & EFF_MASK_NO_IO) != 0 { j.elem_str("no_io") }
+    if (mask & EFF_MASK_PURE) != 0 { j.elem_str("pure") }
+    if (mask & EFF_MASK_NO_ALLOC) != 0 { j.elem_str("no_alloc") }
+    if (mask & EFF_MASK_NO_SUSPEND) != 0 { j.elem_str("no_suspend") }
+    if (mask & EFF_MASK_NO_PANIC) != 0 { j.elem_str("no_panic") }
+}
+
+fn der_emit_positive_array(mut j: JsonBuilder, mask: i64) -> void {
+    if (mask & EFF_POS_IO) != 0 { j.elem_str("io") }
+    if (mask & EFF_POS_MUT_GLOBAL) != 0 { j.elem_str("mut_global") }
+}
+
+fn der_emit_inferred_array(mut j: JsonBuilder, mask: i64) -> void {
+    if (mask & EFF_INF_MAY_IO) != 0 { j.elem_str("may_io") }
+    if (mask & EFF_INF_IMPURE) != 0 { j.elem_str("impure") }
+    if (mask & EFF_INF_MAY_ALLOC) != 0 { j.elem_str("may_alloc") }
+    if (mask & EFF_INF_MAY_SUSPEND) != 0 { j.elem_str("may_suspend") }
+    if (mask & EFF_INF_MAY_PANIC) != 0 { j.elem_str("may_panic") }
+    if (mask & EFF_INF_UNKNOWN_FFI) != 0 { j.elem_str("unknown_ffi") }
+}
+
+pub fn driver_diff_effects_cli(plan: DriverCommandPlan) -> i64 {
+    let mut show_top_unknowns = false
+    let mut check_compat = false
+    let mut before_mod = ""
+    let mut after_mod = ""
+    let pos = DomainVec[String].new()
+    defer pos.drop()
+    let mut ai: i64 = 0
+    while ai < plan.program_args.len() {
+        let arg = plan.program_args.index_get(ai)
+        ai += 1
+        if arg == "--help" || arg == "-h" {
+            println("usage: kova diff effects <before.json> <after.json> [<before-source> <after-source>] [--top-unknowns] [--check-compat] [--before-mod=<path>] [--after-mod=<path>]")
+            return 0
+        }
+        if arg == "--top-unknowns" { show_top_unknowns = true }
+        else if arg == "--check-compat" { check_compat = true }
+        else if starts_with(arg, "--before-mod=") { before_mod = str_slice(arg, 13, str_len(arg)) }
+        else if starts_with(arg, "--after-mod=") { after_mod = str_slice(arg, 12, str_len(arg)) }
+        else if arg == "--before-mod" && ai < plan.program_args.len() {
+            before_mod = plan.program_args.index_get(ai); ai += 1
+        } else if arg == "--after-mod" && ai < plan.program_args.len() {
+            after_mod = plan.program_args.index_get(ai); ai += 1
+        } else if starts_with(arg, "-") {
+            return der_usage("unknown diff option: " + arg)
+        } else {
+            pos.push(arg)
+        }
+    }
+    if pos.is_empty() || pos.index_get(0) != "effects" {
+        return der_usage("expected `kova diff effects <before.json> <after.json> [<before-source> <after-source>]`")
+    }
+    if pos.len() != 3 && pos.len() != 5 {
+        return der_usage("diff effects requires <before.json> <after.json> [and optional <before-source> <after-source>]")
+    }
+    let before_json_path = pos.index_get(1)
+    let after_json_path = pos.index_get(2)
+    let before_raw = hfc_read_text(before_json_path, 67108864) catch error {
+        return der_err("cannot read " + before_json_path + ": " + error)
+    }
+    let after_raw = hfc_read_text(after_json_path, 67108864) catch error {
+        return der_err("cannot read " + after_json_path + ": " + error)
+    }
+    let before_snaps = DomainVec[FnRichEffectSnapshot].new()
+    let after_snaps = DomainVec[FnRichEffectSnapshot].new()
+    let before_unknowns = DomainVec[UnknownCallEdge].new()
+    let after_unknowns = DomainVec[UnknownCallEdge].new()
+    defer { before_snaps.drop(); after_snaps.drop(); before_unknowns.drop(); after_unknowns.drop() }
+
+    der_parse_analysis_snapshots(before_raw, before_snaps, before_unknowns) catch error {
+        return der_err("invalid before snapshot " + before_json_path + ": " + error)
+    }
+    der_parse_analysis_snapshots(after_raw, after_snaps, after_unknowns) catch error {
+        return der_err("invalid after snapshot " + after_json_path + ": " + error)
+    }
+
+    let mut before_esc = EscapeHatchCounts { unsafe_blocks: 0, wrapping_ops: 0, lossy_casts: 0, fixed_truncations: 0, discarded_results: 0 }
+    let mut after_esc = EscapeHatchCounts { unsafe_blocks: 0, wrapping_ops: 0, lossy_casts: 0, fixed_truncations: 0, discarded_results: 0 }
+    if pos.len() == 5 {
+        let before_src_path = pos.index_get(3)
+        let after_src_path = pos.index_get(4)
+        let before_src = hfc_read_text(before_src_path, 67108864) catch error {
+            return der_err("cannot read " + before_src_path + ": " + error)
+        }
+        let after_src = hfc_read_text(after_src_path, 67108864) catch error {
+            return der_err("cannot read " + after_src_path + ": " + error)
+        }
+        before_esc = count_escape_hatches_in_source(before_src)
+        after_esc = count_escape_hatches_in_source(after_src)
+        if before_mod == "" {
+            let cand = host_path_join(host_path_dirname(before_src_path), "mod.kova")
+            if scan_file_exists(cand) { before_mod = cand }
+        }
+        if after_mod == "" {
+            let cand = host_path_join(host_path_dirname(after_src_path), "mod.kova")
+            if scan_file_exists(cand) { after_mod = cand }
+        }
+    }
+
+    let before_ffi = der_parse_trusted_ffi_list(before_mod)
+    let after_ffi = der_parse_trusted_ffi_list(after_mod)
+    let added_ffi = DomainVec[String].new()
+    defer { before_ffi.drop(); after_ffi.drop(); added_ffi.drop() }
+    let mut fi: i64 = 0
+    while fi < after_ffi.len() {
+        let sym = after_ffi.index_get(fi)
+        if !der_has_str(before_ffi, sym) { added_ffi.push(sym) }
+        fi += 1
+    }
+    let ffi_delta = after_ffi.len() - before_ffi.len()
+
+    let report = compute_public_effect_compat(before_snaps, after_snaps, before_esc, after_esc)
+    defer report.changes.drop()
+
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", "kova.effect-diff.v1")
+    json.field_bool("compatible", report.compatible)
+    json.field_i64("public_promise_widened", report.public_promise_widened)
+    json.field_i64("private_impl_changed", report.private_impl_changed)
+    json.field_i64("l3_abi_drifted", report.l3_abi_drifted)
+    json.field_i64("public_symbols_removed", report.public_symbols_removed)
+    json.field_i64("analysis_coverage_dropped", report.analysis_coverage_dropped)
+    json.begin_field_object("escape_hatch_delta")
+    json.field_i64("unsafe_blocks", report.escape_hatch_delta.unsafe_blocks)
+    json.field_i64("wrapping_ops", report.escape_hatch_delta.wrapping_ops)
+    json.field_i64("lossy_casts", report.escape_hatch_delta.lossy_casts)
+    json.field_i64("fixed_truncations", report.escape_hatch_delta.fixed_truncations)
+    json.field_i64("discarded_results", report.escape_hatch_delta.discarded_results)
+    json.end_object()
+    json.field_i64("trusted_pure_ffi_delta", ffi_delta)
+    json.begin_field_array("trusted_pure_ffi_added")
+    let mut afi: i64 = 0
+    while afi < added_ffi.len() {
+        json.elem_str(added_ffi.index_get(afi))
+        afi += 1
+    }
+    json.end_array()
+
+    json.begin_field_array("changes")
+    let mut ci: i64 = 0
+    while ci < report.changes.len() {
+        let ch = report.changes.index_get(ci)
+        json.begin_object()
+        json.field_str("symbol", ch.symbol)
+        json.field_str("kind", ch.kind)
+        json.field_bool("breaking", ch.breaking)
+        json.begin_field_array("before_public_guarantees")
+        der_emit_guarantee_array(mut json, ch.before_guarantee_mask)
+        json.end_array()
+        json.begin_field_array("after_public_guarantees")
+        der_emit_guarantee_array(mut json, ch.after_guarantee_mask)
+        json.end_array()
+        json.begin_field_array("before_public_effects")
+        der_emit_positive_array(mut json, ch.before_positive_mask)
+        json.end_array()
+        json.begin_field_array("after_public_effects")
+        der_emit_positive_array(mut json, ch.after_positive_mask)
+        json.end_array()
+        json.begin_field_array("before_inferred_effects")
+        der_emit_inferred_array(mut json, ch.before_inferred_mask)
+        json.end_array()
+        json.begin_field_array("after_inferred_effects")
+        der_emit_inferred_array(mut json, ch.after_inferred_mask)
+        json.end_array()
+        json.begin_field_array("lost_guarantees")
+        der_emit_guarantee_array(mut json, ch.lost_guarantee_mask)
+        json.end_array()
+        json.begin_field_array("added_effects")
+        der_emit_positive_array(mut json, ch.added_positive_mask)
+        json.end_array()
+        json.field_str("before_effects_of", ch.before_effects_of)
+        json.field_str("after_effects_of", ch.after_effects_of)
+        json.field_str("before_l3_entry_abi", ch.before_l3_abi)
+        json.field_str("after_l3_entry_abi", ch.after_l3_abi)
+        json.field_str("counterexample", ch.counterexample)
+        json.end_object()
+        ci += 1
+    }
+    json.end_array()
+
+    if show_top_unknowns {
+        let ranked = rank_top_unknown_blockers(after_unknowns, TOP_UNKNOWNS_DEFAULT_LIMIT)
+        defer ranked.drop()
+        json.begin_field_array("top_unknowns")
+        let mut ui: i64 = 0
+        while ui < ranked.len() {
+            let u = ranked.index_get(ui)
+            json.begin_object()
+            json.field_i64("rank", u.rank)
+            json.field_str("callee_symbol", u.callee_symbol)
+            json.field_bool("is_unmodeled_ffi", u.is_unmodeled_ffi)
+            json.field_i64("direct_blocked_callers", u.direct_blocked_callers)
+            json.field_i64("transitive_blocked_contracts", u.transitive_blocked_contracts)
+            json.field_i64("leverage_score", u.leverage_score)
+            json.field_str("sample_call_chain", u.sample_call_chain)
+            json.end_object()
+            ui += 1
+        }
+        json.end_array()
+    }
+
+    json.end_object()
+    println(json.finish())
+    if check_compat && !report.compatible { return 1 }
+    return 0
+}

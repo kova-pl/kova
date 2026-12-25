@@ -9,6 +9,301 @@ import stage1.diagnostics.effect_diff_tokens.{effect_diff_escape_counts}
 
 pub const TOP_UNKNOWNS_DEFAULT_LIMIT: i64 = 20
 
+// Unified 5-dimensional public guarantee mask (`@pure` = NO_IO ∩ NO_GLOBAL_MUT;
+// strictly does NOT overclaim `@no_alloc`, `@no_suspend`, or `@no_panic`).
+pub const EFF_MASK_NO_SUSPEND: i64 = 1
+pub const EFF_MASK_NO_ALLOC: i64 = 2
+pub const EFF_MASK_PURE: i64 = 4
+pub const EFF_MASK_NO_IO: i64 = 8
+pub const EFF_MASK_NO_PANIC: i64 = 16
+pub const EFF_MASK_ALL_5D: i64 = 31
+
+// Public positive effect declarations (`@io`, `@mut_global`).
+pub const EFF_POS_IO: i64 = 1
+pub const EFF_POS_MUT_GLOBAL: i64 = 2
+
+// Inferred effect summary bits (strictly separated from public guarantees per RFC 0035).
+pub const EFF_INF_MAY_SUSPEND: i64 = 1
+pub const EFF_INF_MAY_ALLOC: i64 = 2
+pub const EFF_INF_IMPURE: i64 = 4
+pub const EFF_INF_MAY_IO: i64 = 8
+pub const EFF_INF_MAY_PANIC: i64 = 16
+pub const EFF_INF_UNKNOWN_FFI: i64 = 32
+
+pub struct FnRichEffectSnapshot {
+    pub symbol: String,
+    pub is_public: bool,
+    pub public_guarantee_mask: i64,
+    pub public_positive_mask: i64,
+    pub inferred_effect_mask: i64,
+    pub effects_of_spec: String,
+    pub l2_impl_hash: String,
+    pub l3_abi_class: String,
+    pub analysis_covered: bool,
+}
+
+pub struct EffectDiffChange {
+    pub symbol: String,
+    pub kind: String,
+    pub breaking: bool,
+    pub before_guarantee_mask: i64,
+    pub after_guarantee_mask: i64,
+    pub before_positive_mask: i64,
+    pub after_positive_mask: i64,
+    pub before_inferred_mask: i64,
+    pub after_inferred_mask: i64,
+    pub lost_guarantee_mask: i64,
+    pub added_positive_mask: i64,
+    pub before_effects_of: String,
+    pub after_effects_of: String,
+    pub before_l3_abi: String,
+    pub after_l3_abi: String,
+    pub counterexample: String,
+}
+
+pub struct PublicEffectCompatReport {
+    pub compatible: bool,
+    pub public_promise_widened: i64,
+    pub private_impl_changed: i64,
+    pub l3_abi_drifted: i64,
+    pub public_symbols_removed: i64,
+    pub analysis_coverage_dropped: i64,
+    pub escape_hatch_delta: EscapeHatchCounts,
+    pub changes: DomainVec[EffectDiffChange],
+}
+
+pub fn effect_guarantee_mask_effective(mask: i64) -> i64 {
+    // `@pure` strictly implies `NO_IO` (`NO_IO ∩ NO_GLOBAL_MUT`), never `@no_alloc`/`@no_suspend`/`@no_panic`.
+    return mask | (if (mask & EFF_MASK_PURE) != 0 { EFF_MASK_NO_IO } else { 0 })
+}
+
+pub fn format_guarantee_mask_labels(mask: i64) -> String {
+    let mut out = ""
+    if (mask & EFF_MASK_NO_IO) != 0 { out = if out == "" { "@no_io" } else { out + ", @no_io" } }
+    if (mask & EFF_MASK_PURE) != 0 { out = if out == "" { "@pure" } else { out + ", @pure" } }
+    if (mask & EFF_MASK_NO_ALLOC) != 0 { out = if out == "" { "@no_alloc" } else { out + ", @no_alloc" } }
+    if (mask & EFF_MASK_NO_SUSPEND) != 0 { out = if out == "" { "@no_suspend" } else { out + ", @no_suspend" } }
+    if (mask & EFF_MASK_NO_PANIC) != 0 { out = if out == "" { "@no_panic" } else { out + ", @no_panic" } }
+    return out
+}
+
+pub fn format_positive_mask_labels(mask: i64) -> String {
+    let mut out = ""
+    if (mask & EFF_POS_IO) != 0 { out = if out == "" { "@io" } else { out + ", @io" } }
+    if (mask & EFF_POS_MUT_GLOBAL) != 0 { out = if out == "" { "@mut_global" } else { out + ", @mut_global" } }
+    return out
+}
+
+pub fn compute_public_effect_compat(before: DomainVec[FnRichEffectSnapshot],
+                                    after: DomainVec[FnRichEffectSnapshot],
+                                    before_esc: EscapeHatchCounts,
+                                    after_esc: EscapeHatchCounts) -> PublicEffectCompatReport {
+    let mut pub_widened: i64 = 0
+    let mut priv_changed: i64 = 0
+    let mut abi_drifted: i64 = 0
+    let mut pub_removed: i64 = 0
+    let mut cov_dropped: i64 = 0
+    let changes = DomainVec[EffectDiffChange].new()
+    let mut i: i64 = 0
+    while i < before.len() {
+        let b = before.index_get(i)
+        let mut found_idx: i64 = -1
+        let mut j: i64 = 0
+        while j < after.len() {
+            if after.index_get(j).symbol == b.symbol {
+                found_idx = j
+                break
+            }
+            j += 1
+        }
+        if found_idx < 0 {
+            if b.is_public {
+                pub_removed += 1
+                changes.push(EffectDiffChange {
+                    symbol: b.symbol,
+                    kind: "public_symbol_removed",
+                    breaking: true,
+                    before_guarantee_mask: b.public_guarantee_mask,
+                    after_guarantee_mask: 0,
+                    before_positive_mask: b.public_positive_mask,
+                    after_positive_mask: 0,
+                    before_inferred_mask: b.inferred_effect_mask,
+                    after_inferred_mask: 0,
+                    lost_guarantee_mask: b.public_guarantee_mask,
+                    added_positive_mask: 0,
+                    before_effects_of: b.effects_of_spec,
+                    after_effects_of: "",
+                    before_l3_abi: b.l3_abi_class,
+                    after_l3_abi: "",
+                    counterexample: "public symbol `" + b.symbol +
+                        "` was removed; downstream callers referencing `" + b.symbol + "` fail to resolve",
+                })
+            }
+            i += 1
+            continue
+        }
+        let a = after.index_get(found_idx)
+        let mut emitted_breaking = false
+        if b.is_public && !a.is_public {
+            pub_removed += 1
+            emitted_breaking = true
+            changes.push(EffectDiffChange {
+                symbol: b.symbol,
+                kind: "public_symbol_removed",
+                breaking: true,
+                before_guarantee_mask: b.public_guarantee_mask,
+                after_guarantee_mask: a.public_guarantee_mask,
+                before_positive_mask: b.public_positive_mask,
+                after_positive_mask: a.public_positive_mask,
+                before_inferred_mask: b.inferred_effect_mask,
+                after_inferred_mask: a.inferred_effect_mask,
+                lost_guarantee_mask: b.public_guarantee_mask,
+                added_positive_mask: 0,
+                before_effects_of: b.effects_of_spec,
+                after_effects_of: a.effects_of_spec,
+                before_l3_abi: b.l3_abi_class,
+                after_l3_abi: a.l3_abi_class,
+                counterexample: "public symbol `" + b.symbol +
+                    "` became non-public; external callers can no longer invoke `" + b.symbol + "`",
+            })
+        } else if b.is_public {
+            let eff_after_g = effect_guarantee_mask_effective(a.public_guarantee_mask)
+            let lost = b.public_guarantee_mask & ~eff_after_g
+            let added_pos = a.public_positive_mask & ~b.public_positive_mask
+            let eff_of_broken = b.effects_of_spec != "" &&
+                a.effects_of_spec != b.effects_of_spec &&
+                (eff_after_g & EFF_MASK_ALL_5D) != EFF_MASK_ALL_5D
+            if lost != 0 || added_pos != 0 || eff_of_broken {
+                pub_widened += 1
+                emitted_breaking = true
+                let mut reason = ""
+                if lost != 0 {
+                    let labels = format_guarantee_mask_labels(lost)
+                    reason = "public symbol `" + b.symbol + "` lost guarantee(s) " + labels +
+                        "; callers requiring " + labels + " can no longer call `" + b.symbol + "`"
+                }
+                if added_pos != 0 {
+                    let plabels = format_positive_mask_labels(added_pos)
+                    let part = "public symbol `" + b.symbol + "` added " + plabels +
+                        "; constrained callers now observe " + plabels
+                    reason = if reason == "" { part } else { reason + "; " + part }
+                }
+                if eff_of_broken {
+                    let after_desc = if a.effects_of_spec == "" { "none" } else { "@effects_of(" + a.effects_of_spec + ")" }
+                    let part = "public symbol `" + b.symbol + "` changed @effects_of(" + b.effects_of_spec +
+                        ") to " + after_desc + "; polymorphic HOF callers lose conditional effect forwarding"
+                    reason = if reason == "" { part } else { reason + "; " + part }
+                }
+                changes.push(EffectDiffChange {
+                    symbol: b.symbol,
+                    kind: "public_effect_expanded",
+                    breaking: true,
+                    before_guarantee_mask: b.public_guarantee_mask,
+                    after_guarantee_mask: a.public_guarantee_mask,
+                    before_positive_mask: b.public_positive_mask,
+                    after_positive_mask: a.public_positive_mask,
+                    before_inferred_mask: b.inferred_effect_mask,
+                    after_inferred_mask: a.inferred_effect_mask,
+                    lost_guarantee_mask: lost,
+                    added_positive_mask: added_pos,
+                    before_effects_of: b.effects_of_spec,
+                    after_effects_of: a.effects_of_spec,
+                    before_l3_abi: b.l3_abi_class,
+                    after_l3_abi: a.l3_abi_class,
+                    counterexample: reason,
+                })
+            }
+            if b.l3_abi_class != a.l3_abi_class {
+                abi_drifted += 1
+                emitted_breaking = true
+                changes.push(EffectDiffChange {
+                    symbol: b.symbol,
+                    kind: "l3_abi_drifted",
+                    breaking: true,
+                    before_guarantee_mask: b.public_guarantee_mask,
+                    after_guarantee_mask: a.public_guarantee_mask,
+                    before_positive_mask: b.public_positive_mask,
+                    after_positive_mask: a.public_positive_mask,
+                    before_inferred_mask: b.inferred_effect_mask,
+                    after_inferred_mask: a.inferred_effect_mask,
+                    lost_guarantee_mask: 0,
+                    added_positive_mask: 0,
+                    before_effects_of: b.effects_of_spec,
+                    after_effects_of: a.effects_of_spec,
+                    before_l3_abi: b.l3_abi_class,
+                    after_l3_abi: a.l3_abi_class,
+                    counterexample: "public symbol `" + b.symbol + "` l3_entry_abi changed from `" +
+                        b.l3_abi_class + "` to `" + a.l3_abi_class + "`",
+                })
+            }
+        }
+        if b.analysis_covered && !a.analysis_covered {
+            cov_dropped += 1
+            emitted_breaking = true
+            changes.push(EffectDiffChange {
+                symbol: b.symbol,
+                kind: "coverage_dropped",
+                breaking: true,
+                before_guarantee_mask: b.public_guarantee_mask,
+                after_guarantee_mask: a.public_guarantee_mask,
+                before_positive_mask: b.public_positive_mask,
+                after_positive_mask: a.public_positive_mask,
+                before_inferred_mask: b.inferred_effect_mask,
+                after_inferred_mask: a.inferred_effect_mask,
+                lost_guarantee_mask: 0,
+                added_positive_mask: 0,
+                before_effects_of: b.effects_of_spec,
+                after_effects_of: a.effects_of_spec,
+                before_l3_abi: b.l3_abi_class,
+                after_l3_abi: a.l3_abi_class,
+                counterexample: "analysis coverage dropped for `" + b.symbol + "`",
+            })
+        }
+        if b.analysis_covered && a.analysis_covered && b.l2_impl_hash != a.l2_impl_hash {
+            priv_changed += 1
+            if !emitted_breaking {
+                changes.push(EffectDiffChange {
+                    symbol: b.symbol,
+                    kind: "impl_only_changed",
+                    breaking: false,
+                    before_guarantee_mask: b.public_guarantee_mask,
+                    after_guarantee_mask: a.public_guarantee_mask,
+                    before_positive_mask: b.public_positive_mask,
+                    after_positive_mask: a.public_positive_mask,
+                    before_inferred_mask: b.inferred_effect_mask,
+                    after_inferred_mask: a.inferred_effect_mask,
+                    lost_guarantee_mask: 0,
+                    added_positive_mask: 0,
+                    before_effects_of: b.effects_of_spec,
+                    after_effects_of: a.effects_of_spec,
+                    before_l3_abi: b.l3_abi_class,
+                    after_l3_abi: a.l3_abi_class,
+                    counterexample: "implementation-only internal change in `" + b.symbol +
+                        "` (public guarantees and l3_entry_abi preserved)",
+                })
+            }
+        }
+        i += 1
+    }
+    let compatible = pub_widened == 0 && abi_drifted == 0 && pub_removed == 0 && cov_dropped == 0
+    return PublicEffectCompatReport {
+        compatible: compatible,
+        public_promise_widened: pub_widened,
+        private_impl_changed: priv_changed,
+        l3_abi_drifted: abi_drifted,
+        public_symbols_removed: pub_removed,
+        analysis_coverage_dropped: cov_dropped,
+        escape_hatch_delta: EscapeHatchCounts {
+            unsafe_blocks: after_esc.unsafe_blocks - before_esc.unsafe_blocks,
+            wrapping_ops: after_esc.wrapping_ops - before_esc.wrapping_ops,
+            lossy_casts: after_esc.lossy_casts - before_esc.lossy_casts,
+            fixed_truncations: after_esc.fixed_truncations - before_esc.fixed_truncations,
+            discarded_results: after_esc.discarded_results - before_esc.discarded_results,
+        },
+        changes: changes,
+    }
+}
+
 pub struct FnEffectSnapshot {
     pub symbol: String,
     pub is_public: bool,

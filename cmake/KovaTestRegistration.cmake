@@ -206,6 +206,16 @@ add_test(NAME kova_effect_report_cli
             "${_keel_public_exe}")
 set_tests_properties(kova_effect_report_cli PROPERTIES TIMEOUT 180)
 
+add_test(NAME kova_effect_diff_escape_hatches
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bmeta_three_layer/test_effect_diff.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_effect_diff_escape_hatches PROPERTIES TIMEOUT 180)
+
+add_test(NAME kova_public_effect_compat
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_public_effect_compat.py"
+            "${_keel_public_exe}")
+set_tests_properties(kova_public_effect_compat PROPERTIES TIMEOUT 300)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(kova_flight_recorder_tests runtime/obs/tests/flight_recorder_test.c ${_keel_flight_objects})
     set_target_properties(kova_flight_recorder_tests PROPERTIES C_STANDARD 11)
