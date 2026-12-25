@@ -1254,6 +1254,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sync_guard_short_circuit
         kova_rt_obs_event_ledger
         kova_live_provider_adapter
+        kova_incident_bundle
+        kova_incident_bundle_persist
         kova_incident_consumer_adapter
         kova_cgu_partition
         kova_link_action_input

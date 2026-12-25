@@ -1,0 +1,1169 @@
+//! Bounded on-disk Incident Bundle persistence, atomic write + parent-dir fsync,
+//! crash/truncation recovery, storage quota enforcement, deduplication, TTL eviction,
+//! and independent file reader (KOV-1313).
+package stage1.diagnostics.incident_bundle
+
+import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.crypto.{sha256_hex}
+import std.fs.{File, OsFs}
+import std.fs.capability.{DirEntry, FileKind, FsErr, OpenOptions}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
+
+import incident_bundle_schema
+import incident_bundle_codec
+import incident_bundle_reader
+
+const STORE_INDEX_SCHEMA_V1: String = "kov.incident-bundle-store-index.v1"
+const STORE_BUNDLES_SUBDIR: String = "bundles"
+const STORE_INDEX_FILE: String = "index.json"
+const MAX_STORE_INDEX_BYTES: u64 = 1048576
+
+@cfg(target_os: "macos")
+extern "C" fn openat(dirfd: i32, path: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn fsync(fd: i32) -> i32
+@cfg(target_os: "macos")
+extern "C" fn close(fd: i32) -> i32
+
+@cfg(target_os: "macos")
+fn sync_parent_directory(dir_path: String) -> bool {
+    // AT_FDCWD = -2 on Darwin; O_RDONLY (0) | O_CLOEXEC (0x01000000) | O_DIRECTORY (0x00100000)
+    let fd = unsafe { openat(-2, dir_path, 0x01100000, 0) }
+    if fd < 0 {
+        return false
+    }
+    let rc = unsafe { fsync(fd) }
+    let _ = unsafe { close(fd) }
+    return rc == 0
+}
+
+@cfg(target_os: "linux")
+extern "C" fn openat(dirfd: i32, path: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn fsync(fd: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn close(fd: i32) -> i32
+
+@cfg(target_os: "linux")
+fn sync_parent_directory(dir_path: String) -> bool {
+    // AT_FDCWD = -100 on Linux; O_RDONLY (0) | O_CLOEXEC (0x00080000)
+    let fd = unsafe { openat(-100, dir_path, 0x00080000, 0) }
+    if fd < 0 {
+        return false
+    }
+    let rc = unsafe { fsync(fd) }
+    let _ = unsafe { close(fd) }
+    return rc == 0
+}
+
+@cfg(target_os: "windows")
+fn sync_parent_directory(_dir_path: String) -> bool {
+    // Parent-directory fsync is not applicable on Win32 (MoveFileExW + FlushFileBuffers suffice).
+    return true
+}
+
+pub struct BundleStorePolicy {
+    pub max_total_bytes: i64,
+    pub max_bundles: i64,
+    pub max_single_bundle_bytes: i64,
+    pub ttl_ns: i64,
+    pub dedup_window_ns: i64,
+    pub sync_parent_dir: bool,
+}
+
+impl BundleStorePolicy {
+    pub fn defaults() -> BundleStorePolicy {
+        return BundleStorePolicy {
+            max_total_bytes: 16777216,
+            max_bundles: 64,
+            max_single_bundle_bytes: 262144,
+            ttl_ns: 86400000000000,
+            dedup_window_ns: 300000000000,
+            sync_parent_dir: true,
+        }
+    }
+}
+
+pub enum StorePersistStatus {
+    Persisted,
+    Deduplicated,
+    RejectedOversized,
+    RejectedInvalidBundle,
+    IoError,
+}
+
+pub fn store_persist_status_name(st: StorePersistStatus) -> String {
+    return match st {
+        StorePersistStatus.Persisted => "persisted",
+        StorePersistStatus.Deduplicated => "deduplicated",
+        StorePersistStatus.RejectedOversized => "rejected_oversized",
+        StorePersistStatus.RejectedInvalidBundle => "rejected_invalid_bundle",
+        StorePersistStatus.IoError => "io_error",
+    }
+}
+
+pub struct StoredBundleEntry {
+    pub incident_id: String,
+    pub file_name: String,
+    pub created_ns: i64,
+    pub last_seen_ns: i64,
+    pub byte_size: i64,
+    pub content_sha256: String,
+    pub dedup_key: String,
+    pub duplicate_count: i64,
+    pub build_id: String,
+    pub schema: String,
+    pub readability: BundleReadability,
+}
+
+pub struct StorePersistResult {
+    pub status: StorePersistStatus,
+    pub incident_id: String,
+    pub file_name: String,
+    pub content_sha256: String,
+    pub byte_size: i64,
+    pub duplicate_count: i64,
+    pub evicted_ttl_count: i64,
+    pub evicted_quota_count: i64,
+    pub store_total_bytes: i64,
+    pub store_bundle_count: i64,
+    pub error_detail: String,
+}
+
+pub struct StoreRecoveryReport {
+    pub recovered_complete: i64,
+    pub recovered_partial: i64,
+    pub unreadable_quarantined: i64,
+    pub orphaned_tmp_removed: i64,
+    pub evicted_ttl_count: i64,
+    pub evicted_quota_count: i64,
+    pub index_rebuilt: bool,
+}
+
+fn parse_readability_str(name: String) -> BundleReadability {
+    if name == "COMPLETE" { return BundleReadability.Complete }
+    if name == "PARTIAL" { return BundleReadability.Partial }
+    return BundleReadability.Unreadable
+}
+
+fn store_ends_with(haystack: String, suffix: String) -> bool {
+    let hn = byte_len(haystack)
+    let sn = byte_len(suffix)
+    if sn > hn {
+        return false
+    }
+    return byte_slice(haystack, hn - sn, hn) == suffix
+}
+
+fn is_orphan_temp_filename(name: String) -> bool {
+    if byte_len(name) <= 0 {
+        return false
+    }
+    if byte_at(name, 0) == 46 {
+        return true
+    }
+    return store_ends_with(name, ".tmp") ||
+    store_ends_with(name, ".part") ||
+    store_ends_with(name, ".staging")
+}
+
+fn is_bundle_filename(name: String) -> bool {
+    if byte_len(name) <= 4 || byte_at(name, 0) == 46 {
+        return false
+    }
+    return store_ends_with(name, ".kib") || store_ends_with(name, ".json")
+}
+
+fn sanitize_bundle_filename(incident_id: String, content_sha256: String) -> String {
+    let n = byte_len(incident_id)
+    let limit = if n < 48 { n } else { 48 }
+    let mut out = Bytes.try_with_capacity(64) catch { return "inc-" + byte_slice(content_sha256, 0, 12) + ".kib" }
+    defer out.drop()
+    let mut i = 0
+    while i < limit {
+        let ch = byte_at(incident_id, i)
+        let ok = (ch >= 48 && ch <= 57) ||
+        (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) ||
+        ch == 45 || ch == 95
+        if ok {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch))
+        } else {
+            let _ = out.push_byte(95)
+        }
+        i += 1
+    }
+    let clean_id = out.to_str() catch { "inc" }
+    let prefix = if byte_len(clean_id) == 0 { "inc" } else { clean_id }
+    let hash_tag = if byte_len(content_sha256) >= 12 {
+        byte_slice(content_sha256, 0, 12)
+    } else {
+        "000000000000"
+    }
+    return prefix + "-" + hash_tag + ".kib"
+}
+
+fn join_host_path(root: String, child: String) -> String {
+    let rn = byte_len(root)
+    if rn == 0 {
+        return child
+    }
+    if byte_at(root, rn - 1) == 47 {
+        return root + child
+    }
+    return root + "/" + child
+}
+
+fn make_dedup_key(build_id: String, trigger_source: String, trigger_fingerprint: u64) -> String {
+    return build_id + "|" + trigger_source + "|" + f"{trigger_fingerprint}"
+}
+
+fn open_bundle_from_osfs(
+    fs: OsFs,
+    rel_path: String,
+    limits: BundleReaderLimits,
+) -> OfflineBundleReader {
+    let max_b: u64 = if limits.max_raw_bundle_bytes > 0 {
+        builtin.lossy_to[u64](limits.max_raw_bundle_bytes)
+    } else {
+        1
+    }
+    let read_res = fs.read_to_string(rel_path, ByteSize.b(max_b))
+    return match read_res {
+        Ok(content) => open_incident_bundle(content, limits),
+        Err(err) => match err {
+            FsErr.LimitExceeded => open_rejected_bundle_reader(
+                limits,
+                ValidationIssueKind.OversizedLength,
+                "bundle file exceeds max_raw_bundle_bytes",
+            ),
+            FsErr.InvalidData => open_rejected_bundle_reader(
+                limits,
+                ValidationIssueKind.BadMagic,
+                "bundle file contains binary or invalid utf-8 corruption",
+            ),
+            FsErr.NotFound => open_rejected_bundle_reader(
+                limits,
+                ValidationIssueKind.ComponentMissing,
+                "bundle file not found",
+            ),
+            _ => open_rejected_bundle_reader(
+                limits,
+                ValidationIssueKind.TruncatedInput,
+                "bundle file could not be read",
+            ),
+        },
+    }
+}
+
+// Independent read-only file opener: opens a bundle file directly from disk with bounded
+// read size, magic/checksum verification, cross-version schema checks, and honest readability.
+pub fn open_incident_bundle_file(
+    root_dir: String,
+    rel_path: String,
+    limits: BundleReaderLimits,
+) -> OfflineBundleReader {
+    let fs_res = OsFs.open(root_dir)
+    let fs = fs_res catch {
+        return open_rejected_bundle_reader(
+            limits,
+            ValidationIssueKind.ComponentMissing,
+            "cannot open bundle root directory",
+        )
+    }
+    defer fs.destroy()
+    return open_bundle_from_osfs(fs, rel_path, limits)
+}
+
+fn encode_store_index_json(
+    entries: DomainVec[StoredBundleEntry],
+    evicted_ttl_total: i64,
+    evicted_quota_total: i64,
+    dedup_total: i64,
+    orphaned_tmp_total: i64,
+) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", STORE_INDEX_SCHEMA_V1)
+    b.field_i64("evicted_ttl_total", evicted_ttl_total)
+    b.field_i64("evicted_quota_total", evicted_quota_total)
+    b.field_i64("dedup_total", dedup_total)
+    b.field_i64("orphaned_tmp_total", orphaned_tmp_total)
+    b.begin_field_array("entries")
+    let mut i = 0
+    while i < entries.len() {
+        let e = entries.index_get(i)
+        b.begin_object()
+        b.field_str("incident_id", e.incident_id)
+        b.field_str("file_name", e.file_name)
+        b.field_i64("created_ns", e.created_ns)
+        b.field_i64("last_seen_ns", e.last_seen_ns)
+        b.field_i64("byte_size", e.byte_size)
+        b.field_str("content_sha256", e.content_sha256)
+        b.field_str("dedup_key", e.dedup_key)
+        b.field_i64("duplicate_count", e.duplicate_count)
+        b.field_str("build_id", e.build_id)
+        b.field_str("schema", e.schema)
+        b.field_str("readability", bundle_readability_name(e.readability))
+        b.end_object()
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+struct ParsedStoreIndex {
+    entries: DomainVec[StoredBundleEntry],
+    evicted_ttl_total: i64,
+    evicted_quota_total: i64,
+    dedup_total: i64,
+    orphaned_tmp_total: i64,
+}
+
+fn decode_store_index_json(raw: String) -> Option[ParsedStoreIndex] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return None }
+    let entries = DomainVec[StoredBundleEntry].create()
+    let mut schema = ""
+    let mut evicted_ttl_total: i64 = 0
+    let mut evicted_quota_total: i64 = 0
+    let mut dedup_total: i64 = 0
+    let mut orphaned_tmp_total: i64 = 0
+
+    while true {
+        let key_opt = cur.next_object_field() catch {
+            entries.drop()
+            return None
+        }
+        let field = key_opt ?? { break }
+        if field == "schema" {
+            schema = cur.read_string() catch {
+                entries.drop()
+                return None
+            }
+        } else if field == "evicted_ttl_total" {
+            evicted_ttl_total = cur.read_i64() catch {
+                entries.drop()
+                return None
+            }
+        } else if field == "evicted_quota_total" {
+            evicted_quota_total = cur.read_i64() catch {
+                entries.drop()
+                return None
+            }
+        } else if field == "dedup_total" {
+            dedup_total = cur.read_i64() catch {
+                entries.drop()
+                return None
+            }
+        } else if field == "orphaned_tmp_total" {
+            orphaned_tmp_total = cur.read_i64() catch {
+                entries.drop()
+                return None
+            }
+        } else if field == "entries" {
+            cur.expect_array_start() catch {
+                entries.drop()
+                return None
+            }
+            while true {
+                let has_elem = cur.next_array_elem() catch {
+                    entries.drop()
+                    return None
+                }
+                if !has_elem {
+                    break
+                }
+                cur.expect_object_start() catch {
+                    entries.drop()
+                    return None
+                }
+                let mut incident_id = ""
+                let mut file_name = ""
+                let mut created_ns: i64 = 0
+                let mut last_seen_ns: i64 = 0
+                let mut byte_size: i64 = 0
+                let mut content_sha256 = ""
+                let mut dedup_key = ""
+                let mut duplicate_count: i64 = 1
+                let mut build_id = ""
+                let mut b_schema = ""
+                let mut readability = BundleReadability.Unreadable
+                while true {
+                    let ek_opt = cur.next_object_field() catch {
+                        entries.drop()
+                        return None
+                    }
+                    let ek = ek_opt ?? { break }
+                    if ek == "incident_id" {
+                        incident_id = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "file_name" {
+                        file_name = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "created_ns" {
+                        created_ns = cur.read_i64() catch { entries.drop(); return None }
+                    } else if ek == "last_seen_ns" {
+                        last_seen_ns = cur.read_i64() catch { entries.drop(); return None }
+                    } else if ek == "byte_size" {
+                        byte_size = cur.read_i64() catch { entries.drop(); return None }
+                    } else if ek == "content_sha256" {
+                        content_sha256 = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "dedup_key" {
+                        dedup_key = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "duplicate_count" {
+                        duplicate_count = cur.read_i64() catch { entries.drop(); return None }
+                    } else if ek == "build_id" {
+                        build_id = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "schema" {
+                        b_schema = cur.read_string() catch { entries.drop(); return None }
+                    } else if ek == "readability" {
+                        let r_str = cur.read_string() catch { entries.drop(); return None }
+                        readability = parse_readability_str(r_str)
+                    } else {
+                        cur.skip_value() catch { entries.drop(); return None }
+                    }
+                }
+                entries.push(StoredBundleEntry {
+                    incident_id: incident_id,
+                    file_name: file_name,
+                    created_ns: created_ns,
+                    last_seen_ns: last_seen_ns,
+                    byte_size: byte_size,
+                    content_sha256: content_sha256,
+                    dedup_key: dedup_key,
+                    duplicate_count: duplicate_count,
+                    build_id: build_id,
+                    schema: b_schema,
+                    readability: readability,
+                })
+            }
+        } else {
+            cur.skip_value() catch {
+                entries.drop()
+                return None
+            }
+        }
+    }
+    cur.expect_eof() catch {
+        entries.drop()
+        return None
+    }
+    if schema != STORE_INDEX_SCHEMA_V1 {
+        entries.drop()
+        return None
+    }
+    return Some(ParsedStoreIndex {
+        entries: entries,
+        evicted_ttl_total: evicted_ttl_total,
+        evicted_quota_total: evicted_quota_total,
+        dedup_total: dedup_total,
+        orphaned_tmp_total: orphaned_tmp_total,
+    })
+}
+
+fn remove_entry_at(mut entries: DomainVec[StoredBundleEntry], idx: i64) -> void {
+    let n = entries.len()
+    if idx < 0 || idx >= n {
+        return
+    }
+    let mut i = idx
+    while i + 1 < n {
+        entries.index_set(i, entries.index_get(i + 1))
+        i += 1
+    }
+    let _ = entries.pop()
+}
+
+pub struct IncidentBundleStore {
+    root_dir: String,
+    fs: OsFs,
+    policy: BundleStorePolicy,
+    entries: DomainVec[StoredBundleEntry],
+    evicted_ttl_total: i64,
+    evicted_quota_total: i64,
+    dedup_total: i64,
+    orphaned_tmp_total: i64,
+    index_loaded_cleanly: bool,
+}
+
+impl IncidentBundleStore {
+    pub fn open(root_dir: String, policy: BundleStorePolicy) -> Result[IncidentBundleStore, String] {
+        let fs = OsFs.open(root_dir) catch {
+            return Err("cannot open incident bundle store root directory")
+        }
+        fs.mkdir_all(STORE_BUNDLES_SUBDIR) catch {
+            fs.destroy()
+            return Err("cannot create bundles subdirectory")
+        }
+        if policy.sync_parent_dir {
+            let _ = sync_parent_directory(root_dir)
+        }
+
+        let mut entries = DomainVec[StoredBundleEntry].create()
+        let mut evicted_ttl_total: i64 = 0
+        let mut evicted_quota_total: i64 = 0
+        let mut dedup_total: i64 = 0
+        let mut orphaned_tmp_total: i64 = 0
+        let mut loaded_cleanly = false
+
+        if fs.is_file(STORE_INDEX_FILE) {
+            let idx_read = fs.read_to_string(STORE_INDEX_FILE, ByteSize.b(MAX_STORE_INDEX_BYTES))
+            match idx_read {
+                Ok(raw_idx) => {
+                    match decode_store_index_json(raw_idx) {
+                        Some(parsed) => {
+                            entries.drop()
+                            entries = parsed.entries
+                            evicted_ttl_total = parsed.evicted_ttl_total
+                            evicted_quota_total = parsed.evicted_quota_total
+                            dedup_total = parsed.dedup_total
+                            orphaned_tmp_total = parsed.orphaned_tmp_total
+                            loaded_cleanly = true
+                        },
+                        None => {},
+                    }
+                },
+                Err(_) => {},
+            }
+        }
+
+        return Ok(IncidentBundleStore {
+            root_dir: root_dir,
+            fs: fs,
+            policy: policy,
+            entries: entries,
+            evicted_ttl_total: evicted_ttl_total,
+            evicted_quota_total: evicted_quota_total,
+            dedup_total: dedup_total,
+            orphaned_tmp_total: orphaned_tmp_total,
+            index_loaded_cleanly: loaded_cleanly,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        let IncidentBundleStore { fs, entries, .. } = move self
+        entries.drop()
+        fs.destroy()
+    }
+
+    pub fn bundle_count(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn total_bytes(self) -> i64 {
+        let mut sum: i64 = 0
+        let mut i = 0
+        while i < self.entries.len() {
+            sum += self.entries.index_get(i).byte_size
+            i += 1
+        }
+        return sum
+    }
+
+    pub fn list_entries(self) -> DomainVec[StoredBundleEntry] {
+        let out = DomainVec[StoredBundleEntry].with_capacity(self.entries.len())
+        let mut i = 0
+        while i < self.entries.len() {
+            out.push(self.entries.index_get(i))
+            i += 1
+        }
+        return out
+    }
+
+    fn flush_index_atomic(self) -> bool {
+        let index_json = encode_store_index_json(
+            self.entries,
+            self.evicted_ttl_total,
+            self.evicted_quota_total,
+            self.dedup_total,
+            self.orphaned_tmp_total,
+        )
+        let write_ok = match self.fs.write_atomic(STORE_INDEX_FILE, index_json) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+        if !write_ok {
+            return false
+        }
+        if self.policy.sync_parent_dir {
+            if !sync_parent_directory(self.root_dir) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn write_bundle_file_durable(self, file_name: String, framed_content: String) -> bool {
+        let rel = STORE_BUNDLES_SUBDIR + "/" + file_name
+        let write_ok = match self.fs.write_atomic(rel, framed_content) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+        if !write_ok {
+            return false
+        }
+        if self.policy.sync_parent_dir {
+            let bundles_dir = join_host_path(self.root_dir, STORE_BUNDLES_SUBDIR)
+            if !sync_parent_directory(bundles_dir) {
+                return false
+            }
+        }
+        return true
+    }
+
+    fn evict_expired_internal(mut self, now_ns: i64) -> i64 {
+        if self.policy.ttl_ns <= 0 {
+            return 0
+        }
+        let mut evicted: i64 = 0
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            if now_ns > ent.last_seen_ns && now_ns - ent.last_seen_ns > self.policy.ttl_ns {
+                let rel = STORE_BUNDLES_SUBDIR + "/" + ent.file_name
+                let _ = self.fs.remove(rel)
+                remove_entry_at(mut self.entries, i)
+                evicted += 1
+            } else {
+                i += 1
+            }
+        }
+        if evicted > 0 {
+            self.evicted_ttl_total += evicted
+            if self.policy.sync_parent_dir {
+                let _ = sync_parent_directory(join_host_path(self.root_dir, STORE_BUNDLES_SUBDIR))
+            }
+        }
+        return evicted
+    }
+
+    pub fn evict_expired(mut self, now_ns: i64) -> i64 {
+        let evicted = self.evict_expired_internal(now_ns)
+        if evicted > 0 {
+            let _ = self.flush_index_atomic()
+        }
+        return evicted
+    }
+
+    fn enforce_quota_for_incoming(mut self, incoming_bytes: i64, incoming_count: i64) -> i64 {
+        let mut evicted: i64 = 0
+        while self.entries.len() > 0 &&
+        (self.total_bytes() + incoming_bytes > self.policy.max_total_bytes ||
+         self.entries.len() + incoming_count > self.policy.max_bundles) {
+            // Deterministic eviction: evict UNREADABLE corrupt entries before healthy bundles,
+            // and FIFO by lowest created_ns within the same tier.
+            let mut victim_idx = 0
+            let mut victim_unreadable = self.entries.index_get(0).readability == BundleReadability.Unreadable
+            let mut victim_ts = self.entries.index_get(0).created_ns
+            let mut i = 1
+            while i < self.entries.len() {
+                let ent = self.entries.index_get(i)
+                let is_unr = ent.readability == BundleReadability.Unreadable
+                let better_victim = (is_unr && !victim_unreadable) ||
+                (is_unr == victim_unreadable && ent.created_ns < victim_ts)
+                if better_victim {
+                    victim_idx = i
+                    victim_unreadable = is_unr
+                    victim_ts = ent.created_ns
+                }
+                i += 1
+            }
+            let victim = self.entries.index_get(victim_idx)
+            let rel = STORE_BUNDLES_SUBDIR + "/" + victim.file_name
+            let _ = self.fs.remove(rel)
+            remove_entry_at(mut self.entries, victim_idx)
+            evicted += 1
+        }
+        if evicted > 0 {
+            self.evicted_quota_total += evicted
+            if self.policy.sync_parent_dir {
+                let _ = sync_parent_directory(join_host_path(self.root_dir, STORE_BUNDLES_SUBDIR))
+            }
+        }
+        return evicted
+    }
+
+    fn persist_validated_json(
+        mut self,
+        encoded_json: String,
+        now_ns: i64,
+    ) -> StorePersistResult {
+        let framed = frame_incident_bundle_json(encoded_json)
+        let framed_bytes = byte_len(framed)
+        let content_sha = sha256_hex(encoded_json)
+
+        // Reject oversized bundles BEFORE validation decode and BEFORE evicting existing healthy bundles!
+        if framed_bytes > self.policy.max_single_bundle_bytes ||
+        framed_bytes > self.policy.max_total_bytes ||
+        self.policy.max_bundles <= 0 {
+            return StorePersistResult {
+                status: StorePersistStatus.RejectedOversized,
+                incident_id: "",
+                file_name: "",
+                content_sha256: content_sha,
+                byte_size: framed_bytes,
+                duplicate_count: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "framed bundle exceeds single-bundle or total storage quota",
+            }
+        }
+
+        // Validate bundle structure/integrity before writing to disk.
+        let mut limits = BundleReaderLimits.defaults()
+        if self.policy.max_single_bundle_bytes > limits.max_raw_bundle_bytes {
+            limits.max_raw_bundle_bytes = self.policy.max_single_bundle_bytes
+        }
+        let check_reader = open_incident_bundle(encoded_json, limits)
+        let r_readability = check_reader.readability()
+        let inc_id = check_reader.incident_id_str()
+        let build_id = check_reader.build_id_str()
+        let schema = check_reader.schema_version()
+        let trig_src = check_reader.trigger_source_str()
+        let trig_fp = check_reader.trigger_fingerprint_u64()
+        let reject_reason = check_reader.reject_reason_code()
+        check_reader.destroy()
+
+        if r_readability == BundleReadability.Unreadable {
+            return StorePersistResult {
+                status: StorePersistStatus.RejectedInvalidBundle,
+                incident_id: inc_id,
+                file_name: "",
+                content_sha256: "",
+                byte_size: 0,
+                duplicate_count: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "refusing to persist unreadable bundle: " + reject_reason,
+            }
+        }
+
+        // 1. Run TTL expiry eviction first.
+        let evicted_ttl = self.evict_expired_internal(now_ns)
+
+        // 2. Deduplication check (exact content digest OR fingerprint within dedup_window_ns).
+        let dedup_key = make_dedup_key(build_id, trig_src, trig_fp)
+        let mut di = 0
+        while di < self.entries.len() {
+            let existing = self.entries.index_get(di)
+            let exact_match = existing.content_sha256 == content_sha
+            let fp_match = self.policy.dedup_window_ns > 0 &&
+            existing.dedup_key == dedup_key &&
+            now_ns >= existing.last_seen_ns &&
+            now_ns - existing.last_seen_ns <= self.policy.dedup_window_ns
+            if exact_match || fp_match {
+                let mut updated = existing
+                updated.duplicate_count += 1
+                if now_ns > updated.last_seen_ns {
+                    updated.last_seen_ns = now_ns
+                }
+                let mut entries_ref = self.entries
+                entries_ref.index_set(di, updated)
+                self.dedup_total += 1
+                if !self.flush_index_atomic() {
+                    return StorePersistResult {
+                        status: StorePersistStatus.IoError,
+                        incident_id: updated.incident_id,
+                        file_name: updated.file_name,
+                        content_sha256: updated.content_sha256,
+                        byte_size: updated.byte_size,
+                        duplicate_count: updated.duplicate_count,
+                        evicted_ttl_count: evicted_ttl,
+                        evicted_quota_count: 0,
+                        store_total_bytes: self.total_bytes(),
+                        store_bundle_count: self.entries.len(),
+                        error_detail: "failed to flush store index after dedup",
+                    }
+                }
+                return StorePersistResult {
+                    status: StorePersistStatus.Deduplicated,
+                    incident_id: updated.incident_id,
+                    file_name: updated.file_name,
+                    content_sha256: updated.content_sha256,
+                    byte_size: updated.byte_size,
+                    duplicate_count: updated.duplicate_count,
+                    evicted_ttl_count: evicted_ttl,
+                    evicted_quota_count: 0,
+                    store_total_bytes: self.total_bytes(),
+                    store_bundle_count: self.entries.len(),
+                    error_detail: "",
+                }
+            }
+            di += 1
+        }
+
+        // 3. Enforce storage byte & count quotas (evict oldest entries).
+        let evicted_quota = self.enforce_quota_for_incoming(framed_bytes, 1)
+
+        // 4. Atomic durable write (temp file + file fsync + rename + parent-dir fsync).
+        let file_name = sanitize_bundle_filename(inc_id, content_sha)
+        if !self.write_bundle_file_durable(file_name, framed) {
+            return StorePersistResult {
+                status: StorePersistStatus.IoError,
+                incident_id: inc_id,
+                file_name: file_name,
+                content_sha256: content_sha,
+                byte_size: framed_bytes,
+                duplicate_count: 0,
+                evicted_ttl_count: evicted_ttl,
+                evicted_quota_count: evicted_quota,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "atomic write or parent-dir fsync failed",
+            }
+        }
+
+        // Replace existing index entry if same incident_id/file_name, else append.
+        let new_entry = StoredBundleEntry {
+            incident_id: inc_id,
+            file_name: file_name,
+            created_ns: now_ns,
+            last_seen_ns: now_ns,
+            byte_size: framed_bytes,
+            content_sha256: content_sha,
+            dedup_key: dedup_key,
+            duplicate_count: 1,
+            build_id: build_id,
+            schema: schema,
+            readability: r_readability,
+        }
+        let mut entries_ref = self.entries
+        let mut replaced = false
+        let mut ri = 0
+        while ri < entries_ref.len() {
+            if entries_ref.index_get(ri).file_name == file_name {
+                entries_ref.index_set(ri, new_entry)
+                replaced = true
+                break
+            }
+            ri += 1
+        }
+        if !replaced {
+            self.entries.push(new_entry)
+        }
+
+        if !self.flush_index_atomic() {
+            return StorePersistResult {
+                status: StorePersistStatus.IoError,
+                incident_id: inc_id,
+                file_name: file_name,
+                content_sha256: content_sha,
+                byte_size: framed_bytes,
+                duplicate_count: 1,
+                evicted_ttl_count: evicted_ttl,
+                evicted_quota_count: evicted_quota,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "failed to flush store index",
+            }
+        }
+
+        return StorePersistResult {
+            status: StorePersistStatus.Persisted,
+            incident_id: inc_id,
+            file_name: file_name,
+            content_sha256: content_sha,
+            byte_size: framed_bytes,
+            duplicate_count: 1,
+            evicted_ttl_count: evicted_ttl,
+            evicted_quota_count: evicted_quota,
+            store_total_bytes: self.total_bytes(),
+            store_bundle_count: self.entries.len(),
+            error_detail: "",
+        }
+    }
+
+    // Redacts sensitive fields per `redaction` policy BEFORE persisting so raw secrets never hit disk.
+    pub fn persist_container(
+        mut self,
+        container: IncidentBundleContainer,
+        now_ns: i64,
+        redaction: BundleRedactionPolicy,
+    ) -> StorePersistResult {
+        let safe_container = redact_incident_bundle(container, redaction)
+        let encoded = encode_incident_bundle(safe_container)
+        safe_container.destroy()
+        return self.persist_validated_json(encoded, now_ns)
+    }
+
+    // Persists an already-encoded bundle JSON, validating integrity BEFORE redacting so
+    // tampered digests are never silently repaired during redaction.
+    pub fn persist_encoded_json(
+        mut self,
+        raw_json: String,
+        now_ns: i64,
+        redaction: BundleRedactionPolicy,
+    ) -> StorePersistResult {
+        let mut limits = BundleReaderLimits.defaults()
+        if self.policy.max_single_bundle_bytes > limits.max_raw_bundle_bytes {
+            limits.max_raw_bundle_bytes = self.policy.max_single_bundle_bytes
+        }
+        let pre_reader = open_incident_bundle(raw_json, limits)
+        let pre_readability = pre_reader.readability()
+        let pre_reject = pre_reader.reject_reason_code()
+        let mut pre_tampered_component = false
+        let mut fi = 0
+        while fi < pre_reader.finding_count() {
+            let f = pre_reader.finding_at(fi)
+            if f.kind == ValidationIssueKind.DigestMismatch || f.kind == ValidationIssueKind.LengthMismatch {
+                pre_tampered_component = true
+                break
+            }
+            fi += 1
+        }
+        pre_reader.destroy()
+        if pre_readability == BundleReadability.Unreadable || pre_tampered_component {
+            let detail = if pre_readability == BundleReadability.Unreadable {
+                "refusing to persist unreadable bundle: " + pre_reject
+            } else {
+                "refusing to persist bundle with tampered component digest or length"
+            }
+            return StorePersistResult {
+                status: StorePersistStatus.RejectedInvalidBundle,
+                incident_id: "",
+                file_name: "",
+                content_sha256: "",
+                byte_size: 0,
+                duplicate_count: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: detail,
+            }
+        }
+        let unwrapped = unwrap_framed_incident_bundle(raw_json) catch err_kind {
+            return StorePersistResult {
+                status: StorePersistStatus.RejectedInvalidBundle,
+                incident_id: "",
+                file_name: "",
+                content_sha256: "",
+                byte_size: 0,
+                duplicate_count: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "invalid bundle framing: " + validation_issue_name(err_kind),
+            }
+        }
+        if !redaction.enabled {
+            return self.persist_validated_json(unwrapped, now_ns)
+        }
+        let decoded = decode_bundle_container(unwrapped, limits) catch err_kind {
+            return StorePersistResult {
+                status: StorePersistStatus.RejectedInvalidBundle,
+                incident_id: "",
+                file_name: "",
+                content_sha256: "",
+                byte_size: 0,
+                duplicate_count: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                store_total_bytes: self.total_bytes(),
+                store_bundle_count: self.entries.len(),
+                error_detail: "invalid bundle json: " + validation_issue_name(err_kind),
+            }
+        }
+        return self.persist_container(decoded, now_ns, redaction)
+    }
+
+    // Crash/truncation recovery & integrity audit across the on-disk `bundles/` directory:
+    // - Removes orphaned mid-write temp/part files.
+    // - Re-validates every committed bundle file with the independent reader.
+    // - Rebuilds `index.json` atomically while preserving existing timestamps/dedup counts.
+    pub fn recover_and_audit(
+        mut self,
+        now_ns: i64,
+        limits: BundleReaderLimits,
+    ) -> StoreRecoveryReport {
+        let mut recovered_complete: i64 = 0
+        let mut recovered_partial: i64 = 0
+        let mut unreadable_quarantined: i64 = 0
+        let mut orphaned_tmp_removed: i64 = 0
+
+        let dir_res = File.open(self.fs, STORE_BUNDLES_SUBDIR, OpenOptions.read_only())
+        let dir = dir_res catch {
+            return StoreRecoveryReport {
+                recovered_complete: 0,
+                recovered_partial: 0,
+                unreadable_quarantined: 0,
+                orphaned_tmp_removed: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                index_rebuilt: false,
+            }
+        }
+        let rd_res = dir.readdir(4096)
+        dir.drop()
+        let rd = rd_res catch {
+            return StoreRecoveryReport {
+                recovered_complete: 0,
+                recovered_partial: 0,
+                unreadable_quarantined: 0,
+                orphaned_tmp_removed: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                index_rebuilt: false,
+            }
+        }
+        let dir_entries = rd.into_entries() catch {
+            return StoreRecoveryReport {
+                recovered_complete: 0,
+                recovered_partial: 0,
+                unreadable_quarantined: 0,
+                orphaned_tmp_removed: 0,
+                evicted_ttl_count: 0,
+                evicted_quota_count: 0,
+                index_rebuilt: false,
+            }
+        }
+        defer dir_entries.drop()
+
+        let rebuilt = DomainVec[StoredBundleEntry].create()
+        let mut i = 0
+        while i < dir_entries.len() {
+            let de = dir_entries[i]
+            let is_file = match de.kind { FileKind.File => true, _ => false }
+            if is_file {
+                let rel = STORE_BUNDLES_SUBDIR + "/" + de.name
+                if is_orphan_temp_filename(de.name) {
+                    if self.fs.remove(rel).is_ok() {
+                        orphaned_tmp_removed += 1
+                    }
+                } else if is_bundle_filename(de.name) {
+                    let reader = open_bundle_from_osfs(self.fs, rel, limits)
+                    let rd_status = reader.readability()
+                    let inc_id = reader.incident_id_str()
+                    let b_id = reader.build_id_str()
+                    let b_schema = reader.schema_version()
+                    let t_src = reader.trigger_source_str()
+                    let t_fp = reader.trigger_fingerprint_u64()
+                    reader.destroy()
+
+                    // Find prior index metadata if available.
+                    let mut prior_created = now_ns
+                    let mut prior_last_seen = now_ns
+                    let mut prior_dup: i64 = 1
+                    let mut pi = 0
+                    while pi < self.entries.len() {
+                        let pe = self.entries.index_get(pi)
+                        if pe.file_name == de.name {
+                            prior_created = pe.created_ns
+                            prior_last_seen = pe.last_seen_ns
+                            prior_dup = pe.duplicate_count
+                            break
+                        }
+                        pi += 1
+                    }
+
+                    let max_b: u64 = if limits.max_raw_bundle_bytes > 0 {
+                        builtin.lossy_to[u64](limits.max_raw_bundle_bytes)
+                    } else {
+                        1048576
+                    }
+                    let mut f_size: i64 = 0
+                    let mut f_sha = ""
+                    match self.fs.read_to_string(rel, ByteSize.b(max_b)) {
+                        Ok(txt) => {
+                            f_size = byte_len(txt)
+                            let unwrapped = unwrap_framed_incident_bundle(txt) catch { txt }
+                            f_sha = sha256_hex(unwrapped)
+                        },
+                        Err(_) => {
+                            // Fall back to stat metadata so binary/oversized corrupt files still account against quota.
+                            match File.open(self.fs, rel, OpenOptions.read_only()) {
+                                Ok(fh) => {
+                                    match fh.metadata() {
+                                        Ok(meta) => { f_size = builtin.lossy_to[i64](meta.size()) },
+                                        Err(_) => {},
+                                    }
+                                    fh.drop()
+                                },
+                                Err(_) => {},
+                            }
+                        },
+                    }
+
+                    if rd_status == BundleReadability.Complete {
+                        recovered_complete += 1
+                    } else if rd_status == BundleReadability.Partial {
+                        recovered_partial += 1
+                    } else {
+                        unreadable_quarantined += 1
+                    }
+
+                    rebuilt.push(StoredBundleEntry {
+                        incident_id: if byte_len(inc_id) > 0 { inc_id } else { de.name },
+                        file_name: de.name,
+                        created_ns: prior_created,
+                        last_seen_ns: prior_last_seen,
+                        byte_size: f_size,
+                        content_sha256: f_sha,
+                        dedup_key: make_dedup_key(b_id, t_src, t_fp),
+                        duplicate_count: prior_dup,
+                        build_id: b_id,
+                        schema: b_schema,
+                        readability: rd_status,
+                    })
+                }
+            }
+            i += 1
+        }
+
+        // Replace in-memory entries with reconciled disk view.
+        while self.entries.len() > 0 {
+            let _ = self.entries.pop()
+        }
+        let mut k = 0
+        while k < rebuilt.len() {
+            self.entries.push(rebuilt.index_get(k))
+            k += 1
+        }
+        rebuilt.drop()
+
+        self.orphaned_tmp_total += orphaned_tmp_removed
+        let evicted_ttl = self.evict_expired_internal(now_ns)
+        let evicted_quota = self.enforce_quota_for_incoming(0, 0)
+        let flushed = self.flush_index_atomic()
+        self.index_loaded_cleanly = flushed
+
+        return StoreRecoveryReport {
+            recovered_complete: recovered_complete,
+            recovered_partial: recovered_partial,
+            unreadable_quarantined: unreadable_quarantined,
+            orphaned_tmp_removed: orphaned_tmp_removed,
+            evicted_ttl_count: evicted_ttl,
+            evicted_quota_count: evicted_quota,
+            index_rebuilt: flushed,
+        }
+    }
+
+    pub fn open_bundle(self, incident_id: String, limits: BundleReaderLimits) -> OfflineBundleReader {
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            if ent.incident_id == incident_id {
+                return open_bundle_from_osfs(self.fs, STORE_BUNDLES_SUBDIR + "/" + ent.file_name, limits)
+            }
+            i += 1
+        }
+        return open_rejected_bundle_reader(
+            limits,
+            ValidationIssueKind.ComponentMissing,
+            "incident_id not found in store: " + incident_id,
+        )
+    }
+
+    pub fn open_bundle_file(self, rel_path: String, limits: BundleReaderLimits) -> OfflineBundleReader {
+        return open_bundle_from_osfs(self.fs, rel_path, limits)
+    }
+}

@@ -464,6 +464,8 @@ foreach(_fixture IN ITEMS
     rt_obs_event_ledger
     obs_capture_integration
     runtime_diag/live_provider_adapter
+    runtime_diag/incident_bundle
+    runtime_diag/incident_bundle_persist
     runtime_diag/incident_consumer_adapter
     runtime_diag/diagnostic_playbook
     mem_v051_support_matrix)
