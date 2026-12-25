@@ -1032,6 +1032,20 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         } else { HIR_NONE }
                         let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                         cur_st = next_st
+                        if p_exp != HIR_NONE && hir.pool.is_callable(p_exp) {
+                            let aty = hir.exprs.index_get(hir_i64(ae)).type_id
+                            if !hir.pool.types_compatible(p_exp, aty) {
+                                let is_scoped_esc = hir.pool.is_callable_scoped_escape(p_exp, aty)
+                                if !(is_scoped_esc && str_eq(hir.module.pkg_name, "std.task")) {
+                                    let ecode = if is_scoped_esc { "E0933" }
+                                        else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
+                                        else { "E0202" }
+                                    hir.diags.error(ecode, node.span,
+                                        "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` expects `" +
+                                        hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                                }
+                            }
+                        }
                         if is_mut_arg {
                             let mut ex = hir.exprs.index_get(hir_i64(ae))
                             ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
@@ -1198,6 +1212,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 defer args_out.destroy()
                 if tm.has_self { args_out.push(recv_e) }
                 let p_off: i64 = if tm.has_self { 1 } else { 0 }
+                let mut tm_cb_susp_mask: u64 = 0
                 let mut ai: i64 = 0
                 while ai < a_len {
                     let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
@@ -1207,12 +1222,34 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     } else { HIR_NONE }
                     let (ae, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
                     cur_st = next_st
+                    if p_exp != HIR_NONE && hir.pool.is_callable(p_exp) {
+                        let aty = hir.exprs.index_get(hir_i64(ae)).type_id
+                        if !hir.pool.types_compatible(p_exp, aty) {
+                            let is_scoped_esc = hir.pool.is_callable_scoped_escape(p_exp, aty)
+                            if !(is_scoped_esc && str_eq(hir.module.pkg_name, "std.task")) {
+                                let ecode = if is_scoped_esc { "E0933" }
+                                    else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
+                                    else { "E0202" }
+                                hir.diags.error(ecode, node.span,
+                                    "argument " + hir_fmt_i64(ai + 1) + " of trait method `" + mname + "` expects `" +
+                                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                            }
+                        }
+                    }
+                    if p_idx < 64 && (tm.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
+                        if expr_may_suspend_as_callback(hir, cur_st, ae) {
+                            tm_cb_susp_mask = tm_cb_susp_mask | (1 << builtin.bitcast[u64](p_idx))
+                        }
+                    }
                     if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
                         implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
                         mark_mut_argument(hir, ae, is_mut_arg)
                     }
                     args_out.push(ae)
                     ai += 1
+                }
+                if tm.effects_of_param_mask != 0 && tm_cb_susp_mask != 0 {
+                    cur_st = hir_mark_direct_suspend(cur_st, mname + "(suspending callback)")
                 }
                 let as_ = hir.push_extra_vec(args_out)
                 let tm_ret_ty = tm.ret_type
@@ -1663,6 +1700,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     if str_eq(direct_name, "spawn") && a_len >= 1 && !st.lookup_local("spawn").is_some() {
         let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
         let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, HIR_NONE)
+        let e0_ty = hir.exprs.index_get(hir_i64(e0)).type_id
+        hir_check_scoped_fn_escape(hir, e0, node.span, "passed to `spawn`")
         let cid = find_closure_id_for_expr(hir, e0)
         if cid != HIR_NONE {
             let ci = hir.closures.index_get(hir_i64(cid))
@@ -1670,7 +1709,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir.diags.error("E0945", node.span,
                     "closure passed to `spawn` is not `Send` (captures `@thread_bound`, raw pointer, or exclusive `mut` state)")
             }
-        } else if !hir.pool.is_send(hir.exprs.index_get(hir_i64(e0)).type_id) {
+        } else if !hir.pool.is_send(e0_ty) {
             hir.diags.error("E0945", node.span, "value passed to `spawn` is not `Send`")
         }
         let s_args = DomainVec[u32].with_capacity(1)
@@ -1855,10 +1894,15 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                 hir.pool.type_row(p_exp).first
             } else { p_exp }
             if !hir.pool.types_compatible(cmp_exp, aty) {
-                let ecode = if hir.pool.is_callable_effect_mismatch(cmp_exp, aty) { "E0729" } else { "E0202" }
-                hir.diags.error(ecode, span,
-                    "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " expects `" +
-                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                let is_scoped_esc = hir.pool.is_callable_scoped_escape(cmp_exp, aty)
+                if !(is_scoped_esc && str_eq(hir.module.pkg_name, "std.task")) {
+                    let ecode = if is_scoped_esc { "E0933" }
+                        else if hir.pool.is_callable_effect_mismatch(cmp_exp, aty) { "E0729" }
+                        else { "E0202" }
+                    hir.diags.error(ecode, span,
+                        "argument " + hir_fmt_i64(ai + 1) + " of " + callee_label + " expects `" +
+                        hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                }
             }
         }
         args_out.push(ae)
@@ -2968,11 +3012,16 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(p_exp) && !hir.pool.is_error_or_unknown(aty) &&
            hir.pool.type_row(p_exp).kind != HIR_TY_PARAM && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" } else { "E0202" }
-            hir.diags.error(ecode, node.span,
-                "argument " + hir_fmt_i64(ai + 1) + " of method `" + mname + "` expects `" +
-                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-            had_arg_error = true
+            let is_scoped_esc = hir.pool.is_callable_scoped_escape(p_exp, aty)
+            if !(is_scoped_esc && str_eq(hir.module.pkg_name, "std.task")) {
+                let ecode = if is_scoped_esc { "E0933" }
+                    else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
+                    else { "E0202" }
+                hir.diags.error(ecode, node.span,
+                    "argument " + hir_fmt_i64(ai + 1) + " of method `" + mname + "` expects `" +
+                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                had_arg_error = true
+            }
         }
         if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
             implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
@@ -3137,16 +3186,21 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
         if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" } else { "E0202" }
-            hir.diags.error(ecode, node.span,
-                "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
-                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-            had_arg_error = true
+            let is_scoped_esc = hir.pool.is_callable_scoped_escape(p_exp, aty)
+            if !(is_scoped_esc && str_eq(hir.module.pkg_name, "std.task")) {
+                let ecode = if is_scoped_esc { "E0933" }
+                    else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
+                    else { "E0202" }
+                hir.diags.error(ecode, node.span,
+                    "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
+                    hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+                had_arg_error = true
+            }
         }
         if f.is_extern {
             hir_check_extern_c_call_arg(hir, cur_st, direct_name, f.name_sym, ae, p_exp, node.span)
         }
-        if fmeta.is_callback_send && hir.pool.is_callable(aty) {
+        if !had_arg_error && fmeta.is_callback_send && hir.pool.is_callable(aty) {
             let cid = find_closure_id_for_expr(hir, ae)
             if cid != HIR_NONE && !hir.closures.index_get(hir_i64(cid)).is_send {
                 hir.diags.error("E0945", node.span,

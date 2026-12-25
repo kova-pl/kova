@@ -354,6 +354,10 @@ pub struct ParsedAnnInfo {
     pub allow_unbounded_arena: bool,
     pub is_callback_send: bool,
     pub is_callback_sync: bool,
+    pub has_scoped_ann: bool,
+    pub callback_send_names: DomainVec[String],
+    pub callback_sync_names: DomainVec[String],
+    pub scoped_names: DomainVec[String],
     pub has_effects_of: bool,
     pub effects_of_names: DomainVec[String],
     pub derived_traits: DomainVec[String],
@@ -389,6 +393,10 @@ impl ParsedAnnInfo {
             allow_unbounded_arena: false,
             is_callback_send: false,
             is_callback_sync: false,
+            has_scoped_ann: false,
+            callback_send_names: DomainVec[String].with_capacity(2),
+            callback_sync_names: DomainVec[String].with_capacity(2),
+            scoped_names: DomainVec[String].with_capacity(2),
             has_effects_of: false,
             effects_of_names: DomainVec[String].with_capacity(4),
             derived_traits: DomainVec[String].with_capacity(4),
@@ -399,6 +407,9 @@ impl ParsedAnnInfo {
     }
 
     pub fn destroy(self) -> void {
+        self.callback_send_names.destroy()
+        self.callback_sync_names.destroy()
+        self.scoped_names.destroy()
         self.effects_of_names.destroy()
         self.derived_traits.destroy()
     }
@@ -573,7 +584,8 @@ fn hir_builtin_annotation_targets(name: String) -> u32 {
        str_eq(name, "requires") || str_eq(name, "ensures") {
         return HIR_ANN_TGT_FN
     }
-    if str_eq(name, "no_suspend") || str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "io") {
+    if str_eq(name, "no_suspend") || str_eq(name, "pure") || str_eq(name, "no_alloc") ||
+       str_eq(name, "io") || str_eq(name, "no_io") || str_eq(name, "no_panic") {
         return HIR_ANN_TGT_FN | HIR_ANN_TGT_TRAIT | HIR_ANN_TGT_IMPL
     }
     if str_eq(name, "tls") || str_eq(name, "thread_local") {
@@ -1028,10 +1040,44 @@ pub fn hir_parse_annotations(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                 info.effect_flags = info.effect_flags | HIR_EFF_NO_ALLOC
             } else if str_eq(name, "io") {
                 info.effect_flags = info.effect_flags | HIR_EFF_IO
-            } else if str_eq(name, "callback_send") {
-                info.is_callback_send = true
-            } else if str_eq(name, "callback_sync") {
-                info.is_callback_sync = true
+            } else if str_eq(name, "no_io") {
+                info.effect_flags = info.effect_flags | HIR_EFF_NO_IO
+            } else if str_eq(name, "no_panic") {
+                info.effect_flags = info.effect_flags | HIR_EFF_NO_PANIC
+            } else if str_eq(name, "callback_send") || str_eq(name, "callback_sync") || str_eq(name, "scoped") {
+                let target_vec = if str_eq(name, "callback_send") {
+                    info.is_callback_send = true
+                    info.callback_send_names
+                } else if str_eq(name, "callback_sync") {
+                    info.is_callback_sync = true
+                    info.callback_sync_names
+                } else {
+                    info.has_scoped_ann = true
+                    info.scoped_names
+                }
+                if has_args {
+                    if let Some(st) = stream_opt {
+                        let mut k = arg_start
+                        while k < arg_end && k < st.len() {
+                            if st.kinds.index_get(k) == TOK_IDENT {
+                                target_vec.push(st.texts.index_get(k))
+                            }
+                            k += 1
+                        }
+                    } else if ann.data3 != AST_NONE {
+                        let raw = arena.str_at(ann.data3)
+                        let rlen = str_len(raw)
+                        let mut rpos: i64 = 0
+                        while rpos < rlen {
+                            while rpos < rlen && (str_at(raw, rpos) == 32 || str_at(raw, rpos) == 44) { rpos += 1 }
+                            let rstart = rpos
+                            while rpos < rlen && str_at(raw, rpos) != 32 && str_at(raw, rpos) != 44 { rpos += 1 }
+                            if rpos > rstart {
+                                target_vec.push(str_slice(raw, rstart, rpos))
+                            }
+                        }
+                    }
+                }
             }
         } else if hir_is_trusted_std_pkg(hir.module.pkg_name) && hir_is_compiler_owned_std_annotation(name) {
             info.stripped_count += 1
@@ -1650,9 +1696,14 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
     let mut fkind: u16 = HIR_FN_KIND_FN
     while true {
         if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 11, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "scoped ") { fkind = fkind | HIR_FN_KIND_SCOPED; fn_key = str_slice(fn_key, 7, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "send ") { fkind = fkind | HIR_FN_KIND_SEND; fn_key = str_slice(fn_key, 5, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "sync ") { fkind = fkind | HIR_FN_KIND_SYNC; fn_key = str_slice(fn_key, 5, str_len(fn_key)); continue }
         if str_starts_with(fn_key, "@pure ") { fkind = fkind | HIR_FN_KIND_PURE; fn_key = str_slice(fn_key, 6, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "@no_io ") { fkind = fkind | HIR_FN_KIND_NO_IO; fn_key = str_slice(fn_key, 7, str_len(fn_key)); continue }
         if str_starts_with(fn_key, "@no_alloc ") { fkind = fkind | HIR_FN_KIND_NO_ALLOC; fn_key = str_slice(fn_key, 10, str_len(fn_key)); continue }
         if str_starts_with(fn_key, "@no_suspend ") { fkind = fkind | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 12, str_len(fn_key)); continue }
+        if str_starts_with(fn_key, "@no_panic ") { fkind = fkind | HIR_FN_KIND_NO_PANIC; fn_key = str_slice(fn_key, 10, str_len(fn_key)); continue }
         break
     }
     if str_starts_with(fn_key, "once ") { fkind = fkind | HIR_FN_KIND_ONCE_FN; fn_key = str_slice(fn_key, 5, str_len(fn_key)) }
@@ -2087,6 +2138,9 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let mut fn_kind: u16 = HIR_FN_KIND_FN
         if (node.flags & AST_FLAG_ONCE) != 0 { fn_kind = fn_kind | HIR_FN_KIND_ONCE_FN }
         else if (node.flags & AST_FLAG_MUT) != 0 { fn_kind = fn_kind | HIR_FN_KIND_MUT_FN }
+        if (node.data1 & AST_FNCAP_SCOPED) != 0 { fn_kind = fn_kind | HIR_FN_KIND_SCOPED }
+        if (node.data1 & AST_FNCAP_SEND) != 0 { fn_kind = fn_kind | HIR_FN_KIND_SEND }
+        if (node.data1 & AST_FNCAP_SYNC) != 0 { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
         if (node.flags & AST_FLAG_EXTERN) != 0 {
             fn_kind = fn_kind | HIR_FN_KIND_EXTERN
             let abi_str = if abi_id != AST_NONE { hir_strip_quotes(arena.str_at(abi_id)) } else { "C" }
@@ -2102,8 +2156,14 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             if (ann_info.effect_flags & HIR_EFF_PURE) != 0 {
                 fn_kind = fn_kind | HIR_FN_KIND_PURE
             }
+            if (ann_info.effect_flags & HIR_EFF_NO_IO) != 0 {
+                fn_kind = fn_kind | HIR_FN_KIND_NO_IO
+            }
             if (ann_info.effect_flags & HIR_EFF_NO_ALLOC) != 0 {
                 fn_kind = fn_kind | HIR_FN_KIND_NO_ALLOC
+            }
+            if (ann_info.effect_flags & HIR_EFF_NO_PANIC) != 0 {
+                fn_kind = fn_kind | HIR_FN_KIND_NO_PANIC
             }
             ann_info.destroy()
         }
@@ -2560,6 +2620,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                     has_self: p_len > 0,
                     is_mut_self: false,
                     is_no_suspend: false,
+                    effects_of_param_mask: 0,
                     span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
                 })
                 tm_count += 1

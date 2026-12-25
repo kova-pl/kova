@@ -814,7 +814,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let init_ty = init_row.type_id
         if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) &&
            !(st1.is_comptime && hir.pool.is_int(declared_ty) && hir.pool.is_int(init_ty)) {
-            let ecode = if hir.pool.is_callable_effect_mismatch(declared_ty, init_ty) { "E0729" } else { "E0202" }
+            let ecode = if hir.pool.is_callable_scoped_escape(declared_ty, init_ty) { "E0933" }
+                else if hir.pool.is_callable_effect_mismatch(declared_ty, init_ty) { "E0729" }
+                else { "E0202" }
             hir.diags.error(ecode, sn.span,
                 "`let` initializer type mismatch: expected `" + hir.pool.canonical_type_key(declared_ty) +
                 "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
@@ -874,7 +876,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let rhs_ty = hir.exprs.index_get(hir_i64(rhs_e)).type_id
         if !hir.pool.types_compatible(lhs_row.type_id, rhs_ty) &&
            !(st2.is_comptime && hir.pool.is_int(lhs_row.type_id) && hir.pool.is_int(rhs_ty)) {
-            let ecode = if hir.pool.is_callable_effect_mismatch(lhs_row.type_id, rhs_ty) { "E0729" } else { "E0202" }
+            let ecode = if hir.pool.is_callable_scoped_escape(lhs_row.type_id, rhs_ty) { "E0933" }
+                else if hir.pool.is_callable_effect_mismatch(lhs_row.type_id, rhs_ty) { "E0729" }
+                else { "E0202" }
             hir.diags.error(ecode, sn.span,
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
                 "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
@@ -883,6 +887,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
            lhs_row.kind == HIR_EXPR_INDEX ||
            (lhs_row.kind == HIR_EXPR_UNARY && hir_i64(lhs_row.data0) == TOK_STAR) {
             hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
+            hir_check_scoped_fn_escape(hir, rhs_e, sn.span, "stored via assignment")
         }
         let sid = hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, sn.span, sn.data0, lhs_e, rhs_e, 0)
         return (sid, HIR_TID_VOID, st2)
@@ -927,10 +932,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 }
             }
             if st1.ret_type != HIR_NONE && !hir.pool.types_compatible(st1.ret_type, vty) {
-                let ecode = if hir.pool.is_callable_effect_mismatch(st1.ret_type, vty) { "E0729" } else { "E0202" }
+                let ecode = if hir.pool.is_callable_scoped_escape(st1.ret_type, vty) { "E0933" }
+                    else if hir.pool.is_callable_effect_mismatch(st1.ret_type, vty) { "E0729" }
+                    else { "E0202" }
                 hir.diags.error(ecode, sn.span,
                     "return type mismatch: expected `" + hir.pool.canonical_type_key(st1.ret_type) +
                     "`, got `" + hir.pool.canonical_type_key(vty) + "`")
+            } else {
+                hir_check_scoped_fn_escape(hir, val_e, sn.span, "returned from function")
             }
             hir_check_effects_of_escape(hir, val_e, sn.span, "returned from function")
         } else if st1.ret_type == HIR_NONE && st1.closure_frames.len() > 0 {
@@ -2572,9 +2581,29 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
                 }
             }
             if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
-                let (rb, _bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+                let (rb, bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
                 root_blk = rb
                 st_done = st_b
+                if rb != HIR_NONE && hir_i64(rb) < hir.blocks.len() && f.ret_type != HIR_TID_VOID {
+                    let rblk = hir.blocks.index_get(hir_i64(rb))
+                    if rblk.tail_expr != HIR_NONE && hir_i64(rblk.tail_expr) < hir.exprs.len() {
+                        let tspan = hir.exprs.index_get(hir_i64(rblk.tail_expr)).span
+                        if !hir.pool.is_error_or_unknown(f.ret_type) && !hir.pool.is_error_or_unknown(bty) &&
+                           !hir.pool.types_compatible(f.ret_type, bty) {
+                            if hir.pool.is_callable_scoped_escape(f.ret_type, bty) {
+                                hir.diags.error("E0933", tspan,
+                                    "return type mismatch: expected `" + hir.pool.canonical_type_key(f.ret_type) +
+                                    "`, got `" + hir.pool.canonical_type_key(bty) + "`")
+                            } else if hir.pool.is_callable_effect_mismatch(f.ret_type, bty) {
+                                hir.diags.error("E0729", tspan,
+                                    "return type mismatch: expected `" + hir.pool.canonical_type_key(f.ret_type) +
+                                    "`, got `" + hir.pool.canonical_type_key(bty) + "`")
+                            }
+                        } else {
+                            hir_check_scoped_fn_escape(hir, rblk.tail_expr, tspan, "return")
+                        }
+                    }
+                }
             }
         }
 

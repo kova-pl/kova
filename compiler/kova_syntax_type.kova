@@ -258,24 +258,35 @@ pub fn is_bracket_lookahead_decl_sync_kw_at(p: SyntaxParser, idx: i64) -> bool {
         if p.token_kind_at(next) == TOK_STR {
             next += 1
         }
-        while p.token_kind_at(next) == TOK_AT {
-            next += 1
-            if p.token_kind_at(next) != TOK_IDENT { break }
-            next += 1
-            while p.token_kind_at(next) == TOK_DOT && p.token_kind_at(next + 1) == TOK_IDENT {
-                next += 2
-            }
-            if p.token_kind_at(next) == TOK_LPAREN {
+        while true {
+            if p.token_kind_at(next) == TOK_AT {
                 next += 1
-                let mut pdepth: i64 = 1
-                while pdepth > 0 {
-                    let pk = p.token_kind_at(next)
-                    if pk == TOK_EOF { return true }
-                    if pk == TOK_LPAREN { pdepth += 1 }
-                    else if pk == TOK_RPAREN { pdepth -= 1 }
-                    next += 1
+                if p.token_kind_at(next) != TOK_IDENT { break }
+                next += 1
+                while p.token_kind_at(next) == TOK_DOT && p.token_kind_at(next + 1) == TOK_IDENT {
+                    next += 2
                 }
+                if p.token_kind_at(next) == TOK_LPAREN {
+                    next += 1
+                    let mut pdepth: i64 = 1
+                    while pdepth > 0 {
+                        let pk = p.token_kind_at(next)
+                        if pk == TOK_EOF { return true }
+                        if pk == TOK_LPAREN { pdepth += 1 }
+                        else if pk == TOK_RPAREN { pdepth -= 1 }
+                        next += 1
+                    }
+                }
+                continue
             }
+            if p.token_kind_at(next) == TOK_IDENT &&
+               (str_eq(p.token_text_at(next), "scoped") ||
+                str_eq(p.token_text_at(next), "send") ||
+                str_eq(p.token_text_at(next), "sync")) {
+                next += 1
+                continue
+            }
+            break
         }
         if p.token_kind_at(next) == TOK_IDENT &&
             (str_eq(p.token_text_at(next), "mut") || str_eq(p.token_text_at(next), "once")) {
@@ -418,9 +429,63 @@ pub fn bracket_lookahead_matching_end(p: SyntaxParser, lbracket_idx: i64) -> i64
     return p.state.index_get(BCACHE_ENTRIES + idx * BCACHE_STRIDE + 2)
 }
 
+fn is_fn_cap_kw(text: String) -> bool {
+    return str_eq(text, "scoped") || str_eq(text, "send") || str_eq(text, "sync")
+}
+
 fn is_fn_type_modifier_start(p: SyntaxParser) -> bool {
     if p.at_kw("fn") || p.at_kw("extern") || p.peek_kind() == TOK_AT { return true }
     if (p.at_kw("mut") || p.at_kw("once")) && p.at_kw_at(1, "fn") { return true }
+    if p.peek_kind() == TOK_IDENT && is_fn_cap_kw(p.peek_text()) {
+        // Pure lookahead: must reach `fn` after zero or more `scoped`/`send`/`sync`/`extern`/`@ann` + optional `mut`/`once`.
+        // Rejects qualified/generic named types such as `sync.Mutex` or `send[T]`.
+        let mut idx = p.pos()
+        while true {
+            let k = p.token_kind_at(idx)
+            if k == TOK_AT {
+                idx += 1
+                if p.token_kind_at(idx) != TOK_IDENT { return false }
+                idx += 1
+                while p.token_kind_at(idx) == TOK_DOT && p.token_kind_at(idx + 1) == TOK_IDENT {
+                    idx += 2
+                }
+                if p.token_kind_at(idx) == TOK_LPAREN {
+                    idx += 1
+                    let mut pdepth: i64 = 1
+                    while pdepth > 0 {
+                        let pk = p.token_kind_at(idx)
+                        if pk == TOK_EOF { return false }
+                        if pk == TOK_LPAREN { pdepth += 1 }
+                        else if pk == TOK_RPAREN { pdepth -= 1 }
+                        idx += 1
+                    }
+                }
+                continue
+            }
+            if k == TOK_IDENT {
+                let t = p.token_text_at(idx)
+                if is_fn_cap_kw(t) {
+                    let nk = p.token_kind_at(idx + 1)
+                    if nk == TOK_DOT || nk == TOK_COLON_COLON || nk == TOK_LBRACKET {
+                        return false
+                    }
+                    idx += 1
+                    continue
+                }
+                if str_eq(t, "extern") {
+                    idx += 1
+                    if p.token_kind_at(idx) == TOK_STR { idx += 1 }
+                    continue
+                }
+            }
+            break
+        }
+        if p.token_kind_at(idx) == TOK_IDENT &&
+           (str_eq(p.token_text_at(idx), "mut") || str_eq(p.token_text_at(idx), "once")) {
+            idx += 1
+        }
+        return p.token_kind_at(idx) == TOK_IDENT && str_eq(p.token_text_at(idx), "fn")
+    }
     return false
 }
 
@@ -496,19 +561,62 @@ pub fn parse_type_params(p: SyntaxParser) -> u32 {
 
 // ── Function Types (`@no_suspend mut fn(mut i64, String) -> Result[T, E]`) ───
 
-fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
-    let mut flags: u16 = AST_FLAG_NONE
-    let mut abi_id: u32 = AST_NONE
-    if p.consume_kw("extern") {
-        flags = flags | AST_FLAG_EXTERN
-        if p.peek_kind() == TOK_STR {
-            abi_id = p.arena.intern_str(p.peek_text())
-            p.advance()
-        } else {
-            p.error_at(p.pos(), "E0101", "expected quoted ABI string after `extern`")
+fn merge_fn_type_annotations(p: SyntaxParser, start: i64, first_list: u32, second_list: u32) -> u32 {
+    if first_list == AST_NONE { return second_list }
+    if second_list == AST_NONE { return first_list }
+    let items = DomainVec[u32].with_capacity(4)
+    let n1 = p.arena.node(first_list)
+    if n1.kind == AST_LIST {
+        let mut i: i64 = 0
+        while i < syn_to_i64(n1.data1) {
+            items.push(p.arena.extra_at(n1.data0 + syn_to_u32(i)))
+            i += 1
         }
     }
-    let ann_after = if ann_list == AST_NONE && p.peek_kind() == TOK_AT { parse_annotations(p) } else { ann_list }
+    let n2 = p.arena.node(second_list)
+    if n2.kind == AST_LIST {
+        let mut i: i64 = 0
+        while i < syn_to_i64(n2.data1) {
+            items.push(p.arena.extra_at(n2.data0 + syn_to_u32(i)))
+            i += 1
+        }
+    }
+    let out = p.arena.alloc_list(items, p.span_from(start))
+    items.destroy()
+    return out
+}
+
+fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
+    let mut flags: u16 = AST_FLAG_NONE
+    let mut cap_flags: u32 = AST_FNCAP_NONE
+    let mut abi_id: u32 = AST_NONE
+    let mut all_anns: u32 = ann_list
+    while true {
+        if p.consume_kw("extern") {
+            flags = flags | AST_FLAG_EXTERN
+            if p.peek_kind() == TOK_STR {
+                abi_id = p.arena.intern_str(p.peek_text())
+                p.advance()
+            } else {
+                p.error_at(p.pos(), "E0101", "expected quoted ABI string after `extern`")
+            }
+            continue
+        }
+        if p.peek_kind() == TOK_AT {
+            let more_anns = parse_annotations(p)
+            all_anns = merge_fn_type_annotations(p, start, all_anns, more_anns)
+            continue
+        }
+        if p.peek_kind() == TOK_IDENT && is_fn_cap_kw(p.peek_text()) {
+            let kw = p.peek_text()
+            if str_eq(kw, "scoped") { cap_flags = cap_flags | AST_FNCAP_SCOPED }
+            else if str_eq(kw, "send") { cap_flags = cap_flags | AST_FNCAP_SEND }
+            else if str_eq(kw, "sync") { cap_flags = cap_flags | AST_FNCAP_SYNC }
+            p.advance()
+            continue
+        }
+        break
+    }
     if (p.at_kw("once") || p.at_kw("mut")) && p.at_kw_at(1, "fn") {
         if p.consume_kw("once") {
             flags = flags | AST_FLAG_ONCE
@@ -540,13 +648,13 @@ fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
     let hdr = DomainVec[u32].with_capacity(5)
     defer hdr.destroy()
-    hdr.push(ann_after)
+    hdr.push(all_anns)
     hdr.push(abi_id)
     hdr.push(p_start)
     hdr.push(p_len)
     hdr.push(ret_ty)
     let hdr_start = p.arena.push_extra_vec(hdr)
-    return p.arena.alloc_node(AST_TYPE_FN, flags, p.span_from(start), hdr_start, 0, 0, 0)
+    return p.arena.alloc_node(AST_TYPE_FN, flags, p.span_from(start), hdr_start, cap_flags, 0, 0)
 }
 
 // ── Type Arguments (`[T, U, Item = i64, 16]`) ─────────────────────────────────

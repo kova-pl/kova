@@ -489,6 +489,18 @@ pub fn hir_check_effects_of_escape(hir: TypedHir, expr_id: ExprId, span: AstSpan
     }
 }
 
+pub fn hir_check_scoped_fn_escape(hir: TypedHir, expr_id: ExprId, span: AstSpan, context_msg: String) -> void {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+    if str_eq(hir.module.pkg_name, "std.task") { return }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.type_id == HIR_NONE { return }
+    let r = hir.pool.type_row(e.type_id)
+    if (r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE) && (r.tag_bits & HIR_FN_KIND_SCOPED) != 0 {
+        hir.diags.error("E0933", span,
+            "`scoped fn` callback cannot be " + context_msg + "; `scoped fn` callbacks cannot escape their enclosing call")
+    }
+}
+
 // ── C3 `Field[Root, Leaf]` Projection Resolution ──────────────────────────────
 
 pub fn split_dotted_root_and_hops(ctx: HirResolveContext, full_name: String, out_hops: DomainVec[String]) -> String {
@@ -1558,6 +1570,108 @@ fn analyze_closure_body_block(hir: TypedHir, mut frame: ClosureCaptureFrame, blo
 
 
 
+fn hir_type_param_has_marker_bound(hir: TypedHir, fn_id: DefId, param_idx: u32, marker_name: String) -> bool {
+    if fn_id == HIR_NONE { return false }
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(bi)
+        if b.owner_fn_id == fn_id && b.param_idx == param_idx {
+            let tname = hir.pool.sym_text(b.trait_sym)
+            if str_eq(tname, marker_name) || str_eq(hir_last_dot_segment(tname), marker_name) {
+                return true
+            }
+        }
+        bi += 1
+    }
+    if hir_i64(fn_id) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(fn_id))
+        if f.owner_type_id != HIR_NONE {
+            let mut ii: i64 = 0
+            while ii < hir.impls.len() {
+                let im = hir.impls.index_get(ii)
+                if im.target_type_id == f.owner_type_id {
+                    let mut ibi: i64 = 0
+                    while ibi < hir.impl_type_param_bounds.len() {
+                        let ib = hir.impl_type_param_bounds.index_get(ibi)
+                        if ib.owner_fn_id == im.def_id && ib.param_idx == param_idx {
+                            let tname = hir.pool.sym_text(ib.trait_sym)
+                            if str_eq(tname, marker_name) || str_eq(hir_last_dot_segment(tname), marker_name) {
+                                return true
+                            }
+                        }
+                        ibi += 1
+                    }
+                }
+                ii += 1
+            }
+        }
+    }
+    return false
+}
+
+fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, need_sync: bool, depth: i64) -> bool {
+    if depth > 12 || tid == HIR_NONE { return false }
+    if need_sync {
+        if hir.pool.is_sync(tid) { return true }
+    } else {
+        if hir.pool.is_send(tid) { return true }
+    }
+    let r = hir.pool.type_row(tid)
+    if (r.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 || (r.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0 {
+        return false
+    }
+    if r.kind == HIR_TY_PARAM {
+        let marker = if need_sync { "Sync" } else { "Send" }
+        return hir_type_param_has_marker_bound(hir, fn_id, r.first, marker)
+    }
+    if r.kind == HIR_TY_SLICE {
+        // Shared slice `[]T` is Send iff `T: Sync`, and Sync iff `T: Sync`.
+        return hir_type_satisfies_marker_in_fn(hir, fn_id, r.first, true, depth + 1)
+    }
+    if r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_OPT {
+        return hir_type_satisfies_marker_in_fn(hir, fn_id, r.first, need_sync, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_satisfies_marker_in_fn(hir, fn_id, r.first, need_sync, depth + 1) &&
+               hir_type_satisfies_marker_in_fn(hir, fn_id, r.second, need_sync, depth + 1)
+    }
+    if r.kind == HIR_TY_REF {
+        let is_mut = r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT
+        if is_mut {
+            return hir_type_satisfies_marker_in_fn(hir, fn_id, r.first, need_sync, depth + 1)
+        }
+        return hir_type_satisfies_marker_in_fn(hir, fn_id, r.first, true, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if !hir_type_satisfies_marker_in_fn(hir, fn_id, hir.pool.extra_at(r.extra_start + hir_u32(i)), need_sync, depth + 1) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if need_sync { return (r.tag_bits & HIR_FN_KIND_SYNC) != 0 }
+        return (r.tag_bits & HIR_FN_KIND_SEND) != 0
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        if (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 { return false }
+        let mut gi: i64 = 0
+        while gi < hir_i64(r.extra_len) {
+            let ga = hir.pool.extra_at(r.extra_start + hir_u32(gi))
+            if !hir_type_satisfies_marker_in_fn(hir, fn_id, ga, need_sync, depth + 1) {
+                return false
+            }
+            gi += 1
+        }
+        return true
+    }
+    return false
+}
+
 pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                       ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId) -> (ExprId, FnCheckState) {
     let hdr = hir_i64(node.data0)
@@ -1677,7 +1791,14 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
        !hir.pool.is_error_or_unknown(bty) &&
        !hir_expr_diverges(hir, body_e) &&
        !hir.pool.types_compatible(frame.inferred_ret_type, bty) {
-        hir.diags.error("E0202", node.span,
+        let cerr_code = if hir.pool.is_callable_scoped_escape(frame.inferred_ret_type, bty) {
+            "E0933"
+        } else if hir.pool.is_callable_effect_mismatch(frame.inferred_ret_type, bty) {
+            "E0729"
+        } else {
+            "E0202"
+        }
+        hir.diags.error(cerr_code, node.span,
             "closure return type mismatch: expected `" +
             hir.pool.canonical_type_key(frame.inferred_ret_type) + "`, found `" +
             hir.pool.canonical_type_key(bty) + "`")
@@ -1718,6 +1839,9 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let mut has_owned_unique = false
     let mut is_send = cap_mode != HIR_CAP_BORROW_MUT
     let mut is_sync = cap_mode != HIR_CAP_BORROW_MUT
+    let mut cb_send = is_send
+    let mut cb_sync = is_sync
+    let mut captures_scoped = false
     let mut ci: i64 = 0
     while ci < frame.captures.len() {
         let mut c = frame.captures.index_get(ci)
@@ -1732,8 +1856,14 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         let mut cs = frame.captures
         cs.index_set(ci, c)
         if c.by_move && c.is_unique { has_owned_unique = true }
-        if !hir.pool.is_send(c.type_id) { is_send = false }
-        if !hir.pool.is_sync(c.type_id) { is_sync = false }
+        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
+        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
+        let crow = hir.pool.type_row(c.type_id)
+        if crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE {
+            if (crow.tag_bits & HIR_FN_KIND_SEND) == 0 { cb_send = false }
+            if (crow.tag_bits & HIR_FN_KIND_SYNC) == 0 { cb_sync = false }
+            if (crow.tag_bits & HIR_FN_KIND_SCOPED) != 0 { captures_scoped = true }
+        }
         ci += 1
     }
     let exp_is_once = (exp_fn_kind & HIR_FN_KIND_ONCE_FN) != 0
@@ -1749,6 +1879,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if invoke_mode == HIR_INVOKE_EXCLUSIVE {
         is_send = false
         is_sync = false
+        cb_send = false
+        cb_sync = false
     }
     let suspend_mode: u8 = if frame.may_suspend { HIR_SUSP_MAY } else { HIR_SUSP_NEVER }
     let xfer_mode: u8 = if is_send { HIR_XFER_SEND } else { HIR_XFER_THREAD_BOUND }
@@ -1760,6 +1892,12 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     if frame.has_mut_capture { frame.is_impure = true }
     if !frame.is_impure { fn_kind = fn_kind | HIR_FN_KIND_PURE }
     if !frame.does_alloc { fn_kind = fn_kind | HIR_FN_KIND_NO_ALLOC }
+    // Whole-call-graph 5D effect lattice (`kova_hir_effects.kova`) enforces direct & transitive
+    // `@no_io` (E0238) and `@no_panic` (E0239) on closures with full call-chain diagnostics.
+    fn_kind = fn_kind | HIR_FN_KIND_NO_IO | HIR_FN_KIND_NO_PANIC
+    if cb_send { fn_kind = fn_kind | HIR_FN_KIND_SEND }
+    if cb_sync { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
+    if captures_scoped { fn_kind = fn_kind | HIR_FN_KIND_SCOPED }
 
     // Synthesize environment struct `$closure_env_N` in HirInternPool & hir.types
     let closure_id = hir_u32(hir.closures.len())
@@ -1846,6 +1984,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let explicit_no_susp = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0)
     let explicit_pure = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_PURE) != 0)
     let explicit_no_alloc = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_ALLOC) != 0)
+    let explicit_no_io = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_IO) != 0)
+    let explicit_no_panic = (has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_PANIC) != 0)
     let lifted_cbpir_flags: u32 = if frame.may_suspend { CBPIR_FN_MAY_SUSPEND }
         else if explicit_no_susp { CBPIR_FN_NO_SUSPEND }
         else { 0 }
@@ -1854,6 +1994,8 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         else { HIR_EFF_NONE }
     if explicit_pure { lifted_eff = lifted_eff | HIR_EFF_PURE }
     if explicit_no_alloc { lifted_eff = lifted_eff | HIR_EFF_NO_ALLOC }
+    if explicit_no_io { lifted_eff = lifted_eff | HIR_EFF_NO_IO }
+    if explicit_no_panic { lifted_eff = lifted_eff | HIR_EFF_NO_PANIC }
     if frame.is_impure { lifted_eff = lifted_eff | HIR_EFF_IMPURE }
     if frame.does_alloc { lifted_eff = lifted_eff | HIR_EFF_MAY_ALLOC }
     let lifted_param_len = if omit_env_param { hir_u32(param_tys.len()) } else { hir_u32(1 + param_tys.len()) }

@@ -1370,10 +1370,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 ps.push(if scoped { hir.pool.intern_ref(pm.type_id, HIR_REF_SCOPED_MUT) } else { pm.type_id })
                 pi += 1
             }
-            let mut fkind: u16 = HIR_FN_KIND_FN
+            let mut fkind: u16 = HIR_FN_KIND_FN | HIR_FN_KIND_SEND | HIR_FN_KIND_SYNC
             if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { fkind = fkind | HIR_FN_KIND_NO_SUSPEND }
-            if (f.effect_flags & HIR_EFF_PURE) != 0 { fkind = fkind | HIR_FN_KIND_PURE }
+            if (f.effect_flags & HIR_EFF_PURE) != 0 { fkind = fkind | HIR_FN_KIND_PURE | HIR_FN_KIND_NO_IO }
+            if (f.effect_flags & HIR_EFF_NO_IO) != 0 { fkind = fkind | HIR_FN_KIND_NO_IO }
             if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 { fkind = fkind | HIR_FN_KIND_NO_ALLOC }
+            if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 { fkind = fkind | HIR_FN_KIND_NO_PANIC }
             let ftid = hir.pool.intern_fn_type(fkind, ps, f.ret_type)
             ps.destroy()
             if expected != HIR_NONE && (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
@@ -1937,6 +1939,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let (val_e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, sf.data1, spread_exp)
                 cur_st = next_st
                 hir_check_effects_of_escape(hir, val_e, sf.span, "spread into struct `" + sname + "`")
+                hir_check_scoped_fn_escape(hir, val_e, sf.span, "spread into struct `" + sname + "`")
                 let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
                 if st_targs.len() == 0 && def_id != HIR_NONE && vty != HIR_NONE && !hir_type_has_unknown(hir, vty) {
                     let vrow = hir.pool.type_row(vty)
@@ -2008,8 +2011,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
                 let (val_e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, sf.data1, fexp)
                 cur_st = next_st
-                // `@effects_of` callback cannot be stored in a struct field!
+                // `@effects_of` and `scoped fn` callbacks cannot be stored in a struct field!
                 hir_check_effects_of_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")
+                hir_check_scoped_fn_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")
                 let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
                 if infer_st_targs && fexp != HIR_NONE && !hir.pool.is_error_or_unknown(vty) {
                     hir_unify_generic_param(hir, fexp, vty, st_targs)
@@ -2250,7 +2254,14 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                           hir.pool.types_compatible(elem_ty, act_ty) {
                     elem_ty = act_ty
                 } else if !hir.pool.types_compatible(elem_ty, act_ty) {
-                    hir.diags.error("E0202", hir.exprs.index_get(hir_i64(e)).span,
+                    let aerr_code = if hir.pool.is_callable_scoped_escape(elem_ty, act_ty) {
+                        "E0933"
+                    } else if hir.pool.is_callable_effect_mismatch(elem_ty, act_ty) {
+                        "E0729"
+                    } else {
+                        "E0202"
+                    }
+                    hir.diags.error(aerr_code, hir.exprs.index_get(hir_i64(e)).span,
                         "array element type mismatch: expected `" + hir.pool.canonical_type_key(elem_ty) +
                         "`, got `" + hir.pool.canonical_type_key(act_ty) + "`")
                 }
