@@ -210,6 +210,10 @@ int32_t kova_tcp_step_recv_str_read(int64_t fd, int64_t max_bytes,
     (void)fd; (void)max_bytes; (void)out_str;
     abort();
 }
+int64_t kova_udp_step_recv(int64_t fd, void* data, int32_t length) {
+    (void)fd; (void)data; (void)length;
+    abort();
+}
 
 void* kova_offload_default_pool(void) {
     abort();
