@@ -1,0 +1,357 @@
+//! Regression tests for FINDING-1 (native/pure checksum error parity & out-prefix isolation)
+//! and FINDING-4 (`deflate_decompress_into` & `ZipReader.next_entry` Deflate contracts).
+
+package tests.std_compress.w10_native_checksum_and_zip_deflate_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.compress.{
+    CompressErr,
+    DecompressLimits,
+    ZipMethod,
+    ZipReader,
+    ZipWriter,
+    crc32_ieee_bytes,
+    deflate_compress_into,
+    deflate_decompress_into,
+    gzip_compress_bytes,
+    gzip_decompress_into,
+    lz4_compress_bytes,
+    lz4_decompress_into,
+    zlib_compress_bytes,
+    zlib_decompress_into,
+    zstd_compress_bytes,
+    zstd_decompress_into,
+}
+
+extern "C" fn getenv(name: String) -> i64
+
+fn is_checksum_mismatch(r: Result[void, CompressErr]) -> bool {
+    return match r {
+        Err(CompressErr.ChecksumMismatch) => true,
+        _ => false,
+    }
+}
+
+fn is_malformed(r: Result[void, CompressErr]) -> bool {
+    return match r {
+        Err(CompressErr.Malformed) => true,
+        _ => false,
+    }
+}
+
+fn is_quota_exceeded(r: Result[void, CompressErr]) -> bool {
+    return match r {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+}
+
+fn make_sample(n: i64) -> Bytes {
+    let mut b = Bytes.try_with_capacity(n) catch { assert_eq(0, 1); return Bytes.new() }
+    let mut i: i64 = 0
+    while i < n {
+        let v = builtin.lossy_to[u8]((i * 13 + (i / 17) * 7 + 33) & 0xff)
+        b.push_byte(v) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    return b
+}
+
+fn flip_last_byte(src: []u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(src.len()) catch { assert_eq(0, 1); return Bytes.new() }
+    let mut i: i64 = 0
+    while i < src.len() {
+        let mut b = src[i]
+        if i == src.len() - 1 {
+            b ^= builtin.lossy_to[u8](0x01)
+        }
+        out.push_byte(b) catch { assert_eq(0, 1) }
+        i += 1
+    }
+    return out
+}
+
+fn make_prefixed_out() -> Bytes {
+    let mut out = Bytes.try_with_capacity(32) catch { assert_eq(0, 1); return Bytes.new() }
+    out.append_str("PREFIX:") catch { assert_eq(0, 1) }
+    return out
+}
+
+fn assert_prefix_intact(out: Bytes) -> void {
+    let s = out.as_slice()
+    assert(s.len() >= 7)
+    assert_eq(s[0], builtin.lossy_to[u8](80)) // 'P'
+    assert_eq(s[1], builtin.lossy_to[u8](82)) // 'R'
+    assert_eq(s[2], builtin.lossy_to[u8](69)) // 'E'
+    assert_eq(s[3], builtin.lossy_to[u8](70)) // 'F'
+    assert_eq(s[4], builtin.lossy_to[u8](73)) // 'I'
+    assert_eq(s[5], builtin.lossy_to[u8](88)) // 'X'
+    assert_eq(s[6], builtin.lossy_to[u8](58)) // ':'
+    // On native path (probe buffer reclassification), caller out length must not grow.
+    let kova_dis = unsafe { getenv("KOVA_COMPRESS_DISABLE_NATIVE") }
+    if kova_dis == 0 {
+        assert_eq(s.len(), 7)
+    }
+}
+
+@test("FINDING-1: gzip/zlib/lz4/zstd checksum flip yields ChecksumMismatch without mutating out prefix")
+fn test_native_pure_checksum_parity_and_prefix_isolation() {
+    let payload = make_sample(256)
+    defer payload.drop()
+    let limits = DecompressLimits.bounded(ByteSize.b(65536))
+
+    // 1. Gzip
+    let gz = gzip_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer gz.drop()
+    let gz_bad = flip_last_byte(gz.as_slice())
+    defer gz_bad.drop()
+    let mut out_gz = make_prefixed_out()
+    defer out_gz.drop()
+    let r_gz = gzip_decompress_into(mut out_gz, gz_bad.as_slice(), 0, gz_bad.len(), limits)
+    assert(is_checksum_mismatch(r_gz))
+    assert_prefix_intact(out_gz)
+
+    // 2. Zlib (Adler-32 trailer)
+    let zl = zlib_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer zl.drop()
+    let zl_bad = flip_last_byte(zl.as_slice())
+    defer zl_bad.drop()
+    let mut out_zl = make_prefixed_out()
+    defer out_zl.drop()
+    let r_zl = zlib_decompress_into(mut out_zl, zl_bad.as_slice(), 0, zl_bad.len(), limits)
+    assert(is_checksum_mismatch(r_zl))
+    assert_prefix_intact(out_zl)
+
+    // 3. LZ4 (content checksum trailer)
+    let l4 = lz4_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer l4.drop()
+    let l4_bad = flip_last_byte(l4.as_slice())
+    defer l4_bad.drop()
+    let mut out_l4 = make_prefixed_out()
+    defer out_l4.drop()
+    let r_l4 = lz4_decompress_into(mut out_l4, l4_bad.as_slice(), 0, l4_bad.len(), limits)
+    assert(is_checksum_mismatch(r_l4))
+    assert_prefix_intact(out_l4)
+
+    // 4. Zstd (content checksum trailer)
+    let zs = zstd_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer zs.drop()
+    let zs_bad = flip_last_byte(zs.as_slice())
+    defer zs_bad.drop()
+    let mut out_zs = make_prefixed_out()
+    defer out_zs.drop()
+    let r_zs = zstd_decompress_into(mut out_zs, zs_bad.as_slice(), 0, zs_bad.len(), limits)
+    assert(is_checksum_mismatch(r_zs))
+    assert_prefix_intact(out_zs)
+}
+
+@test("FINDING-1: truncated frames return Malformed and oversized payloads return QuotaExceeded")
+fn test_native_pure_malformed_and_quota() {
+    let payload = make_sample(512)
+    defer payload.drop()
+    let limits = DecompressLimits.bounded(ByteSize.b(65536))
+    let tiny = DecompressLimits.bounded(ByteSize.b(64))
+
+    // Zlib
+    let zl = zlib_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer zl.drop()
+    let mut out1 = make_prefixed_out()
+    defer out1.drop()
+    assert(is_malformed(zlib_decompress_into(mut out1, zl.as_slice(), 0, zl.len() - 5, limits)))
+    assert_prefix_intact(out1)
+    assert(is_quota_exceeded(zlib_decompress_into(mut out1, zl.as_slice(), 0, zl.len(), tiny)))
+    assert_prefix_intact(out1)
+
+    // LZ4
+    let l4 = lz4_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer l4.drop()
+    let mut out2 = make_prefixed_out()
+    defer out2.drop()
+    assert(is_malformed(lz4_decompress_into(mut out2, l4.as_slice(), 0, l4.len() - 5, limits)))
+    assert_prefix_intact(out2)
+    assert(is_quota_exceeded(lz4_decompress_into(mut out2, l4.as_slice(), 0, l4.len(), tiny)))
+    assert_prefix_intact(out2)
+
+    // Zstd
+    let zs = zstd_compress_bytes(payload.as_slice()) catch { assert_eq(0, 1); return }
+    defer zs.drop()
+    let mut out3 = make_prefixed_out()
+    defer out3.drop()
+    assert(is_malformed(zstd_decompress_into(mut out3, zs.as_slice(), 0, zs.len() - 5, limits)))
+    assert_prefix_intact(out3)
+    assert(is_quota_exceeded(zstd_decompress_into(mut out3, zs.as_slice(), 0, zs.len(), tiny)))
+    assert_prefix_intact(out3)
+}
+
+fn put_le(mut b: Bytes, mut v: u64, width: i64) -> void {
+    let mut i = 0
+    while i < width {
+        b.push_byte(builtin.lossy_to[u8](v & 255)) catch { assert_eq(0, 1) }
+        v >>= 8
+        i += 1
+    }
+}
+
+fn build_single_deflate_zip(name: String, comp_payload: []u8, uncomp_size: i64, crc: u32) -> Bytes {
+    let mut zip = Bytes.new()
+    let name_bytes = name.as_bytes()
+    // Local file header
+    put_le(mut zip, 0x04034b50, 4)
+    put_le(mut zip, 20, 2)
+    put_le(mut zip, 0x0800, 2)
+    put_le(mut zip, 8, 2) // Deflate
+    put_le(mut zip, 0, 4)
+    put_le(mut zip, builtin.to[u64](crc), 4)
+    put_le(mut zip, builtin.lossy_to[u64](comp_payload.len()), 4)
+    put_le(mut zip, builtin.lossy_to[u64](uncomp_size), 4)
+    put_le(mut zip, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le(mut zip, 0, 2)
+    zip.append_str(name) catch { assert_eq(0, 1) }
+    zip.append(comp_payload) catch { assert_eq(0, 1) }
+
+    let cd_offset = zip.len()
+    // Central directory header
+    put_le(mut zip, 0x02014b50, 4)
+    put_le(mut zip, 20, 2)
+    put_le(mut zip, 20, 2)
+    put_le(mut zip, 0x0800, 2)
+    put_le(mut zip, 8, 2)
+    put_le(mut zip, 0, 4)
+    put_le(mut zip, builtin.to[u64](crc), 4)
+    put_le(mut zip, builtin.lossy_to[u64](comp_payload.len()), 4)
+    put_le(mut zip, builtin.lossy_to[u64](uncomp_size), 4)
+    put_le(mut zip, builtin.lossy_to[u64](name_bytes.len()), 2)
+    put_le(mut zip, 0, 2)
+    put_le(mut zip, 0, 2)
+    put_le(mut zip, 0, 2)
+    put_le(mut zip, 0, 2)
+    put_le(mut zip, 0, 4)
+    put_le(mut zip, 0, 4)
+    zip.append_str(name) catch { assert_eq(0, 1) }
+    let cd_size = zip.len() - cd_offset
+
+    // EOCD
+    put_le(mut zip, 0x06054b50, 4)
+    put_le(mut zip, 0, 4)
+    put_le(mut zip, 1, 2)
+    put_le(mut zip, 1, 2)
+    put_le(mut zip, builtin.lossy_to[u64](cd_size), 4)
+    put_le(mut zip, builtin.lossy_to[u64](cd_offset), 4)
+    put_le(mut zip, 0, 2)
+    return zip
+}
+
+@test("FINDING-4: deflate_decompress_into and ZipReader Deflate trailing garbage, quotas, empty, and CRC")
+fn test_deflate_into_and_zip_deflate_contracts() {
+    let payload = make_sample(2048)
+    defer payload.drop()
+    let crc = crc32_ieee_bytes(payload.as_slice(), 0, payload.len())
+
+    let mut raw_def = Bytes.new()
+    defer raw_def.drop()
+    deflate_compress_into(mut raw_def, payload.as_slice(), 0, payload.len()) catch { assert_eq(0, 1); return }
+
+    // 1. deflate_decompress_into with prefix & sub-range + bad range checks
+    let mut padded = Bytes.new()
+    defer padded.drop()
+    padded.push_byte(builtin.lossy_to[u8](0xaa)) catch { assert_eq(0, 1) }
+    padded.append(raw_def.as_slice()) catch { assert_eq(0, 1) }
+    padded.push_byte(builtin.lossy_to[u8](0xbb)) catch { assert_eq(0, 1) }
+
+    let limits = DecompressLimits.bounded(ByteSize.b(65536))
+    let mut out = make_prefixed_out()
+    defer out.drop()
+    deflate_decompress_into(mut out, padded.as_slice(), 1, 1 + raw_def.len(), limits) catch { assert_eq(0, 1); return }
+    assert_eq(out.len(), 7 + payload.len())
+
+    // Invalid ranges
+    let mut bad_out = Bytes.new()
+    defer bad_out.drop()
+    assert(is_malformed(deflate_decompress_into(mut bad_out, padded.as_slice(), -1, 2, limits)))
+    assert(is_malformed(deflate_decompress_into(mut bad_out, padded.as_slice(), 5, 2, limits)))
+    assert(is_malformed(deflate_decompress_into(mut bad_out, padded.as_slice(), 0, padded.len() + 1, limits)))
+
+    // Trailing garbage byte in raw deflate stream -> Malformed
+    assert(is_malformed(deflate_decompress_into(mut bad_out, padded.as_slice(), 1, padded.len(), limits)))
+
+    // 2. ZIP Deflate with trailing garbage byte -> Malformed
+    let mut raw_with_junk = Bytes.new()
+    defer raw_with_junk.drop()
+    raw_with_junk.append(raw_def.as_slice()) catch { assert_eq(0, 1) }
+    raw_with_junk.push_byte(builtin.lossy_to[u8](0x55)) catch { assert_eq(0, 1) }
+    let zip_junk = build_single_deflate_zip("junk.bin", raw_with_junk.as_slice(), payload.len(), crc)
+    defer zip_junk.drop()
+    let mut zr_junk = ZipReader.open(zip_junk.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr_junk.drop()
+    match zr_junk.next_entry(limits) {
+        Err(CompressErr.Malformed) => {},
+        _ => assert_eq(0, 1),
+    }
+
+    // 3. ZIP Deflate exceeding max_output_bytes, max_expansion_ratio, max_window_bytes -> QuotaExceeded
+    let zip_ok = build_single_deflate_zip("ok.bin", raw_def.as_slice(), payload.len(), crc)
+    defer zip_ok.drop()
+
+    let lim_out = DecompressLimits.bounded(ByteSize.b(512))
+    let mut zr1 = ZipReader.open(zip_ok.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr1.drop()
+    match zr1.next_entry(lim_out) {
+        Err(CompressErr.QuotaExceeded) => {},
+        _ => assert_eq(0, 1),
+    }
+
+    let lim_win = DecompressLimits.strict(ByteSize.b(65536), 1000, ByteSize.b(4096))
+    let mut zr2 = ZipReader.open(zip_ok.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr2.drop()
+    match zr2.next_entry(lim_win) {
+        Err(CompressErr.QuotaExceeded) => {},
+        _ => assert_eq(0, 1),
+    }
+
+    // Highly compressible payload to trigger max_expansion_ratio
+    let mut zeros = Bytes.try_with_capacity(4096) catch { assert_eq(0, 1); return }
+    defer zeros.drop()
+    let mut k = 0
+    while k < 4096 {
+        zeros.push_byte(builtin.lossy_to[u8](0)) catch { assert_eq(0, 1) }
+        k += 1
+    }
+    let mut zw_ratio = ZipWriter.new() catch { assert_eq(0, 1); return }
+    zw_ratio.add_file("zeros.bin", zeros.as_slice(), ZipMethod.Deflate) catch { assert_eq(0, 1); return }
+    let zip_ratio = zw_ratio.finish() catch { assert_eq(0, 1); return }
+    defer zip_ratio.drop()
+    let lim_ratio = DecompressLimits.strict(ByteSize.b(65536), 2, ByteSize.b(65536))
+    let mut zr3 = ZipReader.open(zip_ratio.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr3.drop()
+    match zr3.next_entry(lim_ratio) {
+        Err(CompressErr.QuotaExceeded) => {},
+        _ => assert_eq(0, 1),
+    }
+
+    // 4. ZIP Deflate empty payload -> Ok with 0 bytes
+    let empty_arr: [1]u8 = [builtin.lossy_to[u8](0)]
+    let mut zw_empty = ZipWriter.new() catch { assert_eq(0, 1); return }
+    zw_empty.add_file("empty.bin", empty_arr[0..0], ZipMethod.Deflate) catch { assert_eq(0, 1); return }
+    let zip_empty = zw_empty.finish() catch { assert_eq(0, 1); return }
+    defer zip_empty.drop()
+    let mut zr_empty = ZipReader.open(zip_empty.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr_empty.drop()
+    match zr_empty.next_entry(limits) catch { assert_eq(0, 1); return } {
+        Some(move e) => {
+            assert_eq(e.data.len(), 0)
+            e.drop()
+        },
+        None => assert_eq(0, 1),
+    }
+
+    // 5. ZIP Deflate corrupted CRC -> ChecksumMismatch
+    let zip_bad_crc = build_single_deflate_zip("badcrc.bin", raw_def.as_slice(), payload.len(), crc ^ 1)
+    defer zip_bad_crc.drop()
+    let mut zr_crc = ZipReader.open(zip_bad_crc.as_slice(), limits) catch { assert_eq(0, 1); return }
+    defer zr_crc.drop()
+    match zr_crc.next_entry(limits) {
+        Err(CompressErr.ChecksumMismatch) => {},
+        _ => assert_eq(0, 1),
+    }
+}

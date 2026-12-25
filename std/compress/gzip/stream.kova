@@ -4,6 +4,7 @@ package std.compress.gzip
 
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
+import std.hash.{Crc32IeeeState}
 
 import header.{GzipError, GzipHeader, GzipLimits}
 
@@ -22,7 +23,7 @@ fn append_stored_blocks[T: GzipInput](
 ) -> Result[StoredBlocks, GzipError] {
     let mut offset = start
     let mut member_size = 0
-    let mut crc: u32 = 0xffffffff
+    let mut crc_state = Crc32IeeeState.new()
     while true {
         if available(input, offset) < 1 {
             return Err(GzipError.TruncatedDeflate)
@@ -52,15 +53,16 @@ fn append_stored_blocks[T: GzipInput](
         count > limits.max_output_bytes - expanded - member_size {
             return Err(GzipError.QuotaExceeded)
         }
+        let block_out_start = output.len()
         let mut copied = 0
         while copied < count {
             let byte = input_byte(input, offset)
             push_byte(mut output, byte)?
-            crc = crc32_update(crc, byte)
             member_size += 1
             offset += 1
             copied += 1
         }
+        crc_state.update_bytes(output.as_slice()[block_out_start..output.len()])
         if final_block {
             break
         }
@@ -68,7 +70,7 @@ fn append_stored_blocks[T: GzipInput](
     return Ok(StoredBlocks {
         next_offset: offset,
         size: member_size,
-        crc: crc ^ 0xffffffff,
+        crc: crc_state.digest(),
     })
 }
 

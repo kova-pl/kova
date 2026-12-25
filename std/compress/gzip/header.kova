@@ -4,6 +4,7 @@ package std.compress.gzip
 
 import std.bytes.{Bytes}
 import std.encoding.{ByteString, hex_decode}
+import std.hash.{Crc32IeeeState, crc32_ieee, crc32_ieee_bytes}
 
 pub const FTEXT: u8 = 0x01
 pub const FHCRC: u8 = 0x02
@@ -185,48 +186,36 @@ fn read_u32_le[T: GzipInput](input: T, offset: i64) -> Result[u32, GzipError] {
         (builtin.to[u32](input_byte(input, offset + 3)) << 24))
 }
 
-fn crc32_update(mut crc: u32, byte: u8) -> u32 {
-    crc ^= builtin.to[u32](byte)
-    let mut bit = 0
-    while bit < 8 {
-        let low = crc & 1
-        crc >>= 1
-        if low != 0 {
-            crc ^= 0xedb88320
-        }
-        bit += 1
-    }
-    return crc
-}
-
 fn crc32_range[T: GzipInput](input: T, start: i64, end: i64) -> u32 {
     if start < 0 || end < start || end > input.gzip_len() {
         return 0
     }
-    let mut crc: u32 = 0xffffffff
+    let mut state = Crc32IeeeState.new()
+    let mut chunk: [256]u8 = [builtin.truncate[u8](0); 256]
     let mut offset = start
     while offset < end {
-        crc = crc32_update(crc, input_byte(input, offset))
-        offset += 1
+        let remaining = end - offset
+        let count = if remaining < 256 { remaining } else { 256 }
+        let mut i = 0
+        while i < count {
+            chunk[i] = input_byte(input, offset + i)
+            i += 1
+        }
+        state.update_bytes(chunk[0..count])
+        offset += count
     }
-    return crc ^ 0xffffffff
+    return state.digest()
 }
 
 fn crc32_slice(input: []u8, start: i64, end: i64) -> u32 {
     if start < 0 || end < start || end > input.len() {
         return 0
     }
-    let mut crc: u32 = 0xffffffff
-    let mut offset = start
-    while offset < end {
-        crc = crc32_update(crc, input[offset])
-        offset += 1
-    }
-    return crc ^ 0xffffffff
+    return crc32_ieee_bytes(input[start..end])
 }
 
 pub fn crc32_bytes(input: ByteString) -> u32 {
-    return crc32_range(input, 0, input.len())
+    return crc32_ieee(input)
 }
 
 fn hex_nibble(value: u8) -> u8 {

@@ -388,17 +388,47 @@ fn deflate_decompress_pure_bytes(input: []u8, limits: DecompressLimits) -> Resul
     return Ok(out)
 }
 
-pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+pub fn deflate_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
     limits.check_window(ByteSize.b(32768))?
     if (native_compress_caps() & COMPRESS_CAP_ZLIB) != 0 {
-        let mut out = buf_new_cap(64)?
-        native_decompress_into(COMPRESS_CODEC_DEFLATE, mut out, input, 0, input.len(), limits) catch err {
-            out.drop()
-            return Err(err)
+        let status = native_decompress_try_into(
+            COMPRESS_CODEC_DEFLATE,
+            mut out,
+            input,
+            start,
+            end,
+            limits,
+        )?
+        if status == NATIVE_DECOMPRESS_OK {
+            return Ok(void)
         }
-        return Ok(out)
+        if status == NATIVE_DECOMPRESS_INVALID {
+            return Err(CompressErr.Malformed)
+        }
     }
-    return deflate_decompress_pure_bytes(input, limits)
+    let after = deflate_decompress_stream_at(mut out, input, start, end, 32768, limits)?
+    if after != end {
+        return Err(CompressErr.Malformed)
+    }
+    return Ok(void)
+}
+
+pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+    let mut out = buf_new_cap(64)?
+    deflate_decompress_into(mut out, input, 0, input.len(), limits) catch err {
+        out.drop()
+        return Err(err)
+    }
+    return Ok(out)
 }
 
 // ============================================================================
