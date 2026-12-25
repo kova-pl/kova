@@ -676,5 +676,25 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", result.stderr)
             self.assertEqual(list(isolated_tmp.glob("kova-update-*")), [])
 
+    def test_nested_missing_cache_dir_created_recursively(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            project.mkdir()
+            (project / "mod.kova").write_text('Mod {name: "app", version: "0.1.0"}\n', encoding="utf-8")
+            archive, digest = make_archive(root)
+            nested_cache = root / "nested" / "deep" / "cache"
+            result = run_update(
+                project,
+                nested_cache,
+                "--offline",
+                "--archive",
+                str(archive),
+                "--sha256",
+                digest,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((nested_cache / "v0.5.0" / "test-target" / "toolchain" / "bin" / "kova").is_file())
+
 if __name__ == "__main__":
     unittest.main()
