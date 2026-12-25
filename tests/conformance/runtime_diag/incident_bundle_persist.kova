@@ -1,0 +1,1235 @@
+//! Comprehensive conformance & persistence test suite for KOV-1313:
+//! - Bounded atomic on-disk persistence (temp file + fsync + rename + parent-dir fsync)
+//! - Crash / mid-write orphan temp cleanup and truncated/corrupt file recovery
+//! - Storage quota enforcement (bytes & count), deduplication (exact & fingerprint window), TTL expiry
+//! - Independent reader 3-state taxonomy: COMPLETE, PARTIAL (with explicit gaps), UNREADABLE
+//! - Cross-version schema negotiation (v1, v1.x minor compat, v2 breaking reject) & CodeEpoch read/diff safety
+//! - Policy-driven redaction (zero raw secret leakage on disk & on read)
+//! - RFC 0012 honest replayability classification (replayable vs UNKNOWN vs not_replayable)
+
+package tests.conformance.runtime_diag.incident_bundle_persist
+
+import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.crypto.{sha256_hex}
+import std.fs.{OsFs, ScopedTempDir, canonicalize}
+import std.os.{temp_dir}
+import std.text.scan.{byte_len, byte_slice}
+
+import stage1.diagnostics.incident_bundle.{
+    BundleComponentSpec,
+    BundleDiffStatus,
+    BundleOpenStatus,
+    BundleReadability,
+    BundleReaderLimits,
+    BundleRedactionPolicy,
+    BundleStorePolicy,
+    ClaimBasis,
+    ComponentKind,
+    EpochComparisonRelation,
+    IncidentBundleContainer,
+    IncidentBundleStore,
+    IncidentManifest,
+    PackedPayloadBlob,
+    ReplayReadiness,
+    ReplayabilityVerdict,
+    SchemaCompatibility,
+    StorageMode,
+    StorePersistStatus,
+    bundle_contains_substring,
+    bundle_diff_status_name,
+    bundle_readability_name,
+    diff_incident_bundles,
+    encode_bundle_diff_json,
+    encode_framed_incident_bundle,
+    encode_incident_bundle,
+    epoch_comparison_relation_name,
+    incident_bundle_schema_v1,
+    make_inline_component,
+    open_incident_bundle,
+    open_incident_bundle_file,
+    replayability_verdict_name,
+}
+
+fn check(cond: bool, msg: String) -> void {
+    assert_msg(cond, msg)
+}
+
+fn make_temp_store_dir() -> Result[ScopedTempDir, String] {
+    let base = canonicalize(temp_dir()) catch { temp_dir() }
+    return match ScopedTempDir.new(base) {
+        Ok(move d) => Ok(move d),
+        Err(_) => Err("failed to create temp dir"),
+    }
+}
+
+fn make_bundle(
+    incident_id: String,
+    schema: String,
+    build_id: String,
+    code_epoch: String,
+    trigger_source: String,
+    trigger_fp: u64,
+    ev_payload: String,
+    snap_payload: String,
+    replay_ready: ReplayReadiness,
+    replay_sufficient: bool,
+) -> IncidentBundleContainer {
+    let req_feats = DomainVec[String].create()
+    req_feats.push("packed_blobs_v1")
+    req_feats.push("external_artifact_refs_v1")
+    req_feats.push("separated_diagnosis_claims_v1")
+
+    let epochs = DomainVec[String].create()
+    epochs.push(code_epoch)
+
+    let missing = DomainVec[String].create()
+    let comps = DomainVec[BundleComponentSpec].create()
+
+    let mut ev_spec = make_inline_component(
+        "ev-0",
+        ComponentKind.EventsChunk,
+        "events/chunks.0.json",
+        build_id,
+        code_epoch,
+        ev_payload,
+        4,
+        ClaimBasis.Observed,
+    )
+    ev_spec.required = true
+    comps.push(ev_spec)
+
+    let mut snap_spec = make_inline_component(
+        "snap-0",
+        ComponentKind.Snapshot,
+        "snapshots/tasks.json",
+        build_id,
+        code_epoch,
+        snap_payload,
+        2,
+        ClaimBasis.Observed,
+    )
+    snap_spec.fact_refs.push("ev-0")
+    comps.push(snap_spec)
+
+    let diag_text = "{\"rule\":\"wait_chain_v1\",\"hypothesis\":\"channel_full\"}"
+    let mut diag_spec = make_inline_component(
+        "diag-0",
+        ComponentKind.Diagnosis,
+        "diagnoses/hyp.json",
+        build_id,
+        code_epoch,
+        diag_text,
+        1,
+        ClaimBasis.ModelHypothesis,
+    )
+    diag_spec.fact_refs.push("snap-0")
+    comps.push(diag_spec)
+
+    comps.push(BundleComponentSpec {
+        component_id: "sym-0",
+        kind: ComponentKind.BuildArtifact,
+        logical_path: "artifacts/refs.json",
+        storage_mode: StorageMode.ExternalRef,
+        build_id: build_id,
+        code_epoch: code_epoch,
+        declared_length: 4096,
+        sha256_digest: sha256_hex("symbols-" + build_id + "-" + code_epoch),
+        record_count: 1,
+        required: false,
+        external_available: true,
+        claim_basis: ClaimBasis.Observed,
+        fact_refs: DomainVec[String].create(),
+        missing_reason: "",
+    })
+
+    let blobs = DomainVec[PackedPayloadBlob].create()
+    blobs.push(PackedPayloadBlob { component_id: "ev-0", content: ev_payload })
+    blobs.push(PackedPayloadBlob { component_id: "snap-0", content: snap_payload })
+    blobs.push(PackedPayloadBlob { component_id: "diag-0", content: diag_text })
+
+    let manifest = IncidentManifest {
+        schema: schema,
+        required_features: req_feats,
+        incident_id: incident_id,
+        process_incarnation: "proc-boot-1",
+        build_id: build_id,
+        code_epochs: epochs,
+        trigger_source: trigger_source,
+        trigger_fingerprint: trigger_fp,
+        rule_version: 1,
+        clock_domain: "monotonic_ns",
+        req_window_start_ns: 1000,
+        req_window_end_ns: 2000,
+        actual_window_start_ns: 1000,
+        actual_window_end_ns: 2000,
+        build_profile: "production",
+        capabilities_digest: sha256_hex("caps-v1"),
+        capture_plan_id: "plan-1",
+        completeness: "complete",
+        missing_reasons: missing,
+        dropped_events: 0,
+        dropped_intervals: 0,
+        capture_work_units: 10,
+        captured_bytes: byte_len(ev_payload) + byte_len(snap_payload),
+        redaction_applied: false,
+        redacted_fields: 0,
+        projection_policy: "typed_safe_v1",
+        replay_readiness: replay_ready,
+        replay_material_sufficient: replay_sufficient,
+        components: comps,
+    }
+    return IncidentBundleContainer { manifest: manifest, blobs: blobs }
+}
+
+@test("atomic persistence, parent-dir fsync, path sanitization, and multi-incident reload")
+fn test_atomic_persistence_and_multi_incident_reload() {
+    let tmp = make_temp_store_dir() catch {
+        assert_msg(false, "failed to create temp dir")
+        return
+    }
+    let root = tmp.path()
+    defer { let _ = tmp.close() }
+
+    let mut policy = BundleStorePolicy.defaults()
+    policy.dedup_window_ns = 0
+    let mut store = IncidentBundleStore.open(root, policy) catch {
+        assert_msg(false, "failed to open store")
+        return
+    }
+
+    let no_redact = BundleRedactionPolicy.disabled()
+    defer no_redact.destroy()
+
+    let b1 = make_bundle(
+        "inc-001",
+        incident_bundle_schema_v1(),
+        "build-100",
+        "epoch-1",
+        "stall",
+        101,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let r1 = store.persist_container(b1, 10000, no_redact)
+    check(r1.status == StorePersistStatus.Persisted, "b1 persisted")
+    check(r1.store_bundle_count == 1, "count is 1")
+
+    // Adversarial incident_id with path traversal must be sanitized inside bundles/.
+    let b2 = make_bundle(
+        "../../escape/inc-002",
+        incident_bundle_schema_v1(),
+        "build-100",
+        "epoch-1",
+        "oom",
+        202,
+        "{\"events\":[{\"seq\":2}]}",
+        "{\"tasks\":[{\"id\":2}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let r2 = store.persist_container(b2, 20000, no_redact)
+    check(r2.status == StorePersistStatus.Persisted, "b2 persisted safely")
+    check(!bundle_contains_substring(r2.file_name, "/"), "sanitized filename has no slash")
+    check(!bundle_contains_substring(r2.file_name, ".."), "sanitized filename has no dotdot")
+
+    let b3 = make_bundle(
+        "inc-003",
+        incident_bundle_schema_v1(),
+        "build-100",
+        "epoch-1",
+        "deadlock",
+        303,
+        "{\"events\":[{\"seq\":3}]}",
+        "{\"tasks\":[{\"id\":3}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let r3 = store.persist_container(b3, 30000, no_redact)
+    check(r3.status == StorePersistStatus.Persisted, "b3 persisted")
+    assert_eq(store.bundle_count(), 3)
+    store.destroy()
+
+    // Reopen fresh store from disk to verify durable index & atomic bundle persistence.
+    let reopened = IncidentBundleStore.open(root, policy) catch {
+        assert_msg(false, "failed to reopen store")
+        return
+    }
+    defer reopened.destroy()
+    assert_eq(reopened.bundle_count(), 3)
+
+    let rd1 = reopened.open_bundle("inc-001", BundleReaderLimits.defaults())
+    defer rd1.destroy()
+    check(rd1.readability() == BundleReadability.Complete, "reloaded inc-001 COMPLETE")
+    check(bundle_readability_name(rd1.readability()) == "COMPLETE", "COMPLETE label")
+    let ev1 = rd1.read_trusted_component_payload("ev-0") ?? ""
+    check(bundle_contains_substring(ev1, "\"seq\":1"), "inc-001 payload intact")
+
+    // Independent file reader directly on the framed .kib file on disk.
+    let indep = open_incident_bundle_file(root, "bundles/" + r2.file_name, BundleReaderLimits.defaults())
+    defer indep.destroy()
+    check(indep.readability() == BundleReadability.Complete, "independent file reader COMPLETE")
+    check(indep.incident_id_str() == "../../escape/inc-002", "manifest incident_id preserved")
+}
+
+@test("mid-write crash orphans, truncated/corrupt files, and COMPLETE/PARTIAL/UNREADABLE classification")
+fn test_mid_write_crash_truncation_and_corrupt_recovery() {
+    let tmp = make_temp_store_dir() catch {
+        assert_msg(false, "failed to create temp dir")
+        return
+    }
+    let root = tmp.path()
+    defer { let _ = tmp.close() }
+
+    let policy = BundleStorePolicy.defaults()
+    let mut store = IncidentBundleStore.open(root, policy) catch {
+        assert_msg(false, "failed to open store")
+        return
+    }
+    let no_redact = BundleRedactionPolicy.disabled()
+    defer no_redact.destroy()
+
+    // 1. Healthy COMPLETE bundle.
+    let complete_b = make_bundle(
+        "inc-complete",
+        incident_bundle_schema_v1(),
+        "build-200",
+        "epoch-1",
+        "stall",
+        11,
+        "{\"events\":[{\"seq\":10}]}",
+        "{\"tasks\":[{\"id\":10}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let res_ok = store.persist_container(complete_b, 1000, no_redact)
+    check(res_ok.status == StorePersistStatus.Persisted, "complete bundle persisted")
+
+    // 2. Healthy PARTIAL bundle (missing optional snapshot + dropped events).
+    let mut partial_b = make_bundle(
+        "inc-partial",
+        incident_bundle_schema_v1(),
+        "build-200",
+        "epoch-1",
+        "stall",
+        22,
+        "{\"events\":[{\"seq\":20}]}",
+        "{\"tasks\":[{\"id\":20}]}",
+        ReplayReadiness.PartialModel,
+        false,
+    )
+    let mut p_comps = partial_b.manifest.components
+    let mut snap_miss = p_comps.index_get(1).clone_spec()
+    snap_miss.storage_mode = StorageMode.Missing
+    snap_miss.declared_length = 0
+    snap_miss.missing_reason = "snapshot_timeout"
+    p_comps.index_get(1).destroy()
+    p_comps.index_set(1, snap_miss)
+    partial_b.manifest.completeness = "partial"
+    partial_b.manifest.dropped_events = 5
+    let res_part = store.persist_container(partial_b, 2000, no_redact)
+    check(res_part.status == StorePersistStatus.Persisted, "partial bundle persisted")
+
+    // Capture valid framed text for tampering tests.
+    let fs = OsFs.open(root) catch {
+        assert_msg(false, "failed to open OsFs")
+        store.destroy()
+        return
+    }
+    defer fs.destroy()
+    let valid_framed = fs.read_to_string("bundles/" + res_ok.file_name, ByteSize.b(1048576)) catch {
+        assert_msg(false, "failed to read valid framed file")
+        store.destroy()
+        return
+    }
+
+    // 3. Inject simulated mid-write crash temp files.
+    check(fs.write_atomic("bundles/.hidden-staging", "partial-tmp").is_ok(), "write hidden tmp")
+    check(fs.write_atomic("bundles/inc-crash.kib.tmp", "half-written").is_ok(), "write .tmp")
+    check(fs.write_atomic("bundles/inc-mid.part", "half-written").is_ok(), "write .part")
+
+    // 4. Inject 4 corrupt/unreadable committed bundle files:
+    // (a) Truncated KIB1 file (cut in half mid-JSON).
+    let half = byte_slice(valid_framed, 0, byte_len(valid_framed) / 2)
+    check(fs.write_atomic("bundles/corrupt-truncated.kib", half).is_ok(), "write truncated")
+
+    // (b) Checksum-mismatched KIB1 file (tampered payload byte).
+    let tampered = valid_framed + " "
+    check(fs.write_atomic("bundles/corrupt-checksum.kib", tampered).is_ok(), "write checksum bad")
+
+    // (c) Garbage magic file.
+    check(fs.write_atomic("bundles/corrupt-magic.kib", "NOTKIB_GARBAGE_BYTES").is_ok(), "write bad magic")
+
+    // (d) Binary NUL-corrupted file.
+    let mut bin_bytes = Bytes.try_with_capacity(8) catch {
+        assert_msg(false, "oom")
+        store.destroy()
+        return
+    }
+    let _ = bin_bytes.push_byte(0)
+    let _ = bin_bytes.push_byte(255)
+    let _ = bin_bytes.push_byte(254)
+    let _ = bin_bytes.push_byte(0)
+    check(fs.write_bytes_atomic("bundles/corrupt-binary.kib", mut bin_bytes).is_ok(), "write binary corrupt")
+    bin_bytes.drop()
+
+    // (e) Corrupt index.json to verify self-healing index rebuild!
+    check(fs.write_atomic("index.json", "{corrupt-index-mid-crash").is_ok(), "corrupt index.json")
+    store.destroy()
+
+    // Reopen store and run crash recovery audit.
+    let mut recovered = IncidentBundleStore.open(root, policy) catch {
+        assert_msg(false, "failed to reopen store after crash")
+        return
+    }
+    defer recovered.destroy()
+    let rec = recovered.recover_and_audit(3000, BundleReaderLimits.defaults())
+    assert_eq(rec.orphaned_tmp_removed, 3)
+    assert_eq(rec.recovered_complete, 1)
+    assert_eq(rec.recovered_partial, 1)
+    assert_eq(rec.unreadable_quarantined, 4)
+    check(rec.index_rebuilt, "index.json rebuilt atomically")
+    check(!fs.exists("bundles/.hidden-staging"), "hidden tmp removed")
+    check(!fs.exists("bundles/inc-crash.kib.tmp"), ".tmp removed")
+    check(!fs.exists("bundles/inc-mid.part"), ".part removed")
+
+    // Verify independent reader clearly distinguishes COMPLETE, PARTIAL, and UNREADABLE!
+    let r_comp = open_incident_bundle_file(root, "bundles/" + res_ok.file_name, BundleReaderLimits.defaults())
+    defer r_comp.destroy()
+    check(r_comp.readability() == BundleReadability.Complete, "complete file -> COMPLETE")
+
+    let r_part = open_incident_bundle_file(root, "bundles/" + res_part.file_name, BundleReaderLimits.defaults())
+    defer r_part.destroy()
+    check(r_part.readability() == BundleReadability.Partial, "partial file -> PARTIAL")
+    let gaps = r_part.gap_reasons()
+    defer gaps.drop()
+    let mut saw_snap_gap = false
+    let mut saw_drop_gap = false
+    let mut gi = 0
+    while gi < gaps.len() {
+        let g = gaps.index_get(gi)
+        if g == "snap-0:snapshot_timeout" { saw_snap_gap = true }
+        if g == "dropped_events" { saw_drop_gap = true }
+        gi += 1
+    }
+    check(saw_snap_gap, "explicit snap-0 gap reported")
+    check(saw_drop_gap, "explicit dropped_events gap reported")
+
+    let r_trunc = open_incident_bundle_file(root, "bundles/corrupt-truncated.kib", BundleReaderLimits.defaults())
+    defer r_trunc.destroy()
+    check(r_trunc.readability() == BundleReadability.Unreadable, "truncated -> UNREADABLE")
+    check(r_trunc.reject_reason_code() == "container_checksum_mismatch", "truncated checksum fail")
+
+    let r_csum = open_incident_bundle_file(root, "bundles/corrupt-checksum.kib", BundleReaderLimits.defaults())
+    defer r_csum.destroy()
+    check(r_csum.readability() == BundleReadability.Unreadable, "tampered -> UNREADABLE")
+    check(r_csum.reject_reason_code() == "container_checksum_mismatch", "tampered checksum fail")
+
+    let r_mag = open_incident_bundle_file(root, "bundles/corrupt-magic.kib", BundleReaderLimits.defaults())
+    defer r_mag.destroy()
+    check(r_mag.readability() == BundleReadability.Unreadable, "garbage magic -> UNREADABLE")
+    check(r_mag.reject_reason_code() == "bad_magic", "bad_magic code")
+
+    let r_bin = open_incident_bundle_file(root, "bundles/corrupt-binary.kib", BundleReaderLimits.defaults())
+    defer r_bin.destroy()
+    check(r_bin.readability() == BundleReadability.Unreadable, "binary NUL corrupt -> UNREADABLE")
+    check(r_bin.reject_reason_code() == "bad_magic", "binary bad_magic code")
+}
+
+@test("storage quota enforcement, deduplication window, oversize guard, and TTL expiry eviction")
+fn test_quota_dedup_oversize_and_ttl_eviction() {
+    let tmp = make_temp_store_dir() catch {
+        assert_msg(false, "failed to create temp dir")
+        return
+    }
+    let root = tmp.path()
+    defer { let _ = tmp.close() }
+
+    // Probe encoded bundle size to set exact tight quotas.
+    let probe = make_bundle(
+        "inc-probe",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "timeout",
+        500,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let probe_framed = encode_framed_incident_bundle(probe)
+    let one_size = byte_len(probe_framed)
+    probe.destroy()
+
+    let policy = BundleStorePolicy {
+        max_total_bytes: one_size * 2 + 128,
+        max_bundles: 3,
+        max_single_bundle_bytes: one_size + 256,
+        ttl_ns: 10000,
+        dedup_window_ns: 2000,
+        sync_parent_dir: true,
+    }
+
+    let mut store = IncidentBundleStore.open(root, policy) catch {
+        assert_msg(false, "failed to open store")
+        return
+    }
+    defer store.destroy()
+    let no_redact = BundleRedactionPolicy.disabled()
+    defer no_redact.destroy()
+
+    // 1. Persist first incident at t=1000.
+    let b1 = make_bundle(
+        "inc-d1",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "timeout",
+        500,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p1 = store.persist_container(b1, 1000, no_redact)
+    check(p1.status == StorePersistStatus.Persisted, "p1 persisted")
+    assert_eq(store.bundle_count(), 1)
+
+    // 2. Exact content duplicate -> Deduplicated (duplicate_count=2).
+    let b1_dup = make_bundle(
+        "inc-d1",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "timeout",
+        500,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p1_dup = store.persist_container(b1_dup, 1200, no_redact)
+    check(p1_dup.status == StorePersistStatus.Deduplicated, "exact content dedup")
+    assert_eq(p1_dup.duplicate_count, 2)
+    assert_eq(store.bundle_count(), 1)
+
+    // 3. Different incident_id & payload, SAME fingerprint within dedup_window_ns (2500 - 1200 = 1300 <= 2000) -> Deduplicated!
+    let b1_fp = make_bundle(
+        "inc-d1-again",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "timeout",
+        500,
+        "{\"events\":[{\"seq\":2}]}",
+        "{\"tasks\":[{\"id\":2}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p1_fp = store.persist_container(b1_fp, 2500, no_redact)
+    check(p1_fp.status == StorePersistStatus.Deduplicated, "fingerprint window dedup")
+    assert_eq(p1_fp.duplicate_count, 3)
+    assert_eq(store.bundle_count(), 1)
+
+    // 4. Oversized single bundle MUST be rejected without evicting existing inc-d1!
+    let mut big_ev = "{\"events\":\""
+    let mut pad = 0
+    while pad < 50 {
+        big_ev = big_ev + "0123456789abcdef"
+        pad += 1
+    }
+    big_ev = big_ev + "\"}"
+    let b_big = make_bundle(
+        "inc-huge",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "oom",
+        999,
+        big_ev,
+        "{\"tasks\":[]}",
+        ReplayReadiness.NotReplayable,
+        false,
+    )
+    let p_big = store.persist_container(b_big, 2600, no_redact)
+    check(p_big.status == StorePersistStatus.RejectedOversized, "oversized rejected")
+    assert_eq(store.bundle_count(), 1)
+
+    // 5. Same fingerprint AFTER dedup_window_ns (5000 - 2500 = 2500 > 2000) -> Persisted!
+    let b2 = make_bundle(
+        "inc-d2",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "timeout",
+        500,
+        "{\"events\":[{\"seq\":3}]}",
+        "{\"tasks\":[{\"id\":3}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p2 = store.persist_container(b2, 5000, no_redact)
+    check(p2.status == StorePersistStatus.Persisted, "post-window persisted")
+    assert_eq(store.bundle_count(), 2)
+
+    // 6. Third distinct bundle exceeds max_total_bytes (3 * one_size > 2 * one_size + 128) -> FIFO evicts oldest (inc-d1)!
+    let b3 = make_bundle(
+        "inc-d3",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "panic",
+        700,
+        "{\"events\":[{\"seq\":4}]}",
+        "{\"tasks\":[{\"id\":4}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p3 = store.persist_container(b3, 6000, no_redact)
+    check(p3.status == StorePersistStatus.Persisted, "b3 persisted after quota eviction")
+    check(p3.evicted_quota_count == 1, "oldest evicted by byte quota")
+    assert_eq(store.bundle_count(), 2)
+    check(store.total_bytes() <= policy.max_total_bytes, "total bytes within quota")
+
+    let fs = OsFs.open(root) catch {
+        assert_msg(false, "open OsFs failed")
+        return
+    }
+    defer fs.destroy()
+    check(!fs.exists("bundles/" + p1.file_name), "evicted inc-d1 removed from disk")
+    check(fs.exists("bundles/" + p2.file_name), "inc-d2 still on disk")
+    check(fs.exists("bundles/" + p3.file_name), "inc-d3 still on disk")
+
+    // 7. TTL expiry: at t=15500, inc-d2 (last_seen=5000, age=10500 > 10000) expires; inc-d3 (last_seen=6000, age=9500 <= 10000) survives!
+    let evicted_ttl = store.evict_expired(15500)
+    assert_eq(evicted_ttl, 1)
+    assert_eq(store.bundle_count(), 1)
+    check(!fs.exists("bundles/" + p2.file_name), "expired inc-d2 removed from disk")
+    check(fs.exists("bundles/" + p3.file_name), "unexpired inc-d3 preserved on disk")
+
+    // 8. Unreadable-before-FIFO quota eviction + binary file metadata() accounting in recover_and_audit!
+    // Write a 200-byte binary corrupt file so p3 (created at t=6000) + 200 + b4 exceeds max_total_bytes (2*one_size + 128),
+    // requiring exactly 1 eviction: corrupt-bin-quota.kib (newer at t=15600, UNREADABLE) MUST be evicted BEFORE older healthy inc-d3!
+    let mut bin_blob = Bytes.try_with_capacity(200) catch {
+        assert_msg(false, "oom")
+        return
+    }
+    let mut bi = 0
+    while bi < 200 {
+        let _ = bin_blob.push_byte(if bi % 2 == 0 { 0 } else { 255 })
+        bi += 1
+    }
+    check(fs.write_bytes_atomic("bundles/corrupt-bin-quota.kib", mut bin_blob).is_ok(), "write binary file")
+    bin_blob.drop()
+
+    // Recover picks up healthy inc-d3 + corrupt-bin-quota.kib (200 bytes counted via metadata()).
+    let rec_q = store.recover_and_audit(15600, BundleReaderLimits.defaults())
+    assert_eq(rec_q.recovered_complete, 1)
+    assert_eq(rec_q.unreadable_quarantined, 1)
+    assert_eq(store.bundle_count(), 2)
+    check(store.total_bytes() >= p3.byte_size + 200, "binary corrupt file size counted via metadata()")
+
+    // Persisting b4 triggers a single byte-quota eviction: corrupt-bin-quota.kib MUST be evicted while older healthy inc-d3 survives!
+    let b4 = make_bundle(
+        "inc-d4",
+        incident_bundle_schema_v1(),
+        "build-300",
+        "epoch-1",
+        "panic",
+        701,
+        "{\"events\":[{\"seq\":5}]}",
+        "{\"tasks\":[{\"id\":5}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let p4 = store.persist_container(b4, 15700, no_redact)
+    check(p4.status == StorePersistStatus.Persisted, "b4 persisted")
+    assert_eq(p4.evicted_quota_count, 1)
+    check(!fs.exists("bundles/corrupt-bin-quota.kib"), "unreadable file evicted before healthy inc-d3")
+    check(fs.exists("bundles/" + p3.file_name), "older healthy inc-d3 preserved over newer unreadable file")
+    check(fs.exists("bundles/" + p4.file_name), "healthy inc-d4 preserved")
+}
+
+@test("cross-version schema negotiation, multi-CodeEpoch read, and safe bundle diff")
+fn test_cross_version_schema_code_epoch_and_diff_safety() {
+    // 1. Forward minor version kov.incident-bundle.v1.2 with unknown optional fields -> COMPLETE + MinorCompatibleV1!
+    let b_v12 = make_bundle(
+        "inc-v12",
+        "kov.incident-bundle.v1.2",
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let raw_v12 = encode_incident_bundle(b_v12)
+    b_v12.destroy()
+
+    let rd_v12 = open_incident_bundle(raw_v12, BundleReaderLimits.defaults())
+    defer rd_v12.destroy()
+    check(rd_v12.readability() == BundleReadability.Complete, "v1.2 minor version readable")
+    check(rd_v12.schema_compatibility() == SchemaCompatibility.MinorCompatibleV1, "MinorCompatibleV1")
+
+    // 2. Breaking major version kov.incident-bundle.v2 -> UNREADABLE (unsupported_schema)!
+    let b_v2 = make_bundle(
+        "inc-v2",
+        "kov.incident-bundle.v2",
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let raw_v2 = encode_incident_bundle(b_v2)
+    b_v2.destroy()
+
+    let rd_v2 = open_incident_bundle(raw_v2, BundleReaderLimits.defaults())
+    defer rd_v2.destroy()
+    check(rd_v2.readability() == BundleReadability.Unreadable, "v2 breaking version UNREADABLE")
+    check(rd_v2.reject_reason_code() == "unsupported_schema", "v2 unsupported_schema")
+
+    // 2b. Minor version kov.incident-bundle.v1.2 with unknown required feature -> UNREADABLE!
+    let b_v12_feat = make_bundle(
+        "inc-v12-feat",
+        "kov.incident-bundle.v1.2",
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    b_v12_feat.manifest.required_features.push("future_mandatory_feature_v9")
+    let raw_v12_feat = encode_incident_bundle(b_v12_feat)
+    b_v12_feat.destroy()
+    let rd_v12_feat = open_incident_bundle(raw_v12_feat, BundleReaderLimits.defaults())
+    defer rd_v12_feat.destroy()
+    check(rd_v12_feat.readability() == BundleReadability.Unreadable, "unknown required_feature UNREADABLE")
+    check(rd_v12_feat.reject_reason_code() == "unknown_required_feature", "unknown_required_feature code")
+
+    // 3. Future KIB2 container framing magic -> UNREADABLE (unsupported_schema)!
+    let rd_kib2 = open_incident_bundle("KIB2\n" + sha256_hex("{}") + "\n{}", BundleReaderLimits.defaults())
+    defer rd_kib2.destroy()
+    check(rd_kib2.readability() == BundleReadability.Unreadable, "KIB2 framing UNREADABLE")
+    check(rd_kib2.reject_reason_code() == "unsupported_schema", "KIB2 unsupported_schema")
+
+    // 4. Multi-CodeEpoch bundle (hot-patched process spanning epoch-1 and epoch-2) -> COMPLETE!
+    let mut b_multi_ep = make_bundle(
+        "inc-multi-ep",
+        incident_bundle_schema_v1(),
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    b_multi_ep.manifest.code_epochs.push("epoch-2")
+    let mut ep_comps = b_multi_ep.manifest.components
+    let mut snap_ep2 = ep_comps.index_get(1).clone_spec()
+    snap_ep2.code_epoch = "epoch-2"
+    ep_comps.index_get(1).destroy()
+    ep_comps.index_set(1, snap_ep2)
+    let raw_multi_ep = encode_incident_bundle(b_multi_ep)
+    b_multi_ep.destroy()
+
+    let rd_multi_ep = open_incident_bundle(raw_multi_ep, BundleReaderLimits.defaults())
+    defer rd_multi_ep.destroy()
+    check(rd_multi_ep.readability() == BundleReadability.Complete, "multi-epoch bundle COMPLETE")
+    assert_eq(rd_multi_ep.code_epoch_count(), 2)
+
+    // 5. Same-build, same-epoch cross-minor-version diff (v1 vs v1.2).
+    let b_v1 = make_bundle(
+        "inc-v1",
+        incident_bundle_schema_v1(),
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let raw_v1 = encode_incident_bundle(b_v1)
+    b_v1.destroy()
+    let rd_v1 = open_incident_bundle(raw_v1, BundleReaderLimits.defaults())
+    defer rd_v1.destroy()
+
+    let diff_minor = diff_incident_bundles(rd_v1, rd_v12)
+    defer diff_minor.destroy()
+    check(diff_minor.status == BundleDiffStatus.ComparableWithWarnings, "cross-minor diff warns")
+    check(diff_minor.cross_version_schema, "cross_version_schema=true")
+    check(diff_minor.epoch_relation == EpochComparisonRelation.SameBuildSameEpochs, "same build/epochs")
+    check(diff_minor.symbol_comparable, "symbol comparable for same build+epoch")
+    assert_eq(diff_minor.base_observed_records, 6)
+    assert_eq(diff_minor.head_observed_records, 6)
+    assert_eq(diff_minor.observed_records_delta, 0)
+
+    // 6. Shifted CodeEpoch diff -> disables symbol comparison safely!
+    let diff_shifted = diff_incident_bundles(rd_v1, rd_multi_ep)
+    defer diff_shifted.destroy()
+    check(diff_shifted.epoch_relation == EpochComparisonRelation.SameBuildShiftedEpochs, "shifted epochs")
+    check(!diff_shifted.symbol_comparable, "shifted epoch disables symbol comparability")
+    let diff_json = encode_bundle_diff_json(diff_shifted)
+    check(
+        bundle_contains_substring(diff_json, "code_epoch_shifted_symbol_comparison_disabled"),
+        "shifted epoch warning emitted",
+    )
+
+    // 6b. Duplicate CodeEpoch entries (["epoch-1","epoch-1"] vs ["epoch-1","epoch-2"]) must NOT falsely match!
+    let mut b_dup_ep = make_bundle(
+        "inc-dup-ep",
+        incident_bundle_schema_v1(),
+        "build-400",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    b_dup_ep.manifest.code_epochs.push("epoch-1")
+    let raw_dup_ep = encode_incident_bundle(b_dup_ep)
+    b_dup_ep.destroy()
+    let rd_dup_ep = open_incident_bundle(raw_dup_ep, BundleReaderLimits.defaults())
+    defer rd_dup_ep.destroy()
+
+    let diff_dup_vs_multi = diff_incident_bundles(rd_dup_ep, rd_multi_ep)
+    defer diff_dup_vs_multi.destroy()
+    check(
+        diff_dup_vs_multi.epoch_relation == EpochComparisonRelation.SameBuildShiftedEpochs,
+        "duplicate epoch list vs shifted epoch list must report SameBuildShiftedEpochs",
+    )
+    check(!diff_dup_vs_multi.symbol_comparable, "asymmetric duplicate epochs must not be symbol comparable")
+
+    // 7. Cross-build diff -> CrossBuildDifferentEpochs, symbol_comparable=false!
+    let b_other = make_bundle(
+        "inc-other",
+        incident_bundle_schema_v1(),
+        "build-999",
+        "epoch-1",
+        "latency",
+        88,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let raw_other = encode_incident_bundle(b_other)
+    b_other.destroy()
+    let rd_other = open_incident_bundle(raw_other, BundleReaderLimits.defaults())
+    defer rd_other.destroy()
+
+    let diff_cross = diff_incident_bundles(rd_v1, rd_other)
+    defer diff_cross.destroy()
+    check(diff_cross.epoch_relation == EpochComparisonRelation.CrossBuildDifferentEpochs, "cross build")
+    check(!diff_cross.symbol_comparable, "cross build disables symbol comparability")
+    check(
+        epoch_comparison_relation_name(diff_cross.epoch_relation) == "cross_build_different_epochs",
+        "epoch relation name",
+    )
+
+    // 8. Unreadable bundle in diff -> UnreadableInput, zero fabricated deltas!
+    let diff_unreadable = diff_incident_bundles(rd_v1, rd_v2)
+    defer diff_unreadable.destroy()
+    check(diff_unreadable.status == BundleDiffStatus.UnreadableInput, "unreadable diff blocked")
+    check(bundle_diff_status_name(diff_unreadable.status) == "unreadable_input", "unreadable_input name")
+    check(!diff_unreadable.symbol_comparable, "unreadable not symbol comparable")
+}
+
+@test("redaction policy strips secrets before disk persistence and on reader policy path")
+fn test_redaction_policy_zero_secret_leakage() {
+    let tmp = make_temp_store_dir() catch {
+        assert_msg(false, "failed to create temp dir")
+        return
+    }
+    let root = tmp.path()
+    defer { let _ = tmp.close() }
+
+    let mut store = IncidentBundleStore.open(root, BundleStorePolicy.defaults()) catch {
+        assert_msg(false, "failed to open store")
+        return
+    }
+    defer store.destroy()
+
+    let secret_ev = "{\"max_tokens\":1200,\"token_count\":5,\"authorization\":\"Bearer sk-live-secret-999\",\"nested\":{\"db_password\":\"pg-hunter2\",\"x-api-key\":\"key-42\",\"custom_ssn\":\"123-45-6789\",\"raw_hdr\":\"Bearer gh-tok-abc\"}}"
+    let secret_snap = "{\"user\":\"alice\",\"credentials\":{\"password\":\"topsecret\",\"session_id\":\"sess-777\"}}"
+
+    let b = make_bundle(
+        "inc-secret",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        777,
+        secret_ev,
+        secret_snap,
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+
+    let policy = BundleRedactionPolicy.strict_default()
+    policy.extra_sensitive_keys.push("custom_ssn")
+    defer policy.destroy()
+
+    let res = store.persist_container(b, 5000, policy)
+    check(res.status == StorePersistStatus.Persisted, "redacted bundle persisted")
+
+    // Inspect raw bytes on disk: ZERO raw secrets may appear anywhere!
+    let fs = OsFs.open(root) catch {
+        assert_msg(false, "open OsFs failed")
+        return
+    }
+    defer fs.destroy()
+    let raw_on_disk = fs.read_to_string("bundles/" + res.file_name, ByteSize.b(1048576)) catch {
+        assert_msg(false, "read persisted file failed")
+        return
+    }
+    check(!bundle_contains_substring(raw_on_disk, "sk-live-secret-999"), "no bearer secret on disk")
+    check(!bundle_contains_substring(raw_on_disk, "pg-hunter2"), "no db_password on disk")
+    check(!bundle_contains_substring(raw_on_disk, "key-42"), "no api key on disk")
+    check(!bundle_contains_substring(raw_on_disk, "123-45-6789"), "no custom_ssn on disk")
+    check(!bundle_contains_substring(raw_on_disk, "gh-tok-abc"), "no inline bearer token on disk")
+    check(!bundle_contains_substring(raw_on_disk, "topsecret"), "no nested credentials password on disk")
+    check(!bundle_contains_substring(raw_on_disk, "sess-777"), "no nested credentials session on disk")
+    // Safe non-secret metadata must remain intact!
+    check(bundle_contains_substring(raw_on_disk, "1200"), "max_tokens preserved")
+    check(bundle_contains_substring(raw_on_disk, "alice"), "non-secret user preserved")
+    check(bundle_contains_substring(raw_on_disk, "[REDACTED]"), "redaction sentinel present")
+
+    // Re-open with independent reader: digests must verify cleanly, zero leaks, replayability NotReplayable!
+    let rd = open_incident_bundle_file(root, "bundles/" + res.file_name, BundleReaderLimits.defaults())
+    defer rd.destroy()
+    check(rd.readability() == BundleReadability.Partial, "redacted bundle is PARTIAL")
+    assert_eq(rd.audit_redaction_leaks(policy), 0)
+    check(rd.replayability_verdict() == ReplayabilityVerdict.NotReplayable, "redacted is NotReplayable")
+    check(!rd.is_replay_material_sufficient(), "redacted cannot claim replay sufficiency")
+
+    // Verify read-time redaction protects callers even when reading an older unredacted bundle.
+    let unredacted_b = make_bundle(
+        "inc-legacy-unredacted",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        778,
+        secret_ev,
+        secret_snap,
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let unredacted_raw = encode_incident_bundle(unredacted_b)
+    unredacted_b.destroy()
+    let rd_unredacted = open_incident_bundle(unredacted_raw, BundleReaderLimits.defaults())
+    defer rd_unredacted.destroy()
+    check(rd_unredacted.audit_redaction_leaks(policy) > 0, "leak audit detects unredacted secrets")
+    let safe_read = rd_unredacted.read_redacted_component_payload("ev-0", policy) ?? ""
+    check(!bundle_contains_substring(safe_read, "sk-live-secret-999"), "read-time redaction strips bearer")
+    check(!bundle_contains_substring(safe_read, "123-45-6789"), "read-time redaction strips custom key")
+
+    // Clean secret-free ReplayCandidate persisted under strict_default() MUST stay COMPLETE + Replayable + 0 findings!
+    let clean_b = make_bundle(
+        "inc-clean-replayable",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "stall",
+        779,
+        "{\"events\":[{\"seq\":1,\"max_tokens\":512}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let res_clean = store.persist_container(clean_b, 5100, policy)
+    check(res_clean.status == StorePersistStatus.Persisted, "clean bundle persisted under strict_default")
+    let rd_clean = open_incident_bundle_file(root, "bundles/" + res_clean.file_name, BundleReaderLimits.defaults())
+    defer rd_clean.destroy()
+    check(rd_clean.readability() == BundleReadability.Complete, "clean bundle remains COMPLETE")
+    check(rd_clean.replayability_verdict() == ReplayabilityVerdict.Replayable, "clean bundle remains Replayable")
+    assert_eq(rd_clean.finding_count(), 0)
+
+    // Adversarial redaction edge cases: Unicode-escaped key, \u0000 escape bypass, malformed JSON, PEM/AKIA/ghp_.
+    let adv_ev = "{\"pass\\u0077ord\":\"u77-secret\",\"pem\":\"-----BEGIN PRIVATE KEY-----abc\",\"aws\":\"AKIAIOSFODNN7EXAMPLE\",\"gh\":\"ghp_1234567890abcdef\"}"
+    let adv_nul = "{\"password\\u0000\":\"nul-secret\",\"hdr\":\"Bearer \\u0000tok\"}"
+    let adv_b = make_bundle(
+        "inc-adv-redact",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        780,
+        adv_ev,
+        adv_nul,
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let res_adv = store.persist_container(adv_b, 5200, policy)
+    check(res_adv.status == StorePersistStatus.Persisted, "adversarial redacted bundle persisted")
+    let raw_adv = fs.read_to_string("bundles/" + res_adv.file_name, ByteSize.b(1048576)) catch {
+        assert_msg(false, "read adv file failed")
+        return
+    }
+    check(!bundle_contains_substring(raw_adv, "u77-secret"), "unicode-escaped password redacted")
+    check(!bundle_contains_substring(raw_adv, "BEGIN PRIVATE KEY"), "PEM private key redacted")
+    check(!bundle_contains_substring(raw_adv, "AKIAIOSFODNN7EXAMPLE"), "AWS key redacted")
+    check(!bundle_contains_substring(raw_adv, "ghp_1234567890abcdef"), "GitHub token redacted")
+    check(!bundle_contains_substring(raw_adv, "nul-secret"), "NUL-escaped key failed closed")
+    check(!bundle_contains_substring(raw_adv, "Bearer "), "NUL-escaped bearer failed closed")
+
+    // Malformed JSON containing secret must fail closed on persist & never leak!
+    let bad_json_b = make_bundle(
+        "inc-malformed-payload",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        781,
+        "{\"password\":\"malformed-leak-999\", BAD",
+        "{\"tasks\":[]}",
+        ReplayReadiness.NotReplayable,
+        false,
+    )
+    let res_mal = store.persist_container(bad_json_b, 5300, policy)
+    check(res_mal.status == StorePersistStatus.Persisted, "malformed payload bundle persisted safely")
+    let raw_mal = fs.read_to_string("bundles/" + res_mal.file_name, ByteSize.b(1048576)) catch {
+        assert_msg(false, "read malformed file failed")
+        return
+    }
+    check(!bundle_contains_substring(raw_mal, "malformed-leak-999"), "malformed JSON failed closed")
+
+    // persist_encoded_json MUST reject tampered optional AND required components (never silently repair during redaction)!
+    let mut tamp_opt = make_bundle(
+        "inc-tamp-opt",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        782,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"password\":\"secret-in-tampered-optional\"}",
+        ReplayReadiness.NotReplayable,
+        false,
+    )
+    let mut tc = tamp_opt.manifest.components
+    let mut bad_snap = tc.index_get(1).clone_spec()
+    bad_snap.sha256_digest = sha256_hex("different-payload-digest")
+    tc.index_get(1).destroy()
+    tc.index_set(1, bad_snap)
+    let tamp_opt_json = encode_incident_bundle(tamp_opt)
+    tamp_opt.destroy()
+    let res_tamp_opt = store.persist_encoded_json(tamp_opt_json, 5400, policy)
+    check(
+        res_tamp_opt.status == StorePersistStatus.RejectedInvalidBundle,
+        "persist_encoded_json must reject tampered optional component even when redaction is enabled",
+    )
+
+    let mut tamp_req = make_bundle(
+        "inc-tamp-req",
+        incident_bundle_schema_v1(),
+        "build-500",
+        "epoch-1",
+        "auth_err",
+        783,
+        "{\"password\":\"secret-in-tampered-required\"}",
+        "{\"tasks\":[]}",
+        ReplayReadiness.NotReplayable,
+        false,
+    )
+    let mut trc = tamp_req.manifest.components
+    let mut bad_ev = trc.index_get(0).clone_spec()
+    bad_ev.sha256_digest = sha256_hex("wrong-required-digest")
+    trc.index_get(0).destroy()
+    trc.index_set(0, bad_ev)
+    let tamp_req_json = encode_incident_bundle(tamp_req)
+    tamp_req.destroy()
+    let res_tamp_req = store.persist_encoded_json(tamp_req_json, 5500, policy)
+    check(
+        res_tamp_req.status == StorePersistStatus.RejectedInvalidBundle,
+        "persist_encoded_json must reject tampered required component",
+    )
+}
+
+@test("RFC 0012 honest replayability classification: replayable vs UNKNOWN vs not_replayable")
+fn test_rfc0012_honest_replayability_classification() {
+    // Case A: Complete unredacted bundle with observed events & declared complete inputs -> replayable!
+    let b_ok = make_bundle(
+        "inc-rep-ok",
+        incident_bundle_schema_v1(),
+        "build-600",
+        "epoch-1",
+        "timeout",
+        1,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    let raw_ok = encode_incident_bundle(b_ok)
+    b_ok.destroy()
+    let r_ok = open_incident_bundle(raw_ok, BundleReaderLimits.defaults())
+    defer r_ok.destroy()
+    check(r_ok.replayability_verdict() == ReplayabilityVerdict.Replayable, "complete inputs -> replayable")
+    check(replayability_verdict_name(r_ok.replayability_verdict()) == "replayable", "replayable label")
+    let assess_ok = r_ok.replayability_assessment()
+    defer assess_ok.destroy()
+    assert_eq(assess_ok.missing_inputs.len(), 0)
+    check(assess_ok.evidence_refs.len() >= 2, "typed evidence refs populated")
+
+    // Case B: Dropped events present even when manifest claims ReplayCandidate+sufficient -> UNKNOWN!
+    let mut b_drop = make_bundle(
+        "inc-rep-drop",
+        incident_bundle_schema_v1(),
+        "build-600",
+        "epoch-1",
+        "timeout",
+        2,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    b_drop.manifest.dropped_events = 3
+    let raw_drop = encode_incident_bundle(b_drop)
+    b_drop.destroy()
+    let r_drop = open_incident_bundle(raw_drop, BundleReaderLimits.defaults())
+    defer r_drop.destroy()
+    check(r_drop.replayability_verdict() == ReplayabilityVerdict.Unknown, "dropped events -> UNKNOWN")
+    check(replayability_verdict_name(r_drop.replayability_verdict()) == "UNKNOWN", "UNKNOWN label")
+    check(!r_drop.is_replay_material_sufficient(), "dropped events invalidates sufficiency")
+    let assess_drop = r_drop.replayability_assessment()
+    defer assess_drop.destroy()
+    check(assess_drop.missing_inputs.len() > 0, "missing_inputs populated for drops")
+
+    // Case C: Clamped post-window -> UNKNOWN!
+    let mut b_clamp = make_bundle(
+        "inc-rep-clamp",
+        incident_bundle_schema_v1(),
+        "build-600",
+        "epoch-1",
+        "timeout",
+        3,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.ReplayCandidate,
+        true,
+    )
+    b_clamp.manifest.actual_window_end_ns = 1500
+    let raw_clamp = encode_incident_bundle(b_clamp)
+    b_clamp.destroy()
+    let r_clamp = open_incident_bundle(raw_clamp, BundleReaderLimits.defaults())
+    defer r_clamp.destroy()
+    check(r_clamp.readability() == BundleReadability.Partial, "post-window clamped -> PARTIAL")
+    check(r_clamp.replayability_verdict() == ReplayabilityVerdict.Unknown, "clamped window -> UNKNOWN")
+
+    // Case D: Missing EventsChunk (only Snapshot present) -> UNKNOWN!
+    let req_feats = DomainVec[String].create()
+    req_feats.push("packed_blobs_v1")
+    let epochs = DomainVec[String].create()
+    epochs.push("epoch-1")
+    let comps = DomainVec[BundleComponentSpec].create()
+    let snap_only = "{\"tasks\":[{\"id\":9}]}"
+    comps.push(make_inline_component(
+        "snap-only",
+        ComponentKind.Snapshot,
+        "snapshots/only.json",
+        "build-600",
+        "epoch-1",
+        snap_only,
+        1,
+        ClaimBasis.Observed,
+    ))
+    let blobs = DomainVec[PackedPayloadBlob].create()
+    blobs.push(PackedPayloadBlob { component_id: "snap-only", content: snap_only })
+    let m_no_ev = IncidentManifest {
+        schema: incident_bundle_schema_v1(),
+        required_features: req_feats,
+        incident_id: "inc-no-ev",
+        process_incarnation: "proc-1",
+        build_id: "build-600",
+        code_epochs: epochs,
+        trigger_source: "timeout",
+        trigger_fingerprint: 4,
+        rule_version: 1,
+        clock_domain: "monotonic_ns",
+        req_window_start_ns: 1000,
+        req_window_end_ns: 2000,
+        actual_window_start_ns: 1000,
+        actual_window_end_ns: 2000,
+        build_profile: "production",
+        capabilities_digest: sha256_hex("caps"),
+        capture_plan_id: "plan-1",
+        completeness: "complete",
+        missing_reasons: DomainVec[String].create(),
+        dropped_events: 0,
+        dropped_intervals: 0,
+        capture_work_units: 2,
+        captured_bytes: byte_len(snap_only),
+        redaction_applied: false,
+        redacted_fields: 0,
+        projection_policy: "typed_safe_v1",
+        replay_readiness: ReplayReadiness.ReplayCandidate,
+        replay_material_sufficient: true,
+        components: comps,
+    }
+    let b_no_ev = IncidentBundleContainer { manifest: m_no_ev, blobs: blobs }
+    let raw_no_ev = encode_incident_bundle(b_no_ev)
+    b_no_ev.destroy()
+    let r_no_ev = open_incident_bundle(raw_no_ev, BundleReaderLimits.defaults())
+    defer r_no_ev.destroy()
+    check(r_no_ev.replayability_verdict() == ReplayabilityVerdict.Unknown, "no events chunk -> UNKNOWN")
+    check(!r_no_ev.is_replay_material_sufficient(), "no events -> not sufficient")
+
+    // Case E: Legacy v1 JSON omitting replay_readiness field -> UNKNOWN!
+    let ev_leg = "{\"events\":[{\"seq\":1}]}"
+    let ev_dig = sha256_hex(ev_leg)
+    let legacy_json = "{\"manifest\":{\"schema\":\"kov.incident-bundle.v1\",\"required_features\":[\"packed_blobs_v1\"],\"incident_id\":\"inc-leg\",\"process_incarnation\":\"proc-1\",\"build_id\":\"build-600\",\"code_epochs\":[\"epoch-1\"],\"trigger_source\":\"stall\",\"trigger_fingerprint\":1,\"rule_version\":1,\"clock_domain\":\"monotonic_ns\",\"req_window_start_ns\":10,\"req_window_end_ns\":20,\"actual_window_start_ns\":10,\"actual_window_end_ns\":20,\"completeness\":\"complete\",\"missing_reasons\":[],\"dropped_events\":0,\"dropped_intervals\":0,\"components\":[{\"component_id\":\"ev-0\",\"kind\":\"events_chunk\",\"logical_path\":\"events/0.json\",\"storage_mode\":\"inline_packed\",\"build_id\":\"build-600\",\"code_epoch\":\"epoch-1\",\"declared_length\":22,\"sha256_digest\":\"" + ev_dig + "\",\"record_count\":1,\"required\":true,\"external_available\":true,\"claim_basis\":\"observed\",\"fact_refs\":[],\"missing_reason\":\"\"}]},\"blobs\":[{\"component_id\":\"ev-0\",\"content\":\"{\\\"events\\\":[{\\\"seq\\\":1}]}\"}]}"
+    let r_leg = open_incident_bundle(legacy_json, BundleReaderLimits.defaults())
+    defer r_leg.destroy()
+    check(r_leg.readability() == BundleReadability.Complete, "legacy omitted replay fields still COMPLETE")
+    check(r_leg.replayability_verdict() == ReplayabilityVerdict.Unknown, "omitted replay_readiness -> UNKNOWN")
+
+    // Case F: PARTIAL bundle with completeness="partial" & empty missing_reasons still reports explicit gap_reasons!
+    let mut b_part_only = make_bundle(
+        "inc-part-completeness",
+        incident_bundle_schema_v1(),
+        "build-600",
+        "epoch-1",
+        "timeout",
+        5,
+        "{\"events\":[{\"seq\":1}]}",
+        "{\"tasks\":[{\"id\":1}]}",
+        ReplayReadiness.PartialModel,
+        false,
+    )
+    b_part_only.manifest.completeness = "partial"
+    let raw_part_only = encode_incident_bundle(b_part_only)
+    b_part_only.destroy()
+    let r_part_only = open_incident_bundle(raw_part_only, BundleReaderLimits.defaults())
+    defer r_part_only.destroy()
+    check(r_part_only.readability() == BundleReadability.Partial, "completeness=partial -> PARTIAL")
+    let part_gaps = r_part_only.gap_reasons()
+    defer part_gaps.drop()
+    check(part_gaps.len() > 0, "PARTIAL bundle always emits explicit non-empty gap_reasons")
+
+    // Case G: Unreadable bundle -> NotReplayable!
+    let r_bad = open_incident_bundle("corrupt!", BundleReaderLimits.defaults())
+    defer r_bad.destroy()
+    check(r_bad.readability() == BundleReadability.Unreadable, "corrupt -> UNREADABLE")
+    check(r_bad.replayability_verdict() == ReplayabilityVerdict.NotReplayable, "corrupt -> NotReplayable")
+}

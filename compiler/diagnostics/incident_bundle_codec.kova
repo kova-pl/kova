@@ -3,6 +3,7 @@ package stage1.diagnostics.incident_bundle
 
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import std.bytes.{Bytes}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
@@ -348,7 +349,7 @@ fn read_manifest(
     let mut redaction_applied = false
     let mut redacted_fields: i64 = 0
     let mut projection_policy = "typed_safe_v1"
-    let mut replay_readiness = ReplayReadiness.NotReplayable
+    let mut replay_readiness = ReplayReadiness.Unknown
     let mut replay_ok = true
     let mut replay_material_sufficient = false
     let components = DomainVec[BundleComponentSpec].create()
@@ -1027,4 +1028,709 @@ fn find_blob_index(blobs: DomainVec[PackedPayloadBlob], component_id: String) ->
         i += 1
     }
     return -1
+}
+
+// Versioned on-disk container framing:
+//   KIB1\n<64-char-hex-sha256>\n<bundle-json>
+// Also accepts raw unframed `{...}` v1 JSON for cross-version backward compatibility.
+pub fn frame_incident_bundle_json(raw_json: String) -> String {
+    let digest = sha256_hex(raw_json)
+    return INCIDENT_BUNDLE_FILE_MAGIC_V1 + "\n" + digest + "\n" + raw_json
+}
+
+pub fn encode_framed_incident_bundle(bundle: IncidentBundleContainer) -> String {
+    return frame_incident_bundle_json(encode_incident_bundle(bundle))
+}
+
+pub fn unwrap_framed_incident_bundle(raw_data: String) -> Result[String, ValidationIssueKind] {
+    let n = byte_len(raw_data)
+    if n <= 0 {
+        return Err(ValidationIssueKind.TruncatedInput)
+    }
+    let first = byte_at(raw_data, 0)
+    // Legacy/unframed JSON object (may have leading ASCII whitespace).
+    let mut ws = 0
+    while ws < n {
+        let ch = byte_at(raw_data, ws)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            ws += 1
+        } else {
+            break
+        }
+    }
+    if ws >= n {
+        return Err(ValidationIssueKind.TruncatedInput)
+    }
+    if byte_at(raw_data, ws) == 123 {
+        return Ok(raw_data)
+    }
+    // Versioned KIB container framing.
+    if first == 75 && n >= 4 && starts_with(raw_data, "KIB") {
+        if !starts_with(raw_data, "KIB1\n") {
+            let vch = byte_at(raw_data, 3)
+            if vch >= 48 && vch <= 57 && vch != 49 {
+                return Err(ValidationIssueKind.UnsupportedSchema)
+            }
+            return Err(ValidationIssueKind.BadMagic)
+        }
+        // Header is: "KIB1\n" (5) + 64-hex sha256 (64) + "\n" (1) = 70 bytes.
+        if n < 71 {
+            return Err(ValidationIssueKind.TruncatedInput)
+        }
+        if byte_at(raw_data, 69) != 10 {
+            return Err(ValidationIssueKind.BadMagic)
+        }
+        let declared_digest = byte_slice(raw_data, 5, 69)
+        if !is_hex_sha256(declared_digest) {
+            return Err(ValidationIssueKind.BadMagic)
+        }
+        let payload = byte_slice(raw_data, 70, n)
+        if byte_len(payload) <= 0 {
+            return Err(ValidationIssueKind.TruncatedInput)
+        }
+        let actual_digest = sha256_hex(payload)
+        if actual_digest != declared_digest {
+            return Err(ValidationIssueKind.ContainerChecksumMismatch)
+        }
+        return Ok(payload)
+    }
+    return Err(ValidationIssueKind.BadMagic)
+}
+
+fn normalize_secret_key(key: String) -> String {
+    let n = byte_len(key)
+    let mut out = Bytes.try_with_capacity(if n > 0 { n } else { 1 }) catch { return "" }
+    defer out.drop()
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(key, i)
+        if ch == 0 {
+            return ""
+        }
+        if ch >= 65 && ch <= 90 {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch + 32))
+        } else if ch != 95 && ch != 45 {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch))
+        }
+        i += 1
+    }
+    return out.to_str() catch { "" }
+}
+
+fn lower_ascii(text: String) -> String {
+    let n = byte_len(text)
+    let mut out = Bytes.try_with_capacity(if n > 0 { n } else { 1 }) catch { return "" }
+    defer out.drop()
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch >= 65 && ch <= 90 {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch + 32))
+        } else {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch))
+        }
+        i += 1
+    }
+    return out.to_str() catch { "" }
+}
+
+fn ends_with_ascii(haystack: String, suffix: String) -> bool {
+    let hn = byte_len(haystack)
+    let sn = byte_len(suffix)
+    if sn > hn {
+        return false
+    }
+    return byte_slice(haystack, hn - sn, hn) == suffix
+}
+
+pub fn is_sensitive_field_key(key: String, policy: BundleRedactionPolicy) -> bool {
+    if !policy.enabled {
+        return false
+    }
+    let norm = normalize_secret_key(key)
+    if byte_len(norm) == 0 {
+        return false
+    }
+    if policy.redact_default_secrets {
+        if norm == "password" || norm == "passwd" || norm == "secret" ||
+        norm == "token" || norm == "accesstoken" || norm == "refreshtoken" ||
+        norm == "idtoken" || norm == "apikey" || norm == "privatekey" ||
+        norm == "authorization" || norm == "cookie" || norm == "setcookie" ||
+        norm == "credentials" || norm == "credential" || norm == "clientsecret" ||
+        norm == "sessionid" || norm == "bearer" || norm == "ssn" ||
+        norm == "creditcard" || norm == "jwt" || norm == "authheader" {
+            return true
+        }
+        let lower = lower_ascii(key)
+        if ends_with_ascii(lower, "_password") || ends_with_ascii(lower, "-password") ||
+        ends_with_ascii(lower, "_passwd") || ends_with_ascii(lower, "-passwd") ||
+        ends_with_ascii(lower, "_secret") || ends_with_ascii(lower, "-secret") ||
+        ends_with_ascii(lower, "_token") || ends_with_ascii(lower, "-token") ||
+        ends_with_ascii(lower, "_api_key") || ends_with_ascii(lower, "-api-key") ||
+        ends_with_ascii(lower, "_private_key") || ends_with_ascii(lower, "-private-key") ||
+        ends_with_ascii(lower, "_credential") || ends_with_ascii(lower, "-credential") ||
+        ends_with_ascii(lower, "_credentials") || ends_with_ascii(lower, "-credentials") {
+            return true
+        }
+    }
+    let mut i = 0
+    while i < policy.extra_sensitive_keys.len() {
+        let extra = normalize_secret_key(policy.extra_sensitive_keys.index_get(i))
+        if byte_len(extra) > 0 && extra == norm {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn is_sensitive_secret_value(val: String, policy: BundleRedactionPolicy) -> bool {
+    if !policy.enabled || !policy.redact_bearer_tokens {
+        return false
+    }
+    if starts_with(val, "Bearer ") || starts_with(val, "bearer ") ||
+    starts_with(val, "Basic ") || starts_with(val, "basic ") ||
+    starts_with(val, "sk-") || starts_with(val, "ghp_") ||
+    starts_with(val, "AKIA") || starts_with(val, "-----BEGIN ") ||
+    find_byte_offset(val, "Bearer ", 0) != None ||
+    find_byte_offset(val, "ghp_", 0) != None ||
+    find_byte_offset(val, "AKIA", 0) != None ||
+    find_byte_offset(val, "-----BEGIN ", 0) != None {
+        return true
+    }
+    return false
+}
+
+pub struct RedactJsonOutcome {
+    pub redacted_json: String,
+    pub redacted_count: i64,
+    pub valid_json: bool,
+}
+
+struct RedactScanState {
+    text: String,
+    pos: i64,
+    len: i64,
+    redacted_count: i64,
+    leak_count: i64,
+}
+
+fn rscan_at(s: RedactScanState) -> i64 {
+    if s.pos < 0 || s.pos >= s.len {
+        return -1
+    }
+    return byte_at(s.text, s.pos)
+}
+
+fn rscan_skip_ws(mut s: RedactScanState) -> void {
+    while s.pos < s.len {
+        let ch = byte_at(s.text, s.pos)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            s.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn rscan_hex4(mut s: RedactScanState) -> i64 {
+    let mut val: i64 = 0
+    let mut k = 0
+    while k < 4 {
+        let ch = rscan_at(s)
+        let d = if ch >= 48 && ch <= 57 { ch - 48 }
+            else if ch >= 65 && ch <= 70 { ch - 55 }
+            else if ch >= 97 && ch <= 102 { ch - 87 }
+            else { -1 }
+        if d < 0 {
+            return -1
+        }
+        val = val * 16 + d
+        s.pos += 1
+        k += 1
+    }
+    return val
+}
+
+fn rscan_push_utf8(mut out: Bytes, code: i64) -> void {
+    if code < 128 {
+        let _ = out.push_byte(builtin.lossy_to[u8](code))
+    } else if code < 2048 {
+        let _ = out.push_byte(builtin.lossy_to[u8](192 + (code / 64)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + (code % 64)))
+    } else if code < 65536 {
+        let _ = out.push_byte(builtin.lossy_to[u8](224 + (code / 4096)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + ((code / 64) % 64)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + (code % 64)))
+    } else {
+        let _ = out.push_byte(builtin.lossy_to[u8](240 + (code / 262144)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + ((code / 4096) % 64)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + ((code / 64) % 64)))
+        let _ = out.push_byte(builtin.lossy_to[u8](128 + (code % 64)))
+    }
+}
+
+fn rscan_read_string(mut s: RedactScanState, decode: bool) -> Option[String] {
+    if rscan_at(s) != 34 {
+        return None
+    }
+    s.pos += 1
+    let mut out = Bytes.try_with_capacity(32) catch { return None }
+    defer out.drop()
+    while s.pos < s.len {
+        let ch = byte_at(s.text, s.pos)
+        if ch == 34 {
+            s.pos += 1
+            if decode {
+                return match out.to_str() {
+                    Ok(decoded_str) => Some(decoded_str),
+                    Err(_) => None,
+                }
+            }
+            return Some("")
+        }
+        if ch < 32 {
+            return None
+        }
+        if ch == 92 {
+            s.pos += 1
+            let esc = rscan_at(s)
+            if esc < 0 {
+                return None
+            }
+            s.pos += 1
+            let mut code = if esc == 34 || esc == 92 || esc == 47 { esc }
+                else if esc == 98 { 8 }
+                else if esc == 102 { 12 }
+                else if esc == 110 { 10 }
+                else if esc == 114 { 13 }
+                else if esc == 116 { 9 }
+                else { -1 }
+            if esc == 117 {
+                code = rscan_hex4(mut s)
+                if code < 0 {
+                    return None
+                }
+                if code >= 55296 && code <= 56319 {
+                    if rscan_at(s) != 92 {
+                        return None
+                    }
+                    s.pos += 1
+                    if rscan_at(s) != 117 {
+                        return None
+                    }
+                    s.pos += 1
+                    let low = rscan_hex4(mut s)
+                    if low < 56320 || low > 57343 {
+                        return None
+                    }
+                    code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                } else if code >= 56320 && code <= 57343 {
+                    return None
+                }
+            }
+            if code <= 0 {
+                return None
+            }
+            if decode {
+                rscan_push_utf8(mut out, code)
+            }
+        } else {
+            if decode {
+                let _ = out.push_byte(builtin.lossy_to[u8](ch))
+            }
+            s.pos += 1
+        }
+    }
+    return None
+}
+
+fn rscan_append_json_escaped(mut out: Bytes, text: String) -> void {
+    let _ = out.push_byte(34)
+    let hex = "0123456789abcdef"
+    let n = byte_len(text)
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(text, i)
+        if ch == 34 {
+            let _ = out.append_str("\\\"")
+        } else if ch == 92 {
+            let _ = out.append_str("\\\\")
+        } else if ch == 8 {
+            let _ = out.append_str("\\b")
+        } else if ch == 12 {
+            let _ = out.append_str("\\f")
+        } else if ch == 10 {
+            let _ = out.append_str("\\n")
+        } else if ch == 13 {
+            let _ = out.append_str("\\r")
+        } else if ch == 9 {
+            let _ = out.append_str("\\t")
+        } else if ch < 32 {
+            let _ = out.append_str("\\u00")
+            let _ = out.push_byte(builtin.lossy_to[u8](byte_at(hex, ch / 16)))
+            let _ = out.push_byte(builtin.lossy_to[u8](byte_at(hex, ch % 16)))
+        } else {
+            let _ = out.push_byte(builtin.lossy_to[u8](ch))
+        }
+        i += 1
+    }
+    let _ = out.push_byte(34)
+}
+
+fn rscan_atom(mut s: RedactScanState) -> bool {
+    let start = s.pos
+    if start + 4 <= s.len && byte_slice(s.text, start, start + 4) == "true" {
+        s.pos += 4
+        return true
+    }
+    if start + 5 <= s.len && byte_slice(s.text, start, start + 5) == "false" {
+        s.pos += 5
+        return true
+    }
+    if start + 4 <= s.len && byte_slice(s.text, start, start + 4) == "null" {
+        s.pos += 4
+        return true
+    }
+    if rscan_at(s) == 45 {
+        s.pos += 1
+    }
+    let d0 = rscan_at(s)
+    if d0 == 48 {
+        s.pos += 1
+    } else if d0 >= 49 && d0 <= 57 {
+        s.pos += 1
+        while rscan_at(s) >= 48 && rscan_at(s) <= 57 {
+            s.pos += 1
+        }
+    } else {
+        return false
+    }
+    if rscan_at(s) == 46 {
+        s.pos += 1
+        if rscan_at(s) < 48 || rscan_at(s) > 57 {
+            return false
+        }
+        while rscan_at(s) >= 48 && rscan_at(s) <= 57 {
+            s.pos += 1
+        }
+    }
+    if rscan_at(s) == 101 || rscan_at(s) == 69 {
+        s.pos += 1
+        if rscan_at(s) == 43 || rscan_at(s) == 45 {
+            s.pos += 1
+        }
+        if rscan_at(s) < 48 || rscan_at(s) > 57 {
+            return false
+        }
+        while rscan_at(s) >= 48 && rscan_at(s) <= 57 {
+            s.pos += 1
+        }
+    }
+    return true
+}
+
+fn rscan_value(
+    mut s: RedactScanState,
+    mut out: Bytes,
+    policy: BundleRedactionPolicy,
+    suppressed: bool,
+    emit: bool,
+    depth: i64,
+) -> bool {
+    if depth > 64 {
+        return false
+    }
+    rscan_skip_ws(mut s)
+    let kind = rscan_at(s)
+    if kind == 123 || kind == 91 {
+        let is_obj = kind == 123
+        let end_ch = if is_obj { 125 } else { 93 }
+        s.pos += 1
+        if emit && !suppressed {
+            let _ = out.push_byte(builtin.lossy_to[u8](kind))
+        }
+        rscan_skip_ws(mut s)
+        let mut idx = 0
+        while rscan_at(s) != end_ch {
+            let mut key = ""
+            if is_obj {
+                let decoded_opt = rscan_read_string(mut s, true)
+                let Some(decoded_k) = decoded_opt else { return false }
+                key = decoded_k
+                rscan_skip_ws(mut s)
+                if rscan_at(s) != 58 {
+                    return false
+                }
+                s.pos += 1
+            }
+            let key_sensitive = is_obj && is_sensitive_field_key(key, policy)
+            let child_suppressed = suppressed || key_sensitive
+            if emit && !suppressed {
+                if idx > 0 {
+                    let _ = out.push_byte(44)
+                }
+                if is_obj {
+                    rscan_append_json_escaped(mut out, key)
+                    let _ = out.push_byte(58)
+                }
+            }
+            // Check whether sensitive key already holds the exact redaction sentinel.
+            if key_sensitive && !suppressed {
+                let save_pos = s.pos
+                rscan_skip_ws(mut s)
+                let mut already_redacted = false
+                if rscan_at(s) == 34 {
+                    let val_opt = rscan_read_string(mut s, true)
+                    match val_opt {
+                        Some(v) => {
+                            if v == policy.replacement {
+                                already_redacted = true
+                            }
+                        },
+                        None => {},
+                    }
+                }
+                s.pos = save_pos
+                if !already_redacted {
+                    s.leak_count += 1
+                }
+                if !rscan_value(mut s, mut out, policy, true, false, depth + 1) {
+                    return false
+                }
+                if !already_redacted {
+                    s.redacted_count += 1
+                }
+                if emit {
+                    rscan_append_json_escaped(mut out, policy.replacement)
+                }
+            } else {
+                if !rscan_value(mut s, mut out, policy, child_suppressed, emit && !suppressed, depth + 1) {
+                    return false
+                }
+            }
+            idx += 1
+            rscan_skip_ws(mut s)
+            if rscan_at(s) == end_ch {
+                break
+            }
+            if rscan_at(s) != 44 {
+                return false
+            }
+            s.pos += 1
+            rscan_skip_ws(mut s)
+            if rscan_at(s) == end_ch {
+                return false
+            }
+        }
+        s.pos += 1
+        if emit && !suppressed {
+            let _ = out.push_byte(builtin.lossy_to[u8](end_ch))
+        }
+        return true
+    }
+    if kind == 34 {
+        let start = s.pos
+        let need_decode = !suppressed && policy.redact_bearer_tokens
+        let decoded_opt = rscan_read_string(mut s, need_decode)
+        let Some(decoded_val) = decoded_opt else { return false }
+        if !suppressed && need_decode && is_sensitive_secret_value(decoded_val, policy) {
+            s.redacted_count += 1
+            s.leak_count += 1
+            if emit {
+                rscan_append_json_escaped(mut out, policy.replacement)
+            }
+            return true
+        }
+        if emit && !suppressed {
+            let _ = out.append_str(byte_slice(s.text, start, s.pos))
+        }
+        return true
+    }
+    let start = s.pos
+    if !rscan_atom(mut s) {
+        return false
+    }
+    if emit && !suppressed {
+        let _ = out.append_str(byte_slice(s.text, start, s.pos))
+    }
+    return true
+}
+
+fn raw_text_looks_like_json_container(raw: String) -> bool {
+    let n = byte_len(raw)
+    let mut i = 0
+    while i < n {
+        let ch = byte_at(raw, i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            i += 1
+        } else {
+            return ch == 123 || ch == 91
+        }
+    }
+    return false
+}
+
+fn raw_text_contains_secret_marker(raw: String, policy: BundleRedactionPolicy) -> bool {
+    let lower = lower_ascii(raw)
+    if find_byte_offset(lower, "bearer ", 0) != None ||
+    find_byte_offset(lower, "basic ", 0) != None ||
+    find_byte_offset(lower, "password=", 0) != None ||
+    find_byte_offset(lower, "password:", 0) != None ||
+    find_byte_offset(lower, "\"password\"", 0) != None ||
+    find_byte_offset(lower, "passwd=", 0) != None ||
+    find_byte_offset(lower, "\"passwd\"", 0) != None ||
+    find_byte_offset(lower, "secret=", 0) != None ||
+    find_byte_offset(lower, "secret:", 0) != None ||
+    find_byte_offset(lower, "\"secret\"", 0) != None ||
+    find_byte_offset(lower, "token=", 0) != None ||
+    find_byte_offset(lower, "\"token\"", 0) != None ||
+    find_byte_offset(lower, "api_key=", 0) != None ||
+    find_byte_offset(lower, "api-key", 0) != None ||
+    find_byte_offset(lower, "authorization", 0) != None ||
+    find_byte_offset(lower, "private_key", 0) != None ||
+    find_byte_offset(lower, "credentials", 0) != None ||
+    find_byte_offset(raw, "sk-", 0) != None ||
+    find_byte_offset(raw, "ghp_", 0) != None ||
+    find_byte_offset(raw, "AKIA", 0) != None ||
+    find_byte_offset(raw, "-----BEGIN ", 0) != None {
+        return true
+    }
+    let mut i = 0
+    while i < policy.extra_sensitive_keys.len() {
+        let extra = lower_ascii(policy.extra_sensitive_keys.index_get(i))
+        if byte_len(extra) > 0 && find_byte_offset(lower, extra, 0) != None {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn redact_json_string(raw: String, policy: BundleRedactionPolicy) -> RedactJsonOutcome {
+    if !policy.enabled {
+        return RedactJsonOutcome { redacted_json: raw, redacted_count: 0, valid_json: true }
+    }
+    let n = byte_len(raw)
+    let mut state = RedactScanState {
+        text: raw,
+        pos: 0,
+        len: n,
+        redacted_count: 0,
+        leak_count: 0,
+    }
+    let mut out = Bytes.try_with_capacity(if n > 0 { n } else { 1 }) catch {
+        return RedactJsonOutcome {
+            redacted_json: policy.replacement,
+            redacted_count: 1,
+            valid_json: false,
+        }
+    }
+    defer out.drop()
+    let ok = rscan_value(mut state, mut out, policy, false, true, 0)
+    rscan_skip_ws(mut state)
+    if !ok || state.pos != state.len {
+        // Fail closed on malformed/over-depth/NUL-escaped JSON containers or text with secret markers.
+        if raw_text_looks_like_json_container(raw) || raw_text_contains_secret_marker(raw, policy) {
+            return RedactJsonOutcome {
+                redacted_json: policy.replacement,
+                redacted_count: 1,
+                valid_json: false,
+            }
+        }
+        return RedactJsonOutcome { redacted_json: raw, redacted_count: 0, valid_json: false }
+    }
+    let result_str = out.to_str() catch { policy.replacement }
+    return RedactJsonOutcome {
+        redacted_json: result_str,
+        redacted_count: state.redacted_count,
+        valid_json: true,
+    }
+}
+
+pub fn scan_json_for_unredacted_secrets(raw: String, policy: BundleRedactionPolicy) -> i64 {
+    if !policy.enabled {
+        return 0
+    }
+    let n = byte_len(raw)
+    let mut state = RedactScanState {
+        text: raw,
+        pos: 0,
+        len: n,
+        redacted_count: 0,
+        leak_count: 0,
+    }
+    let mut scratch = Bytes.try_with_capacity(1) catch { return 1 }
+    defer scratch.drop()
+    let ok = rscan_value(mut state, mut scratch, policy, false, false, 0)
+    rscan_skip_ws(mut state)
+    if !ok || state.pos != state.len {
+        return if raw_text_looks_like_json_container(raw) || raw_text_contains_secret_marker(raw, policy) { 1 } else { 0 }
+    }
+    return state.leak_count
+}
+
+// Applies redaction policy to every inline packed blob in a container, recomputing
+// component byte lengths & SHA-256 digests ONLY when pre-redaction integrity matched
+// (never silently repairing tampered digests), and setting `redaction_applied = true`
+// only when fields were actually redacted so clean replayable bundles remain replayable.
+pub fn redact_incident_bundle(
+    container: IncidentBundleContainer,
+    policy: BundleRedactionPolicy,
+) -> IncidentBundleContainer {
+    if !policy.enabled {
+        return container
+    }
+    let mut m = container.manifest
+    let mut blobs = container.blobs
+    let mut total_redacted: i64 = 0
+
+    let mut bi = 0
+    while bi < blobs.len() {
+        let blob = blobs.index_get(bi)
+        let orig_len = byte_len(blob.content)
+        let orig_sha = sha256_hex(blob.content)
+        let res = redact_json_string(blob.content, policy)
+        if res.redacted_count > 0 {
+            total_redacted += res.redacted_count
+            blobs.index_set(bi, PackedPayloadBlob {
+                component_id: blob.component_id,
+                content: res.redacted_json,
+            })
+            // Synchronize corresponding component declared_length and sha256_digest ONLY
+            // if the original blob matched its declared integrity metadata.
+            let mut comps = m.components
+            let mut ci = 0
+            while ci < comps.len() {
+                let comp = comps.index_get(ci)
+                if comp.component_id == blob.component_id && comp.storage_mode == StorageMode.InlinePacked {
+                    if comp.declared_length == orig_len && comp.sha256_digest == orig_sha {
+                        let mut updated = comp
+                        updated.declared_length = byte_len(res.redacted_json)
+                        updated.sha256_digest = sha256_hex(res.redacted_json)
+                        comps.index_set(ci, updated)
+                    }
+                    break
+                }
+                ci += 1
+            }
+        }
+        bi += 1
+    }
+
+    if byte_len(policy.policy_name) > 0 {
+        m.projection_policy = policy.policy_name
+    }
+    if total_redacted > 0 {
+        m.redaction_applied = true
+        m.redacted_fields += total_redacted
+        if !contains_str(m.missing_reasons, "redacted_sensitive_fields") {
+            m.missing_reasons.push("redacted_sensitive_fields")
+        }
+        m.completeness = "partial"
+        m.replay_readiness = ReplayReadiness.NotReplayable
+        m.replay_material_sufficient = false
+    }
+
+    return IncidentBundleContainer { manifest: m, blobs: blobs }
 }

@@ -24,6 +24,8 @@ struct ReaderQuotaCell {
 pub struct OfflineBundleReader {
     limits: BundleReaderLimits,
     status: BundleOpenStatus,
+    schema: String,
+    schema_compat: SchemaCompatibility,
     reject_code: String,
     incident_id: String,
     process_incarnation: String,
@@ -48,6 +50,10 @@ pub struct OfflineBundleReader {
     symbolization_reason: String,
     replay_readiness: ReplayReadiness,
     replay_material_sufficient: bool,
+    replayability_verdict: ReplayabilityVerdict,
+    replayability_reason: String,
+    replay_missing_inputs: DomainVec[String],
+    replay_evidence_refs: DomainVec[String],
     entries: DomainVec[VerifiedComponentEntry],
     payloads: DomainVec[PackedPayloadBlob],
     findings: DomainVec[ValidationFinding],
@@ -68,10 +74,14 @@ fn empty_rejected_reader(
         component_id: "",
         detail: detail,
     })
+    let missing_in = DomainVec[String].create()
+    missing_in.push("bundle_unreadable:" + validation_issue_name(issue_kind))
     let quota = UnsafeCell[ReaderQuotaCell].new(ReaderQuotaCell { work_used: work_used, copied_bytes: 0, charged_attempts: 1 })
     return OfflineBundleReader {
         limits: limits,
         status: BundleOpenStatus.Rejected,
+        schema: "",
+        schema_compat: SchemaCompatibility.UnsupportedBreaking,
         reject_code: validation_issue_name(issue_kind),
         incident_id: "",
         process_incarnation: "",
@@ -96,11 +106,23 @@ fn empty_rejected_reader(
         symbolization_reason: "bundle_rejected",
         replay_readiness: ReplayReadiness.NotReplayable,
         replay_material_sufficient: false,
+        replayability_verdict: ReplayabilityVerdict.NotReplayable,
+        replayability_reason: "bundle_unreadable",
+        replay_missing_inputs: missing_in,
+        replay_evidence_refs: DomainVec[String].create(),
         entries: DomainVec[VerifiedComponentEntry].create(),
         payloads: DomainVec[PackedPayloadBlob].create(),
         findings: findings,
         quota: quota,
     }
+}
+
+pub fn open_rejected_bundle_reader(
+    limits: BundleReaderLimits,
+    issue_kind: ValidationIssueKind,
+    detail: String,
+) -> OfflineBundleReader {
+    return empty_rejected_reader(limits, issue_kind, detail, 1)
 }
 
 pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> OfflineBundleReader {
@@ -134,7 +156,12 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         )
     }
 
-    let decoded_res = decode_bundle_container(raw_json, limits)
+    let unwrapped_res = unwrap_framed_incident_bundle(raw_json)
+    let json_payload = unwrapped_res catch err_kind {
+        return empty_rejected_reader(limits, err_kind, "container framing or checksum validation failed", work)
+    }
+
+    let decoded_res = decode_bundle_container(json_payload, limits)
     let container = decoded_res catch err_kind {
         return empty_rejected_reader(limits, err_kind, "bundle decode validation failed", work)
     }
@@ -165,8 +192,10 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         return out
     }
 
-    // 2. Schema & required feature negotiation.
-    if m.schema != INCIDENT_BUNDLE_SCHEMA_V1 {
+    // 2. Schema & required feature negotiation (exact v1 and minor-compatible v1.x accepted;
+    //    breaking major versions rejected as UNREADABLE).
+    let schema_compat = classify_schema_compatibility(m.schema)
+    if schema_compat == SchemaCompatibility.UnsupportedBreaking {
         let out = empty_rejected_reader(
             limits,
             ValidationIssueKind.UnsupportedSchema,
@@ -566,14 +595,92 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
     m.missing_reasons.len() > 0 ||
     m.dropped_events > 0 ||
     m.dropped_intervals > 0 ||
-    m.actual_window_start_ns > m.req_window_start_ns
+    m.actual_window_start_ns > m.req_window_start_ns ||
+    m.actual_window_end_ns < m.req_window_end_ns ||
+    m.redacted_fields > 0
 
     let open_status = if is_partial { BundleOpenStatus.Partial } else { BundleOpenStatus.Ok }
-    if any_untrusted {
+
+    // 6. RFC 0012 replayability honesty: ONLY mark `replayable` when complete unredacted
+    //    observed model inputs are present; missing/ambiguous inputs report `UNKNOWN` or `not_replayable`.
+    let replay_missing = DomainVec[String].create()
+    let replay_refs = DomainVec[String].create()
+    let mut has_observed_events = false
+    let mut ei = 0
+    while ei < entries.len() {
+        let ent = entries.index_get(ei)
+        if ent.trusted {
+            if ent.kind == ComponentKind.EventsChunk && ent.claim_basis == ClaimBasis.Observed && ent.record_count > 0 {
+                has_observed_events = true
+            }
+            if ent.kind == ComponentKind.EventsChunk || ent.kind == ComponentKind.Snapshot ||
+            ent.kind == ComponentKind.CapturePlan || ent.kind == ComponentKind.BuildArtifact {
+                let dig_prefix = if byte_len(ent.sha256_digest) >= 16 {
+                    byte_slice(ent.sha256_digest, 0, 16)
+                } else {
+                    ent.sha256_digest
+                }
+                replay_refs.push(ent.component_id + "@" + dig_prefix)
+            }
+        } else {
+            replay_missing.push("component:" + ent.component_id + ":" + ent.untrusted_reason)
+        }
+        ei += 1
+    }
+    let redaction_removed_inputs = m.redacted_fields > 0 || (m.redaction_applied && m.replay_material_sufficient)
+    if redaction_removed_inputs {
+        replay_missing.push("redaction_removed_exact_inputs")
+    }
+    if m.dropped_events > 0 {
+        replay_missing.push("dropped_events_present")
+    }
+    if m.dropped_intervals > 0 {
+        replay_missing.push("dropped_intervals_present")
+    }
+    if m.actual_window_start_ns > m.req_window_start_ns {
+        replay_missing.push("pre_window_clamped")
+    }
+    if m.actual_window_end_ns < m.req_window_end_ns {
+        replay_missing.push("post_window_truncated")
+    }
+    if m.completeness != "complete" {
+        replay_missing.push("manifest_completeness:" + m.completeness)
+    }
+    let mut rmr = 0
+    while rmr < m.missing_reasons.len() {
+        replay_missing.push("missing_reason:" + m.missing_reasons.index_get(rmr))
+        rmr += 1
+    }
+    if !has_observed_events {
+        replay_missing.push("missing_observed_events_chunk")
+    }
+
+    let mut replay_verdict = ReplayabilityVerdict.Unknown
+    let mut replay_reason = "missing_or_incomplete_model_inputs"
+    if redaction_removed_inputs {
+        effective_replay = ReplayReadiness.NotReplayable
+        effective_replay_sufficient = false
+        replay_verdict = ReplayabilityVerdict.NotReplayable
+        replay_reason = "redaction_removed_exact_inputs"
+    } else if m.replay_readiness == ReplayReadiness.NotReplayable {
+        effective_replay_sufficient = false
+        replay_verdict = ReplayabilityVerdict.NotReplayable
+        replay_reason = "manifest_declared_not_replayable"
+    } else if replay_missing.len() > 0 {
         effective_replay_sufficient = false
         if effective_replay == ReplayReadiness.ReplayCandidate {
-            effective_replay = ReplayReadiness.PartialModel
+            effective_replay = if any_untrusted { ReplayReadiness.PartialModel } else { ReplayReadiness.Unknown }
         }
+        replay_verdict = ReplayabilityVerdict.Unknown
+        replay_reason = "missing_required_model_inputs"
+    } else if m.replay_readiness == ReplayReadiness.ReplayCandidate && m.replay_material_sufficient && !m.redaction_applied {
+        effective_replay_sufficient = true
+        replay_verdict = ReplayabilityVerdict.Replayable
+        replay_reason = "complete_unredacted_model_inputs_verified"
+    } else {
+        effective_replay_sufficient = false
+        replay_verdict = ReplayabilityVerdict.Unknown
+        replay_reason = "replay_inputs_not_declared_complete"
     }
 
     let quota = UnsafeCell[ReaderQuotaCell].new(ReaderQuotaCell {
@@ -585,6 +692,8 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
     let reader = OfflineBundleReader {
         limits: limits,
         status: open_status,
+        schema: m.schema,
+        schema_compat: schema_compat,
         reject_code: "",
         incident_id: m.incident_id,
         process_incarnation: m.process_incarnation,
@@ -609,6 +718,10 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         symbolization_reason: symbolization_reason,
         replay_readiness: effective_replay,
         replay_material_sufficient: effective_replay_sufficient,
+        replayability_verdict: replay_verdict,
+        replayability_reason: replay_reason,
+        replay_missing_inputs: replay_missing,
+        replay_evidence_refs: replay_refs,
         entries: entries,
         payloads: blobs,
         findings: findings,
@@ -621,11 +734,14 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
 impl OfflineBundleReader {
     pub fn destroy(self) -> void {
         let OfflineBundleReader {
-            code_epochs, manifest_missing_reasons, entries, payloads, findings,
+            code_epochs, manifest_missing_reasons, replay_missing_inputs, replay_evidence_refs,
+            entries, payloads, findings,
             ..
         } = move self
         code_epochs.drop()
         manifest_missing_reasons.drop()
+        replay_missing_inputs.drop()
+        replay_evidence_refs.drop()
         entries.drop()
         payloads.drop()
         findings.drop()
@@ -633,6 +749,137 @@ impl OfflineBundleReader {
 
     pub fn open_status(self) -> BundleOpenStatus {
         return self.status
+    }
+
+    pub fn readability(self) -> BundleReadability {
+        return readability_from_open_status(self.status)
+    }
+
+    pub fn schema_version(self) -> String {
+        return self.schema
+    }
+
+    pub fn schema_compatibility(self) -> SchemaCompatibility {
+        return self.schema_compat
+    }
+
+    pub fn incident_id_str(self) -> String {
+        return self.incident_id
+    }
+
+    pub fn build_id_str(self) -> String {
+        return self.build_id
+    }
+
+    pub fn trigger_source_str(self) -> String {
+        return self.trigger_source
+    }
+
+    pub fn trigger_fingerprint_u64(self) -> u64 {
+        return self.trigger_fingerprint
+    }
+
+    pub fn dropped_events_count(self) -> i64 {
+        return self.dropped_events
+    }
+
+    pub fn code_epoch_count(self) -> i64 {
+        return self.code_epochs.len()
+    }
+
+    pub fn code_epoch_at(self, index: i64) -> String {
+        return self.code_epochs.index_get(index)
+    }
+
+    pub fn replayability_verdict(self) -> ReplayabilityVerdict {
+        return self.replayability_verdict
+    }
+
+    pub fn replayability_assessment(self) -> ReplayabilityAssessment {
+        let miss = DomainVec[String].with_capacity(self.replay_missing_inputs.len())
+        let mut i = 0
+        while i < self.replay_missing_inputs.len() {
+            miss.push(self.replay_missing_inputs.index_get(i))
+            i += 1
+        }
+        let refs = DomainVec[String].with_capacity(self.replay_evidence_refs.len())
+        let mut r = 0
+        while r < self.replay_evidence_refs.len() {
+            refs.push(self.replay_evidence_refs.index_get(r))
+            r += 1
+        }
+        return ReplayabilityAssessment {
+            verdict: self.replayability_verdict,
+            reason: self.replayability_reason,
+            missing_inputs: miss,
+            evidence_refs: refs,
+        }
+    }
+
+    pub fn gap_reasons(self) -> DomainVec[String] {
+        let out = DomainVec[String].create()
+        let mut m = 0
+        while m < self.manifest_missing_reasons.len() {
+            out.push(self.manifest_missing_reasons.index_get(m))
+            m += 1
+        }
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            if !ent.trusted {
+                out.push(ent.component_id + ":" + ent.untrusted_reason)
+            }
+            i += 1
+        }
+        if self.completeness != "complete" && byte_len(self.completeness) > 0 {
+            out.push("manifest_completeness:" + self.completeness)
+        }
+        if self.redacted_fields > 0 {
+            out.push("redacted_fields_present")
+        }
+        if self.dropped_events > 0 {
+            out.push("dropped_events")
+        }
+        if self.dropped_intervals > 0 {
+            out.push("dropped_intervals")
+        }
+        if self.actual_window_start_ns > self.req_window_start_ns {
+            out.push("pre_window_clamped")
+        }
+        if self.actual_window_end_ns < self.req_window_end_ns {
+            out.push("post_window_truncated")
+        }
+        return out
+    }
+
+    // Policy-redacted read path: safely strips any sensitive fields on read even for older bundles.
+    pub fn read_redacted_component_payload(
+        self,
+        component_id: String,
+        policy: BundleRedactionPolicy,
+    ) -> Option[String] {
+        let raw_opt = self.read_trusted_component_payload(component_id)
+        let Some(raw) = raw_opt else { return None }
+        let res = redact_json_string(raw, policy)
+        return Some(res.redacted_json)
+    }
+
+    // Audits all trusted inline payloads against `policy` and returns count of unredacted secret fields.
+    pub fn audit_redaction_leaks(self, policy: BundleRedactionPolicy) -> i64 {
+        if self.status == BundleOpenStatus.Rejected {
+            return 0
+        }
+        let mut leaks: i64 = 0
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            if ent.trusted && ent.payload_index >= 0 {
+                let content = self.payloads.index_get(ent.payload_index).content
+                leaks += scan_json_for_unredacted_secrets(content, policy)
+            }
+            i += 1
+        }
+        return leaks
     }
 
     pub fn reject_reason_code(self) -> String {
@@ -689,11 +936,16 @@ impl OfflineBundleReader {
         let q = self.quota.get()
         return BundleValidationReport {
             status: self.status,
+            readability: readability_from_open_status(self.status),
+            schema: self.schema,
+            schema_compat: self.schema_compat,
             reject_code: self.reject_code,
             symbolization_available: self.symbolization_available,
             symbolization_reason: self.symbolization_reason,
             replay_readiness: self.replay_readiness,
             replay_material_sufficient: self.replay_material_sufficient,
+            replayability_verdict: self.replayability_verdict,
+            replayability_reason: self.replayability_reason,
             trusted_count: trusted,
             untrusted_or_missing_count: untrusted,
             observed_evidence_records: obs_records,
@@ -744,6 +996,9 @@ impl OfflineBundleReader {
         b.begin_object()
         b.field_str("schema", runtime_result_schema_v1())
         b.field_str("status", bundle_open_status_name(self.status))
+        b.field_str("readability", bundle_readability_name(readability_from_open_status(self.status)))
+        b.field_str("bundle_schema", self.schema)
+        b.field_str("schema_compatibility", schema_compatibility_name(self.schema_compat))
 
         b.begin_field_object("subject")
         b.field_str("instance", self.process_incarnation)
@@ -795,6 +1050,8 @@ impl OfflineBundleReader {
             b.field_bool("redaction_applied", self.redaction_applied)
             b.field_str("replay_readiness", replay_readiness_name(self.replay_readiness))
             b.field_bool("replay_material_sufficient", self.replay_material_sufficient)
+            b.field_str("replayability_verdict", replayability_verdict_name(self.replayability_verdict))
+            b.field_str("replayability_reason", self.replayability_reason)
 
             b.begin_field_array("trusted_observed_components")
             let mut ti = 0
@@ -1014,6 +1271,9 @@ impl OfflineBundleReader {
         b.begin_object()
         b.field_str("schema", runtime_result_schema_v1())
         b.field_str("status", bundle_open_status_name(self.status))
+        b.field_str("readability", bundle_readability_name(readability_from_open_status(self.status)))
+        b.field_str("bundle_schema", self.schema)
+        b.field_str("schema_compatibility", schema_compatibility_name(self.schema_compat))
         b.field_str("build", self.build_id)
         b.begin_field_object("data")
         b.begin_field_array("diagnoses")
@@ -1056,4 +1316,165 @@ pub fn bundle_default_consistency() -> String {
 
 pub fn bundle_contains_substring(haystack: String, needle: String) -> bool {
     return find_byte_offset(haystack, needle, 0) != None
+}
+
+fn reader_epochs_subset(a: OfflineBundleReader, b: OfflineBundleReader) -> bool {
+    let an = a.code_epoch_count()
+    let bn = b.code_epoch_count()
+    let mut i = 0
+    while i < an {
+        let ep = a.code_epoch_at(i)
+        let mut found = false
+        let mut j = 0
+        while j < bn {
+            if b.code_epoch_at(j) == ep {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn reader_epochs_equal(a: OfflineBundleReader, b: OfflineBundleReader) -> bool {
+    return reader_epochs_subset(a, b) && reader_epochs_subset(b, a)
+}
+
+// Safe cross-version / cross-CodeEpoch diff between two independently opened bundles.
+// Never fabricates deltas for UNREADABLE inputs, never mixes diagnosis records into observed
+// record counts, and explicitly disables cross-build/epoch symbol comparability.
+pub fn diff_incident_bundles(
+    base: OfflineBundleReader,
+    head: OfflineBundleReader,
+) -> BundleDiffReport {
+    let base_r = base.readability()
+    let head_r = head.readability()
+    let warnings = DomainVec[String].create()
+
+    if base_r == BundleReadability.Unreadable || head_r == BundleReadability.Unreadable {
+        if base_r == BundleReadability.Unreadable {
+            warnings.push("base_bundle_unreadable:" + base.reject_reason_code())
+        }
+        if head_r == BundleReadability.Unreadable {
+            warnings.push("head_bundle_unreadable:" + head.reject_reason_code())
+        }
+        return BundleDiffReport {
+            status: BundleDiffStatus.UnreadableInput,
+            base_readability: base_r,
+            head_readability: head_r,
+            base_schema: base.schema_version(),
+            head_schema: head.schema_version(),
+            cross_version_schema: base.schema_version() != head.schema_version(),
+            epoch_relation: EpochComparisonRelation.Unavailable,
+            symbol_comparable: false,
+            base_observed_records: 0,
+            head_observed_records: 0,
+            observed_records_delta: 0,
+            base_dropped_events: 0,
+            head_dropped_events: 0,
+            dropped_events_delta: 0,
+            base_replayability: base.replayability_verdict(),
+            head_replayability: head.replayability_verdict(),
+            warnings: warnings,
+        }
+    }
+
+    let base_rep = base.validation_report()
+    defer base_rep.destroy()
+    let head_rep = head.validation_report()
+    defer head_rep.destroy()
+
+    let cross_ver = base.schema_version() != head.schema_version()
+    if cross_ver {
+        warnings.push("cross_minor_schema_diff:" + base.schema_version() + "->" + head.schema_version())
+    }
+
+    let mut epoch_rel = EpochComparisonRelation.CrossBuildDifferentEpochs
+    let mut sym_comp = false
+    if base.build_id_str() == head.build_id_str() {
+        if reader_epochs_equal(base, head) {
+            epoch_rel = EpochComparisonRelation.SameBuildSameEpochs
+            sym_comp = base.is_symbolization_available() && head.is_symbolization_available()
+            if !sym_comp {
+                warnings.push("symbolization_unavailable_in_one_or_both_bundles")
+            }
+        } else {
+            epoch_rel = EpochComparisonRelation.SameBuildShiftedEpochs
+            sym_comp = false
+            warnings.push("code_epoch_shifted_symbol_comparison_disabled")
+        }
+    } else {
+        epoch_rel = EpochComparisonRelation.CrossBuildDifferentEpochs
+        sym_comp = false
+        warnings.push("cross_build_symbol_comparison_disabled")
+    }
+
+    if base_r == BundleReadability.Partial {
+        warnings.push("base_bundle_partial_coverage")
+    }
+    if head_r == BundleReadability.Partial {
+        warnings.push("head_bundle_partial_coverage")
+    }
+
+    let st = if warnings.len() > 0 {
+        BundleDiffStatus.ComparableWithWarnings
+    } else {
+        BundleDiffStatus.Comparable
+    }
+
+    return BundleDiffReport {
+        status: st,
+        base_readability: base_r,
+        head_readability: head_r,
+        base_schema: base.schema_version(),
+        head_schema: head.schema_version(),
+        cross_version_schema: cross_ver,
+        epoch_relation: epoch_rel,
+        symbol_comparable: sym_comp,
+        base_observed_records: base_rep.observed_evidence_records,
+        head_observed_records: head_rep.observed_evidence_records,
+        observed_records_delta: head_rep.observed_evidence_records - base_rep.observed_evidence_records,
+        base_dropped_events: base.dropped_events_count(),
+        head_dropped_events: head.dropped_events_count(),
+        dropped_events_delta: head.dropped_events_count() - base.dropped_events_count(),
+        base_replayability: base.replayability_verdict(),
+        head_replayability: head.replayability_verdict(),
+        warnings: warnings,
+    }
+}
+
+pub fn encode_bundle_diff_json(diff: BundleDiffReport) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("status", bundle_diff_status_name(diff.status))
+    b.field_str("base_readability", bundle_readability_name(diff.base_readability))
+    b.field_str("head_readability", bundle_readability_name(diff.head_readability))
+    b.field_str("base_schema", diff.base_schema)
+    b.field_str("head_schema", diff.head_schema)
+    b.field_bool("cross_version_schema", diff.cross_version_schema)
+    b.field_str("epoch_relation", epoch_comparison_relation_name(diff.epoch_relation))
+    b.field_bool("symbol_comparable", diff.symbol_comparable)
+    b.field_i64("base_observed_records", diff.base_observed_records)
+    b.field_i64("head_observed_records", diff.head_observed_records)
+    b.field_i64("observed_records_delta", diff.observed_records_delta)
+    b.field_i64("base_dropped_events", diff.base_dropped_events)
+    b.field_i64("head_dropped_events", diff.head_dropped_events)
+    b.field_i64("dropped_events_delta", diff.dropped_events_delta)
+    b.field_str("base_replayability", replayability_verdict_name(diff.base_replayability))
+    b.field_str("head_replayability", replayability_verdict_name(diff.head_replayability))
+    b.begin_field_array("warnings")
+    let mut i = 0
+    while i < diff.warnings.len() {
+        b.elem_str(diff.warnings.index_get(i))
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
 }

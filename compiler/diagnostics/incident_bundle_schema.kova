@@ -12,6 +12,8 @@ import stage1.obs_runtime_contract.{
 }
 
 pub const INCIDENT_BUNDLE_SCHEMA_V1: String = "kov.incident-bundle.v1"
+pub const INCIDENT_BUNDLE_SCHEMA_PREFIX_V1: String = "kov.incident-bundle.v1."
+pub const INCIDENT_BUNDLE_FILE_MAGIC_V1: String = "KIB1"
 pub const MAX_SAFE_RECORD_COUNT: i64 = 4000000000000000000
 
 pub enum ComponentKind {
@@ -90,6 +92,7 @@ pub enum ReplayReadiness {
     NotReplayable,
     PartialModel,
     ReplayCandidate,
+    Unknown,
 }
 
 pub fn replay_readiness_name(r: ReplayReadiness) -> String {
@@ -97,6 +100,7 @@ pub fn replay_readiness_name(r: ReplayReadiness) -> String {
         ReplayReadiness.NotReplayable => "not_replayable",
         ReplayReadiness.PartialModel => "partial_model",
         ReplayReadiness.ReplayCandidate => "replay_candidate",
+        ReplayReadiness.Unknown => "unknown",
     }
 }
 
@@ -104,7 +108,193 @@ pub fn parse_replay_readiness(name: String) -> Option[ReplayReadiness] {
     if name == "not_replayable" { return Some(ReplayReadiness.NotReplayable) }
     if name == "partial_model" { return Some(ReplayReadiness.PartialModel) }
     if name == "replay_candidate" { return Some(ReplayReadiness.ReplayCandidate) }
+    if name == "unknown" { return Some(ReplayReadiness.Unknown) }
     return None
+}
+
+pub enum ReplayabilityVerdict {
+    Replayable,
+    NotReplayable,
+    Unknown,
+}
+
+pub fn replayability_verdict_name(v: ReplayabilityVerdict) -> String {
+    return match v {
+        ReplayabilityVerdict.Replayable => "replayable",
+        ReplayabilityVerdict.NotReplayable => "not_replayable",
+        ReplayabilityVerdict.Unknown => "UNKNOWN",
+    }
+}
+
+pub struct ReplayabilityAssessment {
+    pub verdict: ReplayabilityVerdict,
+    pub reason: String,
+    pub missing_inputs: DomainVec[String],
+    pub evidence_refs: DomainVec[String],
+}
+
+impl ReplayabilityAssessment {
+    pub fn destroy(self) -> void {
+        let ReplayabilityAssessment { missing_inputs, evidence_refs, .. } = move self
+        missing_inputs.drop()
+        evidence_refs.drop()
+    }
+}
+
+pub enum BundleReadability {
+    Complete,
+    Partial,
+    Unreadable,
+}
+
+pub fn bundle_readability_name(r: BundleReadability) -> String {
+    return match r {
+        BundleReadability.Complete => "COMPLETE",
+        BundleReadability.Partial => "PARTIAL",
+        BundleReadability.Unreadable => "UNREADABLE",
+    }
+}
+
+pub enum SchemaCompatibility {
+    ExactV1,
+    MinorCompatibleV1,
+    UnsupportedBreaking,
+}
+
+pub fn schema_compatibility_name(c: SchemaCompatibility) -> String {
+    return match c {
+        SchemaCompatibility.ExactV1 => "exact_v1",
+        SchemaCompatibility.MinorCompatibleV1 => "minor_compatible_v1",
+        SchemaCompatibility.UnsupportedBreaking => "unsupported_breaking",
+    }
+}
+
+pub fn classify_schema_compatibility(schema: String) -> SchemaCompatibility {
+    if schema == INCIDENT_BUNDLE_SCHEMA_V1 {
+        return SchemaCompatibility.ExactV1
+    }
+    if !starts_with(schema, INCIDENT_BUNDLE_SCHEMA_PREFIX_V1) {
+        return SchemaCompatibility.UnsupportedBreaking
+    }
+    let prefix_len = byte_len(INCIDENT_BUNDLE_SCHEMA_PREFIX_V1)
+    let total_len = byte_len(schema)
+    if total_len <= prefix_len || total_len > prefix_len + 24 {
+        return SchemaCompatibility.UnsupportedBreaking
+    }
+    // Accept dot-separated ASCII digit minor/patch segments (e.g. `kov.incident-bundle.v1.1`, `v1.2.0`).
+    let mut seg_digits = 0
+    let mut i = prefix_len
+    while i < total_len {
+        let ch = byte_at(schema, i)
+        if ch >= 48 && ch <= 57 {
+            seg_digits += 1
+        } else if ch == 46 {
+            if seg_digits == 0 {
+                return SchemaCompatibility.UnsupportedBreaking
+            }
+            seg_digits = 0
+        } else {
+            return SchemaCompatibility.UnsupportedBreaking
+        }
+        i += 1
+    }
+    if seg_digits == 0 {
+        return SchemaCompatibility.UnsupportedBreaking
+    }
+    return SchemaCompatibility.MinorCompatibleV1
+}
+
+pub struct BundleRedactionPolicy {
+    pub enabled: bool,
+    pub policy_name: String,
+    pub redact_default_secrets: bool,
+    pub redact_bearer_tokens: bool,
+    pub extra_sensitive_keys: DomainVec[String],
+    pub replacement: String,
+}
+
+impl BundleRedactionPolicy {
+    pub fn strict_default() -> BundleRedactionPolicy {
+        return BundleRedactionPolicy {
+            enabled: true,
+            policy_name: "strict_redaction_v1",
+            redact_default_secrets: true,
+            redact_bearer_tokens: true,
+            extra_sensitive_keys: DomainVec[String].create(),
+            replacement: "[REDACTED]",
+        }
+    }
+
+    pub fn disabled() -> BundleRedactionPolicy {
+        return BundleRedactionPolicy {
+            enabled: false,
+            policy_name: "none",
+            redact_default_secrets: false,
+            redact_bearer_tokens: false,
+            extra_sensitive_keys: DomainVec[String].create(),
+            replacement: "[REDACTED]",
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.extra_sensitive_keys.drop()
+    }
+}
+
+pub enum EpochComparisonRelation {
+    SameBuildSameEpochs,
+    SameBuildShiftedEpochs,
+    CrossBuildDifferentEpochs,
+    Unavailable,
+}
+
+pub fn epoch_comparison_relation_name(rel: EpochComparisonRelation) -> String {
+    return match rel {
+        EpochComparisonRelation.SameBuildSameEpochs => "same_build_same_epochs",
+        EpochComparisonRelation.SameBuildShiftedEpochs => "same_build_shifted_epochs",
+        EpochComparisonRelation.CrossBuildDifferentEpochs => "cross_build_different_epochs",
+        EpochComparisonRelation.Unavailable => "unavailable",
+    }
+}
+
+pub enum BundleDiffStatus {
+    Comparable,
+    ComparableWithWarnings,
+    UnreadableInput,
+}
+
+pub fn bundle_diff_status_name(st: BundleDiffStatus) -> String {
+    return match st {
+        BundleDiffStatus.Comparable => "comparable",
+        BundleDiffStatus.ComparableWithWarnings => "comparable_with_warnings",
+        BundleDiffStatus.UnreadableInput => "unreadable_input",
+    }
+}
+
+pub struct BundleDiffReport {
+    pub status: BundleDiffStatus,
+    pub base_readability: BundleReadability,
+    pub head_readability: BundleReadability,
+    pub base_schema: String,
+    pub head_schema: String,
+    pub cross_version_schema: bool,
+    pub epoch_relation: EpochComparisonRelation,
+    pub symbol_comparable: bool,
+    pub base_observed_records: i64,
+    pub head_observed_records: i64,
+    pub observed_records_delta: i64,
+    pub base_dropped_events: i64,
+    pub head_dropped_events: i64,
+    pub dropped_events_delta: i64,
+    pub base_replayability: ReplayabilityVerdict,
+    pub head_replayability: ReplayabilityVerdict,
+    pub warnings: DomainVec[String],
+}
+
+impl BundleDiffReport {
+    pub fn destroy(self) -> void {
+        self.warnings.drop()
+    }
 }
 
 pub enum ValidationIssueKind {
@@ -127,6 +317,9 @@ pub enum ValidationIssueKind {
     ClaimBasisViolation,
     ReplayRedactionConflict,
     BudgetExhausted,
+    BadMagic,
+    ContainerChecksumMismatch,
+    UnredactedSecretDetected,
 }
 
 pub fn validation_issue_name(kind: ValidationIssueKind) -> String {
@@ -150,6 +343,9 @@ pub fn validation_issue_name(kind: ValidationIssueKind) -> String {
         ValidationIssueKind.ClaimBasisViolation => "claim_basis_violation",
         ValidationIssueKind.ReplayRedactionConflict => "replay_redaction_conflict",
         ValidationIssueKind.BudgetExhausted => "budget_exhausted",
+        ValidationIssueKind.BadMagic => "bad_magic",
+        ValidationIssueKind.ContainerChecksumMismatch => "container_checksum_mismatch",
+        ValidationIssueKind.UnredactedSecretDetected => "unredacted_secret_detected",
     }
 }
 
@@ -313,6 +509,32 @@ pub fn bundle_open_status_name(s: BundleOpenStatus) -> String {
     }
 }
 
+pub fn readability_from_open_status(s: BundleOpenStatus) -> BundleReadability {
+    return match s {
+        BundleOpenStatus.Ok => BundleReadability.Complete,
+        BundleOpenStatus.Partial => BundleReadability.Partial,
+        BundleOpenStatus.Rejected => BundleReadability.Unreadable,
+    }
+}
+
+pub fn is_hex_sha256(s: String) -> bool {
+    if byte_len(s) != 64 {
+        return false
+    }
+    let mut i = 0
+    while i < 64 {
+        let ch = byte_at(s, i)
+        let is_digit = ch >= 48 && ch <= 57
+        let is_lower = ch >= 97 && ch <= 102
+        let is_upper = ch >= 65 && ch <= 70
+        if !is_digit && !is_lower && !is_upper {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
 pub struct VerifiedComponentEntry {
     pub component_id: String,
     pub kind: ComponentKind,
@@ -329,11 +551,16 @@ pub struct VerifiedComponentEntry {
 
 pub struct BundleValidationReport {
     pub status: BundleOpenStatus,
+    pub readability: BundleReadability,
+    pub schema: String,
+    pub schema_compat: SchemaCompatibility,
     pub reject_code: String,
     pub symbolization_available: bool,
     pub symbolization_reason: String,
     pub replay_readiness: ReplayReadiness,
     pub replay_material_sufficient: bool,
+    pub replayability_verdict: ReplayabilityVerdict,
+    pub replayability_reason: String,
     pub trusted_count: i64,
     pub untrusted_or_missing_count: i64,
     pub observed_evidence_records: i64,
