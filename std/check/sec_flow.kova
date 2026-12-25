@@ -1,0 +1,178 @@
+//! Pure-Kova information-flow security checker (`std.check.sec_flow`, E0295-E0296).
+//! Enforces `@secret`/`@sensitive` confidentiality and `@untrusted` -> `@sink` integrity
+//! strictly via the read-only `std.meta.analysis` v1 facade.
+package std.check.sec_flow
+
+import std.collections.vec.{Vec}
+import std.meta.analysis.{AnalysisCtx, AttrArg, ItemInfo, ValueFlow}
+import std.text.{starts_with}
+
+/// Marks a type, field, variant, or function result as confidential secret data.
+@annotation(targets: [.struct, .field, .variant, .fn])
+pub struct secret {}
+
+/// Marks a type, field, variant, or function result as untrusted external input.
+@annotation(targets: [.struct, .field, .variant, .fn])
+pub struct untrusted {}
+
+/// Marks a function as safely redacting secret/sensitive values.
+@annotation(targets: [.fn])
+pub struct redacts {}
+
+/// Marks a function as explicitly declassifying secret/sensitive values.
+@annotation(targets: [.fn])
+pub struct declassifies {}
+
+/// Marks a function as validating/sanitizing untrusted input.
+@annotation(targets: [.fn])
+pub struct sanitizes {}
+
+/// Marks a function as a security-sensitive sink (e.g. `@sink("sql")`, `@sink(kind: "shell")`).
+@annotation(targets: [.fn])
+pub struct sink {
+    pub kind: String,
+}
+
+@pure
+fn list_contains(items: Vec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if items.index_get(i) == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+@pure
+fn path_has_any(path: Vec[String], allowed: Vec[String]) -> bool {
+    let mut i: i64 = 0
+    while i < path.len() {
+        if list_contains(allowed, path.index_get(i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+@pure
+fn format_chain(path: Vec[String]) -> String {
+    let mut out = "flow chain: "
+    let mut i: i64 = 0
+    while i < path.len() {
+        if i > 0 {
+            out = out + " -> "
+        }
+        out = out + path.index_get(i)
+        i += 1
+    }
+    return out
+}
+
+@pure
+fn is_secret_leak_sink(fn_name: String, pkg_name: String) -> bool {
+    if fn_name == "println" || fn_name == "print" || fn_name == "eprintln" || fn_name == "eprint" {
+        return true
+    }
+    if fn_name == "log" || fn_name == "log_info" || fn_name == "log_warn" || fn_name == "log_error" || fn_name == "log_debug" {
+        return true
+    }
+    if fn_name == "export_raw" || fn_name == "write_log" || fn_name == "emit_log" {
+        return true
+    }
+    if starts_with(pkg_name, "std.obs") || starts_with(pkg_name, "std.io") {
+        return true
+    }
+    return false
+}
+
+@pure
+fn check_secret_flows_for(ctx: AnalysisCtx, attr: String, safe_fns: Vec[String]) -> void {
+    let flows = ctx.value_flows_to_calls(attr)
+    let mut i: i64 = 0
+    while i < flows.len() {
+        let f = flows.index_get(i)
+        if !path_has_any(f.path, safe_fns) && is_secret_leak_sink(f.sink_fn_name, f.sink_package) {
+            let mut notes = Vec[String].new()
+            notes.push(format_chain(f.path))
+            notes.push("help: route @" + attr + " value through a @redacts or @declassifies function before calling `" + f.sink_fn_name + "`")
+            ctx.report_error(
+                f.span,
+                "E0295",
+                "@" + attr + " value `" + f.source_name + "` flows to disallowed sink `" + f.sink_fn_name + "` without @redacts or @declassifies",
+                notes
+            )
+        }
+        i += 1
+    }
+}
+
+@pure
+fn find_sink_kind(ctx: AnalysisCtx, sink_items: Vec[ItemInfo], fn_name: String) -> String {
+    let mut i: i64 = 0
+    while i < sink_items.len() {
+        let item = sink_items.index_get(i)
+        if item.name == fn_name {
+            let args = ctx.attr_args(item.id, "sink")
+            if args.len() > 0 {
+                return args.index_get(0).value
+            }
+            return "sink"
+        }
+        i += 1
+    }
+    return ""
+}
+
+@comptime_check(id: "std.check.sec_flow", on: ["secret", "sensitive", "untrusted"])
+@pure
+@no_io
+pub fn check_sec_flow(ctx: AnalysisCtx) -> void {
+    let mut safe_secret_fns = Vec[String].new()
+    let redact_items = ctx.items_with_attr("redacts")
+    let mut i: i64 = 0
+    while i < redact_items.len() {
+        safe_secret_fns.push(redact_items.index_get(i).name)
+        i += 1
+    }
+    let declass_items = ctx.items_with_attr("declassifies")
+    i = 0
+    while i < declass_items.len() {
+        safe_secret_fns.push(declass_items.index_get(i).name)
+        i += 1
+    }
+
+    check_secret_flows_for(ctx, "secret", safe_secret_fns)
+    check_secret_flows_for(ctx, "sensitive", safe_secret_fns)
+
+    let mut sanitizers = Vec[String].new()
+    let san_items = ctx.items_with_attr("sanitizes")
+    i = 0
+    while i < san_items.len() {
+        sanitizers.push(san_items.index_get(i).name)
+        i += 1
+    }
+    let sink_items = ctx.items_with_attr("sink")
+    let untrusted_flows = ctx.value_flows_to_calls("untrusted")
+    i = 0
+    while i < untrusted_flows.len() {
+        let f = untrusted_flows.index_get(i)
+        if !path_has_any(f.path, sanitizers) {
+            let skind = find_sink_kind(ctx, sink_items, f.sink_fn_name)
+            if skind != "" {
+                let mut notes = Vec[String].new()
+                notes.push(format_chain(f.path))
+                notes.push("help: sanitize @untrusted value via a @sanitizes function before passing to @sink(" + skind + ") `" + f.sink_fn_name + "`")
+                ctx.report_error(
+                    f.span,
+                    "E0296",
+                    "@untrusted value `" + f.source_name + "` reaches @sink(" + skind + ") `" + f.sink_fn_name + "` without @sanitizes",
+                    notes
+                )
+            }
+        }
+        i += 1
+    }
+}
