@@ -755,7 +755,7 @@ int64_t kova_rt_fs_os_chmod(int64_t fs, const char* path, uint32_t mode) {
         int st = osfs_info_at(walk.parent, walk.leaf, &info);
         if (st != KEEL_IO_OK) {
             status = (keel_io_err_t)st;
-        } else if (info.kind == 3 || info.device != handle->root->device) {
+        } else if ((info.kind != 1 && info.kind != 2) || info.device != handle->root->device) {
             status = KEEL_IO_PERMISSION_DENIED;
         } else {
 #if defined(_WIN32)
@@ -766,29 +766,31 @@ int64_t kova_rt_fs_os_chmod(int64_t fs, const char* path, uint32_t mode) {
                 status = (keel_io_err_t)keel_pal_fs_chmod(fd, (int)(mode & 07777u));
                 osfs_close_fd(fd);
             }
-#elif defined(__APPLE__)
-            int rc;
-            do {
-                rc = fchmodat((int)walk.parent, walk.leaf, (mode_t)(mode & 07777u), AT_SYMLINK_NOFOLLOW);
-            } while (rc != 0 && errno == EINTR);
-            status = rc == 0 ? KEEL_IO_OK : (keel_io_err_t)keel_pal_fs_errno();
 #else
+            int open_flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
+            if (info.kind == 2) open_flags |= O_DIRECTORY;
             int fd;
             do {
-                fd = openat((int)walk.parent, walk.leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+                fd = openat((int)walk.parent, walk.leaf, open_flags);
             } while (fd < 0 && errno == EINTR);
             if (fd >= 0) {
                 keel_pal_fs_info finfo;
                 int fst = osfs_info_at(fd, NULL, &finfo);
-                if (fst != KEEL_IO_OK || finfo.kind == 3 || finfo.device != handle->root->device ||
-                    finfo.device != info.device || finfo.inode != info.inode) {
+                if (fst != KEEL_IO_OK || (finfo.kind != 1 && finfo.kind != 2) ||
+                    finfo.kind != info.kind ||
+                    (finfo.mode & S_IFMT) != (info.mode & S_IFMT) ||
+                    finfo.device != handle->root->device || finfo.device != info.device ||
+                    finfo.inode != info.inode) {
                     status = fst != KEEL_IO_OK ? (keel_io_err_t)fst : KEEL_IO_PERMISSION_DENIED;
                 } else {
-                    int rc;
-                    do {
-                        rc = fchmod(fd, (mode_t)(mode & 07777u));
-                    } while (rc != 0 && errno == EINTR);
-                    status = rc == 0 ? KEEL_IO_OK : (keel_io_err_t)keel_pal_fs_errno();
+                    status = osfs_verify_dir_beneath(handle->root, walk.parent, walk.parent_rel);
+                    if (status == KEEL_IO_OK) {
+                        int rc;
+                        do {
+                            rc = fchmod(fd, (mode_t)(mode & 07777u));
+                        } while (rc != 0 && errno == EINTR);
+                        status = rc == 0 ? KEEL_IO_OK : (keel_io_err_t)keel_pal_fs_errno();
+                    }
                 }
                 close(fd);
             } else if (errno == EACCES) {
@@ -811,32 +813,41 @@ int64_t kova_rt_fs_os_chmod(int64_t fs, const char* path, uint32_t mode) {
                 } else {
                     keel_pal_fs_info pinfo;
                     int pst = osfs_info_at(pfd, NULL, &pinfo);
-                    if (pst != KEEL_IO_OK || pinfo.kind == 3 || pinfo.device != handle->root->device ||
-                        pinfo.device != info.device || pinfo.inode != info.inode) {
+                    if (pst != KEEL_IO_OK || (pinfo.kind != 1 && pinfo.kind != 2) ||
+                        pinfo.kind != info.kind ||
+                        (pinfo.mode & S_IFMT) != (info.mode & S_IFMT) ||
+                        pinfo.device != handle->root->device || pinfo.device != info.device ||
+                        pinfo.inode != info.inode) {
                         status = pst != KEEL_IO_OK ? (keel_io_err_t)pst : KEEL_IO_PERMISSION_DENIED;
                     } else {
-                        char proc_fd[64];
-                        int plen = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", pfd);
-                        if (plen <= 0 || (size_t)plen >= sizeof(proc_fd)) {
-                            status = KEEL_IO_OTHER;
-                        } else {
-                            int rc;
-                            do {
-                                rc = chmod(proc_fd, (mode_t)(mode & 07777u));
-                            } while (rc != 0 && errno == EINTR);
-                            if (rc == 0) {
-                                status = KEEL_IO_OK;
-                            } else if (errno == ENOENT || errno == ENOTDIR) {
-                                /* /proc/self/fd unavailable: avoid reporting missing target. */
+                        status = osfs_verify_dir_beneath(handle->root, walk.parent, walk.parent_rel);
+                        if (status == KEEL_IO_OK) {
+                            char proc_fd[64];
+                            int plen = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", pfd);
+                            if (plen <= 0 || (size_t)plen >= sizeof(proc_fd)) {
                                 status = KEEL_IO_OTHER;
                             } else {
-                                status = (keel_io_err_t)keel_pal_fs_errno();
+                                int rc;
+                                do {
+                                    rc = chmod(proc_fd, (mode_t)(mode & 07777u));
+                                } while (rc != 0 && errno == EINTR);
+                                if (rc == 0) {
+                                    status = KEEL_IO_OK;
+                                } else if (errno == ENOENT || errno == ENOTDIR) {
+                                    /* /proc/self/fd unavailable: avoid reporting missing target. */
+                                    status = KEEL_IO_OTHER;
+                                } else {
+                                    status = (keel_io_err_t)keel_pal_fs_errno();
+                                }
                             }
                         }
                     }
                     close(pfd);
                 }
 #else
+                /* Without O_PATH (including macOS), an unreadable entry cannot
+                 * be safely bound to a verified fd; return an explicit error
+                 * rather than falling back to path-based fchmodat(). */
                 status = KEEL_IO_PERMISSION_DENIED;
 #endif
             } else {
