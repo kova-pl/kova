@@ -2,6 +2,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "../../native/task_envelope.h"
+#include "kova/runtime/rt_types.h"
 
 #include <assert.h>
 
@@ -84,7 +85,43 @@ static void test_retry_fanout(void) {
     keel_vthread_destroy(manager);
 }
 
+
+extern int64_t keel_buf_new(void);
+extern int64_t keel_task_local_push_owned_buffer(int64_t id, int64_t value_address, int64_t buffer);
+extern void keel_task_local_pop(int64_t binding);
+
+static void test_task_local_push_owned_buffer_failure_frees_buffer(void) {
+    /* 1. Null value_address must free the owned buffer and return 0. */
+    int64_t buf_null = keel_buf_new();
+    assert(buf_null != 0);
+    assert(keel_task_local_push_owned_buffer(99, 0, buf_null) == 0);
+
+    /* 2. Invalid TASK_LOCAL_TRACE (id=1) value must free the owned buffer and return 0. */
+    keel_str_t bad_trace = {0};
+    keel_str_value_copy(&bad_trace, (const uint8_t*)"not-a-32-hex-trace-id", 21, 0);
+    int64_t buf_trace = keel_buf_new();
+    assert(buf_trace != 0);
+    assert(keel_task_local_push_owned_buffer(1, (int64_t)(intptr_t)&bad_trace, buf_trace) == 0);
+
+    /* 3. Invalid TASK_LOCAL_SPAN (id=5) value (all zeros) must free the owned buffer and return 0. */
+    keel_str_t bad_span = {0};
+    keel_str_value_copy(&bad_span, (const uint8_t*)"0000000000000000", 16, 0);
+    int64_t buf_span = keel_buf_new();
+    assert(buf_span != 0);
+    assert(keel_task_local_push_owned_buffer(5, (int64_t)(intptr_t)&bad_span, buf_span) == 0);
+
+    /* 4. Valid user slot transfers ownership and keel_task_local_pop frees exactly once. */
+    keel_str_t ok_val = {0};
+    keel_str_value_copy(&ok_val, (const uint8_t*)"ok", 2, 0);
+    int64_t buf_ok = keel_buf_new();
+    assert(buf_ok != 0);
+    int64_t binding = keel_task_local_push_owned_buffer(99, (int64_t)(intptr_t)&ok_val, buf_ok);
+    assert(binding != 0);
+    keel_task_local_pop(binding);
+}
+
 int main(void) {
     test_nested_trace();
     test_retry_fanout();
+    test_task_local_push_owned_buffer_failure_frees_buffer();
 }
