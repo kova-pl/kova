@@ -58,10 +58,48 @@ fn retry(fd: i64, events: u32, result: i64) -> bool {
     return result == -2 || (result == -3 && wait(fd, events))
 }
 
+@cfg(target_os: "macos")
+@no_suspend
+extern "C" fn getsockopt(fd: i32, level: i32, option: i32, data: usize, length: usize) -> i32
+
+@cfg(target_os: "macos")
+@no_suspend
+extern "C" fn setsockopt(fd: i32, level: i32, option: i32, data: usize, length: u32) -> i32
+
+@cfg(target_os: "macos")
+fn ensure_udp_send_buffer(fd: i64) {
+    if fd < 0 { return }
+    let sock = builtin.lossy_to[i32](fd)
+    let mut current: i32 = 0
+    let mut len: u32 = 4
+    let sol_socket: i32 = 65535 // Darwin SOL_SOCKET (0xffff)
+    let so_sndbuf: i32 = 4097 // Darwin SO_SNDBUF (0x1001)
+    let min_sndbuf: i32 = 65536
+    let current_ptr = unsafe { builtin.addr(builtin.stack_addr(current)) }
+    let len_ptr = unsafe { builtin.addr(builtin.stack_addr(len)) }
+    let ok = unsafe { getsockopt(sock, sol_socket, so_sndbuf, current_ptr, len_ptr) == 0 }
+    if !ok || len < 4 || current < min_sndbuf {
+        let mut target: i32 = min_sndbuf
+        let target_ptr = unsafe { builtin.addr(builtin.stack_addr(target)) }
+        let _ = unsafe { setsockopt(sock, sol_socket, so_sndbuf, target_ptr, 4) }
+    }
+}
+
+@cfg(target_os: "linux")
+fn ensure_udp_send_buffer(_fd: i64) {}
+
+@cfg(target_os: "windows")
+fn ensure_udp_send_buffer(_fd: i64) {}
+
+@cfg(target_os: "unknown")
+fn ensure_udp_send_buffer(_fd: i64) {}
+
 fn open(datagram: bool) -> i64 {
     unsafe {
         if default_reactor() == 0 { return -1 }
-        return kova_pal_socket_open(datagram)
+        let fd = kova_pal_socket_open(datagram)
+        if datagram && fd >= 0 { ensure_udp_send_buffer(fd) }
+        return fd
     }
 }
 
@@ -183,9 +221,20 @@ pub fn tcp_recv_string(fd: i64, max_bytes: i64) -> usize {
 }
 
 pub fn udp_send(fd: i64, port: i64, data: usize, length: i64) -> i64 {
-    if fd < 0 || port <= 0 || data == 0 || length < 0 || length > UDP_PAYLOAD_LIMIT { return -1 }
+    if fd < 0 || port <= 0 || length < 0 || length > UDP_PAYLOAD_LIMIT || (data == 0 && length > 0) {
+        return -1
+    }
     if !unsafe { keel_net_egress_check("127.0.0.1", port) } { return -1 }
-    return send(fd, data, length as i32, port)
+    let payload = if data == 0 { empty_string() } else { data }
+    return send(fd, payload, length as i32, port)
+}
+
+pub fn udp_recv_bytes(fd: i64, data: usize, length: i64) -> i64 {
+    if fd < 0 || length < 0 || (data == 0 && length > 0) { return -1 }
+    let mut dummy: u8 = 0
+    let buf = if data == 0 { unsafe { builtin.addr(builtin.stack_addr(dummy)) } } else { data }
+    let count = if length > SOCKET_CHUNK { SOCKET_CHUNK } else { length }
+    return receive(fd, buf, count as i32, false, true)
 }
 
 pub fn udp_recv(fd: i64, max_bytes: i64) -> usize {
@@ -273,6 +322,14 @@ pub fn tcp_step_send(fd: i64, data: usize, length: i32) -> i64 {
 pub fn tcp_step_recv(fd: i64, data: usize, length: i32, peek: bool) -> i64 {
     if fd < 0 { return -1 }
     return unsafe { kova_pal_socket_recv(fd, data, length, peek, false) }
+}
+
+@export("kova_udp_step_recv")
+pub fn udp_step_recv(fd: i64, data: usize, length: i32) -> i64 {
+    if fd < 0 || length < 0 || (data == 0 && length > 0) { return -1 }
+    let mut dummy: u8 = 0
+    let buf = if data == 0 { unsafe { builtin.addr(builtin.stack_addr(dummy)) } } else { data }
+    return unsafe { kova_pal_socket_recv(fd, buf, length, false, true) }
 }
 
 @export("kova_tcp_step_recv_str_read")

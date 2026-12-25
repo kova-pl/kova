@@ -41,24 +41,34 @@ pub fn driver_doc_paths(inputs: DomainVec[String], html: bool,
 
 pub fn driver_scan_doc_tests(source: String, file: String) -> DomainVec[DriverDocTest] {
     let lines = DomainVec[DriverDocLine].new(); defer lines.drop(); let _mask = driver_doc_scan(source, lines)
-    let tests = DomainVec[DriverDocTest].new(); let mut ticks = 0; let mut start = 0; let mut previous = 0
+    let tests = DomainVec[DriverDocTest].new(); let mut fence_len = 0; let mut fence_marker = 0; let mut start = 0; let mut previous = 0
     let mut mode = "run"; let mut supported = false; let mut code = ""; let mut code_lines = 0; let mut i = 0
     while i <= lines.len() {
         let end = i == lines.len()
         let line = if end { DriverDocLine { line: 0, text: "", module: false } } else { lines.index_get(i) }
-        if ticks > 0 && (end || line.line != previous + 1) {
-            if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }
-            ticks = 0
+        if fence_len > 0 && (end || line.line != previous + 1) {
+            if supported {
+                tests.push(DriverDocTest { file: file, line: start, mode: mode, code: "", error: "unclosed doc-test code fence" })
+            }
+            fence_len = 0
+            fence_marker = 0
         }
         if end { break }; previous = line.line; i += 1
-        let count = driver_doc_ticks(line.text)
-        if ticks > 0 {
-            if count == ticks && trim(str_slice(line.text, count, str_len(line.text))) == "" {
-                if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }; ticks = 0
-            } else if supported { if code_lines > 0 { code = code + "\n" }; code = code + line.text; code_lines += 1 }
-        } else if count >= 3 {
-            ticks = count; start = line.line; code = ""; code_lines = 0; mode = "run"; supported = true
-            let info = to_lower(trim(str_slice(line.text, count, str_len(line.text))))
+        let fence = driver_doc_parse_fence(line.text)
+        if fence_len > 0 {
+            if fence.marker == fence_marker && fence.count >= fence_len && trim(fence.rest) == "" {
+                if supported { tests.push(DriverDocTest { file: file, line: start, mode: mode, code: driver_doc_dedent(code) }) }
+                fence_len = 0
+                fence_marker = 0
+            } else if supported {
+                if code_lines > 0 { code = code + "\n" }
+                code = code + line.text
+                code_lines += 1
+            }
+        } else if fence.count >= 3 {
+            if fence.marker == 96 && contains(fence.rest, "`") { continue }
+            fence_len = fence.count; fence_marker = fence.marker; start = line.line; code = ""; code_lines = 0; mode = "run"; supported = true
+            let info = to_lower(trim(fence.rest))
             let normalized = buf_new(); defer { unsafe { keel_buf_free(normalized) } }; let mut p = 0
             while p < str_len(info) { let ch = str_at(info, p); p += 1
                 buf_push_byte(normalized, if ch == 44 || driver_doc_space(ch) { 32 } else { ch })
@@ -161,6 +171,11 @@ fn driver_doc_run_tests(tests: DomainVec[DriverDocTest],
         output: "running " + i64_text(tests.len()) + " doc-tests\n" }
     for test in tests {
         let label = "test " + test.file + ":" + i64_text(test.line) + " ... "
+        if test.error != "" {
+            report.failed += 1
+            report.output = report.output + label + "FAILED\n" + test.error + "\n"
+            continue
+        }
         if test.mode == "ignore" {
             report.ignored += 1
             report.output = report.output + label + "ignored\n"
@@ -343,10 +358,17 @@ fn driver_doc_command(argv: DomainVec[String], analyze: fn(String) -> Result[Str
     let mut output = ""
     let mut format = "markdown"
     let mut html = false
+    let mut after_separator = false
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
         at += 1
+        if after_separator {
+            if input != "" { return driver_doc_emit(err, "error: unexpected doc argument `" + arg + "`\n", 2) }
+            input = arg
+            continue
+        }
+        if arg == "--" { after_separator = true; continue }
         if arg == "-h" || arg == "--help" {
             return driver_doc_emit(out, "Usage: kova doc [file|dir] [--html|--format <html|markdown|json>] [-o|--out <path|dir>]\n", 0)
         }
@@ -401,9 +423,13 @@ fn driver_doc_test_command(argv: DomainVec[String], default_compiler: String,
     while at < argv.len() {
         let arg = argv.index_get(at)
         at += 1
+        if after_separator {
+            inputs.push(arg)
+            continue
+        }
         if arg == "--" { after_separator = true; continue }
-        if !after_separator && arg == "--doc" { continue }
-        if !after_separator && arg == "--json" { json = true; continue }
+        if arg == "--doc" { continue }
+        if arg == "--json" { json = true; continue }
         if arg == "-h" || arg == "--help" {
             return driver_doc_emit(out, "Usage: kova test --doc [file|dir] [--compiler <kova>]\n", 0)
         }

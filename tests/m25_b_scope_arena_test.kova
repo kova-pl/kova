@@ -1,7 +1,19 @@
 package test_arena
-import std.mem.scope_arena.{ScopeArena, ArenaErr}
-import std.mem.{ByteSize}
+import std.mem.scope_arena.{
+    ScopeArena,
+    ScopeRef,
+    ScopeView,
+    ArenaErr,
+    __scope_test_bump_align,
+    __scope_test_ambient_alloc,
+    __scope_test_mem_current,
+    __scope_test_mem_scoped_alloc,
+    __scope_test_custom_mem_mgr_live_count,
+}
+import std.mem.{ByteSize, RetainPolicy}
+import std.mem.ledger.{MemLedger, LedgerRef}
 import std.collections.{Vec}
+import std.err.{isolate}
 import std.ffi.{out_i64}
 
 @unique
@@ -9,6 +21,26 @@ struct Token { id: i64, log: *mut i64 }
 impl Drop for Token {
     fn drop(move self) -> void {
         unsafe { *self.log = *self.log * 10 + self.id }
+    }
+}
+
+@unique
+struct TrapToken {
+    id: i64,
+    trap_id: i64,
+    log: *mut i64,
+    count: *mut i64,
+}
+
+impl Drop for TrapToken {
+    fn drop(move self) -> void {
+        unsafe {
+            *self.log = *self.log * 10 + self.id
+            *self.count = *self.count + 1
+        }
+        if self.id == self.trap_id {
+            assert_msg(false, "scope arena drop trap")
+        }
     }
 }
 
@@ -75,11 +107,339 @@ fn exercise(log: *mut i64) -> Result[void, ArenaErr] {
     return Ok(void)
 }
 
+fn test_reset_drop_trap_detaches_drop_list() -> void {
+    let mut log = out_i64()
+    let mut count = out_i64()
+    let log_ptr = log.as_mut_ptr()
+    let count_ptr = count.as_mut_ptr()
+
+    {
+        let mut a = ScopeArena.with_initial("reset_trap", ByteSize.b(64), ByteSize.b(1024)) catch {
+            assert(false)
+            return
+        }
+        let _t1 = a.alloc[TrapToken](TrapToken { id: 1, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        let _t2 = a.alloc[TrapToken](TrapToken { id: 2, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        let _t3 = a.alloc[TrapToken](TrapToken { id: 3, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        assert(a.chunk_count() > 1)
+        assert(a.bytes_used() > 0)
+
+        let arena_addr = unsafe { builtin.addr(builtin.stack_addr(a)) }
+        let trap_res = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ScopeArena](arena_addr)
+                (*target).reset()
+            }
+        })
+        let Err(failure) = trap_res else {
+            assert_msg(false, "expected reset drop trap")
+            return
+        }
+        assert_msg(failure.message == "scope arena drop trap", "unexpected reset drop trap message")
+        assert_eq(log.get(), 32)
+        assert_eq(count.get(), 2)
+        // Unwind cleanup must still finish resetting cursors, chunk chain, and reset_count.
+        assert_eq(a.bytes_used(), 0)
+        assert_eq(a.chunk_count(), 1)
+        assert_eq(a.reset_count(), 1)
+    }
+
+    // Subsequent ScopeArena drop must not revisit the detached drop list.
+    assert_eq(log.get(), 32)
+    assert_eq(count.get(), 2)
+}
+
+fn test_drop_trap_runs_at_most_once() -> void {
+    let mut log = out_i64()
+    let mut count = out_i64()
+    let log_ptr = log.as_mut_ptr()
+    let count_ptr = count.as_mut_ptr()
+
+    let root = MemLedger.root("drop_trap_root", ByteSize.b(1048576)) catch {
+        assert(false)
+        return
+    }
+    let live_before = __scope_test_custom_mem_mgr_live_count()
+
+    let trap_res = isolate(|| -> void {
+        let child = root.child("drop_trap_child", ByteSize.b(65536)) catch {
+            assert(false)
+            return
+        }
+        let mut a = ScopeArena.with_initial_and_ledger("drop_trap", ByteSize.b(64), ByteSize.b(1024), move child) catch {
+            assert(false)
+            return
+        }
+        let _ = a.step(|| -> usize { return __scope_test_mem_current() })
+        let _t1 = a.alloc[TrapToken](TrapToken { id: 1, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        let _t2 = a.alloc[TrapToken](TrapToken { id: 2, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        let _t3 = a.alloc[TrapToken](TrapToken { id: 3, trap_id: 2, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        assert(a.chunk_count() > 1)
+        assert(root.used_bytes() > 0)
+    })
+    let Err(failure) = trap_res else {
+        assert_msg(false, "expected arena drop trap")
+        return
+    }
+    assert_msg(failure.message == "scope arena drop trap", "unexpected arena drop trap message")
+    assert_eq(log.get(), 32)
+    assert_eq(count.get(), 2)
+    // Storage, ledger quota, and ambient handle must be fully released on Drop trap unwind.
+    assert_eq(root.used_bytes(), 0)
+    assert_eq(__scope_test_custom_mem_mgr_live_count(), live_before)
+}
+
+fn test_step_and_scoped_trap_cleanup() -> void {
+    let root = MemLedger.root("step_scoped_root", ByteSize.b(1048576)) catch {
+        assert(false)
+        return
+    }
+    let live_before = __scope_test_custom_mem_mgr_live_count()
+
+    // 1. ScopeArena.step trap must still reset arena state and release ledger/handle on drop.
+    {
+        let mut drop_log = out_i64()
+        let child = root.child("step_trap_child", ByteSize.b(65536)) catch {
+            assert(false)
+            return
+        }
+        let mut a = ScopeArena.with_initial_and_ledger("step_trap", ByteSize.b(64), ByteSize.b(1024), move child) catch {
+            assert(false)
+            return
+        }
+        let _t = a.alloc[Token](Token { id: 7, log: drop_log.as_mut_ptr() }) catch {
+            assert(false)
+            return
+        }
+        let pad: [96]u8 = [0; 96]
+        let _s = a.alloc_slice_copy[u8](pad[..]) catch {
+            assert(false)
+            return
+        }
+        assert(a.chunk_count() > 1)
+        assert(a.bytes_used() > 0)
+
+        let arena_addr = unsafe { builtin.addr(builtin.stack_addr(a)) }
+        let trap_res = isolate(|| -> void {
+            unsafe {
+                let target = ptr.from_addr[*mut ScopeArena](arena_addr)
+                (*target).step[void](|| -> void {
+                    let h = __scope_test_mem_current()
+                    assert(h != 0)
+                    let p = __scope_test_mem_scoped_alloc(h, 32, 8)
+                    assert(p != 0)
+                    assert_msg(false, "scope arena step trap")
+                })
+            }
+        })
+        let Err(failure) = trap_res else {
+            assert_msg(false, "expected step trap")
+            return
+        }
+        assert_msg(failure.message == "scope arena step trap", "unexpected step trap message")
+        assert_eq(drop_log.get(), 7)
+        assert_eq(a.bytes_used(), 0)
+        assert_eq(a.chunk_count(), 1)
+        assert_eq(a.reset_count(), 1)
+    }
+    assert_eq(root.used_bytes(), 0)
+    assert_eq(__scope_test_custom_mem_mgr_live_count(), live_before)
+
+    // 2. ScopeArena.scoped trap must release ambient handle, chunks, ledger quota, and state.
+    root.with_scope(|_lref: LedgerRef| -> void {
+        let trap_res = isolate(|| -> void {
+            ScopeArena.scoped[void](4096, || -> void {
+                let h = __scope_test_mem_current()
+                assert(h != 0)
+                let p = __scope_test_mem_scoped_alloc(h, 128, 16)
+                assert(p != 0)
+                assert_msg(false, "scope arena scoped trap")
+            })
+        })
+        let Err(failure) = trap_res else {
+            assert_msg(false, "expected scoped trap")
+            return
+        }
+        assert_msg(failure.message == "scope arena scoped trap", "unexpected scoped trap message")
+    })
+    assert_eq(root.used_bytes(), 0)
+    assert_eq(__scope_test_custom_mem_mgr_live_count(), live_before)
+}
+
+fn test_ambient_invalid_align_preserves_cursor() -> void {
+    let mut a = ScopeArena.with_policy("ambient_align", ByteSize.b(64), ByteSize.b(512), RetainPolicy.KeepAll) catch {
+        assert(false)
+        return
+    }
+    let handle = a.step(|| -> usize {
+        return __scope_test_mem_current()
+    })
+    assert(handle != 0)
+
+    // Grow into a second chunk and reset so a retained idle suffix exists (next != 0).
+    let filler: [96]u8 = [0; 96]
+    let _f = a.alloc_slice_copy[u8](filler[..]) catch {
+        assert(false)
+        return
+    }
+    assert(a.chunk_count() > 1)
+    a.reset()
+    let retained_after_reset = a.retained_bytes()
+    assert(retained_after_reset > 64)
+
+    let first = __scope_test_mem_scoped_alloc(handle, 1, 1)
+    assert(first != 0)
+    let used_before = a.bytes_used()
+    let allocs_before = a.alloc_count()
+    let chunks_before = a.chunk_count()
+    let retained_before = a.retained_bytes()
+
+    // End-to-end C runtime guard rejection for non-power-of-two alignment.
+    let invalid = isolate(|| -> void {
+        let _ = __scope_test_mem_scoped_alloc(handle, 16, 3)
+    })
+    assert(invalid.is_err())
+    assert_eq(a.bytes_used(), used_before)
+    assert_eq(a.alloc_count(), allocs_before)
+    assert_eq(a.chunk_count(), chunks_before)
+    assert_eq(a.retained_bytes(), retained_before)
+
+    // Direct Kova-layer alignment & negative-size validation (bypassing C runtime check).
+    let bad_aligns: [5]i64 = [0, -1, -9223372036854775808, 3, 6]
+    for i in 0..5 {
+        let al = bad_aligns[i]
+        assert(match __scope_test_bump_align(a, 16, al) { Err(ArenaErr.InvalidLayout) => true, _ => false })
+        assert_eq(__scope_test_ambient_alloc(a, 16, al), 0)
+        assert_eq(a.bytes_used(), used_before)
+        assert_eq(a.alloc_count(), allocs_before)
+        assert_eq(a.chunk_count(), chunks_before)
+        assert_eq(a.retained_bytes(), retained_before)
+    }
+
+    assert(match __scope_test_bump_align(a, -1, 8) { Err(ArenaErr.InvalidLayout) => true, _ => false })
+    assert_eq(__scope_test_ambient_alloc(a, -1, 8), 0)
+    assert_eq(a.bytes_used(), used_before)
+    assert_eq(a.alloc_count(), allocs_before)
+    assert_eq(a.chunk_count(), chunks_before)
+    assert_eq(a.retained_bytes(), retained_before)
+
+    // Huge power-of-two alignment (1 << 62) must not overflow or trim retained idle chunks.
+    let huge_align: i64 = 4611686018427387904
+    assert(match __scope_test_bump_align(a, 16, huge_align) { Err(ArenaErr.BudgetExceeded) => true, _ => false })
+    assert_eq(__scope_test_ambient_alloc(a, 16, huge_align), 0)
+    assert_eq(a.bytes_used(), used_before)
+    assert_eq(a.alloc_count(), allocs_before)
+    assert_eq(a.chunk_count(), chunks_before)
+    assert_eq(a.retained_bytes(), retained_before)
+
+    // Valid alignments on both fast and slow paths must satisfy addr % align == 0.
+    let good_aligns: [4]i64 = [1, 8, 32, 64]
+    let mut expected_allocs = allocs_before
+    for i in 0..4 {
+        let al = good_aligns[i]
+        let addr_b = __scope_test_bump_align(a, 16, al) catch {
+            assert(false)
+            return
+        }
+        assert_eq(builtin.bitcast[u64](addr_b) % builtin.bitcast[u64](al), 0)
+        expected_allocs += 1
+        let addr_a = __scope_test_ambient_alloc(a, 16, al)
+        assert(addr_a != 0)
+        assert_eq(builtin.bitcast[u64](addr_a) % builtin.bitcast[u64](al), 0)
+        expected_allocs += 1
+    }
+    assert_eq(a.alloc_count(), expected_allocs)
+
+    let aligned = __scope_test_mem_scoped_alloc(handle, 16, 32)
+    assert(aligned != 0)
+    assert_eq(aligned % 32, 0)
+    assert_eq(a.alloc_count(), expected_allocs + 1)
+}
+
+fn test_scope_view_survives_drop_trap() -> void {
+    let mut log = out_i64()
+    let mut count = out_i64()
+    let log_ptr = log.as_mut_ptr()
+    let count_ptr = count.as_mut_ptr()
+    let mut saved_view: Option[ScopeView] = None
+    let mut saved_item: Option[ScopeRef[i64]] = None
+    let view_slot_addr = unsafe { builtin.addr(builtin.stack_addr(saved_view)) }
+    let item_slot_addr = unsafe { builtin.addr(builtin.stack_addr(saved_item)) }
+
+    let trap_res = isolate(|| -> void {
+        let mut a = ScopeArena.with_initial("view_drop_trap", ByteSize.b(64), ByteSize.b(1024)) catch {
+            assert(false)
+            return
+        }
+        let item = a.alloc_pod[i64](77) catch {
+            assert(false)
+            return
+        }
+        let view = a.view() catch {
+            assert(false)
+            return
+        }
+        assert_eq(view.get[i64](item) catch { -1 }, 77)
+        let _t = a.alloc[TrapToken](TrapToken { id: 1, trap_id: 1, log: log_ptr, count: count_ptr }) catch {
+            assert(false)
+            return
+        }
+        unsafe {
+            let vslot = ptr.from_addr[*mut Option[ScopeView]](view_slot_addr)
+            let islot = ptr.from_addr[*mut Option[ScopeRef[i64]]](item_slot_addr)
+            *vslot = Some(move view)
+            *islot = Some(item)
+        }
+    })
+    let Err(failure) = trap_res else {
+        assert_msg(false, "expected view drop trap")
+        return
+    }
+    assert_msg(failure.message == "scope arena drop trap", "unexpected view drop trap message")
+    assert_eq(log.get(), 1)
+    assert_eq(count.get(), 1)
+
+    let Some(item) = saved_item else {
+        assert(false)
+        return
+    }
+    let Some(view) = move saved_view else {
+        assert(false)
+        return
+    }
+    assert(match view.get[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    assert(match view.get_ref[i64](item) { Err(ArenaErr.StaleHandle) => true, _ => false })
+    drop(move view)
+}
+
 fn main() -> i64 {
     let mut nested = out_i64()
     assert(composite(nested.as_mut_ptr()).is_ok())
     let mut log = out_i64()
     assert(exercise(log.as_mut_ptr()).is_ok())
     assert_eq(log.get(), 21543)
+    test_reset_drop_trap_detaches_drop_list()
+    test_drop_trap_runs_at_most_once()
+    test_scope_view_survives_drop_trap()
+    test_step_and_scoped_trap_cleanup()
+    test_ambient_invalid_align_preserves_cursor()
     return 0
 }

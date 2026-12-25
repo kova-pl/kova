@@ -18,6 +18,7 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
                                const keel_fatal_trap_summary_t* summary);
 #endif
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -1076,37 +1077,115 @@ static void pool_init_locks(void) {
         if (!keel_os_mutex_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
 }
 
+#if !defined(__APPLE__)
+static KEEL_THREAD_LOCAL bool pool_exited;
+#endif
+static _Atomic bool pool_process_exiting;
+static void pool_drain_at_exit(void);
+
 #if defined(_WIN32)
 static INIT_ONCE pool_once = INIT_ONCE_STATIC_INIT;
-static DWORD pool_key;
+static DWORD pool_key = FLS_OUT_OF_INDEXES;
+static bool pool_has_exited(void) { return pool_exited; }
+static void pool_mark_exited(void) {
+    pool_exited = true;
+    if (pool_key != FLS_OUT_OF_INDEXES) FlsSetValue(pool_key, NULL);
+}
 static void CALLBACK pool_exit(void* arg) {
-    if (FlsGetValue(pool_key) == arg) FlsSetValue(pool_key, NULL);
+    if (FlsGetValue(pool_key) == arg) {
+        pool_exited = true;
+        FlsSetValue(pool_key, NULL);
+    }
     pool_exit_cache(arg);
 }
+static void NTAPI keel_pool_thread_detach(PVOID module, DWORD reason, PVOID reserved) {
+    (void)module; (void)reserved;
+    if (reason == DLL_THREAD_DETACH || reason == DLL_PROCESS_DETACH) pool_exited = true;
+}
+#ifdef _MSC_VER
+#pragma section(".CRT$XLA1", long, read)
+#ifdef _WIN64
+#pragma comment(linker, "/include:_tls_used")
+#pragma comment(linker, "/include:keel_pool_thread_detach_cb")
+#else
+#pragma comment(linker, "/include:__tls_used")
+#pragma comment(linker, "/include:_keel_pool_thread_detach_cb")
+#endif
+__declspec(allocate(".CRT$XLA1")) PIMAGE_TLS_CALLBACK const keel_pool_thread_detach_cb = keel_pool_thread_detach;
+#else
+PIMAGE_TLS_CALLBACK const keel_pool_thread_detach_cb __attribute__((section(".CRT$XLA1"), used)) = keel_pool_thread_detach;
+#endif
 static BOOL CALLBACK pool_init(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
     (void)once; (void)arg; (void)ctx;
     pool_init_locks();
     pool_key = FlsAlloc(pool_exit);
+    (void)atexit(pool_drain_at_exit);
     return TRUE;
 }
 static void pool_ready(void) { InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL); }
 static scope_cache_t* pool_current(void) { return pool_key == FLS_OUT_OF_INDEXES ? NULL : FlsGetValue(pool_key); }
 static bool pool_attach(scope_cache_t* c) { return pool_key != FLS_OUT_OF_INDEXES && FlsSetValue(pool_key, c); }
 #else
+#if !defined(PTHREAD_DESTRUCTOR_ITERATIONS)
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#endif
 static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
 static pthread_key_t pool_key;
 static bool pool_has_key;
-static void pool_exit(void* arg) { pool_exit_cache(arg); }
+static unsigned char pool_tombstones[PTHREAD_DESTRUCTOR_ITERATIONS + 1];
+static bool pool_is_tombstone(const void* ptr) {
+    uintptr_t addr = (uintptr_t)ptr;
+    uintptr_t base = (uintptr_t)pool_tombstones;
+    return addr >= base && addr < base + sizeof(pool_tombstones);
+}
+static bool pool_has_exited(void) {
+    if (pool_has_key && pool_is_tombstone(pthread_getspecific(pool_key))) return true;
+#if !defined(__APPLE__)
+    if (pool_exited) return true;
+#endif
+    return false;
+}
+static void pool_mark_exited(void) {
+    if (pool_has_key) (void)pthread_setspecific(pool_key, &pool_tombstones[0]);
+#if !defined(__APPLE__)
+    pool_exited = true;
+#endif
+}
+static void pool_exit(void* arg) {
+    if (pool_is_tombstone(arg)) {
+        size_t idx = (size_t)((const unsigned char*)arg - pool_tombstones);
+        if (idx + 1 < sizeof(pool_tombstones)) {
+            (void)pthread_setspecific(pool_key, &pool_tombstones[idx + 1]);
+        }
+        return;
+    }
+    pool_mark_exited();
+    pool_exit_cache(arg);
+}
 static void pool_init(void) {
     pool_init_locks();
     pool_has_key = pthread_key_create(&pool_key, pool_exit) == 0;
+    (void)atexit(pool_drain_at_exit);
 }
 static void pool_ready(void) { pthread_once(&pool_once, pool_init); }
-static scope_cache_t* pool_current(void) { return pool_has_key ? pthread_getspecific(pool_key) : NULL; }
+static scope_cache_t* pool_current(void) {
+    if (!pool_has_key) return NULL;
+    void* raw = pthread_getspecific(pool_key);
+    return pool_is_tombstone(raw) ? NULL : (scope_cache_t*)raw;
+}
 static bool pool_attach(scope_cache_t* c) { return pool_has_key && pthread_setspecific(pool_key, c) == 0; }
 #endif
 
+static void pool_drain_at_exit(void) {
+    atomic_store_explicit(&pool_process_exiting, true, memory_order_release);
+    scope_cache_t* cache = pool_current();
+    pool_mark_exited();
+    if (cache) pool_exit_cache(cache);
+    keel_chunk_pool_drain_all();
+}
+
 static scope_cache_t* pool_local(void) {
+    if (pool_has_exited()) return NULL;
     scope_cache_t* cache = pool_current();
     if (cache) return cache;
     cache = calloc(1, sizeof(*cache));
@@ -1184,21 +1263,23 @@ void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_
     int64_t bytes = pool_sizes[cls];
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
     *block = (scope_idle_t){NULL, root, dispose, bytes};
-    if (pool_reserve(&g_pool_idle_bytes, bytes, POOL_LIMIT)) {
-        scope_cache_t* cache = cls < 2 ? pool_local() : NULL;
-        if (cache) {
-            for (unsigned slot = cls == 0 ? 0 : 2; slot < (cls == 0 ? 2 : 3); ++slot) {
-                if (atomic_load(&cache->slots[slot])) continue;
-                atomic_fetch_add(&pool_tls_bytes, bytes);
-                atomic_store(&cache->slots[slot], block);
-                return;
+    if (!atomic_load_explicit(&pool_process_exiting, memory_order_acquire)) {
+        if (pool_reserve(&g_pool_idle_bytes, bytes, POOL_LIMIT)) {
+            scope_cache_t* cache = cls < 2 ? pool_local() : NULL;
+            if (cache) {
+                for (unsigned slot = cls == 0 ? 0 : 2; slot < (cls == 0 ? 2 : 3); ++slot) {
+                    if (atomic_load(&cache->slots[slot])) continue;
+                    atomic_fetch_add(&pool_tls_bytes, bytes);
+                    atomic_store(&cache->slots[slot], block);
+                    return;
+                }
             }
+            if (pool_publish_global(block, (unsigned)cls)) return;
+            atomic_fetch_sub(&g_pool_idle_bytes, bytes);
+        } else {
+            // Admission at the process ceiling starts a 75% low-water eviction.
+            pool_trim_to(POOL_LIMIT * 3 / 4);
         }
-        if (pool_publish_global(block, (unsigned)cls)) return;
-        atomic_fetch_sub(&g_pool_idle_bytes, bytes);
-    } else {
-        // Admission at the process ceiling starts a 75% low-water eviction.
-        pool_trim_to(POOL_LIMIT * 3 / 4);
     }
     pool_dispose_list(block);
 }

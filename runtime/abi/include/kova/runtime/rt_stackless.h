@@ -196,6 +196,8 @@ keel_coro_frame_hdr_t* keel_sl_tcp_recv_bytes_init(keel_task_ctx_t* ctx, int64_t
                                                    int64_t length, int32_t peek, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_tcp_recv_str_init(keel_task_ctx_t* ctx, int64_t fd, int64_t max_bytes,
                                                  const char** out);
+keel_coro_frame_hdr_t* keel_sl_udp_recv_bytes_init(keel_task_ctx_t* ctx, int64_t fd, void* data,
+                                                   int64_t length, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_net_send_buffer_init(keel_task_ctx_t* ctx, int64_t fd, int64_t buffer,
                                                     int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_net_recv_buffer_init(keel_task_ctx_t* ctx, int64_t fd, int64_t buffer,

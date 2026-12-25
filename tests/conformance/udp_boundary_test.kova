@@ -1,0 +1,202 @@
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.net.{NetErr, UdpSocket}
+
+fn make_payload(size: i64) -> Bytes {
+    let mut out = Bytes.with_capacity(size)
+    let mut i: i64 = 0
+    while i < size {
+        assert(out.push_byte(builtin.truncate[u8]((i % 251) + 1)).is_ok())
+        i += 1
+    }
+    return out
+}
+
+fn is_frame_too_large(result: Result[i64, NetErr]) -> bool {
+    return match result {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    }
+}
+
+fn is_recv_frame_too_large(result: Result[Bytes, NetErr]) -> bool {
+    return match result {
+        Err(NetErr.FrameTooLarge) => true,
+        _ => false,
+    }
+}
+
+@test("UDP send_to and send_to_loopback accept 65507-byte IPv4 payload")
+fn udp_accepts_max_ipv4_payload() {
+    let sender = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer sender.close()
+    let receiver = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer receiver.close()
+
+    let payload = make_payload(65507)
+    defer payload.drop()
+
+    let sent_loopback = sender.send_to_loopback(receiver.local_port(), payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent_loopback, 65507)
+    let got_loopback = receiver.recv_from(ByteSize.b(65507)) catch {
+        assert(false)
+        return
+    }
+    defer got_loopback.drop()
+    assert_eq(got_loopback.len(), 65507)
+    assert(got_loopback.eq(payload.as_slice()))
+
+    let sent_addr = sender.send_to("127.0.0.1", receiver.local_port(), payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent_addr, 65507)
+    let got_addr = receiver.recv_from(ByteSize.b(65507)) catch {
+        assert(false)
+        return
+    }
+    defer got_addr.drop()
+    assert_eq(got_addr.len(), 65507)
+    assert(got_addr.eq(payload.as_slice()))
+}
+
+@test("UDP send_to and send_to_loopback reject 65508-byte payload with FrameTooLarge")
+fn udp_rejects_oversized_ipv4_payload() {
+    let sender = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer sender.close()
+    let receiver = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer receiver.close()
+
+    let oversized = make_payload(65508)
+    defer oversized.drop()
+
+    assert(is_frame_too_large(sender.send_to_loopback(receiver.local_port(), oversized.as_slice())))
+    assert(is_frame_too_large(sender.send_to("127.0.0.1", receiver.local_port(), oversized.as_slice())))
+}
+
+@test("UDP preserves empty datagram receive semantics")
+fn udp_preserves_empty_datagram() {
+    let sender = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer sender.close()
+    let receiver = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer receiver.close()
+
+    let empty = Bytes.new()
+    defer empty.drop()
+
+    let sent_loopback = sender.send_to_loopback(receiver.local_port(), empty.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent_loopback, 0)
+    let got_loopback = receiver.recv_from(ByteSize.b(16)) catch {
+        assert(false)
+        return
+    }
+    defer got_loopback.drop()
+    assert_eq(got_loopback.len(), 0)
+    assert_eq(got_loopback.capacity(), 0)
+
+    let sent_addr = sender.send_to("127.0.0.1", receiver.local_port(), empty.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent_addr, 0)
+    let got_addr = receiver.recv_from(ByteSize.b(16)) catch {
+        assert(false)
+        return
+    }
+    defer got_addr.drop()
+    assert_eq(got_addr.len(), 0)
+    assert_eq(got_addr.capacity(), 0)
+}
+
+@test("UDP recv_from enforces caller max_bytes limit")
+fn udp_recv_enforces_max_bytes() {
+    let sender = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer sender.close()
+    let receiver = UdpSocket.bind_loopback(0) catch { assert(false); return }
+    defer receiver.close()
+
+    assert(is_recv_frame_too_large(receiver.recv_from(ByteSize.b(0))))
+    assert(is_recv_frame_too_large(receiver.recv_from(ByteSize.b(65536))))
+
+    let payload = make_payload(8)
+    defer payload.drop()
+    let sent = sender.send_to_loopback(receiver.local_port(), payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent, 8)
+    assert(is_recv_frame_too_large(receiver.recv_from(ByteSize.b(4))))
+
+    let sent_exact = sender.send_to_loopback(receiver.local_port(), payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent_exact, 8)
+    let exact = receiver.recv_from(ByteSize.b(8)) catch {
+        assert(false)
+        return
+    }
+    defer exact.drop()
+    assert_eq(exact.len(), 8)
+    assert(exact.eq(payload.as_slice()))
+}
+
+@test("UDP bind(127.0.0.1) send_to enforces 65507-byte IPv4 limit")
+fn udp_bound_ipv4_send_to_boundaries() {
+    let sender = UdpSocket.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer sender.close()
+    let receiver = UdpSocket.bind("127.0.0.1", 0) catch { assert(false); return }
+    defer receiver.close()
+
+    let max_payload = make_payload(65507)
+    defer max_payload.drop()
+    let sent = sender.send_to("127.0.0.1", receiver.local_port(), max_payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent, 65507)
+    let got = receiver.recv_from(ByteSize.b(65507)) catch {
+        assert(false)
+        return
+    }
+    defer got.drop()
+    assert_eq(got.len(), 65507)
+    assert(got.eq(max_payload.as_slice()))
+
+    let oversized = make_payload(65508)
+    defer oversized.drop()
+    assert(is_frame_too_large(sender.send_to("127.0.0.1", receiver.local_port(), oversized.as_slice())))
+}
+
+@test("UDP IPv6 send_to accepts 65527-byte payload and rejects 65528-byte payload")
+fn udp_ipv6_payload_boundaries() {
+    let sender = UdpSocket.bind("::1", 0) catch { return }
+    defer sender.close()
+    let receiver = UdpSocket.bind("::1", 0) catch { return }
+    defer receiver.close()
+
+    let max_payload = make_payload(65527)
+    defer max_payload.drop()
+    let sent = sender.send_to("::1", receiver.local_port(), max_payload.as_slice()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(sent, 65527)
+    let got = receiver.recv_from(ByteSize.b(65527)) catch {
+        assert(false)
+        return
+    }
+    defer got.drop()
+    assert_eq(got.len(), 65527)
+    assert(got.eq(max_payload.as_slice()))
+
+    let oversized = make_payload(65528)
+    defer oversized.drop()
+    assert(is_frame_too_large(sender.send_to("::1", receiver.local_port(), oversized.as_slice())))
+}

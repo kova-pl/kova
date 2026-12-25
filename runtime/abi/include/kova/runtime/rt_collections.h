@@ -96,6 +96,11 @@ void keel_collection_word_store(int64_t address, int64_t index, int64_t value);
 
 int64_t keel_collection_hash_string(const char* text);
 int64_t keel_collection_mix_hash(int64_t hash);
+/* Returns a non-zero randomized seed for default HashMap/HashSet instances.
+ * Native targets derive the process secret from OS CSPRNG and trap fail-closed
+ * if entropy is unavailable; freestanding Wasm targets mix a zero-import,
+ * zero-allocation non-zero secret with a per-instance SplitMix64 counter. */
+int64_t keel_collection_default_seed(void);
 
 #ifdef __cplusplus
 }

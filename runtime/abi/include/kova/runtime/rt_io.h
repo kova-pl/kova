@@ -165,6 +165,7 @@ int64_t keel_udp_bind_loopback(int64_t port_hint);
 int64_t keel_udp_local_port(int64_t fd);
 int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, int64_t len);
 const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes);
+int64_t keel_udp_recv_bytes(int64_t fd, char* data, int64_t len);
 void keel_udp_close(int64_t fd);
 
 // Blocking C FFI offload wrapper

@@ -3,7 +3,7 @@
 package std.process
 
 import std.time.{Duration, Deadline}
-import std.task.{is_canceled, with_cancel_shield}
+import std.task.{is_canceled, with_cancel_shield, deadline}
 import std.internal.fd.{park_retry, close_fd, read_socket, write_socket}
 import std.io.{IoErr}
 import std.bytes.{Bytes}
@@ -24,14 +24,25 @@ extern "C" fn keel_process_capture_signal(handle: i64) -> i32
 extern "C" fn keel_process_capture_timed_out(handle: i64) -> i32
 extern "C" fn keel_process_capture_destroy(handle: i64) -> void
 
-extern "C" fn kova_rt_process_run_ext(
+extern "C" fn keel_sync_completion_wait(completion: i64) -> i64
+@no_suspend
+extern "C" fn keel_cancel_current() -> usize
+
+extern "C" fn kova_rt_process_ext_job_create(
     argv_packed: *mut u8, argv_bytes: usize, argc: usize,
     directory: String,
     env_packed: *mut u8, env_bytes: usize, envc: usize,
     stdio_flags: u32,
     stdin_data: *mut u8, stdin_len: usize,
     max_bytes: i64, timeout_ns: i64,
-    out_handle: *mut i64,
+    cancel_handle: usize, cancel_deadline_ns: u64,
+) -> i64
+@no_suspend
+extern "C" fn kova_rt_process_ext_job_completion(job_addr: i64) -> i64
+@no_suspend
+extern "C" fn kova_rt_process_ext_job_cancel(job_addr: i64) -> void
+extern "C" fn kova_rt_process_ext_job_take_and_release(
+    job_addr: i64, run_completed: i32, out_handle: *mut i64,
 ) -> i32
 extern "C" fn kova_rt_process_result_exit_code(handle: i64) -> i64
 extern "C" fn kova_rt_process_result_signal(handle: i64) -> i32
@@ -216,6 +227,15 @@ fn run_process_ext(
     if is_canceled() {
         return Err(ProcessErr.Canceled)
     }
+    let cancel_deadline_ns: u64 = match deadline() {
+        Some(limit) => {
+            if limit.expired() {
+                return Err(ProcessErr.Canceled)
+            }
+            if limit.as_ns() > 0 { builtin.lossy_to[u64](limit.as_ns()) } else { 0 }
+        },
+        None => 0,
+    }
     if !unsafe { keel_cap_require(16) } {
         return Err(ProcessErr.PermissionDenied)
     }
@@ -238,9 +258,9 @@ fn run_process_ext(
         if env[i] == "" { return Err(ProcessErr.InvalidArgument) }
         pack_argument(mut packed_env, env[i])?
     }
-    let out_handle: []mut i64 = [0]
-    let status = unsafe {
-        kova_rt_process_run_ext(
+    let cancel_handle = unsafe { keel_cancel_current() }
+    let mut job_addr = unsafe {
+        kova_rt_process_ext_job_create(
             packed_argv.as_mut_ptr(),
             builtin.lossy_to[usize](packed_argv.len()),
             builtin.lossy_to[usize](arguments.len() + 1),
@@ -253,13 +273,47 @@ fn run_process_ext(
             builtin.lossy_to[usize](stdin_data.len()),
             max_output_bytes,
             timeout_ns,
-            ptr.from_addr[*mut i64](builtin.addr(out_handle.as_ptr())),
+            cancel_handle,
+            cancel_deadline_ns,
         )
     }
+    if job_addr == 0 {
+        return Err(ProcessErr.System)
+    }
+    defer {
+        if job_addr != 0 {
+            unsafe {
+                let _ = kova_rt_process_ext_job_take_and_release(job_addr, 0, ptr.from_addr[*mut i64](0))
+            }
+        }
+    }
+    let done = unsafe { kova_rt_process_ext_job_completion(job_addr) }
+    if done != 0 {
+        let wait_status = unsafe { keel_sync_completion_wait(done) }
+        if wait_status != 0 {
+            unsafe { kova_rt_process_ext_job_cancel(job_addr) }
+            with_cancel_shield[void](Duration.from_secs(2), || {
+                let _ = unsafe { keel_sync_completion_wait(done) }
+            })
+        }
+    }
+    let out_slot: []mut i64 = [0]
+    let taken_job = job_addr
+    job_addr = 0
+    let status = unsafe {
+        kova_rt_process_ext_job_take_and_release(
+            taken_job,
+            1,
+            ptr.from_addr[*mut i64](builtin.addr(out_slot.as_ptr())),
+        )
+    }
+    let handle = out_slot[0]
     if status != 0 {
+        if handle != 0 {
+            unsafe { kova_rt_process_result_destroy(handle) }
+        }
         return Err(process_status_error(builtin.to[i64](status)))
     }
-    let handle = out_handle[0]
     if handle == 0 {
         return Err(ProcessErr.System)
     }
