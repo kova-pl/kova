@@ -548,9 +548,12 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         param_slots: DomainVec[i32].new(),
         param_types: DomainVec[u32].new(),
         ssa_ops: DomainVec[Option[EvalVal]].new(),
+        live_reg_ssa: DomainVec[i64].with_capacity(16),
         result_to_inst: DomainVec[u32].new(),
         cfg_labels: DomainVec[u32].new(),
         phi_edges: DomainVec[PhiIncoming].new(),
+        phi_pred_offsets: DomainVec[i64].new(),
+        phi_edge_order: DomainVec[i64].new(),
         fn_state: fn_state,
         fn_sym_ids: fn_sym_ids,
         vtable_sym_ids: vtable_sym_ids,
@@ -723,11 +726,10 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
             if ins.opcode == CBPIR_OP_PHI {
                 let pl = cur.type_layout(ins.type_id)?
                 let slot = fctx.ra.alloc_slot(if pl.size < 8 { 8 } else { pl.size }, pl.align)
-                let mut ops = fctx.ssa_ops
-                ops.index_set(a64_u32_i64(inst_local), Some(EvalVal {
+                fctx.set_ssa_op(a64_u32_i64(inst_local), EvalVal {
                     op: Operand.Slot(slot, a64_i64_u32(pl.size), pl.is_signed, pl.is_float),
                     type_id: ins.type_id,
-                }))
+                })
                 let es = a64_u32_i64(ins.op0)
                 let elen = a64_u32_i64(ins.op1)
                 let mut k: i64 = 0
@@ -743,6 +745,8 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
             }
         }
     }
+
+    build_phi_edge_index(fctx, blocks_len)
 
     if fctx.pod.entry_block != 0 {
         fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(fctx.pod.entry_block)))
@@ -846,28 +850,74 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
     return Ok(void)
 }
 
+fn build_phi_edge_index(fctx: FnLowerCtx, blocks_len: i64) {
+    let nedges = fctx.phi_edges.len()
+    if nedges == 0 || blocks_len <= 0 { return }
+    let mut counts = DomainVec[i64].with_capacity(blocks_len)
+    defer counts.drop()
+    for _ in 0..blocks_len { counts.push(0) }
+    let mut total: i64 = 0
+    for i in 0..nedges {
+        let p = a64_u32_i64(fctx.phi_edges.index_get(i).pred_blk)
+        if p >= 0 && p < blocks_len {
+            counts.index_set(p, counts.index_get(p) + 1)
+            total += 1
+        }
+    }
+    let mut offsets = fctx.phi_pred_offsets
+    let mut cursor = DomainVec[i64].with_capacity(blocks_len)
+    defer cursor.drop()
+    let mut running: i64 = 0
+    for b in 0..blocks_len {
+        offsets.push(running)
+        cursor.push(running)
+        running += counts.index_get(b)
+    }
+    offsets.push(running)
+    let mut order = fctx.phi_edge_order
+    for _ in 0..total { order.push(0) }
+    for i in 0..nedges {
+        let p = a64_u32_i64(fctx.phi_edges.index_get(i).pred_blk)
+        if p >= 0 && p < blocks_len {
+            let pos = cursor.index_get(p)
+            order.index_set(pos, i)
+            cursor.index_set(p, pos + 1)
+        }
+    }
+}
+
 fn has_phi_edge(fctx: FnLowerCtx, pred: u32, succ: u32) -> bool {
-    for i in 0..fctx.phi_edges.len() {
-        let e = fctx.phi_edges.index_get(i)
-        if e.pred_blk == pred && e.succ_blk == succ { return true }
+    let p = a64_u32_i64(pred)
+    if p < 0 || p + 1 >= fctx.phi_pred_offsets.len() { return false }
+    let start = fctx.phi_pred_offsets.index_get(p)
+    let end = fctx.phi_pred_offsets.index_get(p + 1)
+    for k in start..end {
+        let e = fctx.phi_edges.index_get(fctx.phi_edge_order.index_get(k))
+        if e.succ_blk == succ { return true }
     }
     return false
 }
 
 fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                         pred: u32, succ: u32) -> Result[void, DirectError] {
+    let p = a64_u32_i64(pred)
+    if p < 0 || p + 1 >= fctx.phi_pred_offsets.len() { return Ok(void) }
+    let start = fctx.phi_pred_offsets.index_get(p)
+    let end = fctx.phi_pred_offsets.index_get(p + 1)
+    if start == end { return Ok(void) }
     let tmps = DomainVec[i32].new()
     defer tmps.drop()
     let idxs = DomainVec[i64].new()
     defer idxs.drop()
-    for i in 0..fctx.phi_edges.len() {
-        let e = fctx.phi_edges.index_get(i)
-        if e.pred_blk == pred && e.succ_blk == succ {
+    for k in start..end {
+        let ei = fctx.phi_edge_order.index_get(k)
+        let e = fctx.phi_edges.index_get(ei)
+        if e.succ_blk == succ {
             let v = eval_val(cur, unit, fctx, e.val_id)?
             let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, if e.size >= 16 { 16 } else { 8 })
             fctx.ra.store_op_to_slot(fctx.code, v.op, tmp, e.size, e.is_float)
             tmps.push(tmp)
-            idxs.push(i)
+            idxs.push(ei)
         }
     }
     for k in 0..idxs.len() {

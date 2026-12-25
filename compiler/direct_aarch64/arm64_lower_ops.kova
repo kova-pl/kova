@@ -56,8 +56,10 @@ pub struct FnLowerCtx {
     pub cleanups: DomainVec[CleanupEntry], pub shield_cleanup: bool, pub cleanup_cancelled: Option[i32],
     pub ret_slot: Option[i32], pub locals: DomainVec[LocalSlot], pub loops: DomainVec[LoopLabels],
     pub param_slots: DomainVec[i32], pub param_types: DomainVec[u32],
-    pub ssa_ops: DomainVec[Option[EvalVal]], pub result_to_inst: DomainVec[u32],
+    pub ssa_ops: DomainVec[Option[EvalVal]], pub live_reg_ssa: DomainVec[i64],
+    pub result_to_inst: DomainVec[u32],
     pub cfg_labels: DomainVec[u32], pub phi_edges: DomainVec[PhiIncoming],
+    pub phi_pred_offsets: DomainVec[i64], pub phi_edge_order: DomainVec[i64],
     pub fn_state: DomainVec[i64], pub fn_sym_ids: DomainVec[u32],
     pub vtable_sym_ids: DomainVec[u32],
 }
@@ -65,8 +67,21 @@ pub struct FnLowerCtx {
 impl FnLowerCtx {
     pub fn destroy(self) {
         self.code.destroy(); self.ra.destroy(); self.locals.drop(); self.loops.drop(); self.cleanups.drop()
-        self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop()
-        self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop(); self.fn_state.drop()
+        self.param_slots.drop(); self.param_types.drop(); self.ssa_ops.drop(); self.live_reg_ssa.drop()
+        self.result_to_inst.drop(); self.cfg_labels.drop(); self.phi_edges.drop()
+        self.phi_pred_offsets.drop(); self.phi_edge_order.drop(); self.fn_state.drop()
+    }
+    pub fn set_ssa_op(self, idx: i64, ev: EvalVal) {
+        let mut ops = self.ssa_ops
+        ops.index_set(idx, Some(ev))
+        let is_live_reg = match ev.op {
+            Operand.Reg(r, _, _) => is_pool_gp(r),
+            Operand.FReg(fr, _) => is_pool_fp(fr),
+            _ => false,
+        }
+        if is_live_reg {
+            self.live_reg_ssa.push(idx)
+        }
     }
     pub fn is_terminated(self) -> bool { return self.fn_state.index_get(0) != 0 }
     pub fn set_terminated(self, v: bool) { let mut s = self.fn_state; s.index_set(0, if v { 1 } else { 0 }) }
@@ -94,7 +109,13 @@ impl FnLowerCtx {
         return None
     }
     pub fn spill_ssa_temps(mut self) {
-        for i in 0..self.ssa_ops.len() {
+        if !self.ra.has_live_temps() {
+            self.ra.invalidate_cache()
+            self.live_reg_ssa.clear()
+            return
+        }
+        for k in 0..self.live_reg_ssa.len() {
+            let i = self.live_reg_ssa.index_get(k)
             if let Some(ev) = self.ssa_ops.index_get(i) {
                 match ev.op {
                     Operand.Reg(r, w, is_signed) => {
@@ -119,6 +140,7 @@ impl FnLowerCtx {
                 }
             }
         }
+        self.live_reg_ssa.clear()
         self.ra.reset_temps()
     }
 }
