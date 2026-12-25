@@ -1,0 +1,314 @@
+//! RFC-0031 Phase 1: Built-in `SliceSink` implementing the unified `ObsExporter` trait.
+//!
+//! Serializes frozen Hindsight Causal Slices into deterministic `.kova-capsule`
+//! JSON payloads capturing trigger metadata, all 4 atomic causal event kinds
+//! (`SPAN`, `WAIT_WAKE`, `MEM`, `BOUNDARY`), and `ObsMap` snapshots.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.sinks.slice_sink
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    CausalSliceView, OBS_MAP_KIND_HISTOGRAM, OBS_MAP_SNAPSHOT_BUCKETS,
+    OBS_MAP_SNAPSHOT_BUCKET_COUNTS, OBS_MAX_RECORD_ATTRS, ObsAttrValue,
+    ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot,
+    event_kind_name, event_op_name, severity_name,
+}
+import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.text.{byte_len}
+
+/// Optional callback invoked when a `.kova-capsule` payload is serialized (e.g., write to file/object store).
+pub type SliceWriteCallback = @no_suspend fn(u64, String) -> Result[void, ObsExportErr]
+
+@no_suspend
+fn noop_slice_writer(_slice_id: u64, _capsule: String) -> Result[void, ObsExportErr] {
+    return Ok(void)
+}
+
+@unique
+struct SliceSinkState {
+    capsules: Vec[String],
+    has_writer: bool,
+    writer: SliceWriteCallback,
+    batch_events_observed: u64,
+    flushes: u64,
+}
+
+impl Drop for SliceSinkState {
+    fn drop(move self) -> void {
+        let SliceSinkState { capsules: move capsules, .. } = move self
+        capsules.drop()
+    }
+}
+
+fn encode_event_record(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+    b.begin_object()
+    b.field_u64("seq", rec.seq)
+    b.field_u64("mono_ns", rec.mono_ns)
+    b.field_str("kind", event_kind_name(rec.kind))
+    b.field_str("op", event_op_name(rec.kind, rec.op))
+    b.field_str("severity", severity_name(rec.severity))
+    b.field_u64("site_id", builtin.to[u64](rec.site_id))
+    b.field_u64("task_id", rec.task_id.raw)
+    b.field_u64("peer_task_id", rec.peer_task_id.raw)
+    b.field_u64("domain_id", rec.domain_id.raw)
+    b.field_u64("trace_id_hi", rec.trace_id_hi)
+    b.field_u64("trace_id_lo", rec.trace_id_lo)
+    b.field_u64("span_id", rec.span_id)
+    b.field_u64("parent_span_id", rec.parent_span_id)
+    b.field_u64("flags", builtin.to[u64](rec.flags))
+    b.field_u64("arg0", rec.arg0)
+    b.field_u64("arg1", rec.arg1)
+    b.field_i64("value_i64", rec.value_i64)
+    if byte_len(rec.label) > 0 { b.field_str("label", rec.label) }
+    if byte_len(rec.detail) > 0 { b.field_str("detail", rec.detail) }
+    let count = builtin.to[i64](rec.attr_count)
+    if count > 0 {
+        b.begin_field_object("attrs")
+        let mut i: i64 = 0
+        while i < count && i < OBS_MAX_RECORD_ATTRS {
+            let attr = rec.attrs[i]
+            match attr.value {
+                ObsAttrValue.Text(text) => b.field_str(attr.key, text),
+                ObsAttrValue.Int(n) => b.field_i64(attr.key, n),
+                ObsAttrValue.Uint(u) => b.field_u64(attr.key, u),
+                ObsAttrValue.Bool(flag) => b.field_bool(attr.key, flag),
+                ObsAttrValue.Empty => {},
+            }
+            i += 1
+        }
+        b.end_object()
+    }
+    b.end_object()
+}
+
+fn encode_map_snapshot(mut b: JsonBuilder, snap: ObsMapSnapshot) -> void {
+    b.begin_object()
+    b.field_u64("map_id", builtin.to[u64](snap.map_id))
+    b.field_str("name", snap.name)
+    b.field_u64("metric_kind", builtin.to[u64](snap.metric_kind))
+    b.field_u64("count", snap.count)
+    b.field_i64("sum", snap.sum)
+    b.field_i64("min", snap.min_val)
+    b.field_i64("max", snap.max_val)
+    if snap.metric_kind == OBS_MAP_KIND_HISTOGRAM {
+        b.begin_field_array("bucket_le")
+        let mut bi: i64 = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKETS {
+            b.elem_u64(snap.bucket_le[bi])
+            bi += 1
+        }
+        b.end_array()
+        b.begin_field_array("bucket_counts")
+        bi = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKET_COUNTS {
+            b.elem_u64(snap.bucket_counts[bi])
+            bi += 1
+        }
+        b.end_array()
+    }
+    b.field_u64("captured_ns", snap.captured_ns)
+    b.end_object()
+}
+
+/// Serialize a `CausalSliceView` into the canonical `.kova-capsule` JSON format.
+pub fn encode_causal_slice_capsule(slice: CausalSliceView) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova.causal-slice/1")
+    b.field_str("artifact_ext", ".kova-capsule")
+    b.begin_field_object("header")
+    b.field_u64("slice_id", slice.header.slice_id)
+    b.field_str("trigger_reason", slice.header.trigger_reason)
+    b.field_u64("trigger_site_id", builtin.to[u64](slice.header.trigger_site_id))
+    b.field_u64("trigger_task_id", slice.header.trigger_task.raw)
+    b.field_u64("frozen_ns", slice.header.frozen_ns)
+    b.field_u64("dropped_before_freeze", slice.header.dropped_before_freeze)
+    b.field_i64("record_count", slice.records.len())
+    b.field_i64("map_snapshot_count", slice.map_snapshots.len())
+    b.end_object()
+
+    let mut boundary_count: i64 = 0
+    b.begin_field_array("events")
+    let mut i: i64 = 0
+    while i < slice.records.len() {
+        let rec = slice.records[i]
+        match rec.kind {
+            ObsEventKind.Boundary => { boundary_count += 1 },
+            _ => {},
+        }
+        encode_event_record(mut b, rec)
+        i += 1
+    }
+    b.end_array()
+
+    b.field_i64("replay_boundary_records", boundary_count)
+
+    b.begin_field_array("map_snapshots")
+    i = 0
+    while i < slice.map_snapshots.len() {
+        encode_map_snapshot(mut b, slice.map_snapshots[i])
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish() + ""
+}
+
+/// Built-in Hindsight Causal Slice (`.kova-capsule`) exporter implementing `ObsExporter`.
+@unique
+pub struct SliceSink {
+    state: SharedHandle[SliceSinkState],
+}
+
+impl SliceSink {
+    pub fn new() -> SliceSink {
+        return SliceSink.with_optional_writer(None)
+    }
+
+    pub fn with_writer(writer: SliceWriteCallback) -> SliceSink {
+        return SliceSink.with_optional_writer(Some(writer))
+    }
+
+    fn with_optional_writer(writer: Option[SliceWriteCallback]) -> SliceSink {
+        let (has_w, w_fn) = match writer {
+            Some(f) => (true, f),
+            None => (false, noop_slice_writer),
+        }
+        let state = SliceSinkState {
+            capsules: Vec[String].new(),
+            has_writer: has_w,
+            writer: w_fn,
+            batch_events_observed: 0,
+            flushes: 0,
+        }
+        return SliceSink { state: SharedHandle[SliceSinkState].new(move state) }
+    }
+
+    pub fn clone_handle(self) -> SliceSink {
+        return SliceSink { state: self.state.clone_handle() }
+    }
+
+    /// Erase this sink into the unified `dyn ObsExporter` trait object.
+    pub fn into_exporter(move self) -> dyn ObsExporter {
+        return move self
+    }
+
+    pub fn capsule_count(self) -> i64 {
+        return match self.state.with_lock(|mut s| -> i64 { return s.capsules.len() }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "SliceSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn capsule_at(self, index: i64) -> Option[String] {
+        return match self.state.with_lock(|mut s| -> Option[String] {
+            if index < 0 || index >= s.capsules.len() { return None }
+            return Some(s.capsules.index_get(index))
+        }) {
+            Ok(v) => v,
+            Err(_) => None,
+        }
+    }
+
+    pub fn last_capsule(self) -> String {
+        return match self.state.with_lock(|mut s| -> String {
+            let n = s.capsules.len()
+            if n == 0 { return "" }
+            return s.capsules.index_get(n - 1)
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "SliceSink internal state unexpectedly closed")
+                ""
+            },
+        }
+    }
+
+    pub fn batch_events_observed(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.batch_events_observed }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "SliceSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn flush_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "SliceSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+}
+
+impl ObsExporter for SliceSink {
+    @no_suspend
+    fn name(self) -> String {
+        return "builtin.slice_sink"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        // SliceSink only materializes `.kova-capsule` dumps on frozen Causal Slices;
+        // regular batches simply advance its observed counter without extra allocations.
+        let count = builtin.lossy_to[u64](batch.records.len())
+        let res = self.state.with_lock(|mut s| -> void {
+            s.batch_events_observed = s.batch_events_observed.wrapping_add(count)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let capsule = encode_causal_slice_capsule(slice)
+        let slice_id = slice.header.slice_id
+        // Snapshot writer callback under lock, then invoke OUTSIDE the lock to avoid reentrancy deadlocks.
+        let (has_w, writer_fn) = match self.state.with_lock(|mut s| -> (bool, SliceWriteCallback) {
+            return (s.has_writer, s.writer)
+        }) {
+            Ok(pair) => pair,
+            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }
+        if has_w {
+            writer_fn(slice_id, capsule)?
+        }
+        let res = self.state.with_lock(|mut s| -> void {
+            s.capsules.push(capsule)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> void {
+            s.flushes = s.flushes.wrapping_add(1)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+}
+
+impl Drop for SliceSink {
+    fn drop(move self) -> void {
+        let SliceSink { state: move state } = move self
+        state.drop()
+    }
+}

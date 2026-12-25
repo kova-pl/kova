@@ -1,0 +1,1343 @@
+//! RFC-0031 Phase 1: Unified Off-Hot-Path `ObsExporter` Trait, `ObsPipeline` Fan-Out,
+//! O(1) Bounded Ring/Channel Backpressure, Drop Accounting & Thread-Safe Exit/Panic
+//! Synchronous Flush Registry.
+//!
+//! Hard Architectural Rule (RFC-0031 §4):
+//! Built-in sinks (`LogSink`, `OtelSink`, `SliceSink`, `SimLedgerSink`) and user
+//! custom exporters implement the EXACT same `ObsExporter` trait — zero privileged backdoor.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.exporter
+
+import std.collections.{Vec}
+import std.mem.{SharedHandle, WeakHandle, __alloc_state, __free_state}
+import std.obs.causal_graph.{
+    CausalSlice, CausalSliceHeader, CausalSliceView, OBS_FLAG_FROZEN_TRIGGER,
+    ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, TaskId,
+}
+import std.obs.control_plane.{ObsControlPlane, TriggerAction}
+import std.task.{Local, monotonic_now_ns}
+
+/// Maximum number of queued cold-path `ObsMapSnapshot`s retained before drop-oldest.
+pub const OBS_MAX_PENDING_MAPS: i64 = 256
+
+/// Maximum number of queued frozen `CausalSlice`s retained before drop-oldest.
+pub const OBS_MAX_PENDING_SLICES: i64 = 16
+
+/// Error returned by an `ObsExporter` or pipeline flush operation.
+pub enum ObsExportErr {
+    ChannelFull,
+    ExporterClosed,
+    SerializationFailed,
+    IoFailed,
+    InvalidBatch,
+    BackpressureDropped,
+    FlushFailed,
+}
+
+/// Deterministic overflow policy when a ring or per-exporter channel reaches capacity.
+/// RFC-0031 Q2:
+/// - Default `DropOldest` for the Hindsight flight-recorder ring (preserves crash-time tail context).
+/// - Configurable per-`ObsExporter` channel (`DropOldest` vs `DropNewest`) with mandatory drop accounting.
+@repr(.u8)
+pub enum ObsOverflowPolicy {
+    DropOldest,
+    DropNewest,
+}
+
+/// Unified off-hot-path exporter contract dogfooded by all built-in sinks and user sinks alike.
+/// Methods are `@no_suspend` so synchronous drain and exit/panic flush never park or deadlock.
+pub trait ObsExporter {
+    /// Human-readable exporter identifier for diagnostics and routing stats.
+    @no_suspend
+    fn name(self) -> String
+
+    /// Drain a batch of typed causal records and `ObsMap` snapshots off the hot path.
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr]
+
+    /// Handle a frozen Hindsight Causal Slice (anomaly dump).
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr]
+
+    /// Flush buffered output on graceful shutdown, fatal panic, or explicit flush.
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr]
+}
+
+/// Built-in no-op exporter useful for benchmarking or disabling export output.
+pub struct NoopObsExporter {}
+
+impl NoopObsExporter {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new() -> NoopObsExporter {
+        return NoopObsExporter {}
+    }
+
+    pub fn into_exporter(self) -> dyn ObsExporter {
+        return self
+    }
+}
+
+impl ObsExporter for NoopObsExporter {
+    @no_suspend
+    fn name(self) -> String {
+        return "builtin.noop_exporter"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let _ = batch.batch_seq
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let _ = slice.header.slice_id
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+/// Outcome returned when submitting a causal record into `ObsPipeline`.
+pub struct ObsEmitOutcome {
+    pub admitted: bool,
+    pub seq: u64,
+    pub action: TriggerAction,
+    pub ring_depth: i64,
+    pub dropped_events: u64,
+    pub freeze_triggered: bool,
+    pub trap_requested: bool,
+}
+
+/// Aggregated pipeline telemetry counters (including mandatory `obs_dropped_events`).
+pub struct ObsPipelineStats {
+    pub emitted_events: u64,
+    pub exported_events: u64,
+    pub exported_batches: u64,
+    pub exported_slices: u64,
+    pub obs_dropped_events: u64,
+    pub ring_overwritten_events: u64,
+    pub exporter_channel_drops: u64,
+    pub exporter_errors: u64,
+    pub flush_count: u64,
+    pub sync_exit_flushes: u64,
+    pub sync_panic_flushes: u64,
+}
+
+/// Per-exporter runtime accounting snapshot.
+pub struct ExporterChannelStats {
+    pub name: String,
+    pub pending_events: i64,
+    pub channel_capacity: i64,
+    pub overflow_policy: ObsOverflowPolicy,
+    pub dropped_events: u64,
+    pub exported_batches: u64,
+    pub exported_events: u64,
+    pub exported_slices: u64,
+    pub flush_count: u64,
+    pub error_count: u64,
+}
+
+/// Reason a synchronous flush was triggered.
+@repr(.u8)
+pub enum FlushReason {
+    Explicit,
+    GracefulExit,
+    FatalPanic,
+}
+
+/// Summary of a synchronous flush sweep across registered hooks/pipelines.
+pub struct FlushReport {
+    pub reason: FlushReason,
+    pub hooks_invoked: i64,
+    pub hooks_succeeded: i64,
+    pub hooks_failed: i64,
+}
+
+pub type SyncFlushFn = @no_suspend fn(FlushReason) -> Result[void, ObsExportErr]
+
+/// O(1) circular ring buffer for fixed-capacity `ObsEventRecord` queues (avoids O(N) shifts).
+@unique
+struct RecordRing {
+    slots: Vec[ObsEventRecord],
+    head: i64,
+    count: i64,
+    cap: i64,
+}
+
+impl RecordRing {
+    fn new(capacity: i64) -> RecordRing {
+        let cap = if capacity > 0 { capacity } else { 256 }
+        let mut slots = Vec[ObsEventRecord].with_capacity(cap)
+        let blank = ObsEventRecord.empty(ObsEventKind.Span, 0, 0, TaskId.root(), 0)
+        let mut i: i64 = 0
+        while i < cap {
+            slots.push(blank)
+            i += 1
+        }
+        return RecordRing { slots: move slots, head: 0, count: 0, cap: cap }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn len(self) -> i64 {
+        return self.count
+    }
+
+    /// Push according to `overflow`. Returns `(admitted, overflowed)`.
+    @no_alloc
+    @no_suspend
+    fn push_policy(mut self, record: ObsEventRecord, overflow: ObsOverflowPolicy) -> (bool, bool) {
+        if self.count >= self.cap {
+            match overflow {
+                ObsOverflowPolicy.DropNewest => {
+                    return (false, true)
+                },
+                ObsOverflowPolicy.DropOldest => {
+                    let _ = self.slots.set(self.head, record)
+                    self.head = (self.head + 1) % self.cap
+                    return (true, true)
+                },
+            }
+        }
+        let tail = (self.head + self.count) % self.cap
+        let _ = self.slots.set(tail, record)
+        self.count += 1
+        return (true, false)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn pop_front(mut self) -> Option[ObsEventRecord] {
+        if self.count == 0 { return None }
+        let rec = self.slots.index_get(self.head)
+        self.head = (self.head + 1) % self.cap
+        self.count -= 1
+        return Some(rec)
+    }
+
+    @no_alloc
+    @no_suspend
+    fn discard_front(mut self, max_count: i64) -> i64 {
+        let n = if max_count < self.count { max_count } else { self.count }
+        if n <= 0 { return 0 }
+        self.head = (self.head + n) % self.cap
+        self.count -= n
+        return n
+    }
+
+    fn snapshot_into(self, mut dst: Vec[ObsEventRecord]) -> void {
+        let mut i: i64 = 0
+        while i < self.count {
+            let idx = (self.head + i) % self.cap
+            dst.push(self.slots.index_get(idx))
+            i += 1
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn clear(mut self) -> void {
+        self.head = 0
+        self.count = 0
+    }
+}
+
+impl Drop for RecordRing {
+    fn drop(move self) -> void {
+        let RecordRing { slots: move slots, .. } = move self
+        slots.drop()
+    }
+}
+
+@unique
+struct ExporterChannel {
+    exporter: dyn ObsExporter,
+    pending: RecordRing,
+    channel_cap: i64,
+    overflow: ObsOverflowPolicy,
+    dropped: u64,
+    exported_batches: u64,
+    exported_events: u64,
+    exported_slices: u64,
+    flushes: u64,
+    errors: u64,
+}
+
+impl ExporterChannel {
+    fn new(
+        move exporter: dyn ObsExporter,
+        channel_cap: i64,
+        overflow: ObsOverflowPolicy,
+    ) -> ExporterChannel {
+        let cap = if channel_cap > 0 { channel_cap } else { 256 }
+        return ExporterChannel {
+            exporter: move exporter,
+            pending: RecordRing.new(cap),
+            channel_cap: cap,
+            overflow: overflow,
+            dropped: 0,
+            exported_batches: 0,
+            exported_events: 0,
+            exported_slices: 0,
+            flushes: 0,
+            errors: 0,
+        }
+    }
+
+    /// Returns true if enqueued without overflow, false if a record was dropped.
+    @no_alloc
+    @no_suspend
+    fn enqueue(mut self, record: ObsEventRecord) -> bool {
+        let (_admitted, overflowed) = self.pending.push_policy(record, self.overflow)
+        if overflowed {
+            self.dropped = self.dropped.wrapping_add(1)
+            return false
+        }
+        return true
+    }
+
+    fn stats(self) -> ExporterChannelStats {
+        return ExporterChannelStats {
+            name: self.exporter.name(),
+            pending_events: self.pending.len(),
+            channel_capacity: self.channel_cap,
+            overflow_policy: self.overflow,
+            dropped_events: self.dropped,
+            exported_batches: self.exported_batches,
+            exported_events: self.exported_events,
+            exported_slices: self.exported_slices,
+            flush_count: self.flushes,
+            error_count: self.errors,
+        }
+    }
+}
+
+impl Drop for ExporterChannel {
+    fn drop(move self) -> void {
+        let ExporterChannel { exporter: move exp, pending: move pending, .. } = move self
+        let _ = move exp
+        pending.drop()
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn compute_pressure_bps(arg0: u64, arg1: u64) -> u32 {
+    if arg1 > 0 {
+        if arg0 >= arg1 {
+            return 10000
+        }
+        // Compute (arg0 * 10000) / arg1 without u64 overflow.
+        let q = arg0 / arg1
+        let r = arg0 % arg1
+        let mut bps: u64 = 0
+        if q > 0 {
+            bps = 10000
+        } else if r <= 1844674407370955 {
+            bps = (r * 10000) / arg1
+        } else {
+            let scaled_den = arg1 / 10000
+            bps = if scaled_den > 0 { r / scaled_den } else { 10000 }
+        }
+        return if bps > 10000 { 10000 } else { builtin.truncate[u32](bps) }
+    }
+    return if arg0 > 10000 { 10000 } else { builtin.truncate[u32](arg0) }
+}
+
+/// Unified off-hot-path fan-out pipeline with O(1) Hindsight ring buffer,
+/// bounded per-exporter backpressure, drop accounting, and sync flush support.
+@unique
+pub struct ObsPipeline {
+    ring: RecordRing,
+    ring_cap: i64,
+    ring_overflow: ObsOverflowPolicy,
+    pending_maps: Vec[ObsMapSnapshot],
+    pending_slices: Vec[CausalSlice],
+    channels: Vec[ExporterChannel],
+    next_seq: u64,
+    next_batch_seq: u64,
+    next_slice_id: u64,
+    emitted_events: u64,
+    exported_events: u64,
+    exported_batches: u64,
+    exported_slices: u64,
+    obs_dropped_events: u64,
+    ring_overwritten_events: u64,
+    exporter_channel_drops: u64,
+    exporter_errors: u64,
+    flush_count: u64,
+    sync_exit_flushes: u64,
+    sync_panic_flushes: u64,
+}
+
+impl ObsPipeline {
+    /// Create a pipeline with default `DropOldest` Hindsight flight-recorder ring (RFC-0031 Q2).
+    pub fn new(ring_capacity: i64) -> ObsPipeline {
+        return ObsPipeline.with_ring_policy(ring_capacity, ObsOverflowPolicy.DropOldest)
+    }
+
+    pub fn with_ring_policy(ring_capacity: i64, ring_overflow: ObsOverflowPolicy) -> ObsPipeline {
+        let cap = if ring_capacity > 0 { ring_capacity } else { 256 }
+        return ObsPipeline {
+            ring: RecordRing.new(cap),
+            ring_cap: cap,
+            ring_overflow: ring_overflow,
+            pending_maps: Vec[ObsMapSnapshot].new(),
+            pending_slices: Vec[CausalSlice].new(),
+            channels: Vec[ExporterChannel].new(),
+            next_seq: 0,
+            next_batch_seq: 0,
+            next_slice_id: 0,
+            emitted_events: 0,
+            exported_events: 0,
+            exported_batches: 0,
+            exported_slices: 0,
+            obs_dropped_events: 0,
+            ring_overwritten_events: 0,
+            exporter_channel_drops: 0,
+            exporter_errors: 0,
+            flush_count: 0,
+            sync_exit_flushes: 0,
+            sync_panic_flushes: 0,
+        }
+    }
+
+    /// Fluent builder method: attach an `ObsExporter` using default channel capacity and `DropNewest` backpressure.
+    pub fn add(move mut self, move exporter: dyn ObsExporter) -> ObsPipeline {
+        self.add_exporter(move exporter)
+        return move self
+    }
+
+    /// Fluent builder method: attach an `ObsExporter` with explicit per-channel capacity and overflow policy.
+    pub fn add_with_policy(
+        move mut self,
+        move exporter: dyn ObsExporter,
+        channel_capacity: i64,
+        overflow: ObsOverflowPolicy,
+    ) -> ObsPipeline {
+        self.add_exporter_with_policy(move exporter, channel_capacity, overflow)
+        return move self
+    }
+
+    /// Imperatively attach an `ObsExporter` with default per-exporter channel settings.
+    pub fn add_exporter(mut self, move exporter: dyn ObsExporter) -> void {
+        self.add_exporter_with_policy(move exporter, self.ring_cap, ObsOverflowPolicy.DropNewest)
+    }
+
+    /// Imperatively attach an `ObsExporter` with explicit bounded backpressure policy.
+    pub fn add_exporter_with_policy(
+        mut self,
+        move exporter: dyn ObsExporter,
+        channel_capacity: i64,
+        overflow: ObsOverflowPolicy,
+    ) -> void {
+        self.channels.push(ExporterChannel.new(move exporter, channel_capacity, overflow))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn exporter_count(self) -> i64 {
+        return self.channels.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn ring_len(self) -> i64 {
+        return self.ring.len()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn ring_capacity(self) -> i64 {
+        return self.ring_cap
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn dropped_events(self) -> u64 {
+        return self.obs_dropped_events
+    }
+
+    /// Explicitly clear the Hindsight flight-recorder ring.
+    @no_alloc
+    @no_suspend
+    pub fn clear_ring(mut self) -> void {
+        self.ring.clear()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stats(self) -> ObsPipelineStats {
+        return ObsPipelineStats {
+            emitted_events: self.emitted_events,
+            exported_events: self.exported_events,
+            exported_batches: self.exported_batches,
+            exported_slices: self.exported_slices,
+            obs_dropped_events: self.obs_dropped_events,
+            ring_overwritten_events: self.ring_overwritten_events,
+            exporter_channel_drops: self.exporter_channel_drops,
+            exporter_errors: self.exporter_errors,
+            flush_count: self.flush_count,
+            sync_exit_flushes: self.sync_exit_flushes,
+            sync_panic_flushes: self.sync_panic_flushes,
+        }
+    }
+
+    pub fn exporter_stats(self, index: i64) -> Option[ExporterChannelStats] {
+        if index < 0 || index >= self.channels.len() {
+            return None
+        }
+        let channels = self.channels.as_slice()
+        return Some(channels[index].stats())
+    }
+
+    /// Stage a bounded cold-path `ObsMapSnapshot` to accompany the next drained batch and/or causal slice.
+    pub fn record_map_snapshot(mut self, snapshot: ObsMapSnapshot) -> void {
+        if self.pending_maps.len() >= OBS_MAX_PENDING_MAPS {
+            let _ = self.pending_maps.remove(0)
+            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(1)
+        }
+        self.pending_maps.push(snapshot)
+    }
+
+    /// Emit one causal record into the flight-recorder ring and fan out into each exporter's bounded channel.
+    /// Never stalls the caller if the ring or an exporter channel is full.
+    /// When `ring_overflow == ObsOverflowPolicy.DropNewest` and the ring is full, the record is rejected
+    /// cleanly (`admitted: false`) and is NOT fanned out to exporters, keeping drop/emit/export counts consistent.
+    pub fn emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        let mut stamped = record
+        if stamped.mono_ns == 0 {
+            let now = monotonic_now_ns()
+            stamped.mono_ns = if now > 0 { builtin.lossy_to[u64](now) } else { 0 }
+        }
+
+        let tentative_seq = self.next_seq.wrapping_add(1)
+        stamped.seq = tentative_seq
+        let (ring_admitted, ring_overflowed) = self.ring.push_policy(stamped, self.ring_overflow)
+        if ring_overflowed {
+            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(1)
+            if ring_admitted {
+                self.ring_overwritten_events = self.ring_overwritten_events.wrapping_add(1)
+            }
+        }
+        if !ring_admitted {
+            return ObsEmitOutcome {
+                admitted: false,
+                seq: 0,
+                action: TriggerAction.Record,
+                ring_depth: self.ring.len(),
+                dropped_events: self.obs_dropped_events,
+                freeze_triggered: false,
+                trap_requested: false,
+            }
+        }
+
+        self.next_seq = tentative_seq
+        self.emitted_events = self.emitted_events.wrapping_add(1)
+
+        let mut channel_drops: u64 = 0
+        {
+            let mut channels = self.channels.as_mut_slice()
+            let mut i: i64 = 0
+            while i < channels.len() {
+                if !channels[i].enqueue(stamped) {
+                    channel_drops = channel_drops.wrapping_add(1)
+                }
+                i += 1
+            }
+        }
+        if channel_drops > 0 {
+            self.exporter_channel_drops = self.exporter_channel_drops.wrapping_add(channel_drops)
+            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(channel_drops)
+        }
+
+        return ObsEmitOutcome {
+            admitted: true,
+            seq: stamped.seq,
+            action: TriggerAction.Record,
+            ring_depth: self.ring.len(),
+            dropped_events: self.obs_dropped_events,
+            freeze_triggered: false,
+            trap_requested: false,
+        }
+    }
+
+    /// Evaluate the 3-axis `ObsControlPlane`, emit if admitted, and execute the configured `TriggerAction`.
+    pub fn emit_controlled(
+        mut self,
+        mut control: ObsControlPlane,
+        record: ObsEventRecord,
+        now_ns: u64,
+        estimated_cost_ns: u64,
+    ) -> ObsEmitOutcome {
+        let decision = control.evaluate(record.site_id, now_ns, estimated_cost_ns)
+        if !decision.should_emit {
+            return ObsEmitOutcome {
+                admitted: false,
+                seq: 0,
+                action: decision.action,
+                ring_depth: self.ring.len(),
+                dropped_events: self.obs_dropped_events,
+                freeze_triggered: false,
+                trap_requested: false,
+            }
+        }
+
+        let mut stamped = record
+        if stamped.mono_ns == 0 { stamped.mono_ns = now_ns }
+        let mut freeze = false
+        let mut trap = false
+        match decision.action {
+            TriggerAction.Record => {},
+            TriggerAction.HindsightFreeze => {
+                stamped.flags = stamped.flags | OBS_FLAG_FROZEN_TRIGGER
+                freeze = true
+            },
+            TriggerAction.SignalPressure => {
+                let bps = compute_pressure_bps(stamped.arg0, stamped.arg1)
+                control.signal_pressure(stamped.kind, bps, now_ns)
+            },
+            TriggerAction.Trap => {
+                stamped.flags = stamped.flags | OBS_FLAG_FROZEN_TRIGGER
+                freeze = true
+                trap = true
+            },
+        }
+
+        let mut outcome = self.emit(stamped)
+        outcome.action = decision.action
+        outcome.freeze_triggered = freeze
+        outcome.trap_requested = trap
+        if freeze {
+            let reason = if stamped.detail != "" { stamped.detail } else if stamped.label != "" { stamped.label } else { "control_plane_freeze" }
+            let _ = self.trigger_hindsight_freeze(reason, stamped.site_id, stamped.task_id, now_ns)
+        }
+        return outcome
+    }
+
+    /// Freeze the current Hindsight flight-recorder ring into a `CausalSlice` without crashing the process.
+    pub fn trigger_hindsight_freeze(
+        mut self,
+        reason: String,
+        trigger_site_id: u32,
+        trigger_task: TaskId,
+        frozen_ns: u64,
+    ) -> u64 {
+        self.next_slice_id = self.next_slice_id.wrapping_add(1)
+        let slice_id = self.next_slice_id
+
+        let mut copied_records = Vec[ObsEventRecord].with_capacity(self.ring.len())
+        self.ring.snapshot_into(mut copied_records)
+
+        let maps_view = self.pending_maps.as_slice()
+        let mut copied_maps = Vec[ObsMapSnapshot].with_capacity(maps_view.len())
+        let mut i: i64 = 0
+        while i < maps_view.len() {
+            copied_maps.push(maps_view[i])
+            i += 1
+        }
+
+        let header = CausalSliceHeader {
+            slice_id: slice_id,
+            trigger_reason: reason,
+            trigger_site_id: trigger_site_id,
+            trigger_task: trigger_task,
+            frozen_ns: frozen_ns,
+            dropped_before_freeze: self.obs_dropped_events,
+            record_count: copied_records.len(),
+            map_snapshot_count: copied_maps.len(),
+        }
+        if self.pending_slices.len() >= OBS_MAX_PENDING_SLICES {
+            if let Some(move old_slice) = self.pending_slices.remove(0) {
+                old_slice.drop()
+            }
+            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(1)
+        }
+        self.pending_slices.push(CausalSlice.new(header, move copied_records, move copied_maps))
+        return slice_id
+    }
+
+    /// Drain up to `max_batch_size` events per exporter channel plus any pending map snapshots and slices.
+    pub fn drain_batch(mut self, max_batch_size: i64, now_ns: u64) -> i64 {
+        let limit = if max_batch_size > 0 { max_batch_size } else { 64 }
+
+        // Move pending map snapshots into a local buffer in O(N) without shifting.
+        let mut maps_buf = Vec[ObsMapSnapshot].with_capacity(self.pending_maps.len())
+        defer maps_buf.drop()
+        let mut mi: i64 = 0
+        while mi < self.pending_maps.len() {
+            maps_buf.push(self.pending_maps.index_get(mi))
+            mi += 1
+        }
+        self.pending_maps.clear()
+        let maps_slice = maps_buf.as_slice()
+
+        let mut batch_buf = Vec[ObsEventRecord].with_capacity(limit)
+        defer batch_buf.drop()
+
+        let mut total_exported: i64 = 0
+        let mut max_pulled: i64 = 0
+        let mut add_batches: u64 = 0
+        let mut add_events: u64 = 0
+        let mut add_errors: u64 = 0
+        let mut batch_seq_cursor = self.next_batch_seq
+
+        {
+            let mut channels = self.channels.as_mut_slice()
+            let mut ch_idx: i64 = 0
+            while ch_idx < channels.len() {
+                let pending_len = channels[ch_idx].pending.len()
+                let take_n = if pending_len < limit { pending_len } else { limit }
+                if take_n > 0 || maps_slice.len() > 0 {
+                    batch_buf.clear()
+                    let mut pulled: i64 = 0
+                    while pulled < take_n {
+                        if let Some(rec) = channels[ch_idx].pending.pop_front() {
+                            batch_buf.push(rec)
+                        } else {
+                            break
+                        }
+                        pulled += 1
+                    }
+                    if pulled > max_pulled { max_pulled = pulled }
+                    batch_seq_cursor = batch_seq_cursor.wrapping_add(1)
+                    let view = ObsBatchView {
+                        batch_seq: batch_seq_cursor,
+                        records: batch_buf.as_slice(),
+                        map_snapshots: maps_slice,
+                        dropped_events: channels[ch_idx].dropped,
+                        flushed_ns: now_ns,
+                    }
+                    match channels[ch_idx].exporter.export_batch(view) {
+                        Ok(_) => {
+                            channels[ch_idx].exported_batches = channels[ch_idx].exported_batches.wrapping_add(1)
+                            channels[ch_idx].exported_events = channels[ch_idx].exported_events.wrapping_add(builtin.lossy_to[u64](pulled))
+                            add_batches = add_batches.wrapping_add(1)
+                            add_events = add_events.wrapping_add(builtin.lossy_to[u64](pulled))
+                            total_exported += pulled
+                        },
+                        Err(_) => {
+                            channels[ch_idx].errors = channels[ch_idx].errors.wrapping_add(1)
+                            add_errors = add_errors.wrapping_add(1)
+                        },
+                    }
+                }
+                ch_idx += 1
+            }
+        }
+
+        self.next_batch_seq = batch_seq_cursor
+        self.exported_batches = self.exported_batches.wrapping_add(add_batches)
+        self.exported_events = self.exported_events.wrapping_add(add_events)
+        self.exporter_errors = self.exporter_errors.wrapping_add(add_errors)
+
+        // For DropNewest ring mode, consume drained entries from the ring so capacity recovers.
+        // DropOldest flight-recorder rings intentionally preserve their rolling Hindsight tail.
+        match self.ring_overflow {
+            ObsOverflowPolicy.DropNewest => {
+                let to_discard = if max_pulled > 0 { max_pulled } else if self.channels.len() == 0 { limit } else { 0 }
+                let _ = self.ring.discard_front(to_discard)
+            },
+            ObsOverflowPolicy.DropOldest => {},
+        }
+
+        // Export any frozen Hindsight Causal Slices to every registered exporter.
+        while self.pending_slices.len() > 0 {
+            let Some(move slice) = self.pending_slices.remove(0) else { break }
+            let slice_view = slice.as_view()
+            let mut slice_ok: u64 = 0
+            let mut slice_err: u64 = 0
+            {
+                let mut channels = self.channels.as_mut_slice()
+                let mut idx: i64 = 0
+                while idx < channels.len() {
+                    match channels[idx].exporter.export_slice(slice_view) {
+                        Ok(_) => {
+                            channels[idx].exported_slices = channels[idx].exported_slices.wrapping_add(1)
+                            slice_ok = slice_ok.wrapping_add(1)
+                        },
+                        Err(_) => {
+                            channels[idx].errors = channels[idx].errors.wrapping_add(1)
+                            slice_err = slice_err.wrapping_add(1)
+                        },
+                    }
+                    idx += 1
+                }
+            }
+            self.exported_slices = self.exported_slices.wrapping_add(slice_ok)
+            self.exporter_errors = self.exporter_errors.wrapping_add(slice_err)
+            slice.drop()
+        }
+
+        return total_exported
+    }
+
+    /// Synchronously drain every pending record and frozen slice, then flush every exporter.
+    pub fn flush_all(mut self, now_ns: u64) -> Result[void, ObsExportErr] {
+        let mut keep_draining = true
+        while keep_draining {
+            keep_draining = false
+            {
+                let channels = self.channels.as_slice()
+                let mut i: i64 = 0
+                while i < channels.len() {
+                    if channels[i].pending.len() > 0 {
+                        keep_draining = true
+                        break
+                    }
+                    i += 1
+                }
+            }
+            let drop_newest_ring_pending = match self.ring_overflow {
+                ObsOverflowPolicy.DropNewest => self.ring.len() > 0 && self.channels.len() == 0,
+                ObsOverflowPolicy.DropOldest => false,
+            }
+            if keep_draining || drop_newest_ring_pending || self.pending_maps.len() > 0 || self.pending_slices.len() > 0 {
+                let _ = self.drain_batch(self.ring_cap, now_ns)
+            }
+        }
+
+        match self.ring_overflow {
+            ObsOverflowPolicy.DropNewest => {
+                self.ring.clear()
+            },
+            ObsOverflowPolicy.DropOldest => {},
+        }
+
+        let mut flush_errors: u64 = 0
+        {
+            let mut channels = self.channels.as_mut_slice()
+            let mut i: i64 = 0
+            while i < channels.len() {
+                match channels[i].exporter.flush() {
+                    Ok(_) => {
+                        channels[i].flushes = channels[i].flushes.wrapping_add(1)
+                    },
+                    Err(_) => {
+                        channels[i].errors = channels[i].errors.wrapping_add(1)
+                        flush_errors = flush_errors.wrapping_add(1)
+                    },
+                }
+                i += 1
+            }
+        }
+        self.exporter_errors = self.exporter_errors.wrapping_add(flush_errors)
+        self.flush_count = self.flush_count.wrapping_add(1)
+        if flush_errors > 0 {
+            return Err(ObsExportErr.FlushFailed)
+        }
+        return Ok(void)
+    }
+
+    /// Perform a synchronous flush tagged with an exit or panic reason.
+    pub fn flush_for_reason(mut self, reason: FlushReason, now_ns: u64) -> Result[void, ObsExportErr] {
+        let res = self.flush_all(now_ns)
+        match reason {
+            FlushReason.GracefulExit => {
+                self.sync_exit_flushes = self.sync_exit_flushes.wrapping_add(1)
+            },
+            FlushReason.FatalPanic => {
+                self.sync_panic_flushes = self.sync_panic_flushes.wrapping_add(1)
+            },
+            FlushReason.Explicit => {},
+        }
+        return res
+    }
+}
+
+impl Drop for ObsPipeline {
+    fn drop(move self) -> void {
+        let ObsPipeline {
+            ring: move ring,
+            pending_maps: move maps,
+            pending_slices: move slices,
+            channels: move channels,
+            ..
+        } = move self
+        ring.drop()
+        maps.drop()
+        slices.drop()
+        channels.drop()
+    }
+}
+
+// ============================================================================
+// Thread-Safe Synchronous Exit & Panic Flush Registry (RFC-0031 Q3)
+// ============================================================================
+
+struct FlushHookEntry {
+    token: u64,
+    hook: SyncFlushFn,
+}
+
+@unique
+struct PipelineFlushEntry {
+    token: u64,
+    weak: WeakHandle[ObsPipeline],
+}
+
+impl Drop for PipelineFlushEntry {
+    fn drop(move self) -> void {
+        let PipelineFlushEntry { weak: move weak, .. } = move self
+        weak.drop()
+    }
+}
+
+@unique
+struct FlushSnapshot {
+    hooks: Vec[SyncFlushFn],
+    pipelines: Vec[SharedHandle[ObsPipeline]],
+}
+
+impl Drop for FlushSnapshot {
+    fn drop(move self) -> void {
+        let FlushSnapshot { hooks: move hooks, pipelines: move pipelines } = move self
+        hooks.drop()
+        pipelines.drop()
+    }
+}
+
+/// Reusable, RAII-managed synchronous exit & panic flush registry.
+/// Wrap in `SharedHandle[SyncFlushRegistry]` (via `SyncFlushRegistry.new_shared()`)
+/// and bind with `with_sync_flush_registry(...)` for strict LIFO, cross-task-safe,
+/// reentrancy-safe, panic-deadlock-free exit and panic flushing.
+@unique
+pub struct SyncFlushRegistry {
+    next_token: u64,
+    hooks: Vec[FlushHookEntry],
+    pipelines: Vec[PipelineFlushEntry],
+    weak_slot_addr: i64,
+}
+
+impl SyncFlushRegistry {
+    pub fn new() -> SyncFlushRegistry {
+        return SyncFlushRegistry {
+            next_token: 1,
+            hooks: Vec[FlushHookEntry].new(),
+            pipelines: Vec[PipelineFlushEntry].new(),
+            weak_slot_addr: 0,
+        }
+    }
+
+    /// Create a thread-safe `SharedHandle[SyncFlushRegistry]` with an embedded
+    /// self-weak slot bound for its full lifetime (zero temporary boxes in `with_sync_flush_registry`).
+    pub fn new_shared() -> SharedHandle[SyncFlushRegistry] {
+        let shared = SharedHandle[SyncFlushRegistry].new(SyncFlushRegistry.new())
+        let weak_addr = __alloc_state(builtin.size_of[WeakHandle[SyncFlushRegistry]]())
+        assert_msg(weak_addr != 0, "std.obs.exporter: cannot allocate sync flush registry weak slot")
+        let weak = shared.downgrade()
+        let dst = unsafe { ptr.from_addr[*mut WeakHandle[SyncFlushRegistry]](builtin.lossy_to[usize](weak_addr)) }
+        unsafe { *dst = move weak }
+        let _ = shared.with_lock(|mut r| -> void {
+            r.weak_slot_addr = weak_addr
+        })
+        return move shared
+    }
+
+    pub fn register_hook(mut self, hook: SyncFlushFn) -> u64 {
+        let token = self.next_token
+        self.next_token = self.next_token.wrapping_add(1)
+        self.hooks.push(FlushHookEntry { token: token, hook: hook })
+        return token
+    }
+
+    pub fn unregister_hook(mut self, token: u64) -> bool {
+        if token == 0 { return false }
+        let mut i: i64 = 0
+        while i < self.hooks.len() {
+            if self.hooks.index_get(i).token == token {
+                let _ = self.hooks.remove(i)
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn register_pipeline(mut self, pipeline: SharedHandle[ObsPipeline]) -> u64 {
+        let token = self.next_token
+        self.next_token = self.next_token.wrapping_add(1)
+        self.pipelines.push(PipelineFlushEntry { token: token, weak: pipeline.downgrade() })
+        return token
+    }
+
+    pub fn unregister_pipeline(mut self, token: u64) -> bool {
+        if token == 0 { return false }
+        let mut i: i64 = 0
+        while i < self.pipelines.len() {
+            let cur_tok = self.pipelines.as_slice()[i].token
+            if cur_tok == token {
+                if let Some(move entry) = self.pipelines.remove(i) {
+                    entry.drop()
+                }
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn count(self) -> i64 {
+        return self.hooks.len() + self.pipelines.len()
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.hooks.len() == 0 && self.pipelines.len() == 0
+    }
+
+    /// Snapshot live hooks and upgraded pipeline handles (pruning expired weak handles)
+    /// so flush invocations always execute outside the registry lock.
+    fn take_flush_snapshot(mut self) -> FlushSnapshot {
+        let mut hooks = Vec[SyncFlushFn].with_capacity(self.hooks.len())
+        let mut i: i64 = 0
+        while i < self.hooks.len() {
+            hooks.push(self.hooks.index_get(i).hook)
+            i += 1
+        }
+        let mut live = Vec[SharedHandle[ObsPipeline]].with_capacity(self.pipelines.len())
+        let mut p_idx: i64 = 0
+        while p_idx < self.pipelines.len() {
+            let upgraded = self.pipelines.as_slice()[p_idx].weak.upgrade()
+            match move upgraded {
+                Some(move handle) => {
+                    live.push(move handle)
+                    p_idx += 1
+                },
+                None => {
+                    if let Some(move expired) = self.pipelines.remove(p_idx) {
+                        expired.drop()
+                    }
+                },
+            }
+        }
+        return FlushSnapshot { hooks: move hooks, pipelines: move live }
+    }
+
+    /// Synchronously flush every registered callback and live `ObsPipeline`.
+    pub fn flush_all(mut self, reason: FlushReason) -> FlushReport {
+        let snap = self.take_flush_snapshot()
+        return run_flush_snapshot(move snap, reason)
+    }
+}
+
+impl Drop for SyncFlushRegistry {
+    fn drop(move self) -> void {
+        let SyncFlushRegistry {
+            hooks: move hooks,
+            pipelines: move pipelines,
+            weak_slot_addr: weak_addr,
+            ..
+        } = move self
+        hooks.drop()
+        pipelines.drop()
+        if weak_addr != 0 {
+            let slot = unsafe { ptr.from_addr[*mut WeakHandle[SyncFlushRegistry]](builtin.lossy_to[usize](weak_addr)) }
+            let owned_weak = unsafe { *slot }
+            owned_weak.drop()
+            __free_state(weak_addr)
+        }
+    }
+}
+
+fn flush_single_pipeline(handle: SharedHandle[ObsPipeline], reason: FlushReason, now_ns: u64) -> bool {
+    let res = match reason {
+        FlushReason.FatalPanic => handle.try_with_lock(|mut pipe| -> Result[void, ObsExportErr] {
+            return pipe.flush_for_reason(reason, now_ns)
+        }),
+        _ => handle.with_lock(|mut pipe| -> Result[void, ObsExportErr] {
+            return pipe.flush_for_reason(reason, now_ns)
+        }),
+    }
+    return match res {
+        Ok(Ok(_)) => true,
+        _ => false,
+    }
+}
+
+fn run_flush_snapshot(move snap: FlushSnapshot, reason: FlushReason) -> FlushReport {
+    let mut invoked: i64 = 0
+    let mut succeeded: i64 = 0
+    let mut failed: i64 = 0
+
+    let FlushSnapshot { hooks: move hooks, pipelines: move pipelines } = move snap
+    let mut i: i64 = 0
+    while i < hooks.len() {
+        let cb = hooks.index_get(i)
+        invoked += 1
+        match cb(reason) {
+            Ok(_) => { succeeded += 1 },
+            Err(_) => { failed += 1 },
+        }
+        i += 1
+    }
+    hooks.drop()
+
+    let now_raw = monotonic_now_ns()
+    let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+    let mut p_i: i64 = 0
+    while p_i < pipelines.len() {
+        invoked += 1
+        let handle = pipelines.as_slice()[p_i].clone_handle()
+        if flush_single_pipeline(handle, reason, now_ns) {
+            succeeded += 1
+        } else {
+            failed += 1
+        }
+        handle.drop()
+        p_i += 1
+    }
+    pipelines.drop()
+
+    return FlushReport {
+        reason: reason,
+        hooks_invoked: invoked,
+        hooks_succeeded: succeeded,
+        hooks_failed: failed,
+    }
+}
+
+/// Synchronously flush a shared `SyncFlushRegistry`, releasing the registry lock BEFORE
+/// invoking any callbacks or pipelines (reentrancy-safe) and using non-blocking
+/// `try_with_lock` during `FlushReason.FatalPanic` (panic-deadlock-free).
+pub fn flush_shared_registry(registry: SharedHandle[SyncFlushRegistry], reason: FlushReason) -> FlushReport {
+    let snap_res = match reason {
+        FlushReason.FatalPanic => registry.try_with_lock(|mut r| -> FlushSnapshot {
+            return r.take_flush_snapshot()
+        }),
+        _ => registry.with_lock(|mut r| -> FlushSnapshot {
+            return r.take_flush_snapshot()
+        }),
+    }
+    return match move snap_res {
+        Ok(move snap) => run_flush_snapshot(move snap, reason),
+        Err(_) => FlushReport {
+            reason: reason,
+            hooks_invoked: 0,
+            hooks_succeeded: 0,
+            hooks_failed: 1,
+        },
+    }
+}
+
+fn flush_registry_slot() -> Local[i64] {
+    return Local[i64].named("std.obs.exporter.sync_flush_registry")
+}
+
+/// Bind a thread-safe `SharedHandle[SyncFlushRegistry]` for the dynamic extent of `body`
+/// (and any spawned child tasks). Strict lexical `Local.with(...)` guarantees LIFO nesting
+/// with all other task-locals (`trace_id`, `span_id`, `request_id`, `with_log_fields`).
+/// The task-local slot points to the registry's own embedded `WeakHandle` slot (never a
+/// temporary box), so child tasks spawned inside `body` remain sound for the full lifetime
+/// of `registry`, and `body` may freely suspend or spawn tasks.
+@effects_of(body)
+@scoped(body)
+pub fn with_sync_flush_registry[R](registry: SharedHandle[SyncFlushRegistry], body: fn() -> R) -> R {
+    let weak_addr = match registry.with_lock(|mut r| -> i64 {
+        if r.weak_slot_addr == 0 {
+            let addr = __alloc_state(builtin.size_of[WeakHandle[SyncFlushRegistry]]())
+            assert_msg(addr != 0, "std.obs.exporter: cannot allocate sync flush registry weak slot")
+            let weak = registry.downgrade()
+            let dst = unsafe { ptr.from_addr[*mut WeakHandle[SyncFlushRegistry]](builtin.lossy_to[usize](addr)) }
+            unsafe { *dst = move weak }
+            r.weak_slot_addr = addr
+        }
+        return r.weak_slot_addr
+    }) {
+        Ok(addr) => addr,
+        Err(_) => 0,
+    }
+    let binding = flush_registry_slot().__push(weak_addr)
+    defer Local[i64].__pop(binding)
+    return body()
+}
+
+/// Return a cloned handle to the currently active scoped `SyncFlushRegistry`, if any.
+pub fn current_sync_flush_registry() -> Option[SharedHandle[SyncFlushRegistry]] {
+    let addr = flush_registry_slot().get_or(0)
+    if addr == 0 { return None }
+    let slot = unsafe { ptr.from_addr[*const WeakHandle[SyncFlushRegistry]](builtin.lossy_to[usize](addr)) }
+    return unsafe { (*slot).upgrade() }
+}
+
+/// Register a synchronous callback on the active scoped `SyncFlushRegistry`.
+/// Returns `0` if no scoped registry is bound.
+pub fn register_sync_flush_hook(hook: SyncFlushFn) -> u64 {
+    let Some(move reg) = current_sync_flush_registry() else { return 0 }
+    defer reg.drop()
+    return match reg.with_lock(|mut r| -> u64 { return r.register_hook(hook) }) {
+        Ok(tok) => tok,
+        Err(_) => 0,
+    }
+}
+
+/// Unregister a previously registered sync flush callback by token.
+pub fn unregister_sync_flush_hook(token: u64) -> bool {
+    if token == 0 { return false }
+    let Some(move reg) = current_sync_flush_registry() else { return false }
+    defer reg.drop()
+    return match reg.with_lock(|mut r| -> bool { return r.unregister_hook(token) }) {
+        Ok(removed) => removed,
+        Err(_) => false,
+    }
+}
+
+/// Register a `SharedHandle[ObsPipeline]` on the active scoped `SyncFlushRegistry` via
+/// a non-owning `WeakHandle`. Returns `0` if no scoped registry is bound.
+pub fn register_pipeline_for_sync_flush(pipeline: SharedHandle[ObsPipeline]) -> u64 {
+    let Some(move reg) = current_sync_flush_registry() else { return 0 }
+    defer reg.drop()
+    return match reg.with_lock(|mut r| -> u64 { return r.register_pipeline(pipeline) }) {
+        Ok(tok) => tok,
+        Err(_) => 0,
+    }
+}
+
+/// Unregister a pipeline token from the active scoped `SyncFlushRegistry`.
+pub fn unregister_pipeline_flush(token: u64) -> bool {
+    if token == 0 { return false }
+    let Some(move reg) = current_sync_flush_registry() else { return false }
+    defer reg.drop()
+    return match reg.with_lock(|mut r| -> bool { return r.unregister_pipeline(token) }) {
+        Ok(removed) => removed,
+        Err(_) => false,
+    }
+}
+
+pub fn registered_flush_hook_count() -> i64 {
+    let Some(move reg) = current_sync_flush_registry() else { return 0 }
+    defer reg.drop()
+    return match reg.with_lock(|mut r| -> i64 { return r.count() }) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+/// Synchronously flush every registered callback and live `ObsPipeline` in the active registry.
+pub fn flush_all_registered(reason: FlushReason) -> FlushReport {
+    let Some(move reg) = current_sync_flush_registry() else {
+        return FlushReport {
+            reason: reason,
+            hooks_invoked: 0,
+            hooks_succeeded: 0,
+            hooks_failed: 0,
+        }
+    }
+    defer reg.drop()
+    return flush_shared_registry(reg, reason)
+}
+
+/// Guaranteed synchronous flush on graceful process exit (RFC-0031 Q3).
+pub fn sync_flush_on_exit() -> FlushReport {
+    return flush_all_registered(FlushReason.GracefulExit)
+}
+
+/// Guaranteed synchronous flush on fatal panic so terminal error logs are never lost (RFC-0031 Q3).
+pub fn sync_flush_on_panic() -> FlushReport {
+    return flush_all_registered(FlushReason.FatalPanic)
+}
+
+/// RAII scope guard that registers a shared `ObsPipeline` on the active scoped registry
+/// (or an explicit `SharedHandle[SyncFlushRegistry]`) and guarantees synchronous flush +
+/// unregistration on scope exit or unwind.
+@unique
+pub struct PipelineFlushGuard {
+    pipeline: SharedHandle[ObsPipeline],
+    registry: Option[SharedHandle[SyncFlushRegistry]],
+    token: u64,
+    reason_on_drop: FlushReason,
+}
+
+impl PipelineFlushGuard {
+    pub fn new(pipeline: SharedHandle[ObsPipeline]) -> PipelineFlushGuard {
+        let cloned = pipeline.clone_handle()
+        if let Some(move reg) = current_sync_flush_registry() {
+            let tok = match reg.with_lock(|mut r| -> u64 { return r.register_pipeline(cloned) }) {
+                Ok(t) => t,
+                Err(_) => 0,
+            }
+            return PipelineFlushGuard {
+                pipeline: move cloned,
+                registry: Some(move reg),
+                token: tok,
+                reason_on_drop: FlushReason.GracefulExit,
+            }
+        }
+        return PipelineFlushGuard {
+            pipeline: move cloned,
+            registry: None,
+            token: 0,
+            reason_on_drop: FlushReason.GracefulExit,
+        }
+    }
+
+    pub fn new_in(
+        pipeline: SharedHandle[ObsPipeline],
+        registry: SharedHandle[SyncFlushRegistry],
+    ) -> PipelineFlushGuard {
+        let cloned_pipe = pipeline.clone_handle()
+        let cloned_reg = registry.clone_handle()
+        let tok = match cloned_reg.with_lock(|mut r| -> u64 { return r.register_pipeline(cloned_pipe) }) {
+            Ok(t) => t,
+            Err(_) => 0,
+        }
+        return PipelineFlushGuard {
+            pipeline: move cloned_pipe,
+            registry: Some(move cloned_reg),
+            token: tok,
+            reason_on_drop: FlushReason.GracefulExit,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn token(self) -> u64 {
+        return self.token
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn mark_panic_exit(mut self) -> void {
+        self.reason_on_drop = FlushReason.FatalPanic
+    }
+}
+
+impl Drop for PipelineFlushGuard {
+    fn drop(move self) -> void {
+        let PipelineFlushGuard {
+            pipeline: move pipe,
+            registry: move reg_opt,
+            token: token,
+            reason_on_drop: reason,
+        } = move self
+        let now_raw = monotonic_now_ns()
+        let now_ns = if now_raw > 0 { builtin.lossy_to[u64](now_raw) } else { 0 }
+        let _ = flush_single_pipeline(pipe, reason, now_ns)
+        if let Some(move reg) = reg_opt {
+            if token != 0 {
+                let _ = match reason {
+                    FlushReason.FatalPanic => reg.try_with_lock(|mut r| -> bool { return r.unregister_pipeline(token) }),
+                    _ => reg.with_lock(|mut r| -> bool { return r.unregister_pipeline(token) }),
+                }
+            }
+            reg.drop()
+        }
+        pipe.drop()
+    }
+}

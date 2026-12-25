@@ -1,0 +1,448 @@
+//! RFC-0031 Phase 1: Unified 3-Axis Control Plane.
+//!
+//! Strictly separates the 3 orthogonal axes governing every built-in hook,
+//! `@trusted_premise`, and user `@obs_probe`:
+//! 1. Compile-Time Instrumentation Gate: `Off` | `On`
+//! 2. Hot-Configurable Runtime Sampling Policy: `Off` | `Sample(1/N)` | `Always` | `BudgetCapped(max_ns, window_ns)`
+//! 3. Violation / Trigger Action: `Record` | `HindsightFreeze` | `SignalPressure` | `Trap`
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.control_plane
+
+import std.collections.{Vec}
+import std.obs.causal_graph.{ObsEventKind}
+
+/// Axis 1: Compile-time instrumentation gate.
+@repr(.u8)
+pub enum CompileGate {
+    Off,
+    On,
+}
+
+/// Axis 2: Hot-configurable runtime sampling and CPU-budget gating policy.
+pub enum SamplingPolicy {
+    /// Instant emergency kill-switch (zero events emitted).
+    Off,
+    /// Deterministic 1-in-N stride sampling (high-QPS production).
+    Sample(u64),
+    /// Always capture (staging, canary, or O(1) critical checks).
+    Always,
+    /// Hard CPU-budget cap: (max_ns_per_window, window_ns) so OBS never hurts p99.
+    BudgetCapped(u64, u64),
+}
+
+/// Axis 3: Action taken when a hook/probe/premise triggers.
+@repr(.u8)
+pub enum TriggerAction {
+    /// Write event into the ring / aggregate in `ObsMap`.
+    Record,
+    /// Freeze the causal flight-recorder window around the anomaly without crashing.
+    HindsightFreeze,
+    /// Update `RuntimePressureVector` for self-regulating `@state_machine` degradation.
+    SignalPressure,
+    /// Debug / test / `SimUniverse` fail-fast trap.
+    Trap,
+}
+
+/// Self-regulating pressure vector updated by `TriggerAction.SignalPressure`.
+/// Pressure levels are normalized in basis points (`0..=10000`).
+pub struct RuntimePressureVector {
+    pub memory_pressure_bps: u32,
+    pub contention_pressure_bps: u32,
+    pub budget_pressure_bps: u32,
+    pub boundary_drift_bps: u32,
+    pub signals_emitted: u64,
+    pub last_signal_ns: u64,
+}
+
+impl RuntimePressureVector {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn zero() -> RuntimePressureVector {
+        return RuntimePressureVector {
+            memory_pressure_bps: 0,
+            contention_pressure_bps: 0,
+            budget_pressure_bps: 0,
+            boundary_drift_bps: 0,
+            signals_emitted: 0,
+            last_signal_ns: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn max_pressure_bps(self) -> u32 {
+        let mut m = self.memory_pressure_bps
+        if self.contention_pressure_bps > m { m = self.contention_pressure_bps }
+        if self.budget_pressure_bps > m { m = self.budget_pressure_bps }
+        if self.boundary_drift_bps > m { m = self.boundary_drift_bps }
+        return m
+    }
+}
+
+/// Per-site (event / premise / probe ID) control plane entry and runtime counters.
+pub struct ObsControlRule {
+    pub site_id: u32,
+    pub compile_gate: CompileGate,
+    pub sampling: SamplingPolicy,
+    pub action: TriggerAction,
+    pub hit_count: u64,
+    pub admitted_count: u64,
+    pub suppressed_count: u64,
+    pub budget_suppressed_count: u64,
+    pub window_initialized: bool,
+    pub window_start_ns: u64,
+    pub window_spent_ns: u64,
+}
+
+impl ObsControlRule {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(
+        site_id: u32,
+        compile_gate: CompileGate,
+        sampling: SamplingPolicy,
+        action: TriggerAction,
+    ) -> ObsControlRule {
+        return ObsControlRule {
+            site_id: site_id,
+            compile_gate: compile_gate,
+            sampling: sampling,
+            action: action,
+            hit_count: 0,
+            admitted_count: 0,
+            suppressed_count: 0,
+            budget_suppressed_count: 0,
+            window_initialized: false,
+            window_start_ns: 0,
+            window_spent_ns: 0,
+        }
+    }
+}
+
+/// Result of evaluating all 3 control-plane axes for one event/probe/premise site.
+pub struct ControlDecision {
+    pub should_emit: bool,
+    pub action: TriggerAction,
+    pub suppressed_by_compile_gate: bool,
+    pub suppressed_by_kill_switch: bool,
+    pub suppressed_by_sampling: bool,
+    pub suppressed_by_budget: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn decision_emit(action: TriggerAction) -> ControlDecision {
+    return ControlDecision {
+        should_emit: true,
+        action: action,
+        suppressed_by_compile_gate: false,
+        suppressed_by_kill_switch: false,
+        suppressed_by_sampling: false,
+        suppressed_by_budget: false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn decision_suppressed(
+    action: TriggerAction,
+    by_compile: bool,
+    by_kill: bool,
+    by_sampling: bool,
+    by_budget: bool,
+) -> ControlDecision {
+    return ControlDecision {
+        should_emit: false,
+        action: action,
+        suppressed_by_compile_gate: by_compile,
+        suppressed_by_kill_switch: by_kill,
+        suppressed_by_sampling: by_sampling,
+        suppressed_by_budget: by_budget,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn evaluate_rule_slot(
+    mut rule: ObsControlRule,
+    global_killed: bool,
+    now_ns: u64,
+    estimated_cost_ns: u64,
+) -> (ObsControlRule, ControlDecision) {
+    rule.hit_count = rule.hit_count.wrapping_add(1)
+
+    if global_killed {
+        rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+        return (rule, decision_suppressed(rule.action, false, true, false, false))
+    }
+
+    match rule.compile_gate {
+        CompileGate.Off => {
+            rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+            return (rule, decision_suppressed(rule.action, true, false, false, false))
+        },
+        CompileGate.On => {},
+    }
+
+    match rule.sampling {
+        SamplingPolicy.Off => {
+            rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+            return (rule, decision_suppressed(rule.action, false, true, false, false))
+        },
+        SamplingPolicy.Always => {
+            rule.admitted_count = rule.admitted_count.wrapping_add(1)
+            return (rule, decision_emit(rule.action))
+        },
+        SamplingPolicy.Sample(stride) => {
+            if stride == 0 {
+                rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+                return (rule, decision_suppressed(rule.action, false, true, false, false))
+            }
+            if stride == 1 || (rule.hit_count.wrapping_sub(1) % stride) == 0 {
+                rule.admitted_count = rule.admitted_count.wrapping_add(1)
+                return (rule, decision_emit(rule.action))
+            }
+            rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+            return (rule, decision_suppressed(rule.action, false, false, true, false))
+        },
+        SamplingPolicy.BudgetCapped(max_ns_per_window, window_ns) => {
+            if max_ns_per_window == 0 {
+                rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+                rule.budget_suppressed_count = rule.budget_suppressed_count.wrapping_add(1)
+                return (rule, decision_suppressed(rule.action, false, false, false, true))
+            }
+            if !rule.window_initialized {
+                rule.window_initialized = true
+                rule.window_start_ns = now_ns
+                rule.window_spent_ns = 0
+            } else if window_ns > 0 && now_ns >= rule.window_start_ns && (now_ns - rule.window_start_ns) >= window_ns {
+                rule.window_start_ns = now_ns
+                rule.window_spent_ns = 0
+            }
+            let next_spent = rule.window_spent_ns.wrapping_add(estimated_cost_ns)
+            if next_spent < rule.window_spent_ns || next_spent > max_ns_per_window {
+                rule.suppressed_count = rule.suppressed_count.wrapping_add(1)
+                rule.budget_suppressed_count = rule.budget_suppressed_count.wrapping_add(1)
+                return (rule, decision_suppressed(rule.action, false, false, false, true))
+            }
+            rule.window_spent_ns = next_spent
+            rule.admitted_count = rule.admitted_count.wrapping_add(1)
+            return (rule, decision_emit(rule.action))
+        },
+    }
+}
+
+/// Hot-configurable 3-axis control plane governing built-in hooks, premises, and probes.
+@unique
+pub struct ObsControlPlane {
+    global_killed: bool,
+    default_rule: ObsControlRule,
+    rules: Vec[ObsControlRule],
+    pressure: RuntimePressureVector,
+}
+
+impl ObsControlPlane {
+    pub fn new() -> ObsControlPlane {
+        return ObsControlPlane.with_defaults(
+            CompileGate.On,
+            SamplingPolicy.Always,
+            TriggerAction.Record,
+        )
+    }
+
+    pub fn with_defaults(
+        compile_gate: CompileGate,
+        sampling: SamplingPolicy,
+        action: TriggerAction,
+    ) -> ObsControlPlane {
+        return ObsControlPlane {
+            global_killed: false,
+            default_rule: ObsControlRule.new(0, compile_gate, sampling, action),
+            rules: Vec[ObsControlRule].new(),
+            pressure: RuntimePressureVector.zero(),
+        }
+    }
+
+    fn find_rule_index(self, site_id: u32) -> i64 {
+        let slice = self.rules.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].site_id == site_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    /// Install or replace all 3 axes for a specific `site_id` (event / premise / probe ID).
+    pub fn set_rule(
+        mut self,
+        site_id: u32,
+        compile_gate: CompileGate,
+        sampling: SamplingPolicy,
+        action: TriggerAction,
+    ) -> void {
+        let idx = self.find_rule_index(site_id)
+        if idx >= 0 {
+            let mut cur = self.rules.index_get(idx)
+            cur.compile_gate = compile_gate
+            cur.sampling = sampling
+            cur.action = action
+            cur.window_initialized = false
+            cur.window_start_ns = 0
+            cur.window_spent_ns = 0
+            let _ = self.rules.set(idx, cur)
+            return
+        }
+        self.rules.push(ObsControlRule.new(site_id, compile_gate, sampling, action))
+    }
+
+    /// Update Axis 1 (compile gate) for `site_id`.
+    pub fn set_compile_gate(mut self, site_id: u32, gate: CompileGate) -> void {
+        let idx = self.find_rule_index(site_id)
+        if idx >= 0 {
+            let mut cur = self.rules.index_get(idx)
+            cur.compile_gate = gate
+            let _ = self.rules.set(idx, cur)
+            return
+        }
+        self.rules.push(ObsControlRule.new(
+            site_id,
+            gate,
+            self.default_rule.sampling,
+            self.default_rule.action,
+        ))
+    }
+
+    /// Hot-reconfigure Axis 2 (runtime sampling/budget policy) for `site_id` without rebuild.
+    pub fn set_sampling(mut self, site_id: u32, sampling: SamplingPolicy) -> void {
+        let idx = self.find_rule_index(site_id)
+        if idx >= 0 {
+            let mut cur = self.rules.index_get(idx)
+            cur.sampling = sampling
+            cur.window_initialized = false
+            cur.window_start_ns = 0
+            cur.window_spent_ns = 0
+            let _ = self.rules.set(idx, cur)
+            return
+        }
+        self.rules.push(ObsControlRule.new(
+            site_id,
+            self.default_rule.compile_gate,
+            sampling,
+            self.default_rule.action,
+        ))
+    }
+
+    /// Hot-reconfigure Axis 3 (trigger action) for `site_id`.
+    pub fn set_action(mut self, site_id: u32, action: TriggerAction) -> void {
+        let idx = self.find_rule_index(site_id)
+        if idx >= 0 {
+            let mut cur = self.rules.index_get(idx)
+            cur.action = action
+            let _ = self.rules.set(idx, cur)
+            return
+        }
+        self.rules.push(ObsControlRule.new(
+            site_id,
+            self.default_rule.compile_gate,
+            self.default_rule.sampling,
+            action,
+        ))
+    }
+
+    /// Instant per-site runtime kill-switch (`SamplingPolicy.Off`).
+    pub fn kill_switch(mut self, site_id: u32) -> void {
+        self.set_sampling(site_id, SamplingPolicy.Off)
+    }
+
+    /// Instant process-wide emergency kill-switch across all sites.
+    @no_alloc
+    @no_suspend
+    pub fn set_global_kill_switch(mut self, killed: bool) -> void {
+        self.global_killed = killed
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_globally_killed(self) -> bool {
+        return self.global_killed
+    }
+
+    /// Evaluate all 3 axes for `site_id` on the hot path with zero heap allocation.
+    @no_alloc
+    @no_suspend
+    pub fn evaluate(mut self, site_id: u32, now_ns: u64, estimated_cost_ns: u64) -> ControlDecision {
+        let idx = self.find_rule_index(site_id)
+        let killed = self.global_killed
+        if idx >= 0 {
+            let cur = self.rules.index_get(idx)
+            let (updated, decision) = evaluate_rule_slot(cur, killed, now_ns, estimated_cost_ns)
+            let _ = self.rules.set(idx, updated)
+            return decision
+        }
+        let (updated_default, decision) = evaluate_rule_slot(
+            self.default_rule,
+            killed,
+            now_ns,
+            estimated_cost_ns,
+        )
+        self.default_rule = updated_default
+        return decision
+    }
+
+    /// Update the self-regulating `RuntimePressureVector` in response to `TriggerAction.SignalPressure`.
+    @no_alloc
+    @no_suspend
+    pub fn signal_pressure(mut self, kind: ObsEventKind, pressure_bps: u32, now_ns: u64) -> void {
+        let clamped: u32 = if pressure_bps > 10000 { 10000 } else { pressure_bps }
+        match kind {
+            ObsEventKind.Mem => { self.pressure.memory_pressure_bps = clamped },
+            ObsEventKind.WaitWake => { self.pressure.contention_pressure_bps = clamped },
+            ObsEventKind.Span => { self.pressure.budget_pressure_bps = clamped },
+            ObsEventKind.Boundary => { self.pressure.boundary_drift_bps = clamped },
+        }
+        self.pressure.signals_emitted = self.pressure.signals_emitted.wrapping_add(1)
+        self.pressure.last_signal_ns = now_ns
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn pressure_vector(self) -> RuntimePressureVector {
+        return self.pressure
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn rule_stats(self, site_id: u32) -> Option[ObsControlRule] {
+        let idx = self.find_rule_index(site_id)
+        if idx < 0 {
+            return None
+        }
+        let slice = self.rules.as_slice()
+        return Some(slice[idx])
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default_stats(self) -> ObsControlRule {
+        return self.default_rule
+    }
+}
+
+impl Drop for ObsControlPlane {
+    fn drop(move self) -> void {
+        let ObsControlPlane { rules: move rules, .. } = move self
+        rules.drop()
+    }
+}

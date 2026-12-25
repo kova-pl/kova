@@ -1,0 +1,637 @@
+//! RFC-0031 Phase 1: Built-in `LogSink` implementing the unified `ObsExporter` trait.
+//!
+//! Formats structured `SPAN`/`Log` (and optionally all 4 causal event kinds) off the
+//! hot path in JSON, Pretty, or Logfmt format with full `TaskEnvelope` trace/span correlation
+//! and injection-safe escaping across all formats.
+//! Zero privileged backdoors: implements the exact same `ObsExporter` trait as user sinks.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.sinks.log_sink
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_hex_lower, fmt_i64, fmt_u64}
+import std.json.{JsonBuilder}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    CausalSliceView, OBS_MAX_RECORD_ATTRS, ObsAttrValue, ObsBatchView, ObsEventRecord,
+    ObsSeverity, event_kind_name, event_op_name, severity_code, severity_name,
+}
+import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.text.{byte_at, byte_len, byte_slice, is_valid_utf8}
+
+/// Output format for off-hot-path `LogSink` rendering.
+@repr(.u8)
+pub enum LogSinkFormat {
+    Json,
+    Pretty,
+    Logfmt,
+}
+
+/// Optional downstream line writer callback (e.g., stderr, file, or test capture).
+pub type LogLineCallback = @no_suspend fn(String) -> Result[void, ObsExportErr]
+
+@no_suspend
+fn noop_log_callback(_line: String) -> Result[void, ObsExportErr] {
+    return Ok(void)
+}
+
+@unique
+struct LogSinkState {
+    format: LogSinkFormat,
+    min_severity: u8,
+    include_non_log_events: bool,
+    lines: Vec[String],
+    has_callback: bool,
+    callback: LogLineCallback,
+    written_records: u64,
+    written_slices: u64,
+    flushes: u64,
+    dropped_reported: u64,
+}
+
+impl Drop for LogSinkState {
+    fn drop(move self) -> void {
+        let LogSinkState { lines: move lines, .. } = move self
+        lines.drop()
+    }
+}
+
+fn padded_hex_u64(value: u64) -> String {
+    let hex = fmt_hex_lower(builtin.bitcast[i64](value))
+    let pad = 16 - byte_len(hex)
+    if pad <= 0 { return hex }
+    return byte_slice("0000000000000000", 0, pad) + hex
+}
+
+fn format_trace_id(hi: u64, lo: u64) -> String {
+    if hi == 0 && lo == 0 { return "" }
+    return padded_hex_u64(hi) + padded_hex_u64(lo)
+}
+
+fn format_span_id(span_id: u64) -> String {
+    if span_id == 0 { return "" }
+    return padded_hex_u64(span_id)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn severity_upper(code: u8) -> String {
+    if code == builtin.truncate[u8](0) { return "DEBUG" }
+    if code == builtin.truncate[u8](1) { return "INFO" }
+    if code == builtin.truncate[u8](2) { return "WARN" }
+    return "ERROR"
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn hex_nibble(n: i64) -> u8 {
+    if n < 10 { return builtin.truncate[u8](48 + n) }
+    return builtin.truncate[u8](87 + n)
+}
+
+// Match std.obs.logging.output: escape C1 controls (U+0080..U+009F incl. NEL)
+// and Unicode line/paragraph separators (U+2028, U+2029) to prevent log-line injection.
+@no_suspend
+fn unicode_line_control_width(text: String, index: i64, size: i64) -> i64 {
+    let first = byte_at(text, index)
+    if first == 194 && index + 1 < size {
+        let second = byte_at(text, index + 1)
+        if second >= 128 && second <= 159 { return 2 }
+        return 0
+    }
+    if first == 226 && index + 2 < size {
+        let second = byte_at(text, index + 1)
+        if second == 128 {
+            let third = byte_at(text, index + 2)
+            if third == 168 || third == 169 { return 3 }
+        }
+    }
+    return 0
+}
+
+fn push_escaped_hex(mut buf: Bytes, byte: i64) -> void {
+    let _ = buf.append_str("\\x")
+    let _ = buf.push_byte(hex_nibble((byte >> 4) & 15))
+    let _ = buf.push_byte(hex_nibble(byte & 15))
+}
+
+fn push_quoted_escaped(mut buf: Bytes, text: String) -> void {
+    let _ = buf.push_byte(builtin.truncate[u8](34))
+    let size = byte_len(text)
+    let valid_utf8 = is_valid_utf8(text)
+    let mut index: i64 = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        let cw = unicode_line_control_width(text, index, size)
+        if cw > 0 {
+            let mut off: i64 = 0
+            while off < cw {
+                push_escaped_hex(mut buf, byte_at(text, index + off))
+                off += 1
+            }
+            index += cw
+        } else {
+            if byte == 34 {
+                let _ = buf.append_str("\\\"")
+            } else if byte == 92 {
+                let _ = buf.append_str("\\\\")
+            } else if byte == 10 {
+                let _ = buf.append_str("\\n")
+            } else if byte == 13 {
+                let _ = buf.append_str("\\r")
+            } else if byte == 9 {
+                let _ = buf.append_str("\\t")
+            } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
+                push_escaped_hex(mut buf, byte)
+            } else {
+                let _ = buf.push_byte(builtin.truncate[u8](byte))
+            }
+            index += 1
+        }
+    }
+    let _ = buf.push_byte(builtin.truncate[u8](34))
+}
+
+@no_suspend
+fn token_needs_quoting(text: String) -> bool {
+    let size = byte_len(text)
+    if size == 0 || !is_valid_utf8(text) { return true }
+    let mut index: i64 = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        if byte <= 32 || byte == 34 || byte == 61 || byte == 92 || byte == 127 ||
+            unicode_line_control_width(text, index, size) > 0 {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn push_safe_token(mut buf: Bytes, text: String) -> void {
+    if token_needs_quoting(text) {
+        push_quoted_escaped(mut buf, text)
+    } else {
+        let _ = buf.append_str(text)
+    }
+}
+
+fn push_safe_logfmt_key(mut buf: Bytes, key: String) -> void {
+    if !token_needs_quoting(key) {
+        let _ = buf.append_str(key)
+        return
+    }
+    let size = byte_len(key)
+    if size == 0 {
+        let _ = buf.append_str("_")
+        return
+    }
+    let mut i: i64 = 0
+    while i < size {
+        let ch = byte_at(key, i)
+        let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+            (ch >= 97 && ch <= 122) || ch == 95 || ch == 45 || ch == 46
+        if ok {
+            let _ = buf.push_byte(builtin.truncate[u8](ch))
+        } else {
+            let _ = buf.push_byte(builtin.truncate[u8](95))
+        }
+        i += 1
+    }
+}
+
+fn format_record_json(rec: ObsEventRecord) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("level", severity_name(rec.severity))
+    b.field_str("kind", event_kind_name(rec.kind))
+    b.field_str("op", event_op_name(rec.kind, rec.op))
+    b.field_u64("seq", rec.seq)
+    b.field_u64("mono_ns", rec.mono_ns)
+    b.field_u64("site_id", builtin.to[u64](rec.site_id))
+    b.field_u64("task_id", rec.task_id.raw)
+    if rec.domain_id.raw != 0 {
+        b.field_u64("domain_id", rec.domain_id.raw)
+    }
+    let trace_hex = format_trace_id(rec.trace_id_hi, rec.trace_id_lo)
+    if byte_len(trace_hex) > 0 {
+        b.field_str("trace_id", trace_hex)
+    }
+    let span_hex = format_span_id(rec.span_id)
+    if byte_len(span_hex) > 0 {
+        b.field_str("span_id", span_hex)
+    }
+    if byte_len(rec.label) > 0 {
+        b.field_str("target", rec.label)
+    }
+    if byte_len(rec.detail) > 0 {
+        b.field_str("msg", rec.detail)
+    }
+    if rec.arg0 != 0 {
+        b.field_u64("arg0", rec.arg0)
+    }
+    if rec.arg1 != 0 {
+        b.field_u64("arg1", rec.arg1)
+    }
+    if rec.has_truncated_attrs() {
+        b.field_bool("attrs_truncated", true)
+    }
+    let count = builtin.to[i64](rec.attr_count)
+    if count > 0 {
+        b.begin_field_object("fields")
+        let mut i: i64 = 0
+        while i < count && i < OBS_MAX_RECORD_ATTRS {
+            let attr = rec.attrs[i]
+            match attr.value {
+                ObsAttrValue.Text(text) => b.field_str(attr.key, text),
+                ObsAttrValue.Int(n) => b.field_i64(attr.key, n),
+                ObsAttrValue.Uint(u) => b.field_u64(attr.key, u),
+                ObsAttrValue.Bool(flag) => b.field_bool(attr.key, flag),
+                ObsAttrValue.Empty => {},
+            }
+            i += 1
+        }
+        b.end_object()
+    }
+    b.end_object()
+    return b.finish() + "\n"
+}
+
+fn format_record_pretty(rec: ObsEventRecord) -> String {
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let _ = buf.append_str(severity_upper(rec.severity))
+    let _ = buf.append_str(" [")
+    let _ = buf.append_str(event_kind_name(rec.kind))
+    let _ = buf.push_byte(builtin.truncate[u8](58))
+    let _ = buf.append_str(event_op_name(rec.kind, rec.op))
+    let _ = buf.push_byte(builtin.truncate[u8](93))
+    if byte_len(rec.label) > 0 {
+        let _ = buf.push_byte(builtin.truncate[u8](32))
+        push_safe_token(mut buf, rec.label)
+    }
+    let _ = buf.push_byte(builtin.truncate[u8](35))
+    let _ = buf.append_str(fmt_u64(builtin.to[u64](rec.site_id)))
+    if byte_len(rec.detail) > 0 {
+        let _ = buf.append_str(" msg=")
+        push_quoted_escaped(mut buf, rec.detail)
+    }
+    let trace_hex = format_trace_id(rec.trace_id_hi, rec.trace_id_lo)
+    if byte_len(trace_hex) > 0 {
+        let _ = buf.append_str(" trace_id=")
+        let _ = buf.append_str(trace_hex)
+    }
+    let span_hex = format_span_id(rec.span_id)
+    if byte_len(span_hex) > 0 {
+        let _ = buf.append_str(" span_id=")
+        let _ = buf.append_str(span_hex)
+    }
+    let count = builtin.to[i64](rec.attr_count)
+    let mut i: i64 = 0
+    while i < count && i < OBS_MAX_RECORD_ATTRS {
+        let attr = rec.attrs[i]
+        let _ = buf.push_byte(builtin.truncate[u8](32))
+        push_safe_token(mut buf, attr.key)
+        let _ = buf.push_byte(builtin.truncate[u8](61))
+        match attr.value {
+            ObsAttrValue.Text(text) => push_quoted_escaped(mut buf, text),
+            ObsAttrValue.Int(n) => { let _ = buf.append_str(fmt_i64(n)) },
+            ObsAttrValue.Uint(u) => { let _ = buf.append_str(fmt_u64(u)) },
+            ObsAttrValue.Bool(flag) => { let _ = buf.append_str(if flag { "true" } else { "false" }) },
+            ObsAttrValue.Empty => { let _ = buf.append_str("null") },
+        }
+        i += 1
+    }
+    let _ = buf.push_byte(builtin.truncate[u8](10))
+    return match buf.to_str() {
+        Ok(s) => s,
+        Err(_) => "\n",
+    }
+}
+
+fn format_record_logfmt(rec: ObsEventRecord) -> String {
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let _ = buf.append_str("level=")
+    let _ = buf.append_str(severity_name(rec.severity))
+    let _ = buf.append_str(" kind=")
+    let _ = buf.append_str(event_kind_name(rec.kind))
+    let _ = buf.append_str(" op=")
+    let _ = buf.append_str(event_op_name(rec.kind, rec.op))
+    let _ = buf.append_str(" site=")
+    let _ = buf.append_str(fmt_u64(builtin.to[u64](rec.site_id)))
+    let _ = buf.append_str(" task=")
+    let _ = buf.append_str(fmt_u64(rec.task_id.raw))
+    if byte_len(rec.label) > 0 {
+        let _ = buf.append_str(" target=")
+        push_quoted_escaped(mut buf, rec.label)
+    }
+    if byte_len(rec.detail) > 0 {
+        let _ = buf.append_str(" msg=")
+        push_quoted_escaped(mut buf, rec.detail)
+    }
+    let trace_hex = format_trace_id(rec.trace_id_hi, rec.trace_id_lo)
+    if byte_len(trace_hex) > 0 {
+        let _ = buf.append_str(" trace_id=")
+        let _ = buf.append_str(trace_hex)
+    }
+    let span_hex = format_span_id(rec.span_id)
+    if byte_len(span_hex) > 0 {
+        let _ = buf.append_str(" span_id=")
+        let _ = buf.append_str(span_hex)
+    }
+    let count = builtin.to[i64](rec.attr_count)
+    let mut i: i64 = 0
+    while i < count && i < OBS_MAX_RECORD_ATTRS {
+        let attr = rec.attrs[i]
+        let _ = buf.push_byte(builtin.truncate[u8](32))
+        push_safe_logfmt_key(mut buf, attr.key)
+        let _ = buf.push_byte(builtin.truncate[u8](61))
+        match attr.value {
+            ObsAttrValue.Text(text) => push_quoted_escaped(mut buf, text),
+            ObsAttrValue.Int(n) => { let _ = buf.append_str(fmt_i64(n)) },
+            ObsAttrValue.Uint(u) => { let _ = buf.append_str(fmt_u64(u)) },
+            ObsAttrValue.Bool(flag) => { let _ = buf.append_str(if flag { "true" } else { "false" }) },
+            ObsAttrValue.Empty => { let _ = buf.append_str("null") },
+        }
+        i += 1
+    }
+    let _ = buf.push_byte(builtin.truncate[u8](10))
+    return match buf.to_str() {
+        Ok(s) => s,
+        Err(_) => "\n",
+    }
+}
+
+fn format_slice_summary(slice: CausalSliceView) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("level", "warn")
+    b.field_str("event", "hindsight_causal_slice")
+    b.field_u64("slice_id", slice.header.slice_id)
+    b.field_str("reason", slice.header.trigger_reason)
+    b.field_u64("trigger_site_id", builtin.to[u64](slice.header.trigger_site_id))
+    b.field_u64("trigger_task", slice.header.trigger_task.raw)
+    b.field_u64("frozen_ns", slice.header.frozen_ns)
+    b.field_i64("record_count", slice.records.len())
+    b.field_u64("dropped_before_freeze", slice.header.dropped_before_freeze)
+    b.end_object()
+    return b.finish() + "\n"
+}
+
+struct LogSinkConfigSnapshot {
+    format: LogSinkFormat,
+    min_severity: u8,
+    include_non_log_events: bool,
+    has_callback: bool,
+    callback: LogLineCallback,
+}
+
+/// Built-in structured logging exporter implementing `ObsExporter`.
+@unique
+pub struct LogSink {
+    state: SharedHandle[LogSinkState],
+}
+
+impl LogSink {
+    pub fn new_json() -> LogSink {
+        return LogSink.with_config(LogSinkFormat.Json, ObsSeverity.Debug, true, None)
+    }
+
+    pub fn new_pretty() -> LogSink {
+        return LogSink.with_config(LogSinkFormat.Pretty, ObsSeverity.Debug, true, None)
+    }
+
+    pub fn new_logfmt() -> LogSink {
+        return LogSink.with_config(LogSinkFormat.Logfmt, ObsSeverity.Debug, true, None)
+    }
+
+    pub fn with_config(
+        format: LogSinkFormat,
+        min_severity: ObsSeverity,
+        include_non_log_events: bool,
+        callback: Option[LogLineCallback],
+    ) -> LogSink {
+        let (has_cb, cb_fn) = match callback {
+            Some(f) => (true, f),
+            None => (false, noop_log_callback),
+        }
+        let state = LogSinkState {
+            format: format,
+            min_severity: severity_code(min_severity),
+            include_non_log_events: include_non_log_events,
+            lines: Vec[String].new(),
+            has_callback: has_cb,
+            callback: cb_fn,
+            written_records: 0,
+            written_slices: 0,
+            flushes: 0,
+            dropped_reported: 0,
+        }
+        return LogSink { state: SharedHandle[LogSinkState].new(move state) }
+    }
+
+    /// Share the underlying sink state so callers can inspect rendered logs after moving one handle into `ObsPipeline`.
+    pub fn clone_handle(self) -> LogSink {
+        return LogSink { state: self.state.clone_handle() }
+    }
+
+    /// Erase this sink into the unified `dyn ObsExporter` trait object.
+    pub fn into_exporter(move self) -> dyn ObsExporter {
+        return move self
+    }
+
+    pub fn line_count(self) -> i64 {
+        return match self.state.with_lock(|mut s| -> i64 { return s.lines.len() }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn line_at(self, index: i64) -> Option[String] {
+        return match self.state.with_lock(|mut s| -> Option[String] {
+            if index < 0 || index >= s.lines.len() { return None }
+            return Some(s.lines.index_get(index))
+        }) {
+            Ok(v) => v,
+            Err(_) => None,
+        }
+    }
+
+    pub fn rendered_text(self) -> String {
+        return match self.state.with_lock(|mut s| -> String {
+            let mut buf = Bytes.new()
+            defer buf.drop()
+            let mut i: i64 = 0
+            while i < s.lines.len() {
+                let _ = buf.append_str(s.lines.index_get(i))
+                i += 1
+            }
+            return match buf.to_str() {
+                Ok(text) => text,
+                Err(_) => "",
+            }
+        }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                ""
+            },
+        }
+    }
+
+    pub fn written_record_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.written_records }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn written_slice_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.written_slices }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn flush_count(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.flushes }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn dropped_reported(self) -> u64 {
+        return match self.state.with_lock(|mut s| -> u64 { return s.dropped_reported }) {
+            Ok(v) => v,
+            Err(_) => {
+                assert_msg(false, "LogSink internal state unexpectedly closed")
+                0
+            },
+        }
+    }
+
+    pub fn clear(self) -> void {
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.lines.clear()
+        })
+    }
+}
+
+impl ObsExporter for LogSink {
+    @no_suspend
+    fn name(self) -> String {
+        return "builtin.log_sink"
+    }
+
+    @no_suspend
+    fn export_batch(mut self, batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        // Snapshot immutable formatting config under lock, then format and invoke
+        // any user callback OUTSIDE the lock to prevent callback reentrancy deadlocks.
+        let cfg = match self.state.with_lock(|mut s| -> LogSinkConfigSnapshot {
+            s.dropped_reported = batch.dropped_events
+            return LogSinkConfigSnapshot {
+                format: s.format,
+                min_severity: s.min_severity,
+                include_non_log_events: s.include_non_log_events,
+                has_callback: s.has_callback,
+                callback: s.callback,
+            }
+        }) {
+            Ok(c) => c,
+            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }
+
+        let mut rendered = Vec[String].with_capacity(batch.records.len())
+        defer rendered.drop()
+        let mut i: i64 = 0
+        while i < batch.records.len() {
+            let rec = batch.records[i]
+            let allow_kind = cfg.include_non_log_events || rec.is_log_record()
+            if allow_kind && rec.severity >= cfg.min_severity {
+                let line = match cfg.format {
+                    LogSinkFormat.Json => format_record_json(rec),
+                    LogSinkFormat.Pretty => format_record_pretty(rec),
+                    LogSinkFormat.Logfmt => format_record_logfmt(rec),
+                }
+                if cfg.has_callback {
+                    (cfg.callback)(line)?
+                }
+                rendered.push(line)
+            }
+            i += 1
+        }
+
+        if rendered.len() == 0 {
+            return Ok(void)
+        }
+        let lines_view = rendered.as_slice()
+        let res = self.state.with_lock(|mut s| -> void {
+            let mut j: i64 = 0
+            while j < lines_view.len() {
+                s.lines.push(lines_view[j])
+                s.written_records = s.written_records.wrapping_add(1)
+                j += 1
+            }
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn export_slice(mut self, slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let line = format_slice_summary(slice)
+        let (has_cb, cb) = match self.state.with_lock(|mut s| -> (bool, LogLineCallback) {
+            return (s.has_callback, s.callback)
+        }) {
+            Ok(pair) => pair,
+            Err(_) => return Err(ObsExportErr.ExporterClosed),
+        }
+        if has_cb {
+            cb(line)?
+        }
+        let res = self.state.with_lock(|mut s| -> void {
+            s.lines.push(line)
+            s.written_slices = s.written_slices.wrapping_add(1)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let res = self.state.with_lock(|mut s| -> void {
+            s.flushes = s.flushes.wrapping_add(1)
+        })
+        return match res {
+            Ok(_) => Ok(void),
+            Err(_) => Err(ObsExportErr.ExporterClosed),
+        }
+    }
+}
+
+impl Drop for LogSink {
+    fn drop(move self) -> void {
+        let LogSink { state: move state } = move self
+        state.drop()
+    }
+}
