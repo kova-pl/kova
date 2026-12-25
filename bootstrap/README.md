@@ -25,9 +25,9 @@ python3 scripts/fetch_bootstrap_seeds.py --manifest bootstrap/SEED_MANIFEST.txt
 sh scripts/fetch_bootstrap_seed.sh bootstrap/SEED_MANIFEST.txt "$HOME/.cache/kova/bootstrap-seeds/<bitcode_sha256>"
 ```
 
-## Audit of `bootstrap/*.c` Seed Stubs & Compatibility Shims (19 Files)
+## Audit of `bootstrap/*.c` Seed Stubs & Compatibility Shims (20 Files)
 
-All 19 C source files in `bootstrap/` are private to the cold-seed bootstrap link (`kova-seed-boot`, `keel_bootstrap_wait_core`, and `stage1-bin/kova-bootstrap`) and are stripped from final self-hosted binaries by `scripts/gen_backend_rsp.py` and verified absent by `scripts/verify_stage2_no_stage0.py`.
+All 20 C source files in `bootstrap/` are private to the cold-seed bootstrap link (`kova-seed-boot`, `keel_bootstrap_wait_core`, and `stage1-bin/kova-bootstrap`) and are stripped from final self-hosted binaries by `scripts/gen_backend_rsp.py` and verified absent by `scripts/verify_stage2_no_stage0.py`.
 
 Every file was audited against `llvm-nm --undefined-only stage1_seed.bc` (279 undefined symbols), `runtime/native/*.c`, `std/`, and `cmake/KovaBootstrapSources.cmake`:
 
@@ -39,6 +39,7 @@ Every file was audited against `llvm-nm --undefined-only stage1_seed.bc` (279 un
 | `seed_sched_stubs.c` | Satisfies 4 undefined symbols in `stage1_seed.bc` (`keel_vthread_*`) plus 85 runtime/carrier scheduler C shims before `libkova_rt_core.a` is built. |
 | `seed_core_compat.c` | Satisfies 3 undefined symbols in `stage1_seed.bc` (`keel_cap_require`, `keel_monotonic_now_ns`, `keel_rt_fatal_trap`) plus 20 runtime core C shims. |
 | `seed_mem_stubs.c` | Satisfies 3 undefined symbols in `stage1_seed.bc` (`keel_chunk_mgr_create`, `keel_mem_scoped_alloc`, `keel_stage_mem_trace`) plus 20 runtime allocator C shims. |
+| `seed_types_stubs.c` | Satisfies 33 text/buffer/JSON string symbols in `stage1_seed.bc` (`keel_str_value_*`, `keel_buf_*`, `keel_json_*`, `keel_utf8_validate`) before pure-Kova `runtime/types/{text_core,json_strings}.kova` are compiled into `libkova_rt_core.a`. |
 | `seed_cancel_stubs.c` | Satisfies `keel_vscope_spawn` in `stage1_seed.bc` plus 13 cancellation/channel runtime C shims. |
 | `seed_io_stubs.c` | Satisfies `keel_tcp_close` in `stage1_seed.bc` plus 16 reactor/offload runtime C shims. |
 | `seed_rt_core_compat.c` | Satisfies `keel_tcp_connect_addr` in `stage1_seed.bc` plus 12 runtime core/obs/net C shims. |
@@ -53,4 +54,4 @@ Every file was audited against `llvm-nm --undefined-only stage1_seed.bc` (279 un
 | `seed_hooks/kova_sl_arm_comutex_uninterruptible.c` | Stackless comutex hook referenced by `runtime/native/` during seed link. |
 | `seed_hooks/kova_sl_arm_semaphore_uninterruptible.c` | Stackless semaphore hook referenced by `runtime/native/` during seed link. |
 
-**Conclusion**: All 19 C files are actively required by the current `v0.5.0` cold-seed bootstrap graph (`kova-seed-boot` and `kova-bootstrap` prior to building `libkova_rt_core.a`); none can be safely deleted until the pinned seed is refreshed past the corresponding pure-Kova runtime migrations.
+**Conclusion**: All 20 C files are actively required by the current `v0.5.0` cold-seed bootstrap graph (`kova-seed-boot` and `kova-bootstrap` prior to building `libkova_rt_core.a`); none can be safely deleted until the pinned seed is refreshed past the corresponding pure-Kova runtime migrations.

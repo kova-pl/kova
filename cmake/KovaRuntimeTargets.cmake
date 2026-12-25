@@ -5,7 +5,6 @@ set(_keel_wasm_micro_sources
     runtime/native/rt_wasm_waker.c
     runtime/native/rt_mem_storage.c
     runtime/native/rt_retry_counter.c
-    runtime/native/rt_types_core.c
     runtime/native/rt_async_frame_pal.c
 )
 set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
@@ -193,13 +192,14 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             elseif(pack STREQUAL "collections")
                 list(APPEND standalone_sources runtime/native/rt_wasm_clock.c)
             endif()
-            if(pack STREQUAL "micro" OR pack STREQUAL "json")
+            if(pack STREQUAL "json")
                 list(APPEND extra_depends runtime/native/rt_json_strings.inc)
             endif()
             kova_compile_wasm_objects(objects "${triple}" "${directory}/standalone"
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "micro")
-                list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o")
+                list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o"
+                    "${directory}/standalone/text_core.o" "${directory}/standalone/json_strings.o")
             elseif(pack STREQUAL "collections")
                 list(APPEND objects "${directory}/standalone/sim_wasm.o")
             endif()
@@ -221,6 +221,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "micro")
                 # Member order affects the linked L0 gzip size. Keep the memory objects first.
                 list(PREPEND objects "${directory}/pic/island.o" "${directory}/pic/arena_wasm.o")
+                list(APPEND objects "${directory}/pic/text_core.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")

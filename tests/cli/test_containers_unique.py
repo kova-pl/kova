@@ -127,6 +127,6 @@ fn main() {
             binary = Path(tmp) / "buf"
             self.execute("clang", "-fsanitize=address", "-fno-omit-frame-pointer",
                          "-g", "-Iruntime/abi/include", "tests/fixtures/buf_take_text.c",
-                         "runtime/native/rt_types_core.c", "build/libkova_rt.a",
-                         "build/libkova_rt_core.a", "-o", binary)
+                         "build/libkova_rt.a", "build/libkova_rt_core.a",
+                         "build/libkova_rt.a", "-o", binary)
             self.execute(binary)

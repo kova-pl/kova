@@ -1,0 +1,282 @@
+//! End-to-end conformance tests for the pure-Kova runtime types modules
+//! (runtime/types/text_core.kova and runtime/types/json_strings.kova).
+
+package conformance.rt_types_core_pure_kova_test
+
+import std.mem.{ArenaMgr, ByteSize}
+
+@repr(.c)
+struct GermanStr {
+    words: [3]u64,
+}
+
+extern "C" fn malloc(size: usize) -> usize
+extern "C" fn free(addr: usize)
+extern "C" fn strlen(addr: usize) -> usize
+extern "C" fn memcmp(a: usize, b: usize, n: usize) -> i32
+extern "C" fn strcmp(a: usize, b: String) -> i32
+
+extern "C" fn keel_utf8_validate(data: usize, len: usize) -> bool
+extern "C" fn keel_str_from_utf8(data: usize, len: usize, ok: *mut bool) -> GermanStr
+extern "C" fn keel_str_from_static(lit: *const u8, len: usize) -> GermanStr
+extern "C" fn keel_str_evacuate(s: GermanStr, dst: usize) -> GermanStr
+extern "C" fn keel_str_retain(s: GermanStr) -> GermanStr
+extern "C" fn keel_str_release(s: GermanStr)
+extern "C" fn keel_str_is_sso(s: GermanStr) -> bool
+extern "C" fn keel_str_is_static(s: GermanStr) -> bool
+extern "C" fn keel_str_is_island(s: GermanStr) -> bool
+extern "C" fn keel_str_len(s: GermanStr) -> usize
+extern "C" fn keel_str_data(s: *const GermanStr) -> usize
+extern "C" fn keel_str_slice(s: GermanStr, start: usize, end: usize, ok: *mut bool) -> GermanStr
+extern "C" fn keel_str_eq(a: GermanStr, b: GermanStr) -> bool
+extern "C" fn keel_str_value_concat(out: *mut GermanStr, a: *const GermanStr, b: *const GermanStr)
+extern "C" fn keel_str_value_slice_bytes(out: *mut GermanStr, s: *const GermanStr, start: i64, end: i64)
+extern "C" fn keel_str_value_borrow_cstr(out: *mut GermanStr, s: *const u8)
+extern "C" fn keel_str_value_cstr(s: *const GermanStr, scratch: *mut u8) -> *const u8
+extern "C" fn keel_str_value_address(s: *const GermanStr) -> *const u8
+extern "C" fn keel_copy_bytes(dst: usize, src: usize, len: usize)
+
+extern "C" fn keel_gbytes_from(data: usize, len: usize) -> GermanStr
+extern "C" fn keel_gbytes_evacuate(b: GermanStr, dst: usize) -> GermanStr
+extern "C" fn keel_gbytes_len(b: GermanStr) -> usize
+extern "C" fn keel_gbytes_data(b: *const GermanStr) -> usize
+
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_new_with_prefix(bytes: i64) -> i64
+extern "C" fn keel_buf_free(h: i64)
+extern "C" fn keel_buf_free_with_prefix(h: i64, bytes: i64)
+extern "C" fn keel_buf_push_byte(h: i64, ch: i64)
+extern "C" fn keel_buf_push_byte_r(h: i64, ch: i64) -> i64
+extern "C" fn keel_buf_push_str(h: i64, s: String)
+extern "C" fn keel_buf_push_span(h: i64, s: usize, n: usize)
+extern "C" fn keel_buf_push_i64(h: i64, v: i64)
+extern "C" fn keel_buf_byte_len(h: i64) -> usize
+extern "C" fn keel_buf_capacity(h: i64) -> i64
+extern "C" fn keel_buf_data_address(h: i64) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> usize
+extern "C" fn keel_buf_reset(h: i64)
+extern "C" fn keel_buf_text_reserve(h: i64, total: i64) -> i64
+extern "C" fn keel_buf_take_text_value(h: i64) -> i64
+
+extern "C" fn keel_json_scan_unescaped(addr: i64, len: i64) -> i64
+extern "C" fn keel_json_scan_string_run(addr: i64, size: i64, pos: i64) -> i64
+extern "C" fn keel_buf_push_json_quoted(h: i64, val_addr: i64, key: bool)
+extern "C" fn keel_json_push_integer(h: i64, bits: u64, negative: bool)
+extern "C" fn keel_json_buf_new(prefix: i64) -> i64
+extern "C" fn keel_json_buf_finish(h: i64, slot: i64)
+extern "C" fn keel_json_buf_reset(h: i64)
+
+extern "C" fn keel_rt_audit_oom_arm(fail_after: i64)
+extern "C" fn keel_rt_audit_oom_disarm()
+
+@test("UTF-8 validation enforces RFC 3629 boundaries")
+fn test_utf8_rfc3629() {
+    let buf = unsafe { malloc(16) }
+    assert(buf != 0)
+    defer { unsafe { free(buf) } }
+    let raw = builtin.lossy_to[i64](buf)
+    unsafe {
+        assert(keel_utf8_validate(0, 0))
+        assert(!keel_utf8_validate(0, 1))
+
+        // Valid 1, 2, 3, 4-byte UTF-8: 'A' + U+00A2 + U+20AC + U+1F600
+        let valid: [10]u8 = [0x41, 0xc2, 0xa2, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80]
+        keel_copy_bytes(buf, builtin.addr(builtin.stack_addr(valid)), 10)
+        assert(keel_utf8_validate(buf, 10))
+        assert(!keel_utf8_validate(buf, 9))
+        assert(!keel_utf8_validate(buf, 5))
+
+        // Overlong 2-byte (0xC0 0xAF, 0xC1 0xBF)
+        ptr_store[u8](raw, 0, 0xc0)
+        ptr_store[u8](raw, 1, 0xaf)
+        assert(!keel_utf8_validate(buf, 2))
+        ptr_store[u8](raw, 0, 0xc1)
+        ptr_store[u8](raw, 1, 0xbf)
+        assert(!keel_utf8_validate(buf, 2))
+
+        // Overlong 3-byte (0xE0 0x9F 0xBF)
+        ptr_store[u8](raw, 0, 0xe0)
+        ptr_store[u8](raw, 1, 0x9f)
+        ptr_store[u8](raw, 2, 0xbf)
+        assert(!keel_utf8_validate(buf, 3))
+
+        // UTF-16 surrogate (U+D800: 0xED 0xA0 0x80)
+        ptr_store[u8](raw, 0, 0xed)
+        ptr_store[u8](raw, 1, 0xa0)
+        ptr_store[u8](raw, 2, 0x80)
+        assert(!keel_utf8_validate(buf, 3))
+
+        // Overlong 4-byte (0xF0 0x8F 0xBF 0xBF) & > U+10FFFF (0xF4 0x90 0x80 0x80)
+        ptr_store[u8](raw, 0, 0xf0)
+        ptr_store[u8](raw, 1, 0x8f)
+        ptr_store[u8](raw, 2, 0xbf)
+        ptr_store[u8](raw, 3, 0xbf)
+        assert(!keel_utf8_validate(buf, 4))
+        ptr_store[u8](raw, 0, 0xf4)
+        ptr_store[u8](raw, 1, 0x90)
+        ptr_store[u8](raw, 2, 0x80)
+        ptr_store[u8](raw, 3, 0x80)
+        assert(!keel_utf8_validate(buf, 4))
+    }
+}
+
+@test("German strings handle slices, unterminated cstr materialization, concat, and gbytes")
+fn test_german_str_and_gbytes() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut ok = false
+        let sample: [40]u8 = [
+            97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+            107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+            117, 118, 119, 120, 121, 122, 48, 49, 50, 51,
+            52, 53, 54, 55, 56, 57, 65, 66, 67, 68,
+        ]
+        unsafe {
+            let sample_addr = builtin.addr(builtin.stack_addr(sample))
+            let full = keel_str_from_utf8(sample_addr, 40, builtin.stack_addr(ok))
+            assert(ok && keel_str_is_island(full) && keel_str_len(full) == 40)
+
+            let retained = keel_str_retain(full)
+            assert(keel_str_eq(full, retained))
+            keel_str_release(retained)
+
+            // Interior slice (> 23 bytes) sets UNTERMINATED bit and materializes on cstr/address.
+            let mid = keel_str_slice(full, 2, 30, builtin.stack_addr(ok))
+            assert(ok && keel_str_is_island(mid) && keel_str_len(mid) == 28)
+            // Tail slice of an already-unterminated slice must preserve UNTERMINATED.
+            let tail_of_mid = keel_str_slice(mid, 2, 28, builtin.stack_addr(ok))
+            assert(ok && keel_str_len(tail_of_mid) == 26)
+            let mut scratch: [24]u8 = [0; 24]
+            let cstr = builtin.addr(keel_str_value_cstr(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(tail_of_mid))),
+                ptr.from_addr[*mut u8](builtin.addr(builtin.stack_addr(scratch))),
+            ))
+            assert(strlen(cstr) == 26)
+            assert(memcmp(cstr, sample_addr + 4, 26) == 0)
+
+            let addr_cstr = builtin.addr(keel_str_value_address(
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(mid))),
+            ))
+            assert(strlen(addr_cstr) == 28)
+            assert(memcmp(addr_cstr, sample_addr + 2, 28) == 0)
+
+            // Concat SSO + island and self-aliasing slice_bytes
+            let short_s = keel_str_from_utf8(sample_addr, 5, builtin.stack_addr(ok))
+            assert(ok && keel_str_is_sso(short_s))
+            let mut joined = GermanStr { words: [0; 3] }
+            keel_str_value_concat(
+                builtin.stack_addr(joined),
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(short_s))),
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(mid))),
+            )
+            assert(keel_str_len(joined) == 33)
+            keel_str_value_slice_bytes(
+                builtin.stack_addr(joined),
+                ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(joined))),
+                0,
+                5,
+            )
+            assert(keel_str_is_sso(joined) && keel_str_eq(joined, short_s))
+
+            // German bytes with embedded NUL bytes
+            let raw_bytes: [28]u8 = [
+                0, 1, 2, 0, 255, 254, 0, 7, 8, 9,
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 0, 27,
+            ]
+            let gb = keel_gbytes_from(builtin.addr(builtin.stack_addr(raw_bytes)), 28)
+            assert(keel_gbytes_len(gb) == 28)
+            let evac = keel_gbytes_evacuate(gb, 0)
+            assert(keel_gbytes_len(evac) == 28)
+            assert(memcmp(keel_gbytes_data(ptr.from_addr[*const GermanStr](builtin.addr(builtin.stack_addr(evac)))), builtin.addr(builtin.stack_addr(raw_bytes)), 28) == 0)
+        }
+    }
+}
+
+@test("String buffers handle INT64_MIN, self-append growth, OOM rollback, and JSON helpers")
+fn test_buf_and_json_strings() {
+    let h = unsafe { keel_buf_new() }
+    assert(h != 0)
+    defer { unsafe { keel_buf_free(h) } }
+
+    unsafe {
+        // INT64_MIN (-9223372036854775808)
+        let i64_min: i64 = -9223372036854775807 - 1
+        keel_buf_push_i64(h, i64_min)
+        assert(keel_buf_byte_len(h) == 20)
+        assert(strcmp(keel_buf_as_str(h), "-9223372036854775808") == 0)
+
+        // Self-append past initial 64-byte capacity (forces realloc with aliased source)
+        let mut iter = 0
+        while iter < 4 {
+            let cur_addr = builtin.lossy_to[usize](keel_buf_data_address(h))
+            let cur_len = keel_buf_byte_len(h)
+            keel_buf_push_span(h, cur_addr, cur_len)
+            iter += 1
+        }
+        assert(keel_buf_byte_len(h) == 320)
+        assert(keel_buf_capacity(h) >= 320)
+
+        // Injected OOM on heap growth leaves buffer intact and returns -1 on _r
+        keel_buf_reset(h)
+        while keel_buf_byte_len(h) < builtin.lossy_to[usize](keel_buf_capacity(h)) {
+            keel_buf_push_byte(h, 97)
+        }
+        let full_len = keel_buf_byte_len(h)
+        keel_rt_audit_oom_arm(0)
+        let status = keel_buf_push_byte_r(h, 98)
+        keel_rt_audit_oom_disarm()
+        assert(status == -1 && keel_buf_byte_len(h) == full_len)
+
+        // JSON scan + escape + integer formatting
+        let jbuf = keel_buf_new()
+        assert(jbuf != 0)
+        defer { keel_buf_free(jbuf) }
+
+        let mut ok = false
+        let raw_esc: [10]u8 = [97, 34, 92, 8, 12, 10, 13, 9, 1, 122]
+        let esc_str = keel_str_from_utf8(builtin.addr(builtin.stack_addr(raw_esc)), 10, builtin.stack_addr(ok))
+        assert(ok)
+        keel_buf_push_json_quoted(jbuf, builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(esc_str))), true)
+        assert(strcmp(
+            keel_buf_as_str(jbuf),
+            "\"a\\\"\\\\\\b\\f\\n\\r\\t\\u0001z\":",
+        ) == 0)
+
+        keel_buf_reset(jbuf)
+        keel_json_push_integer(jbuf, 0x8000000000000000, true)
+        assert(strcmp(keel_buf_as_str(jbuf), "-9223372036854775808") == 0)
+
+        keel_buf_reset(jbuf)
+        keel_json_push_integer(jbuf, 18446744073709551615, false)
+        assert(strcmp(keel_buf_as_str(jbuf), "18446744073709551615") == 0)
+
+        // JSON scan string run: plain ASCII + UTF-8 + control rejection + quote stop
+        let scan_in: [16]u8 = [104, 101, 108, 108, 111, 0xc2, 0xa2, 34, 119, 1, 0xc0, 0xaf, 0, 0, 0, 0]
+        let scan_addr = builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(scan_in)))
+        assert(keel_json_scan_unescaped(scan_addr, 12) == 7)
+        assert(keel_json_scan_string_run(scan_addr, 12, 0) == 7)
+        assert(keel_json_scan_string_run(scan_addr, 12, 8) == -2) // control byte 0x01
+        assert(keel_json_scan_string_run(scan_addr, 12, 10) == -2) // invalid UTF-8 0xC0 0xAF
+    }
+
+    // Scoped JSON buffer finish/reset ownership transfer
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
+    with (mem: arena) {
+        unsafe {
+            let jh = keel_json_buf_new(24)
+            assert(jh != 0)
+            keel_buf_push_str(jh, "0123456789abcdefghijklmnopqrstuvwxyz")
+            let slot = jh - 24
+            keel_json_buf_finish(jh, slot)
+            let finished = *ptr.from_addr[*const GermanStr](builtin.lossy_to[usize](slot))
+            assert(keel_str_is_island(finished) && keel_str_len(finished) == 36)
+            keel_json_buf_reset(jh)
+            keel_buf_push_str(jh, "next")
+            assert(keel_buf_byte_len(jh) == 4)
+            keel_buf_free_with_prefix(jh, 24)
+        }
+    }
+}

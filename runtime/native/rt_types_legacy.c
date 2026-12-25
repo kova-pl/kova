@@ -11,7 +11,16 @@
 
 #if !defined(__wasm__)
 #include <locale.h>
+#include <stdarg.h>
 #include <stdio.h>
+
+int keel_format_snprintf(char* output, size_t capacity, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    int length = vsnprintf(output, capacity, format, args);
+    va_end(args);
+    return length;
+}
 
 const char* keel_json_format_f64(double value, int64_t address) {
     char* buffer = (char*)(uintptr_t)address;
