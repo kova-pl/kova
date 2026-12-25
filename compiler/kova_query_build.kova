@@ -362,6 +362,12 @@ fn qbuild_cas_rel_obj(key: String, mono: bool) -> String {
     return (if mono { "m22-mono/" } else { "m22-obj/" }) + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
+fn qbuild_cgu_cache_enabled(cfg: QbuildBackendConfig) -> bool {
+    return !cfg.no_cache && !str_eq(cfg.cache_root, "") &&
+        unsafe { keel_env_get("KOVA_CGU_CACHE") } != "0" &&
+        unsafe { keel_env_get("KEEL_CGU_CACHE") } != "0"
+}
+
 fn qbuild_cached_object_valid(path: String, want_split_dwarf: bool) -> bool {
     if !scan_file_exists(path) || unsafe { keel_rt_host_file_size(path) } <= 0 { return false }
     if want_split_dwarf {
@@ -626,8 +632,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     handles.reserve(shards.len())
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
-    let keep_archive = unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
-    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "") && !keep_archive
+    let use_cas = qbuild_cgu_cache_enabled(cfg)
 
     let mut si: i64 = 0
     let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
@@ -2685,8 +2690,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         )
     }
 
-    let keep_archive = unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
-    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "") && !keep_archive
+    let use_cas = qbuild_cgu_cache_enabled(cfg)
     let mut all_paths = DomainVec[String].new()
     all_paths.reserve(pkgs.len() * 2 + 8)
     defer all_paths.destroy()
@@ -2843,7 +2847,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             defer owners.destroy()
             let _ = qbuild_batch_monos(blob, expected_shards, owners)?
         }
-        let mut all_valid = ae.cgu_handles.len() > 0
+        let mut all_valid = (!pkg_rep.was_green || qbuild_cgu_cache_enabled(cfg)) && ae.cgu_handles.len() > 0
         let start = out_objects.len()
         if all_valid {
             let mut ci: i64 = 0
@@ -2873,8 +2877,8 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                 } else {
                     qbuild_shard_cache_key_ext(cfg, rec.pkg_name, qbuild_body_neutral_owner_digest(blob), h.cgu_index, ae.cgu_handles.len(), is_entry, sh_digest, true)
                 }
-                if h.cgu_digest != query_hash_fnv64(expected_key) || !scan_file_exists(h.object_path) ||
-                   unsafe { keel_rt_host_file_size(h.object_path) } <= 0 {
+                if h.cgu_digest != query_hash_fnv64(expected_key) ||
+                   !qbuild_cached_object_valid(h.object_path, qbuild_want_split_dwarf(cfg)) {
                     all_valid = false; break
                 }
                 ci += 1
