@@ -1,0 +1,2401 @@
+//! Pass 3 Whole-Call-Graph SCC Effect Enforcement (`@no_alloc`, `@pure`)
+//! and Real `@effects_of` Higher-Order Effect Polymorphism for `kova_hir`.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+// ── String & Type Helpers ─────────────────────────────────────────────────────
+
+fn eff_str_ends_with(s: String, suffix: String) -> bool {
+    let sl = str_len(s)
+    let sufl = str_len(suffix)
+    if sufl > sl { return false }
+    return str_eq(str_slice(s, sl - sufl, sl), suffix)
+}
+
+fn eff_str_contains(hay: String, needle: String) -> bool {
+    let hl = str_len(hay)
+    let nl = str_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        if str_eq(str_slice(hay, i, i + nl), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn eff_base_type_def_id(hir: TypedHir, tid: TypeId) -> DefId {
+    if tid == HIR_NONE { return HIR_NONE }
+    let mut cur = tid
+    let mut d: i64 = 0
+    while d < 8 && cur != HIR_NONE {
+        let r = hir.pool.type_row(cur)
+        if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+            cur = r.first
+            d += 1
+        } else {
+            return r.def_id
+        }
+    }
+    return HIR_NONE
+}
+
+fn eff_is_generic_template(hir: TypedHir, fn_idx: i64) -> bool {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(fn_idx)
+    return f.is_generic && f.type_param_len > 0
+}
+
+fn eff_display_fn_name(hir: TypedHir, fn_idx: i64) -> String {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return "<unknown>" }
+    let f = hir.funcs.index_get(fn_idx)
+    let raw = hir.pool.sym_text(f.name_sym)
+    if str_starts_with(raw, "$closure_fn_") { return "closure" }
+    if f.is_method && f.owner_type_id != HIR_NONE {
+        let odef = eff_base_type_def_id(hir, f.owner_type_id)
+        if odef != HIR_NONE && hir_i64(odef) < hir.types.len() {
+            let oname = hir.pool.sym_text(hir.types.index_get(hir_i64(odef)).name_sym)
+            if !str_eq(oname, "") { return oname + "." + raw }
+        }
+    }
+    return raw
+}
+
+fn eff_is_closure_fn(hir: TypedHir, fn_idx: i64) -> bool {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
+    return str_starts_with(hir.pool.sym_text(hir.funcs.index_get(fn_idx).name_sym), "$closure_fn_")
+}
+
+// Parse `tm_eff` (4th `_`-separated unsigned decimal field) from `$trm_meta$<tm_idx>`.
+fn eff_parse_trait_method_flags(hir: TypedHir, tm_idx: i64) -> u64 {
+    let Some(meta) = hir.attributes.get("$trm_meta$" + hir_fmt_i64(tm_idx)) else {
+        return HIR_EFF_NONE
+    }
+    let mlen = str_len(meta)
+    let mut field: i64 = 0
+    let mut pos: i64 = 0
+    let mut fstart: i64 = 0
+    while pos <= mlen {
+        let at_end = pos == mlen
+        let is_sep = !at_end && str_at(meta, pos) == 95
+        if at_end || is_sep {
+            if field == 3 {
+                let mut val: u64 = 0
+                let mut k = fstart
+                while k < pos {
+                    let ch = str_at(meta, k)
+                    if ch >= 48 && ch <= 57 {
+                        val = val * 10 + builtin.bitcast[u64](ch - 48)
+                    }
+                    k += 1
+                }
+                return val
+            }
+            field += 1
+            fstart = pos + 1
+        }
+        pos += 1
+    }
+    return HIR_EFF_NONE
+}
+
+fn eff_get_effects_of_mask(hir: TypedHir, fn_idx: i64) -> u64 {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return 0 }
+    let f = hir.funcs.index_get(fn_idx)
+    if f.effects_of_param_mask != 0 { return f.effects_of_param_mask }
+    if let Some(orig_id) = hir.mono_origin_fn.get(fn_idx) {
+        let oi = hir_i64(orig_id)
+        if oi >= 0 && oi < hir.funcs.len() {
+            return hir.funcs.index_get(oi).effects_of_param_mask
+        }
+    }
+    return 0
+}
+
+// ── Extern & Builtin Effect Classification ────────────────────────────────────
+
+fn eff_is_print_name(name: String) -> bool {
+    return str_eq(name, "println") || str_eq(name, "eprintln") ||
+        str_eq(name, "print") || str_eq(name, "eprint") ||
+        str_starts_with(name, "print_") || str_starts_with(name, "eprint_")
+}
+
+fn eff_is_known_alloc_extern(name: String) -> bool {
+    if str_eq(name, "malloc") || str_eq(name, "calloc") || str_eq(name, "realloc") ||
+       str_eq(name, "aligned_alloc") || str_eq(name, "posix_memalign") || str_eq(name, "valloc") ||
+       str_eq(name, "strdup") || str_eq(name, "strndup") ||
+       str_eq(name, "asprintf") || str_eq(name, "vasprintf") {
+        return true
+    }
+    if str_starts_with(name, "rt_alloc") { return true }
+    if eff_str_contains(name, "alloc_gate") || eff_str_contains(name, "allocation_pcs") ||
+       eff_str_contains(name, "no_alloc") || eff_str_contains(name, "alloc_stats") ||
+       eff_str_contains(name, "alloc_count") || eff_str_contains(name, "track_alloc") {
+        return false
+    }
+    if eff_str_contains(name, "_alloc") || eff_str_contains(name, "_realloc") ||
+       eff_str_contains(name, "_calloc") || eff_str_contains(name, "_malloc") ||
+       eff_str_contains(name, "_buf_new") || eff_str_contains(name, "_buf_push_") ||
+       eff_str_contains(name, "_buf_as_str") || eff_str_contains(name, "_str_concat") ||
+       eff_str_contains(name, "_str_slice_cstr") || eff_str_contains(name, "_chunk_mgr_create") {
+        return true
+    }
+    return false
+}
+
+fn eff_is_known_non_alloc_intrinsic(name: String) -> bool {
+    if str_starts_with(name, "__kova_atomic_") || str_starts_with(name, "llvm.") {
+        return true
+    }
+    if str_eq(name, "free") || str_eq(name, "memcpy") || str_eq(name, "memmove") ||
+       str_eq(name, "memset") || str_eq(name, "memcmp") || str_eq(name, "strlen") ||
+       str_eq(name, "strcmp") || str_eq(name, "strncmp") || str_eq(name, "memchr") ||
+       str_eq(name, "strchr") {
+        return true
+    }
+    return eff_is_known_pure_math_extern(name)
+}
+
+fn eff_is_known_pure_math_extern(name: String) -> bool {
+    if str_starts_with(name, "llvm.") { return true }
+    return str_eq(name, "sin") || str_eq(name, "cos") || str_eq(name, "tan") ||
+        str_eq(name, "asin") || str_eq(name, "acos") || str_eq(name, "atan") ||
+        str_eq(name, "atan2") || str_eq(name, "sinh") || str_eq(name, "cosh") ||
+        str_eq(name, "tanh") || str_eq(name, "asinh") || str_eq(name, "acosh") ||
+        str_eq(name, "atanh") || str_eq(name, "exp") || str_eq(name, "exp2") ||
+        str_eq(name, "expm1") || str_eq(name, "log") || str_eq(name, "log2") ||
+        str_eq(name, "log10") || str_eq(name, "log1p") || str_eq(name, "pow") ||
+        str_eq(name, "sqrt") || str_eq(name, "cbrt") || str_eq(name, "hypot") ||
+        str_eq(name, "fabs") || str_eq(name, "floor") || str_eq(name, "ceil") ||
+        str_eq(name, "round") || str_eq(name, "trunc") || str_eq(name, "fmod") ||
+        str_eq(name, "fma") || str_eq(name, "copysign") || str_eq(name, "fmin") ||
+        str_eq(name, "fmax") || str_eq(name, "scalbn") ||
+        str_eq(name, "sinf") || str_eq(name, "cosf") || str_eq(name, "tanf") ||
+        str_eq(name, "asinf") || str_eq(name, "acosf") || str_eq(name, "atanf") ||
+        str_eq(name, "atan2f") || str_eq(name, "sinhf") || str_eq(name, "coshf") ||
+        str_eq(name, "tanhf") || str_eq(name, "asinhf") || str_eq(name, "acoshf") ||
+        str_eq(name, "atanhf") || str_eq(name, "expf") || str_eq(name, "exp2f") ||
+        str_eq(name, "expm1f") || str_eq(name, "logf") || str_eq(name, "log2f") ||
+        str_eq(name, "log10f") || str_eq(name, "log1pf") || str_eq(name, "powf") ||
+        str_eq(name, "sqrtf") || str_eq(name, "cbrtf") || str_eq(name, "hypotf") ||
+        str_eq(name, "fabsf") || str_eq(name, "floorf") || str_eq(name, "ceilf") ||
+        str_eq(name, "roundf") || str_eq(name, "truncf") || str_eq(name, "fmodf") ||
+        str_eq(name, "fmaf") || str_eq(name, "copysignf") || str_eq(name, "fminf") ||
+        str_eq(name, "fmaxf") || str_eq(name, "scalbnf") ||
+        str_eq(name, "memcmp") || str_eq(name, "strlen") || str_eq(name, "strcmp") ||
+        str_eq(name, "strncmp") || str_eq(name, "memchr") || str_eq(name, "strchr")
+}
+
+fn eff_is_known_impure_extern(name: String) -> bool {
+    if str_eq(name, "clock_gettime") || str_eq(name, "gettimeofday") ||
+       str_eq(name, "time") || str_eq(name, "clock") || str_eq(name, "mach_absolute_time") ||
+       str_eq(name, "rand") || str_eq(name, "random") || str_eq(name, "arc4random") ||
+       str_eq(name, "arc4random_buf") || str_eq(name, "getrandom") ||
+       str_eq(name, "printf") || str_eq(name, "fprintf") || str_eq(name, "puts") ||
+       str_eq(name, "putchar") || str_eq(name, "getenv") || str_eq(name, "setenv") ||
+       str_eq(name, "unsetenv") || str_eq(name, "exit") || str_eq(name, "_exit") ||
+       str_eq(name, "abort") {
+        return true
+    }
+    if eff_str_contains(name, "_monotonic_now_") || eff_str_contains(name, "_wall_clock_") ||
+       eff_str_contains(name, "_realtime_") || eff_str_contains(name, "_rand_") ||
+       eff_str_contains(name, "_rng_") || eff_str_contains(name, "_println") ||
+       eff_str_contains(name, "_eprintln") || eff_str_contains(name, "_os_pid") ||
+       eff_str_contains(name, "_os_cwd") || eff_str_contains(name, "_task_local_") {
+        return true
+    }
+    return false
+}
+
+fn eff_is_alloc_builtin(name: String) -> bool {
+    return str_eq(name, "$spawn") || str_eq(name, "copy_string") ||
+        str_eq(name, "str_concat") || str_eq(name, "format") ||
+        str_eq(name, "to_string") || str_eq(name, "buf_new") ||
+        str_eq(name, "fmt_i64") || str_eq(name, "fmt_u64") || str_eq(name, "fmt_f64")
+}
+
+fn eff_is_unsafe_cell_mut_name(name: String) -> bool {
+    return str_eq(name, "set") || str_starts_with(name, "set$m$") ||
+        str_eq(name, "get_mut") || str_starts_with(name, "get_mut$m$") ||
+        str_eq(name, "swap") || str_starts_with(name, "swap$m$") ||
+        str_eq(name, "replace") || str_starts_with(name, "replace$m$")
+}
+
+fn eff_is_unsafe_cell_fn(hir: TypedHir, fn_idx: i64) -> bool {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
+    let cfn = hir.funcs.index_get(fn_idx)
+    let cname = hir.pool.sym_text(cfn.name_sym)
+    if str_starts_with(cname, "UnsafeCell.set") || str_starts_with(cname, "UnsafeCell.get_mut") ||
+       str_starts_with(cname, "UnsafeCell.swap") || str_starts_with(cname, "UnsafeCell.replace") {
+        return true
+    }
+    if eff_is_unsafe_cell_mut_name(cname) && cfn.owner_type_id != HIR_NONE {
+        let odef = eff_base_type_def_id(hir, cfn.owner_type_id)
+        if odef != HIR_NONE && hir_i64(odef) < hir.types.len() &&
+           str_eq(hir.pool.sym_text(hir.types.index_get(hir_i64(odef)).name_sym), "UnsafeCell") {
+            return true
+        }
+    }
+    if let Some(orig_id) = hir.mono_origin_fn.get(fn_idx) {
+        let oi = hir_i64(orig_id)
+        if oi >= 0 && oi < hir.funcs.len() && oi != fn_idx {
+            return eff_is_unsafe_cell_fn(hir, oi)
+        }
+    }
+    return false
+}
+
+fn eff_is_unsafe_cell_mut_call(hir: TypedHir, callee_idx: i64, cfn: HirFunc, e: HirExpr) -> bool {
+    if eff_is_unsafe_cell_fn(hir, callee_idx) { return true }
+    let cname = hir.pool.sym_text(cfn.name_sym)
+    if !eff_is_unsafe_cell_mut_name(cname) { return false }
+    if e.data2 > 0 && hir_i64(e.data1) < hir.extra_u32.len() {
+        let a0_id = hir.extra_u32.index_get(hir_i64(e.data1))
+        if a0_id != HIR_NONE && hir_i64(a0_id) < hir.exprs.len() {
+            let a0_def = eff_base_type_def_id(hir, hir.exprs.index_get(hir_i64(a0_id)).type_id)
+            if a0_def != HIR_NONE && hir_i64(a0_def) < hir.types.len() &&
+               str_eq(hir.pool.sym_text(hir.types.index_get(hir_i64(a0_def)).name_sym), "UnsafeCell") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn eff_is_context_slot_read(hir: TypedHir, e: HirExpr) -> String {
+    let fname = hir.pool.sym_text(e.data1)
+    if !str_eq(fname, "io") && !str_eq(fname, "clock") && !str_eq(fname, "rng") &&
+       !str_eq(fname, "fs") && !str_eq(fname, "net") {
+        return ""
+    }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return "" }
+    let recv = hir.exprs.index_get(hir_i64(e.data0))
+    let mut is_ctx = false
+    if recv.kind == HIR_EXPR_GLOBAL && recv.data0 != HIR_NONE && hir_i64(recv.data0) < hir.globals.len() {
+        if str_eq(hir.pool.sym_text(hir.globals.index_get(hir_i64(recv.data0)).name_sym), "context") {
+            is_ctx = true
+        }
+    } else if recv.kind == HIR_EXPR_LOCAL && recv.data0 != HIR_NONE && hir_i64(recv.data0) < hir.locals.len() {
+        if str_eq(hir.pool.sym_text(hir.locals.index_get(hir_i64(recv.data0)).name_sym), "context") {
+            is_ctx = true
+        }
+    }
+    if !is_ctx && recv.type_id != HIR_NONE {
+        let rdef = eff_base_type_def_id(hir, recv.type_id)
+        if rdef != HIR_NONE && hir_i64(rdef) < hir.types.len() &&
+           str_eq(hir.pool.sym_text(hir.types.index_get(hir_i64(rdef)).name_sym), "Context") {
+            is_ctx = true
+        }
+    }
+    if is_ctx { return "context." + fname }
+    return ""
+}
+
+// Match `h2c_scoped_par_cb_mask` in `pir/hir_to_cbpir_stmt.kova` 1:1.
+fn eff_strip_par_suffix(name: String) -> String {
+    let n = str_len(name)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(name, i) == 36 { return str_slice(name, 0, i) }
+        i += 1
+    }
+    return name
+}
+
+fn eff_scoped_par_cb_mask(hir: TypedHir, callee_fid: DefId) -> u64 {
+    if callee_fid == HIR_NONE || hir_i64(callee_fid) >= hir.funcs.len() { return 0 }
+    let mut orig_f = hir.funcs.index_get(hir_i64(callee_fid))
+    if let Some(orig_id) = hir.mono_origin_fn.get(hir_i64(callee_fid)) {
+        if hir_i64(orig_id) < hir.funcs.len() {
+            orig_f = hir.funcs.index_get(hir_i64(orig_id))
+        }
+    }
+    let mut canon = ""
+    if orig_f.link_sym != HIR_NONE {
+        let ln = hir.pool.sym_text(orig_f.link_sym)
+        if str_starts_with(ln, "kova_fn_std_par__") {
+            canon = str_slice(ln, 17, str_len(ln))
+        } else if str_starts_with(ln, "kova_fn_std_par_pool__") {
+            canon = str_slice(ln, 22, str_len(ln))
+        }
+    }
+    if str_eq(canon, "") && orig_f.export_sym != HIR_NONE {
+        let en = hir.pool.sym_text(orig_f.export_sym)
+        if str_starts_with(en, "std.par.pool.") {
+            canon = str_slice(en, 13, str_len(en))
+        } else if str_starts_with(en, "std.par.") {
+            canon = str_slice(en, 8, str_len(en))
+        }
+    }
+    if str_eq(canon, "") { return 0 }
+    canon = eff_strip_par_suffix(canon)
+    if str_eq(canon, "fork") || str_eq(canon, "join") { return 3 }
+    if str_eq(canon, "with_executor") || str_eq(canon, "with_deterministic") || str_eq(canon, "ParExecutor.with") { return 2 }
+    if str_eq(canon, "chunks") { return 4 }
+    if str_eq(canon, "for_range") { return 8 }
+    if str_eq(canon, "map_reduce") { return 24 }
+    return 0
+}
+
+// Mirror `h2c_closure_may_escape` in `pir/hir_to_cbpir_stmt.kova` 1:1 so `@no_alloc`
+// matches actual PIR heap allocation (`CBPIR_OP_NEW`) with zero silent allocations.
+fn eff_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
+    let nexprs = hir.exprs.len()
+    let mut ei: i64 = 0
+    while ei < nexprs {
+        let ex = hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 == expr_id {
+            return false
+        }
+        if (ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL) &&
+           (ex.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+           ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.funcs.len() {
+            let par_mask = eff_scoped_par_cb_mask(hir, ex.data0)
+            if par_mask != 0 {
+                let astart = hir_i64(ex.data1)
+                let alen = hir_i64(ex.data2)
+                let mut ai: i64 = 0
+                while ai < alen && (astart + ai) < hir.extra_u32.len() {
+                    if hir.extra_u32.index_get(astart + ai) == expr_id &&
+                       ai < 64 && (par_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                        return false
+                    }
+                    ai += 1
+                }
+            }
+        }
+        ei += 1
+    }
+    let mut lid: u32 = HIR_NONE
+    let mut si: i64 = 0
+    while si < hir.stmts.len() {
+        let st = hir.stmts.index_get(si)
+        if st.kind == HIR_STMT_LET && st.data1 == expr_id {
+            if st.data2 == HIR_NONE || st.data3 != HIR_NONE { return true }
+            if st.data0 != HIR_NONE {
+                if hir_i64(st.data0) >= hir.pats.len() { return true }
+                if hir.pats.index_get(hir_i64(st.data0)).kind != HIR_PAT_BIND { return true }
+            }
+            lid = st.data2
+            break
+        }
+        si += 1
+    }
+    if lid == HIR_NONE { return true }
+    let mut ci: i64 = 0
+    while ci < hir.captures.len() {
+        if hir.captures.index_get(ci).local_id == lid { return true }
+        ci += 1
+    }
+    let uses = DomainVec[u32].with_capacity(4)
+    let call_callees = DomainVec[u32].with_capacity(4)
+    defer uses.destroy()
+    defer call_callees.destroy()
+    ei = 0
+    while ei < nexprs {
+        let ex = hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_LOCAL && ex.data0 == lid {
+            uses.push(hir_u32(ei))
+        } else if ex.kind == HIR_EXPR_INDIRECT_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < nexprs {
+            let ce = hir.exprs.index_get(hir_i64(ex.data0))
+            if ce.kind == HIR_EXPR_LOCAL && ce.data0 == lid {
+                call_callees.push(ex.data0)
+            }
+        }
+        ei += 1
+    }
+    let mut ui: i64 = 0
+    while ui < uses.len() {
+        let u = uses.index_get(ui)
+        let mut matched = false
+        let mut ki: i64 = 0
+        while ki < call_callees.len() {
+            if call_callees.index_get(ki) == u {
+                matched = true
+                break
+            }
+            ki += 1
+        }
+        if !matched { return true }
+        ui += 1
+    }
+    return false
+}
+
+// ── Call-Graph Builder & Callback Contract Table ──────────────────────────────
+
+struct EffCbExpectation {
+    arg_eid: ExprId,
+    req_tag_bits: u16,
+    span: AstSpan,
+    target_fn_idx: i64,
+}
+
+struct EffScanState {
+    direct_alloc: DomainVec[bool],
+    direct_alloc_reason: DomainVec[String],
+    direct_impure: DomainVec[bool],
+    direct_impure_reason: DomainVec[String],
+    edge_from: DomainVec[i64],
+    edge_to: DomainVec[i64],
+    edge_seen: DomainMap[i64, bool],
+    cb_checks: DomainVec[EffCbExpectation],
+}
+
+fn eff_mark_alloc(st: EffScanState, fn_idx: i64, reason: String) -> void {
+    if fn_idx < 0 || fn_idx >= st.direct_alloc.len() { return }
+    if !st.direct_alloc.index_get(fn_idx) {
+        let mut da = st.direct_alloc
+        let mut dr = st.direct_alloc_reason
+        da.index_set(fn_idx, true)
+        dr.index_set(fn_idx, reason)
+    } else if str_eq(st.direct_alloc_reason.index_get(fn_idx), "") ||
+              str_eq(st.direct_alloc_reason.index_get(fn_idx), "closure body allocation") {
+        let mut dr = st.direct_alloc_reason
+        dr.index_set(fn_idx, reason)
+    }
+}
+
+fn eff_mark_impure(st: EffScanState, fn_idx: i64, reason: String) -> void {
+    if fn_idx < 0 || fn_idx >= st.direct_impure.len() { return }
+    if !st.direct_impure.index_get(fn_idx) {
+        let mut di = st.direct_impure
+        let mut dr = st.direct_impure_reason
+        di.index_set(fn_idx, true)
+        dr.index_set(fn_idx, reason)
+    } else if str_eq(st.direct_impure_reason.index_get(fn_idx), "") ||
+              str_eq(st.direct_impure_reason.index_get(fn_idx), "mutable capture") {
+        let mut dr = st.direct_impure_reason
+        dr.index_set(fn_idx, reason)
+    }
+}
+
+fn eff_add_edge(st: EffScanState, from_idx: i64, to_idx: i64, n: i64) -> void {
+    if from_idx < 0 || from_idx >= n || to_idx < 0 || to_idx >= n || from_idx == to_idx { return }
+    let key = (from_idx << 32) | to_idx
+    if st.edge_seen.contains(key) { return }
+    let _ = st.edge_seen.insert(key, true)
+    st.edge_from.push(from_idx)
+    st.edge_to.push(to_idx)
+}
+
+fn eff_push_unique_i64(vec: DomainVec[i64], val: i64) -> void {
+    let mut i: i64 = 0
+    while i < vec.len() {
+        if vec.index_get(i) == val { return }
+        i += 1
+    }
+    vec.push(val)
+}
+
+// Recursively collect all callable function targets reachable from `eid`, peeling
+// `BLOCK`/`UNSAFE`/`WITH`, `IF`, `MATCH`, `ORELSE`/`CATCH`, immutable locals,
+// non-reassigned `mut` locals, and direct tuple-field projections.
+// Returns `(all_known, any_alloc_fnptr, any_impure_fnptr)`.
+fn eff_collect_expr_targets(hir: TypedHir, eid: ExprId,
+                            local_init_expr: DomainMap[i64, u32],
+                            mut_reassigned: DomainMap[i64, bool],
+                            out_targets: DomainVec[i64],
+                            visited_eids: DomainMap[i64, bool],
+                            depth: i64) -> (bool, bool, bool) {
+    if depth >= 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() {
+        return (false, true, true)
+    }
+    let eidx = hir_i64(eid)
+    if visited_eids.contains(eidx) {
+        return (true, false, false)
+    }
+    let _ = visited_eids.insert(eidx, true)
+    let e = hir.exprs.index_get(eidx)
+
+    if e.type_id == HIR_TID_VOID || e.type_id == HIR_TID_ERROR {
+        return (true, false, false)
+    }
+    if e.kind == HIR_EXPR_FN_REF {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            eff_push_unique_i64(out_targets, hir_i64(e.data0))
+            return (true, false, false)
+        }
+        return (false, true, true)
+    }
+    if e.kind == HIR_EXPR_CLOSURE {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+            let lfid = hir.closures.index_get(hir_i64(e.data0)).lifted_fn_id
+            if lfid != HIR_NONE && hir_i64(lfid) < hir.funcs.len() {
+                eff_push_unique_i64(out_targets, hir_i64(lfid))
+                return (true, false, false)
+            }
+        }
+        return (false, true, true)
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.blocks.len() {
+            let blk = hir.blocks.index_get(hir_i64(e.data0))
+            if blk.tail_expr != HIR_NONE {
+                return eff_collect_expr_targets(hir, blk.tail_expr, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+            }
+            return (true, false, false)
+        }
+        return (false, true, true)
+    }
+    if e.kind == HIR_EXPR_IF {
+        let mut all_ok = true
+        let mut any_alloc = false
+        let mut any_impure = false
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.blocks.len() {
+            let tblk = hir.blocks.index_get(hir_i64(e.data1))
+            if tblk.tail_expr != HIR_NONE {
+                let (k1, a1, p1) = eff_collect_expr_targets(hir, tblk.tail_expr, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+                if !k1 { all_ok = false }
+                if a1 { any_alloc = true }
+                if p1 { any_impure = true }
+            }
+        }
+        if e.data2 != HIR_NONE {
+            let (k2, a2, p2) = eff_collect_expr_targets(hir, e.data2, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+            if !k2 { all_ok = false }
+            if a2 { any_alloc = true }
+            if p2 { any_impure = true }
+        }
+        return (all_ok, any_alloc, any_impure)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let mut all_ok = true
+        let mut any_alloc = false
+        let mut any_impure = false
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let base = hir_i64(e.data1) + k * 3
+            if base + 2 >= hir.extra_u32.len() { break }
+            let body_e = hir.extra_u32.index_get(base + 2)
+            if body_e != HIR_NONE {
+                let (ka, aa, pa) = eff_collect_expr_targets(hir, body_e, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+                if !ka { all_ok = false }
+                if aa { any_alloc = true }
+                if pa { any_impure = true }
+            }
+            k += 1
+        }
+        return (all_ok, any_alloc, any_impure)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let mut all_ok = true
+        let mut any_alloc = false
+        let mut any_impure = false
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+            let mut lhs = hir.exprs.index_get(hir_i64(e.data0))
+            if lhs.kind == HIR_EXPR_LOCAL && lhs.data0 != HIR_NONE && !mut_reassigned.contains(hir_i64(lhs.data0)) {
+                if let Some(linit) = local_init_expr.get(hir_i64(lhs.data0)) {
+                    if linit != HIR_NONE && hir_i64(linit) < hir.exprs.len() {
+                        lhs = hir.exprs.index_get(hir_i64(linit))
+                    }
+                }
+            }
+            let mut handled_lhs = false
+            if lhs.kind == HIR_EXPR_ENUM_CTOR && lhs.data1 != HIR_NONE && hir_i64(lhs.data1) < hir.exprs.len() {
+                let tag = hir.pool.sym_text(lhs.data0)
+                if str_eq(tag, "Some") || str_eq(tag, "Ok") {
+                    let (kl, al, pl) = eff_collect_expr_targets(hir, lhs.data1, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+                    if !kl { all_ok = false }
+                    if al { any_alloc = true }
+                    if pl { any_impure = true }
+                    handled_lhs = true
+                }
+            }
+            if !handled_lhs && lhs.type_id != HIR_NONE {
+                let lrow = hir.pool.type_row(lhs.type_id)
+                let inner_ty = if lrow.kind == HIR_TY_OPT || lrow.kind == HIR_TY_RES { lrow.first } else { HIR_NONE }
+                if inner_ty != HIR_NONE {
+                    let irow = hir.pool.type_row(inner_ty)
+                    if irow.kind == HIR_TY_FNPTR {
+                        if (irow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { any_alloc = true }
+                        if (irow.tag_bits & HIR_FN_KIND_PURE) == 0 { any_impure = true }
+                    } else if irow.kind == HIR_TY_CLOSURE {
+                        all_ok = false
+                        any_alloc = true
+                        any_impure = true
+                    }
+                }
+            }
+        }
+        if e.data1 != HIR_NONE {
+            let (kr, ar, pr) = eff_collect_expr_targets(hir, e.data1, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+            if !kr { all_ok = false }
+            if ar { any_alloc = true }
+            if pr { any_impure = true }
+        }
+        return (all_ok, any_alloc, any_impure)
+    }
+    if e.kind == HIR_EXPR_LOCAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.locals.len() {
+        let lid_i = hir_i64(e.data0)
+        let loc = hir.locals.index_get(lid_i)
+        if loc.is_effects_of_cb {
+            return (true, false, false)
+        }
+        if !mut_reassigned.contains(lid_i) {
+            if let Some(init_eid) = local_init_expr.get(lid_i) {
+                return eff_collect_expr_targets(hir, init_eid, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+            }
+            if !loc.is_mut && loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
+                let lfid = hir.closures.index_get(hir_i64(loc.closure_id)).lifted_fn_id
+                if lfid != HIR_NONE && hir_i64(lfid) < hir.funcs.len() {
+                    eff_push_unique_i64(out_targets, hir_i64(lfid))
+                    return (true, false, false)
+                }
+            }
+        }
+        if loc.type_id != HIR_NONE {
+            let lrow = hir.pool.type_row(loc.type_id)
+            if lrow.kind == HIR_TY_FNPTR {
+                return (true, (lrow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0, (lrow.tag_bits & HIR_FN_KIND_PURE) == 0)
+            }
+            if lrow.kind == HIR_TY_CLOSURE && lrow.second != HIR_NONE && hir_i64(lrow.second) < hir.closures.len() {
+                let lfid = hir.closures.index_get(hir_i64(lrow.second)).lifted_fn_id
+                if lfid != HIR_NONE && hir_i64(lfid) < hir.funcs.len() {
+                    eff_push_unique_i64(out_targets, hir_i64(lfid))
+                }
+            }
+        }
+        return (false, true, true)
+    }
+    if e.kind == HIR_EXPR_FIELD && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+        let base_e = hir.exprs.index_get(hir_i64(e.data0))
+        // Direct tuple projection `p.0` on an immutable local initialized to a tuple literal.
+        let mut tup_eid = HIR_NONE
+        if base_e.kind == HIR_EXPR_TUPLE_LIT {
+            tup_eid = e.data0
+        } else if base_e.kind == HIR_EXPR_LOCAL && base_e.data0 != HIR_NONE && !mut_reassigned.contains(hir_i64(base_e.data0)) {
+            if let Some(init_id) = local_init_expr.get(hir_i64(base_e.data0)) {
+                if init_id != HIR_NONE && hir_i64(init_id) < hir.exprs.len() &&
+                   hir.exprs.index_get(hir_i64(init_id)).kind == HIR_EXPR_TUPLE_LIT {
+                    tup_eid = init_id
+                }
+            }
+        }
+        if tup_eid != HIR_NONE {
+            let te = hir.exprs.index_get(hir_i64(tup_eid))
+            let fidx = hir_i64(e.data2)
+            if fidx >= 0 && fidx < hir_i64(te.data1) && (hir_i64(te.data0) + fidx) < hir.extra_u32.len() {
+                let elem_e = hir.extra_u32.index_get(hir_i64(te.data0) + fidx)
+                return eff_collect_expr_targets(hir, elem_e, local_init_expr, mut_reassigned, out_targets, visited_eids, depth + 1)
+            }
+        }
+    }
+    if e.type_id != HIR_NONE {
+        let erow = hir.pool.type_row(e.type_id)
+        if erow.kind == HIR_TY_FNPTR {
+            return (true, (erow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0, (erow.tag_bits & HIR_FN_KIND_PURE) == 0)
+        }
+        if erow.kind == HIR_TY_CLOSURE && erow.second != HIR_NONE && hir_i64(erow.second) < hir.closures.len() {
+            let lfid = hir.closures.index_get(hir_i64(erow.second)).lifted_fn_id
+            if lfid != HIR_NONE && hir_i64(lfid) < hir.funcs.len() {
+                eff_push_unique_i64(out_targets, hir_i64(lfid))
+            }
+        }
+    }
+    return (false, true, true)
+}
+
+fn eff_record_cb_expectation_depth(hir: TypedHir, st: EffScanState, arg_eid: ExprId,
+                                   exp_ty: TypeId, span: AstSpan,
+                                   local_init_expr: DomainMap[i64, u32],
+                                   mut_reassigned: DomainMap[i64, bool],
+                                   depth: i64) -> void {
+    if depth >= 12 || exp_ty == HIR_NONE || arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return }
+    let erow = hir.pool.type_row(exp_ty)
+    // Case 1: Explicit `fn(...)` type with `@no_alloc` / `@pure` contract -> collect ALL targets.
+    if erow.kind == HIR_TY_FNPTR {
+        let req = erow.tag_bits & (HIR_FN_KIND_NO_ALLOC | HIR_FN_KIND_PURE)
+        if req == 0 { return }
+        let targets = DomainVec[i64].with_capacity(4)
+        let vis = DomainMap[i64, bool].with_capacity(8)
+        defer targets.destroy()
+        defer vis.destroy()
+        let (all_known, any_alloc, any_impure) = eff_collect_expr_targets(hir, arg_eid, local_init_expr, mut_reassigned, targets, vis, 0)
+        let mut ti: i64 = 0
+        while ti < targets.len() {
+            st.cb_checks.push(EffCbExpectation {
+                arg_eid: arg_eid,
+                req_tag_bits: req,
+                span: span,
+                target_fn_idx: targets.index_get(ti),
+            })
+            ti += 1
+        }
+        let mut unk_req: u16 = 0
+        if (req & HIR_FN_KIND_NO_ALLOC) != 0 && (!all_known || any_alloc) {
+            unk_req = unk_req | HIR_FN_KIND_NO_ALLOC
+        }
+        if (req & HIR_FN_KIND_PURE) != 0 && (!all_known || any_impure) {
+            unk_req = unk_req | HIR_FN_KIND_PURE
+        }
+        if unk_req != 0 {
+            st.cb_checks.push(EffCbExpectation {
+                arg_eid: arg_eid,
+                req_tag_bits: unk_req,
+                span: span,
+                target_fn_idx: -1,
+            })
+        }
+        return
+    }
+    // Case 2: Compound expected types (`TUPLE`, `ARRAY`, `SLICE`, `OPT`, `RES`, `STRUCT`).
+    if erow.kind != HIR_TY_TUPLE && erow.kind != HIR_TY_ARRAY && erow.kind != HIR_TY_SLICE &&
+       erow.kind != HIR_TY_SLICE_MUT && erow.kind != HIR_TY_OPT && erow.kind != HIR_TY_RES &&
+       erow.kind != HIR_TY_STRUCT {
+        return
+    }
+    let ae = hir.exprs.index_get(hir_i64(arg_eid))
+    if ae.kind == HIR_EXPR_BLOCK || ae.kind == HIR_EXPR_UNSAFE || ae.kind == HIR_EXPR_WITH {
+        if ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.blocks.len() {
+            let blk = hir.blocks.index_get(hir_i64(ae.data0))
+            if blk.tail_expr != HIR_NONE {
+                eff_record_cb_expectation_depth(hir, st, blk.tail_expr, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+            }
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_IF {
+        if ae.data1 != HIR_NONE && hir_i64(ae.data1) < hir.blocks.len() {
+            let tblk = hir.blocks.index_get(hir_i64(ae.data1))
+            if tblk.tail_expr != HIR_NONE {
+                eff_record_cb_expectation_depth(hir, st, tblk.tail_expr, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+            }
+        }
+        if ae.data2 != HIR_NONE {
+            eff_record_cb_expectation_depth(hir, st, ae.data2, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_MATCH {
+        let mut k: i64 = 0
+        while k < hir_i64(ae.data2) {
+            let base = hir_i64(ae.data1) + k * 3
+            if base + 2 >= hir.extra_u32.len() { break }
+            let body_e = hir.extra_u32.index_get(base + 2)
+            if body_e != HIR_NONE {
+                eff_record_cb_expectation_depth(hir, st, body_e, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+            }
+            k += 1
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_LOCAL && ae.data0 != HIR_NONE && !mut_reassigned.contains(hir_i64(ae.data0)) {
+        if let Some(init_eid) = local_init_expr.get(hir_i64(ae.data0)) {
+            eff_record_cb_expectation_depth(hir, st, init_eid, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_ORELSE || ae.kind == HIR_EXPR_CATCH {
+        if ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.exprs.len() {
+            let lhs = hir.exprs.index_get(hir_i64(ae.data0))
+            if lhs.kind == HIR_EXPR_ENUM_CTOR && lhs.data1 != HIR_NONE && hir_i64(lhs.data1) < hir.exprs.len() {
+                let tag = hir.pool.sym_text(lhs.data0)
+                if str_eq(tag, "Some") || str_eq(tag, "Ok") {
+                    eff_record_cb_expectation_depth(hir, st, lhs.data1, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+                }
+            }
+        }
+        if ae.data1 != HIR_NONE {
+            eff_record_cb_expectation_depth(hir, st, ae.data1, exp_ty, span, local_init_expr, mut_reassigned, depth + 1)
+        }
+        return
+    }
+    if erow.kind == HIR_TY_TUPLE && ae.kind == HIR_EXPR_TUPLE_LIT {
+        let mut k: i64 = 0
+        while k < hir_i64(ae.data1) && k < hir_i64(erow.extra_len) {
+            let idx = hir_i64(ae.data0) + k
+            if idx >= hir.extra_u32.len() { break }
+            let sub = hir.extra_u32.index_get(idx)
+            let ety = hir.pool.extra_at(erow.extra_start + hir_u32(k))
+            eff_record_cb_expectation_depth(hir, st, sub, ety, span, local_init_expr, mut_reassigned, depth + 1)
+            k += 1
+        }
+        return
+    }
+    if (erow.kind == HIR_TY_ARRAY || erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT) && ae.kind == HIR_EXPR_ARRAY_LIT {
+        if (ae.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            if ae.data2 != HIR_NONE {
+                eff_record_cb_expectation_depth(hir, st, ae.data2, erow.first, span, local_init_expr, mut_reassigned, depth + 1)
+            }
+        } else {
+            let mut k: i64 = 0
+            while k < hir_i64(ae.data1) {
+                let idx = hir_i64(ae.data0) + k
+                if idx >= hir.extra_u32.len() { break }
+                let sub = hir.extra_u32.index_get(idx)
+                eff_record_cb_expectation_depth(hir, st, sub, erow.first, span, local_init_expr, mut_reassigned, depth + 1)
+                k += 1
+            }
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_ENUM_CTOR && ae.data1 != HIR_NONE && hir_i64(ae.data1) < hir.exprs.len() {
+        let tag_str = hir.pool.sym_text(ae.data0)
+        if erow.kind == HIR_TY_OPT && str_eq(tag_str, "Some") {
+            eff_record_cb_expectation_depth(hir, st, ae.data1, erow.first, span, local_init_expr, mut_reassigned, depth + 1)
+        } else if erow.kind == HIR_TY_RES && str_eq(tag_str, "Ok") {
+            eff_record_cb_expectation_depth(hir, st, ae.data1, erow.first, span, local_init_expr, mut_reassigned, depth + 1)
+        } else if erow.kind == HIR_TY_RES && str_eq(tag_str, "Err") {
+            eff_record_cb_expectation_depth(hir, st, ae.data1, erow.second, span, local_init_expr, mut_reassigned, depth + 1)
+        }
+        return
+    }
+    if erow.kind == HIR_TY_STRUCT && ae.kind == HIR_EXPR_STRUCT_LIT {
+        let sdef = if erow.def_id != HIR_NONE { erow.def_id } else { eff_base_type_def_id(hir, exp_ty) }
+        if sdef != HIR_NONE && hir_i64(sdef) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(sdef))
+            let stargs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len))
+            let mut tai: i64 = 0
+            while tai < hir_i64(erow.extra_len) {
+                stargs.push(hir.pool.extra_at(erow.extra_start + hir_u32(tai)))
+                tai += 1
+            }
+            let do_subst = eff_targs_are_concrete(hir, stargs)
+            let mut k: i64 = 0
+            while k < hir_i64(ae.data2) && k < hir_i64(td.field_len) {
+                let idx = hir_i64(ae.data1) + k
+                if idx >= hir.extra_u32.len() || (hir_i64(td.field_start) + k) >= hir.fields.len() { break }
+                let sub = hir.extra_u32.index_get(idx)
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + k)
+                let fty = if do_subst { hir_subst_type_list(hir, fd.type_id, stargs) } else { fd.type_id }
+                eff_record_cb_expectation_depth(hir, st, sub, fty, span, local_init_expr, mut_reassigned, depth + 1)
+                k += 1
+            }
+            stargs.destroy()
+        }
+    }
+}
+
+fn eff_record_cb_expectation(hir: TypedHir, st: EffScanState, arg_eid: ExprId,
+                             exp_ty: TypeId, span: AstSpan,
+                             local_init_expr: DomainMap[i64, u32],
+                             mut_reassigned: DomainMap[i64, bool]) -> void {
+    eff_record_cb_expectation_depth(hir, st, arg_eid, exp_ty, span, local_init_expr, mut_reassigned, 0)
+}
+
+fn eff_handle_effects_of_arg(hir: TypedHir, st: EffScanState, owner_idx: i64,
+                             ae_id: ExprId, callee_name: String,
+                             local_init_expr: DomainMap[i64, u32],
+                             mut_reassigned: DomainMap[i64, bool]) -> void {
+    if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return }
+    let ae = hir.exprs.index_get(hir_i64(ae_id))
+    if ae.kind == HIR_EXPR_LOCAL && ae.data0 != HIR_NONE && hir_i64(ae.data0) < hir.locals.len() {
+        if hir.locals.index_get(hir_i64(ae.data0)).is_effects_of_cb { return }
+    }
+    let targets = DomainVec[i64].with_capacity(4)
+    let vis = DomainMap[i64, bool].with_capacity(8)
+    defer targets.destroy()
+    defer vis.destroy()
+    let (all_known, any_alloc, any_impure) = eff_collect_expr_targets(hir, ae_id, local_init_expr, mut_reassigned, targets, vis, 0)
+    let mut ti: i64 = 0
+    while ti < targets.len() {
+        eff_add_edge(st, owner_idx, targets.index_get(ti), hir.funcs.len())
+        ti += 1
+    }
+    if !all_known || any_alloc {
+        eff_mark_alloc(st, owner_idx, callee_name + "(callback)")
+    }
+    if !all_known || any_impure {
+        eff_mark_impure(st, owner_idx, callee_name + "(callback)")
+    }
+}
+
+fn eff_targs_are_concrete(hir: TypedHir, targs: DomainVec[u32]) -> bool {
+    let mut i: i64 = 0
+    while i < targs.len() {
+        let tid = targs.index_get(i)
+        if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+        let r = hir.pool.type_row(tid)
+        if r.kind == HIR_TY_PARAM || r.kind == HIR_TY_INFER || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_UNKNOWN {
+            return false
+        }
+        i += 1
+    }
+    return targs.len() > 0
+}
+
+fn eff_add_type_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
+                           root_tid: TypeId, drop_by_type_key: DomainMap[String, i64],
+                           owner_seen_tys: DomainMap[i64, bool]) -> void {
+    if root_tid == HIR_NONE || drop_by_type_key.len() == 0 { return }
+    let root_key = hir_i64(root_tid)
+    if owner_seen_tys.contains(root_key) { return }
+    let _ = owner_seen_tys.insert(root_key, true)
+    let r0 = hir.pool.type_row(root_tid)
+    if r0.kind != HIR_TY_STRUCT && r0.kind != HIR_TY_ENUM && r0.kind != HIR_TY_TUPLE &&
+       r0.kind != HIR_TY_ARRAY && r0.kind != HIR_TY_OPT && r0.kind != HIR_TY_RES {
+        return
+    }
+    let n = hir.funcs.len()
+    let work = DomainVec[u32].with_capacity(8)
+    let seen = DomainMap[i64, bool].with_capacity(8)
+    defer work.destroy()
+    defer seen.destroy()
+    work.push(root_tid)
+    let mut steps: i64 = 0
+    while let Some(tid) = work.pop() {
+        if steps >= 128 { break }
+        steps += 1
+        if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { continue }
+        let tkey_id = hir_i64(tid)
+        if seen.contains(tkey_id) { continue }
+        let _ = seen.insert(tkey_id, true)
+        let row = hir.pool.type_row(tid)
+        // Only owning aggregate types can run Drop.
+        if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM && row.kind != HIR_TY_TUPLE &&
+           row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_OPT && row.kind != HIR_TY_RES {
+            continue
+        }
+        let ckey = hir.pool.canonical_type_key(tid)
+        if !str_eq(ckey, "") {
+            if let Some(drop_fid) = drop_by_type_key.get(ckey) {
+                eff_add_edge(st, owner_idx, drop_fid, n)
+            }
+        }
+        if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT {
+            if row.first != HIR_NONE { work.push(row.first) }
+        } else if row.kind == HIR_TY_RES {
+            if row.first != HIR_NONE { work.push(row.first) }
+            if row.second != HIR_NONE { work.push(row.second) }
+        } else if row.kind == HIR_TY_TUPLE {
+            let mut ei: i64 = 0
+            while ei < hir_i64(row.extra_len) {
+                let elem = hir.pool.extra_at(row.extra_start + hir_u32(ei))
+                if elem != HIR_NONE { work.push(elem) }
+                ei += 1
+            }
+        } else if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+            let targs = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+            let mut ai: i64 = 0
+            while ai < hir_i64(row.extra_len) {
+                targs.push(hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+                ai += 1
+            }
+            let do_subst = eff_targs_are_concrete(hir, targs)
+            let def_id = if row.def_id != HIR_NONE { row.def_id } else { eff_base_type_def_id(hir, tid) }
+            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def_id))
+                if row.kind == HIR_TY_STRUCT {
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= hir.fields.len() { break }
+                        let fd = hir.fields.index_get(fidx)
+                        let fty = if do_subst { hir_subst_type_list(hir, fd.type_id, targs) } else { fd.type_id }
+                        if fty != HIR_NONE { work.push(fty) }
+                        fi += 1
+                    }
+                } else {
+                    let mut vi: i64 = 0
+                    while vi < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vi
+                        if vidx >= hir.variants.len() { break }
+                        let vd = hir.variants.index_get(vidx)
+                        let mut pi: i64 = 0
+                        while pi < hir_i64(vd.payload_len) {
+                            let pidx = hir_i64(vd.payload_start) + pi
+                            if pidx >= hir.extra_u32.len() { break }
+                            let raw_pty = hir.extra_u32.index_get(pidx)
+                            let pty = if do_subst { hir_subst_type_list(hir, raw_pty, targs) } else { raw_pty }
+                            if pty != HIR_NONE { work.push(pty) }
+                            pi += 1
+                        }
+                        vi += 1
+                    }
+                }
+            }
+            targs.destroy()
+        }
+    }
+}
+
+fn eff_add_pat_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
+                          pat_id: PatId, drop_by_type_key: DomainMap[String, i64],
+                          owner_seen_tys: DomainMap[i64, bool]) -> void {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() || drop_by_type_key.len() == 0 { return }
+    let work = DomainVec[u32].with_capacity(4)
+    let seen = DomainMap[i64, bool].with_capacity(8)
+    defer work.destroy()
+    defer seen.destroy()
+    work.push(pat_id)
+    let mut steps: i64 = 0
+    while let Some(pid) = work.pop() {
+        if steps >= 128 { break }
+        steps += 1
+        if pid == HIR_NONE || hir_i64(pid) >= hir.pats.len() { continue }
+        let pid_i = hir_i64(pid)
+        if seen.contains(pid_i) { continue }
+        let _ = seen.insert(pid_i, true)
+        let p = hir.pats.index_get(pid_i)
+        if p.kind == HIR_PAT_BIND {
+            if p.local_id != HIR_NONE && hir_i64(p.local_id) < hir.locals.len() {
+                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, drop_by_type_key, owner_seen_tys)
+            } else if p.type_id != HIR_NONE {
+                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, drop_by_type_key, owner_seen_tys)
+            }
+        } else if p.kind == HIR_PAT_WILDCARD {
+            if p.type_id != HIR_NONE {
+                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, drop_by_type_key, owner_seen_tys)
+            }
+        } else if p.kind == HIR_PAT_VARIANT {
+            let sub_len = builtin.to[i64](p.flags)
+            let mut k: i64 = 0
+            while k < sub_len {
+                let idx = hir_i64(p.data1) + k
+                if idx >= hir.extra_u32.len() { break }
+                let sub = hir.extra_u32.index_get(idx)
+                if sub != HIR_NONE { work.push(sub) }
+                k += 1
+            }
+        } else if p.kind == HIR_PAT_STRUCT {
+            let pair_cnt = builtin.to[i64](p.flags)
+            let mut k: i64 = 0
+            while k < pair_cnt {
+                let idx = hir_i64(p.data0) + k * 2 + 1
+                if idx >= hir.extra_u32.len() { break }
+                let sub = hir.extra_u32.index_get(idx)
+                if sub != HIR_NONE { work.push(sub) }
+                k += 1
+            }
+        } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR || p.kind == HIR_PAT_SLICE {
+            if p.kind == HIR_PAT_SLICE && p.local_id != HIR_NONE && hir_i64(p.local_id) < hir.locals.len() {
+                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, drop_by_type_key, owner_seen_tys)
+            }
+            let mut k: i64 = 0
+            while k < hir_i64(p.data1) {
+                let idx = hir_i64(p.data0) + k
+                if idx >= hir.extra_u32.len() { break }
+                let sub = hir.extra_u32.index_get(idx)
+                if sub != HIR_NONE { work.push(sub) }
+                k += 1
+            }
+        }
+    }
+}
+
+fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
+                      root_block: u32, root_expr: ExprId, owner_ret_ty: TypeId,
+                      drop_by_type_key: DomainMap[String, i64],
+                      owner_seen_tys: DomainMap[i64, bool]) -> void {
+    let n = hir.funcs.len()
+    let block_work = DomainVec[u32].with_capacity(8)
+    let expr_work = DomainVec[u32].with_capacity(16)
+    let local_init_expr = DomainMap[i64, u32].with_capacity(8)
+    let mut_reassigned = DomainMap[i64, bool].with_capacity(8)
+    let visited_expr = DomainMap[i64, bool].with_capacity(32)
+    defer block_work.destroy()
+    defer expr_work.destroy()
+    defer local_init_expr.destroy()
+    defer mut_reassigned.destroy()
+    defer visited_expr.destroy()
+
+    // First pass over statements in this body (without entering closures) to record
+    // local initializers and detect any reassigned or mutably-captured locals.
+    let pre_blocks = DomainVec[u32].with_capacity(8)
+    let pre_exprs = DomainVec[u32].with_capacity(16)
+    let pre_seen = DomainMap[i64, bool].with_capacity(32)
+    defer pre_blocks.destroy()
+    defer pre_exprs.destroy()
+    defer pre_seen.destroy()
+    if root_block != HIR_NONE && hir_i64(root_block) < hir.blocks.len() {
+        pre_blocks.push(root_block)
+    }
+    if root_expr != HIR_NONE && hir_i64(root_expr) < hir.exprs.len() {
+        pre_exprs.push(root_expr)
+    }
+    while pre_blocks.len() > 0 || pre_exprs.len() > 0 {
+        while let Some(bid) = pre_blocks.pop() {
+            if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
+            let blk = hir.blocks.index_get(hir_i64(bid))
+            let mut si: i64 = 0
+            while si < hir_i64(blk.stmt_len) {
+                let sidx = hir_i64(blk.stmt_start) + si
+                if sidx >= hir.extra_u32.len() { break }
+                let sid = hir.extra_u32.index_get(sidx)
+                if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+                    let s = hir.stmts.index_get(hir_i64(sid))
+                    if s.kind == HIR_STMT_LET {
+                        if s.data2 != HIR_NONE && hir_i64(s.data2) < hir.locals.len() && s.data1 != HIR_NONE {
+                            let _ = local_init_expr.insert(hir_i64(s.data2), s.data1)
+                        }
+                        if s.data1 != HIR_NONE { pre_exprs.push(s.data1) }
+                        if s.data3 != HIR_NONE { pre_blocks.push(s.data3) }
+                    } else if s.kind == HIR_STMT_ASSIGN {
+                        if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
+                            let le = hir.exprs.index_get(hir_i64(s.data1))
+                            if le.kind == HIR_EXPR_LOCAL && le.data0 != HIR_NONE {
+                                let _ = mut_reassigned.insert(hir_i64(le.data0), true)
+                            }
+                            pre_exprs.push(s.data1)
+                        }
+                        if s.data2 != HIR_NONE { pre_exprs.push(s.data2) }
+                    } else if s.kind == HIR_STMT_WHILE || s.kind == HIR_STMT_FOR {
+                        if s.data1 != HIR_NONE { pre_blocks.push(s.data1) }
+                    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_RETURN ||
+                              s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+                        if s.data0 != HIR_NONE { pre_exprs.push(s.data0) }
+                    }
+                }
+                si += 1
+            }
+            if blk.tail_expr != HIR_NONE { pre_exprs.push(blk.tail_expr) }
+        }
+        while let Some(eid) = pre_exprs.pop() {
+            if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { continue }
+            let eidx = hir_i64(eid)
+            if pre_seen.contains(eidx) { continue }
+            let _ = pre_seen.insert(eidx, true)
+            let e = hir.exprs.index_get(eidx)
+            if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { pre_blocks.push(e.data0) }
+            } else if e.kind == HIR_EXPR_IF {
+                if e.data1 != HIR_NONE { pre_blocks.push(e.data1) }
+                if e.data2 != HIR_NONE { pre_exprs.push(e.data2) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+                if e.data0 != HIR_NONE { pre_exprs.push(e.data0) }
+                if e.data1 != HIR_NONE { pre_exprs.push(e.data1) }
+            } else if e.kind == HIR_EXPR_CLOSURE {
+                if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+                    let ci = hir.closures.index_get(hir_i64(e.data0))
+                    let mut cpi: i64 = 0
+                    while cpi < hir_i64(ci.capture_len) {
+                        let cap = hir.captures.index_get(hir_i64(ci.capture_start) + cpi)
+                        if cap.by_mut { let _ = mut_reassigned.insert(hir_i64(cap.local_id), true) }
+                        cpi += 1
+                    }
+                }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE {
+                        if hir_i64(sub) < hir.exprs.len() {
+                            let se = hir.exprs.index_get(hir_i64(sub))
+                            if (se.flags & HIR_EFLAG_MUT_ARG) != 0 && se.kind == HIR_EXPR_LOCAL && se.data0 != HIR_NONE {
+                                let _ = mut_reassigned.insert(hir_i64(se.data0), true)
+                            }
+                        }
+                        pre_exprs.push(sub)
+                    }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_MATCH {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let base = hir_i64(e.data1) + k * 3
+                    if base + 2 >= hir.extra_u32.len() { break }
+                    let body_e = hir.extra_u32.index_get(base + 2)
+                    if body_e != HIR_NONE { pre_exprs.push(body_e) }
+                    k += 1
+                }
+            }
+        }
+    }
+
+    // Main effect walk over statements and expressions in this body.
+    if root_block != HIR_NONE && hir_i64(root_block) < hir.blocks.len() {
+        block_work.push(root_block)
+    }
+    if root_expr != HIR_NONE && hir_i64(root_expr) < hir.exprs.len() {
+        expr_work.push(root_expr)
+    }
+    while block_work.len() > 0 || expr_work.len() > 0 {
+        while let Some(bid) = block_work.pop() {
+            if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
+            let blk = hir.blocks.index_get(hir_i64(bid))
+            if blk.tail_expr != HIR_NONE {
+                expr_work.push(blk.tail_expr)
+                if bid == root_block {
+                    if owner_ret_ty == HIR_TID_VOID && hir_i64(blk.tail_expr) < hir.exprs.len() {
+                        eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(blk.tail_expr)).type_id, drop_by_type_key, owner_seen_tys)
+                    }
+                    eff_record_cb_expectation(hir, st, blk.tail_expr, owner_ret_ty, blk.span, local_init_expr, mut_reassigned)
+                }
+            }
+            let mut si: i64 = 0
+            while si < hir_i64(blk.stmt_len) {
+                let sidx = hir_i64(blk.stmt_start) + si
+                if sidx >= hir.extra_u32.len() { break }
+                let sid = hir.extra_u32.index_get(sidx)
+                if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+                    let s = hir.stmts.index_get(hir_i64(sid))
+                    if s.kind == HIR_STMT_LET {
+                        if s.data2 != HIR_NONE && hir_i64(s.data2) < hir.locals.len() {
+                            eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(s.data2)).type_id, drop_by_type_key, owner_seen_tys)
+                        }
+                        if s.data0 != HIR_NONE {
+                            eff_add_pat_drop_edges(hir, st, owner_idx, s.data0, drop_by_type_key, owner_seen_tys)
+                        }
+                        if s.type_id != HIR_NONE {
+                            eff_add_type_drop_edges(hir, st, owner_idx, s.type_id, drop_by_type_key, owner_seen_tys)
+                        }
+                        if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
+                            eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data1)).type_id, drop_by_type_key, owner_seen_tys)
+                            eff_record_cb_expectation(hir, st, s.data1, s.type_id, s.span, local_init_expr, mut_reassigned)
+                            expr_work.push(s.data1)
+                        }
+                        if s.data3 != HIR_NONE { block_work.push(s.data3) }
+                    } else if s.kind == HIR_STMT_ASSIGN {
+                        if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
+                            let lhs_ty = hir.exprs.index_get(hir_i64(s.data1)).type_id
+                            if hir_i64(s.data0) == TOK_PLUS_EQ && lhs_ty == HIR_TID_STRING {
+                                eff_mark_alloc(st, owner_idx, "string concatenation (+=)")
+                            }
+                            if s.data2 != HIR_NONE {
+                                eff_record_cb_expectation(hir, st, s.data2, lhs_ty, s.span, local_init_expr, mut_reassigned)
+                            }
+                            expr_work.push(s.data1)
+                        }
+                        if s.data2 != HIR_NONE { expr_work.push(s.data2) }
+                    } else if s.kind == HIR_STMT_RETURN {
+                        if s.data0 != HIR_NONE {
+                            eff_record_cb_expectation(hir, st, s.data0, owner_ret_ty, s.span, local_init_expr, mut_reassigned)
+                            expr_work.push(s.data0)
+                        }
+                    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+                        if s.data0 != HIR_NONE {
+                            if s.kind == HIR_STMT_EXPR && hir_i64(s.data0) < hir.exprs.len() {
+                                eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data0)).type_id, drop_by_type_key, owner_seen_tys)
+                            }
+                            expr_work.push(s.data0)
+                        }
+                    } else if s.kind == HIR_STMT_WHILE {
+                        if s.data0 != HIR_NONE { expr_work.push(s.data0) }
+                        if s.data2 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, s.data2, drop_by_type_key, owner_seen_tys) }
+                        if s.data1 != HIR_NONE { block_work.push(s.data1) }
+                    } else if s.kind == HIR_STMT_FOR {
+                        if s.data0 != HIR_NONE { expr_work.push(s.data0) }
+                        if s.data1 != HIR_NONE { block_work.push(s.data1) }
+                        if s.data2 != HIR_NONE { expr_work.push(s.data2) }
+                    }
+                }
+                si += 1
+            }
+        }
+        while let Some(eid) = expr_work.pop() {
+            if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { continue }
+            let eidx = hir_i64(eid)
+            if visited_expr.contains(eidx) { continue }
+            let _ = visited_expr.insert(eidx, true)
+            let e = hir.exprs.index_get(eidx)
+
+            if e.kind == HIR_EXPR_NEW {
+                eff_mark_alloc(st, owner_idx, "new allocation")
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_BINARY {
+                if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+                    eff_mark_alloc(st, owner_idx, "string concatenation (+)")
+                }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_TEMPLATE {
+                eff_mark_alloc(st, owner_idx, "string interpolation")
+                let mut k: i64 = 0
+                while k < hir_i64(e.data1) {
+                    let idx = hir_i64(e.data0) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_GLOBAL {
+                if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+                    let g = hir.globals.index_get(hir_i64(e.data0))
+                    if !g.is_const || g.is_tls {
+                        eff_mark_impure(st, owner_idx, "mutable global `" + hir.pool.sym_text(g.name_sym) + "`")
+                    }
+                }
+            } else if e.kind == HIR_EXPR_FIELD {
+                let ctx_slot = eff_is_context_slot_read(hir, e)
+                if !str_eq(ctx_slot, "") {
+                    eff_mark_impure(st, owner_idx, ctx_slot)
+                }
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_SELECT {
+                eff_mark_impure(st, owner_idx, "select")
+            } else if e.kind == HIR_EXPR_CLOSURE {
+                // Do not walk nested closure body under `owner_idx`; it is walked under `cl.lifted_fn_id`.
+                if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+                    let ci = hir.closures.index_get(hir_i64(e.data0))
+                    if ci.capture_len > 0 && eff_closure_may_escape(hir, eid) {
+                        eff_mark_alloc(st, owner_idx, "escaping closure capture")
+                    }
+                }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+                let is_builtin = (e.flags & HIR_EFLAG_BUILTIN) != 0
+                let is_trait = (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0
+                if is_builtin {
+                    if e.data3 != HIR_NONE {
+                        let bname = hir.pool.sym_text(e.data3)
+                        if eff_is_print_name(bname) {
+                            eff_mark_impure(st, owner_idx, bname)
+                        }
+                        if eff_is_alloc_builtin(bname) {
+                            eff_mark_alloc(st, owner_idx, if str_eq(bname, "$spawn") { "spawn" } else { bname })
+                            if str_eq(bname, "$spawn") {
+                                eff_mark_impure(st, owner_idx, "spawn")
+                            }
+                        }
+                        if str_eq(bname, "tick_ns") || str_starts_with(bname, "clock_") || str_starts_with(bname, "rand_") {
+                            eff_mark_impure(st, owner_idx, bname)
+                        }
+                        if eff_str_contains(bname, "_abi_select_") || str_starts_with(bname, "$kir.select") {
+                            eff_mark_impure(st, owner_idx, "select")
+                            if eff_str_contains(bname, "_abi_select_create") {
+                                eff_mark_alloc(st, owner_idx, "select")
+                            }
+                        }
+                        if (str_eq(bname, "drop") || str_eq(bname, "builtin.drop_in_place")) && e.data2 >= 1 {
+                            let astart = hir_i64(e.data1)
+                            let alen = hir_i64(e.data2)
+                            if astart >= 0 && astart < hir.extra_u32.len() {
+                                let arg0_eid = hir.extra_u32.index_get(astart)
+                                let mut drop_ty = HIR_NONE
+                                if arg0_eid != HIR_NONE && hir_i64(arg0_eid) < hir.exprs.len() {
+                                    drop_ty = hir.exprs.index_get(hir_i64(arg0_eid)).type_id
+                                }
+                                if str_eq(bname, "builtin.drop_in_place") && (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 &&
+                                   (astart + alen) < hir.extra_u32.len() {
+                                    let targ_ty = hir.extra_u32.index_get(astart + alen)
+                                    if targ_ty != HIR_NONE && !hir.pool.is_error_or_unknown(targ_ty) {
+                                        drop_ty = targ_ty
+                                    }
+                                }
+                                if drop_ty != HIR_NONE {
+                                    eff_add_type_drop_edges(hir, st, owner_idx, drop_ty, drop_by_type_key, owner_seen_tys)
+                                    let drow = hir.pool.type_row(drop_ty)
+                                    if (drow.kind == HIR_TY_PTR || drow.kind == HIR_TY_PTR_MUT || drow.kind == HIR_TY_REF) &&
+                                       drow.first != HIR_NONE {
+                                        eff_add_type_drop_edges(hir, st, owner_idx, drow.first, drop_by_type_key, owner_seen_tys)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if is_trait {
+                    if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.trait_methods.len() {
+                        let tm_idx = hir_i64(e.data3)
+                        let tm = hir.trait_methods.index_get(tm_idx)
+                        let tm_eff = eff_parse_trait_method_flags(hir, tm_idx)
+                        let tm_name = hir.pool.sym_text(tm.name_sym)
+                        if (tm_eff & HIR_EFF_NO_ALLOC) == 0 {
+                            eff_mark_alloc(st, owner_idx, "trait call `" + tm_name + "`")
+                        }
+                        if (tm_eff & HIR_EFF_PURE) == 0 {
+                            eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`")
+                        }
+                    }
+                } else if e.data0 != HIR_NONE && hir_i64(e.data0) < n {
+                    let callee_idx = hir_i64(e.data0)
+                    let cfn = hir.funcs.index_get(callee_idx)
+                    let cname = hir.pool.sym_text(cfn.name_sym)
+                    eff_add_edge(st, owner_idx, callee_idx, n)
+                    if eff_is_print_name(cname) {
+                        eff_mark_impure(st, owner_idx, cname)
+                    }
+                    if eff_is_unsafe_cell_mut_call(hir, callee_idx, cfn, e) {
+                        let ureason = if str_starts_with(cname, "UnsafeCell.") { cname } else { "UnsafeCell." + cname }
+                        eff_mark_impure(st, owner_idx, ureason)
+                    }
+                    let eff_mask = eff_get_effects_of_mask(hir, callee_idx)
+                    let alen = hir_i64(e.data2)
+                    let astart = hir_i64(e.data1)
+                    let mut ai: i64 = 0
+                    while ai < alen && (astart + ai) < hir.extra_u32.len() {
+                        let ae_id = hir.extra_u32.index_get(astart + ai)
+                        if eff_mask != 0 && ai < 64 && (eff_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                            eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, cname, local_init_expr, mut_reassigned)
+                        }
+                        if ai < hir_i64(cfn.param_len) && (hir_i64(cfn.param_start) + ai) < hir.params.len() {
+                            let pm = hir.params.index_get(hir_i64(cfn.param_start) + ai)
+                            eff_record_cb_expectation(hir, st, ae_id, pm.type_id, e.span, local_init_expr, mut_reassigned)
+                        }
+                        ai += 1
+                    }
+                }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_INDIRECT_CALL {
+                if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+                    let ce = hir.exprs.index_get(hir_i64(e.data0))
+                    let mut is_eff_cb = false
+                    let mut label = "indirect call"
+                    if ce.kind == HIR_EXPR_LOCAL && ce.data0 != HIR_NONE && hir_i64(ce.data0) < hir.locals.len() {
+                        let loc = hir.locals.index_get(hir_i64(ce.data0))
+                        is_eff_cb = loc.is_effects_of_cb
+                        label = "indirect call `" + hir.pool.sym_text(loc.name_sym) + "()`"
+                    }
+                    if !is_eff_cb {
+                        let targets = DomainVec[i64].with_capacity(4)
+                        let vis = DomainMap[i64, bool].with_capacity(8)
+                        let (all_known, any_alloc, any_impure) = eff_collect_expr_targets(hir, e.data0, local_init_expr, mut_reassigned, targets, vis, 0)
+                        let mut ti: i64 = 0
+                        while ti < targets.len() {
+                            eff_add_edge(st, owner_idx, targets.index_get(ti), n)
+                            ti += 1
+                        }
+                        targets.destroy()
+                        vis.destroy()
+                        if !all_known || any_alloc {
+                            eff_mark_alloc(st, owner_idx, label)
+                        }
+                        if !all_known || any_impure {
+                            eff_mark_impure(st, owner_idx, label)
+                        }
+                    }
+                    expr_work.push(e.data0)
+                } else if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.locals.len() {
+                    let lid_i = hir_i64(e.data3)
+                    let loc = hir.locals.index_get(lid_i)
+                    if !loc.is_effects_of_cb {
+                        let lname = hir.pool.sym_text(loc.name_sym)
+                        let mut handled_loc = false
+                        if !mut_reassigned.contains(lid_i) {
+                            if let Some(init_eid) = local_init_expr.get(lid_i) {
+                                let targets = DomainVec[i64].with_capacity(4)
+                                let vis = DomainMap[i64, bool].with_capacity(8)
+                                let (all_known, any_alloc, any_impure) = eff_collect_expr_targets(hir, init_eid, local_init_expr, mut_reassigned, targets, vis, 0)
+                                let mut ti: i64 = 0
+                                while ti < targets.len() {
+                                    eff_add_edge(st, owner_idx, targets.index_get(ti), n)
+                                    ti += 1
+                                }
+                                targets.destroy()
+                                vis.destroy()
+                                if !all_known || any_alloc { eff_mark_alloc(st, owner_idx, "indirect call `" + lname + "()`") }
+                                if !all_known || any_impure { eff_mark_impure(st, owner_idx, "indirect call `" + lname + "()`") }
+                                handled_loc = true
+                            } else if !loc.is_mut && loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
+                                let lfid = hir.closures.index_get(hir_i64(loc.closure_id)).lifted_fn_id
+                                if lfid != HIR_NONE && hir_i64(lfid) < n {
+                                    eff_add_edge(st, owner_idx, hir_i64(lfid), n)
+                                    handled_loc = true
+                                }
+                            }
+                        }
+                        if !handled_loc {
+                            let lrow = hir.pool.type_row(loc.type_id)
+                            if lrow.kind == HIR_TY_FNPTR || lrow.kind == HIR_TY_CLOSURE {
+                                let is_fnptr = lrow.kind == HIR_TY_FNPTR
+                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 {
+                                    eff_mark_alloc(st, owner_idx, "indirect call `" + lname + "()`")
+                                }
+                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_PURE) == 0 {
+                                    eff_mark_impure(st, owner_idx, "indirect call `" + lname + "()`")
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_UNARY {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE {
+                    eff_record_cb_expectation(hir, st, e.data1, e.type_id, e.span, local_init_expr, mut_reassigned)
+                    expr_work.push(e.data1)
+                }
+            } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_INDEX {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+                    expr_work.push(e.data2)
+                }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                if e.data2 != HIR_NONE {
+                    if e.type_id != HIR_NONE {
+                        let arow = hir.pool.type_row(e.type_id)
+                        if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_SLICE || arow.kind == HIR_TY_SLICE_MUT {
+                            eff_record_cb_expectation(hir, st, e.data2, arow.first, e.span, local_init_expr, mut_reassigned)
+                        }
+                    }
+                    expr_work.push(e.data2)
+                }
+            } else if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+                let srow = if e.type_id != HIR_NONE { hir.pool.type_row(e.type_id) } else { hir.pool.type_row(HIR_TID_VOID) }
+                let sdef = if srow.def_id != HIR_NONE { srow.def_id } else { eff_base_type_def_id(hir, e.type_id) }
+                let stargs = DomainVec[u32].with_capacity(hir_i64(srow.extra_len))
+                let mut tai: i64 = 0
+                while tai < hir_i64(srow.extra_len) {
+                    stargs.push(hir.pool.extra_at(srow.extra_start + hir_u32(tai)))
+                    tai += 1
+                }
+                let do_subst_s = eff_targs_are_concrete(hir, stargs)
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE {
+                        if e.kind == HIR_EXPR_STRUCT_LIT && sdef != HIR_NONE && hir_i64(sdef) < hir.types.len() {
+                            let td = hir.types.index_get(hir_i64(sdef))
+                            if k < hir_i64(td.field_len) && (hir_i64(td.field_start) + k) < hir.fields.len() {
+                                let fd = hir.fields.index_get(hir_i64(td.field_start) + k)
+                                let fty = if do_subst_s { hir_subst_type_list(hir, fd.type_id, stargs) } else { fd.type_id }
+                                eff_record_cb_expectation(hir, st, sub, fty, e.span, local_init_expr, mut_reassigned)
+                            }
+                        } else if e.kind == HIR_EXPR_ENUM_CTOR && sdef != HIR_NONE && hir_i64(sdef) < hir.types.len() {
+                            let td = hir.types.index_get(hir_i64(sdef))
+                            let mut vi: i64 = 0
+                            while vi < hir_i64(td.variant_len) {
+                                let vidx = hir_i64(td.variant_start) + vi
+                                if vidx >= hir.variants.len() { break }
+                                let vd = hir.variants.index_get(vidx)
+                                if vd.name_sym == e.data0 && k < hir_i64(vd.payload_len) && (hir_i64(vd.payload_start) + k) < hir.extra_u32.len() {
+                                    let rpty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + k)
+                                    let pty = if do_subst_s { hir_subst_type_list(hir, rpty, stargs) } else { rpty }
+                                    eff_record_cb_expectation(hir, st, sub, pty, e.span, local_init_expr, mut_reassigned)
+                                    break
+                                }
+                                vi += 1
+                            }
+                        }
+                        expr_work.push(sub)
+                    }
+                    k += 1
+                }
+                stargs.destroy()
+            } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
+                let erow = if e.type_id != HIR_NONE { hir.pool.type_row(e.type_id) } else { hir.pool.type_row(HIR_TID_VOID) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data1) {
+                    let idx = hir_i64(e.data0) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE {
+                        if e.kind == HIR_EXPR_ARRAY_LIT && (erow.kind == HIR_TY_ARRAY || erow.kind == HIR_TY_SLICE || erow.kind == HIR_TY_SLICE_MUT) {
+                            eff_record_cb_expectation(hir, st, sub, erow.first, e.span, local_init_expr, mut_reassigned)
+                        } else if e.kind == HIR_EXPR_TUPLE_LIT && erow.kind == HIR_TY_TUPLE && k < hir_i64(erow.extra_len) {
+                            let ety = hir.pool.extra_at(erow.extra_start + hir_u32(k))
+                            eff_record_cb_expectation(hir, st, sub, ety, e.span, local_init_expr, mut_reassigned)
+                        }
+                        expr_work.push(sub)
+                    }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR {
+                if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+                    let tag_str = hir.pool.sym_text(e.data0)
+                    let erow = hir.pool.type_row(e.type_id)
+                    let ek = erow.kind
+                    let is_builtin_payload = (ek == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                        (ek == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+                    if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
+                        if ek == HIR_TY_OPT && str_eq(tag_str, "Some") {
+                            eff_record_cb_expectation(hir, st, e.data1, erow.first, e.span, local_init_expr, mut_reassigned)
+                        } else if ek == HIR_TY_RES && str_eq(tag_str, "Ok") {
+                            eff_record_cb_expectation(hir, st, e.data1, erow.first, e.span, local_init_expr, mut_reassigned)
+                        } else if ek == HIR_TY_RES && str_eq(tag_str, "Err") {
+                            eff_record_cb_expectation(hir, st, e.data1, erow.second, e.span, local_init_expr, mut_reassigned)
+                        } else if ek == HIR_TY_ENUM {
+                            let edef = if erow.def_id != HIR_NONE { erow.def_id } else { eff_base_type_def_id(hir, e.type_id) }
+                            if edef != HIR_NONE && hir_i64(edef) < hir.types.len() {
+                                let td = hir.types.index_get(hir_i64(edef))
+                                let etargs = DomainVec[u32].with_capacity(hir_i64(erow.extra_len))
+                                let mut tai: i64 = 0
+                                while tai < hir_i64(erow.extra_len) {
+                                    etargs.push(hir.pool.extra_at(erow.extra_start + hir_u32(tai)))
+                                    tai += 1
+                                }
+                                let do_subst_e = eff_targs_are_concrete(hir, etargs)
+                                let mut vi: i64 = 0
+                                while vi < hir_i64(td.variant_len) {
+                                    let vidx = hir_i64(td.variant_start) + vi
+                                    if vidx >= hir.variants.len() { break }
+                                    let vd = hir.variants.index_get(vidx)
+                                    if vd.name_sym == e.data0 && vd.payload_len > 0 && hir_i64(vd.payload_start) < hir.extra_u32.len() {
+                                        let rpty = hir.extra_u32.index_get(hir_i64(vd.payload_start))
+                                        let pty = if do_subst_e { hir_subst_type_list(hir, rpty, etargs) } else { rpty }
+                                        eff_record_cb_expectation(hir, st, e.data1, pty, e.span, local_init_expr, mut_reassigned)
+                                        break
+                                    }
+                                    vi += 1
+                                }
+                                etargs.destroy()
+                            }
+                        }
+                        expr_work.push(e.data1)
+                    }
+                }
+            } else if e.kind == HIR_EXPR_SUSPEND {
+                eff_mark_impure(st, owner_idx, "suspend")
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_FIELD_OP {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_FIELD_COMPOSE {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+                if e.data1 != 0 && e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_IF {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data3 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, e.data3, drop_by_type_key, owner_seen_tys) }
+                if e.data1 != HIR_NONE {
+                    if hir_i64(e.data1) < hir.blocks.len() {
+                        let tblk = hir.blocks.index_get(hir_i64(e.data1))
+                        if tblk.tail_expr != HIR_NONE {
+                            eff_record_cb_expectation(hir, st, tblk.tail_expr, e.type_id, e.span, local_init_expr, mut_reassigned)
+                        }
+                    }
+                    block_work.push(e.data1)
+                }
+                if e.data2 != HIR_NONE {
+                    eff_record_cb_expectation(hir, st, e.data2, e.type_id, e.span, local_init_expr, mut_reassigned)
+                    expr_work.push(e.data2)
+                }
+            } else if e.kind == HIR_EXPR_MATCH {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let base = hir_i64(e.data1) + k * 3
+                    if base + 2 >= hir.extra_u32.len() { break }
+                    let pat_id = hir.extra_u32.index_get(base)
+                    let guard_e = hir.extra_u32.index_get(base + 1)
+                    let body_e = hir.extra_u32.index_get(base + 2)
+                    if pat_id != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, pat_id, drop_by_type_key, owner_seen_tys) }
+                    if guard_e != HIR_NONE { expr_work.push(guard_e) }
+                    if body_e != HIR_NONE {
+                        eff_record_cb_expectation(hir, st, body_e, e.type_id, e.span, local_init_expr, mut_reassigned)
+                        expr_work.push(body_e)
+                    }
+                    k += 1
+                }
+            }
+        }
+    }
+}
+
+// ── BFS Call-Chain Reconstruction ─────────────────────────────────────────────
+
+fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
+                        direct: DomainVec[bool], direct_reasons: DomainVec[String],
+                        fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
+                        fwd_dst: DomainVec[i64]) -> String {
+    let n = hir.funcs.len()
+    if start_idx < 0 || start_idx >= n { return "<unknown>" }
+    let visited = DomainVec[bool].with_capacity(n)
+    let parent = DomainVec[i64].with_capacity(n)
+    let queue = DomainVec[i64].with_capacity(16)
+    defer visited.destroy()
+    defer parent.destroy()
+    defer queue.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        visited.push(false)
+        parent.push(-1)
+        i += 1
+    }
+    let mut vs = visited
+    vs.index_set(start_idx, true)
+    queue.push(start_idx)
+    let mut head: i64 = 0
+    let mut found: i64 = -1
+    while head < queue.len() {
+        let u = queue.index_get(head)
+        head += 1
+        if direct.index_get(u) {
+            found = u
+            break
+        }
+        let mut e = fwd_head.index_get(u)
+        while e >= 0 {
+            let v = fwd_dst.index_get(e)
+            if v >= 0 && v < n && !visited.index_get(v) {
+                vs.index_set(v, true)
+                let mut ps = parent
+                ps.index_set(v, u)
+                queue.push(v)
+            }
+            e = fwd_next.index_get(e)
+        }
+    }
+    if found < 0 {
+        return eff_display_fn_name(hir, start_idx)
+    }
+    let path = DomainVec[i64].with_capacity(8)
+    defer path.destroy()
+    let mut cur = found
+    while cur >= 0 {
+        path.push(cur)
+        cur = parent.index_get(cur)
+    }
+    let mut chain = ""
+    let mut pi = path.len()
+    while pi > 0 {
+        pi -= 1
+        let fid = path.index_get(pi)
+        if !str_eq(chain, "") { chain = chain + " -> " }
+        chain = chain + eff_display_fn_name(hir, fid)
+    }
+    let reason = direct_reasons.index_get(found)
+    let last_name = eff_display_fn_name(hir, found)
+    if !str_eq(reason, "") && !str_eq(reason, last_name) {
+        chain = chain + " -> " + reason
+    }
+    return chain
+}
+
+fn eff_expr_may_early_exit(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if depth >= 12 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
+       e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_FN_REF ||
+       e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ {
+        return false
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.kind == HIR_EXPR_WITH && e.data1 != 0 && e.data2 != HIR_NONE &&
+           eff_expr_may_early_exit(hir, e.data2, depth + 1) {
+            return true
+        }
+        if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.blocks.len() { return true }
+        let blk = hir.blocks.index_get(hir_i64(e.data0))
+        let mut si: i64 = 0
+        while si < hir_i64(blk.stmt_len) {
+            let sidx = hir_i64(blk.stmt_start) + si
+            if sidx >= hir.extra_u32.len() { return true }
+            let sid = hir.extra_u32.index_get(sidx)
+            if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+                let s = hir.stmts.index_get(hir_i64(sid))
+                if s.kind == HIR_STMT_EMPTY {
+                    si += 1
+                    continue
+                } else if s.kind == HIR_STMT_LET {
+                    if s.data3 != HIR_NONE { return true }
+                    if s.data1 != HIR_NONE && eff_expr_may_early_exit(hir, s.data1, depth + 1) { return true }
+                } else if s.kind == HIR_STMT_EXPR {
+                    if s.data0 != HIR_NONE && eff_expr_may_early_exit(hir, s.data0, depth + 1) { return true }
+                } else if s.kind == HIR_STMT_ASSIGN {
+                    if (s.data1 != HIR_NONE && eff_expr_may_early_exit(hir, s.data1, depth + 1)) ||
+                       (s.data2 != HIR_NONE && eff_expr_may_early_exit(hir, s.data2, depth + 1)) {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+            si += 1
+        }
+        if blk.tail_expr != HIR_NONE && eff_expr_may_early_exit(hir, blk.tail_expr, depth + 1) { return true }
+        return false
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+        if e.kind == HIR_EXPR_INDIRECT_CALL &&
+           e.data0 != HIR_NONE && eff_expr_may_early_exit(hir, e.data0, depth + 1) {
+            return true
+        }
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return true }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE && eff_expr_may_early_exit(hir, sub, depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return true }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE && eff_expr_may_early_exit(hir, sub, depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            let erow = hir.pool.type_row(e.type_id)
+            let is_builtin_payload = (erow.kind == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                (erow.kind == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+            if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
+                return eff_expr_may_early_exit(hir, e.data1, depth + 1)
+            }
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_ARRAY_LIT {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return e.data2 != HIR_NONE && eff_expr_may_early_exit(hir, e.data2, depth + 1)
+        }
+        let mut k: i64 = 0
+        while k < hir_i64(e.data1) {
+            let idx = hir_i64(e.data0) + k
+            if idx >= hir.extra_u32.len() { return true }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE && eff_expr_may_early_exit(hir, sub, depth + 1) { return true }
+            k += 1
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_BINARY {
+        return (e.data1 != HIR_NONE && eff_expr_may_early_exit(hir, e.data1, depth + 1)) ||
+               (e.data2 != HIR_NONE && eff_expr_may_early_exit(hir, e.data2, depth + 1))
+    }
+    if e.kind == HIR_EXPR_UNARY {
+        return e.data1 != HIR_NONE && eff_expr_may_early_exit(hir, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST {
+        return e.data0 != HIR_NONE && eff_expr_may_early_exit(hir, e.data0, depth + 1)
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        return (e.data0 != HIR_NONE && eff_expr_may_early_exit(hir, e.data0, depth + 1)) ||
+               (e.data1 != HIR_NONE && eff_expr_may_early_exit(hir, e.data1, depth + 1)) ||
+               ((e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE && eff_expr_may_early_exit(hir, e.data2, depth + 1))
+    }
+    // Fail-closed for control-flow (`IF`/`MATCH`/`TRY`/`ORELSE`/`CATCH`/`SELECT`/`SUSPEND`),
+    // `NEW`/`TEMPLATE`/`FIELD_OP`/`FIELD_COMPOSE`, and any future/unknown expression kind.
+    return true
+}
+
+fn eff_call_arg_consumes_ownership(hir: TypedHir, e: HirExpr, arg_idx: i64) -> bool {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 == HIR_NONE { return false }
+        let bname = hir.pool.sym_text(e.data3)
+        return (str_eq(bname, "ptr_store") && arg_idx == 2) ||
+               (str_eq(bname, "builtin.forget") && arg_idx == 0)
+    }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        return false
+    }
+    if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let cfn = hir.funcs.index_get(hir_i64(e.data0))
+        if arg_idx >= 0 && arg_idx < hir_i64(cfn.param_len) &&
+           (hir_i64(cfn.param_start) + arg_idx) < hir.params.len() {
+            return hir.params.index_get(hir_i64(cfn.param_start) + arg_idx).is_move
+        }
+    }
+    return false
+}
+
+fn eff_expr_unconditionally_moves_local(hir: TypedHir, eid: ExprId, lid: u32, ret_consumed: bool, depth: i64) -> bool {
+    if depth >= 12 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_LOCAL {
+        return ret_consumed && e.data0 == lid && (e.flags & HIR_EFLAG_MOVE) != 0
+    }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        if e.kind == HIR_EXPR_WITH && e.data1 != 0 && e.data2 != HIR_NONE &&
+           eff_expr_may_early_exit(hir, e.data2, depth + 1) {
+            return false
+        }
+        return eff_block_unconditionally_moves_local(hir, e.data0, lid, ret_consumed, depth + 1)
+    }
+    if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        let mut found_move = false
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return false }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE {
+                if !found_move && eff_call_arg_consumes_ownership(hir, e, k) &&
+                   eff_expr_unconditionally_moves_local(hir, sub, lid, true, depth + 1) {
+                    found_move = true
+                } else if eff_expr_may_early_exit(hir, sub, depth + 1) {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return found_move
+    }
+    if !ret_consumed { return false }
+    if e.kind == HIR_EXPR_STRUCT_LIT || (e.kind == HIR_EXPR_ENUM_CTOR && e.data2 > 1) {
+        let mut found_move = false
+        let mut k: i64 = 0
+        while k < hir_i64(e.data2) {
+            let idx = hir_i64(e.data1) + k
+            if idx >= hir.extra_u32.len() { return false }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE {
+                if !found_move && eff_expr_unconditionally_moves_local(hir, sub, lid, true, depth + 1) {
+                    found_move = true
+                } else if eff_expr_may_early_exit(hir, sub, depth + 1) {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return found_move
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let tag_str = hir.pool.sym_text(e.data0)
+            let erow = hir.pool.type_row(e.type_id)
+            let is_builtin_payload = (erow.kind == HIR_TY_OPT && str_eq(tag_str, "Some")) ||
+                (erow.kind == HIR_TY_RES && (str_eq(tag_str, "Ok") || str_eq(tag_str, "Err")))
+            if e.data2 == 1 || (is_builtin_payload && e.data1 != 0) {
+                return eff_expr_unconditionally_moves_local(hir, e.data1, lid, true, depth + 1)
+            }
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_TUPLE_LIT || (e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) == 0) {
+        let mut found_move = false
+        let mut k: i64 = 0
+        while k < hir_i64(e.data1) {
+            let idx = hir_i64(e.data0) + k
+            if idx >= hir.extra_u32.len() { return false }
+            let sub = hir.extra_u32.index_get(idx)
+            if sub != HIR_NONE {
+                if !found_move && eff_expr_unconditionally_moves_local(hir, sub, lid, true, depth + 1) {
+                    found_move = true
+                } else if eff_expr_may_early_exit(hir, sub, depth + 1) {
+                    return false
+                }
+            }
+            k += 1
+        }
+        return found_move
+    }
+    return false
+}
+
+fn eff_block_unconditionally_moves_local(hir: TypedHir, bid: u32, lid: u32, ret_consumed: bool, depth: i64) -> bool {
+    if depth >= 12 || bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(bid))
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sidx = hir_i64(blk.stmt_start) + si
+        if sidx >= hir.extra_u32.len() { return false }
+        let sid = hir.extra_u32.index_get(sidx)
+        if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+            let s = hir.stmts.index_get(hir_i64(sid))
+            if s.kind == HIR_STMT_EMPTY {
+                si += 1
+                continue
+            }
+            if s.kind == HIR_STMT_RETURN {
+                return s.data0 != HIR_NONE && eff_expr_unconditionally_moves_local(hir, s.data0, lid, true, depth + 1)
+            }
+            if s.kind == HIR_STMT_EXPR {
+                if s.data0 != HIR_NONE && eff_expr_unconditionally_moves_local(hir, s.data0, lid, false, depth + 1) {
+                    return true
+                }
+                if s.data0 != HIR_NONE && eff_expr_may_early_exit(hir, s.data0, depth + 1) {
+                    return false
+                }
+            } else if s.kind == HIR_STMT_LET {
+                if s.data3 != HIR_NONE { return false }
+                if s.data1 != HIR_NONE && eff_expr_may_early_exit(hir, s.data1, depth + 1) { return false }
+            } else if s.kind == HIR_STMT_ASSIGN {
+                if (s.data1 != HIR_NONE && eff_expr_may_early_exit(hir, s.data1, depth + 1)) ||
+                   (s.data2 != HIR_NONE && eff_expr_may_early_exit(hir, s.data2, depth + 1)) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        si += 1
+    }
+    if blk.tail_expr != HIR_NONE {
+        return eff_expr_unconditionally_moves_local(hir, blk.tail_expr, lid, ret_consumed, depth + 1)
+    }
+    return false
+}
+
+// ── Public Pass Entrypoint ────────────────────────────────────────────────────
+
+pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
+    let n = hir.funcs.len()
+    if n == 0 { return hir }
+
+    let st = EffScanState {
+        direct_alloc: DomainVec[bool].with_capacity(n + 1),
+        direct_alloc_reason: DomainVec[String].with_capacity(n + 1),
+        direct_impure: DomainVec[bool].with_capacity(n + 1),
+        direct_impure_reason: DomainVec[String].with_capacity(n + 1),
+        edge_from: DomainVec[i64].with_capacity(n * 2 + 16),
+        edge_to: DomainVec[i64].with_capacity(n * 2 + 16),
+        edge_seen: DomainMap[i64, bool].with_capacity(n * 2 + 16),
+        cb_checks: DomainVec[EffCbExpectation].with_capacity(16),
+    }
+    defer st.direct_alloc.destroy()
+    defer st.direct_alloc_reason.destroy()
+    defer st.direct_impure.destroy()
+    defer st.direct_impure_reason.destroy()
+    defer st.edge_from.destroy()
+    defer st.edge_to.destroy()
+    defer st.edge_seen.destroy()
+    defer st.cb_checks.destroy()
+
+    let mut i: i64 = 0
+    while i < n {
+        st.direct_alloc.push(false)
+        st.direct_alloc_reason.push("")
+        st.direct_impure.push(false)
+        st.direct_impure_reason.push("")
+        i += 1
+    }
+
+    // Index Drop.drop methods (concrete and monomorphized `T$Drop.drop$m$...`) by canonical owner type key.
+    let drop_by_type_key = DomainMap[String, i64].with_capacity(16)
+    defer drop_by_type_key.destroy()
+    i = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        if !eff_is_generic_template(hir, i) {
+            let fname = hir.pool.sym_text(f.name_sym)
+            if str_eq(fname, "drop") || str_starts_with(fname, "drop$m$") || eff_str_contains(fname, ".drop$m$") {
+                let mut owner_tid = f.owner_type_id
+                if owner_tid == HIR_NONE && f.param_len > 0 && hir_i64(f.param_start) < hir.params.len() {
+                    owner_tid = hir.params.index_get(hir_i64(f.param_start)).type_id
+                }
+                if owner_tid != HIR_NONE {
+                    let tkey = hir.pool.canonical_type_key(owner_tid)
+                    if !str_eq(tkey, "") {
+                        let _ = drop_by_type_key.insert(tkey, i)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Phase 1: Seed externs, imported functions, local @io functions, and closure flags.
+    i = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        let fname = hir.pool.sym_text(f.name_sym)
+        if f.is_extern {
+            if eff_is_known_alloc_extern(fname) {
+                eff_mark_alloc(st, i, fname)
+            } else if (f.effect_flags & HIR_EFF_NO_ALLOC) == 0 && !eff_is_known_non_alloc_intrinsic(fname) {
+                eff_mark_alloc(st, i, "extern \"" + fname + "\"")
+            }
+            if eff_is_known_impure_extern(fname) {
+                eff_mark_impure(st, i, fname)
+            } else if (f.effect_flags & HIR_EFF_PURE) == 0 && !eff_is_known_pure_math_extern(fname) {
+                eff_mark_impure(st, i, "extern \"" + fname + "\"")
+            }
+        } else if f.is_imported {
+            if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                eff_mark_alloc(st, i, eff_display_fn_name(hir, i))
+            }
+            if (f.effect_flags & (HIR_EFF_IMPURE | HIR_EFF_IO)) != 0 {
+                eff_mark_impure(st, i, eff_display_fn_name(hir, i))
+            }
+        } else {
+            if eff_is_unsafe_cell_fn(hir, i) {
+                eff_mark_impure(st, i, eff_display_fn_name(hir, i))
+            }
+            if (f.effect_flags & HIR_EFF_IO) != 0 {
+                eff_mark_impure(st, i, "@io function `" + fname + "`")
+            }
+            if eff_is_closure_fn(hir, i) {
+                if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                    eff_mark_alloc(st, i, "closure body allocation")
+                }
+                if (f.effect_flags & HIR_EFF_IMPURE) != 0 {
+                    eff_mark_impure(st, i, "mutable capture")
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Phase 2a: Walk every local function body & record owned `move` param Drop edges.
+    i = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        if !f.is_imported && !f.is_extern && f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let bd = hir.bodies.index_get(hir_i64(f.body_id))
+            let owner_seen_tys = DomainMap[i64, bool].with_capacity(8)
+            eff_scan_body_from(hir, st, i, bd.root_block, HIR_NONE, f.ret_type, drop_by_type_key, owner_seen_tys)
+            let mut pi: i64 = 0
+            while pi < hir_i64(f.param_len) {
+                let pidx = hir_i64(f.param_start) + pi
+                if pidx >= hir.params.len() { break }
+                let pm = hir.params.index_get(pidx)
+                if pm.is_move && pm.type_id != HIR_NONE {
+                    let moved_out = !pm.is_mut && pm.local_id != HIR_NONE &&
+                        eff_block_unconditionally_moves_local(hir, bd.root_block, pm.local_id, f.ret_type != HIR_TID_VOID, 0)
+                    if !moved_out {
+                        eff_add_type_drop_edges(hir, st, i, pm.type_id, drop_by_type_key, owner_seen_tys)
+                    }
+                }
+                pi += 1
+            }
+            owner_seen_tys.destroy()
+        }
+        i += 1
+    }
+
+    // Phase 2b: Walk every closure expression body under its `lifted_fn_id`
+    // (closure-local Drop edges attach directly to `lifted_fn_id`, never the outer fn).
+    let mut ei: i64 = 0
+    while ei < hir.exprs.len() {
+        let e = hir.exprs.index_get(ei)
+        if e.kind == HIR_EXPR_CLOSURE && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() && e.data1 != HIR_NONE {
+            let cl = hir.closures.index_get(hir_i64(e.data0))
+            let lfid = hir_i64(cl.lifted_fn_id)
+            if lfid >= 0 && lfid < n {
+                let lf = hir.funcs.index_get(lfid)
+                let owner_seen_tys = DomainMap[i64, bool].with_capacity(8)
+                eff_scan_body_from(hir, st, lfid, HIR_NONE, e.data1, lf.ret_type, drop_by_type_key, owner_seen_tys)
+                let mut pi: i64 = 0
+                while pi < hir_i64(lf.param_len) {
+                    let pidx = hir_i64(lf.param_start) + pi
+                    if pidx >= hir.params.len() { break }
+                    let pm = hir.params.index_get(pidx)
+                    if pm.is_move && pm.type_id != HIR_NONE {
+                        let moved_out = !pm.is_mut && pm.local_id != HIR_NONE &&
+                            eff_expr_unconditionally_moves_local(hir, e.data1, pm.local_id, lf.ret_type != HIR_TID_VOID, 0)
+                        if !moved_out {
+                            eff_add_type_drop_edges(hir, st, lfid, pm.type_id, drop_by_type_key, owner_seen_tys)
+                        }
+                    }
+                    pi += 1
+                }
+                owner_seen_tys.destroy()
+            }
+        }
+        ei += 1
+    }
+
+    // Build forward & reverse CSR adjacency lists for O(V + E) fixpoint & BFS.
+    let m = st.edge_from.len()
+    let fwd_head = DomainVec[i64].with_capacity(n)
+    let fwd_next = DomainVec[i64].with_capacity(m + 1)
+    let fwd_dst = DomainVec[i64].with_capacity(m + 1)
+    let rev_head = DomainVec[i64].with_capacity(n)
+    let rev_next = DomainVec[i64].with_capacity(m + 1)
+    let rev_src = DomainVec[i64].with_capacity(m + 1)
+    defer fwd_head.destroy()
+    defer fwd_next.destroy()
+    defer fwd_dst.destroy()
+    defer rev_head.destroy()
+    defer rev_next.destroy()
+    defer rev_src.destroy()
+
+    i = 0
+    while i < n {
+        fwd_head.push(-1)
+        rev_head.push(-1)
+        i += 1
+    }
+    let mut e_idx: i64 = 0
+    while e_idx < m {
+        let u = st.edge_from.index_get(e_idx)
+        let v = st.edge_to.index_get(e_idx)
+        fwd_dst.push(v)
+        fwd_next.push(fwd_head.index_get(u))
+        let mut fh = fwd_head
+        fh.index_set(u, e_idx)
+
+        rev_src.push(u)
+        rev_next.push(rev_head.index_get(v))
+        let mut rh = rev_head
+        rh.index_set(v, e_idx)
+        e_idx += 1
+    }
+
+    // Phase 3: O(V + E) SCC backward summary fixpoint propagation for `may_alloc` & `impure`.
+    let may_alloc = DomainVec[bool].with_capacity(n)
+    let impure = DomainVec[bool].with_capacity(n)
+    let work = DomainVec[i64].with_capacity(n + 1)
+    defer may_alloc.destroy()
+    defer impure.destroy()
+    defer work.destroy()
+
+    i = 0
+    while i < n {
+        let da = st.direct_alloc.index_get(i)
+        may_alloc.push(da)
+        if da { work.push(i) }
+        i += 1
+    }
+    while let Some(callee) = work.pop() {
+        let mut re = rev_head.index_get(callee)
+        while re >= 0 {
+            let caller = rev_src.index_get(re)
+            if caller >= 0 && caller < n && !may_alloc.index_get(caller) {
+                let mut ma = may_alloc
+                ma.index_set(caller, true)
+                work.push(caller)
+            }
+            re = rev_next.index_get(re)
+        }
+    }
+
+    i = 0
+    while i < n {
+        let di = st.direct_impure.index_get(i)
+        impure.push(di)
+        if di { work.push(i) }
+        i += 1
+    }
+    while let Some(callee) = work.pop() {
+        let mut re = rev_head.index_get(callee)
+        while re >= 0 {
+            let caller = rev_src.index_get(re)
+            if caller >= 0 && caller < n && !impure.index_get(caller) {
+                let mut im = impure
+                im.index_set(caller, true)
+                work.push(caller)
+            }
+            re = rev_next.index_get(re)
+        }
+    }
+
+    // Phase 4: Persist true propagated `HIR_EFF_MAY_ALLOC` & `HIR_EFF_IMPURE` onto `hir.funcs`.
+    i = 0
+    while i < n {
+        let mut f = hir.funcs.index_get(i)
+        let mut changed = false
+        if may_alloc.index_get(i) && (f.effect_flags & HIR_EFF_MAY_ALLOC) == 0 {
+            f.effect_flags = f.effect_flags | HIR_EFF_MAY_ALLOC
+            changed = true
+        }
+        if impure.index_get(i) && (f.effect_flags & HIR_EFF_IMPURE) == 0 {
+            f.effect_flags = f.effect_flags | HIR_EFF_IMPURE
+            changed = true
+        }
+        if changed {
+            let mut fs = hir.funcs
+            fs.index_set(i, f)
+        }
+        i += 1
+    }
+
+    // Phase 5a: Enforce `@no_alloc` (E0219) and `@pure` (E0209) on all local functions & closures.
+    let reported_alloc = DomainVec[bool].with_capacity(n)
+    let reported_impure = DomainVec[bool].with_capacity(n)
+    defer reported_alloc.destroy()
+    defer reported_impure.destroy()
+    i = 0
+    while i < n {
+        reported_alloc.push(false)
+        reported_impure.push(false)
+        i += 1
+    }
+
+    i = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        if !f.is_imported && !f.is_extern {
+            let mut orig_alloc_reported = false
+            let mut orig_impure_reported = false
+            if let Some(orig_id) = hir.mono_origin_fn.get(i) {
+                let oi = hir_i64(orig_id)
+                if oi >= 0 && oi < n && oi != i {
+                    let of = hir.funcs.index_get(oi)
+                    if !of.is_imported {
+                        if (of.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(oi) {
+                            orig_alloc_reported = true
+                        }
+                        if (of.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(oi) {
+                            orig_impure_reported = true
+                        }
+                    }
+                }
+            }
+            if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(i) && !orig_alloc_reported {
+                let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst)
+                if eff_is_closure_fn(hir, i) {
+                    hir.diags.error("E0219", f.span,
+                        "allocating closure passed where `@no_alloc fn` is required (call chain: " + chain + ")")
+                } else {
+                    hir.diags.error("E0219", f.span,
+                        "`@no_alloc` function `" + eff_display_fn_name(hir, i) +
+                        "` may allocate (call chain: " + chain + ")")
+                }
+                let mut ra = reported_alloc
+                ra.index_set(i, true)
+            }
+            if (f.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(i) && !orig_impure_reported {
+                let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
+                if eff_is_closure_fn(hir, i) {
+                    hir.diags.error("E0209", f.span,
+                        "impure closure passed where `@pure fn` is required (call chain: " + chain + ")")
+                } else {
+                    hir.diags.error("E0209", f.span,
+                        "`@pure` function `" + eff_display_fn_name(hir, i) +
+                        "` is impure (call chain: " + chain + ")")
+                }
+                let mut ri = reported_impure
+                ri.index_set(i, true)
+            }
+        }
+        i += 1
+    }
+
+    // Phase 5b: Enforce transitive `@no_alloc fn` / `@pure fn` callback expectations
+    // (catches closures stored in locals and later passed to `@no_alloc fn` / `@pure fn` params).
+    let mut cbi: i64 = 0
+    while cbi < st.cb_checks.len() {
+        let chk = st.cb_checks.index_get(cbi)
+        let tidx = chk.target_fn_idx
+        if tidx >= 0 && tidx < n {
+            if (chk.req_tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 && may_alloc.index_get(tidx) && !reported_alloc.index_get(tidx) {
+                let chain = eff_build_call_chain(hir, tidx, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst)
+                hir.diags.error("E0219", chk.span,
+                    "allocating callable `" + eff_display_fn_name(hir, tidx) +
+                    "` passed where `@no_alloc fn` is required (call chain: " + chain + ")")
+            }
+            if (chk.req_tag_bits & HIR_FN_KIND_PURE) != 0 && impure.index_get(tidx) && !reported_impure.index_get(tidx) {
+                let chain = eff_build_call_chain(hir, tidx, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst)
+                hir.diags.error("E0209", chk.span,
+                    "impure callable `" + eff_display_fn_name(hir, tidx) +
+                    "` passed where `@pure fn` is required (call chain: " + chain + ")")
+            }
+        } else if tidx < 0 {
+            if (chk.req_tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 {
+                hir.diags.error("E0219", chk.span,
+                    "callable cannot be statically verified as `@no_alloc fn`")
+            }
+            if (chk.req_tag_bits & HIR_FN_KIND_PURE) != 0 {
+                hir.diags.error("E0209", chk.span,
+                    "callable cannot be statically verified as `@pure fn`")
+            }
+        }
+        cbi += 1
+    }
+
+    return hir
+}
