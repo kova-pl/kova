@@ -504,6 +504,47 @@ impl BigUint {
     pub fn mod_pow(self, exponent: BigUint, modulus: BigUint) -> Result[BigUint, BigIntErr] {
         if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
         if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
+        if exponent.is_zero() { return Ok(BigUint.one()) }
+        if (modulus.word(0) & 1) != 0 {
+            let scratch = ModularScratch.create(modulus)?
+            defer { scratch.release() }
+            let n = modulus.count
+            let shift = 32 * n
+            let mut result = BigUint.try_with_len(n)?
+            let radix = BigUint.one().shift_mod(shift, modulus) catch err {
+                result.release()
+                return Err(err)
+            }
+            result.load_fixed(radix)
+            let mut base = BigUint.try_with_len(n) catch err {
+                result.release()
+                return Err(err)
+            }
+            let mont_base = self.shift_mod(shift, modulus) catch err {
+                result.release()
+                base.release()
+                return Err(err)
+            }
+            base.load_fixed(mont_base)
+
+            let bits = exponent.bit_len()
+            let mut i = 0
+            while i < bits {
+                if exponent.bit(i) != 0 {
+                    let result_val = result.ct_copy_struct()
+                    result.montgomery_product(result_val, base, modulus, scratch)
+                }
+                i += 1
+                if i < bits {
+                    let base_val = base.ct_copy_struct()
+                    base.montgomery_product(base_val, base_val, modulus, scratch)
+                }
+            }
+            base.release()
+            let result_val = result.ct_copy_struct()
+            result.montgomery_product(result_val, BigUint.one(), modulus, scratch)
+            return Ok(result.normalize())
+        }
         let mut result = BigUint.one()
         let mut base = self.mod(modulus)?
         let bits = exponent.bit_len()

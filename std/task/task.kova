@@ -483,6 +483,7 @@ struct LimitState {
     max_concurrent: i64,
     users: i64,
     retiring: bool,
+    free_on_zero: bool,
 }
 
 fn limit_state(address: i64) -> LimitState {
@@ -512,8 +513,12 @@ fn limit_exit(address: i64) -> void {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
     let mut state = limit_state(address)
     state.users -= 1
+    let should_free = state.free_on_zero && state.users == 0
     limit_store(address, state)
     unsafe { keel_sync_resource_unlock(gate) }
+    if should_free {
+        __free_state(address)
+    }
 }
 
 // A successful reservation keeps one lease for the submitting operation and
@@ -576,6 +581,7 @@ impl LimitMgr {
             max_concurrent: limit,
             users: 0,
             retiring: false,
+            free_on_zero: false,
         })
         return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
     }
@@ -615,29 +621,43 @@ impl LimitMgr {
     }
 
     pub fn inner(move self) -> TaskMgr {
-        return self.inner
-    }
-
-    fn retire(move self) -> void {
-        let state = self.state.raw()
-        let manager = self.inner.handle
-        if unsafe { !keel_vthread_is_registered(manager) } { return }
-        if !limit_retire(state) { return }
-        self.inner.destroy()
-        if unsafe { keel_vthread_is_retired(manager) } {
-            while limit_users(state) != 0 {}
-            __free_state(state)
-            return
+        let LimitMgr { inner: inner, state: state } = move self
+        let raw = state.raw()
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](raw)) }
+        let mut s = limit_state(raw)
+        s.retiring = true
+        s.free_on_zero = true
+        let should_free = s.users == 0
+        limit_store(raw, s)
+        unsafe { keel_sync_resource_unlock(gate) }
+        if should_free {
+            __free_state(raw)
         }
-        limit_unretire(state)
+        return inner
     }
 
     pub fn destroy(move self) -> void { self.drop() }
 
 }
 
+fn limit_retire_inner(inner: TaskMgr, state: i64) -> void {
+    let manager = inner.handle
+    if unsafe { !keel_vthread_is_registered(manager) } { return }
+    if !limit_retire(state) { return }
+    inner.destroy()
+    if unsafe { keel_vthread_is_retired(manager) } {
+        while limit_users(state) != 0 {}
+        __free_state(state)
+        return
+    }
+    limit_unretire(state)
+}
+
 impl Drop for LimitMgr {
-    fn drop(move self) -> void { self.retire() }
+    fn drop(move self) -> void {
+        let LimitMgr { inner: inner, state: state } = move self
+        limit_retire_inner(inner, state.raw())
+    }
 }
 
 impl LimitMgr {
@@ -650,12 +670,28 @@ impl LimitMgr {
 
     @internal
     pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        let permit = limit_spawn_prepare(self, size, alignment)
-        if permit <= 0 { return spawn_result(permit) }
+        let align = if alignment > 8 { alignment } else { 8 }
+        let mask = align - 1
+        let total_size = builtin.size_of[NativeTask]() + mask + size
+        let permit = limit_spawn_prepare(self, total_size, align)
+        if permit <= 0 {
+            if permit == 0 { return Err(SpawnErr.Other) }
+            return spawn_result(-permit)
+        }
         let storage = unsafe { keel_vthread_spawn_permit_storage(permit) }
-        buffer_copy(storage, env, size)
-        let discard: NativeEntry = |_address: i64| {}
-        unsafe { keel_vthread_spawn_permit_commit(permit, run, discard) }
+        let data = (storage + builtin.size_of[NativeTask]() + mask) & ~mask
+        buffer_copy(data, env, size)
+        unsafe { ptr_store[NativeTask](storage, 0, NativeTask { run: run, env: data }) }
+        let invoke: NativeEntry = |p: i64| {
+            defer __free_state(p)
+            let raw = unsafe { keel_vthread_spawn_permit_storage(p) }
+            let task = unsafe { ptr_load[NativeTask](raw, 0) }
+            unsafe { task.run(task.env) }
+        }
+        let discard: NativeEntry = |p: i64| {
+            __free_state(p)
+        }
+        unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }
         return Ok(void)
     }
 
@@ -728,6 +764,7 @@ fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
     }
     if permit <= 0 {
         limit_release_slot(state)
+        limit_exit(state)
         return permit
     }
     limit_record_admission(state)
