@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
 RT_LIB = Path(os.environ.get("KOVA_RT_LIB", ROOT / "build" / "libkova_rt.a")).resolve()
 
+_STRIP_SUFFIXES = ("_NO_CACHE", "_CACHE_DIR", "_SOURCE_ROOT", "_INSTALLED_ROOT", "_STD_DIR")
+
 
 def find_cc() -> str:
     for candidate in ("cc", "clang", "gcc"):
@@ -31,15 +33,16 @@ def find_ar() -> str:
 
 
 def base_env(cache_dir: Path, **extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("KOVA_") and not k.endswith(_STRIP_SUFFIXES)
+    }
     env.update(
         KOVA_CACHE_DIR=str(cache_dir),
-        KEEL_GLOBAL_CACHE_DIR=str(cache_dir),
+        KOVA_GLOBAL_CACHE_DIR=str(cache_dir),
         KOVA_SOURCE_ROOT=str(ROOT),
-        KEEL_SOURCE_ROOT=str(ROOT),
-        KEEL_INSTALLED_ROOT=str(ROOT),
         KOVA_STD_DIR=str(ROOT / "std"),
-        KEEL_STD_DIR=str(ROOT / "std"),
         KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
     )
     if RT_LIB.exists():
@@ -53,9 +56,20 @@ def compile_c_obj(cc: str, src: Path, obj: Path, value: int, sym: str = "ext_val
     subprocess.run([cc, "-O2", "-c", str(src), "-o", str(obj)], check=True, capture_output=True, text=True)
 
 
+def list_qdb_files(cache_dir: Path) -> set[str]:
+    found: set[str] = set()
+    for name in ("m22-qdb", "m22-qdb-local"):
+        qdb = cache_dir / name
+        if qdb.exists():
+            for path in qdb.rglob("*"):
+                if path.is_file():
+                    found.add(path.relative_to(cache_dir).as_posix())
+    return found
+
+
 class W2BuildCacheInvalidationTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="kova-w2-cache-", dir="/tmp")
+        self.tmp = tempfile.TemporaryDirectory(prefix="kova-w2-cache-")
         self.root = Path(self.tmp.name)
         self.cache = self.root / "cache"
         self.cache.mkdir()
@@ -136,6 +150,41 @@ class W2BuildCacheInvalidationTests(unittest.TestCase):
         self._assert_relinked(r_link.stdout + r_link.stderr)
         self.assertEqual(self._run_bin(out), 33)
 
+    @unittest.skipUnless(os.name != "nt", "symlink test requires POSIX symlinks")
+    def test_finding2_symlink_link_lib_target_replacement_invalidates(self) -> None:
+        proj, out = self._make_ext_project("ext_symlink_proj")
+        target_dir = self.root / "real_libs"
+        target_dir.mkdir()
+        ext_c = target_dir / "sym_ext.c"
+        real_o = target_dir / "real_ext.o"
+        link_o = self.root / "link_ext.o"
+        compile_c_obj(self.cc, ext_c, real_o, 51)
+        link_o.symlink_to(real_o)
+
+        # 1. Cold build via symlinked --link-lib -> exit code 51.
+        self._run_build(KOVA, proj, out, [f"--link-lib={link_o}"])
+        self.assertEqual(self._run_bin(out), 51)
+
+        # 2. Unmodified rebuild -> must hit hot_noop.
+        r_hot = self._run_build(KOVA, proj, out, [f"--link-lib={link_o}"])
+        self._assert_hot_noop(r_hot.stdout + r_hot.stderr)
+        self.assertEqual(self._run_bin(out), 51)
+
+        # 3. Replace symlink target in place -> must invalidate m22-noop and re-link (52).
+        compile_c_obj(self.cc, ext_c, real_o, 52)
+        r_mut = self._run_build(KOVA, proj, out, [f"--link-lib={link_o}"])
+        self._assert_relinked(r_mut.stdout + r_mut.stderr)
+        self.assertEqual(self._run_bin(out), 52)
+
+        # 4. Delete m22-noop and replace symlink target -> m22-link must invalidate and re-link (53).
+        noop_dir = self.cache / "m22-noop"
+        if noop_dir.exists():
+            shutil.rmtree(noop_dir)
+        compile_c_obj(self.cc, ext_c, real_o, 53)
+        r_link = self._run_build(KOVA, proj, out, [f"--link-lib={link_o}"])
+        self._assert_relinked(r_link.stdout + r_link.stderr)
+        self.assertEqual(self._run_bin(out), 53)
+
     def test_finding2_archive_and_kova_rt_lib_invalidation(self) -> None:
         proj, out = self._make_ext_project("ext_ar_proj")
         ext_c = self.root / "ar_ext.c"
@@ -184,9 +233,10 @@ class W2BuildCacheInvalidationTests(unittest.TestCase):
             encoding="utf-8",
         )
         out = proj / "cid_app"
+        trace_env = {"KOVA_ZERO_KIR_TRACE": "1"}
 
         # 1. Cold build with original compiler.
-        self._run_build(KOVA, proj, out)
+        self._run_build(KOVA, proj, out, extra_env=trace_env)
         self.assertEqual(self._run_bin(out), 7)
 
         # Verify m22-qdb top-level directory layout is preserved (no m22-qdb-<hash> explosion).
@@ -195,13 +245,20 @@ class W2BuildCacheInvalidationTests(unittest.TestCase):
             all(name in ("m22-qdb", "m22-qdb-local") for name in qdb_dirs),
             f"unexpected m22-qdb directory layout: {qdb_dirs}",
         )
+        qdb_before = list_qdb_files(self.cache)
+        self.assertTrue(len(qdb_before) > 0, "expected m22-qdb artifacts after cold build")
 
-        # 2. Second build with original compiler (bypassing m22-noop) -> CGU cache hits.
+        # 2. Second build with original compiler (bypassing m22-noop) -> m22-qdb & CGU cache hits.
         noop_dir = self.cache / "m22-noop"
         if noop_dir.exists():
             shutil.rmtree(noop_dir)
-        r_same = self._run_build(KOVA, proj, out)
+        r_same = self._run_build(KOVA, proj, out, extra_env=trace_env)
         combined_same = r_same.stdout + r_same.stderr
+        self.assertRegex(
+            combined_same,
+            r"\[zero-kir\][^\n]*recomputed=0\b",
+            f"expected m22-qdb hit (recomputed=0) for same compiler:\n{combined_same}",
+        )
         self.assertRegex(
             combined_same,
             r"CGU cache\s+[1-9]\d*/\d+ hits\s*\|\s*0 misses",
@@ -216,12 +273,22 @@ class W2BuildCacheInvalidationTests(unittest.TestCase):
         if noop_dir.exists():
             shutil.rmtree(noop_dir)
 
-        r_diff = self._run_build(kova_copy, proj, out)
+        r_diff = self._run_build(kova_copy, proj, out, extra_env=trace_env)
         combined_diff = r_diff.stdout + r_diff.stderr
+        self.assertRegex(
+            combined_diff,
+            r"\[zero-kir\][^\n]*recomputed=[1-9]\d*\b",
+            f"expected m22-qdb miss (recomputed > 0) after compiler mtime change:\n{combined_diff}",
+        )
         self.assertRegex(
             combined_diff,
             r"CGU cache\s+0/\d+ hits\s*\|\s*[1-9]\d* misses",
             f"expected 0 CGU hits after compiler mtime change:\n{combined_diff}",
+        )
+        qdb_after = list_qdb_files(self.cache)
+        self.assertTrue(
+            len(qdb_after - qdb_before) > 0,
+            f"expected new m22-qdb digest files after compiler identity change: before={len(qdb_before)}, after={len(qdb_after)}",
         )
         self.assertEqual(self._run_bin(out), 7)
 

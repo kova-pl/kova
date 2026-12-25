@@ -178,6 +178,68 @@ class DaemonSchedulerSingleflightTests(unittest.TestCase):
         self.assertNotEqual(follower.returncode, 0, f"follower should fail on broken project: {f_out}{f_err}")
         self.assertTrue(len((f_out + f_err).strip()) > 0, "follower lost diagnostics after leader disconnect")
 
+    def test_stalled_leader_timeout_preserves_follower_diagnostics_and_exit_code(self):
+        primed = self.project("prime-f4-stalled-leader")
+        self.assertEqual(self.run_check(primed).returncode, 0)
+
+        def make_noisy_broken_project(name: str) -> Path:
+            project = self.root / name
+            source = project / "src"
+            source.mkdir(parents=True)
+            (project / "mod.kova").write_text('Mod { name: "shared_graph", paths: ["src"] }\n')
+            (source / "helper.kova").write_text("package helper\npub fn value() -> i64 { return 7 }\n")
+            # Emit many diagnostics (> 512 KiB) so a SIGSTOP'd leader fills its UDS send buffer
+            # and trips the 500ms leader write deadline without closing the socket.
+            bad_lines = "\n".join(f"    let _v{i}: i64 = missing_symbol_{i}()" for i in range(4000))
+            (source / "main.kova").write_text(
+                f"package app\nimport helper.{{value}}\nfn main() -> i64 {{\n{bad_lines}\n    return value()\n}}\n"
+            )
+            return project
+
+        bad_a = make_noisy_broken_project("f4-stalled-a")
+        bad_b = make_noisy_broken_project("f4-stalled-b")
+
+        worker_pid = self.status()["workers"][0]["pid"]
+        os.kill(worker_pid, signal.SIGSTOP)
+        leader = None
+        try:
+            leader = subprocess.Popen(
+                [KOVA, "check", str(bad_a)], cwd=bad_a,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.15)
+            follower = subprocess.Popen(
+                [KOVA, "check", str(bad_b)], cwd=bad_b,
+                env=clean_env(self.cache, self.socket), text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.25)
+            # Pause leader without killing it so the daemon hits the 500ms write timeout on leader.
+            os.kill(leader.pid, signal.SIGSTOP)
+        finally:
+            os.kill(worker_pid, signal.SIGCONT)
+
+        try:
+            f_out, f_err = follower.communicate(timeout=120)
+            combined = f_out + f_err
+            self.assertNotEqual(follower.returncode, 0, f"follower should fail on broken project: {combined[:400]}")
+            self.assertIn("missing_symbol_0", combined, "follower lost early diagnostics after leader timeout")
+            self.assertIn("missing_symbol_", combined, "follower lost diagnostics after leader timeout")
+            self.assertNotIn(str(bad_a), combined, "follower diagnostics leaked leader workspace path")
+        finally:
+            if leader is not None:
+                try:
+                    os.kill(leader.pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+                leader.kill()
+                leader.wait(timeout=10)
+                if leader.stdout:
+                    leader.stdout.close()
+                if leader.stderr:
+                    leader.stderr.close()
+
     def test_follower_disconnect_does_not_corrupt_reused_fd(self):
         primed = self.project("prime-f4-follower")
         self.assertEqual(self.run_check(primed).returncode, 0)

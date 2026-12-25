@@ -188,9 +188,11 @@ fn qbuild_ensure_dir(path: String) -> bool {
 }
 
 fn qbuild_read_file_bytes(path: String) -> Result[DomainBytes, String] {
-    let fs = BuildCacheFs.open(scan_path_dirname(path)) catch { return Err("cannot open dir for " + path) }
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let target = if str_eq(real, "") { path } else { real }
+    let fs = BuildCacheFs.open(scan_path_dirname(target)) catch { return Err("cannot open dir for " + path) }
     defer fs.destroy()
-    let data = fs.read_bytes(scan_path_basename(path), 268435456) catch { return Err("cannot read " + path) }
+    let data = fs.read_bytes(scan_path_basename(target), 268435456) catch { return Err("cannot read " + path) }
     return Ok(data)
 }
 
@@ -1578,15 +1580,14 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         if !file_seen.contains(mod_path) {
             let mst = query_stat_file(mod_path)
             if mst.exists {
-                if let Ok(mbytes) = qbuild_read_file_bytes(mod_path) {
-                    let mhash = query_hash_bytes_fnv64(mbytes)
-                    mbytes.drop()
-                    let _ = file_seen.insert(mod_path, true)
-                    file_paths.push(mod_path)
-                    file_sizes.push(mst.size)
-                    file_mtimes.push(mst.mtime_ns)
-                    file_hashes.push(mhash)
-                }
+                let mbytes = qbuild_read_file_bytes(mod_path) catch { return }
+                let mhash = query_hash_bytes_fnv64(mbytes)
+                mbytes.drop()
+                let _ = file_seen.insert(mod_path, true)
+                file_paths.push(mod_path)
+                file_sizes.push(mst.size)
+                file_mtimes.push(mst.mtime_ns)
+                file_hashes.push(mhash)
             }
         }
     }
@@ -1608,8 +1609,8 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         i += 1
         if str_eq(ep, "") || file_seen.contains(ep) { continue }
         let est = query_stat_file(ep)
-        if !est.exists { continue }
-        let ebytes = qbuild_read_file_bytes(ep) catch { continue }
+        if !est.exists { return }
+        let ebytes = qbuild_read_file_bytes(ep) catch { return }
         let ehash = query_hash_bytes_fnv64(ebytes)
         ebytes.drop()
         let _ = file_seen.insert(ep, true)

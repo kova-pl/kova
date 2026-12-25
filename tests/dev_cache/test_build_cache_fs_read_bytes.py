@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
 RT_LIB = Path(os.environ.get("KOVA_RT_LIB", ROOT / "build" / "libkova_rt.a")).resolve()
 
+_STRIP_SUFFIXES = ("_NO_CACHE", "_CACHE_DIR", "_SOURCE_ROOT", "_INSTALLED_ROOT", "_STD_DIR")
+
 
 def make_pattern(length: int, seed: int) -> bytes:
     if length == 0:
@@ -26,7 +28,7 @@ def make_pattern(length: int, seed: int) -> bytes:
 
 class BuildCacheFsReadBytesTests(unittest.TestCase):
     def test_exact_reads_limits_and_confinement(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="kova-cas-fs-", dir="/tmp") as tmp:
+        with tempfile.TemporaryDirectory(prefix="kova-cas-fs-") as tmp:
             root = Path(tmp)
             cas_dir = root / "cas"
             cas_dir.mkdir()
@@ -39,15 +41,15 @@ class BuildCacheFsReadBytesTests(unittest.TestCase):
             (cas_dir / "escape_link.bin").symlink_to(outside)
 
             out_bin = root / "test_build_cache_fs_read_bytes"
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("KOVA_") and not k.endswith(_STRIP_SUFFIXES)
+            }
             env.update(
-                KEEL_NO_CACHE="1",
+                KOVA_NO_CACHE="1",
                 KOVA_SOURCE_ROOT=str(ROOT),
-                KEEL_SOURCE_ROOT=str(ROOT),
-                KEEL_INSTALLED_ROOT=str(ROOT),
                 KOVA_STD_DIR=str(ROOT / "std"),
-                KEEL_STD_DIR=str(ROOT / "std"),
-                TEST_CAS_FS_DIR=str(cas_dir),
             )
             if RT_LIB.exists():
                 env["KOVA_RT_LIB"] = str(RT_LIB)
@@ -62,7 +64,7 @@ class BuildCacheFsReadBytesTests(unittest.TestCase):
             )
             self.assertEqual(build.returncode, 0, f"{build.stdout}\n{build.stderr}")
 
-            run = subprocess.run([str(out_bin)], env=env, capture_output=True, text=True, timeout=60)
+            run = subprocess.run([str(out_bin), str(cas_dir)], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0, f"binary exited {run.returncode}\n{run.stdout}\n{run.stderr}")
 
 
