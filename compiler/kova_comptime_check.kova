@@ -11,7 +11,8 @@
 //!      - G4 Explicit activation only (annotation applied in user code or `kova.toml [checks]`)
 //!      - G5 Mandatory `[checker_id]` attribution + Span + notes + `@allow(checker_id)`
 //!      - G6 Strictly additive (runs only after core type/borrow/effect/Z3 checks pass)
-//!      - G7 Tier-2 phase isolation (runs on `check`/`lint`, skipped on `build`/`dev`)
+//!      - G7 Tier-2 phase separation (runs on `check`/`lint`, skipped on `build`/`dev`;
+//!           full consumer-based cache isolation is tracked in KOV-1820)
 //!   3. A deterministic, fuel-bounded HIR interpreter executing pure-Kova `@comptime_check`
 //!      functions (both official `std.check.*` libraries and user-defined checkers).
 package kova_stage1
@@ -26,7 +27,6 @@ import kova_query_model
 import kova_query_scan.{scan_file_exists}
 import kova_syntax_arena
 import runtime_abi.{host_env_get, str_slice}
-import std.fs.{read_to_string}
 import std.collections.map.{HashMap}
 import std.collections.vec.{Vec}
 import std.text.{contains, ends_with, starts_with, trim}
@@ -38,6 +38,23 @@ pub struct ComptimeCheckReport {
     pub warn_count: i64,
     pub executed_checkers: i64,
     pub formatted_lines: Vec[String],
+    pub status_lines: Vec[String],
+    pub status_ids: Vec[String],
+    pub status_kinds: Vec[String],
+    pub status_reasons: Vec[String],
+}
+
+pub fn empty_comptime_check_report() -> ComptimeCheckReport {
+    return ComptimeCheckReport {
+        error_count: 0,
+        warn_count: 0,
+        executed_checkers: 0,
+        formatted_lines: Vec[String].new(),
+        status_lines: Vec[String].new(),
+        status_ids: Vec[String].new(),
+        status_kinds: Vec[String].new(),
+        status_reasons: Vec[String].new(),
+    }
 }
 
 // ── Internal Fact Records (Mirroring `std.meta.analysis` v1) ──────────────────
@@ -498,23 +515,55 @@ fn cc_fn_key(pkg_id: i64, fn_def_id: i64) -> String {
 // ── Parse `kova.toml` `[checks]` Section (G4 Explicit Activation) ─────────────
 
 fn cc_dir_of(path: String) -> String {
-    let mut last_slash: i64 = -1
+    let mut last_sep: i64 = -1
     let mut i: i64 = 0
     while i < path.len() {
-        if str_slice(path, i, i + 1) == "/" { last_slash = i }
+        let ch = str_slice(path, i, i + 1)
+        if ch == "/" || ch == "\\" { last_sep = i }
         i += 1
     }
-    if last_slash <= 0 { return "." }
-    return str_slice(path, 0, last_slash)
+    if last_sep < 0 { return "." }
+    if last_sep == 0 { return "/" }
+    if last_sep == 2 && path.len() >= 3 && str_slice(path, 1, 2) == ":" {
+        return str_slice(path, 0, 3)
+    }
+    return str_slice(path, 0, last_sep)
+}
+
+fn cc_join_path(dir: String, leaf: String) -> String {
+    if dir == "" || dir == "." { return leaf }
+    if ends_with(dir, "/") || ends_with(dir, "\\") { return dir + leaf }
+    return dir + "/" + leaf
+}
+
+fn cc_strip_toml_comment(raw: String) -> String {
+    let mut in_str = false
+    let mut quote = ""
+    let mut i: i64 = 0
+    let n = raw.len()
+    while i < n {
+        let ch = str_slice(raw, i, i + 1)
+        if !in_str && (ch == "\"" || ch == "'") {
+            in_str = true
+            quote = ch
+        } else if in_str && ch == quote && (i == 0 || str_slice(raw, i - 1, i) != "\\") {
+            in_str = false
+            quote = ""
+        } else if !in_str && ch == "#" {
+            return trim(str_slice(raw, 0, i))
+        }
+        i += 1
+    }
+    return trim(raw)
 }
 
 fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
     let mut enabled = Vec[String].new()
     let mut candidates = Vec[String].new()
     let d1 = cc_dir_of(input_path)
-    candidates.push(d1 + "/kova.toml")
+    candidates.push(cc_join_path(d1, "kova.toml"))
     let d2 = cc_dir_of(d1)
-    if d2 != d1 { candidates.push(d2 + "/kova.toml") }
+    if d2 != d1 { candidates.push(cc_join_path(d2, "kova.toml")) }
     candidates.push("kova.toml")
 
     let mut content = ""
@@ -522,7 +571,7 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
     while ci < candidates.len() {
         let p = candidates.index_get(ci)
         if scan_file_exists(p) {
-            let read_res = read_to_string(p)
+            let read_res = driver_tool_read(p)
             if let Ok(txt) = read_res {
                 content = txt
                 break
@@ -538,9 +587,9 @@ fn cc_read_enabled_checks_from_toml(input_path: String) -> Vec[String] {
     let n = content.len()
     while i <= n {
         if i == n || str_slice(content, i, i + 1) == "\n" {
-            let line = trim(str_slice(content, start, i))
+            let line = cc_strip_toml_comment(str_slice(content, start, i))
             start = i + 1
-            if line == "" || starts_with(line, "#") { i += 1; continue }
+            if line == "" { i += 1; continue }
             if starts_with(line, "[") && ends_with(line, "]") {
                 in_checks = (line == "[checks]")
                 i += 1
@@ -1207,7 +1256,8 @@ fn cc_scan_body_calls_and_effects(
                     } else if st.kind == HIR_STMT_ASSIGN {
                         if st.data1 != HIR_NONE { expr_stack.push(st.data1) }
                         if st.data2 != HIR_NONE { expr_stack.push(st.data2) }
-                    } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
+                    } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                              st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
                         if st.data0 != HIR_NONE { expr_stack.push(st.data0) }
                     } else if st.kind == HIR_STMT_WHILE {
                         if st.data0 != HIR_NONE { expr_stack.push(st.data0) }
@@ -1575,7 +1625,8 @@ fn cc_collect_locks_in_block(
                 cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, st.data1, mut seq_box)
             } else if st.kind == HIR_STMT_ASSIGN {
                 cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, st.data2, mut seq_box)
-            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
+            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                      st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
                 cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, st.data0, mut seq_box)
             } else if st.kind == HIR_STMT_WHILE {
                 cc_collect_locks_in_expr(db, mut idx, hir, fn_item_id, fn_name, st.data0, mut seq_box)
@@ -1878,8 +1929,74 @@ fn cc_eval_expr_taint(
     if e.kind == HIR_EXPR_UNARY {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
     }
-    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
+    if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
         return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let lt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+        let rt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
+        if lt.is_some() { return lt }
+        return rt
+    }
+    if e.kind == HIR_EXPR_INDEX {
+        let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+        let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
+        }
+        return bt
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
+        let mut found: Option[CcTaint] = None
+        let mut k: i64 = 0
+        while k < cc_i64(e.data2) {
+            let base = cc_i64(e.data1) + k * 3
+            let ge = cc_hir_extra_u32(hir, base + 1)
+            let be = cc_hir_extra_u32(hir, base + 2)
+            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, ge, mut local_taint, mut flows, mut interproc_seeds)
+            let bt = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, be, mut local_taint, mut flows, mut interproc_seeds)
+            if found.is_none() && bt.is_some() { found = bt }
+            k += 1
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
+    }
+    if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        let mut found: Option[CcTaint] = None
+        let mut k: i64 = 0
+        while k < cc_i64(e.data1) {
+            let sub = cc_hir_extra_u32(hir, cc_i64(e.data0) + k)
+            let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
+            if found.is_none() && st.is_some() { found = st }
+            k += 1
+        }
+        return found
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut found: Option[CcTaint] = None
+            let mut k: i64 = 0
+            while k < cc_i64(e.data2) {
+                let sub = cc_hir_extra_u32(hir, cc_i64(e.data1) + k)
+                let st = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, sub, mut local_taint, mut flows, mut interproc_seeds)
+                if found.is_none() && st.is_some() { found = st }
+                k += 1
+            }
+            return found
+        }
+        if e.data2 == 1 && e.data1 != HIR_NONE && cc_i64(e.data1) < hir.exprs.len() {
+            return cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data1, mut local_taint, mut flows, mut interproc_seeds)
+        }
+        return None
+    }
+    if e.kind == HIR_EXPR_WITH {
+        if e.data1 != 0 && e.data2 != HIR_NONE {
+            let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data2, mut local_taint, mut flows, mut interproc_seeds)
+        }
+        return cc_walk_block_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
     }
     if e.kind == HIR_EXPR_IF {
         let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, e.data0, mut local_taint, mut flows, mut interproc_seeds)
@@ -1977,7 +2094,8 @@ fn cc_walk_block_taint(
                         }
                     }
                 }
-            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
+            } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                      st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
                 let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
             } else if st.kind == HIR_STMT_WHILE {
                 let _ = cc_eval_expr_taint(db, mut idx, pkg_id, hir, attr_name, caller_item_id, caller_name, st.data0, mut local_taint, mut flows, mut interproc_seeds)
@@ -2086,9 +2204,11 @@ fn cc_is_forbidden_io_call(callee_name: String, callee_pkg: String) -> bool {
        callee_name == "spawn" {
         return true
     }
-    if starts_with(callee_pkg, "std.io") || starts_with(callee_pkg, "std.fs") ||
-       starts_with(callee_pkg, "std.net") || starts_with(callee_pkg, "std.os") ||
-       starts_with(callee_pkg, "std.env") || starts_with(callee_pkg, "std.process") {
+    if cc_pkg_matches_prefix(callee_pkg, "std.io") || cc_pkg_matches_prefix(callee_pkg, "std.fs") ||
+       cc_pkg_matches_prefix(callee_pkg, "std.net") || cc_pkg_matches_prefix(callee_pkg, "std.os") ||
+       cc_pkg_matches_prefix(callee_pkg, "std.env") || cc_pkg_matches_prefix(callee_pkg, "std.process") ||
+       cc_pkg_matches_prefix(callee_pkg, "std.obs") || cc_pkg_matches_prefix(callee_pkg, "std.http") ||
+       cc_pkg_matches_prefix(callee_pkg, "std.tls") || cc_pkg_matches_prefix(callee_pkg, "std.signal") {
         return true
     }
     return false
@@ -2167,6 +2287,8 @@ fn cc_is_trusted_pure_stdlib_pkg(pkg: String) -> bool {
     if cc_pkg_matches_prefix(pkg, "std.mem") { return true }
     if cc_pkg_matches_prefix(pkg, "std.str") { return true }
     if cc_pkg_matches_prefix(pkg, "std.string") { return true }
+    if cc_pkg_matches_prefix(pkg, "std.text") { return true }
+    if cc_pkg_matches_prefix(pkg, "std.meta.analysis") { return true }
     if cc_pkg_matches_prefix(pkg, "std.hash") { return true }
     if cc_pkg_matches_prefix(pkg, "std.fmt") { return true }
     if cc_pkg_matches_prefix(pkg, "std.slice") { return true }
@@ -2186,18 +2308,56 @@ fn cc_is_trusted_pure_stdlib_pkg(pkg: String) -> bool {
     return false
 }
 
-fn cc_static_sandbox_audit_body(hir: TypedHir, entry_fn_def_id: i64) -> String {
-    if entry_fn_def_id < 0 || entry_fn_def_id >= hir.funcs.len() { return "" }
-    let mut fn_work = Vec[i64].new()
-    let mut visited_fns = Vec[i64].new()
-    fn_work.push(entry_fn_def_id)
+fn cc_find_pkg_fn(db: QueryDb, pkg_hint: String, fn_name: String) -> (i64, i64) {
+    if pkg_hint == "" || fn_name == "" { return (-1, -1) }
+    let norm_hint = cc_underscores_to_dots(pkg_hint)
+    let mut pid: i64 = 0
+    while pid < db.pkgs.len() {
+        if pid < db.pkg_hirs.len() {
+            let rec = db.pkgs.index_get(pid)
+            if rec.pkg_name == pkg_hint || cc_underscores_to_dots(rec.pkg_name) == norm_hint {
+                let he = db.pkg_hirs.index_get(pid)
+                if he.has_hir {
+                    let mut fi: i64 = 0
+                    while fi < he.hir.funcs.len() {
+                        let f = he.hir.funcs.index_get(fi)
+                        if !f.is_imported && f.body_id != HIR_NONE {
+                            let fname = cc_short_name(cc_strip_mono(he.hir.pool.sym_text(f.name_sym)))
+                            if fname == fn_name {
+                                return (pid, fi)
+                            }
+                        }
+                        fi += 1
+                    }
+                }
+            }
+        }
+        pid += 1
+    }
+    return (-1, -1)
+}
 
-    while fn_work.len() > 0 {
-        let cur_fn_id = fn_work.index_get(fn_work.len() - 1)
-        let _ = fn_work.pop()
+fn cc_static_sandbox_audit_body(db: QueryDb, entry_pkg_id: i64, entry_fn_def_id: i64) -> String {
+    if entry_pkg_id < 0 || entry_pkg_id >= db.pkg_hirs.len() { return "" }
+    let mut work_pkgs = Vec[i64].new()
+    let mut work_fns = Vec[i64].new()
+    let mut visited_keys = Vec[String].new()
+    work_pkgs.push(entry_pkg_id)
+    work_fns.push(entry_fn_def_id)
+
+    while work_fns.len() > 0 {
+        let cur_pkg_id = work_pkgs.index_get(work_pkgs.len() - 1)
+        let cur_fn_id = work_fns.index_get(work_fns.len() - 1)
+        let _ = work_pkgs.pop()
+        let _ = work_fns.pop()
+        if cur_pkg_id < 0 || cur_pkg_id >= db.pkg_hirs.len() { continue }
+        let cur_he = db.pkg_hirs.index_get(cur_pkg_id)
+        if !cur_he.has_hir { continue }
+        let hir = cur_he.hir
         if cur_fn_id < 0 || cur_fn_id >= hir.funcs.len() { continue }
-        if cc_vec_i64_contains(mut visited_fns, cur_fn_id) { continue }
-        visited_fns.push(cur_fn_id)
+        let vkey = cc_fn_key(cur_pkg_id, cur_fn_id)
+        if cc_vec_str_contains(mut visited_keys, vkey) { continue }
+        visited_keys.push(vkey)
 
         let cur_fn = hir.funcs.index_get(cur_fn_id)
         let cur_name = cc_short_name(cc_strip_mono(hir.pool.sym_text(cur_fn.name_sym)))
@@ -2273,8 +2433,21 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, entry_fn_def_id: i64) -> String {
                             return "I/O function `" + cname + "` is forbidden inside @comptime_check sandbox"
                         }
                         cpkg = cc_pkg_from_link_sym(hir.pool.sym_text(cf.link_sym))
-                        if !cf.is_imported && cf.body_id != HIR_NONE && !cc_is_trusted_pure_stdlib_pkg(cpkg) && !cc_vec_i64_contains(mut visited_fns, callee_idx) {
-                            fn_work.push(callee_idx)
+                        if !cf.is_imported && cf.body_id != HIR_NONE && !cc_is_trusted_pure_stdlib_pkg(cpkg) {
+                            let ckey = cc_fn_key(cur_pkg_id, callee_idx)
+                            if !cc_vec_str_contains(mut visited_keys, ckey) {
+                                work_pkgs.push(cur_pkg_id)
+                                work_fns.push(callee_idx)
+                            }
+                        } else if cf.is_imported && !cc_is_trusted_pure_stdlib_pkg(cpkg) {
+                            let (tpid, tfn) = cc_find_pkg_fn(db, cpkg, cname)
+                            if tpid >= 0 && tfn >= 0 {
+                                let ckey = cc_fn_key(tpid, tfn)
+                                if !cc_vec_str_contains(mut visited_keys, ckey) {
+                                    work_pkgs.push(tpid)
+                                    work_fns.push(tfn)
+                                }
+                            }
                         }
                     } else if e.data3 != HIR_NONE {
                         cname = cc_short_name(cc_strip_mono(hir.pool.sym_text(e.data3)))
@@ -2297,12 +2470,7 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, entry_fn_def_id: i64) -> String {
                         ai += 1
                     }
                 } else if e.kind == HIR_EXPR_SUSPEND {
-                    let mut ai: i64 = 0
-                    while ai < cc_i64(e.data2) {
-                        let arg_eid = cc_hir_extra_u32(hir, cc_i64(e.data1) + ai)
-                        if arg_eid != HIR_NONE { expr_stack.push(arg_eid) }
-                        ai += 1
-                    }
+                    return "suspend/async operation is forbidden inside @comptime_check deterministic sandbox"
                 } else if e.kind == HIR_EXPR_FN_REF {
                     if e.data0 != HIR_NONE && cc_i64(e.data0) < hir.funcs.len() {
                         let ref_idx = cc_i64(e.data0)
@@ -2315,8 +2483,21 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, entry_fn_def_id: i64) -> String {
                         if (rf.effect_flags & HIR_EFF_IO) != 0 || cc_is_forbidden_io_call(rname, rpkg) {
                             return "I/O operation `" + rname + "` is forbidden inside @comptime_check @no_io sandbox"
                         }
-                        if !rf.is_imported && rf.body_id != HIR_NONE && !cc_is_trusted_pure_stdlib_pkg(rpkg) && !cc_vec_i64_contains(mut visited_fns, ref_idx) {
-                            fn_work.push(ref_idx)
+                        if !rf.is_imported && rf.body_id != HIR_NONE && !cc_is_trusted_pure_stdlib_pkg(rpkg) {
+                            let rkey = cc_fn_key(cur_pkg_id, ref_idx)
+                            if !cc_vec_str_contains(mut visited_keys, rkey) {
+                                work_pkgs.push(cur_pkg_id)
+                                work_fns.push(ref_idx)
+                            }
+                        } else if rf.is_imported && !cc_is_trusted_pure_stdlib_pkg(rpkg) {
+                            let (tpid, tfn) = cc_find_pkg_fn(db, rpkg, rname)
+                            if tpid >= 0 && tfn >= 0 {
+                                let rkey = cc_fn_key(tpid, tfn)
+                                if !cc_vec_str_contains(mut visited_keys, rkey) {
+                                    work_pkgs.push(tpid)
+                                    work_fns.push(tfn)
+                                }
+                            }
                         }
                     }
                 } else if e.kind == HIR_EXPR_IF {
@@ -2343,8 +2524,10 @@ fn cc_static_sandbox_audit_body(hir: TypedHir, entry_fn_def_id: i64) -> String {
                     if e.data1 != HIR_NONE { expr_stack.push(e.data1) }
                     if e.data3 != HIR_NONE && cc_i64(e.data3) < hir.funcs.len() {
                         let lifted_idx = cc_i64(e.data3)
-                        if !cc_vec_i64_contains(mut visited_fns, lifted_idx) {
-                            fn_work.push(lifted_idx)
+                        let lkey = cc_fn_key(cur_pkg_id, lifted_idx)
+                        if !cc_vec_str_contains(mut visited_keys, lkey) {
+                            work_pkgs.push(cur_pkg_id)
+                            work_fns.push(lifted_idx)
                         }
                     }
                 } else if e.kind == HIR_EXPR_BINARY || e.kind == HIR_EXPR_FIELD_COMPOSE {
@@ -2546,7 +2729,7 @@ fn cc_vm_charge_fuel(mut vm: CcVm) -> bool {
     vm.fuel -= 1
     if vm.fuel <= 0 {
         vm.aborted = true
-        vm.abort_reason = "@comptime_check `" + vm.checker_id + "` exceeded hard step budget (" + cc_fmt_i64(vm.initial_budget) + " steps); execution halted"
+        vm.abort_reason = "@comptime_check `" + vm.checker_id + "` exceeded hard step budget (" + cc_fmt_i64(vm.initial_budget) + " steps); execution halted (status: BUDGET_EXHAUSTED)"
         return false
     }
     return true
@@ -2771,9 +2954,14 @@ fn cc_vm_call_ctx_method(db: QueryDb, mut idx: CcIndex, mut vm: CcVm, method: St
     }
     if method == "report_error" || method == "report_warn" {
         let sp = if args.len() > 0 { cc_vm_extract_span(mut vm, args.index_get(0)) } else { vm.checker_span }
-        let code = if args.len() > 1 { args.index_get(1).sval } else { "E0298" }
+        let raw_code = if args.len() > 1 { args.index_get(1).sval } else { "E0298" }
+        let code_valid = raw_code == "E0295" || raw_code == "E0296" || raw_code == "E0297" || raw_code == "E0298"
+        let code = if code_valid { raw_code } else { "E0298" }
         let msg = if args.len() > 2 { args.index_get(2).sval } else { "" }
         let mut notes_text = ""
+        if !code_valid && raw_code != "" {
+            notes_text = "requested diagnostic code `" + raw_code + "` remapped to E0298 (RFC-0029 sidecar range is strictly E0295-E0298)"
+        }
         if args.len() > 3 {
             let nv = args.index_get(3)
             if nv.tag == CC_VAL_VEC && nv.list_id >= 0 && nv.list_id < vm.vec_count {
@@ -3198,20 +3386,88 @@ pub fn run_comptime_check_sandbox_audit(db: QueryDb, input_path: String) -> Comp
     return run_comptime_checks_inner(db, input_path, true)
 }
 
+fn cc_record_status(mut report: ComptimeCheckReport, id: String, kind: String, reason: String, emit_note: bool) -> void {
+    report.status_ids.push(id)
+    report.status_kinds.push(kind)
+    report.status_reasons.push(reason)
+    if emit_note {
+        report.status_lines.push("note[comptime_check] [" + id + "]: status=" + kind + " (" + reason + ")")
+    }
+}
+
+fn cc_first_user_pkg_id(db: QueryDb) -> i64 {
+    let mut pid: i64 = 0
+    while pid < db.pkgs.len() && pid < db.pkg_hirs.len() {
+        let rec = db.pkgs.index_get(pid)
+        let he = db.pkg_hirs.index_get(pid)
+        if he.has_hir && !cc_is_sysroot_pkg_name(rec.pkg_name) {
+            return pid
+        }
+        pid += 1
+    }
+    return -1
+}
+
 fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool) -> ComptimeCheckReport {
-    let mut report = ComptimeCheckReport {
-        error_count: 0,
-        warn_count: 0,
-        executed_checkers: 0,
-        formatted_lines: Vec[String].new(),
+    let mut report = empty_comptime_check_report()
+
+    let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
+    let mut idx = cc_build_index(db)
+    if idx.checkers.len() == 0 && toml_enabled.len() == 0 {
+        return report
     }
 
-    let mut idx = cc_build_index(db)
+    // G4: Visibly reject unknown checker IDs explicitly requested in kova.toml [checks].
+    if !sandbox_only && toml_enabled.len() > 0 {
+        let diag_pkg_id = cc_first_user_pkg_id(db)
+        let mut ti: i64 = 0
+        while ti < toml_enabled.len() {
+            let req_id = toml_enabled.index_get(ti)
+            ti += 1
+            let mut found = false
+            let mut ki: i64 = 0
+            while ki < idx.checkers.len() {
+                if idx.checkers.index_get(ki).checker_id == req_id {
+                    found = true
+                    break
+                }
+                ki += 1
+            }
+            if !found {
+                let reason = "unknown @comptime_check `" + req_id + "` enabled in kova.toml [checks]"
+                cc_record_status(mut report, req_id, "UNKNOWN", reason, false)
+                let sp = CcSpan {
+                    file: input_path,
+                    file_id: 0,
+                    line: 1,
+                    col: 1,
+                    raw: AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 1, line: 1 },
+                }
+                let d = CcDiag {
+                    severity: 1,
+                    code: "E0298",
+                    checker_id: "kova.comptime_check",
+                    msg: reason + " (status: UNKNOWN)",
+                    notes_text: "status: UNKNOWN (no @comptime_check with id `" + req_id + "` was found in local or imported packages)",
+                    span: sp,
+                    pkg_id: diag_pkg_id,
+                }
+                report.error_count += 1
+                report.formatted_lines.push(cc_format_diag(d))
+                if diag_pkg_id >= 0 && diag_pkg_id < db.pkg_hirs.len() {
+                    let dhe = db.pkg_hirs.index_get(diag_pkg_id)
+                    if dhe.has_hir {
+                        dhe.hir.diags.error(d.code, d.span.raw, "[" + d.checker_id + "] " + d.msg)
+                    }
+                }
+            }
+        }
+    }
+
     if idx.checkers.len() == 0 {
         return report
     }
 
-    let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let env_budget_str = host_env_get("KOVA_COMPTIME_CHECK_BUDGET")
     let env_budget = if env_budget_str != "" { cc_parse_i64(env_budget_str) } else { 0 }
 
@@ -3220,24 +3476,28 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         let desc = idx.checkers.index_get(ci)
         ci += 1
 
-        // G4: Skip unactivated checkers (no silent global pollution).
+        // G4: Skip unactivated checkers (no silent global pollution), recording visible NOT_CHECKED status.
         if !cc_checker_is_activated(mut idx, desc, mut toml_enabled) {
+            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "not activated by user annotation or kova.toml [checks]", true)
             continue
         }
 
         let he = db.pkg_hirs.index_get(desc.pkg_id)
         if !he.has_hir || desc.fn_def_id < 0 || desc.fn_def_id >= he.hir.funcs.len() {
+            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "checker HIR body unavailable", true)
             continue
         }
         let f = he.hir.funcs.index_get(desc.fn_def_id)
 
         // G2: Mandatory `@pure` + `@no_io` sandbox check.
         if !desc.has_pure || !desc.has_no_io {
+            let reason = "@comptime_check function `" + desc.fn_name + "` violates G2 sandbox: requires both @pure and @no_io"
+            cc_record_status(mut report, desc.checker_id, "SANDBOX_VIOLATION", reason, false)
             let d = CcDiag {
                 severity: 1,
                 code: "E0298",
                 checker_id: desc.checker_id,
-                msg: "@comptime_check function `" + desc.fn_name + "` violates G2 sandbox: requires both @pure and @no_io",
+                msg: reason,
                 notes_text: "help: annotate `@comptime_check` function `" + desc.fn_name + "` with both `@pure` and `@no_io`",
                 span: desc.span,
                 pkg_id: desc.pkg_id,
@@ -3249,8 +3509,9 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         }
 
         if f.body_id != HIR_NONE && cc_i64(f.body_id) < he.hir.bodies.len() {
-            let audit_err = cc_static_sandbox_audit_body(he.hir, desc.fn_def_id)
+            let audit_err = cc_static_sandbox_audit_body(db, desc.pkg_id, desc.fn_def_id)
             if audit_err != "" {
+                cc_record_status(mut report, desc.checker_id, "SANDBOX_VIOLATION", audit_err, false)
                 let d = CcDiag {
                     severity: 1,
                     code: "E0298",
@@ -3268,6 +3529,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         }
 
         if sandbox_only {
+            cc_record_status(mut report, desc.checker_id, "NOT_CHECKED", "skipped because core compiler checks failed", true)
             continue
         }
 
@@ -3296,18 +3558,23 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, sandbox_only: bool
         let _ = cc_vm_call_fn(db, mut idx, he.hir, mut vm, desc.fn_def_id, mut init_args)
 
         if vm.aborted {
+            let is_budget = contains(vm.abort_reason, "BUDGET_EXHAUSTED")
+            let st_kind = if is_budget { "BUDGET_EXHAUSTED" } else { "SANDBOX_VIOLATION" }
+            cc_record_status(mut report, desc.checker_id, st_kind, vm.abort_reason, false)
             let d = CcDiag {
                 severity: 1,
                 code: "E0298",
                 checker_id: desc.checker_id,
                 msg: vm.abort_reason,
-                notes_text: "guardrail: G2 hard step budget prevents non-terminating @comptime_check extensions",
+                notes_text: "status: " + st_kind + "\nguardrail: G2 hard step budget prevents non-terminating @comptime_check extensions",
                 span: desc.span,
                 pkg_id: desc.pkg_id,
             }
             report.error_count += 1
             report.formatted_lines.push(cc_format_diag(d))
             he.hir.diags.error(d.code, d.span.raw, "[" + d.checker_id + "] " + d.msg)
+        } else {
+            cc_record_status(mut report, desc.checker_id, "EXECUTED", "completed", false)
         }
 
         let mut di: i64 = 0
