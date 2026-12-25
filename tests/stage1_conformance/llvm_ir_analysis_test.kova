@@ -248,6 +248,59 @@ fn analysis_context() {
     assert_msg(ffi.open_world && !ffi.closed_world, "external aggregate signature containing dyn opens the world")
 }
 
+fn analysis_context_missing_slot() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Dyn })
+
+    let cond_direct = analysis_node(m, LiaNode { kind: .Other })
+    let make_a_direct = analysis_node(m, LiaNode { kind: .MakeDyn, name: "Service", concrete: "ConcreteA", ty: 0 })
+    let unpushed_direct = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 41 })
+    let then_direct = analysis_node(m, LiaNode { kind: .Block, a: make_a_direct })
+    let else_direct = analysis_node(m, LiaNode { kind: .Block, a: unpushed_direct })
+    let choose_direct = analysis_node(m, LiaNode { kind: .If, ty: 0, a: cond_direct, b: then_direct, c: else_direct })
+    let direct_call = analysis_node(m, LiaNode { kind: .DynCall, name: "Service", a: choose_direct })
+
+    let cond_slot = analysis_node(m, LiaNode { kind: .Other })
+    let make_a_slot = analysis_node(m, LiaNode { kind: .MakeDyn, name: "Service", concrete: "ConcreteA", ty: 0 })
+    let unpushed_dep = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 43 })
+    let then_slot = analysis_node(m, LiaNode { kind: .Block, a: make_a_slot })
+    let else_slot = analysis_node(m, LiaNode { kind: .Block, a: unpushed_dep })
+    let choose_slot = analysis_node(m, LiaNode { kind: .If, ty: 0, a: cond_slot, b: then_slot, c: else_slot })
+    let read_slot_42_push = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 42 })
+    let make_a_valid = analysis_node(m, LiaNode { kind: .MakeDyn, name: "Service", concrete: "ConcreteA", ty: 0 })
+
+    let read_slot_42 = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 42 })
+    let read_slot_44 = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 44 })
+    let read_slot_45 = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 45 })
+    let forwarded_call = analysis_node(m, LiaNode { kind: .DynCall, name: "Service", a: read_slot_42 })
+    let transitive_call = analysis_node(m, LiaNode { kind: .DynCall, name: "Service", a: read_slot_44 })
+    let valid_call = analysis_node(m, LiaNode { kind: .DynCall, name: "Service", a: read_slot_45 })
+
+    let body = analysis_node(m, LiaNode {
+        kind: .Block,
+        items: analysis_ids(m.ids, [direct_call, forwarded_call, transitive_call, valid_call]),
+    })
+    m.pushes.push(LiaPush { slot: 42, value: choose_slot })
+    m.pushes.push(LiaPush { slot: 44, value: read_slot_42_push })
+    m.pushes.push(LiaPush { slot: 45, value: make_a_valid })
+    let with_pushes = analysis_node(m, LiaNode { kind: .With, items: LiaRange { count: 3 }, c: body })
+    m.functions.push(LiaFunction { name: "main", body: analysis_ids(m.ids, [with_pushes]) })
+    m.vtables.push(LiaVtable { trait_name: "Service", concrete_struct: "ConcreteB", methods: LiaRange {} })
+
+    let private_traits = DomainSet[String].create()
+    defer private_traits.drop()
+    let summary = lia_analyze_context_devirt(m, false, private_traits)
+    defer lia_context_summary_destroy(summary)
+    assert_msg(summary.closed_world && !summary.open_world, "main closes world for missing slot test")
+    assert_eq(summary.dyn_call_sites, 4)
+    assert_msg(summary.monomorphic_targets.is_empty(), "vtable makes Service polymorphic")
+    assert_msg(summary.direct_call_targets.get(direct_call).is_none(), "if branch with unpushed ContextGet must not devirtualize to ConcreteA")
+    assert_msg(summary.direct_call_targets.get(forwarded_call).is_none(), "pushed slot depending on unpushed slot must not devirtualize")
+    assert_msg(summary.direct_call_targets.get(transitive_call).is_none(), "transitively forwarded slot depending on unpushed slot must not devirtualize")
+    assert_msg(summary.direct_call_targets.get(valid_call) == Some("ConcreteA"), "valid pushed slot still devirtualizes to ConcreteA")
+}
+
 fn analysis_cfg() {
     let values = DomainVec[i64].new()
     let blocks = DomainVec[LiaCfgBlock].new()
@@ -374,6 +427,7 @@ fn main() -> i32 {
     analysis_arena_result("OtherArenaMgr__unbounded", false, false)
     analysis_ancestor_store()
     analysis_context()
+    analysis_context_missing_slot()
     analysis_cfg()
     analysis_backend_hints()
     return 0
