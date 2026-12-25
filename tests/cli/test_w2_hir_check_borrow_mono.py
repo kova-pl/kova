@@ -1207,7 +1207,7 @@ fn main() -> void {
         with tempfile.TemporaryDirectory(prefix="w19-hir-run-") as tmp:
             src = Path(tmp) / name
             src.write_text(source, encoding="utf-8")
-            out_bin = Path(tmp) / "case_bin"
+            out_bin = Path(tmp) / ("case_bin.exe" if os.name == "nt" else "case_bin")
             env = dict(os.environ)
             env["KOVA_NO_CACHE"] = "1"
             build = subprocess.run(
@@ -1216,6 +1216,8 @@ fn main() -> void {
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
             )
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -1225,7 +1227,26 @@ fn main() -> void {
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
+            )
+
+    def run_program_sanitize_mem(self, source: str, name: str = "case.kova"):
+        with tempfile.TemporaryDirectory(prefix="w19-hir-san-") as tmp:
+            src = Path(tmp) / name
+            src.write_text(source, encoding="utf-8")
+            env = dict(os.environ)
+            env["KOVA_NO_CACHE"] = "1"
+            return subprocess.run(
+                [str(compiler_bin()), "run", "--sanitize=mem", str(src)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
             )
 
     # ── w19 FINDING-2: closure borrowed @unique parameter enforcement ──
@@ -1625,6 +1646,197 @@ fn main() -> i64 {
 """, "catch_owned_err_ok.kova")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(run.stdout.strip(), "catch-unique-ok")
+
+    def test_w19_f4_borrow_forwarding_catch_drop_and_e0713(self):
+        bad_cases = (
+            ("orelse_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt: Option[Result[i64, DropCounter]], fb: Result[i64, DropCounter]) -> i64 {
+    if ((opt orelse fb) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("orelse_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1 }))
+    let fb: Result[i64, DropCounter] = Ok(2)
+    if ((opt orelse fb) catch |e| { consume(move e) }) == 1 { return 1 }
+    return 0
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("try_catch_borrowed_param_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt: Option[Result[i64, DropCounter]]) -> Option[i64] {
+    if (opt? catch |e| { consume(move e) }) == 1 { return Some(1) }
+    return Some(0)
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("try_catch_local_non_consuming_consume", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> Option[i64] {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1 }))
+    if (opt? catch |e| { consume(move e) }) == 1 { return Some(1) }
+    return Some(0)
+}
+fn main() -> i64 { return 0 }
+"""),
+        )
+        for name, src in bad_cases:
+            with self.subTest(case=name):
+                res = self.run_check(src, f"{name}.kova")
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0713", res.stdout + res.stderr)
+
+        program = """
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn read_orelse_catch_param(opt: Option[Result[i64, DropCounter]], fb: Result[i64, DropCounter]) -> i64 {
+    if ((opt orelse fb) catch |e| { e.id }) == 7 {
+        return 7
+    }
+    return 0
+}
+
+fn read_try_catch_local(drops: *mut i64) -> Option[i64] {
+    let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 13, drops: drops }))
+    if (opt? catch |e| { e.id }) == 13 {
+        return Some(13)
+    }
+    return Some(0)
+}
+
+fn read_try_unique_err_catch_local(is_outer_err: bool, drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[Result[i64, DropCounter], DropCounter] = if is_outer_err {
+        Err(DropCounter { id: 19, drops: drops })
+    } else {
+        Ok(Err(DropCounter { id: 23, drops: drops }))
+    }
+    if (r? catch |e| { e.id }) == 23 {
+        return Ok(23)
+    }
+    return Ok(0)
+}
+
+fn main() -> i64 {
+    // 1) (opt orelse fb) catch |e| in non-consuming condition (opt = Some(Err(...)))
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    let mut hit1: i64 = 0
+    {
+        let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 1, drops: p1 }))
+        let fb: Result[i64, DropCounter] = Ok(2)
+        if ((opt orelse fb) catch |e| { e.id }) == 1 {
+            hit1 = 1
+        }
+    }
+    assert_eq(hit1, 1)
+    assert_eq(unsafe { *p1 }, 1)
+
+    // 2) (opt orelse fb) catch |e| in non-consuming condition (opt = None, fb = Err(...))
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    let mut hit2: i64 = 0
+    {
+        let opt: Option[Result[i64, DropCounter]] = None
+        let fb: Result[i64, DropCounter] = Err(DropCounter { id: 5, drops: p2 })
+        if ((opt orelse fb) catch |e| { e.id }) == 5 {
+            hit2 = 5
+        }
+    }
+    assert_eq(hit2, 5)
+    assert_eq(unsafe { *p2 }, 1)
+
+    // 3) Borrowed param (opt orelse fb) catch |e| read-only
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    {
+        let opt: Option[Result[i64, DropCounter]] = Some(Err(DropCounter { id: 7, drops: p3 }))
+        let fb: Result[i64, DropCounter] = Ok(0)
+        assert_eq(read_orelse_catch_param(opt, fb), 7)
+    }
+    assert_eq(unsafe { *p3 }, 1)
+
+    // 4) opt? catch |e| in non-consuming condition
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    match read_try_catch_local(p4) {
+        Some(v) => assert_eq(v, 13),
+        None => assert(false),
+    }
+    assert_eq(unsafe { *p4 }, 1)
+
+    // 5) r? catch |e| with @unique outer Err on both Ok(Err) and Err branches
+    let mut d5a = out_i64()
+    let p5a = d5a.as_mut_ptr()
+    match read_try_unique_err_catch_local(false, p5a) {
+        Ok(v) => assert_eq(v, 23),
+        Err(_) => assert(false),
+    }
+    assert_eq(unsafe { *p5a }, 1)
+
+    let mut d5b = out_i64()
+    let p5b = d5b.as_mut_ptr()
+    {
+        match read_try_unique_err_catch_local(true, p5b) {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 19),
+        }
+    }
+    assert_eq(unsafe { *p5b }, 1)
+
+    // 6) Consuming (opt orelse fb) catch |e| with @unique Ok and @unique Err drops every value once
+    let mut d6a = out_i64()
+    let p6a = d6a.as_mut_ptr()
+    let mut d6b = out_i64()
+    let p6b = d6b.as_mut_ptr()
+    let mut d6c = out_i64()
+    let p6c = d6c.as_mut_ptr()
+    {
+        let opt: Option[Result[DropCounter, DropCounter]] = Some(Err(DropCounter { id: 31, drops: p6a }))
+        let fb: Result[DropCounter, DropCounter] = Ok(DropCounter { id: 32, drops: p6b })
+        let out: DropCounter = (opt orelse fb) catch |e| { DropCounter { id: e.id + 100, drops: p6c } }
+        assert_eq(out.id, 131)
+    }
+    assert_eq(unsafe { *p6a }, 1)
+    assert_eq(unsafe { *p6b }, 1)
+    assert_eq(unsafe { *p6c }, 1)
+
+    println("borrow-forward-catch-ok")
+    return 0
+}
+"""
+        run = self.run_program(program, "borrow_forward_catch_default.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "borrow-forward-catch-ok")
+
+        san = self.run_program_sanitize_mem(program, "borrow_forward_catch_sanitize_mem.kova")
+        self.assertEqual(san.returncode, 0, san.stdout + san.stderr)
+        self.assertEqual(san.stdout.strip(), "borrow-forward-catch-ok")
 
 
 if __name__ == "__main__":

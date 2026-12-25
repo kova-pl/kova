@@ -3876,6 +3876,29 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
 
 const HIR_PAT_BIND_BORROWED: u32 = 1
 
+fn scrutinee_has_borrowed_root(hir: TypedHir, bs: BorrowState, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
+        return false
+    }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL {
+        return bs.is_borrowed_param(e.data0) || bs.is_borrowed_pat(e.data0)
+    }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_TRY {
+        return scrutinee_has_borrowed_root(hir, bs, e.data0)
+    }
+    if e.kind == HIR_EXPR_INDEX || (e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR) {
+        return true
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        if scrutinee_has_borrowed_root(hir, bs, e.data0) {
+            return true
+        }
+        return e.data1 != HIR_NONE && scrutinee_has_borrowed_root(hir, bs, e.data1)
+    }
+    return false
+}
+
 fn scrutinee_ownership_mode(hir: TypedHir, bs: BorrowState, expr_id: ExprId) -> (bool, bool, bool) {
     // Returns (is_place, is_borrowed_root, has_explicit_move)
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
@@ -3896,6 +3919,31 @@ fn scrutinee_ownership_mode(hir: TypedHir, bs: BorrowState, expr_id: ExprId) -> 
     }
     if e.kind == HIR_EXPR_INDEX || (e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR) {
         return (true, true, exp_move)
+    }
+    if e.kind == HIR_EXPR_TRY {
+        let (base_place, base_borrowed, base_move) = scrutinee_ownership_mode(hir, bs, e.data0)
+        if !base_place {
+            return (false, false, exp_move || base_move)
+        }
+        let eff_move = exp_move || base_move
+        return (true, base_borrowed || !eff_move, eff_move)
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+        let (lhs_place, lhs_borrowed, lhs_move) = scrutinee_ownership_mode(hir, bs, e.data0)
+        let (rhs_place, rhs_borrowed, rhs_move) = if e.data1 != HIR_NONE {
+            scrutinee_ownership_mode(hir, bs, e.data1)
+        } else {
+            (false, false, false)
+        }
+        let lhs_borrows = lhs_place && !lhs_move
+        let rhs_borrows = rhs_place && !rhs_move
+        if lhs_borrows || rhs_borrows {
+            return (true, true, exp_move)
+        }
+        if !lhs_place && !rhs_place {
+            return (false, false, exp_move || lhs_move || rhs_move)
+        }
+        return (true, (lhs_place && lhs_borrowed) || (rhs_place && rhs_borrowed), exp_move || lhs_move || rhs_move)
     }
     return (false, false, exp_move)
 }
@@ -4057,7 +4105,8 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let (is_place, is_borrowed_root, has_exp_move) = scrutinee_ownership_mode(hir, bs, e.data0)
             let has_err_bind = e.data2 != HIR_NONE && hir_i64(e.data2) < hir.locals.len()
             consume_src = (consume_value && (ok_is_unique || (has_err_bind && !is_borrowed_root))) || has_exp_move
-            catch_owns_src = !is_place || (!is_borrowed_root && consume_src)
+            let hard_borrowed = is_borrowed_root && scrutinee_has_borrowed_root(hir, bs, e.data0)
+            catch_owns_src = !is_place || (!hard_borrowed && consume_src)
             if catch_owns_src && has_err_bind && hir.locals.index_get(hir_i64(e.data2)).is_unique {
                 let mut em = e
                 em.flags = em.flags | HIR_EFLAG_ARM_MOVE
@@ -4250,21 +4299,6 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         // The lifted body owns its captures independently of the caller.
         // Walk its deferred moves too, so PIR clears the local drop flags.
         let mut inner = BorrowState.new(hir, hir.bodies.index_get(hir_i64(bs.body_id)), bs.target)
-        if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
-            let lifted_fn = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
-            let mut cpi: i64 = 0
-            while cpi < hir_i64(lifted_fn.param_len) && hir_i64(lifted_fn.param_start) + cpi < hir.params.len() {
-                let pm = hir.params.index_get(hir_i64(lifted_fn.param_start) + cpi)
-                if !pm.is_move && pm.local_id != HIR_NONE {
-                    let pslot = inner.slot(pm.local_id)
-                    if pslot >= 0 {
-                        let mut bp_mut = inner.borrowed_param_kind
-                        bp_mut.index_set(pslot, BORROW_PARAM_ARG)
-                    }
-                }
-                cpi += 1
-            }
-        }
         let mut cci: i64 = 0
         while cci < bs.local_closure_lids.len() {
             inner.local_closure_lids.push(bs.local_closure_lids.index_get(cci))
