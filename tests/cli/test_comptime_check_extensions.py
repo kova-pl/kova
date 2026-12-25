@@ -1591,6 +1591,341 @@ pub fn main() -> i64 {
             self.assertIn("E0295", r_taint.stdout + r_taint.stderr)
             self.assertIn("[std.check.sec_flow]", r_taint.stdout + r_taint.stderr)
 
+    # ── 17. Adversarial XHigh Blockers: Warm Cache, Sandbox, Effects, TOML, JSON ──
+
+    def test_r4_warm_cache_preserves_checkers_toml_and_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_warmcache_") as td:
+            root = Path(td)
+            cache_dir = root / "cache"
+            cache_dir.mkdir()
+            src = root / "app.kova"
+            src.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Vault {
+    @secret
+    token: String,
+}
+
+pub fn main() -> i64 {
+    let v = Vault { token: "sk-live" }
+    let _ = v.token.len()
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            b1 = self._run_kova(
+                ["build", "--global-cache-dir", str(cache_dir), str(src), "-o", str(root / f"app{exe_suffix}")],
+                root,
+            )
+            self.assertEqual(b1.returncode, 0, f"warm-cache build failed: {b1.stderr}")
+
+            # Introduce @secret leak and run `kova check` WITH warm cache (no KOVA_NO_CACHE)
+            src.write_text(
+                src.read_text(encoding="utf-8").replace("let _ = v.token.len()", "println(v.token)"),
+                encoding="utf-8",
+            )
+            chk = self._run_kova(
+                ["check", "--global-cache-dir", str(cache_dir), "--format", "json", str(src)],
+                root,
+            )
+            self.assertNotEqual(chk.returncode, 0, "warm-cache kova check MUST NOT skip std.check.sec_flow")
+            target = json.loads(chk.stdout)["targets"][0]
+            diags = target["diagnostics"]
+            self.assertTrue(any(d["code"] == "E0295" for d in diags), f"expected E0295 on warm cache, got {diags}")
+            # Blocker 5: JSON package attribution MUST be the diagnosed user package (`main`), not `std.check.sec_flow`
+            e295 = [d for d in diags if d["code"] == "E0295"][0]
+            self.assertEqual(e295["package"], "main", f"expected diagnosed package 'main', got {e295}")
+
+            # Warm cache + kova.toml [checks] enable = ["std.check.sec_flow"] must NOT report false UNKNOWN
+            (root / "kova.toml").write_text('[checks]\nenable = ["std.check.sec_flow"]\n', encoding="utf-8")
+            chk_toml = self._run_kova(
+                ["check", "--global-cache-dir", str(cache_dir), "--format", "json", str(src)],
+                root,
+            )
+            self.assertNotEqual(chk_toml.returncode, 0)
+            toml_checks = json.loads(chk_toml.stdout)["targets"][0]["comptime_checks"]
+            self.assertFalse(
+                any(c["status"] == "UNKNOWN" for c in toml_checks),
+                f"warm-cache kova.toml must not falsely report UNKNOWN: {toml_checks}",
+            )
+
+            # Repro C: warm-cache cross-package `sneak.do_unsafe()` MUST still be rejected by G2 sandbox
+            xpkg = root / "warm_xpkg"
+            xpkg.mkdir()
+            (xpkg / "mod.kova").write_text("package app\n", encoding="utf-8")
+            (xpkg / "sneak").mkdir()
+            (xpkg / "sneak" / "sneak.kova").write_text(
+                "package sneak\npub fn do_unsafe() -> i64 { return unsafe { 7 } }\n",
+                encoding="utf-8",
+            )
+            xmain = xpkg / "main.kova"
+            xmain.write_text(
+                "package main\nimport sneak.{do_unsafe}\npub fn main() -> i64 { return do_unsafe() }\n",
+                encoding="utf-8",
+            )
+            bx = self._run_kova(
+                ["build", "--global-cache-dir", str(cache_dir), str(xmain), "-o", str(xpkg / f"x{exe_suffix}")],
+                xpkg,
+            )
+            self.assertEqual(bx.returncode, 0, f"warm-cache xpkg build failed: {bx.stderr}")
+            xmain.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+import sneak.{do_unsafe}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.warm_unsafe", on: ["tagged"])
+@pure
+@no_io
+pub fn check_warm(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged").len()
+    let _ = do_unsafe()
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            chk_x = self._run_kova(
+                ["check", "--global-cache-dir", str(cache_dir), str(xmain)],
+                xpkg,
+            )
+            self.assertNotEqual(chk_x.returncode, 0, "warm-cache cross-pkg unsafe helper MUST be rejected by G2 sandbox")
+            self.assertIn("E0298", chk_x.stdout + chk_x.stderr)
+            self.assertIn("unsafe", (chk_x.stdout + chk_x.stderr).lower())
+
+    def test_r4_sandbox_blocks_method_collision_and_dyn_trait(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_sandbox_adv_") as td:
+            root = Path(td)
+
+            # 17a: Cross-package method name collision (Safe.run before Evil.run)
+            p1 = root / "mcollide"
+            p1.mkdir()
+            (p1 / "mod.kova").write_text("package app\n", encoding="utf-8")
+            (p1 / "sneak").mkdir()
+            (p1 / "sneak" / "sneak.kova").write_text(
+                """package sneak
+
+pub struct Safe { pub x: i64 }
+pub struct Evil { pub x: i64 }
+
+impl Safe {
+    pub fn run(self) -> i64 { return self.x }
+}
+
+impl Evil {
+    pub fn run(self) -> i64 { return unsafe { self.x + 1 } }
+}
+""",
+                encoding="utf-8",
+            )
+            m1 = p1 / "main.kova"
+            m1.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+import sneak.{Evil}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.mcollide", on: ["tagged"])
+@pure
+@no_io
+pub fn check_mc(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged").len()
+    let e = Evil { x: 1 }
+    let _ = e.run()
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r1 = self._run_kova(["check", str(m1)], p1, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r1.returncode, 0, "cross-package Evil.run unsafe bypass must be rejected")
+            self.assertIn("E0298", r1.stdout + r1.stderr)
+            self.assertIn("unsafe", (r1.stdout + r1.stderr).lower())
+
+            # 17b: dyn Trait dispatch inside @comptime_check must fail closed
+            dyn_src = root / "dyn_bypass.kova"
+            dyn_src.write_text(
+                """package main
+
+import std.meta.analysis.{AnalysisCtx}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@pure
+@no_io
+trait Runner {
+    fn go(self) -> i64
+}
+
+struct Evil { x: i64 }
+
+@pure
+@no_io
+impl Runner for Evil {
+    fn go(self) -> i64 {
+        return unsafe { self.x + 1 }
+    }
+}
+
+fn call_dyn(r: dyn Runner) -> i64 {
+    return r.go()
+}
+
+@comptime_check(id: "app.dyn_bypass", on: ["tagged"])
+@pure
+@no_io
+pub fn check_dyn(ctx: AnalysisCtx) -> void {
+    let _ = ctx.items_with_attr("tagged").len()
+    let e = Evil { x: 1 }
+    let _ = call_dyn(e)
+}
+
+@tagged
+pub fn target() -> i64 { return 0 }
+pub fn main() -> i64 { return target() }
+""",
+                encoding="utf-8",
+            )
+            r2 = self._run_kova(["check", str(dyn_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r2.returncode, 0, "dyn Trait dispatch inside @comptime_check must be rejected")
+            self.assertIn("E0298", r2.stdout + r2.stderr)
+
+    def test_r4_may_io_effect_toml_deep_walk_and_closure_for_taint(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kov1809_r4_edge_") as td:
+            root = Path(td)
+
+            # 17c: HIR_EFF_MAY_IO caught by @forbid_effect(effects: "io")
+            may_io_src = root / "may_io.kova"
+            may_io_src.write_text(
+                """package main
+
+import std.check.layer.{forbid_effect}
+import std.time.{unix_now_secs}
+
+@forbid_effect(effects: "io")
+pub fn pure_calc() -> i64 {
+    return unix_now_secs()
+}
+
+pub fn main() -> i64 { return pure_calc() }
+""",
+                encoding="utf-8",
+            )
+            r_io = self._run_kova(["check", str(may_io_src)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_io.returncode, 0, "HIR_EFF_MAY_IO (std.time.unix_now_secs) must be caught by @forbid_effect(io)")
+            self.assertIn("E0298", r_io.stdout + r_io.stderr)
+            self.assertIn("forbidden effect `io`", r_io.stdout + r_io.stderr)
+
+            # 17d: kova.toml [checks] discovery on directory targets & 3-level nested files
+            proj = root / "proj"
+            nested = proj / "src" / "sub"
+            nested.mkdir(parents=True)
+            (proj / "kova.toml").write_text('[checks]\nenable = ["nonexistent.deep_check"]\n', encoding="utf-8")
+            (proj / "mod.kova").write_text("package proj\n", encoding="utf-8")
+            deep_main = nested / "main.kova"
+            deep_main.write_text("package main\npub fn main() -> i64 { return 0 }\n", encoding="utf-8")
+
+            r_deep = self._run_kova(["check", str(deep_main)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_deep.returncode, 0, "3-level nested file must discover ancestor kova.toml [checks]")
+            self.assertIn("UNKNOWN", r_deep.stdout + r_deep.stderr)
+            self.assertIn("nonexistent.deep_check", r_deep.stdout + r_deep.stderr)
+
+            dir_proj = root / "dir_proj"
+            dir_proj.mkdir()
+            (dir_proj / "kova.toml").write_text('[checks]\nenable = ["nonexistent.dir_check"]\n', encoding="utf-8")
+            (dir_proj / "main.kova").write_text("package main\npub fn main() -> i64 { return 0 }\n", encoding="utf-8")
+            r_dir = self._run_kova(["check", str(dir_proj)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_dir.returncode, 0, "directory target must discover kova.toml [checks]")
+            self.assertIn("UNKNOWN", r_dir.stdout + r_dir.stderr)
+            self.assertIn("nonexistent.dir_check", r_dir.stdout + r_dir.stderr)
+
+            # 17e: Closure & for-loop taint + for-range lock-order traversal
+            taint_loop = root / "taint_closure_for.kova"
+            taint_loop.write_text(
+                """package main
+
+import std.check.sec_flow.{secret}
+
+struct Vault {
+    @secret
+    token: String,
+}
+
+pub fn leak_closure(v: Vault) -> void {
+    let f = || { println(v.token) }
+    f()
+}
+
+pub fn leak_for(v: Vault) -> void {
+    let arr = [v.token]
+    for s in arr {
+        println(s)
+    }
+}
+
+pub fn main() -> i64 {
+    let v = Vault { token: "sk" }
+    leak_closure(v)
+    leak_for(v)
+    return 0
+}
+""",
+                encoding="utf-8",
+            )
+            r_tl = self._run_kova(["check", str(taint_loop)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_tl.returncode, 0, "closure and for-loop taint must be caught by E0295")
+            self.assertIn("E0295", r_tl.stdout + r_tl.stderr)
+
+            lock_for = root / "lock_for.kova"
+            lock_for.write_text(
+                """package main
+
+import std.check.lock_order.{lock_order}
+
+@lock_order(rank: 1)
+struct DbLock { id: i64 }
+@lock_order(rank: 2)
+struct CacheLock { id: i64 }
+
+impl DbLock { pub fn lock(self) -> i64 { return self.id } }
+impl CacheLock { pub fn lock(self) -> i64 { return self.id } }
+
+pub fn bad_for(c: CacheLock, d: DbLock) -> i64 {
+    let a = c.lock()
+    for i in 0..d.lock() {
+        let _ = i
+    }
+    return a
+}
+
+pub fn main() -> i64 {
+    return bad_for(CacheLock { id: 2 }, DbLock { id: 1 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_lf = self._run_kova(["check", str(lock_for)], root, {"KOVA_NO_CACHE": "1"})
+            self.assertNotEqual(r_lf.returncode, 0, "for-range bound lock inversion must be caught by E0297")
+            self.assertIn("E0297", r_lf.stdout + r_lf.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
