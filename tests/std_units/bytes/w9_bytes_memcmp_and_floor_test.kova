@@ -1,0 +1,99 @@
+package tests.std_units.bytes
+
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr, ByteSize}
+
+@test
+fn test_bytes_memcmp_eq_starts_ends_edges() -> void {
+    let empty = Bytes.new()
+    let empty_slice = empty.as_slice()
+    assert(empty.eq(empty_slice))
+    assert(empty.starts_with(empty_slice))
+    assert(empty.ends_with(empty_slice))
+    let one_a: [1]u8 = [97]
+    let one_b: [1]u8 = [98]
+    assert(!empty.eq(one_a[..]))
+    assert(!empty.starts_with(one_a[..]))
+    assert(!empty.ends_with(one_a[..]))
+
+    // Single byte
+    let single = Bytes.from_slice(one_a[..])
+    assert(single.eq(one_a[..]))
+    assert(!single.eq(one_b[..]))
+    assert(single.starts_with(empty_slice))
+    assert(single.ends_with(empty_slice))
+    assert(single.starts_with(one_a[..]))
+    assert(!single.starts_with(one_b[..]))
+    assert(single.ends_with(one_a[..]))
+    assert(!single.ends_with(one_b[..]))
+
+    // Embedded NUL
+    let nul_a: [5]u8 = [97, 0, 98, 0, 99]
+    let nul_b: [5]u8 = [97, 0, 98, 0, 100]
+    let nul_pre: [3]u8 = [97, 0, 98]
+    let nul_suf: [3]u8 = [98, 0, 99]
+    let nul_bad_suf: [3]u8 = [98, 0, 100]
+    let bn = Bytes.from_slice(nul_a[..])
+    assert(bn.eq(nul_a[..]))
+    assert(!bn.eq(nul_b[..]))
+    assert(bn.starts_with(nul_pre[..]))
+    assert(bn.ends_with(nul_suf[..]))
+    assert(!bn.ends_with(nul_bad_suf[..]))
+
+    // Long slice (> 4 KB) match and last-byte mismatch
+    let mut long1 = Bytes.with_capacity(4097)
+    let mut long2 = Bytes.with_capacity(4097)
+    let mut i: i64 = 0
+    while i < 4096 {
+        long1.push_byte(65) catch { assert(false) }
+        long2.push_byte(65) catch { assert(false) }
+        i += 1
+    }
+    long1.push_byte(1) catch { assert(false) }
+    long2.push_byte(2) catch { assert(false) }
+    assert(long1.eq(long1.as_slice()))
+    assert(!long1.eq(long2.as_slice()))
+    assert(!long1.starts_with(long2.as_slice()))
+    assert(!long1.ends_with(long2.as_slice()))
+    assert(long1.starts_with(long2.as_slice()[0..4096]))
+}
+
+@test
+fn test_bytes_exact_capacity_and_push_byte_floor() -> void {
+    // Exact capacity contracts for with_capacity and from_slice are preserved
+    let exact1 = Bytes.with_capacity(1)
+    assert_eq(exact1.capacity(), 1)
+    let one: [1]u8 = [42]
+    let from1 = Bytes.from_slice(one[..])
+    assert_eq(from1.capacity(), 1)
+    assert_eq(from1.len(), 1)
+
+    // Bytes.new() pushing 16 bytes allocates once with capacity == 16
+    let mut b = Bytes.new()
+    assert_eq(b.capacity(), 0)
+    b.push_byte(0) catch { assert(false) }
+    assert_eq(b.capacity(), 16)
+    let ptr0 = builtin.addr(b.as_slice().as_ptr())
+    let mut i: u8 = 1
+    while i < 16 {
+        b.push_byte(i) catch { assert(false) }
+        i += 1
+    }
+    assert_eq(b.len(), 16)
+    assert_eq(b.capacity(), 16)
+    assert_eq(builtin.addr(b.as_slice().as_ptr()), ptr0)
+}
+
+@test
+fn test_bytes_tight_scope_arena_push_byte_no_spurious_oom() -> void {
+    // Arena-backed Bytes keeps exact 1-byte growth without applying the 16B heap floor,
+    // so a tight arena that fits BYTES_PREFIX + 1 (49 B) does not spuriously OOM.
+    let arena = ArenaMgr.create(ByteSize.b(256))
+    defer arena.destroy()
+    let mut ab = Bytes.new_in(arena)
+    assert(ab.is_arena_backed())
+    ab.push_byte(7) catch { assert(false) }
+    assert_eq(ab.len(), 1)
+    assert_eq(ab.capacity(), 1)
+    assert_eq(ab.as_slice()[0], 7)
+}
