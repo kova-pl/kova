@@ -739,6 +739,27 @@ fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
         self.assertEqual(attribution['status'], 'partial')
         self.assertTrue(attribution['profile']['coverage']['missing'][0].startswith('profile report unavailable:'))
 
+
+    def test_inspect_ai_context_rejects_malformed_profile_json(self):
+        source = self.write('sample_prof.kova', 'fn sample() -> i64 { return 1 }\n')
+        cases = (
+            ('truncated.json', '{"build_id": "b1", "metric": "cpu"'),
+            ('trailing.json', '{"build_id": "b1", "metric": "cpu"} trailing'),
+            ('array.json', '[{"build_id": "b1"}]'),
+            ('empty.json', ''),
+        )
+        for name, body in cases:
+            with self.subTest(profile=name):
+                profile_path = self.write(name, body)
+                result = self.run_ai_context(source, '--format=json', '--with-profile', profile_path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                attribution = json.loads(result.stdout)
+                self.assertEqual(attribution['status'], 'partial')
+                self.assertTrue(
+                    attribution['profile']['coverage']['missing'][0].startswith('profile report unavailable:'),
+                    attribution,
+                )
+
     def test_inspect_ai_context_unavailable_body(self):
         source = self.write('broken.kova', 'package broken\npub fn broken() -> i64 { return missing() }\n')
         result = self.run_ai_context(source, '--format=json')

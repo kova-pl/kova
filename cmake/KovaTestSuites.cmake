@@ -1140,6 +1140,52 @@ if(UNIX)
         TIMEOUT 180)
 endif()
 
+add_test(NAME kova_update_toolchain_tests
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_update_toolchain.py)
+set_tests_properties(kova_update_toolchain_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 180)
+
+keel_source_path(_kova_host_test_runner_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/host_test_runner_test")
+add_test(NAME kova_host_test_runner_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_host_test_runner_test}" --opt=0)
+set_tests_properties(kova_host_test_runner_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 300)
+
+if(UNIX)
+    add_test(NAME kova_dev_tests
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_dev.py)
+    set_tests_properties(kova_dev_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+        RUN_SERIAL TRUE
+        TIMEOUT 300)
+endif()
+
+add_test(NAME kova_inspect_profile_tests
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_lint_check.py"
+        "${_keel_public_exe}" -k=profile)
+set_tests_properties(kova_inspect_profile_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 120)
+
+if(TARGET kova_rt_obs_stub)
+    add_test(NAME kova_driver_inspect_tests
+        COMMAND "${Python3_EXECUTABLE}" -B -c
+            "import os, pathlib, subprocess, sys, tempfile; base, stub, script, kova, fixture = sys.argv[1:6]; td = tempfile.TemporaryDirectory(prefix='kova-obs-'); rsp = pathlib.Path(td.name) / 'obs.rsp'; rsp.write_text(stub + '\\n' + pathlib.Path(base).read_text(encoding='utf-8'), encoding='utf-8'); rc = subprocess.call([sys.executable, '-B', script, kova, fixture], env={**os.environ, 'KEEL_BACKEND_RSP': str(rsp)}); td.cleanup(); raise SystemExit(rc)"
+            "${_keel_backend_rsp}"
+            "$<TARGET_FILE:kova_rt_obs_stub>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}"
+            driver_inspect_test.kova)
+    set_tests_properties(kova_driver_inspect_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        TIMEOUT 660)
+endif()
+
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_stage1_boundary_audit
@@ -1148,6 +1194,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_direct_aarch64_macos_e2e
         kova_m24_combined_e2e_mem
         kova_web_sqlite_service_e2e
+        kova_update_toolchain_tests
+        kova_host_test_runner_tests
+        kova_dev_tests
+        kova_inspect_profile_tests
+        kova_driver_inspect_tests
         kova_llvm_zero_ll_stage23_bootstrap
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests
