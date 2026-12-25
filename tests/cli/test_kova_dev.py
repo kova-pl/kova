@@ -649,5 +649,46 @@ class KovaDevTests(unittest.TestCase):
                 os.kill(pid, 0)
 
 
+    def test_8_dev_cleans_staging_dir_and_symbol_files_on_exit(self):
+        app_dir = self.root / "cleanup_app"
+        app_dir.mkdir()
+        src = app_dir / "main.kova"
+        src.write_text('fn main() -> i64 { return 0 }\n', encoding="utf-8")
+        isolated_tmp = self.root / "dev_tmp"
+        isolated_tmp.mkdir()
+        env = _clean_env(self.cache, TMPDIR=str(isolated_tmp))
+
+        res = subprocess.run(
+            [KOVA, "dev", str(src), "--once", "--json"],
+            cwd=self.root,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(list(isolated_tmp.glob("kova-dev-*")), [])
+
+        marker = self.root / "cleanup_marker.txt"
+        _write_marker_source(src, marker, "v1")
+        proc = subprocess.Popen(
+            [KOVA, "dev", str(src), "--cycles", "2", "--restart", "--json"],
+            cwd=self.root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        events: list[dict] = []
+        _read_ndjson_until(proc, lambda e: e.get("event") == "restart" and e.get("cycle") == 1, events)
+        _wait_file_text(marker, "v1")
+        time.sleep(0.05)
+        _write_marker_source(src, marker, "v2")
+        rc, stderr = _drain_ndjson(proc, events, timeout=60.0)
+        self.assertEqual(rc, 0, f"events={events!r} stderr={stderr!r}")
+        _wait_file_text(marker, "v2")
+        self.assertEqual(list(isolated_tmp.glob("kova-dev-*")), [])
+
 if __name__ == "__main__":
     unittest.main()

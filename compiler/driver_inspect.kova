@@ -127,6 +127,16 @@ fn inspect_validate_manifest(text: String) -> Result[void, String] {
     return Ok(void)
 }
 
+fn inspect_validate_profile(text: String) -> Result[void, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid profile report") }
+    while let Some(_key) = cursor.next_object_field() catch { return Err("invalid profile report") } {
+        cursor.skip_value() catch { return Err("invalid profile report") }
+    }
+    cursor.expect_eof() catch { return Err("trailing content") }
+    return Ok(void)
+}
+
 struct InspectProfile { json: String, text: String, }
 
 fn inspect_profile(path: String, explicit_manifest: String, files: DomainVec[String],
@@ -139,11 +149,18 @@ fn inspect_profile(path: String, explicit_manifest: String, files: DomainVec[Str
         missing.push("profile report unavailable: " + error)
         ""
     }
-    let build_id = driver_lint_text(report, "build_id")
-    let metric = driver_lint_text(report, "metric")
+    let mut build_id = ""
+    let mut metric = ""
     let mut manifest_id = ""
     let mut detail = ""
-    if report != "" && build_id == "" { missing.push("profile report unavailable: invalid or missing build_id") }
+    if missing.is_empty() {
+        inspect_validate_profile(report) catch error { missing.push("profile report unavailable: " + error) }
+    }
+    if missing.is_empty() {
+        build_id = driver_lint_text(report, "build_id")
+        metric = driver_lint_text(report, "metric")
+        if build_id == "" { missing.push("profile report unavailable: invalid or missing build_id") }
+    }
     if missing.is_empty() {
         let first = files.get(0) ?? { "." }
         let root = driver_find_project_root(host_path_dirname(first))
@@ -440,7 +457,10 @@ fn host_inspect_context(args: DomainVec[String], analyze: fn(String, String) -> 
         deny_warnings: false, ai_hints: true, strict_ai: false, show_acked: false, no_baseline: false,
         baseline: "", ack: "", ack_all: false, reason: "", reason_set: false, update_baseline: false, fix: false,
     }
-    let report = driver_lint_run_overlay(files, lint_options, analyze)
+    let report = driver_lint_run_overlay(files, lint_options, |target: String, text: String| {
+        if target == path || canonical_file(target) == path { return Ok(snapshot) }
+        return analyze(target, text)
+    })
     defer driver_lint_run_destroy(report)
     let warnings = driver_lint_array(driver_lint_json(report, lint_options), "warnings")
     defer warnings.drop()

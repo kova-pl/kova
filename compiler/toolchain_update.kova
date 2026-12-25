@@ -3,7 +3,7 @@
 package kova_stage1
 
 import build_cas.{BuildCacheFs, build_cache_directory}
-import runtime_abi.{keel_env_get, keel_file_exists, keel_make_temp_dir,
+import runtime_abi.{keel_env_get, keel_file_exists, keel_make_temp_dir, keel_remove_dir,
     keel_rt_host_arch, keel_rt_host_os, host_path_basename, host_path_dirname,
     host_path_join}
 import session_config.{CompileSessionConfig, compile_session_config_from_env}
@@ -11,8 +11,9 @@ import stage1.storage.bytes.{domain_byte_string}
 import stage1.storage.command.{domain_command}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex_bytes}
+import std.json.{JsonCursor}
 import std.process.{Cmd, CmdOutput}
-import std.text.{byte_at, byte_len, find_byte_offset, starts_with, ends_with}
+import std.text.{byte_at, byte_len, contains, find_byte_offset, starts_with, ends_with}
 import std.time.{Duration}
 
 const UPDATE_MAX_ARCHIVE_BYTES: i64 = 1073741824
@@ -22,6 +23,7 @@ const UPDATE_DEFAULT_GITHUB_API: String = "https://api.github.com"
 const UPDATE_GITHUB_IMAGE: String = "kova-pl/kova"
 
 extern "C" fn keel_os_cwd() -> String
+extern "C" fn keel_rt_host_unlink(path: String) -> i32
 
 struct UpdateOptions {
     project: String, version: String, channel: String, source: String, base_url: String,
@@ -35,6 +37,22 @@ fn update_hex(text: String) -> bool {
         if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false }
     }
     return true
+}
+
+fn update_hex_lower(text: String) -> String {
+    let mut out = ""
+    let mut index = 0
+    for c in text.as_bytes() {
+        let value = builtin.to[i64](c)
+        if value >= 65 && value <= 70 {
+            let lower = "abcdef"
+            out = out + str_slice(lower, value - 65, value - 64)
+        } else {
+            out = out + str_slice(text, index, index + 1)
+        }
+        index += 1
+    }
+    return out
 }
 
 fn update_option_value(arg: String, args: DomainVec[String], mut index: i64) -> Result[String, String] {
@@ -165,59 +183,144 @@ fn update_curl_text(url: String, accept: String) -> Result[String, String] {
 fn update_release_url(options: UpdateOptions, selector: String) -> String {
     if options.metadata_url != "" { return options.metadata_url }
     let base = if options.base_url == "" { UPDATE_DEFAULT_GITHUB_API } else { options.base_url }
-    let suffix = if options.channel == "nightly" || ends_with(selector, ".x") { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/latest" }
+    let suffix = if options.channel == "nightly" { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/tags/nightly" }
+        else if ends_with(selector, ".x") { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/latest" }
         else { "/repos/" + UPDATE_GITHUB_IMAGE + "/releases/tags/" + selector }
     return if ends_with(base, "/") { base + str_slice(suffix, 1, suffix.len()) } else { base + suffix }
 }
 
-fn update_metadata_url(text: String) -> String {
-    let mut value = update_field(text, "browser_download_url")
-    if value == "" { value = update_field(text, "archive_url") }
-    if value == "" { value = update_field(text, "download_url") }
+fn update_strip_sha256_prefix(value: String) -> String {
+    if starts_with(value, "sha256:") { return str_slice(value, 7, value.len()) }
     return value
 }
 
-fn update_digest(text: String) -> String {
-    let mut value = update_field(text, "sha256")
-    if value == "" { value = update_field(text, "digest") }
-    if starts_with(value, "sha256:") { value = str_slice(value, 7, value.len()) }
-    return value
+fn update_peek(cursor: JsonCursor) -> i64 {
+    cursor.skip_ws()
+    return cursor.peek_byte()
 }
 
-fn update_array_value(text: String, key: String, target: String, field: String) -> String {
-    let key_pos = find_byte_offset(text, key, 0) ?? { return "" }
-    let array_start = find_byte_offset(text, "[", key_pos + key.len()) ?? { return "" }
-    let mut cursor = array_start + 1
-    while cursor < text.len() {
-        let object_start = find_byte_offset(text, "{", cursor) ?? { break }
-        let object_end = find_byte_offset(text, "}", object_start + 1) ?? { break }
-        let object = str_slice(text, object_start, object_end + 1)
-        let value = update_field(object, field)
-        if value != "" {
-            if target == "" || (find_byte_offset(object, target, 0) ?? { -1 }) >= 0 { return value }
+fn update_parse_asset(cursor: JsonCursor, target: String) -> Result[(bool, String, String), String] {
+    cursor.expect_object_start() catch { return Err("invalid release asset object") }
+    let mut matched = target == ""
+    let mut browser_url = ""
+    let mut archive_url = ""
+    let mut download_url = ""
+    let mut sha256_val = ""
+    let mut digest_val = ""
+    while let Some(key) = cursor.next_object_field() catch { return Err("invalid release asset field") } {
+        if update_peek(cursor) == 34 {
+            let val = cursor.read_string() catch { return Err("invalid release asset string") }
+            if key == "browser_download_url" { browser_url = val }
+            else if key == "archive_url" { archive_url = val }
+            else if key == "download_url" { download_url = val }
+            else if key == "sha256" { sha256_val = val }
+            else if key == "digest" { digest_val = val }
+            if !matched && (key == "name" || key == "label" || key == "browser_download_url" ||
+                key == "archive_url" || key == "download_url") && contains(val, target) {
+                matched = true
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid release asset value") }
         }
-        cursor = object_end + 1
-        if byte_at(text, cursor) == 93 { break }
     }
-    return ""
+    let url = if browser_url != "" { browser_url } else if archive_url != "" { archive_url } else { download_url }
+    let digest = update_strip_sha256_prefix(if sha256_val != "" { sha256_val } else { digest_val })
+    return Ok((matched && url != "", url, digest))
 }
 
-fn update_asset_metadata(text: String, target: String) -> Result[(String, String), String] {
-    let key_pos = find_byte_offset(text, "assets", 0) ?? { return Err("release metadata has no assets") }
-    let array_start = find_byte_offset(text, "[", key_pos + 6) ?? { return Err("release metadata has no assets") }
-    let mut cursor = array_start + 1
-    while cursor < text.len() {
-        let object_start = find_byte_offset(text, "{", cursor) ?? { break }
-        let object_end = find_byte_offset(text, "}", object_start + 1) ?? { break }
-        let object = str_slice(text, object_start, object_end + 1)
-        if (find_byte_offset(object, target, 0) ?? { -1 }) >= 0 {
-            let url = update_metadata_url(object)
-            if url != "" { return Ok((url, update_digest(object))) }
+fn update_release_metadata(text: String, target: String) -> Result[(String, String, String), String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid release metadata JSON") }
+    let mut has_assets = false
+    let mut found = false
+    let mut found_url = ""
+    let mut found_digest = ""
+    let mut tag_name = ""
+    while let Some(key) = cursor.next_object_field() catch { return Err("invalid release metadata JSON") } {
+        if key == "tag_name" && update_peek(cursor) == 34 {
+            tag_name = cursor.read_string() catch { return Err("invalid release metadata JSON") }
+        } else if key == "assets" && update_peek(cursor) == 91 {
+            has_assets = true
+            cursor.expect_array_start() catch { return Err("invalid release metadata assets") }
+            while cursor.next_array_elem() catch { return Err("invalid release metadata assets") } {
+                if !found && update_peek(cursor) == 123 {
+                    let asset = update_parse_asset(cursor, target)?
+                    if asset.0 {
+                        found = true
+                        found_url = asset.1
+                        found_digest = asset.2
+                    }
+                } else {
+                    cursor.skip_value() catch { return Err("invalid release metadata assets") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid release metadata JSON") }
         }
-        cursor = object_end + 1
-        if byte_at(text, cursor) == 93 { break }
     }
-    return Err("release metadata has no toolchain archive for target " + target)
+    cursor.expect_eof() catch { return Err("invalid release metadata JSON") }
+    if !has_assets { return Err("release metadata has no assets") }
+    if !found { return Err("release metadata has no toolchain archive for target " + target) }
+    return Ok((found_url, found_digest, tag_name))
+}
+
+fn update_parse_ghcr_annotations(cursor: JsonCursor, target: String) -> Result[bool, String] {
+    cursor.expect_object_start() catch { return Err("invalid GHCR manifest annotations") }
+    let mut matched = false
+    while let Some(_key) = cursor.next_object_field() catch { return Err("invalid GHCR manifest annotations") } {
+        if update_peek(cursor) == 34 {
+            let val = cursor.read_string() catch { return Err("invalid GHCR manifest annotations") }
+            if !matched && target != "" && contains(val, target) { matched = true }
+        } else {
+            cursor.skip_value() catch { return Err("invalid GHCR manifest annotations") }
+        }
+    }
+    return Ok(matched)
+}
+
+fn update_parse_ghcr_layer(cursor: JsonCursor, target: String) -> Result[(bool, String), String] {
+    cursor.expect_object_start() catch { return Err("invalid GHCR manifest layer") }
+    let mut matched = target == ""
+    let mut digest = ""
+    while let Some(key) = cursor.next_object_field() catch { return Err("invalid GHCR manifest layer") } {
+        if key == "digest" && update_peek(cursor) == 34 {
+            digest = cursor.read_string() catch { return Err("invalid GHCR manifest layer") }
+            if !matched && contains(digest, target) { matched = true }
+        } else if key == "annotations" && update_peek(cursor) == 123 {
+            let ann_match = update_parse_ghcr_annotations(cursor, target)?
+            if ann_match { matched = true }
+        } else if update_peek(cursor) == 34 {
+            let val = cursor.read_string() catch { return Err("invalid GHCR manifest layer") }
+            if !matched && contains(val, target) { matched = true }
+        } else {
+            cursor.skip_value() catch { return Err("invalid GHCR manifest layer") }
+        }
+    }
+    return Ok((matched && digest != "", digest))
+}
+
+fn update_ghcr_layer_digest(text: String, target: String) -> Result[String, String] {
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start() catch { return Err("invalid GHCR manifest JSON") }
+    let mut found = ""
+    while let Some(key) = cursor.next_object_field() catch { return Err("invalid GHCR manifest JSON") } {
+        if key == "layers" && update_peek(cursor) == 91 {
+            cursor.expect_array_start() catch { return Err("invalid GHCR manifest layers") }
+            while cursor.next_array_elem() catch { return Err("invalid GHCR manifest layers") } {
+                if found == "" && update_peek(cursor) == 123 {
+                    let layer = update_parse_ghcr_layer(cursor, target)?
+                    if layer.0 { found = layer.1 }
+                } else {
+                    cursor.skip_value() catch { return Err("invalid GHCR manifest layers") }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid GHCR manifest JSON") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("invalid GHCR manifest JSON") }
+    if found == "" { return Err("GHCR manifest target layer not found") }
+    return Ok(found)
 }
 
 fn update_json_escape(text: String) -> String {
@@ -252,18 +355,17 @@ fn update_download_metadata(options: UpdateOptions, selector: String) -> Result[
         let manifest_url = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/manifests/" + selector }
             else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/manifests/" + selector }
         let manifest = update_curl_text(manifest_url, "application/vnd.oci.image.manifest.v1+json")?
-        let digest = update_array_value(manifest, "layers", update_target(options), "digest")
-        if digest == "" { return Err("GHCR manifest target layer not found") }
-        let normalized_digest = if starts_with(digest, "sha256:") { str_slice(digest, 7, digest.len()) } else { digest }
+        let digest = update_ghcr_layer_digest(manifest, update_target(options))?
+        let normalized_digest = update_strip_sha256_prefix(digest)
         let blob = if ends_with(base, "/") { base + "v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
             else { base + "/v2/" + UPDATE_GITHUB_IMAGE + "/blobs/sha256:" + normalized_digest }
         return Ok((blob, if options.sha256 == "" { normalized_digest } else { options.sha256 }, selector))
     }
     let metadata = update_curl_text(update_release_url(options, selector), "application/vnd.github+json")?
-    let asset = update_asset_metadata(metadata, update_target(options))?
+    let asset = update_release_metadata(metadata, update_target(options))?
     let url = asset.0
     let digest = if options.sha256 == "" { asset.1 } else { options.sha256 }
-    let resolved = update_field(metadata, "tag_name")
+    let resolved = asset.2
     return Ok((url, digest, if resolved == "" { selector } else { resolved }))
 }
 
@@ -344,12 +446,20 @@ pub fn toolchain_update_cli(args: DomainVec[String], out: fn(String) -> bool,
     let mut expected = parsed.sha256
     let mut resolved_version = selector
     let mut archive = parsed.archive
+    let mut download_temp = ""
+    let mut download_archive = ""
+    defer {
+        if download_archive != "" { let _ = unsafe { keel_rt_host_unlink(download_archive) } }
+        if download_temp != "" { let _ = unsafe { keel_remove_dir(download_temp) } }
+    }
     if !parsed.offline && archive == "" {
         let metadata = update_download_metadata(parsed, selector) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
         expected = if expected == "" { metadata.1 } else { expected }; resolved_version = metadata.2
         let temp = unsafe { keel_make_temp_dir("kova-update-") }
         if temp == "" { let _written = err("kova update: cannot create download staging directory\n"); return 1 }
-        archive = host_path_join(temp, host_path_basename(metadata.0))
+        download_temp = temp
+        download_archive = host_path_join(temp, host_path_basename(metadata.0))
+        archive = download_archive
         update_curl(metadata.0, archive) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
     }
     version_dir = host_path_join(host_path_join(cache_root, resolved_version), target)
@@ -358,6 +468,7 @@ pub fn toolchain_update_cli(args: DomainVec[String], out: fn(String) -> bool,
     if expected == "" { let _written = err("kova update: an expected SHA-256 is required\n"); return 2 }
     if starts_with(expected, "sha256:") { expected = str_slice(expected, 7, expected.len()) }
     if !update_hex(expected) { let _written = err("kova update: invalid SHA-256 digest\n"); return 2 }
+    expected = update_hex_lower(expected)
     let actual = update_archive_hash(archive) catch error { let _written = err("kova update: " + error + "\n"); return 1 }
     if actual != expected { let _written = err("kova update: SHA-256 mismatch, expected " + expected + " got " + actual + "\n"); return 1 }
     update_extract(archive, version_dir) catch error { let _written = err("kova update: " + error + "\n"); return 1 }

@@ -502,6 +502,12 @@ fn dev_wait_child_grace(pid: i64, grace_ms: i64) -> bool {
     return false
 }
 
+fn dev_unlink_staged_binary(path: String) {
+    if path == "" { return }
+    let _ = unsafe { keel_rt_host_unlink(path + ".kova_sym") }
+    let _ = unsafe { keel_rt_host_unlink(path) }
+}
+
 fn dev_stop_child(child: i64) {
     if dev_child_reaped(child) { return }
     unsafe { kova_pal_host_stop(child, false) }
@@ -780,6 +786,10 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
 
     let changed = DomainVec[String].new()
     defer changed.drop()
+    let staged_bins = DomainVec[String].new()
+    defer staged_bins.drop()
+    let staged_objs = DomainVec[String].new()
+    defer staged_objs.drop()
 
     let mut active_pid: i64 = -1
     let mut active_bin = ""
@@ -807,10 +817,16 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         } else {
             staging_dir + "/dev_app" + exe_suffix
         }
+        if opts.output == "" {
+            dev_unique_str_push(staged_bins, built_bin)
+        }
         let obj_path = if has_hotpatch {
             staging_dir + "/dev_app_" + i64_text(cycle) + ".o"
         } else {
             ""
+        }
+        if obj_path != "" {
+            dev_unique_str_push(staged_objs, obj_path)
         }
         let mut result = dev_run_build(opts.entry, built_bin, obj_path, compiler_exe, daemon_sock)
         if result.is_none() && unsafe { keel_rt_host_daemon_stop_requested() } == 0 {
@@ -857,7 +873,7 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
                     active_pid = -1
                 }
                 if active_bin != "" && opts.output == "" && active_bin != built_bin {
-                    let _ = unsafe { keel_rt_host_unlink(active_bin) }
+                    dev_unlink_staged_binary(active_bin)
                 }
                 let new_pid = dev_spawn_child(built_bin, cwd, opts.program_args, obs_runtime_dir)
                 let r_elapsed = driver_daemon_now_ms() - rt0
@@ -910,6 +926,12 @@ pub fn driver_dev_cli(argv: DomainVec[String], compiler: String,
         }
         dev_stop_child(active_pid)
         active_pid = -1
+    }
+    for bin in staged_bins {
+        dev_unlink_staged_binary(bin)
+    }
+    for obj in staged_objs {
+        let _ = unsafe { keel_rt_host_unlink(obj) }
     }
     if write_failed { return DRIVER_USAGE }
     let _ = dev_emit_stop(opts.json_mode, out, cycle, stop_reason)
