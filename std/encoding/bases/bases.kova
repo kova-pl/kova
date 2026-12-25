@@ -169,6 +169,44 @@ const BASE64_URL_ENC: [64]u8 = comptime make_base64_enc(true)
 const BASE64_STD_DEC: [256]i8 = comptime make_base64_dec(false)
 const BASE64_URL_DEC: [256]i8 = comptime make_base64_dec(true)
 
+const DECODE_STACK_LIMIT: i64 = 512
+
+@pure
+@no_alloc
+fn b64_enc_tail(url_safe: bool, idx: i64) -> u8 {
+    if url_safe {
+        return BASE64_URL_ENC[idx]
+    }
+    return BASE64_STD_ENC[idx]
+}
+
+@pure
+@no_alloc
+fn b64_dec_tail(url_safe: bool, byte: u8) -> i32 {
+    if url_safe {
+        return builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](byte)])
+    }
+    return builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](byte)])
+}
+
+@pure
+@no_alloc
+fn b32_enc_tail(hex: bool, idx: i64) -> u8 {
+    if hex {
+        return BASE32_HEX_ENC[idx]
+    }
+    return BASE32_STD_ENC[idx]
+}
+
+@pure
+@no_alloc
+fn b32_dec_tail(hex: bool, byte: u8) -> i32 {
+    if hex {
+        return builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](byte)])
+    }
+    return builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](byte)])
+}
+
 @pure
 @no_alloc
 fn base16_encoded_len(byte_count: i64) -> Result[i64, EncodingErr] {
@@ -184,14 +222,13 @@ fn base16_encoded_len(byte_count: i64) -> Result[i64, EncodingErr] {
 @pure
 @no_alloc
 fn base16_decoded_len(src: []u8) -> Result[i64, EncodingErr] {
-    let table = BASE16_DEC
     let mut index = 0
     while index < src.len() {
         let byte = src[index]
         if byte == builtin.truncate[u8](61) {
             return Err(EncodingErr.InvalidPadding)
         }
-        if table[builtin.to[i64](byte)] < 0 {
+        if BASE16_DEC[builtin.to[i64](byte)] < 0 {
             return Err(EncodingErr.InvalidCharacter)
         }
         index += 1
@@ -204,17 +241,27 @@ fn base16_decoded_len(src: []u8) -> Result[i64, EncodingErr] {
 
 @pure
 @no_alloc
-fn base16_encode_into(src: []u8, dst: []mut u8, table: []u8) -> Result[i64, EncodingErr] {
-    let needed = base16_encoded_len(src.len())?
+fn base16_encode_into(src: []u8, dst: []mut u8, upper: bool) -> Result[i64, EncodingErr] {
+    let slen = src.len()
+    let needed = base16_encoded_len(slen)?
     if dst.len() < needed {
         return Err(EncodingErr.InsufficientCapacity)
     }
     let mut index = 0
-    while index < src.len() {
-        let byte = src[index]
-        dst[index * 2] = table[builtin.to[i64](byte >> 4)]
-        dst[index * 2 + 1] = table[builtin.to[i64](byte & 15)]
-        index += 1
+    if upper {
+        while index < slen {
+            let byte = src[index]
+            dst[index * 2] = BASE16_UPPER_ENC[builtin.to[i64](byte >> 4)]
+            dst[index * 2 + 1] = BASE16_UPPER_ENC[builtin.to[i64](byte & 15)]
+            index += 1
+        }
+    } else {
+        while index < slen {
+            let byte = src[index]
+            dst[index * 2] = BASE16_LOWER_ENC[builtin.to[i64](byte >> 4)]
+            dst[index * 2 + 1] = BASE16_LOWER_ENC[builtin.to[i64](byte & 15)]
+            index += 1
+        }
     }
     return Ok(needed)
 }
@@ -232,13 +279,34 @@ fn base16_decode_into(src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
         let _ = base16_decoded_len(src)?
         return Err(EncodingErr.InsufficientCapacity)
     }
-    let table = BASE16_DEC
+    if needed <= DECODE_STACK_LIMIT {
+        let mut tmp: [512]u8 = [0; 512]
+        let mut err_acc: i32 = 0
+        let mut index = 0
+        while index < needed {
+            let high = builtin.to[i32](BASE16_DEC[builtin.to[i64](src[index * 2])])
+            let low = builtin.to[i32](BASE16_DEC[builtin.to[i64](src[index * 2 + 1])])
+            err_acc |= high | low
+            tmp[index] = builtin.truncate[u8]((high << 4) | low)
+            index += 1
+        }
+        if err_acc < 0 {
+            let _ = base16_decoded_len(src)?
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        let mut ci = 0
+        while ci < needed {
+            dst[ci] = tmp[ci]
+            ci += 1
+        }
+        return Ok(needed)
+    }
     let mut err_acc: i32 = 0
     let mut vi = 0
-    while vi < slen {
-        err_acc |= builtin.to[i32](table[builtin.to[i64](src[vi])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 1])])
-        vi += 2
+    while vi < needed {
+        err_acc |= builtin.to[i32](BASE16_DEC[builtin.to[i64](src[vi * 2])]) |
+            builtin.to[i32](BASE16_DEC[builtin.to[i64](src[vi * 2 + 1])])
+        vi += 1
     }
     if err_acc < 0 {
         let _ = base16_decoded_len(src)?
@@ -246,8 +314,8 @@ fn base16_decode_into(src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
     }
     let mut index = 0
     while index < needed {
-        let high = builtin.to[i32](table[builtin.to[i64](src[index * 2])])
-        let low = builtin.to[i32](table[builtin.to[i64](src[index * 2 + 1])])
+        let high = builtin.to[i32](BASE16_DEC[builtin.to[i64](src[index * 2])])
+        let low = builtin.to[i32](BASE16_DEC[builtin.to[i64](src[index * 2 + 1])])
         dst[index] = builtin.truncate[u8]((high << 4) | low)
         index += 1
     }
@@ -462,7 +530,23 @@ fn bit_encoded_len(base: Base, byte_count: i64) -> Result[i64, EncodingErr] {
 
 @pure
 @no_alloc
-fn validate_bit_input_with_table(base: Base, src: []u8, table: []i8) -> Result[DecodedView, EncodingErr] {
+fn bit_decode_lookup(base: Base, byte: u8) -> i32 {
+    return match base {
+        Base.Base32Padded => builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](byte)]),
+        Base.Base32Unpadded => builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](byte)]),
+        Base.Base32HexPadded => builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](byte)]),
+        Base.Base32HexUnpadded => builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](byte)]),
+        Base.Base64Padded => builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](byte)]),
+        Base.Base64Unpadded => builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](byte)]),
+        Base.Base64UrlPadded => builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](byte)]),
+        Base.Base64UrlUnpadded => builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](byte)]),
+        _ => -1,
+    }
+}
+
+@pure
+@no_alloc
+fn validate_bit_input(base: Base, src: []u8) -> Result[DecodedView, EncodingErr] {
     let padded = is_padded(base)
     let mut data_len = src.len()
     let mut padding = 0
@@ -480,7 +564,7 @@ fn validate_bit_input_with_table(base: Base, src: []u8, table: []i8) -> Result[D
             if seen_padding {
                 return Err(EncodingErr.InvalidPadding)
             }
-            if table[builtin.to[i64](byte)] < 0 {
+            if bit_decode_lookup(base, byte) < 0 {
                 return Err(EncodingErr.InvalidCharacter)
             }
         }
@@ -502,7 +586,7 @@ fn validate_bit_input_with_table(base: Base, src: []u8, table: []i8) -> Result[D
     let bits = bits_per_digit(base)
     let trailing = (data_len * bits) % 8
     if trailing > 0 {
-        let last = builtin.to[i64](table[builtin.to[i64](src[data_len - 1])])
+        let last = builtin.to[i64](bit_decode_lookup(base, src[data_len - 1]))
         if (builtin.bitcast[u64](last) & ((builtin.bitcast[u64](1) << builtin.bitcast[u64](trailing)) - 1)) != 0 {
             return Err(EncodingErr.InvalidTrailingBits)
         }
@@ -519,84 +603,62 @@ fn validate_bit_input_with_table(base: Base, src: []u8, table: []i8) -> Result[D
 
 @pure
 @no_alloc
-fn validate_bit_input(base: Base, src: []u8) -> Result[DecodedView, EncodingErr] {
-    return match base {
-        Base.Base32Padded => {
-            let t = BASE32_STD_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base32Unpadded => {
-            let t = BASE32_STD_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base32HexPadded => {
-            let t = BASE32_HEX_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base32HexUnpadded => {
-            let t = BASE32_HEX_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base64Padded => {
-            let t = BASE64_STD_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base64Unpadded => {
-            let t = BASE64_STD_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base64UrlPadded => {
-            let t = BASE64_URL_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        Base.Base64UrlUnpadded => {
-            let t = BASE64_URL_DEC
-            validate_bit_input_with_table(base, src, t[0..256])
-        },
-        _ => Err(EncodingErr.InvalidLength),
-    }
-}
-
-@pure
-@no_alloc
-fn base64_encode_into(base: Base, src: []u8, dst: []mut u8, table: []u8, padded: bool) -> Result[i64, EncodingErr] {
-    let needed = bit_encoded_len(base, src.len())?
+fn base64_encode_into(base: Base, src: []u8, dst: []mut u8, url_safe: bool, padded: bool) -> Result[i64, EncodingErr] {
+    let slen = src.len()
+    let needed = bit_encoded_len(base, slen)?
     if dst.len() < needed {
         return Err(EncodingErr.InsufficientCapacity)
     }
-    let slen = src.len()
-    let full_end = (slen / 3) * 3
-    let mut si = 0
-    let mut di = 0
-    while si < full_end {
-        let b0 = builtin.to[u32](src[si])
-        let b1 = builtin.to[u32](src[si + 1])
-        let b2 = builtin.to[u32](src[si + 2])
-        let n = (b0 << 16) | (b1 << 8) | b2
-        dst[di] = table[builtin.to[i64]((n >> 18) & 63)]
-        dst[di + 1] = table[builtin.to[i64]((n >> 12) & 63)]
-        dst[di + 2] = table[builtin.to[i64]((n >> 6) & 63)]
-        dst[di + 3] = table[builtin.to[i64](n & 63)]
-        si += 3
-        di += 4
+    let full_groups = slen / 3
+    let mut g = 0
+    if url_safe {
+        while g < full_groups {
+            let si = g * 3
+            let di = g * 4
+            let b0 = builtin.to[u32](src[si])
+            let b1 = builtin.to[u32](src[si + 1])
+            let b2 = builtin.to[u32](src[si + 2])
+            let n = (b0 << 16) | (b1 << 8) | b2
+            dst[di] = BASE64_URL_ENC[builtin.to[i64]((n >> 18) & 63)]
+            dst[di + 1] = BASE64_URL_ENC[builtin.to[i64]((n >> 12) & 63)]
+            dst[di + 2] = BASE64_URL_ENC[builtin.to[i64]((n >> 6) & 63)]
+            dst[di + 3] = BASE64_URL_ENC[builtin.to[i64](n & 63)]
+            g += 1
+        }
+    } else {
+        while g < full_groups {
+            let si = g * 3
+            let di = g * 4
+            let b0 = builtin.to[u32](src[si])
+            let b1 = builtin.to[u32](src[si + 1])
+            let b2 = builtin.to[u32](src[si + 2])
+            let n = (b0 << 16) | (b1 << 8) | b2
+            dst[di] = BASE64_STD_ENC[builtin.to[i64]((n >> 18) & 63)]
+            dst[di + 1] = BASE64_STD_ENC[builtin.to[i64]((n >> 12) & 63)]
+            dst[di + 2] = BASE64_STD_ENC[builtin.to[i64]((n >> 6) & 63)]
+            dst[di + 3] = BASE64_STD_ENC[builtin.to[i64](n & 63)]
+            g += 1
+        }
     }
-    let rem = slen - full_end
+    let tail_si = full_groups * 3
+    let tail_di = full_groups * 4
+    let rem = slen - tail_si
     if rem == 1 {
-        let b0 = builtin.to[u32](src[si])
-        dst[di] = table[builtin.to[i64](b0 >> 2)]
-        dst[di + 1] = table[builtin.to[i64]((b0 & 3) << 4)]
+        let b0 = builtin.to[u32](src[tail_si])
+        dst[tail_di] = b64_enc_tail(url_safe, builtin.to[i64](b0 >> 2))
+        dst[tail_di + 1] = b64_enc_tail(url_safe, builtin.to[i64]((b0 & 3) << 4))
         if padded {
-            dst[di + 2] = 61
-            dst[di + 3] = 61
+            dst[tail_di + 2] = 61
+            dst[tail_di + 3] = 61
         }
     } else if rem == 2 {
-        let b0 = builtin.to[u32](src[si])
-        let b1 = builtin.to[u32](src[si + 1])
-        dst[di] = table[builtin.to[i64](b0 >> 2)]
-        dst[di + 1] = table[builtin.to[i64](((b0 & 3) << 4) | (b1 >> 4))]
-        dst[di + 2] = table[builtin.to[i64]((b1 & 15) << 2)]
+        let b0 = builtin.to[u32](src[tail_si])
+        let b1 = builtin.to[u32](src[tail_si + 1])
+        dst[tail_di] = b64_enc_tail(url_safe, builtin.to[i64](b0 >> 2))
+        dst[tail_di + 1] = b64_enc_tail(url_safe, builtin.to[i64](((b0 & 3) << 4) | (b1 >> 4)))
+        dst[tail_di + 2] = b64_enc_tail(url_safe, builtin.to[i64]((b1 & 15) << 2))
         if padded {
-            dst[di + 3] = 61
+            dst[tail_di + 3] = 61
         }
     }
     return Ok(needed)
@@ -604,7 +666,7 @@ fn base64_encode_into(base: Base, src: []u8, dst: []mut u8, table: []u8, padded:
 
 @pure
 @no_alloc
-fn base64_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded: bool) -> Result[i64, EncodingErr] {
+fn base64_decode_into(base: Base, src: []u8, dst: []mut u8, url_safe: bool, padded: bool) -> Result[i64, EncodingErr] {
     let slen = src.len()
     if slen == 0 {
         return Ok(0)
@@ -612,7 +674,7 @@ fn base64_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
     let mut pad = 0
     if padded {
         if slen % 4 != 0 {
-            let _ = validate_bit_input_with_table(base, src, table)?
+            let _ = validate_bit_input(base, src)?
             return Err(EncodingErr.InvalidPadding)
         }
         if src[slen - 1] == builtin.truncate[u8](61) {
@@ -625,67 +687,157 @@ fn base64_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
     let data_len = slen - pad
     let rem = data_len % 4
     if rem == 1 {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InvalidLength)
     }
     let full_groups = data_len / 4
     let byte_len = full_groups * 3 + (rem * 6) / 8
     if dst.len() < byte_len {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InsufficientCapacity)
     }
     if rem > 0 {
-        let last = builtin.to[i32](table[builtin.to[i64](src[data_len - 1])])
+        let last = b64_dec_tail(url_safe, src[data_len - 1])
         let trail_mask: i32 = if rem == 2 { 15 } else { 3 }
         if last < 0 || (last & trail_mask) != 0 {
-            let _ = validate_bit_input_with_table(base, src, table)?
+            let _ = validate_bit_input(base, src)?
         }
     }
 
-    let full_end = full_groups * 4
-    let mut err_acc: i32 = 0
-    let mut vi = 0
-    while vi < full_end {
-        err_acc |= builtin.to[i32](table[builtin.to[i64](src[vi])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 1])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 2])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 3])])
-        vi += 4
+    let tail_si = full_groups * 4
+    let tail_di = full_groups * 3
+    if byte_len <= DECODE_STACK_LIMIT {
+        let mut tmp: [512]u8 = [0; 512]
+        let mut err_acc: i32 = 0
+        let mut g = 0
+        if url_safe {
+            while g < full_groups {
+                let si = g * 4
+                let di = g * 3
+                let d0 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si])])
+                let d1 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 1])])
+                let d2 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 2])])
+                let d3 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 3])])
+                err_acc |= d0 | d1 | d2 | d3
+                let v = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3
+                tmp[di] = builtin.truncate[u8](v >> 16)
+                tmp[di + 1] = builtin.truncate[u8](v >> 8)
+                tmp[di + 2] = builtin.truncate[u8](v)
+                g += 1
+            }
+        } else {
+            while g < full_groups {
+                let si = g * 4
+                let di = g * 3
+                let d0 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si])])
+                let d1 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 1])])
+                let d2 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 2])])
+                let d3 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 3])])
+                err_acc |= d0 | d1 | d2 | d3
+                let v = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3
+                tmp[di] = builtin.truncate[u8](v >> 16)
+                tmp[di + 1] = builtin.truncate[u8](v >> 8)
+                tmp[di + 2] = builtin.truncate[u8](v)
+                g += 1
+            }
+        }
+        if rem == 2 {
+            let d0 = b64_dec_tail(url_safe, src[tail_si])
+            let d1 = b64_dec_tail(url_safe, src[tail_si + 1])
+            err_acc |= d0 | d1
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
+        } else if rem == 3 {
+            let d0 = b64_dec_tail(url_safe, src[tail_si])
+            let d1 = b64_dec_tail(url_safe, src[tail_si + 1])
+            let d2 = b64_dec_tail(url_safe, src[tail_si + 2])
+            err_acc |= d0 | d1 | d2
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
+            tmp[tail_di + 1] = builtin.truncate[u8](((d1 & 15) << 4) | (d2 >> 2))
+        }
+        if err_acc < 0 {
+            let _ = validate_bit_input(base, src)?
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        let mut ci = 0
+        while ci < byte_len {
+            dst[ci] = tmp[ci]
+            ci += 1
+        }
+        return Ok(byte_len)
     }
-    while vi < data_len {
-        err_acc |= builtin.to[i32](table[builtin.to[i64](src[vi])])
-        vi += 1
+
+    let mut err_acc: i32 = 0
+    let mut vg = 0
+    if url_safe {
+        while vg < full_groups {
+            let vi = vg * 4
+            err_acc |= builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[vi])]) |
+                builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[vi + 1])]) |
+                builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[vi + 2])]) |
+                builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[vi + 3])])
+            vg += 1
+        }
+    } else {
+        while vg < full_groups {
+            let vi = vg * 4
+            err_acc |= builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[vi])]) |
+                builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[vi + 1])]) |
+                builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[vi + 2])]) |
+                builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[vi + 3])])
+            vg += 1
+        }
+    }
+    let mut ti = tail_si
+    while ti < data_len {
+        err_acc |= b64_dec_tail(url_safe, src[ti])
+        ti += 1
     }
     if err_acc < 0 {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InvalidCharacter)
     }
 
-    let mut si = 0
-    let mut di = 0
-    while si < full_end {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        let d3 = builtin.to[i32](table[builtin.to[i64](src[si + 3])])
-        let v = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3
-        dst[di] = builtin.truncate[u8](v >> 16)
-        dst[di + 1] = builtin.truncate[u8](v >> 8)
-        dst[di + 2] = builtin.truncate[u8](v)
-        si += 4
-        di += 3
+    let mut g = 0
+    if url_safe {
+        while g < full_groups {
+            let si = g * 4
+            let di = g * 3
+            let d0 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si])])
+            let d1 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 1])])
+            let d2 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 2])])
+            let d3 = builtin.to[i32](BASE64_URL_DEC[builtin.to[i64](src[si + 3])])
+            let v = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3
+            dst[di] = builtin.truncate[u8](v >> 16)
+            dst[di + 1] = builtin.truncate[u8](v >> 8)
+            dst[di + 2] = builtin.truncate[u8](v)
+            g += 1
+        }
+    } else {
+        while g < full_groups {
+            let si = g * 4
+            let di = g * 3
+            let d0 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si])])
+            let d1 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 1])])
+            let d2 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 2])])
+            let d3 = builtin.to[i32](BASE64_STD_DEC[builtin.to[i64](src[si + 3])])
+            let v = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3
+            dst[di] = builtin.truncate[u8](v >> 16)
+            dst[di + 1] = builtin.truncate[u8](v >> 8)
+            dst[di + 2] = builtin.truncate[u8](v)
+            g += 1
+        }
     }
 
     if rem == 2 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        dst[di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
+        let d0 = b64_dec_tail(url_safe, src[tail_si])
+        let d1 = b64_dec_tail(url_safe, src[tail_si + 1])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
     } else if rem == 3 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        dst[di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
-        dst[di + 1] = builtin.truncate[u8](((d1 & 15) << 4) | (d2 >> 2))
+        let d0 = b64_dec_tail(url_safe, src[tail_si])
+        let d1 = b64_dec_tail(url_safe, src[tail_si + 1])
+        let d2 = b64_dec_tail(url_safe, src[tail_si + 2])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 2) | (d1 >> 4))
+        dst[tail_di + 1] = builtin.truncate[u8](((d1 & 15) << 4) | (d2 >> 2))
     }
 
     return Ok(byte_len)
@@ -693,70 +845,94 @@ fn base64_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
 
 @pure
 @no_alloc
-fn base32_encode_into(base: Base, src: []u8, dst: []mut u8, table: []u8, padded: bool) -> Result[i64, EncodingErr] {
-    let needed = bit_encoded_len(base, src.len())?
+fn base32_encode_into(base: Base, src: []u8, dst: []mut u8, hex: bool, padded: bool) -> Result[i64, EncodingErr] {
+    let slen = src.len()
+    let needed = bit_encoded_len(base, slen)?
     if dst.len() < needed {
         return Err(EncodingErr.InsufficientCapacity)
     }
-    let slen = src.len()
-    let full_end = (slen / 5) * 5
-    let mut si = 0
-    let mut di = 0
-    while si < full_end {
-        let b0 = builtin.to[u64](src[si])
-        let b1 = builtin.to[u64](src[si + 1])
-        let b2 = builtin.to[u64](src[si + 2])
-        let b3 = builtin.to[u64](src[si + 3])
-        let b4 = builtin.to[u64](src[si + 4])
-        let v = (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
-        dst[di] = table[builtin.to[i64]((v >> 35) & 31)]
-        dst[di + 1] = table[builtin.to[i64]((v >> 30) & 31)]
-        dst[di + 2] = table[builtin.to[i64]((v >> 25) & 31)]
-        dst[di + 3] = table[builtin.to[i64]((v >> 20) & 31)]
-        dst[di + 4] = table[builtin.to[i64]((v >> 15) & 31)]
-        dst[di + 5] = table[builtin.to[i64]((v >> 10) & 31)]
-        dst[di + 6] = table[builtin.to[i64]((v >> 5) & 31)]
-        dst[di + 7] = table[builtin.to[i64](v & 31)]
-        si += 5
-        di += 8
+    let full_groups = slen / 5
+    let mut g = 0
+    if hex {
+        while g < full_groups {
+            let si = g * 5
+            let di = g * 8
+            let b0 = builtin.to[u64](src[si])
+            let b1 = builtin.to[u64](src[si + 1])
+            let b2 = builtin.to[u64](src[si + 2])
+            let b3 = builtin.to[u64](src[si + 3])
+            let b4 = builtin.to[u64](src[si + 4])
+            let v = (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+            dst[di] = BASE32_HEX_ENC[builtin.to[i64]((v >> 35) & 31)]
+            dst[di + 1] = BASE32_HEX_ENC[builtin.to[i64]((v >> 30) & 31)]
+            dst[di + 2] = BASE32_HEX_ENC[builtin.to[i64]((v >> 25) & 31)]
+            dst[di + 3] = BASE32_HEX_ENC[builtin.to[i64]((v >> 20) & 31)]
+            dst[di + 4] = BASE32_HEX_ENC[builtin.to[i64]((v >> 15) & 31)]
+            dst[di + 5] = BASE32_HEX_ENC[builtin.to[i64]((v >> 10) & 31)]
+            dst[di + 6] = BASE32_HEX_ENC[builtin.to[i64]((v >> 5) & 31)]
+            dst[di + 7] = BASE32_HEX_ENC[builtin.to[i64](v & 31)]
+            g += 1
+        }
+    } else {
+        while g < full_groups {
+            let si = g * 5
+            let di = g * 8
+            let b0 = builtin.to[u64](src[si])
+            let b1 = builtin.to[u64](src[si + 1])
+            let b2 = builtin.to[u64](src[si + 2])
+            let b3 = builtin.to[u64](src[si + 3])
+            let b4 = builtin.to[u64](src[si + 4])
+            let v = (b0 << 32) | (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+            dst[di] = BASE32_STD_ENC[builtin.to[i64]((v >> 35) & 31)]
+            dst[di + 1] = BASE32_STD_ENC[builtin.to[i64]((v >> 30) & 31)]
+            dst[di + 2] = BASE32_STD_ENC[builtin.to[i64]((v >> 25) & 31)]
+            dst[di + 3] = BASE32_STD_ENC[builtin.to[i64]((v >> 20) & 31)]
+            dst[di + 4] = BASE32_STD_ENC[builtin.to[i64]((v >> 15) & 31)]
+            dst[di + 5] = BASE32_STD_ENC[builtin.to[i64]((v >> 10) & 31)]
+            dst[di + 6] = BASE32_STD_ENC[builtin.to[i64]((v >> 5) & 31)]
+            dst[di + 7] = BASE32_STD_ENC[builtin.to[i64](v & 31)]
+            g += 1
+        }
     }
-    let rem = slen - full_end
+    let tail_si = full_groups * 5
+    let mut di = full_groups * 8
+    let rem = slen - tail_si
     if rem == 1 {
-        let b0 = builtin.to[u32](src[si])
-        dst[di] = table[builtin.to[i64](b0 >> 3)]
-        dst[di + 1] = table[builtin.to[i64]((b0 & 7) << 2)]
+        let b0 = builtin.to[u32](src[tail_si])
+        dst[di] = b32_enc_tail(hex, builtin.to[i64](b0 >> 3))
+        dst[di + 1] = b32_enc_tail(hex, builtin.to[i64]((b0 & 7) << 2))
         di += 2
     } else if rem == 2 {
-        let b0 = builtin.to[u32](src[si])
-        let b1 = builtin.to[u32](src[si + 1])
-        dst[di] = table[builtin.to[i64](b0 >> 3)]
-        dst[di + 1] = table[builtin.to[i64](((b0 & 7) << 2) | (b1 >> 6))]
-        dst[di + 2] = table[builtin.to[i64]((b1 >> 1) & 31)]
-        dst[di + 3] = table[builtin.to[i64]((b1 & 1) << 4)]
+        let b0 = builtin.to[u32](src[tail_si])
+        let b1 = builtin.to[u32](src[tail_si + 1])
+        dst[di] = b32_enc_tail(hex, builtin.to[i64](b0 >> 3))
+        dst[di + 1] = b32_enc_tail(hex, builtin.to[i64](((b0 & 7) << 2) | (b1 >> 6)))
+        dst[di + 2] = b32_enc_tail(hex, builtin.to[i64]((b1 >> 1) & 31))
+        dst[di + 3] = b32_enc_tail(hex, builtin.to[i64]((b1 & 1) << 4))
         di += 4
     } else if rem == 3 {
-        let b0 = builtin.to[u32](src[si])
-        let b1 = builtin.to[u32](src[si + 1])
-        let b2 = builtin.to[u32](src[si + 2])
-        dst[di] = table[builtin.to[i64](b0 >> 3)]
-        dst[di + 1] = table[builtin.to[i64](((b0 & 7) << 2) | (b1 >> 6))]
-        dst[di + 2] = table[builtin.to[i64]((b1 >> 1) & 31)]
-        dst[di + 3] = table[builtin.to[i64](((b1 & 1) << 4) | (b2 >> 4))]
-        dst[di + 4] = table[builtin.to[i64]((b2 & 15) << 1)]
+        let b0 = builtin.to[u32](src[tail_si])
+        let b1 = builtin.to[u32](src[tail_si + 1])
+        let b2 = builtin.to[u32](src[tail_si + 2])
+        dst[di] = b32_enc_tail(hex, builtin.to[i64](b0 >> 3))
+        dst[di + 1] = b32_enc_tail(hex, builtin.to[i64](((b0 & 7) << 2) | (b1 >> 6)))
+        dst[di + 2] = b32_enc_tail(hex, builtin.to[i64]((b1 >> 1) & 31))
+        dst[di + 3] = b32_enc_tail(hex, builtin.to[i64](((b1 & 1) << 4) | (b2 >> 4)))
+        dst[di + 4] = b32_enc_tail(hex, builtin.to[i64]((b2 & 15) << 1))
         di += 5
     } else if rem == 4 {
-        let b0 = builtin.to[u64](src[si])
-        let b1 = builtin.to[u64](src[si + 1])
-        let b2 = builtin.to[u64](src[si + 2])
-        let b3 = builtin.to[u64](src[si + 3])
+        let b0 = builtin.to[u64](src[tail_si])
+        let b1 = builtin.to[u64](src[tail_si + 1])
+        let b2 = builtin.to[u64](src[tail_si + 2])
+        let b3 = builtin.to[u64](src[tail_si + 3])
         let v = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-        dst[di] = table[builtin.to[i64]((v >> 27) & 31)]
-        dst[di + 1] = table[builtin.to[i64]((v >> 22) & 31)]
-        dst[di + 2] = table[builtin.to[i64]((v >> 17) & 31)]
-        dst[di + 3] = table[builtin.to[i64]((v >> 12) & 31)]
-        dst[di + 4] = table[builtin.to[i64]((v >> 7) & 31)]
-        dst[di + 5] = table[builtin.to[i64]((v >> 2) & 31)]
-        dst[di + 6] = table[builtin.to[i64]((v & 3) << 3)]
+        dst[di] = b32_enc_tail(hex, builtin.to[i64]((v >> 27) & 31))
+        dst[di + 1] = b32_enc_tail(hex, builtin.to[i64]((v >> 22) & 31))
+        dst[di + 2] = b32_enc_tail(hex, builtin.to[i64]((v >> 17) & 31))
+        dst[di + 3] = b32_enc_tail(hex, builtin.to[i64]((v >> 12) & 31))
+        dst[di + 4] = b32_enc_tail(hex, builtin.to[i64]((v >> 7) & 31))
+        dst[di + 5] = b32_enc_tail(hex, builtin.to[i64]((v >> 2) & 31))
+        dst[di + 6] = b32_enc_tail(hex, builtin.to[i64]((v & 3) << 3))
         di += 7
     }
     if padded {
@@ -770,7 +946,7 @@ fn base32_encode_into(base: Base, src: []u8, dst: []mut u8, table: []u8, padded:
 
 @pure
 @no_alloc
-fn base32_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded: bool) -> Result[i64, EncodingErr] {
+fn base32_decode_into(base: Base, src: []u8, dst: []mut u8, hex: bool, padded: bool) -> Result[i64, EncodingErr] {
     let slen = src.len()
     if slen == 0 {
         return Ok(0)
@@ -778,7 +954,7 @@ fn base32_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
     let mut pad = 0
     if padded {
         if slen % 8 != 0 {
-            let _ = validate_bit_input_with_table(base, src, table)?
+            let _ = validate_bit_input(base, src)?
             return Err(EncodingErr.InvalidPadding)
         }
         while pad < 6 && pad < slen && src[slen - 1 - pad] == builtin.truncate[u8](61) {
@@ -789,21 +965,21 @@ fn base32_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
     let rem = data_len % 8
     let expected_pad = padding_for_remainder(base, rem)
     if expected_pad < 0 {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InvalidLength)
     }
     if padded && pad != expected_pad {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InvalidPadding)
     }
     let full_groups = data_len / 8
     let byte_len = full_groups * 5 + (rem * 5) / 8
     if dst.len() < byte_len {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InsufficientCapacity)
     }
     if rem > 0 {
-        let last = builtin.to[i32](table[builtin.to[i64](src[data_len - 1])])
+        let last = b32_dec_tail(hex, src[data_len - 1])
         let trail_mask: i32 = match rem {
             2 => 3,
             4 => 15,
@@ -812,93 +988,250 @@ fn base32_decode_into(base: Base, src: []u8, dst: []mut u8, table: []i8, padded:
             _ => 0,
         }
         if last < 0 || (last & trail_mask) != 0 {
-            let _ = validate_bit_input_with_table(base, src, table)?
+            let _ = validate_bit_input(base, src)?
         }
     }
 
-    let full_end = full_groups * 8
-    let mut err_acc: i32 = 0
-    let mut vi = 0
-    while vi < full_end {
-        err_acc |= builtin.to[i32](table[builtin.to[i64](src[vi])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 1])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 2])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 3])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 4])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 5])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 6])]) |
-            builtin.to[i32](table[builtin.to[i64](src[vi + 7])])
-        vi += 8
+    let tail_si = full_groups * 8
+    let tail_di = full_groups * 5
+    if byte_len <= DECODE_STACK_LIMIT {
+        let mut tmp: [512]u8 = [0; 512]
+        let mut err_acc: i32 = 0
+        let mut g = 0
+        if hex {
+            while g < full_groups {
+                let si = g * 8
+                let di = g * 5
+                let d0 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si])])
+                let d1 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 1])])
+                let d2 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 2])])
+                let d3 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 3])])
+                let d4 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 4])])
+                let d5 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 5])])
+                let d6 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 6])])
+                let d7 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 7])])
+                err_acc |= d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7
+                let v = (builtin.bitcast[u64](builtin.to[i64](d0)) << 35) |
+                    (builtin.bitcast[u64](builtin.to[i64](d1)) << 30) |
+                    (builtin.bitcast[u64](builtin.to[i64](d2)) << 25) |
+                    (builtin.bitcast[u64](builtin.to[i64](d3)) << 20) |
+                    (builtin.bitcast[u64](builtin.to[i64](d4)) << 15) |
+                    (builtin.bitcast[u64](builtin.to[i64](d5)) << 10) |
+                    (builtin.bitcast[u64](builtin.to[i64](d6)) << 5) |
+                    builtin.bitcast[u64](builtin.to[i64](d7))
+                tmp[di] = builtin.truncate[u8](v >> 32)
+                tmp[di + 1] = builtin.truncate[u8](v >> 24)
+                tmp[di + 2] = builtin.truncate[u8](v >> 16)
+                tmp[di + 3] = builtin.truncate[u8](v >> 8)
+                tmp[di + 4] = builtin.truncate[u8](v)
+                g += 1
+            }
+        } else {
+            while g < full_groups {
+                let si = g * 8
+                let di = g * 5
+                let d0 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si])])
+                let d1 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 1])])
+                let d2 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 2])])
+                let d3 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 3])])
+                let d4 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 4])])
+                let d5 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 5])])
+                let d6 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 6])])
+                let d7 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 7])])
+                err_acc |= d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7
+                let v = (builtin.bitcast[u64](builtin.to[i64](d0)) << 35) |
+                    (builtin.bitcast[u64](builtin.to[i64](d1)) << 30) |
+                    (builtin.bitcast[u64](builtin.to[i64](d2)) << 25) |
+                    (builtin.bitcast[u64](builtin.to[i64](d3)) << 20) |
+                    (builtin.bitcast[u64](builtin.to[i64](d4)) << 15) |
+                    (builtin.bitcast[u64](builtin.to[i64](d5)) << 10) |
+                    (builtin.bitcast[u64](builtin.to[i64](d6)) << 5) |
+                    builtin.bitcast[u64](builtin.to[i64](d7))
+                tmp[di] = builtin.truncate[u8](v >> 32)
+                tmp[di + 1] = builtin.truncate[u8](v >> 24)
+                tmp[di + 2] = builtin.truncate[u8](v >> 16)
+                tmp[di + 3] = builtin.truncate[u8](v >> 8)
+                tmp[di + 4] = builtin.truncate[u8](v)
+                g += 1
+            }
+        }
+        if rem == 2 {
+            let d0 = b32_dec_tail(hex, src[tail_si])
+            let d1 = b32_dec_tail(hex, src[tail_si + 1])
+            err_acc |= d0 | d1
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+        } else if rem == 4 {
+            let d0 = b32_dec_tail(hex, src[tail_si])
+            let d1 = b32_dec_tail(hex, src[tail_si + 1])
+            let d2 = b32_dec_tail(hex, src[tail_si + 2])
+            let d3 = b32_dec_tail(hex, src[tail_si + 3])
+            err_acc |= d0 | d1 | d2 | d3
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+            tmp[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+        } else if rem == 5 {
+            let d0 = b32_dec_tail(hex, src[tail_si])
+            let d1 = b32_dec_tail(hex, src[tail_si + 1])
+            let d2 = b32_dec_tail(hex, src[tail_si + 2])
+            let d3 = b32_dec_tail(hex, src[tail_si + 3])
+            let d4 = b32_dec_tail(hex, src[tail_si + 4])
+            err_acc |= d0 | d1 | d2 | d3 | d4
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+            tmp[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+            tmp[tail_di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
+        } else if rem == 7 {
+            let d0 = b32_dec_tail(hex, src[tail_si])
+            let d1 = b32_dec_tail(hex, src[tail_si + 1])
+            let d2 = b32_dec_tail(hex, src[tail_si + 2])
+            let d3 = b32_dec_tail(hex, src[tail_si + 3])
+            let d4 = b32_dec_tail(hex, src[tail_si + 4])
+            let d5 = b32_dec_tail(hex, src[tail_si + 5])
+            let d6 = b32_dec_tail(hex, src[tail_si + 6])
+            err_acc |= d0 | d1 | d2 | d3 | d4 | d5 | d6
+            tmp[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+            tmp[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+            tmp[tail_di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
+            tmp[tail_di + 3] = builtin.truncate[u8](((d4 & 1) << 7) | (d5 << 2) | (d6 >> 3))
+        }
+        if err_acc < 0 {
+            let _ = validate_bit_input(base, src)?
+            return Err(EncodingErr.InvalidCharacter)
+        }
+        let mut ci = 0
+        while ci < byte_len {
+            dst[ci] = tmp[ci]
+            ci += 1
+        }
+        return Ok(byte_len)
     }
-    while vi < data_len {
-        err_acc |= builtin.to[i32](table[builtin.to[i64](src[vi])])
-        vi += 1
+
+    let mut err_acc: i32 = 0
+    let mut vg = 0
+    if hex {
+        while vg < full_groups {
+            let vi = vg * 8
+            err_acc |= builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 1])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 2])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 3])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 4])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 5])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 6])]) |
+                builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[vi + 7])])
+            vg += 1
+        }
+    } else {
+        while vg < full_groups {
+            let vi = vg * 8
+            err_acc |= builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 1])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 2])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 3])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 4])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 5])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 6])]) |
+                builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[vi + 7])])
+            vg += 1
+        }
+    }
+    let mut ti = tail_si
+    while ti < data_len {
+        err_acc |= b32_dec_tail(hex, src[ti])
+        ti += 1
     }
     if err_acc < 0 {
-        let _ = validate_bit_input_with_table(base, src, table)?
+        let _ = validate_bit_input(base, src)?
         return Err(EncodingErr.InvalidCharacter)
     }
 
-    let mut si = 0
-    let mut di = 0
-    while si < full_end {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        let d3 = builtin.to[i32](table[builtin.to[i64](src[si + 3])])
-        let d4 = builtin.to[i32](table[builtin.to[i64](src[si + 4])])
-        let d5 = builtin.to[i32](table[builtin.to[i64](src[si + 5])])
-        let d6 = builtin.to[i32](table[builtin.to[i64](src[si + 6])])
-        let d7 = builtin.to[i32](table[builtin.to[i64](src[si + 7])])
-        let v = (builtin.bitcast[u64](builtin.to[i64](d0)) << 35) |
-            (builtin.bitcast[u64](builtin.to[i64](d1)) << 30) |
-            (builtin.bitcast[u64](builtin.to[i64](d2)) << 25) |
-            (builtin.bitcast[u64](builtin.to[i64](d3)) << 20) |
-            (builtin.bitcast[u64](builtin.to[i64](d4)) << 15) |
-            (builtin.bitcast[u64](builtin.to[i64](d5)) << 10) |
-            (builtin.bitcast[u64](builtin.to[i64](d6)) << 5) |
-            builtin.bitcast[u64](builtin.to[i64](d7))
-        dst[di] = builtin.truncate[u8](v >> 32)
-        dst[di + 1] = builtin.truncate[u8](v >> 24)
-        dst[di + 2] = builtin.truncate[u8](v >> 16)
-        dst[di + 3] = builtin.truncate[u8](v >> 8)
-        dst[di + 4] = builtin.truncate[u8](v)
-        si += 8
-        di += 5
+    let mut g = 0
+    if hex {
+        while g < full_groups {
+            let si = g * 8
+            let di = g * 5
+            let d0 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si])])
+            let d1 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 1])])
+            let d2 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 2])])
+            let d3 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 3])])
+            let d4 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 4])])
+            let d5 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 5])])
+            let d6 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 6])])
+            let d7 = builtin.to[i32](BASE32_HEX_DEC[builtin.to[i64](src[si + 7])])
+            let v = (builtin.bitcast[u64](builtin.to[i64](d0)) << 35) |
+                (builtin.bitcast[u64](builtin.to[i64](d1)) << 30) |
+                (builtin.bitcast[u64](builtin.to[i64](d2)) << 25) |
+                (builtin.bitcast[u64](builtin.to[i64](d3)) << 20) |
+                (builtin.bitcast[u64](builtin.to[i64](d4)) << 15) |
+                (builtin.bitcast[u64](builtin.to[i64](d5)) << 10) |
+                (builtin.bitcast[u64](builtin.to[i64](d6)) << 5) |
+                builtin.bitcast[u64](builtin.to[i64](d7))
+            dst[di] = builtin.truncate[u8](v >> 32)
+            dst[di + 1] = builtin.truncate[u8](v >> 24)
+            dst[di + 2] = builtin.truncate[u8](v >> 16)
+            dst[di + 3] = builtin.truncate[u8](v >> 8)
+            dst[di + 4] = builtin.truncate[u8](v)
+            g += 1
+        }
+    } else {
+        while g < full_groups {
+            let si = g * 8
+            let di = g * 5
+            let d0 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si])])
+            let d1 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 1])])
+            let d2 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 2])])
+            let d3 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 3])])
+            let d4 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 4])])
+            let d5 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 5])])
+            let d6 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 6])])
+            let d7 = builtin.to[i32](BASE32_STD_DEC[builtin.to[i64](src[si + 7])])
+            let v = (builtin.bitcast[u64](builtin.to[i64](d0)) << 35) |
+                (builtin.bitcast[u64](builtin.to[i64](d1)) << 30) |
+                (builtin.bitcast[u64](builtin.to[i64](d2)) << 25) |
+                (builtin.bitcast[u64](builtin.to[i64](d3)) << 20) |
+                (builtin.bitcast[u64](builtin.to[i64](d4)) << 15) |
+                (builtin.bitcast[u64](builtin.to[i64](d5)) << 10) |
+                (builtin.bitcast[u64](builtin.to[i64](d6)) << 5) |
+                builtin.bitcast[u64](builtin.to[i64](d7))
+            dst[di] = builtin.truncate[u8](v >> 32)
+            dst[di + 1] = builtin.truncate[u8](v >> 24)
+            dst[di + 2] = builtin.truncate[u8](v >> 16)
+            dst[di + 3] = builtin.truncate[u8](v >> 8)
+            dst[di + 4] = builtin.truncate[u8](v)
+            g += 1
+        }
     }
 
     if rem == 2 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        dst[di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+        let d0 = b32_dec_tail(hex, src[tail_si])
+        let d1 = b32_dec_tail(hex, src[tail_si + 1])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
     } else if rem == 4 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        let d3 = builtin.to[i32](table[builtin.to[i64](src[si + 3])])
-        dst[di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
-        dst[di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+        let d0 = b32_dec_tail(hex, src[tail_si])
+        let d1 = b32_dec_tail(hex, src[tail_si + 1])
+        let d2 = b32_dec_tail(hex, src[tail_si + 2])
+        let d3 = b32_dec_tail(hex, src[tail_si + 3])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+        dst[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
     } else if rem == 5 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        let d3 = builtin.to[i32](table[builtin.to[i64](src[si + 3])])
-        let d4 = builtin.to[i32](table[builtin.to[i64](src[si + 4])])
-        dst[di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
-        dst[di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
-        dst[di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
+        let d0 = b32_dec_tail(hex, src[tail_si])
+        let d1 = b32_dec_tail(hex, src[tail_si + 1])
+        let d2 = b32_dec_tail(hex, src[tail_si + 2])
+        let d3 = b32_dec_tail(hex, src[tail_si + 3])
+        let d4 = b32_dec_tail(hex, src[tail_si + 4])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+        dst[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+        dst[tail_di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
     } else if rem == 7 {
-        let d0 = builtin.to[i32](table[builtin.to[i64](src[si])])
-        let d1 = builtin.to[i32](table[builtin.to[i64](src[si + 1])])
-        let d2 = builtin.to[i32](table[builtin.to[i64](src[si + 2])])
-        let d3 = builtin.to[i32](table[builtin.to[i64](src[si + 3])])
-        let d4 = builtin.to[i32](table[builtin.to[i64](src[si + 4])])
-        let d5 = builtin.to[i32](table[builtin.to[i64](src[si + 5])])
-        let d6 = builtin.to[i32](table[builtin.to[i64](src[si + 6])])
-        dst[di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
-        dst[di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
-        dst[di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
-        dst[di + 3] = builtin.truncate[u8](((d4 & 1) << 7) | (d5 << 2) | (d6 >> 3))
+        let d0 = b32_dec_tail(hex, src[tail_si])
+        let d1 = b32_dec_tail(hex, src[tail_si + 1])
+        let d2 = b32_dec_tail(hex, src[tail_si + 2])
+        let d3 = b32_dec_tail(hex, src[tail_si + 3])
+        let d4 = b32_dec_tail(hex, src[tail_si + 4])
+        let d5 = b32_dec_tail(hex, src[tail_si + 5])
+        let d6 = b32_dec_tail(hex, src[tail_si + 6])
+        dst[tail_di] = builtin.truncate[u8]((d0 << 3) | (d1 >> 2))
+        dst[tail_di + 1] = builtin.truncate[u8](((d1 & 3) << 6) | (d2 << 1) | (d3 >> 4))
+        dst[tail_di + 2] = builtin.truncate[u8](((d3 & 15) << 4) | (d4 >> 1))
+        dst[tail_di + 3] = builtin.truncate[u8](((d4 & 1) << 7) | (d5 << 2) | (d6 >> 3))
     }
 
     return Ok(byte_len)
@@ -970,46 +1303,16 @@ pub fn decoded_len(base: Base, src: []u8) -> Result[i64, EncodingErr] {
 @no_alloc
 pub fn encode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, EncodingErr] {
     return match base {
-        Base.Base16Lower => {
-            let t = BASE16_LOWER_ENC
-            base16_encode_into(src, dst, t[0..16])
-        },
-        Base.Base16Upper => {
-            let t = BASE16_UPPER_ENC
-            base16_encode_into(src, dst, t[0..16])
-        },
-        Base.Base32Padded => {
-            let t = BASE32_STD_ENC
-            base32_encode_into(base, src, dst, t[0..32], true)
-        },
-        Base.Base32Unpadded => {
-            let t = BASE32_STD_ENC
-            base32_encode_into(base, src, dst, t[0..32], false)
-        },
-        Base.Base32HexPadded => {
-            let t = BASE32_HEX_ENC
-            base32_encode_into(base, src, dst, t[0..32], true)
-        },
-        Base.Base32HexUnpadded => {
-            let t = BASE32_HEX_ENC
-            base32_encode_into(base, src, dst, t[0..32], false)
-        },
-        Base.Base64Padded => {
-            let t = BASE64_STD_ENC
-            base64_encode_into(base, src, dst, t[0..64], true)
-        },
-        Base.Base64Unpadded => {
-            let t = BASE64_STD_ENC
-            base64_encode_into(base, src, dst, t[0..64], false)
-        },
-        Base.Base64UrlPadded => {
-            let t = BASE64_URL_ENC
-            base64_encode_into(base, src, dst, t[0..64], true)
-        },
-        Base.Base64UrlUnpadded => {
-            let t = BASE64_URL_ENC
-            base64_encode_into(base, src, dst, t[0..64], false)
-        },
+        Base.Base16Lower => base16_encode_into(src, dst, false),
+        Base.Base16Upper => base16_encode_into(src, dst, true),
+        Base.Base32Padded => base32_encode_into(base, src, dst, false, true),
+        Base.Base32Unpadded => base32_encode_into(base, src, dst, false, false),
+        Base.Base32HexPadded => base32_encode_into(base, src, dst, true, true),
+        Base.Base32HexUnpadded => base32_encode_into(base, src, dst, true, false),
+        Base.Base64Padded => base64_encode_into(base, src, dst, false, true),
+        Base.Base64Unpadded => base64_encode_into(base, src, dst, false, false),
+        Base.Base64UrlPadded => base64_encode_into(base, src, dst, true, true),
+        Base.Base64UrlUnpadded => base64_encode_into(base, src, dst, true, false),
     }
 }
 
@@ -1021,37 +1324,13 @@ pub fn decode_into(base: Base, src: []u8, dst: []mut u8) -> Result[i64, Encoding
     return match base {
         Base.Base16Lower => base16_decode_into(src, dst),
         Base.Base16Upper => base16_decode_into(src, dst),
-        Base.Base32Padded => {
-            let t = BASE32_STD_DEC
-            base32_decode_into(base, src, dst, t[0..256], true)
-        },
-        Base.Base32Unpadded => {
-            let t = BASE32_STD_DEC
-            base32_decode_into(base, src, dst, t[0..256], false)
-        },
-        Base.Base32HexPadded => {
-            let t = BASE32_HEX_DEC
-            base32_decode_into(base, src, dst, t[0..256], true)
-        },
-        Base.Base32HexUnpadded => {
-            let t = BASE32_HEX_DEC
-            base32_decode_into(base, src, dst, t[0..256], false)
-        },
-        Base.Base64Padded => {
-            let t = BASE64_STD_DEC
-            base64_decode_into(base, src, dst, t[0..256], true)
-        },
-        Base.Base64Unpadded => {
-            let t = BASE64_STD_DEC
-            base64_decode_into(base, src, dst, t[0..256], false)
-        },
-        Base.Base64UrlPadded => {
-            let t = BASE64_URL_DEC
-            base64_decode_into(base, src, dst, t[0..256], true)
-        },
-        Base.Base64UrlUnpadded => {
-            let t = BASE64_URL_DEC
-            base64_decode_into(base, src, dst, t[0..256], false)
-        },
+        Base.Base32Padded => base32_decode_into(base, src, dst, false, true),
+        Base.Base32Unpadded => base32_decode_into(base, src, dst, false, false),
+        Base.Base32HexPadded => base32_decode_into(base, src, dst, true, true),
+        Base.Base32HexUnpadded => base32_decode_into(base, src, dst, true, false),
+        Base.Base64Padded => base64_decode_into(base, src, dst, false, true),
+        Base.Base64Unpadded => base64_decode_into(base, src, dst, false, false),
+        Base.Base64UrlPadded => base64_decode_into(base, src, dst, true, true),
+        Base.Base64UrlUnpadded => base64_decode_into(base, src, dst, true, false),
     }
 }
