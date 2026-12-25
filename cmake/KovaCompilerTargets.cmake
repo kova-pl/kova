@@ -132,6 +132,7 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/select_abi.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/resource_abi.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_native.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova")
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
@@ -249,7 +250,8 @@ file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     set(_kova_wasm_pieces "${_kova_rt_island_exports}"
         "${_kova_rt_wasm_arena}" ${_kova_wasm_err_roots}
-        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_wasm.kova")
     if(KOVA_RT_PURE_TYPES)
         list(APPEND _kova_wasm_pieces "${_kova_pure_micro}" "${_kova_pure_collections}"
              "${_kova_pure_bytes}" "${_kova_pure_json}")
@@ -267,6 +269,7 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
             else()
                 list(APPEND variant_pieces
                     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_buf_wasm.kova"
                     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/debug/sim_wasm.kova")
             endif()
             foreach(piece IN LISTS variant_pieces)

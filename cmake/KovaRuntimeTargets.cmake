@@ -199,7 +199,8 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
                 SOURCES ${standalone_sources} EXTRA_DEPENDS ${extra_depends})
             if(pack STREQUAL "micro")
                 list(APPEND objects "${directory}/standalone/island.o" "${directory}/standalone/arena_wasm.o"
-                    "${directory}/standalone/text_core.o" "${directory}/standalone/json_strings.o")
+                    "${directory}/standalone/text_core.o" "${directory}/standalone/text_hooks_wasm.o"
+                    "${directory}/standalone/json_strings.o" "${directory}/standalone/json_buf_wasm.o")
             elseif(pack STREQUAL "collections")
                 list(APPEND objects "${directory}/standalone/sim_wasm.o")
             endif()
@@ -221,7 +222,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             if(pack STREQUAL "micro")
                 # Member order affects the linked L0 gzip size. Keep the memory objects first.
                 list(PREPEND objects "${directory}/pic/island.o" "${directory}/pic/arena_wasm.o")
-                list(APPEND objects "${directory}/pic/text_core.o")
+                list(APPEND objects "${directory}/pic/text_core.o" "${directory}/pic/text_hooks_wasm.o")
             endif()
             if(KOVA_RT_PURE_TYPES AND _kova_pure_${pack})
                 list(APPEND objects "${directory}/pic/${pure_stem}.o")

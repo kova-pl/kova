@@ -400,7 +400,13 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_sources(kova-seed-boot PRIVATE
             bootstrap/seed_hooks/kova_sl_arm_comutex_uninterruptible.c
             bootstrap/seed_hooks/kova_sl_arm_semaphore_uninterruptible.c
-            bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c bootstrap/seed_types_stubs.c)
+            bootstrap/seed_core_compat.c bootstrap/seed_sim_stubs.c)
+        if(NOT _keel_seed_types_inputs)
+            target_sources(kova-seed-boot PRIVATE bootstrap/seed_types_stubs.c)
+            if(MSVC)
+                target_compile_options(kova-seed-boot PRIVATE /experimental:c11atomics)
+            endif()
+        endif()
         target_include_directories(kova-seed-boot PRIVATE runtime/abi/include)
         target_compile_options(kova-seed-boot PRIVATE ${_keel_rt_atomic_flags})
     endif()
