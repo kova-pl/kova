@@ -1,0 +1,3004 @@
+//! Tier-3 Static Verifier for Language-Native eBPF User Probes (RFC-0031 Phase 2).
+//!
+//! Compiles target `.kova` sources through the real Stage-1 frontend
+//! (`kova_syntax -> kova_hir_resolve -> kova_hir_derive -> kova_hir_check_pass_with_templates`)
+//! so RFC-0026 whole-call-graph 5D effect lattice summaries (`HIR_EFF_MAY_ALLOC`,
+//! `HIR_EFF_MAY_SUSPEND`, `HIR_EFF_MAY_IO`, `HIR_EFF_MAY_PANIC`) and RFC-0028
+//! `@budget` constraints are computed directly on real `TypedHir`, then verifies
+//! every discovered `@obs_probe` / `ObsProbeCtx` probe function without any
+//! bytecode VM or new built-in core compiler annotations (preserving RFC-0024's
+//! `<= 15` core annotation budget).
+//!
+//! Structured Diagnostics:
+//! - `E0300` (`obs_probe_effect`): Probe violates `NO_ALLOC` / `NO_SUSPEND` / `NO_IO` / `NO_PANIC`.
+//! - `E0301` (`obs_probe_budget`): Probe exceeds `max_stack_bytes` (default 1024 B),
+//!   `max_steps` (default 256), uses recursion, or contains an unbounded loop.
+//! - `E0302` (`obs_probe_secret_leak`): Probe accepts, reads, or emits unredacted
+//!   `@secret` / `@sensitive` / `SecretString` values into `ObsProbeCtx` or `ObsMap`.
+//! - `E0303` (`obs_probe_contract`): Probe mutates business parameters or globals,
+//!   uses `unsafe`, uses dynamic/closure/indirect/unverified external calls, is generic,
+//!   or supplies malformed `@obs_probe(...)` arguments.
+package kova_stage1
+
+import driver_check.{driver_discover_sources, driver_sources_destroy}
+import host_platform.{driver_tool_read}
+import kinds.{
+    BYTE_LT, TOK_COLON, TOK_COMMA, TOK_COMMENT, TOK_EQ, TOK_IDENT, TOK_INT, TOK_LE,
+    TOK_PLUS, TOK_PLUS_EQ, TOK_STR, TOK_STAR,
+}
+import kova_hir_borrow.{hir_run_borrow_pass_for_target}
+import kova_hir_check.{hir_run_check_pass_with_templates}
+import kova_hir_derive.{hir_run_derive_pass}
+import kova_hir_model.{
+    HirBlock, HirExpr, HirFieldDef, HirFunc, HirLocal, HirPattern, HirStmt, HirTypeDef, TypedHir,
+    HIR_EFF_IO, HIR_EFF_MAY_ALLOC, HIR_EFF_MAY_IO, HIR_EFF_MAY_PANIC,
+    HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_ALLOC, HIR_EFF_NO_IO, HIR_EFF_NO_PANIC,
+    HIR_EFF_NO_SUSPEND, HIR_EFF_PURE, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN,
+    HIR_EFLAG_MUT_ARG, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EXPR_ARRAY_LIT,
+    HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL, HIR_EXPR_CALL, HIR_EXPR_CAST,
+    HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR,
+    HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_OP, HIR_EXPR_FIELD_PROJ,
+    HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
+    HIR_EXPR_INDIRECT_CALL, HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_MATCH,
+    HIR_EXPR_METHOD_CALL, HIR_EXPR_NEW, HIR_EXPR_ORELSE, HIR_EXPR_SELECT, HIR_EXPR_STR,
+    HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND, HIR_EXPR_TEMPLATE, HIR_EXPR_TRY,
+    HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY, HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
+    HIR_PAT_BIND, HIR_PAT_OR, HIR_PAT_SLICE, HIR_PAT_STRUCT, HIR_PAT_TUPLE, HIR_PAT_VARIANT,
+    HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER, HIR_STMT_DROP,
+    HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR,
+    HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE, hir_attr_prefix,
+}
+import kova_hir_pool.{
+    DefId, ExprId, HIR_NONE, HIR_REF_MUT, HIR_REF_SCOPED_MUT, HIR_TID_ERROR, HIR_TID_STRING,
+    HIR_TID_VOID, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_BYTES, HIR_TY_CHAR, HIR_TY_CLOSURE,
+    HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_F32, HIR_TY_F64, HIR_TY_FNPTR, HIR_TY_I128, HIR_TY_I16,
+    HIR_TY_I32, HIR_TY_I64, HIR_TY_I8, HIR_TY_ISIZE, HIR_TY_MAYBE_UNINIT, HIR_TY_OPT,
+    HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE,
+    HIR_TY_SLICE_MUT, HIR_TY_STRING, HIR_TY_STRUCT, HIR_TY_TUPLE, HIR_TY_U128, HIR_TY_U16,
+    HIR_TY_U32, HIR_TY_U64, HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID, HirTargetLayout, PkgExports,
+    TypeId, hir_i64, hir_u32,
+}
+import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
+import kova_hir_resolve_exports.{hir_parse_int_literal}
+import kova_query_dag.{DagExecOptions, execute_dag_incremental}
+import kova_query_model.{QueryDb, QueryDbConfig}
+import kova_query_scan.{
+    scan_discover_search_roots, scan_normalize_path, scan_package_imports_detailed,
+    scan_path_dirname, scan_resolve_import_files_from, scan_resolve_same_package_import,
+}
+import kova_syntax_arena.{
+    AST_ANNOTATION, AST_FIELD_DECL, AST_FN_DECL, AST_LIST, AST_NONE, AST_STRUCT_DECL,
+    AstArena, AstNode, AstSpan, SyntaxTokenStream, lex_syntax_source,
+}
+import kova_syntax_decl.{parse_syntax_tokens}
+import obs_agent_stream.{obs_agent_quote}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{HashMap, HashSet, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len, ends_with, starts_with}
+
+// ── Constants & Data Structures ───────────────────────────────────────────────
+
+pub const OBS_PROBE_DEFAULT_STACK_CAP: i64 = 1024
+pub const OBS_PROBE_DEFAULT_STEP_CAP: i64 = 256
+const OBS_PROBE_BASE_FRAME_BYTES: i64 = 16
+const OBS_PROBE_BYTES_CLAMP: i64 = 1073741824
+const OBS_PROBE_I64_MAX: i64 = 9223372036854775807
+const OBS_PROBE_STD_PKG: String = "std.obs.obs_map"
+const OBS_PROBE_STD_LINK_PREFIX: String = "kova_fn_std_obs_obs_map__"
+
+pub struct ObsProbeVerifyOptions {
+    pub format: String,
+    pub max_stack_bytes_override: i64,
+    pub max_steps_override: i64,
+}
+
+pub struct ObsProbeDiag {
+    pub code: String,
+    pub slug: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub probe: String,
+    pub message: String,
+}
+
+pub struct ObsProbeSummary {
+    pub name: String,
+    pub target_hook: String,
+    pub file: String,
+    pub line: i64,
+    pub stack_bytes: i64,
+    pub stack_limit: i64,
+    pub est_steps: i64,
+    pub step_limit: i64,
+    pub passed: bool,
+}
+
+struct ObsProbeSpec {
+    fn_id: DefId,
+    fn_name: String,
+    file: String,
+    span: AstSpan,
+    has_ann: bool,
+    is_generic: bool,
+    target_hook: String,
+    sample_rate: i64,
+    max_stack_bytes: i64,
+    max_steps: i64,
+}
+
+struct OpvTok {
+    kind: i64,
+    text: String,
+}
+
+struct OpvLayout {
+    size: i64,
+    align: i64,
+}
+
+struct OpvCallEdge {
+    target: u32,
+    mult: i64,
+}
+
+struct OpvScanResult {
+    has_alloc: bool,
+    alloc_reason: String,
+    has_suspend: bool,
+    suspend_reason: String,
+    has_io: bool,
+    io_reason: String,
+    has_panic: bool,
+    panic_reason: String,
+    has_unsafe: bool,
+    unsafe_span: AstSpan,
+    has_global_mut: bool,
+    global_mut_name: String,
+    global_mut_span: AstSpan,
+    has_forbidden_call: bool,
+    forbidden_call_reason: String,
+    forbidden_call_span: AstSpan,
+    has_unbounded_loop: bool,
+    unbounded_loop_span: AstSpan,
+    est_steps: i64,
+    anon_array_bytes: i64,
+}
+
+// ── String & Small Helpers ────────────────────────────────────────────────────
+
+fn opv_strip_mono(raw: String) -> String {
+    let n = str_len(raw)
+    let mut i: i64 = 0
+    while i + 2 < n {
+        if str_at(raw, i) == 36 && str_at(raw, i + 1) == 109 && str_at(raw, i + 2) == 36 {
+            return str_slice(raw, 0, i)
+        }
+        i += 1
+    }
+    return raw
+}
+
+fn opv_last_segment(s: String) -> String {
+    let n = str_len(s)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot < 0 { return s }
+    return str_slice(s, last_dot + 1, n)
+}
+
+fn opv_prev_segment(s: String) -> String {
+    let n = str_len(s)
+    let mut last_dot: i64 = -1
+    let mut prev_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 {
+            prev_dot = last_dot
+            last_dot = i
+        }
+        i += 1
+    }
+    if last_dot <= 0 { return "" }
+    return str_slice(s, prev_dot + 1, last_dot)
+}
+
+fn opv_str_contains(hay: String, needle: String) -> bool {
+    let hl = str_len(hay)
+    let nl = str_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        if str_eq(str_slice(hay, i, i + nl), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn opv_unquote_str(s: String) -> String {
+    let n = str_len(s)
+    if n >= 2 && str_at(s, 0) == 34 && str_at(s, n - 1) == 34 {
+        return str_slice(s, 1, n - 1)
+    }
+    return s
+}
+
+fn opv_slug_for_code(code: String) -> String {
+    if str_eq(code, "E0300") { return "obs_probe_effect" }
+    if str_eq(code, "E0301") { return "obs_probe_budget" }
+    if str_eq(code, "E0302") { return "obs_probe_secret_leak" }
+    if str_eq(code, "E0303") { return "obs_probe_contract" }
+    return "obs_probe_error"
+}
+
+fn opv_push_diag(mut diags: Vec[ObsProbeDiag], code: String, file: String, span: AstSpan,
+                 probe: String, message: String) -> void {
+    diags.push(ObsProbeDiag {
+        code: code,
+        slug: opv_slug_for_code(code),
+        file: file,
+        line: builtin.to[i64](span.line),
+        col: builtin.to[i64](span.col),
+        probe: probe,
+        message: message,
+    })
+}
+
+fn opv_base_type_name(hir: TypedHir, tid: TypeId) -> String {
+    if tid == HIR_NONE { return "" }
+    let mut cur = tid
+    let mut depth: i64 = 0
+    while depth < 8 && cur != HIR_NONE {
+        let r = hir.pool.type_row(cur)
+        if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+            cur = r.first
+            depth += 1
+        } else {
+            return opv_last_segment(opv_strip_mono(hir.pool.sym_text(r.name_sym)))
+        }
+    }
+    return ""
+}
+
+fn opv_base_type_def_id(hir: TypedHir, tid: TypeId) -> DefId {
+    if tid == HIR_NONE { return HIR_NONE }
+    let mut cur = tid
+    let mut depth: i64 = 0
+    while depth < 8 && cur != HIR_NONE {
+        let r = hir.pool.type_row(cur)
+        if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+            cur = r.first
+            depth += 1
+        } else {
+            return r.def_id
+        }
+    }
+    return HIR_NONE
+}
+
+fn opv_is_canonical_obs_sink_type(hir: TypedHir, tid: TypeId) -> bool {
+    let def_id = opv_base_type_def_id(hir, tid)
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(def_id))
+    let pkg = hir.pool.sym_text(td.pkg_sym)
+    if !str_eq(pkg, OBS_PROBE_STD_PKG) { return false }
+    let name = opv_last_segment(opv_strip_mono(hir.pool.sym_text(td.name_sym)))
+    return str_eq(name, "ObsProbeCtx") || str_eq(name, "ObsCounterMap") ||
+           str_eq(name, "ObsHistMap") || str_eq(name, "ObsRingMap") ||
+           str_eq(name, "ObsProbeSlot")
+}
+
+fn opv_is_std_obs_map_fn(hir: TypedHir, fn_idx: i64) -> bool {
+    if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(fn_idx)
+    if f.is_extern { return false }
+    let link = hir.pool.sym_text(f.link_sym)
+    if (f.is_imported || str_eq(hir.module.pkg_name, OBS_PROBE_STD_PKG)) &&
+       starts_with(link, OBS_PROBE_STD_LINK_PREFIX) {
+        return true
+    }
+    if f.is_imported && f.owner_type_id != HIR_NONE {
+        let def_id = opv_base_type_def_id(hir, f.owner_type_id)
+        if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(def_id))
+            if td.is_imported && str_eq(hir.pool.sym_text(td.pkg_sym), OBS_PROBE_STD_PKG) {
+                return true
+            }
+        }
+    }
+    if let Some(orig_id) = hir.mono_origin_fn.get(fn_idx) {
+        let oi = hir_i64(orig_id)
+        if oi != fn_idx && oi >= 0 && oi < hir.funcs.len() {
+            let of = hir.funcs.index_get(oi)
+            let olink = hir.pool.sym_text(of.link_sym)
+            if of.is_imported && starts_with(olink, OBS_PROBE_STD_LINK_PREFIX) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn opv_type_has_mut_view(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 12 { return false }
+    if opv_is_canonical_obs_sink_type(hir, tid) { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR_MUT { return true }
+    if r.kind == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_MUT || r.tag_bits == HIR_REF_SCOPED_MUT { return true }
+        return opv_type_has_mut_view(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_MAYBE_UNINIT || r.kind == HIR_TY_PTR {
+        return opv_type_has_mut_view(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return opv_type_has_mut_view(hir, r.first, depth + 1) ||
+               opv_type_has_mut_view(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            if opv_type_has_mut_view(hir, hir.pool.extra_u32.index_get(hir_i64(r.extra_start) + ti), depth + 1) {
+                return true
+            }
+            ti += 1
+        }
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if opv_type_has_mut_view(hir, fd.type_id, depth + 1) { return true }
+            fi += 1
+        }
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                if opv_type_has_mut_view(hir, hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi), depth + 1) {
+                    return true
+                }
+                pi += 1
+            }
+            vi += 1
+        }
+    }
+    return false
+}
+
+// ── Annotation Token Extraction ───────────────────────────────────────────────
+
+fn opv_collect_ann_tokens(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
+                          ann: AstNode, mut out: Vec[OpvTok]) -> void {
+    if ann.flags == 0 { return }
+    if let Some(st) = stream_opt {
+        let mut k = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        while k < end && k < st.len() {
+            let tk = st.kinds.index_get(k)
+            if tk != TOK_COMMENT {
+                out.push(OpvTok { kind: tk, text: st.texts.index_get(k) })
+            }
+            k += 1
+        }
+        return
+    }
+    if ann.data3 == AST_NONE { return }
+    let raw = arena.str_at(ann.data3)
+    let n = str_len(raw)
+    let mut pos: i64 = 0
+    while pos < n {
+        while pos < n && str_at(raw, pos) == 32 { pos += 1 }
+        if pos >= n { break }
+        let start = pos
+        while pos < n && str_at(raw, pos) != 32 { pos += 1 }
+        let piece = str_slice(raw, start, pos)
+        let tk = if str_eq(piece, ":") { TOK_COLON }
+            else if str_eq(piece, ",") { TOK_COMMA }
+            else if str_eq(piece, "=") { TOK_EQ }
+            else if str_at(piece, 0) == 34 { TOK_STR }
+            else if str_at(piece, 0) >= 48 && str_at(piece, 0) <= 57 { TOK_INT }
+            else { TOK_IDENT }
+        out.push(OpvTok { kind: tk, text: piece })
+    }
+}
+
+fn opv_find_ann_in_list(arena: AstArena, ann_list: u32, target_name: String) -> Option[AstNode] {
+    if ann_list == AST_NONE { return None }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return None }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION {
+            let nm = opv_last_segment(arena.str_at(ann.data0))
+            if str_eq(nm, target_name) {
+                return Some(ann)
+            }
+        }
+        i += 1
+    }
+    return None
+}
+
+fn opv_parse_budget_stack_limit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
+                                ann: AstNode) -> i64 {
+    let mut toks = Vec[OpvTok].with_capacity(16)
+    opv_collect_ann_tokens(arena, stream_opt, ann, mut toks)
+    let ts = toks.as_slice()
+    let mut i: i64 = 0
+    while i + 2 < ts.len() {
+        if ts[i].kind == TOK_IDENT && str_eq(ts[i].text, "max_stack_bytes") &&
+           ts[i + 1].kind == TOK_COLON && ts[i + 2].kind == TOK_INT {
+            if let Some(v) = hir_parse_int_literal(ts[i + 2].text) {
+                if v > 0 { return v }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn opv_parse_probe_ann(arena: AstArena, stream_opt: Option[SyntaxTokenStream], ann: AstNode,
+                       file: String, fn_name: String, mut spec: ObsProbeSpec,
+                       mut diags: Vec[ObsProbeDiag]) -> ObsProbeSpec {
+    let mut toks = Vec[OpvTok].with_capacity(16)
+    opv_collect_ann_tokens(arena, stream_opt, ann, mut toks)
+    let ts = toks.as_slice()
+    if ts.len() == 0 { return spec }
+    let mut i: i64 = 0
+    while i < ts.len() {
+        let key_tok = ts[i]
+        if key_tok.kind != TOK_IDENT {
+            opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                "expected `@obs_probe` option name (`on`, `sample_rate`, `max_stack_bytes`, `max_steps`)")
+            return spec
+        }
+        if i + 2 >= ts.len() || ts[i + 1].kind != TOK_COLON {
+            opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                "expected `: <value>` after `@obs_probe` option `" + key_tok.text + "`")
+            return spec
+        }
+        let val_tok = ts[i + 2]
+        if str_eq(key_tok.text, "on") {
+            if val_tok.kind != TOK_STR {
+                opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                    "`@obs_probe(on: ...)` requires a string hook selector")
+            } else {
+                spec.target_hook = opv_unquote_str(val_tok.text)
+            }
+        } else if str_eq(key_tok.text, "sample_rate") {
+            if val_tok.kind != TOK_INT {
+                opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                    "`@obs_probe(sample_rate: ...)` requires a positive integer")
+            } else if let Some(v) = hir_parse_int_literal(val_tok.text) {
+                if v <= 0 {
+                    opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                        "`@obs_probe(sample_rate: ...)` must be >= 1")
+                } else {
+                    spec.sample_rate = v
+                }
+            }
+        } else if str_eq(key_tok.text, "max_stack_bytes") {
+            if val_tok.kind != TOK_INT {
+                opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                    "`@obs_probe(max_stack_bytes: ...)` requires a positive integer")
+            } else if let Some(v) = hir_parse_int_literal(val_tok.text) {
+                if v <= 0 {
+                    opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                        "`@obs_probe(max_stack_bytes: ...)` must be > 0")
+                } else if v < spec.max_stack_bytes {
+                    spec.max_stack_bytes = v
+                }
+            }
+        } else if str_eq(key_tok.text, "max_steps") {
+            if val_tok.kind != TOK_INT {
+                opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                    "`@obs_probe(max_steps: ...)` requires a positive integer")
+            } else if let Some(v) = hir_parse_int_literal(val_tok.text) {
+                if v <= 0 {
+                    opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                        "`@obs_probe(max_steps: ...)` must be > 0")
+                } else if v < spec.max_steps {
+                    spec.max_steps = v
+                }
+            }
+        } else {
+            opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                "unknown `@obs_probe` option `" + key_tok.text + "`")
+        }
+        i += 3
+        if i < ts.len() {
+            if ts[i].kind == TOK_COMMA {
+                i += 1
+            } else {
+                opv_push_diag(mut diags, "E0303", file, ann.span, fn_name,
+                    "expected `,` between `@obs_probe` options")
+                return spec
+            }
+        }
+    }
+    return spec
+}
+
+// ── Secret / Sensitive Type & Field Classification ────────────────────────────
+
+fn opv_collect_ast_secrets(arena: AstArena, pkg_name: String, mut secret_types: HashSet[String],
+                           mut secret_fields: HashSet[String]) -> void {
+    let mut ni: i64 = 0
+    while ni < arena.nodes.len() {
+        let node = arena.node(hir_u32(ni))
+        ni += 1
+        if node.kind != AST_STRUCT_DECL { continue }
+        let sname = arena.str_at(node.data0)
+        let qual = if !str_eq(pkg_name, "") { pkg_name + "." + sname } else { sname }
+        let ann_list = arena.extra_at(node.data1)
+        if opv_find_ann_in_list(arena, ann_list, "secret").is_some() ||
+           opv_find_ann_in_list(arena, ann_list, "sensitive").is_some() {
+            secret_types.insert(sname)
+            secret_types.insert(qual)
+        }
+        if node.data2 != AST_NONE {
+            let flist = arena.node(node.data2)
+            if flist.kind == AST_LIST {
+                let fstart = hir_i64(flist.data0)
+                let fcount = hir_i64(flist.data1)
+                let mut fi: i64 = 0
+                while fi < fcount {
+                    let fnode = arena.node(arena.extra_at(hir_u32(fstart + fi)))
+                    fi += 1
+                    if fnode.kind != AST_FIELD_DECL { continue }
+                    let fname = arena.str_at(fnode.data0)
+                    let fann = fnode.data3
+                    if opv_find_ann_in_list(arena, fann, "secret").is_some() ||
+                       opv_find_ann_in_list(arena, fann, "sensitive").is_some() {
+                        secret_fields.insert(sname + "." + fname)
+                        secret_fields.insert(qual + "." + fname)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn opv_is_secret_type_name(name: String, pkg: String, secret_types: HashSet[String]) -> bool {
+    let short = opv_last_segment(opv_strip_mono(name))
+    if str_eq(short, "SecretString") || str_eq(short, "SecretBytes") || str_eq(short, "Secret") {
+        return true
+    }
+    if secret_types.contains(short) { return true }
+    if !str_eq(pkg, "") && secret_types.contains(pkg + "." + short) { return true }
+    return false
+}
+
+fn opv_is_field_secret(hir: TypedHir, td: HirTypeDef, fd: HirFieldDef,
+                       secret_types: HashSet[String], secret_fields: HashSet[String]) -> bool {
+    let pkg = hir.pool.sym_text(td.pkg_sym)
+    let sname = opv_last_segment(opv_strip_mono(hir.pool.sym_text(td.name_sym)))
+    let fname = hir.pool.sym_text(fd.name_sym)
+    if secret_fields.contains(sname + "." + fname) { return true }
+    if !str_eq(pkg, "") && secret_fields.contains(pkg + "." + sname + "." + fname) { return true }
+    let prefix = hir_attr_prefix(hir, td, fname)
+    if hir.attributes.contains(prefix + "sensitive") || hir.attributes.contains(prefix + "secret") {
+        return true
+    }
+    return opv_type_is_secret(hir, fd.type_id, secret_types, secret_fields, 0)
+}
+
+fn opv_type_is_secret(hir: TypedHir, tid: TypeId, secret_types: HashSet[String],
+                      secret_fields: HashSet[String], depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 10 { return false }
+    let r = hir.pool.type_row(tid)
+    let tname = hir.pool.sym_text(r.name_sym)
+    let tpkg = hir.pool.sym_text(r.pkg_sym)
+    if opv_is_secret_type_name(tname, tpkg, secret_types) { return true }
+    if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
+       r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return opv_type_is_secret(hir, r.first, secret_types, secret_fields, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return opv_type_is_secret(hir, r.first, secret_types, secret_fields, depth + 1) ||
+               opv_type_is_secret(hir, r.second, secret_types, secret_fields, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            let ety = hir.pool.extra_u32.index_get(hir_i64(r.extra_start) + ti)
+            if opv_type_is_secret(hir, ety, secret_types, secret_fields, depth + 1) { return true }
+            ti += 1
+        }
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let spkg = hir.pool.sym_text(td.pkg_sym)
+        let sname = opv_last_segment(opv_strip_mono(hir.pool.sym_text(td.name_sym)))
+        if opv_is_secret_type_name(sname, spkg, secret_types) { return true }
+        let sprefix = spkg + "." + hir.pool.sym_text(td.name_sym) + "@"
+        if hir.attributes.contains(sprefix + "sensitive") || hir.attributes.contains(sprefix + "secret") {
+            return true
+        }
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                if opv_type_is_secret(hir, pty, secret_types, secret_fields, depth + 1) { return true }
+                pi += 1
+            }
+            vi += 1
+        }
+    }
+    return false
+}
+
+fn opv_type_contains_secret_field(hir: TypedHir, tid: TypeId, secret_types: HashSet[String],
+                                  secret_fields: HashSet[String], depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 10 { return false }
+    if opv_type_is_secret(hir, tid, secret_types, secret_fields, depth) { return true }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
+       r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
+       r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return opv_type_contains_secret_field(hir, r.first, secret_types, secret_fields, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return opv_type_contains_secret_field(hir, r.first, secret_types, secret_fields, depth + 1) ||
+               opv_type_contains_secret_field(hir, r.second, secret_types, secret_fields, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        let mut ti: i64 = 0
+        while ti < hir_i64(r.extra_len) {
+            let ety = hir.pool.extra_u32.index_get(hir_i64(r.extra_start) + ti)
+            if opv_type_contains_secret_field(hir, ety, secret_types, secret_fields, depth + 1) { return true }
+            ti += 1
+        }
+    }
+    if r.kind == HIR_TY_STRUCT && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            if opv_is_field_secret(hir, td, fd, secret_types, secret_fields) ||
+               opv_type_contains_secret_field(hir, fd.type_id, secret_types, secret_fields, depth + 1) {
+                return true
+            }
+            fi += 1
+        }
+    }
+    if r.kind == HIR_TY_ENUM && r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                if opv_type_contains_secret_field(hir, pty, secret_types, secret_fields, depth + 1) {
+                    return true
+                }
+                pi += 1
+            }
+            vi += 1
+        }
+    }
+    return false
+}
+
+// ── Stack Frame Layout Estimation ─────────────────────────────────────────────
+
+fn opv_align_up(offset: i64, align: i64) -> i64 {
+    let a = if align <= 1 { 1 } else { align }
+    let rem = offset % a
+    if rem == 0 { return offset }
+    let added = offset + (a - rem)
+    if added > OBS_PROBE_BYTES_CLAMP || added < offset { return OBS_PROBE_BYTES_CLAMP }
+    return added
+}
+
+fn opv_sat_add(a: i64, b: i64) -> i64 {
+    if a >= OBS_PROBE_BYTES_CLAMP || b >= OBS_PROBE_BYTES_CLAMP { return OBS_PROBE_BYTES_CLAMP }
+    let s = a + b
+    if s > OBS_PROBE_BYTES_CLAMP || s < a { return OBS_PROBE_BYTES_CLAMP }
+    return s
+}
+
+fn opv_sat_mul(a: i64, b: i64) -> i64 {
+    if a <= 0 || b <= 0 { return 0 }
+    if a >= OBS_PROBE_BYTES_CLAMP || b >= OBS_PROBE_BYTES_CLAMP { return OBS_PROBE_BYTES_CLAMP }
+    if a > OBS_PROBE_BYTES_CLAMP / b { return OBS_PROBE_BYTES_CLAMP }
+    return a * b
+}
+
+fn opv_type_layout(hir: TypedHir, ty: TypeId, ptr_size: i64, depth: i64) -> OpvLayout {
+    if ty == HIR_NONE || ty == HIR_TID_VOID || ty == HIR_TID_ERROR || depth > 20 {
+        return OpvLayout { size: 0, align: 1 }
+    }
+    let row = hir.pool.type_row(ty)
+    let k = row.kind
+    if k == HIR_TY_VOID { return OpvLayout { size: 0, align: 1 } }
+    if k == HIR_TY_BOOL || k == HIR_TY_I8 || k == HIR_TY_U8 { return OpvLayout { size: 1, align: 1 } }
+    if k == HIR_TY_I16 || k == HIR_TY_U16 { return OpvLayout { size: 2, align: 2 } }
+    if k == HIR_TY_I32 || k == HIR_TY_U32 || k == HIR_TY_F32 || k == HIR_TY_CHAR {
+        return OpvLayout { size: 4, align: 4 }
+    }
+    if k == HIR_TY_I64 || k == HIR_TY_U64 || k == HIR_TY_F64 { return OpvLayout { size: 8, align: 8 } }
+    if k == HIR_TY_I128 || k == HIR_TY_U128 { return OpvLayout { size: 16, align: 16 } }
+    if k == HIR_TY_ISIZE || k == HIR_TY_USIZE || k == HIR_TY_PTR || k == HIR_TY_PTR_MUT ||
+       k == HIR_TY_REF || k == HIR_TY_FNPTR || k == HIR_TY_PARAM {
+        return OpvLayout { size: ptr_size, align: ptr_size }
+    }
+    if k == HIR_TY_STRING || k == HIR_TY_BYTES || k == HIR_TY_SLICE || k == HIR_TY_SLICE_MUT ||
+       k == HIR_TY_DYN || k == HIR_TY_CLOSURE {
+        return OpvLayout { size: ptr_size * 2, align: ptr_size }
+    }
+    if k == HIR_TY_ARRAY {
+        if (row.second & 2147483648) != 0 { return OpvLayout { size: ptr_size, align: ptr_size } }
+        let elem = opv_type_layout(hir, row.first, ptr_size, depth + 1)
+        let stride = opv_align_up(elem.size, elem.align)
+        return OpvLayout { size: opv_sat_mul(stride, hir_i64(row.second)), align: elem.align }
+    }
+    if k == HIR_TY_MAYBE_UNINIT {
+        return opv_type_layout(hir, row.first, ptr_size, depth + 1)
+    }
+    if k == HIR_TY_OPT {
+        let inner = opv_type_layout(hir, row.first, ptr_size, depth + 1)
+        let a = if inner.align > 1 { inner.align } else { 1 }
+        return OpvLayout { size: opv_align_up(opv_sat_add(opv_align_up(1, a), inner.size), a), align: a }
+    }
+    if k == HIR_TY_RES {
+        let ok_l = opv_type_layout(hir, row.first, ptr_size, depth + 1)
+        let err_l = opv_type_layout(hir, row.second, ptr_size, depth + 1)
+        let a = if ok_l.align >= err_l.align { ok_l.align } else { err_l.align }
+        let sz = if ok_l.size >= err_l.size { ok_l.size } else { err_l.size }
+        return OpvLayout { size: opv_align_up(opv_sat_add(opv_align_up(1, a), sz), a), align: a }
+    }
+    if k == HIR_TY_TUPLE {
+        let mut off: i64 = 0
+        let mut max_a: i64 = 1
+        let mut ti: i64 = 0
+        while ti < hir_i64(row.extra_len) {
+            let ety = hir.pool.extra_u32.index_get(hir_i64(row.extra_start) + ti)
+            let el = opv_type_layout(hir, ety, ptr_size, depth + 1)
+            if el.align > max_a { max_a = el.align }
+            off = opv_sat_add(opv_align_up(off, el.align), el.size)
+            ti += 1
+        }
+        return OpvLayout { size: opv_align_up(off, max_a), align: max_a }
+    }
+    if k == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut off: i64 = 0
+        let mut max_a: i64 = if row.align > 0 { hir_i64(row.align) } else { 1 }
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fl = opv_type_layout(hir, fd.type_id, ptr_size, depth + 1)
+            if fl.align > max_a { max_a = fl.align }
+            off = opv_sat_add(opv_align_up(off, fl.align), fl.size)
+            fi += 1
+        }
+        return OpvLayout { size: opv_align_up(off, max_a), align: max_a }
+    }
+    if k == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        let mut max_payload: i64 = 0
+        let mut max_a: i64 = 4
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let mut poff: i64 = 0
+            let mut pi: i64 = 0
+            while pi < hir_i64(vd.payload_len) {
+                let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                let pl = opv_type_layout(hir, pty, ptr_size, depth + 1)
+                if pl.align > max_a { max_a = pl.align }
+                poff = opv_sat_add(opv_align_up(poff, pl.align), pl.size)
+                pi += 1
+            }
+            if poff > max_payload { max_payload = poff }
+            vi += 1
+        }
+        if max_payload == 0 { return OpvLayout { size: 4, align: 4 } }
+        return OpvLayout { size: opv_align_up(opv_sat_add(opv_align_up(4, max_a), max_payload), max_a), align: max_a }
+    }
+    return OpvLayout { size: ptr_size, align: ptr_size }
+}
+
+// ── Call Classification (Alloc / IO / Panic / Canonical Redact) ───────────────
+
+fn opv_call_display_name(hir: TypedHir, e: HirExpr) -> String {
+    if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+        if e.data3 != HIR_NONE { return hir.pool.sym_text(e.data3) }
+        return "<builtin>"
+    }
+    if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+        if hir_i64(e.data3) < hir.trait_methods.len() {
+            return hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(e.data3)).name_sym)
+        }
+        return "<trait-method>"
+    }
+    if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(e.data0))
+        let nm = hir.pool.sym_text(f.name_sym)
+        if f.owner_type_id != HIR_NONE {
+            return hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym) + "." + nm
+        }
+        return nm
+    }
+    return "<call>"
+}
+
+// Only canonical `std.obs.obs_map.obs_redact` or `std.obs.obs_map.SecretString.redacted`
+// can clear secret taint — local user functions with the same name cannot spoof redaction.
+fn opv_is_canonical_redact_call(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 { return false }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return false }
+    let fn_idx = hir_i64(e.data0)
+    if !opv_is_std_obs_map_fn(hir, fn_idx) { return false }
+    let f = hir.funcs.index_get(fn_idx)
+    let m = opv_last_segment(opv_strip_mono(hir.pool.sym_text(f.name_sym)))
+    if str_eq(m, "obs_redact") { return true }
+    if str_eq(m, "redacted") && f.owner_type_id != HIR_NONE {
+        return str_eq(opv_base_type_name(hir, f.owner_type_id), "SecretString")
+    }
+    return false
+}
+
+fn opv_is_io_call_name(name_raw: String) -> bool {
+    let m = opv_last_segment(opv_strip_mono(name_raw))
+    return str_eq(m, "println") || str_eq(m, "eprintln") || str_eq(m, "print") ||
+           str_eq(m, "eprint") || starts_with(m, "print_") || starts_with(m, "eprint_") ||
+           str_eq(m, "read_file") || str_eq(m, "write_file") || str_eq(m, "open") ||
+           str_eq(m, "connect") || str_eq(m, "sleep_ms") || str_eq(m, "sleep_ns") ||
+           opv_str_contains(m, "tcp_") || opv_str_contains(m, "fs_")
+}
+
+fn opv_is_panic_call_name(name_raw: String) -> bool {
+    let m = opv_last_segment(opv_strip_mono(name_raw))
+    return str_eq(m, "panic") || str_eq(m, "assert") || str_eq(m, "assert_msg") ||
+           str_eq(m, "assert_eq") || str_eq(m, "unreachable") || str_eq(m, "unwrap") ||
+           str_eq(m, "expect")
+}
+
+fn opv_is_alloc_call_name(owner_raw: String, name_raw: String) -> bool {
+    let name = opv_strip_mono(name_raw)
+    let m = opv_last_segment(name)
+    let mut owner = opv_strip_mono(owner_raw)
+    if str_eq(owner, "") { owner = opv_prev_segment(name) } else { owner = opv_last_segment(owner) }
+    if str_eq(m, "malloc") || str_eq(m, "calloc") || str_eq(m, "realloc") ||
+       str_eq(m, "strdup") || str_eq(m, "format") || str_eq(m, "fmt_i64") ||
+       str_eq(m, "fmt_u64") || str_eq(m, "to_string") || str_eq(m, "__alloc_state") {
+        return true
+    }
+    let heap_owner = str_eq(owner, "Vec") || str_eq(owner, "Bytes") || str_eq(owner, "HashMap") ||
+        str_eq(owner, "HashSet") || str_eq(owner, "String") || str_eq(owner, "Box") ||
+        str_eq(owner, "DomainVec") || str_eq(owner, "DomainMap") || str_eq(owner, "ArenaMgr")
+    if heap_owner {
+        return str_eq(m, "new") || str_eq(m, "with_capacity") || str_eq(m, "push") ||
+               str_eq(m, "push_byte") || str_eq(m, "push_str") || str_eq(m, "append") ||
+               str_eq(m, "reserve") || str_eq(m, "insert") || str_eq(m, "clone") ||
+               str_eq(m, "from_str") || str_eq(m, "from_slice")
+    }
+    return false
+}
+
+fn opv_is_obs_sink_call(hir: TypedHir, e: HirExpr) -> bool {
+    if e.kind != HIR_EXPR_METHOD_CALL && e.kind != HIR_EXPR_CALL { return false }
+    if e.data0 != HIR_NONE && (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
+       hir_i64(e.data0) < hir.funcs.len() {
+        let f = hir.funcs.index_get(hir_i64(e.data0))
+        if f.owner_type_id != HIR_NONE && opv_is_canonical_obs_sink_type(hir, f.owner_type_id) {
+            return true
+        }
+    }
+    return false
+}
+
+// ── Overflow-Safe Loop Bound, Counter Write & Continue Analysis ───────────────
+
+fn opv_const_int_expr(hir: TypedHir, eid: ExprId) -> Option[i64] {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return None }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    if e.kind == HIR_EXPR_INT {
+        return hir_parse_int_literal(hir.pool.sym_text(e.data0))
+    }
+    if e.kind == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+        let g = hir.globals.index_get(hir_i64(e.data0))
+        if g.is_const && g.has_const_int { return Some(g.const_int) }
+    }
+    return None
+}
+
+// Exact upper bound representable in `tid` (as i64), plus whether type is unsigned.
+fn opv_int_type_max(hir: TypedHir, tid: TypeId) -> Option[(i64, bool)] {
+    if tid == HIR_NONE { return None }
+    let k = hir.pool.type_row(tid).kind
+    if k == HIR_TY_I8 { return Some((127, false)) }
+    if k == HIR_TY_U8 { return Some((255, true)) }
+    if k == HIR_TY_I16 { return Some((32767, false)) }
+    if k == HIR_TY_U16 { return Some((65535, true)) }
+    if k == HIR_TY_I32 { return Some((2147483647, false)) }
+    if k == HIR_TY_U32 { return Some((4294967295, true)) }
+    if k == HIR_TY_I64 || k == HIR_TY_ISIZE { return Some((OBS_PROBE_I64_MAX, false)) }
+    if k == HIR_TY_U64 || k == HIR_TY_USIZE { return Some((OBS_PROBE_I64_MAX, true)) }
+    return None
+}
+
+// Overflow-safe computation of `(limit - start + (1 if inclusive else 0))` clamped to `OBS_PROBE_BYTES_CLAMP`.
+fn opv_safe_range_span(start: i64, limit: i64, inclusive: bool) -> i64 {
+    if inclusive {
+        if limit < start { return 0 }
+    } else {
+        if limit <= start { return 0 }
+    }
+    // Check `limit - start >= OBS_PROBE_BYTES_CLAMP` without signed overflow.
+    if start < 0 {
+        if limit >= OBS_PROBE_BYTES_CLAMP + start { return OBS_PROBE_BYTES_CLAMP }
+    } else {
+        if limit - start >= OBS_PROBE_BYTES_CLAMP { return OBS_PROBE_BYTES_CLAMP }
+    }
+    let diff = limit - start
+    return if inclusive { opv_sat_add(diff, 1) } else { diff }
+}
+
+fn opv_expr_root_local(hir: TypedHir, eid: ExprId) -> Option[i64] {
+    let mut cur = eid
+    let mut depth: i64 = 0
+    while depth < 16 && cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_LOCAL { return Some(hir_i64(e.data0)) }
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            cur = e.data0
+            depth += 1
+            continue
+        }
+        if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+            cur = e.data1
+            depth += 1
+            continue
+        }
+        return None
+    }
+    return None
+}
+
+// Complete, fail-closed count of writes (including mutable borrows and nested subexpressions) to `lid`.
+fn opv_expr_writes_local(hir: TypedHir, eid: ExprId, lid: i64, depth: i64) -> i64 {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return 0 }
+    if depth > 32 { return 2 }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let k = e.kind
+    if k == HIR_EXPR_INT || k == HIR_EXPR_FLOAT || k == HIR_EXPR_STR || k == HIR_EXPR_CHAR ||
+       k == HIR_EXPR_BOOL || k == HIR_EXPR_VOID || k == HIR_EXPR_GLOBAL || k == HIR_EXPR_FN_REF ||
+       k == HIR_EXPR_ERROR || k == HIR_EXPR_FIELD_PROJ || k == HIR_EXPR_FIELD_COMPOSE {
+        return 0
+    }
+    if k == HIR_EXPR_LOCAL {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 && hir_i64(e.data0) == lid { return 1 }
+        return 0
+    }
+    if k == HIR_EXPR_CLOSURE || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_SELECT {
+        return 2
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_WITH {
+        return opv_block_writes_local(hir, e.data0, lid, depth + 1)
+    }
+    if k == HIR_EXPR_IF {
+        return opv_expr_writes_local(hir, e.data0, lid, depth + 1) +
+               opv_block_writes_local(hir, e.data1, lid, depth + 1) +
+               opv_expr_writes_local(hir, e.data2, lid, depth + 1)
+    }
+    if k == HIR_EXPR_MATCH {
+        let mut c = opv_expr_writes_local(hir, e.data0, lid, depth + 1)
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            c += opv_expr_writes_local(hir, hir.extra_u32.index_get(arm + 1), lid, depth + 1)
+            c += opv_expr_writes_local(hir, hir.extra_u32.index_get(arm + 2), lid, depth + 1)
+            i += 1
+        }
+        return c
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_SUSPEND {
+        let mut c = if k == HIR_EXPR_INDIRECT_CALL { opv_expr_writes_local(hir, e.data0, lid, depth + 1) } else { 0 }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            c += opv_expr_writes_local(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), lid, depth + 1)
+            i += 1
+        }
+        return c
+    }
+    if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        return opv_expr_writes_local(hir, e.data1, lid, depth + 1) +
+               opv_expr_writes_local(hir, e.data2, lid, depth + 1)
+    }
+    if k == HIR_EXPR_UNARY { return opv_expr_writes_local(hir, e.data1, lid, depth + 1) }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD || k == HIR_EXPR_TRY || k == HIR_EXPR_NEW {
+        return opv_expr_writes_local(hir, e.data0, lid, depth + 1)
+    }
+    if k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        return opv_expr_writes_local(hir, e.data0, lid, depth + 1) +
+               opv_expr_writes_local(hir, e.data1, lid, depth + 1)
+    }
+    if k == HIR_EXPR_INDEX {
+        let mut c = opv_expr_writes_local(hir, e.data0, lid, depth + 1) +
+                    opv_expr_writes_local(hir, e.data1, lid, depth + 1)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            c += opv_expr_writes_local(hir, e.data2, lid, depth + 1)
+        }
+        return c
+    }
+    if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TEMPLATE {
+        if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return opv_expr_writes_local(hir, e.data2, lid, depth + 1)
+        }
+        let st = if k == HIR_EXPR_STRUCT_LIT { e.data1 } else { e.data0 }
+        let cnt = if k == HIR_EXPR_STRUCT_LIT { e.data2 } else { e.data1 }
+        let mut c: i64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(cnt) {
+            c += opv_expr_writes_local(hir, hir.extra_u32.index_get(hir_i64(st) + i), lid, depth + 1)
+            i += 1
+        }
+        return c
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut c: i64 = 0
+            let mut i: i64 = 0
+            while i < hir_i64(e.data2) {
+                c += opv_expr_writes_local(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), lid, depth + 1)
+                i += 1
+            }
+            return c
+        }
+        if e.data2 == 1 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            return opv_expr_writes_local(hir, e.data1, lid, depth + 1)
+        }
+        return 0
+    }
+    return 2
+}
+
+fn opv_block_writes_local(hir: TypedHir, blk_id: u32, lid: i64, depth: i64) -> i64 {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return 0 }
+    if depth > 32 { return 2 }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut c: i64 = 0
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_ASSIGN {
+            if let Some(rl) = opv_expr_root_local(hir, st.data1) {
+                if rl == lid { c += 1 }
+            }
+            c += opv_expr_writes_local(hir, st.data1, lid, depth + 1)
+            c += opv_expr_writes_local(hir, st.data2, lid, depth + 1)
+        } else if st.kind == HIR_STMT_LET {
+            c += opv_expr_writes_local(hir, st.data1, lid, depth + 1)
+            if st.data3 != HIR_NONE { c += opv_block_writes_local(hir, st.data3, lid, depth + 1) }
+        } else if st.kind == HIR_STMT_WHILE {
+            c += opv_expr_writes_local(hir, st.data0, lid, depth + 1) +
+                 opv_block_writes_local(hir, st.data1, lid, depth + 1)
+        } else if st.kind == HIR_STMT_FOR {
+            c += opv_expr_writes_local(hir, st.data0, lid, depth + 1) +
+                 opv_expr_writes_local(hir, st.data2, lid, depth + 1) +
+                 opv_block_writes_local(hir, st.data1, lid, depth + 1)
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            c += opv_expr_writes_local(hir, st.data0, lid, depth + 1)
+        } else if st.kind != HIR_STMT_EMPTY && st.kind != HIR_STMT_BREAK &&
+                  st.kind != HIR_STMT_CONTINUE && st.kind != HIR_STMT_DROP && st.kind != HIR_STMT_ERROR {
+            c += 2
+        }
+        i += 1
+    }
+    return c + opv_expr_writes_local(hir, blk.tail_expr, lid, depth + 1)
+}
+
+// Complete, fail-closed search for any `continue` targeting the enclosing loop.
+// Stops at nested `while`/`for` bodies (whose `continue` targets the inner loop).
+fn opv_expr_has_continue(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    if depth > 32 { return true }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let k = e.kind
+    if k == HIR_EXPR_INT || k == HIR_EXPR_FLOAT || k == HIR_EXPR_STR || k == HIR_EXPR_CHAR ||
+       k == HIR_EXPR_BOOL || k == HIR_EXPR_VOID || k == HIR_EXPR_LOCAL || k == HIR_EXPR_GLOBAL ||
+       k == HIR_EXPR_FN_REF || k == HIR_EXPR_ERROR || k == HIR_EXPR_CLOSURE ||
+       k == HIR_EXPR_FIELD_PROJ || k == HIR_EXPR_FIELD_COMPOSE {
+        return false
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        return opv_block_has_continue(hir, e.data0, depth + 1)
+    }
+    if k == HIR_EXPR_IF {
+        return opv_expr_has_continue(hir, e.data0, depth + 1) ||
+               opv_block_has_continue(hir, e.data1, depth + 1) ||
+               opv_expr_has_continue(hir, e.data2, depth + 1)
+    }
+    if k == HIR_EXPR_MATCH {
+        if opv_expr_has_continue(hir, e.data0, depth + 1) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            if opv_expr_has_continue(hir, hir.extra_u32.index_get(arm + 1), depth + 1) { return true }
+            if opv_expr_has_continue(hir, hir.extra_u32.index_get(arm + 2), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL || k == HIR_EXPR_SUSPEND {
+        if k == HIR_EXPR_INDIRECT_CALL && opv_expr_has_continue(hir, e.data0, depth + 1) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            if opv_expr_has_continue(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        return opv_expr_has_continue(hir, e.data1, depth + 1) ||
+               opv_expr_has_continue(hir, e.data2, depth + 1)
+    }
+    if k == HIR_EXPR_UNARY { return opv_expr_has_continue(hir, e.data1, depth + 1) }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD || k == HIR_EXPR_TRY || k == HIR_EXPR_NEW {
+        return opv_expr_has_continue(hir, e.data0, depth + 1)
+    }
+    if k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        return opv_expr_has_continue(hir, e.data0, depth + 1) ||
+               opv_expr_has_continue(hir, e.data1, depth + 1)
+    }
+    if k == HIR_EXPR_INDEX {
+        if opv_expr_has_continue(hir, e.data0, depth + 1) || opv_expr_has_continue(hir, e.data1, depth + 1) {
+            return true
+        }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return opv_expr_has_continue(hir, e.data2, depth + 1)
+        }
+        return false
+    }
+    if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TEMPLATE {
+        if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return opv_expr_has_continue(hir, e.data2, depth + 1)
+        }
+        let st = if k == HIR_EXPR_STRUCT_LIT { e.data1 } else { e.data0 }
+        let cnt = if k == HIR_EXPR_STRUCT_LIT { e.data2 } else { e.data1 }
+        let mut i: i64 = 0
+        while i < hir_i64(cnt) {
+            if opv_expr_has_continue(hir, hir.extra_u32.index_get(hir_i64(st) + i), depth + 1) { return true }
+            i += 1
+        }
+        return false
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut i: i64 = 0
+            while i < hir_i64(e.data2) {
+                if opv_expr_has_continue(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), depth + 1) { return true }
+                i += 1
+            }
+            return false
+        }
+        if e.data2 == 1 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            return opv_expr_has_continue(hir, e.data1, depth + 1)
+        }
+        return false
+    }
+    return true
+}
+
+fn opv_block_has_continue(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    if depth > 32 { return true }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_CONTINUE { return true }
+        if st.kind == HIR_STMT_LET {
+            if opv_expr_has_continue(hir, st.data1, depth + 1) { return true }
+            if st.data3 != HIR_NONE && opv_block_has_continue(hir, st.data3, depth + 1) { return true }
+        } else if st.kind == HIR_STMT_ASSIGN {
+            if opv_expr_has_continue(hir, st.data1, depth + 1) || opv_expr_has_continue(hir, st.data2, depth + 1) {
+                return true
+            }
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            if opv_expr_has_continue(hir, st.data0, depth + 1) { return true }
+        } else if st.kind == HIR_STMT_WHILE {
+            // Condition executes in the outer loop's context; inner body `continue` targets inner loop.
+            if opv_expr_has_continue(hir, st.data0, depth + 1) { return true }
+        } else if st.kind == HIR_STMT_FOR {
+            if opv_expr_has_continue(hir, st.data0, depth + 1) || opv_expr_has_continue(hir, st.data2, depth + 1) {
+                return true
+            }
+        } else if st.kind != HIR_STMT_EMPTY && st.kind != HIR_STMT_BREAK &&
+                  st.kind != HIR_STMT_DROP && st.kind != HIR_STMT_ERROR {
+            return true
+        }
+        i += 1
+    }
+    return opv_expr_has_continue(hir, blk.tail_expr, depth + 1)
+}
+
+// Collect all locals mutated anywhere inside a loop body so outer `const_locals`
+// are invalidated BEFORE scanning nested loops (prevents loop-carried counter bypass).
+fn opv_invalidate_written_expr(hir: TypedHir, eid: ExprId, mut const_locals: HashMap[i64, i64], depth: i64) -> void {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() || depth > 32 { return }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let k = e.kind
+    if k == HIR_EXPR_LOCAL && (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+        let _ = const_locals.remove(hir_i64(e.data0))
+        return
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        opv_invalidate_written_block(hir, e.data0, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_IF {
+        opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1)
+        opv_invalidate_written_block(hir, e.data1, mut const_locals, depth + 1)
+        opv_invalidate_written_expr(hir, e.data2, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_MATCH {
+        opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1)
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            opv_invalidate_written_expr(hir, hir.extra_u32.index_get(arm + 1), mut const_locals, depth + 1)
+            opv_invalidate_written_expr(hir, hir.extra_u32.index_get(arm + 2), mut const_locals, depth + 1)
+            i += 1
+        }
+    } else if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
+        if k == HIR_EXPR_INDIRECT_CALL { opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1) }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            opv_invalidate_written_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), mut const_locals, depth + 1)
+            i += 1
+        }
+    } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        opv_invalidate_written_expr(hir, e.data1, mut const_locals, depth + 1)
+        opv_invalidate_written_expr(hir, e.data2, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_UNARY {
+        opv_invalidate_written_expr(hir, e.data1, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD || k == HIR_EXPR_TRY || k == HIR_EXPR_NEW {
+        opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1)
+        opv_invalidate_written_expr(hir, e.data1, mut const_locals, depth + 1)
+    } else if k == HIR_EXPR_INDEX {
+        opv_invalidate_written_expr(hir, e.data0, mut const_locals, depth + 1)
+        opv_invalidate_written_expr(hir, e.data1, mut const_locals, depth + 1)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            opv_invalidate_written_expr(hir, e.data2, mut const_locals, depth + 1)
+        }
+    } else if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_ARRAY_LIT {
+        let st = if k == HIR_EXPR_STRUCT_LIT { e.data1 } else { e.data0 }
+        let cnt = if k == HIR_EXPR_STRUCT_LIT { e.data2 } else { e.data1 }
+        if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            opv_invalidate_written_expr(hir, e.data2, mut const_locals, depth + 1)
+        } else {
+            let mut i: i64 = 0
+            while i < hir_i64(cnt) {
+                opv_invalidate_written_expr(hir, hir.extra_u32.index_get(hir_i64(st) + i), mut const_locals, depth + 1)
+                i += 1
+            }
+        }
+    } else if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut i: i64 = 0
+            while i < hir_i64(e.data2) {
+                opv_invalidate_written_expr(hir, hir.extra_u32.index_get(hir_i64(e.data1) + i), mut const_locals, depth + 1)
+                i += 1
+            }
+        } else if e.data2 == 1 {
+            opv_invalidate_written_expr(hir, e.data1, mut const_locals, depth + 1)
+        }
+    }
+}
+
+fn opv_invalidate_written_block(hir: TypedHir, blk_id: u32, mut const_locals: HashMap[i64, i64], depth: i64) -> void {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() || depth > 32 { return }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_ASSIGN {
+            if let Some(rl) = opv_expr_root_local(hir, st.data1) {
+                let _ = const_locals.remove(rl)
+            }
+            opv_invalidate_written_expr(hir, st.data1, mut const_locals, depth + 1)
+            opv_invalidate_written_expr(hir, st.data2, mut const_locals, depth + 1)
+        } else if st.kind == HIR_STMT_LET {
+            opv_invalidate_written_expr(hir, st.data1, mut const_locals, depth + 1)
+            if st.data3 != HIR_NONE { opv_invalidate_written_block(hir, st.data3, mut const_locals, depth + 1) }
+        } else if st.kind == HIR_STMT_WHILE {
+            opv_invalidate_written_expr(hir, st.data0, mut const_locals, depth + 1)
+            opv_invalidate_written_block(hir, st.data1, mut const_locals, depth + 1)
+        } else if st.kind == HIR_STMT_FOR {
+            opv_invalidate_written_expr(hir, st.data0, mut const_locals, depth + 1)
+            opv_invalidate_written_expr(hir, st.data2, mut const_locals, depth + 1)
+            opv_invalidate_written_block(hir, st.data1, mut const_locals, depth + 1)
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            opv_invalidate_written_expr(hir, st.data0, mut const_locals, depth + 1)
+        }
+        i += 1
+    }
+    opv_invalidate_written_expr(hir, blk.tail_expr, mut const_locals, depth + 1)
+}
+
+// Prove simple counted `while` bound: `while i < CONST` (or `i <= CONST`) where:
+// - `i` has a known constant start value,
+// - NO `continue` targets this loop,
+// - `i` is written EXACTLY ONCE in the entire body (recursively) via top-level `i += K` (K > 0),
+// - AND the final increment `(last_i + K)` cannot overflow/wrap the counter's exact integer type.
+fn opv_try_while_bound(hir: TypedHir, cond_id: ExprId, body_blk_id: u32,
+                       const_locals: HashMap[i64, i64]) -> Option[i64] {
+    if cond_id == HIR_NONE || hir_i64(cond_id) >= hir.exprs.len() { return None }
+    let cond = hir.exprs.index_get(hir_i64(cond_id))
+    if cond.kind != HIR_EXPR_BINARY { return None }
+    let op = hir_i64(cond.data0)
+    if op != BYTE_LT && op != TOK_LE { return None }
+    let lhs_id = cond.data1
+    let rhs_id = cond.data2
+    if lhs_id == HIR_NONE || hir_i64(lhs_id) >= hir.exprs.len() { return None }
+    let lhs = hir.exprs.index_get(hir_i64(lhs_id))
+    if lhs.kind != HIR_EXPR_LOCAL { return None }
+    let lid = hir_i64(lhs.data0)
+    let Some(start_view) = const_locals.get(lid) else { return None }
+    let start_val = start_view[0]
+    let Some(limit_val) = opv_const_int_expr(hir, rhs_id) else { return None }
+    let Some((ty_max, is_unsigned)) = opv_int_type_max(hir, lhs.type_id) else { return None }
+    if is_unsigned && (start_val < 0 || limit_val < 0) { return None }
+    if body_blk_id == HIR_NONE || hir_i64(body_blk_id) >= hir.blocks.len() { return None }
+    if opv_block_has_continue(hir, body_blk_id, 0) { return None }
+    if opv_block_writes_local(hir, body_blk_id, lid, 0) != 1 { return None }
+    let blk = hir.blocks.index_get(hir_i64(body_blk_id))
+    let mut step_val: i64 = 0
+    let mut si: i64 = 0
+    while si < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_ASSIGN && st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+            let target = hir.exprs.index_get(hir_i64(st.data1))
+            if target.kind == HIR_EXPR_LOCAL && hir_i64(target.data0) == lid &&
+               hir_i64(st.data0) == TOK_PLUS_EQ {
+                if let Some(k) = opv_const_int_expr(hir, st.data2) {
+                    if k > 0 { step_val = k }
+                }
+            }
+        }
+        si += 1
+    }
+    if step_val <= 0 || step_val > ty_max { return None }
+    let inclusive = op == TOK_LE
+    // Guard against counter wraparound/trap on the final iteration before exit.
+    if limit_val > ty_max { return None }
+    if inclusive {
+        if limit_val > ty_max - step_val { return None }
+    } else {
+        // Last entering value can be `limit_val - 1`; ensure `(limit_val - 1) + step_val <= ty_max`.
+        if limit_val > 0 && (limit_val - 1) > ty_max - step_val { return None }
+    }
+    let span = opv_safe_range_span(start_val, limit_val, inclusive)
+    if span == 0 { return Some(0) }
+    if span >= OBS_PROBE_BYTES_CLAMP { return Some(OBS_PROBE_BYTES_CLAMP) }
+    return Some((span - 1) / step_val + 1)
+}
+
+// ── Per-Function Body Scan (Effects, Unsafe, Global Mut, Loops, Steps, Callees) ──
+
+fn opv_assign_root_global(hir: TypedHir, eid: ExprId) -> Option[String] {
+    let mut cur = eid
+    let mut depth: i64 = 0
+    while depth < 16 && cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_GLOBAL {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+                return Some(hir.pool.sym_text(hir.globals.index_get(hir_i64(e.data0)).name_sym))
+            }
+            return Some("<global>")
+        }
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            cur = e.data0
+            depth += 1
+            continue
+        }
+        if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+            cur = e.data1
+            depth += 1
+            continue
+        }
+        return None
+    }
+    return None
+}
+
+fn opv_scan_exprs(hir: TypedHir, start: u32, count: u32, ptr_size: i64, bound_to_local: bool,
+                  loop_mult: i64, mut acc: OpvScanResult, mut callees: Vec[OpvCallEdge],
+                  mut const_locals: HashMap[i64, i64]) -> OpvScanResult {
+    let mut i: i64 = 0
+    while i < hir_i64(count) {
+        let eid = hir.extra_u32.index_get(hir_i64(start) + i)
+        acc = opv_scan_expr(hir, eid, ptr_size, bound_to_local, loop_mult, acc, mut callees, mut const_locals)
+        i += 1
+    }
+    return acc
+}
+
+fn opv_scan_expr(hir: TypedHir, id: ExprId, ptr_size: i64, bound_to_local: bool,
+                 loop_mult: i64, mut acc: OpvScanResult, mut callees: Vec[OpvCallEdge],
+                 mut const_locals: HashMap[i64, i64]) -> OpvScanResult {
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return acc }
+    let e = hir.exprs.index_get(hir_i64(id))
+    let k = e.kind
+    acc.est_steps = opv_sat_add(acc.est_steps, 1)
+
+    if k == HIR_EXPR_LOCAL {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            let _ = const_locals.remove(hir_i64(e.data0))
+        }
+        return acc
+    }
+    if k == HIR_EXPR_GLOBAL {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            if let Some(gname) = opv_assign_root_global(hir, id) {
+                acc.has_global_mut = true
+                if str_eq(acc.global_mut_name, "") { acc.global_mut_name = gname }
+                acc.global_mut_span = e.span
+            }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_UNSAFE {
+        acc.has_unsafe = true
+        acc.unsafe_span = e.span
+        return opv_scan_block(hir, e.data0, ptr_size, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_NEW {
+        acc.has_alloc = true
+        if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "`new` heap allocation" }
+        return opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_TEMPLATE {
+        acc.has_alloc = true
+        if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "string template formatting allocation" }
+        return opv_scan_exprs(hir, e.data0, e.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_SUSPEND || k == HIR_EXPR_SELECT {
+        acc.has_suspend = true
+        if str_eq(acc.suspend_reason, "") { acc.suspend_reason = "suspension/select point" }
+        if k == HIR_EXPR_SUSPEND {
+            return opv_scan_exprs(hir, e.data1, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        }
+        return acc
+    }
+    if k == HIR_EXPR_CLOSURE {
+        acc.has_forbidden_call = true
+        if str_eq(acc.forbidden_call_reason, "") {
+            acc.forbidden_call_reason = "closures are forbidden inside `@obs_probe` (use direct static helper functions)"
+            acc.forbidden_call_span = e.span
+        }
+        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
+            let cl = hir.closures.index_get(hir_i64(e.data0))
+            if cl.capture_len > 0 {
+                acc.has_alloc = true
+                if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "capturing closure environment allocation" }
+            }
+            if cl.may_suspend {
+                acc.has_suspend = true
+                if str_eq(acc.suspend_reason, "") { acc.suspend_reason = "suspending closure" }
+            }
+            if cl.lifted_fn_id != HIR_NONE && hir_i64(cl.lifted_fn_id) < hir.funcs.len() {
+                callees.push(OpvCallEdge { target: cl.lifted_fn_id, mult: loop_mult })
+            }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        acc = opv_scan_exprs(hir, e.data1, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        let dname = opv_call_display_name(hir, e)
+        if opv_is_io_call_name(dname) {
+            acc.has_io = true
+            if str_eq(acc.io_reason, "") { acc.io_reason = "I/O call `" + dname + "`" }
+        }
+        if opv_is_panic_call_name(dname) {
+            acc.has_panic = true
+            if str_eq(acc.panic_reason, "") { acc.panic_reason = "panicking call `" + dname + "`" }
+        }
+        if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+            acc.has_forbidden_call = true
+            if str_eq(acc.forbidden_call_reason, "") {
+                acc.forbidden_call_reason = "dynamic/trait method dispatch `" + dname + "` is forbidden inside `@obs_probe`"
+                acc.forbidden_call_span = e.span
+            }
+            return acc
+        }
+        let mut owner = ""
+        if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            let callee_idx = hir_i64(e.data0)
+            let callee = hir.funcs.index_get(callee_idx)
+            if callee.owner_type_id != HIR_NONE {
+                owner = hir.pool.sym_text(hir.pool.type_row(callee.owner_type_id).name_sym)
+            }
+            // Detect passing a global variable to a `mut` parameter (indirect global mutation).
+            let mut ai: i64 = 0
+            while ai < hir_i64(e.data2) && ai < hir_i64(callee.param_len) {
+                let p = hir.params.index_get(hir_i64(callee.param_start) + ai)
+                if p.is_mut {
+                    let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+                    if let Some(gname) = opv_assign_root_global(hir, arg_id) {
+                        acc.has_global_mut = true
+                        if str_eq(acc.global_mut_name, "") { acc.global_mut_name = gname }
+                        acc.global_mut_span = e.span
+                    }
+                }
+                ai += 1
+            }
+            callees.push(OpvCallEdge { target: e.data0, mult: loop_mult })
+            if (callee.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
+                acc.has_alloc = true
+                if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "allocating callee `" + dname + "`" }
+            }
+            if (callee.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
+                acc.has_suspend = true
+                if str_eq(acc.suspend_reason, "") { acc.suspend_reason = "suspending callee `" + dname + "`" }
+            }
+            if (callee.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 {
+                acc.has_io = true
+                if str_eq(acc.io_reason, "") { acc.io_reason = "I/O callee `" + dname + "`" }
+            }
+            if (callee.effect_flags & HIR_EFF_MAY_PANIC) != 0 {
+                acc.has_panic = true
+                if str_eq(acc.panic_reason, "") { acc.panic_reason = "panicking callee `" + dname + "`" }
+            }
+            if callee.is_imported || callee.is_extern {
+                if (callee.effect_flags & HIR_EFF_NO_ALLOC) == 0 {
+                    acc.has_alloc = true
+                    if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "imported/extern callee `" + dname + "` lacks `@no_alloc`" }
+                }
+                if (callee.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
+                    acc.has_suspend = true
+                    if str_eq(acc.suspend_reason, "") { acc.suspend_reason = "imported/extern callee `" + dname + "` lacks `@no_suspend`" }
+                }
+                if (callee.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 {
+                    acc.has_io = true
+                    if str_eq(acc.io_reason, "") { acc.io_reason = "imported/extern callee `" + dname + "` lacks `@no_io`" }
+                }
+                if (callee.effect_flags & HIR_EFF_NO_PANIC) == 0 {
+                    acc.has_panic = true
+                    if str_eq(acc.panic_reason, "") { acc.panic_reason = "imported/extern callee `" + dname + "` lacks `@no_panic`" }
+                }
+                // Fail closed on unverified imported/extern functions outside `std.obs.obs_map`
+                // so cross-package functions cannot hide oversized stack frames, unbounded loops, or `unsafe`.
+                if !opv_is_std_obs_map_fn(hir, callee_idx) {
+                    acc.has_forbidden_call = true
+                    if str_eq(acc.forbidden_call_reason, "") {
+                        acc.forbidden_call_reason = "unverified imported/extern callee `" + dname + "` outside `std.obs.obs_map` is forbidden in `@obs_probe`"
+                        acc.forbidden_call_span = e.span
+                    }
+                }
+            }
+        }
+        if opv_is_alloc_call_name(owner, dname) {
+            acc.has_alloc = true
+            if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "heap-allocating call `" + dname + "`" }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_INDIRECT_CALL {
+        acc = opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        acc = opv_scan_exprs(hir, e.data1, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        acc.has_forbidden_call = true
+        if str_eq(acc.forbidden_call_reason, "") {
+            acc.forbidden_call_reason = "indirect/function-pointer calls are forbidden inside `@obs_probe` (cannot statically bound stack, loops, or recursion)"
+            acc.forbidden_call_span = e.span
+        }
+        return acc
+    }
+    if k == HIR_EXPR_BINARY {
+        let op = hir_i64(e.data0)
+        acc = opv_scan_expr(hir, e.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        acc = opv_scan_expr(hir, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        if op == TOK_PLUS && e.type_id == HIR_TID_STRING {
+            acc.has_alloc = true
+            if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "string concatenation `+`" }
+        }
+        return acc
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_WITH {
+        return opv_scan_block(hir, e.data0, ptr_size, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_IF {
+        acc = opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        acc = opv_scan_block(hir, e.data1, ptr_size, loop_mult, acc, mut callees, mut const_locals)
+        return opv_scan_expr(hir, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_MATCH {
+        acc = opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            acc = opv_scan_expr(hir, hir.extra_u32.index_get(arm + 1), ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+            acc = opv_scan_expr(hir, hir.extra_u32.index_get(arm + 2), ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+            i += 1
+        }
+        return acc
+    }
+    if k == HIR_EXPR_TRY {
+        return opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH || k == HIR_EXPR_FIELD_OP {
+        let a = if k == HIR_EXPR_FIELD_OP { e.data1 } else { e.data0 }
+        let b = if k == HIR_EXPR_FIELD_OP { e.data2 } else { e.data1 }
+        acc = opv_scan_expr(hir, a, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        return opv_scan_expr(hir, b, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_INDEX {
+        acc = opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        acc = opv_scan_expr(hir, e.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            acc = opv_scan_expr(hir, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        }
+        return acc
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_FIELD {
+        return opv_scan_expr(hir, e.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_UNARY {
+        return opv_scan_expr(hir, e.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_STRUCT_LIT {
+        return opv_scan_exprs(hir, e.data1, e.data2, ptr_size, bound_to_local, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            return opv_scan_exprs(hir, e.data1, e.data2, ptr_size, bound_to_local, loop_mult, acc, mut callees, mut const_locals)
+        }
+        if e.data2 == 1 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            return opv_scan_expr(hir, e.data1, ptr_size, bound_to_local, loop_mult, acc, mut callees, mut const_locals)
+        }
+        return acc
+    }
+    if k == HIR_EXPR_ARRAY_LIT {
+        if !bound_to_local {
+            let al = opv_type_layout(hir, e.type_id, ptr_size, 0)
+            acc.anon_array_bytes = opv_sat_add(acc.anon_array_bytes, al.size)
+        }
+        if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return opv_scan_expr(hir, e.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        }
+        return opv_scan_exprs(hir, e.data0, e.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+    }
+    if k == HIR_EXPR_TUPLE_LIT {
+        return opv_scan_exprs(hir, e.data0, e.data1, ptr_size, bound_to_local, loop_mult, acc, mut callees, mut const_locals)
+    }
+    return acc
+}
+
+fn opv_scan_block(hir: TypedHir, blk_id: u32, ptr_size: i64, loop_mult: i64, mut acc: OpvScanResult,
+                  mut callees: Vec[OpvCallEdge], mut const_locals: HashMap[i64, i64]) -> OpvScanResult {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return acc }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        acc.est_steps = opv_sat_add(acc.est_steps, 1)
+        if st.kind == HIR_STMT_LET {
+            if st.data2 != HIR_NONE {
+                if let Some(cv) = opv_const_int_expr(hir, st.data1) {
+                    const_locals.insert(hir_i64(st.data2), cv)
+                }
+            }
+            acc = opv_scan_expr(hir, st.data1, ptr_size, true, loop_mult, acc, mut callees, mut const_locals)
+            if st.data3 != HIR_NONE {
+                acc = opv_scan_block(hir, st.data3, ptr_size, loop_mult, acc, mut callees, mut const_locals)
+            }
+        } else if st.kind == HIR_STMT_ASSIGN {
+            if let Some(gname) = opv_assign_root_global(hir, st.data1) {
+                acc.has_global_mut = true
+                if str_eq(acc.global_mut_name, "") { acc.global_mut_name = gname }
+                acc.global_mut_span = st.span
+            }
+            if let Some(rl) = opv_expr_root_local(hir, st.data1) {
+                let _ = const_locals.remove(rl)
+            }
+            if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+                let lhs = hir.exprs.index_get(hir_i64(st.data1))
+                if hir_i64(st.data0) == TOK_PLUS_EQ && lhs.type_id == HIR_TID_STRING {
+                    acc.has_alloc = true
+                    if str_eq(acc.alloc_reason, "") { acc.alloc_reason = "string append `+=`" }
+                }
+            }
+            acc = opv_scan_expr(hir, st.data1, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+            acc = opv_scan_expr(hir, st.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        } else if st.kind == HIR_STMT_WHILE {
+            let steps_before = acc.est_steps
+            let bound_opt = opv_try_while_bound(hir, st.data0, st.data1, const_locals)
+            // Pre-invalidate every local mutated anywhere inside the loop body before scanning
+            // nested loops so loop-carried variables cannot reuse pre-loop constant starts.
+            opv_invalidate_written_block(hir, st.data1, mut const_locals, 0)
+            let inner_mult = if let Some(iters) = bound_opt {
+                opv_sat_mul(loop_mult, if iters > 0 { iters } else { 1 })
+            } else {
+                loop_mult
+            }
+            acc = opv_scan_expr(hir, st.data0, ptr_size, false, inner_mult, acc, mut callees, mut const_locals)
+            acc = opv_scan_block(hir, st.data1, ptr_size, inner_mult, acc, mut callees, mut const_locals)
+            let iter_steps = acc.est_steps - steps_before
+            if let Some(iters) = bound_opt {
+                let per_iter = if iter_steps > 0 { iter_steps } else { 1 }
+                acc.est_steps = opv_sat_add(steps_before, opv_sat_mul(iters, per_iter))
+            } else {
+                acc.has_unbounded_loop = true
+                acc.unbounded_loop_span = st.span
+            }
+        } else if st.kind == HIR_STMT_FOR {
+            let steps_before = acc.est_steps
+            let lo_opt = opv_const_int_expr(hir, st.data0)
+            let hi_opt = opv_const_int_expr(hir, st.data2)
+            opv_invalidate_written_block(hir, st.data1, mut const_locals, 0)
+            let mut bound_opt: Option[i64] = None
+            if let Some(lo) = lo_opt {
+                if let Some(hi) = hi_opt {
+                    bound_opt = Some(opv_safe_range_span(lo, hi, false))
+                }
+            }
+            let inner_mult = if let Some(iters) = bound_opt {
+                opv_sat_mul(loop_mult, if iters > 0 { iters } else { 1 })
+            } else {
+                loop_mult
+            }
+            acc = opv_scan_expr(hir, st.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+            acc = opv_scan_expr(hir, st.data2, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+            acc = opv_scan_block(hir, st.data1, ptr_size, inner_mult, acc, mut callees, mut const_locals)
+            let iter_steps = acc.est_steps - steps_before
+            if let Some(iters) = bound_opt {
+                let per_iter = if iter_steps > 0 { iter_steps } else { 1 }
+                acc.est_steps = opv_sat_add(steps_before, opv_sat_mul(iters, per_iter))
+            } else {
+                acc.has_unbounded_loop = true
+                acc.unbounded_loop_span = st.span
+            }
+        } else if st.kind == HIR_STMT_RETURN || st.kind == HIR_STMT_EXPR ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            acc = opv_scan_expr(hir, st.data0, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+        }
+        i += 1
+    }
+    return opv_scan_expr(hir, blk.tail_expr, ptr_size, false, loop_mult, acc, mut callees, mut const_locals)
+}
+
+// ── Taint / Secret-Flow Analysis (`E0302`) ────────────────────────────────────
+
+fn opv_taint_all_pat_bindings(hir: TypedHir, pat_id: u32, mut tainted_locals: HashSet[i64], depth: i64) -> void {
+    if depth > 16 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    let pat = hir.pats.index_get(hir_i64(pat_id))
+    if pat.local_id != HIR_NONE {
+        tainted_locals.insert(hir_i64(pat.local_id))
+    }
+    if pat.kind == HIR_PAT_TUPLE || pat.kind == HIR_PAT_SLICE || pat.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(pat.data1) {
+            opv_taint_all_pat_bindings(hir, hir.extra_u32.index_get(hir_i64(pat.data0) + i), mut tainted_locals, depth + 1)
+            i += 1
+        }
+    } else if pat.kind == HIR_PAT_VARIANT {
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            opv_taint_all_pat_bindings(hir, hir.extra_u32.index_get(hir_i64(pat.data1) + i), mut tainted_locals, depth + 1)
+            i += 1
+        }
+    } else if pat.kind == HIR_PAT_STRUCT {
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let pidx = hir_i64(pat.data0) + i * 2 + 1
+            if pidx >= 0 && pidx < hir.extra_u32.len() {
+                opv_taint_all_pat_bindings(hir, hir.extra_u32.index_get(pidx), mut tainted_locals, depth + 1)
+            }
+            i += 1
+        }
+    }
+}
+
+fn opv_taint_pattern(hir: TypedHir, pat_id: u32, rhs_ty: TypeId, rhs_tainted: bool,
+                     secret_types: HashSet[String], secret_fields: HashSet[String],
+                     mut tainted_locals: HashSet[i64], depth: i64) -> void {
+    if depth > 16 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    if rhs_tainted || opv_type_is_secret(hir, rhs_ty, secret_types, secret_fields, 0) {
+        opv_taint_all_pat_bindings(hir, pat_id, mut tainted_locals, depth)
+        return
+    }
+    let pat = hir.pats.index_get(hir_i64(pat_id))
+    if pat.kind == HIR_PAT_BIND {
+        if pat.local_id != HIR_NONE && opv_type_is_secret(hir, pat.type_id, secret_types, secret_fields, 0) {
+            tainted_locals.insert(hir_i64(pat.local_id))
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_STRUCT {
+        let def_id = opv_base_type_def_id(hir, rhs_ty)
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let fidx = hir_i64(pat.data0) + i * 2
+            let pidx = fidx + 1
+            if pidx >= 0 && pidx < hir.extra_u32.len() {
+                let fsym = hir.extra_u32.index_get(fidx)
+                let sub_pat = hir.extra_u32.index_get(pidx)
+                let fname = hir.pool.sym_text(fsym)
+                let mut f_secret = false
+                let mut f_ty: TypeId = HIR_NONE
+                if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                    let td = hir.types.index_get(hir_i64(def_id))
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                        if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                            f_ty = fd.type_id
+                            if opv_is_field_secret(hir, td, fd, secret_types, secret_fields) {
+                                f_secret = true
+                            }
+                            break
+                        }
+                        fi += 1
+                    }
+                }
+                opv_taint_pattern(hir, sub_pat, f_ty, f_secret, secret_types, secret_fields, mut tainted_locals, depth + 1)
+            }
+            i += 1
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_TUPLE {
+        let r = if rhs_ty != HIR_NONE { hir.pool.type_row(rhs_ty) } else { hir.pool.type_row(HIR_TID_VOID) }
+        let mut i: i64 = 0
+        while i < hir_i64(pat.data1) {
+            let sub_pat = hir.extra_u32.index_get(hir_i64(pat.data0) + i)
+            let ety = if r.kind == HIR_TY_TUPLE && i < hir_i64(r.extra_len) {
+                hir.pool.extra_u32.index_get(hir_i64(r.extra_start) + i)
+            } else { HIR_NONE }
+            opv_taint_pattern(hir, sub_pat, ety, false, secret_types, secret_fields, mut tainted_locals, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_VARIANT {
+        let secret_enum = opv_type_contains_secret_field(hir, rhs_ty, secret_types, secret_fields, 0)
+        let cnt = builtin.to[i64](pat.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let sub_pat = hir.extra_u32.index_get(hir_i64(pat.data1) + i)
+            let sub_ty = if hir_i64(sub_pat) < hir.pats.len() { hir.pats.index_get(hir_i64(sub_pat)).type_id } else { HIR_NONE }
+            opv_taint_pattern(hir, sub_pat, sub_ty, secret_enum, secret_types, secret_fields, mut tainted_locals, depth + 1)
+            i += 1
+        }
+        return
+    }
+    if pat.kind == HIR_PAT_SLICE || pat.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(pat.data1) {
+            let sub_pat = hir.extra_u32.index_get(hir_i64(pat.data0) + i)
+            opv_taint_pattern(hir, sub_pat, rhs_ty, false, secret_types, secret_fields, mut tainted_locals, depth + 1)
+            i += 1
+        }
+    }
+}
+
+fn opv_taint_expr(hir: TypedHir, eid: ExprId, file: String, fn_name: String, emit_diags: bool,
+                  secret_types: HashSet[String], secret_fields: HashSet[String],
+                  mut tainted_locals: HashSet[i64], mut diags: Vec[ObsProbeDiag]) -> bool {
+    if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(eid))
+    let k = e.kind
+    if k == HIR_EXPR_LOCAL {
+        if tainted_locals.contains(hir_i64(e.data0)) { return true }
+        return opv_type_is_secret(hir, e.type_id, secret_types, secret_fields, 0)
+    }
+    if k == HIR_EXPR_GLOBAL {
+        return opv_type_is_secret(hir, e.type_id, secret_types, secret_fields, 0)
+    }
+    if k == HIR_EXPR_FIELD {
+        let recv_id = e.data0
+        let mut is_secret_field = false
+        if recv_id != HIR_NONE && hir_i64(recv_id) < hir.exprs.len() {
+            let recv = hir.exprs.index_get(hir_i64(recv_id))
+            let def_id = opv_base_type_def_id(hir, recv.type_id)
+            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def_id))
+                let fname = hir.pool.sym_text(e.data1)
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                        if opv_is_field_secret(hir, td, fd, secret_types, secret_fields) {
+                            is_secret_field = true
+                        }
+                        break
+                    }
+                    fi += 1
+                }
+            }
+        }
+        let recv_tainted = opv_taint_expr(hir, recv_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return is_secret_field || recv_tainted || opv_type_is_secret(hir, e.type_id, secret_types, secret_fields, 0)
+    }
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL {
+        let is_redact = opv_is_canonical_redact_call(hir, e)
+        let is_sink = opv_is_obs_sink_call(hir, e)
+        let mut any_tainted = false
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            // Always scan argument subexpressions even inside `obs_redact(...)` so side-effect leaks
+            // like `obs_redact({ ctx.emit_record(1, a.api_key, 0); 0 })` are caught.
+            let arg_tainted = opv_taint_expr(hir, arg_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            if !is_redact {
+                if arg_tainted {
+                    any_tainted = true
+                    if emit_diags {
+                        let dname = opv_call_display_name(hir, e)
+                        if is_sink {
+                            opv_push_diag(mut diags, "E0302", file, e.span, fn_name,
+                                "unredacted `@secret`/`@sensitive` value passed to OBS sink `" + dname + "` (wrap with `obs_redact(...)`)")
+                        } else {
+                            opv_push_diag(mut diags, "E0302", file, e.span, fn_name,
+                                "unredacted `@secret`/`@sensitive` value passed to non-redacting callee `" + dname + "` (wrap with `obs_redact(...)`)")
+                        }
+                    }
+                } else if arg_id != HIR_NONE && hir_i64(arg_id) < hir.exprs.len() {
+                    // Inter-procedural protection: passing a struct/enum containing any `@secret`/`@sensitive`
+                    // field into ANY non-redacting callee (OBS sink or helper) is rejected fail-closed.
+                    let arg_ty = hir.exprs.index_get(hir_i64(arg_id)).type_id
+                    if opv_type_contains_secret_field(hir, arg_ty, secret_types, secret_fields, 0) {
+                        any_tainted = true
+                        if emit_diags {
+                            let dname = opv_call_display_name(hir, e)
+                            opv_push_diag(mut diags, "E0302", file, e.span, fn_name,
+                                "aggregate containing `@secret`/`@sensitive` field passed to non-redacting callee `" + dname + "`")
+                        }
+                    }
+                }
+            }
+            ai += 1
+        }
+        if is_redact { return false }
+        return any_tainted || opv_type_is_secret(hir, e.type_id, secret_types, secret_fields, 0)
+    }
+    if k == HIR_EXPR_INDIRECT_CALL {
+        let mut any_t = opv_taint_expr(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            let at = opv_taint_expr(hir, arg_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            let has_sec = arg_id != HIR_NONE && hir_i64(arg_id) < hir.exprs.len() &&
+                opv_type_contains_secret_field(hir, hir.exprs.index_get(hir_i64(arg_id)).type_id, secret_types, secret_fields, 0)
+            if at || has_sec {
+                any_t = true
+                if emit_diags {
+                    opv_push_diag(mut diags, "E0302", file, e.span, fn_name,
+                        "unredacted `@secret`/`@sensitive` value passed to indirect call")
+                }
+            }
+            ai += 1
+        }
+        return any_t
+    }
+    if k == HIR_EXPR_BINARY {
+        let lt = opv_taint_expr(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let rt = opv_taint_expr(hir, e.data2, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return lt || rt
+    }
+    if k == HIR_EXPR_UNARY {
+        return opv_taint_expr(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_NEW {
+        return opv_taint_expr(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+    }
+    if k == HIR_EXPR_INDEX {
+        let bt = opv_taint_expr(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let it = opv_taint_expr(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return bt || it
+    }
+    if k == HIR_EXPR_IF {
+        let ct = opv_taint_expr(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        if e.data3 != HIR_NONE {
+            let cty = if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
+                hir.exprs.index_get(hir_i64(e.data0)).type_id
+            } else { HIR_NONE }
+            opv_taint_pattern(hir, e.data3, cty, ct, secret_types, secret_fields, mut tainted_locals, 0)
+        }
+        let tt = opv_taint_block(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let et = opv_taint_expr(hir, e.data2, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return ct || tt || et
+    }
+    if k == HIR_EXPR_MATCH {
+        let scrut_id = e.data0
+        let scrut_t = opv_taint_expr(hir, scrut_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let scrut_ty = if scrut_id != HIR_NONE && hir_i64(scrut_id) < hir.exprs.len() {
+            hir.exprs.index_get(hir_i64(scrut_id)).type_id
+        } else { HIR_NONE }
+        let mut any_t = scrut_t
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            let arm_pat = hir.extra_u32.index_get(arm)
+            opv_taint_pattern(hir, arm_pat, scrut_ty, scrut_t, secret_types, secret_fields, mut tainted_locals, 0)
+            if opv_taint_expr(hir, hir.extra_u32.index_get(arm + 1), file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags) { any_t = true }
+            if opv_taint_expr(hir, hir.extra_u32.index_get(arm + 2), file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags) { any_t = true }
+            i += 1
+        }
+        return any_t
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        return opv_taint_block(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+    }
+    if k == HIR_EXPR_STRUCT_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TEMPLATE {
+        let st = if k == HIR_EXPR_STRUCT_LIT { e.data1 } else { e.data0 }
+        let cnt = if k == HIR_EXPR_STRUCT_LIT { e.data2 } else { e.data1 }
+        if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return opv_taint_expr(hir, e.data2, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        }
+        let mut any_t = false
+        let mut i: i64 = 0
+        while i < hir_i64(cnt) {
+            let sub = hir.extra_u32.index_get(hir_i64(st) + i)
+            if opv_taint_expr(hir, sub, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags) { any_t = true }
+            i += 1
+        }
+        return any_t
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let mut any_t = false
+            let mut i: i64 = 0
+            while i < hir_i64(e.data2) {
+                let sub = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+                if opv_taint_expr(hir, sub, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags) { any_t = true }
+                i += 1
+            }
+            return any_t
+        }
+        if e.data2 == 1 && e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            return opv_taint_expr(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        }
+        return false
+    }
+    if k == HIR_EXPR_CATCH {
+        let a = opv_taint_expr(hir, e.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        if e.data2 != HIR_NONE {
+            let mut err_secret = a
+            if !err_secret && hir_i64(e.data2) < hir.locals.len() {
+                let eloc = hir.locals.index_get(hir_i64(e.data2))
+                if opv_type_contains_secret_field(hir, eloc.type_id, secret_types, secret_fields, 0) {
+                    err_secret = true
+                }
+            }
+            if err_secret {
+                tainted_locals.insert(hir_i64(e.data2))
+            }
+        }
+        let b = opv_taint_expr(hir, e.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return a || b
+    }
+    if k == HIR_EXPR_ORELSE || k == HIR_EXPR_FIELD_OP {
+        let a_id = if k == HIR_EXPR_FIELD_OP { e.data1 } else { e.data0 }
+        let b_id = if k == HIR_EXPR_FIELD_OP { e.data2 } else { e.data1 }
+        let a = opv_taint_expr(hir, a_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        let b = opv_taint_expr(hir, b_id, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        return a || b
+    }
+    return false
+}
+
+fn opv_taint_block(hir: TypedHir, blk_id: u32, file: String, fn_name: String, emit_diags: bool,
+                   secret_types: HashSet[String], secret_fields: HashSet[String],
+                   mut tainted_locals: HashSet[i64], mut diags: Vec[ObsProbeDiag]) -> bool {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_LET {
+            let rhs_t = opv_taint_expr(hir, st.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            let rhs_ty = if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
+                hir.exprs.index_get(hir_i64(st.data1)).type_id
+            } else { st.type_id }
+            if rhs_t && st.data2 != HIR_NONE {
+                tainted_locals.insert(hir_i64(st.data2))
+            }
+            if st.data0 != HIR_NONE {
+                opv_taint_pattern(hir, st.data0, rhs_ty, rhs_t, secret_types, secret_fields, mut tainted_locals, 0)
+            }
+            if st.data3 != HIR_NONE {
+                let _ = opv_taint_block(hir, st.data3, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            }
+        } else if st.kind == HIR_STMT_ASSIGN {
+            let rhs_t = opv_taint_expr(hir, st.data2, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            if rhs_t {
+                if let Some(rl) = opv_expr_root_local(hir, st.data1) {
+                    tainted_locals.insert(rl)
+                }
+            }
+            let _ = opv_taint_expr(hir, st.data1, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        } else if st.kind == HIR_STMT_WHILE {
+            // Run quiet fixpoint over loop body to propagate loop-carried and `while let` taint.
+            let cty = if st.data0 != HIR_NONE && hir_i64(st.data0) < hir.exprs.len() {
+                hir.exprs.index_get(hir_i64(st.data0)).type_id
+            } else { HIR_NONE }
+            let mut pass: i64 = 0
+            while pass < 8 {
+                let before_sz = tainted_locals.len()
+                let cond_t = opv_taint_expr(hir, st.data0, file, fn_name, false, secret_types, secret_fields, mut tainted_locals, mut diags)
+                if st.data2 != HIR_NONE {
+                    opv_taint_pattern(hir, st.data2, cty, cond_t, secret_types, secret_fields, mut tainted_locals, 0)
+                }
+                let _ = opv_taint_block(hir, st.data1, file, fn_name, false, secret_types, secret_fields, mut tainted_locals, mut diags)
+                if tainted_locals.len() == before_sz { break }
+                pass += 1
+            }
+            if emit_diags {
+                let cond_t = opv_taint_expr(hir, st.data0, file, fn_name, true, secret_types, secret_fields, mut tainted_locals, mut diags)
+                if st.data2 != HIR_NONE {
+                    opv_taint_pattern(hir, st.data2, cty, cond_t, secret_types, secret_fields, mut tainted_locals, 0)
+                }
+                let _ = opv_taint_block(hir, st.data1, file, fn_name, true, secret_types, secret_fields, mut tainted_locals, mut diags)
+            }
+        } else if st.kind == HIR_STMT_FOR {
+            let _ = opv_taint_expr(hir, st.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            let _ = opv_taint_expr(hir, st.data2, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+            let mut pass: i64 = 0
+            while pass < 8 {
+                let before_sz = tainted_locals.len()
+                let _ = opv_taint_block(hir, st.data1, file, fn_name, false, secret_types, secret_fields, mut tainted_locals, mut diags)
+                if tainted_locals.len() == before_sz { break }
+                pass += 1
+            }
+            if emit_diags {
+                let _ = opv_taint_block(hir, st.data1, file, fn_name, true, secret_types, secret_fields, mut tainted_locals, mut diags)
+            }
+        } else if st.kind == HIR_STMT_RETURN {
+            if opv_taint_expr(hir, st.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags) && emit_diags {
+                opv_push_diag(mut diags, "E0302", file, st.span, fn_name,
+                    "probe returns unredacted `@secret`/`@sensitive` value")
+            }
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            let _ = opv_taint_expr(hir, st.data0, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+        }
+        i += 1
+    }
+    return opv_taint_expr(hir, blk.tail_expr, file, fn_name, emit_diags, secret_types, secret_fields, mut tainted_locals, mut diags)
+}
+
+// ── Call-Graph Recursion, Stack & Loop-Weighted Step DFS ──────────────────────
+
+struct OpvGraphMeta {
+    found_cycle: bool,
+    cycle_fn: String,
+    trans_alloc: bool,
+    trans_alloc_reason: String,
+    trans_suspend: bool,
+    trans_suspend_reason: String,
+    trans_io: bool,
+    trans_io_reason: String,
+    trans_panic: bool,
+    trans_panic_reason: String,
+    trans_unsafe: bool,
+    trans_global_mut: bool,
+    trans_global_mut_name: String,
+    trans_forbidden_call: bool,
+    trans_forbidden_call_reason: String,
+    trans_unbounded_loop: bool,
+}
+
+fn opv_graph_dfs(hir: TypedHir, u: i64, own_frames: []i64, own_steps: []i64,
+                 scans: []OpvScanResult, edge_starts: []i64, edge_lens: []i64,
+                 edge_targets: []OpvCallEdge, mut color: Vec[u8], mut memo_stack: Vec[i64],
+                 mut memo_steps: Vec[i64], mut meta: OpvGraphMeta) -> (i64, i64, OpvGraphMeta) {
+    if u < 0 || u >= color.len() { return (0, 0, meta) }
+    let c = color.get_or(u, 0)
+    if c == 1 {
+        meta.found_cycle = true
+        if str_eq(meta.cycle_fn, "") && u < hir.funcs.len() {
+            meta.cycle_fn = hir.pool.sym_text(hir.funcs.index_get(u).name_sym)
+        }
+        return (0, 0, meta)
+    }
+    if c == 2 {
+        return (memo_stack.get_or(u, 0), memo_steps.get_or(u, 0), meta)
+    }
+    color.set(u, 1)
+    let sc = scans[u]
+    if sc.has_alloc {
+        meta.trans_alloc = true
+        if str_eq(meta.trans_alloc_reason, "") { meta.trans_alloc_reason = sc.alloc_reason }
+    }
+    if sc.has_suspend {
+        meta.trans_suspend = true
+        if str_eq(meta.trans_suspend_reason, "") { meta.trans_suspend_reason = sc.suspend_reason }
+    }
+    if sc.has_io {
+        meta.trans_io = true
+        if str_eq(meta.trans_io_reason, "") { meta.trans_io_reason = sc.io_reason }
+    }
+    if sc.has_panic {
+        meta.trans_panic = true
+        if str_eq(meta.trans_panic_reason, "") { meta.trans_panic_reason = sc.panic_reason }
+    }
+    if sc.has_unsafe { meta.trans_unsafe = true }
+    if sc.has_global_mut {
+        meta.trans_global_mut = true
+        if str_eq(meta.trans_global_mut_name, "") { meta.trans_global_mut_name = sc.global_mut_name }
+    }
+    if sc.has_forbidden_call {
+        meta.trans_forbidden_call = true
+        if str_eq(meta.trans_forbidden_call_reason, "") { meta.trans_forbidden_call_reason = sc.forbidden_call_reason }
+    }
+    if sc.has_unbounded_loop { meta.trans_unbounded_loop = true }
+
+    let mut sub_steps = own_steps[u]
+    let mut max_child_stack: i64 = 0
+    let es = edge_starts[u]
+    let el = edge_lens[u]
+    let mut k: i64 = 0
+    while k < el {
+        let edge = edge_targets[es + k]
+        let v = hir_i64(edge.target)
+        if v >= 0 && v < hir.funcs.len() {
+            let vf = hir.funcs.index_get(v)
+            if !vf.is_imported && vf.body_id != HIR_NONE {
+                let (cs, csteps, next_m) = opv_graph_dfs(hir, v, own_frames, own_steps, scans,
+                    edge_starts, edge_lens, edge_targets, mut color, mut memo_stack, mut memo_steps, next_meta_copy(meta))
+                meta = next_m
+                if cs > max_child_stack { max_child_stack = cs }
+                sub_steps = opv_sat_add(sub_steps, opv_sat_mul(edge.mult, csteps))
+            }
+        }
+        k += 1
+    }
+    let total_stack = opv_sat_add(own_frames[u], max_child_stack)
+    color.set(u, 2)
+    memo_stack.set(u, total_stack)
+    memo_steps.set(u, sub_steps)
+    return (total_stack, sub_steps, meta)
+}
+
+fn next_meta_copy(m: OpvGraphMeta) -> OpvGraphMeta { return m }
+
+// ── Probe Discovery & Core Verifier Entrypoint on TypedHir ────────────────────
+
+fn opv_find_fn_by_ast(hir: TypedHir, fname: String, span: AstSpan) -> DefId {
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        let f = hir.funcs.index_get(i)
+        if !f.is_imported && f.span.file_id == span.file_id && f.span.line == span.line &&
+           str_eq(hir.pool.sym_text(f.name_sym), fname) {
+            return f.def_id
+        }
+        i += 1
+    }
+    return hir.find_func_by_name(fname)
+}
+
+fn opv_fn_takes_probe_ctx(hir: TypedHir, f: HirFunc) -> bool {
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if opv_is_canonical_obs_sink_type(hir, p.type_id) &&
+           str_eq(opv_base_type_name(hir, p.type_id), "ObsProbeCtx") {
+            return true
+        }
+        pi += 1
+    }
+    return false
+}
+
+fn opv_verify_single_hir(arena: AstArena, stream: SyntaxTokenStream, hir: TypedHir,
+                         file_path: String, opts: ObsProbeVerifyOptions,
+                         mut secret_types: HashSet[String], mut secret_fields: HashSet[String],
+                         mut summaries: Vec[ObsProbeSummary],
+                         mut diags: Vec[ObsProbeDiag]) -> void {
+    let default_stack = if opts.max_stack_bytes_override > 0 {
+        opts.max_stack_bytes_override
+    } else {
+        OBS_PROBE_DEFAULT_STACK_CAP
+    }
+    let default_steps = if opts.max_steps_override > 0 {
+        opts.max_steps_override
+    } else {
+        OBS_PROBE_DEFAULT_STEP_CAP
+    }
+
+    opv_collect_ast_secrets(arena, hir.module.pkg_name, mut secret_types, mut secret_fields)
+
+    // 1. Discover probe functions from `@obs_probe(...)` annotations and `ObsProbeCtx` params.
+    let mut probes = Vec[ObsProbeSpec].new()
+    let mut seen_probe_fns = HashSet[i64].new()
+    let mut ni: i64 = 0
+    while ni < arena.nodes.len() {
+        let node = arena.node(hir_u32(ni))
+        ni += 1
+        if node.kind != AST_FN_DECL { continue }
+        let fname = arena.str_at(node.data0)
+        let ann_list = arena.extra_at(node.data1)
+        let probe_ann_opt = opv_find_ann_in_list(arena, ann_list, "obs_probe")
+        let budget_ann_opt = opv_find_ann_in_list(arena, ann_list, "budget")
+        let fid = opv_find_fn_by_ast(hir, fname, node.span)
+        if fid == HIR_NONE || hir_i64(fid) >= hir.funcs.len() { continue }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if f.is_imported { continue }
+        let is_probe = probe_ann_opt.is_some() || opv_fn_takes_probe_ctx(hir, f)
+        if !is_probe || seen_probe_fns.contains(hir_i64(fid)) { continue }
+        seen_probe_fns.insert(hir_i64(fid))
+
+        let mut spec = ObsProbeSpec {
+            fn_id: fid,
+            fn_name: fname,
+            file: file_path,
+            span: f.span,
+            has_ann: probe_ann_opt.is_some(),
+            is_generic: f.is_generic,
+            target_hook: "",
+            sample_rate: 1,
+            max_stack_bytes: default_stack,
+            max_steps: default_steps,
+        }
+        if let Some(pann) = probe_ann_opt {
+            spec = opv_parse_probe_ann(arena, Some(stream), pann, file_path, fname, spec, mut diags)
+        }
+        if let Some(bann) = budget_ann_opt {
+            let blim = opv_parse_budget_stack_limit(arena, Some(stream), bann)
+            if blim > 0 && blim < spec.max_stack_bytes {
+                spec.max_stack_bytes = blim
+            }
+        }
+        probes.push(spec)
+    }
+
+    if probes.len() == 0 { return }
+
+    // 2. Pre-scan all local function bodies in `hir` (effects, call graph, stack frames, loops).
+    let nfuncs = hir.funcs.len()
+    let ptr_size: i64 = 8
+    let mut own_frames = Vec[i64].with_capacity(nfuncs)
+    let mut own_steps = Vec[i64].with_capacity(nfuncs)
+    let mut scans = Vec[OpvScanResult].with_capacity(nfuncs)
+    let mut edge_starts = Vec[i64].with_capacity(nfuncs)
+    let mut edge_lens = Vec[i64].with_capacity(nfuncs)
+    let mut edge_targets = Vec[OpvCallEdge].with_capacity(nfuncs * 2)
+
+    let mut fi: i64 = 0
+    while fi < nfuncs {
+        let f = hir.funcs.index_get(fi)
+        let mut sc = OpvScanResult {
+            has_alloc: (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0,
+            alloc_reason: if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 { "heap allocation (RFC-0026 effect lattice)" } else { "" },
+            has_suspend: (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0,
+            suspend_reason: if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { "suspension (RFC-0026 effect lattice)" } else { "" },
+            has_io: (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0,
+            io_reason: if (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 { "I/O effect (RFC-0026 effect lattice)" } else { "" },
+            has_panic: (f.effect_flags & HIR_EFF_MAY_PANIC) != 0,
+            panic_reason: if (f.effect_flags & HIR_EFF_MAY_PANIC) != 0 { "panic effect (RFC-0026 effect lattice)" } else { "" },
+            has_unsafe: false,
+            unsafe_span: f.span,
+            has_global_mut: false,
+            global_mut_name: "",
+            global_mut_span: f.span,
+            has_forbidden_call: false,
+            forbidden_call_reason: "",
+            forbidden_call_span: f.span,
+            has_unbounded_loop: false,
+            unbounded_loop_span: f.span,
+            est_steps: 1,
+            anon_array_bytes: 0,
+        }
+        let mut callees = Vec[OpvCallEdge].new()
+        let mut frame_bytes: i64 = OBS_PROBE_BASE_FRAME_BYTES
+        if !f.is_imported && f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            let mut li: i64 = 0
+            while li < hir_i64(body.local_len) {
+                let lid = hir_i64(body.local_start) + li
+                if lid < hir.locals.len() {
+                    let loc = hir.locals.index_get(lid)
+                    let lay = if loc.is_param && loc.is_mut {
+                        OpvLayout { size: ptr_size, align: ptr_size }
+                    } else {
+                        opv_type_layout(hir, loc.type_id, ptr_size, 0)
+                    }
+                    frame_bytes = opv_sat_add(opv_align_up(frame_bytes, lay.align), lay.size)
+                }
+                li += 1
+            }
+            let mut const_locals = HashMap[i64, i64].new()
+            sc = opv_scan_block(hir, body.root_block, ptr_size, 1, sc, mut callees, mut const_locals)
+            frame_bytes = opv_sat_add(frame_bytes, sc.anon_array_bytes)
+        }
+        let es = edge_targets.len()
+        let cslice = callees.as_slice()
+        let mut ci: i64 = 0
+        while ci < cslice.len() {
+            edge_targets.push(cslice[ci])
+            ci += 1
+        }
+        own_frames.push(frame_bytes)
+        own_steps.push(sc.est_steps)
+        scans.push(sc)
+        edge_starts.push(es)
+        edge_lens.push(cslice.len())
+        fi += 1
+    }
+
+    // 3. Verify each probe against all 4 diagnostic rules (E0300-E0303).
+    let pslice = probes.as_slice()
+    let mut pi: i64 = 0
+    while pi < pslice.len() {
+        let spec = pslice[pi]
+        pi += 1
+        let diag_before = diags.len()
+        let fn_idx = hir_i64(spec.fn_id)
+        let f = hir.funcs.index_get(fn_idx)
+
+        // Reject generic `@obs_probe` functions explicitly instead of silently skipping them.
+        if spec.is_generic {
+            opv_push_diag(mut diags, "E0303", spec.file, spec.span, spec.fn_name,
+                "generic `@obs_probe` functions are not supported; probes must be concrete monomorphic functions")
+            summaries.push(ObsProbeSummary {
+                name: spec.fn_name,
+                target_hook: spec.target_hook,
+                file: spec.file,
+                line: builtin.to[i64](spec.span.line),
+                stack_bytes: 0,
+                stack_limit: spec.max_stack_bytes,
+                est_steps: 0,
+                step_limit: spec.max_steps,
+                passed: false,
+            })
+            continue
+        }
+
+        // Check parameters: read-only business view (E0303) & secret signature rejection (E0302).
+        let mut tainted_locals = HashSet[i64].new()
+        let mut pk: i64 = 0
+        while pk < hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + pk)
+            let pname = hir.pool.sym_text(p.name_sym)
+            let tname = opv_base_type_name(hir, p.type_id)
+            let is_obs_sink = opv_is_canonical_obs_sink_type(hir, p.type_id)
+            if (p.is_mut || opv_type_has_mut_view(hir, p.type_id, 0)) && !is_obs_sink {
+                opv_push_diag(mut diags, "E0303", spec.file, spec.span, spec.fn_name,
+                    "probe parameter `" + pname + "` cannot be mutable or carry mutable views (`[]mut T`/`*mut T`); business state must be strictly read-only")
+            }
+            if opv_type_is_secret(hir, p.type_id, secret_types, secret_fields, 0) {
+                if p.local_id != HIR_NONE { tainted_locals.insert(hir_i64(p.local_id)) }
+                opv_push_diag(mut diags, "E0302", spec.file, spec.span, spec.fn_name,
+                    "probe parameter `" + pname + "` has secret type `" + tname + "` (excluded from probe signatures)")
+            }
+            pk += 1
+        }
+
+        // Whole-call-graph DFS from this probe.
+        let mut color = Vec[u8].with_capacity(nfuncs)
+        let mut memo_stack = Vec[i64].with_capacity(nfuncs)
+        let mut memo_steps = Vec[i64].with_capacity(nfuncs)
+        let mut zi: i64 = 0
+        while zi < nfuncs {
+            color.push(0)
+            memo_stack.push(0)
+            memo_steps.push(0)
+            zi += 1
+        }
+        let init_meta = OpvGraphMeta {
+            found_cycle: false,
+            cycle_fn: "",
+            trans_alloc: false,
+            trans_alloc_reason: "",
+            trans_suspend: false,
+            trans_suspend_reason: "",
+            trans_io: false,
+            trans_io_reason: "",
+            trans_panic: false,
+            trans_panic_reason: "",
+            trans_unsafe: false,
+            trans_global_mut: false,
+            trans_global_mut_name: "",
+            trans_forbidden_call: false,
+            trans_forbidden_call_reason: "",
+            trans_unbounded_loop: false,
+        }
+        let (stack_bytes, total_steps, meta) = opv_graph_dfs(
+            hir, fn_idx, own_frames.as_slice(), own_steps.as_slice(), scans.as_slice(),
+            edge_starts.as_slice(), edge_lens.as_slice(), edge_targets.as_slice(),
+            mut color, mut memo_stack, mut memo_steps, init_meta,
+        )
+
+        // E0300: Effect sandbox (NO_ALLOC, NO_SUSPEND, NO_IO, NO_PANIC)
+        if meta.trans_alloc {
+            opv_push_diag(mut diags, "E0300", spec.file, spec.span, spec.fn_name,
+                "probe violates `NO_ALLOC`: " + meta.trans_alloc_reason)
+        }
+        if meta.trans_suspend {
+            opv_push_diag(mut diags, "E0300", spec.file, spec.span, spec.fn_name,
+                "probe violates `NO_SUSPEND`: " + meta.trans_suspend_reason)
+        }
+        if meta.trans_io {
+            opv_push_diag(mut diags, "E0300", spec.file, spec.span, spec.fn_name,
+                "probe violates `NO_IO`: " + meta.trans_io_reason)
+        }
+        if meta.trans_panic {
+            opv_push_diag(mut diags, "E0300", spec.file, spec.span, spec.fn_name,
+                "probe violates `NO_PANIC`: " + meta.trans_panic_reason)
+        }
+
+        // E0301: Stack budget, recursion, unbounded loops, and loop-weighted step cap
+        if meta.found_cycle {
+            opv_push_diag(mut diags, "E0301", spec.file, spec.span, spec.fn_name,
+                "unbounded recursion detected in probe call graph via `" + meta.cycle_fn + "`")
+        }
+        if stack_bytes > spec.max_stack_bytes {
+            opv_push_diag(mut diags, "E0301", spec.file, spec.span, spec.fn_name,
+                "probe stack frame (" + fmt_i64(stack_bytes) + " B) exceeds max_stack_bytes budget (" +
+                fmt_i64(spec.max_stack_bytes) + " B)")
+        }
+        if meta.trans_unbounded_loop {
+            let own_sc = scans[fn_idx]
+            let lspan = if own_sc.has_unbounded_loop { own_sc.unbounded_loop_span } else { spec.span }
+            opv_push_diag(mut diags, "E0301", spec.file, lspan, spec.fn_name,
+                "unbounded loop in probe (use constant-bounded `for i in 0..N` or counted `while`)")
+        } else if total_steps > spec.max_steps {
+            opv_push_diag(mut diags, "E0301", spec.file, spec.span, spec.fn_name,
+                "probe static step count (" + fmt_i64(total_steps) + ") exceeds max_steps budget (" +
+                fmt_i64(spec.max_steps) + ")")
+        }
+
+        // E0303: Unsafe blocks, global mutations, and forbidden dynamic/closure/external calls
+        if meta.trans_unsafe {
+            let own_sc = scans[fn_idx]
+            let uspan = if own_sc.has_unsafe { own_sc.unsafe_span } else { spec.span }
+            opv_push_diag(mut diags, "E0303", spec.file, uspan, spec.fn_name,
+                "`unsafe` block is forbidden inside `@obs_probe` call graph")
+        }
+        if meta.trans_global_mut {
+            let own_sc = scans[fn_idx]
+            let gspan = if own_sc.has_global_mut { own_sc.global_mut_span } else { spec.span }
+            let gname = if !str_eq(meta.trans_global_mut_name, "") { meta.trans_global_mut_name } else { "<global>" }
+            opv_push_diag(mut diags, "E0303", spec.file, gspan, spec.fn_name,
+                "probe cannot mutate global state `" + gname + "`")
+        }
+        if meta.trans_forbidden_call {
+            let own_sc = scans[fn_idx]
+            let fspan = if own_sc.has_forbidden_call { own_sc.forbidden_call_span } else { spec.span }
+            opv_push_diag(mut diags, "E0303", spec.file, fspan, spec.fn_name, meta.trans_forbidden_call_reason)
+        }
+
+        // E0302: Secret/sensitive taint flow across probe body AND all reachable local helpers
+        if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            let tail_tainted = opv_taint_block(
+                hir, body.root_block, spec.file, spec.fn_name, true,
+                secret_types, secret_fields, mut tainted_locals, mut diags,
+            )
+            if tail_tainted && f.ret_type != HIR_TID_VOID {
+                opv_push_diag(mut diags, "E0302", spec.file, spec.span, spec.fn_name,
+                    "probe returns unredacted `@secret`/`@sensitive` value")
+            }
+        }
+        let mut hu: i64 = 0
+        while hu < nfuncs {
+            if hu != fn_idx && color.get_or(hu, 0) == 2 {
+                let hf = hir.funcs.index_get(hu)
+                if !hf.is_imported && hf.body_id != HIR_NONE && hir_i64(hf.body_id) < hir.bodies.len() {
+                    let mut h_tainted = HashSet[i64].new()
+                    let mut hpk: i64 = 0
+                    while hpk < hir_i64(hf.param_len) {
+                        let hp = hir.params.index_get(hir_i64(hf.param_start) + hpk)
+                        if hp.local_id != HIR_NONE &&
+                           opv_type_is_secret(hir, hp.type_id, secret_types, secret_fields, 0) {
+                            h_tainted.insert(hir_i64(hp.local_id))
+                        }
+                        hpk += 1
+                    }
+                    let hbody = hir.bodies.index_get(hir_i64(hf.body_id))
+                    let htail = opv_taint_block(
+                        hir, hbody.root_block, spec.file, spec.fn_name, true,
+                        secret_types, secret_fields, mut h_tainted, mut diags,
+                    )
+                    if htail && hf.ret_type != HIR_TID_VOID {
+                        opv_push_diag(mut diags, "E0302", spec.file, hf.span, spec.fn_name,
+                            "helper `" + hir.pool.sym_text(hf.name_sym) +
+                            "` reachable from probe returns unredacted `@secret`/`@sensitive` value")
+                    }
+                }
+            }
+            hu += 1
+        }
+
+        let probe_ok = diags.len() == diag_before
+        summaries.push(ObsProbeSummary {
+            name: spec.fn_name,
+            target_hook: spec.target_hook,
+            file: spec.file,
+            line: builtin.to[i64](spec.span.line),
+            stack_bytes: stack_bytes,
+            stack_limit: spec.max_stack_bytes,
+            est_steps: total_steps,
+            step_limit: spec.max_steps,
+            passed: probe_ok,
+        })
+    }
+}
+
+fn opv_is_effect_or_budget_diag(code: String) -> bool {
+    return str_eq(code, "E0220") || str_eq(code, "E0223") || str_eq(code, "E0224") ||
+           str_eq(code, "E0225") || str_eq(code, "E0226") || str_eq(code, "E0290") ||
+           str_eq(code, "E0291") || str_eq(code, "E0729") || str_eq(code, "E0971")
+}
+
+// ── Real Stage-1 Frontend Compilation Driver for Target File ──────────────────
+
+fn opv_compile_and_verify_file(target_file: String, compiler_exe: String,
+                               opts: ObsProbeVerifyOptions,
+                               mut summaries: Vec[ObsProbeSummary],
+                               mut diags: Vec[ObsProbeDiag]) -> Result[void, String] {
+    let norm = scan_normalize_path(target_file)
+    let src = driver_tool_read(norm) catch err {
+        return Err("cannot read `" + target_file + "`: " + err)
+    }
+
+    let hdr = scan_package_imports_detailed(src)
+    defer hdr.destroy()
+    let merged_exports = PkgExports.new("")
+    defer merged_exports.destroy()
+    let upstream_hirs = DomainVec[TypedHir].new()
+    defer upstream_hirs.destroy()
+    let mut secret_types = HashSet[String].new()
+    let mut secret_fields = HashSet[String].new()
+
+    let db = QueryDb.with_config(QueryDbConfig.default_config())
+    defer db.destroy()
+    if hdr.imports.len() > 0 {
+        let roots = scan_discover_search_roots(norm, compiler_exe)
+        defer roots.destroy()
+        let cur_dir = scan_path_dirname(norm)
+        let include_tests = ends_with(norm, "_test.kova")
+        let queue = DomainVec[String].new()
+        defer queue.destroy()
+        let visited = DomainMap[String, bool].with_capacity(16)
+        defer visited.destroy()
+        let _ = visited.insert(norm, true)
+        let mut ii: i64 = 0
+        while ii < hdr.imports.len() {
+            let spec = hdr.imports.index_get(ii)
+            ii += 1
+            let resolved = DomainVec[String].new()
+            defer resolved.destroy()
+            let same = scan_resolve_same_package_import(spec.path, cur_dir, hdr.pkg_name, include_tests, resolved)
+            let ok = same || scan_resolve_import_files_from(spec.path, cur_dir, roots, include_tests, resolved)
+            if ok {
+                let mut ri: i64 = 0
+                while ri < resolved.len() {
+                    let rp = scan_normalize_path(resolved.index_get(ri))
+                    ri += 1
+                    if !visited.contains(rp) {
+                        let _ = visited.insert(rp, true)
+                        queue.push(rp)
+                    }
+                }
+            }
+        }
+        let pkg_files = DomainMap[String, DomainVec[u32]].with_capacity(8)
+        let pkg_dep_names = DomainMap[String, DomainVec[String]].with_capacity(8)
+        let pkg_names = DomainVec[String].new()
+        defer pkg_names.destroy()
+        let mut qi: i64 = 0
+        while qi < queue.len() {
+            let up_path = queue.index_get(qi)
+            qi += 1
+            let up_src = driver_tool_read(up_path) catch { continue }
+            let up_hdr = scan_package_imports_detailed(up_src)
+            defer up_hdr.destroy()
+            let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
+            // Harvest `@secret`/`@sensitive` declarations from upstream imported packages.
+            if opv_str_contains(up_src, "@secret") || opv_str_contains(up_src, "@sensitive") {
+                let up_stream = lex_syntax_source(up_src, up_path, 0)
+                let up_arena = parse_syntax_tokens(up_stream, 0, 0)
+                opv_collect_ast_secrets(up_arena, up_pkg, mut secret_types, mut secret_fields)
+                up_arena.destroy()
+                up_stream.destroy()
+            }
+            let fid = db.register_file(up_path, up_src, 0, byte_len(up_src))
+            if let Some(fvec) = pkg_files.get(up_pkg) {
+                fvec.push(fid)
+            } else {
+                let fvec = DomainVec[u32].new()
+                fvec.push(fid)
+                let _ = pkg_files.insert(up_pkg, fvec)
+                let _ = pkg_dep_names.insert(up_pkg, DomainVec[String].new())
+                pkg_names.push(up_pkg)
+            }
+            let up_dir = scan_path_dirname(up_path)
+            let mut uii: i64 = 0
+            while uii < up_hdr.imports.len() {
+                let uspec = up_hdr.imports.index_get(uii)
+                uii += 1
+                let ures = DomainVec[String].new()
+                defer ures.destroy()
+                let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
+                let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
+                if uok {
+                    if let Some(dvec) = pkg_dep_names.get(up_pkg) {
+                        if uspec.path != "" && uspec.path != up_pkg {
+                            dvec.push(uspec.path)
+                        }
+                    }
+                    let mut uri: i64 = 0
+                    while uri < ures.len() {
+                        let urp = scan_normalize_path(ures.index_get(uri))
+                        uri += 1
+                        if !visited.contains(urp) {
+                            let _ = visited.insert(urp, true)
+                            queue.push(urp)
+                        }
+                    }
+                }
+            }
+        }
+        let pkg_ids = DomainMap[String, u32].with_capacity(8)
+        defer pkg_ids.destroy()
+        let mut pi: i64 = pkg_names.len() - 1
+        while pi >= 0 {
+            let pn = pkg_names.index_get(pi)
+            pi -= 1
+            if let Some(fvec) = pkg_files.get(pn) {
+                let deps = DomainVec[u32].new()
+                if let Some(dnames) = pkg_dep_names.get(pn) {
+                    let mut di: i64 = 0
+                    while di < dnames.len() {
+                        if let Some(dpid) = pkg_ids.get(dnames.index_get(di)) {
+                            deps.push(dpid)
+                        }
+                        di += 1
+                    }
+                }
+                let pid = db.register_package(pn, fvec, deps)
+                let _ = pkg_ids.insert(pn, pid)
+                deps.destroy()
+            }
+        }
+        if db.pkgs.len() > 0 {
+            let mut exec_opts = DagExecOptions.parallel(1)
+            exec_opts.emit_artifacts = false
+            if let Ok(dag_rep) = execute_dag_incremental(db, exec_opts) {
+                dag_rep.destroy()
+                let mut hi: i64 = 0
+                while hi < db.pkg_exports.len() {
+                    let pe = db.pkg_exports.index_get(hi)
+                    if pe.has_exports { merged_exports.merge_from(pe.exports) }
+                    hi += 1
+                }
+                hi = 0
+                while hi < db.pkg_hirs.len() {
+                    let he = db.pkg_hirs.index_get(hi)
+                    if he.has_hir { upstream_hirs.push(he.hir) }
+                    hi += 1
+                }
+            }
+        }
+        let mut ci: i64 = 0
+        while ci < pkg_names.len() {
+            let pn = pkg_names.index_get(ci)
+            ci += 1
+            if let Some(fvec) = pkg_files.get(pn) { fvec.destroy() }
+            if let Some(dvec) = pkg_dep_names.get(pn) { dvec.destroy() }
+        }
+        pkg_files.destroy()
+        pkg_dep_names.destroy()
+    }
+
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let stream = lex_syntax_source(src, norm, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    streams.push(stream)
+    asts.push(arena)
+    defer {
+        arena.destroy()
+        stream.destroy()
+        asts.destroy()
+        streams.destroy()
+    }
+
+    if arena.error_count() > 0 {
+        let mut msg = "syntax error(s) in `" + target_file + "`"
+        if arena.diagnostics.len() > 0 {
+            let d = arena.diagnostics.index_get(0)
+            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                ": error[" + d.code + "]: " + d.msg
+        }
+        return Err(msg)
+    }
+
+    let target = HirTargetLayout.host_default()
+    let mut hir = TypedHir.new("")
+    let ctx = HirResolveContext.new(target)
+    hir = hir_run_resolve_passes(asts, streams, hir, ctx, merged_exports)
+    let mut ui: i64 = 0
+    while ui < upstream_hirs.len() {
+        let up_hir = upstream_hirs.index_get(ui)
+        ui += 1
+        for key in up_hir.attributes.keys() {
+            if !hir.attributes.contains(key) {
+                if let Some(val) = up_hir.attributes.get(key) {
+                    let _ = hir.attributes.insert(key, val)
+                }
+            }
+        }
+    }
+    let (hir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, hir, ctx)
+    hir = hir2
+    if let Some(syn_arena) = syn_arena_opt {
+        let work_asts = DomainVec[AstArena].with_capacity(2)
+        work_asts.push(arena)
+        work_asts.push(syn_arena)
+        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(2)
+        work_streams.push(stream)
+        if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
+        hir = hir_run_check_pass_with_templates(work_asts, work_streams, hir, ctx, upstream_hirs)
+        work_asts.destroy()
+        work_streams.destroy()
+        syn_arena.destroy()
+        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
+    } else {
+        hir = hir_run_check_pass_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    }
+    ctx.destroy()
+    hir = hir_run_borrow_pass_for_target(hir, target)
+    defer hir.destroy()
+
+    // Reject files with real compile/type/borrow errors (excluding effect/budget errors
+    // that Tier-3 probe verification also reports as structured E0300-E0303 diagnostics).
+    let mut di: i64 = 0
+    while di < hir.diags.items.len() {
+        let d = hir.diags.items.index_get(di)
+        if d.severity == 1 && !opv_is_effect_or_budget_diag(d.code) {
+            return Err(norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" +
+                fmt_i64(builtin.to[i64](d.span.col)) + ": error[" + d.code + "]: " + d.msg)
+        }
+        di += 1
+    }
+
+    opv_verify_single_hir(arena, stream, hir, norm, opts, mut secret_types, mut secret_fields, mut summaries, mut diags)
+    return Ok(void)
+}
+
+// ── Output Formatters (text / json / agent) & Public CLI Entrypoint ───────────
+
+fn opv_render_json(summaries: []ObsProbeSummary, diags: []ObsProbeDiag) -> String {
+    let ok_str = if diags.len() == 0 { "true" } else { "false" }
+    let mut out = "{\"schema\":\"kova.obs-probe-verify.v1\",\"ok\":" + ok_str +
+        ",\"probes_checked\":" + fmt_i64(summaries.len()) + ",\"probes\":["
+    let mut i: i64 = 0
+    while i < summaries.len() {
+        let p = summaries[i]
+        if i > 0 { out = out + "," }
+        let p_ok = if p.passed { "true" } else { "false" }
+        out = out + "{\"name\":" + obs_agent_quote(p.name) +
+            ",\"on\":" + obs_agent_quote(p.target_hook) +
+            ",\"file\":" + obs_agent_quote(p.file) +
+            ",\"line\":" + fmt_i64(p.line) +
+            ",\"stack_bytes\":" + fmt_i64(p.stack_bytes) +
+            ",\"max_stack_bytes\":" + fmt_i64(p.stack_limit) +
+            ",\"est_steps\":" + fmt_i64(p.est_steps) +
+            ",\"max_steps\":" + fmt_i64(p.step_limit) +
+            ",\"passed\":" + p_ok + "}"
+        i += 1
+    }
+    out = out + "],\"diagnostics\":["
+    let mut j: i64 = 0
+    while j < diags.len() {
+        let d = diags[j]
+        if j > 0 { out = out + "," }
+        out = out + "{\"code\":" + obs_agent_quote(d.code) +
+            ",\"slug\":" + obs_agent_quote(d.slug) +
+            ",\"file\":" + obs_agent_quote(d.file) +
+            ",\"line\":" + fmt_i64(d.line) +
+            ",\"col\":" + fmt_i64(d.col) +
+            ",\"probe\":" + obs_agent_quote(d.probe) +
+            ",\"message\":" + obs_agent_quote(d.message) + "}"
+        j += 1
+    }
+    out = out + "]}"
+    return out
+}
+
+fn opv_render_agent(summaries: []ObsProbeSummary, diags: []ObsProbeDiag) -> String {
+    let status = if diags.len() == 0 { "PASS" } else { "FAIL" }
+    let mut out = "OBS_PROBE_VERIFY " + status + " probes=" + fmt_i64(summaries.len()) +
+        " errors=" + fmt_i64(diags.len()) + "\n"
+    let mut i: i64 = 0
+    while i < summaries.len() {
+        let p = summaries[i]
+        let st = if p.passed { "ok" } else { "fail" }
+        out = out + "  probe " + p.name + " status=" + st +
+            " stack=" + fmt_i64(p.stack_bytes) + "/" + fmt_i64(p.stack_limit) + "B" +
+            " steps=" + fmt_i64(p.est_steps) + "/" + fmt_i64(p.step_limit) + "\n"
+        i += 1
+    }
+    let mut j: i64 = 0
+    while j < diags.len() {
+        let d = diags[j]
+        out = out + "  " + d.code + " [" + d.slug + "] " + d.probe + " (" +
+            d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) + "): " + d.message + "\n"
+        j += 1
+    }
+    return out
+}
+
+fn opv_render_text(summaries: []ObsProbeSummary, diags: []ObsProbeDiag) -> String {
+    let mut out = ""
+    let mut j: i64 = 0
+    while j < diags.len() {
+        let d = diags[j]
+        out = out + d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) +
+            ": error[" + d.code + "]: " + d.message + "\n"
+        j += 1
+    }
+    if diags.len() == 0 {
+        out = out + "obs probe verification passed: " + fmt_i64(summaries.len()) + " probe(s) verified\n"
+    } else {
+        out = out + "obs probe verification failed: " + fmt_i64(diags.len()) + " error(s) across " +
+            fmt_i64(summaries.len()) + " probe(s)\n"
+    }
+    return out
+}
+
+/// Public entrypoint called by `host_obs_cli` for `kova obs check-probes`.
+pub fn obs_probe_verify_cli(compiler_exe: String, targets: DomainVec[String],
+                            opts: ObsProbeVerifyOptions) -> Result[i64, String] {
+    let sources = driver_discover_sources(targets)?
+    defer driver_sources_destroy(sources)
+    let mut summaries = Vec[ObsProbeSummary].new()
+    let mut diags = Vec[ObsProbeDiag].new()
+    let mut i: i64 = 0
+    while i < sources.files.len() {
+        let path = sources.files.index_get(i)
+        opv_compile_and_verify_file(path, compiler_exe, opts, mut summaries, mut diags)?
+        i += 1
+    }
+    let out = if str_eq(opts.format, "json") {
+        opv_render_json(summaries.as_slice(), diags.as_slice())
+    } else if str_eq(opts.format, "agent") {
+        opv_render_agent(summaries.as_slice(), diags.as_slice())
+    } else {
+        opv_render_text(summaries.as_slice(), diags.as_slice())
+    }
+    print(out)
+    if str_eq(opts.format, "json") { println("") }
+    return Ok(if diags.len() == 0 { 0 } else { 1 })
+}

@@ -1,0 +1,220 @@
+//! Conformance tests for RFC-0031 Phase 2: per-worker lock-free `ObsMap`
+//! (`ObsCounterMap`, `ObsHistMap`, `ObsRingMap`), `ObsProbeCtx`, `ObsProbeSlot`,
+//! and 5-step Meta-Loop closed-loop feedback under `--sanitize=mem`.
+
+import std.obs.obs_map.{
+    OBS_REDACTED_TAG,
+    ObsCounterMap, ObsFeedbackPolicy, ObsHistMap, ObsProbeAction, ObsProbeCtx,
+    ObsProbeSlot, ObsRingMap, ObsSampleMode, SecretString,
+    obs_evaluate_feedback, obs_log2_bucket, obs_probe, obs_redact, secret,
+}
+
+struct OrderView {
+    pub tenant_id: u64,
+    pub latency_ns: u64,
+    pub order_cents: i64,
+    @secret
+    pub api_token: u64,
+}
+
+@obs_probe(on: "OrderEngine.match", sample_rate: 1, max_stack_bytes: 512, max_steps: 128)
+@no_alloc
+@no_suspend
+@no_io
+@no_panic
+@budget(max_stack_bytes: 512)
+pub fn watch_order_tail(mut ctx: ObsProbeCtx, counters: ObsCounterMap, hist: ObsHistMap,
+                        ring: ObsRingMap, order: OrderView) -> void {
+    let wid = ctx.worker_id()
+    let _ = counters.inc(wid, order.tenant_id, 1)
+    hist.record(wid, order.latency_ns)
+    if order.order_cents > 1000000 && order.latency_ns > 5000000 {
+        let redacted_tok = obs_redact(order.api_token)
+        let _ = ctx.emit_record(redacted_tok, builtin.lossy_to[i64](order.latency_ns), order.order_cents)
+        let _ = ring.push(wid, ctx.probe_id(), 1, redacted_tok, builtin.lossy_to[i64](order.latency_ns), order.order_cents)
+        ctx.trigger_hindsight_freeze()
+        ctx.signal_pressure(3)
+    }
+}
+
+@test
+fn test_obs_counter_map_shards_snapshot_drain_and_drops() -> void {
+    let counters = ObsCounterMap.new(4, 8)
+    // Multi-worker increments including key 0 and negative delta
+    assert(counters.inc(0, 0, 5))
+    assert(counters.inc(1, 0, 7))
+    assert(counters.inc(2, 42, 10))
+    assert(counters.inc(3, 42, -3))
+    assert(counters.inc(0, 99, 100))
+
+    let snap = counters.snapshot()
+    assert_eq(snap.get(0), 12)
+    assert_eq(snap.get(42), 7)
+    assert_eq(snap.get(99), 100)
+    assert_eq(snap.total(), 119)
+    assert(snap.dropped() == 0)
+
+    // Drain resets shard values atomically
+    let drained = counters.drain()
+    assert_eq(drained.get(0), 12)
+    assert_eq(drained.get(42), 7)
+    assert_eq(drained.get(99), 100)
+    assert_eq(drained.total(), 119)
+
+    let after = counters.snapshot()
+    assert_eq(after.total(), 0)
+
+    // Overflow a single shard (capacity 8) -> deterministic drop accounting, no panic
+    let mut k: u64 = 1
+    let mut ok_count: i64 = 0
+    while k <= 12 {
+        if counters.inc(0, k + 1000, 1) { ok_count += 1 }
+        k += 1
+    }
+    assert(ok_count <= 8)
+    assert(counters.dropped() >= 4)
+}
+
+@test
+fn test_obs_hist_map_log2_buckets_and_quantiles() -> void {
+    assert(obs_log2_bucket(0) == 0)
+    assert(obs_log2_bucket(1) == 1)
+    assert(obs_log2_bucket(2) == 2)
+    assert(obs_log2_bucket(3) == 2)
+    assert(obs_log2_bucket(4) == 3)
+    assert(obs_log2_bucket(1024) == 11)
+
+    let hist = ObsHistMap.new(4)
+    let mut i: u64 = 0
+    while i < 95 {
+        hist.record(builtin.lossy_to[u32](i % 4), 100)
+        i += 1
+    }
+    let mut j: u64 = 0
+    while j < 5 {
+        hist.record(builtin.lossy_to[u32](j % 4), 10000)
+        j += 1
+    }
+
+    let snap = hist.snapshot()
+    assert(snap.count() == 100)
+    assert(snap.min() == 100)
+    assert(snap.max() == 10000)
+    let expected_sum: u64 = 59500
+    assert(snap.sum() == expected_sum)
+    assert(snap.p50() >= 100 && snap.p50() <= 255)
+    assert(snap.p99() >= 10000 && snap.p99() <= 16383)
+
+    let drained = hist.drain()
+    assert(drained.count() == 100)
+    let empty = hist.snapshot()
+    assert(empty.count() == 0)
+    assert(empty.min() == 0)
+    assert(empty.max() == 0)
+}
+
+@test
+fn test_obs_ring_map_overflow_and_hindsight_freeze() -> void {
+    let ring = ObsRingMap.new(2, 4)
+    // Push 6 entries into worker 0 (cap 4) -> drop-oldest accounts 2 drops
+    let mut i: i64 = 1
+    while i <= 6 {
+        let seq = ring.push(0, 7, 1, 0xabc, i * 10, i * 100)
+        assert_eq(seq, builtin.lossy_to[u64](i))
+        i += 1
+    }
+    assert(ring.dropped() == 2)
+
+    let snap = ring.snapshot()
+    assert_eq(snap.len(), 4)
+    assert(!snap.is_frozen())
+    if let Some(first) = snap.entry_at(0) {
+        assert(first.seq == 3)
+        assert_eq(first.arg0, 30)
+    } else {
+        assert(false)
+    }
+
+    // Hindsight freeze preserves tail window; subsequent writes drop instead of clobbering
+    let frozen = ring.freeze_snapshot()
+    assert(frozen.is_frozen())
+    assert_eq(frozen.len(), 4)
+    assert(ring.push(0, 7, 1, 0xdef, 999, 999) == 0)
+    assert(ring.dropped() == 3)
+
+    // Unfreeze resumes appending; drain advances read watermark
+    ring.unfreeze()
+    assert(!ring.is_frozen())
+    let drained = ring.drain()
+    assert_eq(drained.len(), 4)
+    let after_drain = ring.snapshot()
+    assert_eq(after_drain.len(), 0)
+}
+
+@test
+fn test_five_step_meta_loop_and_zero_alloc_probe() -> void {
+    let slot = ObsProbeSlot.new(42, ObsSampleMode.Sample(2), ObsProbeAction.Record)
+    let counters = ObsCounterMap.new(4, 16)
+    let hist = ObsHistMap.new(4)
+    let ring = ObsRingMap.new(4, 8)
+    let sec = SecretString.new("super-secret-key")
+    assert_eq(sec.redacted(), OBS_REDACTED_TAG)
+
+    // Step 1 (Trigger) + Step 2 (Capture) + Step 3 (Filter/Map)
+    let mut sampled_runs: i64 = 0
+    let mut i: i64 = 0
+    while i < 6 {
+        if slot.should_sample(50) {
+            sampled_runs += 1
+            let mut ctx = ObsProbeCtx.new(slot.probe_id(), builtin.lossy_to[u32](i % 4))
+            let order = OrderView {
+                tenant_id: 77,
+                latency_ns: if i == 4 { 8000000 } else { 200000 },
+                order_cents: if i == 4 { 2000000 } else { 500 },
+                api_token: 0xdeadbeef,
+            }
+            watch_order_tail(mut ctx, counters, hist, ring, order)
+            if ctx.is_hindsight_frozen() {
+                slot.record_freeze()
+                ring.trigger_freeze()
+            }
+        }
+        i += 1
+    }
+    assert_eq(sampled_runs, 3)
+    assert(slot.invocations() == 6)
+    assert(slot.sampled_hits() == 3)
+    assert(slot.frozen_triggers() == 1)
+    assert(ring.is_frozen())
+
+    // Step 4 (Export) + Step 5 (Feedback)
+    let c_snap = counters.drain()
+    let h_snap = hist.drain()
+    let r_snap = ring.snapshot()
+    assert_eq(c_snap.get(77), 3)
+    assert(h_snap.count() == 3)
+    assert_eq(r_snap.len(), 1)
+
+    let policy = ObsFeedbackPolicy {
+        p99_elevate_ns: 1000000,
+        p99_freeze_ns: 5000000,
+        elevated_sample_rate: 1,
+        normal_sample_rate: 16,
+        drop_throttle_threshold: 100,
+    }
+    let dec = obs_evaluate_feedback(h_snap, r_snap.dropped(), policy)
+    assert(dec.trigger_freeze)
+    assert(dec.pressure_level == 3)
+
+    // Hot-reconfigure slot at runtime without rebuild (emergency kill-switch)
+    slot.set_mode(dec.next_mode)
+    assert(slot.should_sample(10))
+    slot.kill_switch()
+    assert(!slot.should_sample(10))
+
+    // Budget-capped mode drops over-budget probes cleanly
+    slot.set_mode(ObsSampleMode.BudgetCapped(100))
+    assert(slot.should_sample(80))
+    assert(!slot.should_sample(250))
+    assert(slot.dropped_budget() == 1)
+}
