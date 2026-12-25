@@ -5,6 +5,7 @@ package stage1.pir.hir_to_cbpir_stmt
 
 import stage1.kova_hir_model.{
     HirBlock, HirExpr, HirStmt, TypedHir,
+    HIR_CONTRACT_ENSURES, HIR_CONTRACT_REQUIRES,
     HIR_EFF_MAY_SUSPEND,
     HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_DYN_SYNC,
     HIR_EFLAG_LIKELY, HIR_EFLAG_ARM_MOVE, HIR_EFLAG_MOVE, HIR_EFLAG_MUT_ARG, HIR_EFLAG_SLICE_LIT, HIR_EFLAG_SUBSLICE, HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
@@ -44,7 +45,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_UNLIKELY, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
     CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB,
-    CBPIR_OP_BIT_NOT, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
+    CBPIR_OP_ASSERT, CBPIR_OP_BIT_NOT, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
     CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER,
     CBPIR_OP_DEREF, CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT,
@@ -2403,6 +2404,11 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             rv_id = dr.0
             pb = dr.1
         }
+        if ctx.emit_contract_checks && pb.has_ensures && pb.hir_fn_id != HIR_NONE {
+            let ret_cb_ty = ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).ret_type
+            pb = h2c_emit_ensures_and_return(mut ctx, pb, rv_id, ret_cb_ty, st.span, stmt_insts)?
+            return Ok(pb)
+        }
         let sid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rv_id, 0, 0, st.span)
         stmt_insts.push(sid)
         return Ok(pb)
@@ -2618,6 +2624,76 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
     return Ok(pb)
 }
 
+fn h2c_contract_loc_str(ctx: H2cCtx, span: AstSpan) -> String {
+    let fidx = builtin.to[i64](span.file_id)
+    let path = if fidx >= 0 && fidx < ctx.pool.files.len() {
+        ctx.pool.sym_str(ctx.pool.files.index_get(fidx).path_sym)
+    } else {
+        "<unknown>"
+    }
+    return path + ":" + hir_fmt_i64(builtin.to[i64](span.line))
+}
+
+fn h2c_emit_contract_assert(mut ctx: H2cCtx, mut pb: PodBuilder, cond_val: u32,
+                            kind_name: String, src: String, span: AstSpan,
+                            stmt_insts: DomainVec[u32]) -> Result[PodBuilder, String] {
+    let msg_text = "contract violation: @" + kind_name + "(" + src + ") at " + h2c_contract_loc_str(ctx, span)
+    let mcid = ctx.pool.intern_const_str(msg_text, ctx.str_tid)?
+    let msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
+    let astart = h2c_u32(ctx.pool.extra_u32.len())
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(cond_val)?
+    let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(msg_v)?
+    let sid = pb.emit_stmt(CBPIR_OP_ASSERT, 0, ctx.void_tid, astart, 4, 0, span)
+    stmt_insts.push(sid)
+    return Ok(pb)
+}
+
+pub fn h2c_emit_ensures_and_return(mut ctx: H2cCtx, mut pb: PodBuilder, rv_id: u32, ret_cb_ty: u32,
+                                   span: AstSpan, stmt_insts: DomainVec[u32]) -> Result[PodBuilder, String] {
+    if rv_id != CBPIR_NONE && h2c_is_unreachable_inst(ctx, pb, rv_id) {
+        let sid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rv_id, 0, 0, span)
+        stmt_insts.push(sid)
+        return Ok(pb)
+    }
+    if ret_cb_ty != ctx.void_tid && rv_id != CBPIR_NONE {
+        let ret_sym = ctx.pool.intern_sym(f"$ens_ret_{pb.insts.len()}")?
+        let let_sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, ret_sym, rv_id, ret_cb_ty, span)
+        stmt_insts.push(let_sid)
+        let mut ci: i64 = 0
+        while ci < ctx.hir.contracts.len() {
+            let c = ctx.hir.contracts.index_get(ci)
+            if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == pb.hir_fn_id {
+                if c.result_local != HIR_NONE {
+                    let _ = pb.local_syms.insert(hir_i64(c.result_local), ret_sym)
+                }
+                let rc = pb.invoke_lower_expr(mut ctx, c.expr_id)?
+                pb = rc.1
+                pb = h2c_emit_contract_assert(mut ctx, pb, rc.0, "ensures", c.source_text, c.span, stmt_insts)?
+            }
+            ci += 1
+        }
+        let final_rv = pb.emit_val(CBPIR_OP_VAR, 0, ret_cb_ty, ret_sym, 0, 0, span)
+        let rsid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, final_rv, 0, 0, span)
+        stmt_insts.push(rsid)
+        return Ok(pb)
+    }
+    let mut ci: i64 = 0
+    while ci < ctx.hir.contracts.len() {
+        let c = ctx.hir.contracts.index_get(ci)
+        if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == pb.hir_fn_id {
+            let rc = pb.invoke_lower_expr(mut ctx, c.expr_id)?
+            pb = rc.1
+            pb = h2c_emit_contract_assert(mut ctx, pb, rc.0, "ensures", c.source_text, c.span, stmt_insts)?
+        }
+        ci += 1
+    }
+    let rsid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, CBPIR_NONE, 0, 0, span)
+    stmt_insts.push(rsid)
+    return Ok(pb)
+}
+
 pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bflags: u32) -> Result[(u32, PodBuilder), String] {
     let bid = pb.reserve_block(bflags)
     if hir_blk_id == HIR_NONE || hir_i64(hir_blk_id) >= ctx.hir.blocks.len() {
@@ -2680,6 +2756,18 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                 pi += 1
             }
         }
+        if ctx.emit_contract_checks && pb.hir_fn_id != HIR_NONE && ctx.hir.contracts.len() > 0 {
+            let mut rci: i64 = 0
+            while rci < ctx.hir.contracts.len() {
+                let c = ctx.hir.contracts.index_get(rci)
+                if c.kind == HIR_CONTRACT_REQUIRES && c.owner_id == pb.hir_fn_id {
+                    let rc = pb.invoke_lower_expr(mut ctx, c.expr_id)?
+                    pb = rc.1
+                    pb = h2c_emit_contract_assert(mut ctx, pb, rc.0, "requires", c.source_text, c.span, stmt_insts)?
+                }
+                rci += 1
+            }
+        }
     }
 
     let mut i: i64 = 0
@@ -2702,8 +2790,12 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                 let dr = h2c_maybe_coerce_dyn(mut ctx, pb, tail_inst, src_ty, ret_cb_ty, te_row.span)?
                 tail_inst = dr.0
                 pb = dr.1
-                let sid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, tail_inst, 0, 0, te_row.span)
-                stmt_insts.push(sid)
+                if ctx.emit_contract_checks && pb.has_ensures && pb.hir_fn_id != HIR_NONE {
+                    pb = h2c_emit_ensures_and_return(mut ctx, pb, tail_inst, ret_cb_ty, te_row.span, stmt_insts)?
+                } else {
+                    let sid = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, tail_inst, 0, 0, te_row.span)
+                    stmt_insts.push(sid)
+                }
                 tail_inst = CBPIR_NONE
             } else if te_row.type_id != HIR_NONE && ctx.hir.pool.is_unique(te_row.type_id) {
                 let te_cb_ty = h2c_map_ty(ctx, te_row.type_id)
@@ -2719,6 +2811,23 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                 let sid = pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, xstart, 2, 0, te_row.span)
                 stmt_insts.push(sid)
                 tail_inst = CBPIR_NONE
+            }
+        }
+    }
+    if (bflags & CBPIR_BLKF_ENTRY) != 0 && ctx.emit_contract_checks && pb.has_ensures && pb.hir_fn_id != HIR_NONE {
+        let ret_cb_ty = ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).ret_type
+        if ret_cb_ty == ctx.void_tid {
+            let mut ends_with_ret = false
+            if blk.stmt_len > 0 {
+                let last_sid = ctx.hir.extra_u32.index_get(hir_i64(blk.stmt_start) + hir_i64(blk.stmt_len) - 1)
+                if last_sid != HIR_NONE && hir_i64(last_sid) < ctx.hir.stmts.len() {
+                    if ctx.hir.stmts.index_get(hir_i64(last_sid)).kind == HIR_STMT_RETURN {
+                        ends_with_ret = true
+                    }
+                }
+            }
+            if !ends_with_ret {
+                pb = h2c_emit_ensures_and_return(mut ctx, pb, CBPIR_NONE, ctx.void_tid, blk.span, stmt_insts)?
             }
         }
     }

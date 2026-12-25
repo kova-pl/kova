@@ -300,8 +300,14 @@ fn ob_unwrap_val(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64
             let same_kind = src_k != 0 && src_k == dst_k
             let widen_word = (src_k == CBPIR_TY_ISIZE && dst_k == CBPIR_TY_I64) ||
                              (src_k == CBPIR_TY_USIZE && dst_k == CBPIR_TY_U64)
-            let widen_small_u = ((src_k == CBPIR_TY_U8 || src_k == CBPIR_TY_U16) && ob_is_word_int(pool, dst_tid)) ||
-                                (src_k == CBPIR_TY_U32 && (dst_k == CBPIR_TY_I64 || dst_k == CBPIR_TY_U64 || dst_k == CBPIR_TY_USIZE))
+            // Never unwrap narrowing/small-unsigned widening casts over arithmetic ops
+            // (e.g. `u32` wrapping subtraction or `u8.wrapping_add`), which wrap at <64 bits.
+            let src_no_narrow_arith = src.opcode == CBPIR_OP_VAR || src.opcode == CBPIR_OP_PARAM ||
+                                      src.opcode == CBPIR_OP_CONST || src.opcode == CBPIR_OP_FIELD ||
+                                      src.opcode == CBPIR_OP_SLICE_INDEX || src.opcode == CBPIR_OP_ARRAY_GET
+            let widen_small_u = src_no_narrow_arith &&
+                                (((src_k == CBPIR_TY_U8 || src_k == CBPIR_TY_U16) && ob_is_word_int(pool, dst_tid)) ||
+                                 (src_k == CBPIR_TY_U32 && (dst_k == CBPIR_TY_I64 || dst_k == CBPIR_TY_U64 || dst_k == CBPIR_TY_USIZE)))
             let nonneg_to_u = ((src_k == CBPIR_TY_I64 && dst_k == CBPIR_TY_U64) ||
                                (src_k == CBPIR_TY_ISIZE && (dst_k == CBPIR_TY_USIZE || dst_k == CBPIR_TY_U64))) &&
                               (src.opcode == CBPIR_OP_SLICE_LEN || ob_const_nonneg(pool, pod, index, ins.op0) != None)
@@ -561,16 +567,15 @@ fn ob_prove_slack_depth(env: ObEnv, cur: ObTerm, target: ObTerm, min_need: i64, 
         }
         return (-1, budget)
     }
-    if cur.kind == OB_TERM_CONST && cur.cval == 0 && target.kind == OB_TERM_SLICE_LEN {
-        return (0, budget)
-    }
-    if depth >= 4 || budget <= 0 { return (-1, budget) }
+    let base_best: i64 = if cur.kind == OB_TERM_CONST && cur.cval == 0 && target.kind == OB_TERM_SLICE_LEN { 0 } else { -1 }
+    if base_best >= min_need { return (base_best, budget) }
+    if depth >= 4 || budget <= 0 { return (base_best, budget) }
     let nv0 = if depth == 0 { cur } else { v0 }
     let nv1 = if depth == 1 { cur } else { v1 }
     let nv2 = if depth == 2 { cur } else { v2 }
     let nv3 = if depth == 3 { cur } else { v3 }
     let mut rem = budget - 1
-    let mut best: i64 = -1
+    let mut best: i64 = base_best
     let n = env.facts.len()
     let mut i: i64 = 0
     while i < n {
@@ -1487,6 +1492,25 @@ fn ob_add_cmp_facts(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         return
     }
 
+    if norm_op == CBPIR_OP_NE {
+        let la = ob_affine(pool, pod, index, l_id)
+        let ra = ob_affine(pool, pod, index, r_id)
+        if la.valid && ra.valid {
+            if la.term.kind == OB_TERM_CONST && la.term.cval + la.offset == 0 && ra.offset == 0 {
+                let fr = if let Some(f) = forbidden { (ra.term.kind == OB_TERM_SYM || ra.term.kind == OB_TERM_SLICE_LEN) && f.contains(ra.term.id) } else { false }
+                if !fr && ob_term_is_nonneg(env, pool, ra.term, ra.tid) {
+                    ob_env_add_fact(env, ob_term_const(0), ra.term, 1)
+                }
+            } else if ra.term.kind == OB_TERM_CONST && ra.term.cval + ra.offset == 0 && la.offset == 0 {
+                let fl = if let Some(f) = forbidden { (la.term.kind == OB_TERM_SYM || la.term.kind == OB_TERM_SLICE_LEN) && f.contains(la.term.id) } else { false }
+                if !fl && ob_term_is_nonneg(env, pool, la.term, la.tid) {
+                    ob_env_add_fact(env, ob_term_const(0), la.term, 1)
+                }
+            }
+        }
+        return
+    }
+
     if norm_op != CBPIR_OP_LT && norm_op != CBPIR_OP_LE { return }
     let strict: i64 = if norm_op == CBPIR_OP_LT { 1 } else { 0 }
     let la = ob_affine(pool, pod, index, l_id)
@@ -2016,18 +2040,40 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         target_len = ob_term_len(bsym)
     }
 
-    // Decompose index into non-negative base_term + k (k >= 0).
+    // Decompose index into base_term + k. For k >= 0 require base_term >= 0;
+    // for k < 0 (e.g. `s[n - 1]` after checked `@requires(n > 0 && n <= s.len())`)
+    // require `0 + (-k) <= base_term` and `base_term + k + required_lanes <= target_len`.
     let iaff = ob_affine_depth(pool, pod, index, idx_id, true, 0)
-    if !iaff.valid || iaff.offset < 0 { return }
+    if !iaff.valid { return }
     if ob_term_is_escaped(env, iaff.term) { return }
     if iaff.term.kind == OB_TERM_SYM && !ob_is_word_int(pool, iaff.tid) && !ob_is_small_unsigned(pool, iaff.tid) {
         return
     }
-    if !ob_term_is_nonneg(env, pool, iaff.term, iaff.tid) { return }
+    if iaff.offset < 0 {
+        // Soundness guard: only allow negative-offset BCE on a direct non-wrapping word-sized
+        // `SUB(base_term, k)` where `base_term` is a word-sized sym or slice length (never nested
+        // arithmetic, wrapping ops, or cast-unwrapped narrow-unsigned expressions).
+        if iaff.term.kind != OB_TERM_SYM && iaff.term.kind != OB_TERM_SLICE_LEN { return }
+        if !ob_is_word_int(pool, iaff.tid) { return }
+        let u_idx = ob_unwrap_val(pool, pod, index, idx_id)
+        let u_ii = ob_inst_at(pod, index, u_idx)
+        if u_ii < 0 { return }
+        let u_ins = pool.insts.index_get(u_ii)
+        if u_ins.opcode != CBPIR_OP_SUB || (u_ins.flags & CBPIR_IF_FP) != 0 ||
+           !ob_is_word_int(pool, u_ins.type_id) { return }
+        let lhs_aff = ob_affine_depth(pool, pod, index, u_ins.op0, false, 0)
+        if !lhs_aff.valid || lhs_aff.offset != 0 || !ob_term_eq(lhs_aff.term, iaff.term) ||
+           !ob_is_word_int(pool, lhs_aff.tid) { return }
+        let Some(rhs_k) = ob_const_nonneg(pool, pod, index, u_ins.op1) else { return }
+        if rhs_k <= 0 || -rhs_k != iaff.offset { return }
+        if ob_prove_slack_need(env, ob_term_const(0), iaff.term, rhs_k) < rhs_k { return }
+    } else if !ob_term_is_nonneg(env, pool, iaff.term, iaff.tid) {
+        return
+    }
 
     let need = iaff.offset + required_lanes
-    let slack = ob_prove_slack_need(env, iaff.term, target_len, need)
-    if slack >= need {
+    let slack = ob_prove_slack_need(env, iaff.term, target_len, if need > 0 { need } else { 0 })
+    if slack >= 0 && slack >= need {
         ob_mark_flag(pool, gi, CBPIR_FLAG_INBOUNDS)
         let _ = env.marked_insts.insert(gi, true)
         if iaff.offset > 0 {

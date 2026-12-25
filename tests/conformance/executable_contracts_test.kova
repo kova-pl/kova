@@ -1,0 +1,209 @@
+//! Conformance tests for executable typed contracts (`@requires`, `@ensures`, `@invariant`):
+//! - Typed `@requires`, `@ensures(expr)` and `@ensures(res => expr)`
+//! - Early returns, tail expressions, void `@ensures`, and single evaluation of return expr
+//! - Non-Copy / `@unique` return types with custom drop (zero double-drop / move corruption)
+//! - Generic functions with monomorphized contracts
+//! - Struct `@invariant` with both `self.field` and bare field forms
+//! - Safe Layer-2 BCE loops guarded by checked `@requires`
+package conformance.executable_contracts_test
+
+@pure
+@no_suspend
+fn is_positive(x: i64) -> bool {
+    return x > 0
+}
+
+@requires(a >= 0 && b >= 0)
+@ensures(result >= a && result >= b)
+fn checked_add_nonneg(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+// Explicit binder avoids parameter shadowing when a parameter is named `result`.
+@requires(result >= 0)
+@ensures(out => out == result + 1 && is_positive(out))
+fn increment_named_result(result: i64) -> i64 {
+    result + 1
+}
+
+// Multiple return paths + tail expression all checked by `@ensures`.
+@ensures(res => res >= 0)
+fn abs_multi_return(x: i64) -> i64 {
+    if x < 0 {
+        return -x
+    }
+    if x == 0 {
+        return 0
+    }
+    x
+}
+
+// Single-evaluation check: return expression must not be re-evaluated by multiple `@ensures`.
+struct Counter {
+    pub calls: i64,
+}
+
+@ensures(res => res >= 1)
+@ensures(res => res <= 10)
+fn bump_once(mut c: Counter) -> i64 {
+    c.calls += 1
+    return c.calls
+}
+
+// Non-Copy / `@unique` return value with real `impl Drop` + drop counter and `Option[OwnedToken]` match.
+@unique
+struct OwnedToken {
+    pub id: i64,
+    pub tag: i64,
+    pub drops: []mut i64,
+}
+
+impl Drop for OwnedToken {
+    fn drop(move self) -> void {
+        if self.drops.len() > 0 {
+            self.drops[0] = self.drops[0] + 1
+        }
+    }
+}
+
+@pure
+@no_suspend
+fn token_valid(tok: OwnedToken) -> bool {
+    return tok.id > 0 && tok.tag >= 0
+}
+
+@requires(id > 0)
+@ensures(tok => tok.id == id && token_valid(tok))
+fn make_owned_token(id: i64, tag: i64, drops: []mut i64) -> OwnedToken {
+    let t = OwnedToken { id: id, tag: tag, drops: drops }
+    return t
+}
+
+@requires(id > 0)
+@ensures(match result { Some(tok) => tok.id == id && tok.tag == tag, None => false })
+fn make_some_owned_token(id: i64, tag: i64, drops: []mut i64) -> Option[OwnedToken] {
+    return Some(OwnedToken { id: id, tag: tag, drops: drops })
+}
+
+// Generic `@ensures` matching `Option[T]` instantiated with `@unique` + `impl Drop` must NOT double-drop.
+@ensures(match result { Some(v) => true, None => false })
+fn wrap_bind_generic[T](move x: T) -> Option[T] {
+    return Some(move x)
+}
+
+// String-literal-leading typed contracts must NOT be misclassified as legacy string contracts.
+@requires("" != s)
+@ensures("ok" == result)
+fn check_nonempty_str(s: String) -> String {
+    return "ok"
+}
+
+// Generic function with typed contracts cloned during monomorphization.
+@requires(x >= 0)
+@ensures(res => res >= x)
+fn add_same[T](x: i64, _marker: T) -> i64 {
+    return x + 1
+}
+
+// Struct `@invariant` supporting `self.field` and bare field syntax.
+@invariant(self.lo <= self.hi)
+struct SpanRange {
+    pub lo: i64,
+    pub hi: i64,
+}
+
+@invariant(value >= 0)
+struct NonNegBox {
+    pub value: i64,
+}
+
+// Layer 2 Safe BCE: checked `@requires` dominates inner loop & `s[n - 1]` indexing.
+@requires(n > 0 && n <= s.len())
+@ensures(res => res >= 0)
+fn sum_prefix_and_last(s: []i64, n: i64) -> i64 {
+    let mut acc: i64 = 0
+    for i in 0..n {
+        if s[i] > 0 {
+            acc += s[i]
+        }
+    }
+    let tail = s[n - 1]
+    if tail > 0 {
+        acc += tail
+    }
+    return acc
+}
+
+@test("typed @requires and @ensures execute cleanly across return forms")
+fn test_typed_contracts_basic() {
+    assert(checked_add_nonneg(3, 4) == 7)
+    assert(increment_named_result(41) == 42)
+    assert(abs_multi_return(-9) == 9)
+    assert(abs_multi_return(0) == 0)
+    assert(abs_multi_return(5) == 5)
+}
+
+@test("multiple @ensures evaluate return expression exactly once")
+fn test_ensures_single_evaluation() {
+    let mut c = Counter { calls: 0 }
+    let v = bump_once(mut c)
+    assert(v == 1)
+    assert(c.calls == 1)
+}
+
+@test("@ensures handles @unique return values and Option match without double-drop")
+fn test_ensures_unique_return() {
+    let drops: []mut i64 = [0]
+    {
+        let tok = make_owned_token(77, 3, drops)
+        assert(tok.id == 77)
+        assert(tok.tag == 3)
+        assert(tok.drops[0] == 0)
+    }
+    assert(drops[0] == 1)
+
+    let opt_drops: []mut i64 = [0]
+    {
+        let opt = make_some_owned_token(99, 5, opt_drops)
+        match opt {
+            Some(v) => {
+                assert(v.id == 99)
+                assert(v.tag == 5)
+                assert(v.drops[0] == 0)
+            }
+            None => assert(false),
+        }
+    }
+    assert(opt_drops[0] == 1)
+
+    let gen_drops: []mut i64 = [0]
+    {
+        let gopt = wrap_bind_generic[OwnedToken](move OwnedToken { id: 123, tag: 7, drops: gen_drops })
+        match gopt {
+            Some(v) => {
+                assert(v.id == 123)
+                assert(v.tag == 7)
+                assert(v.drops[0] == 0)
+            }
+            None => assert(false),
+        }
+    }
+    assert(gen_drops[0] == 1)
+    assert(check_nonempty_str("hello") == "ok")
+}
+
+@test("generic functions preserve contracts across monomorphization")
+fn test_generic_contracts() {
+    assert(add_same[i64](10, 0) == 11)
+    assert(add_same[bool](0, true) == 1)
+}
+
+@test("struct @invariant and BCE-guarded @requires loops execute cleanly")
+fn test_invariant_and_bce_requires() {
+    let r = SpanRange { lo: 1, hi: 5 }
+    assert(r.lo < r.hi)
+    let b = NonNegBox { value: 9 }
+    assert(b.value == 9)
+    let data: []i64 = [2, 4, 6, 8]
+    assert(sum_prefix_and_last(data, 3) == 18)
+}
