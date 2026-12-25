@@ -2,7 +2,7 @@ package compiler_opt_coff_tests
 
 import stage1.opt.coff_x86_64_writer.{
     CoffUnwindFn, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB,
-    IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32, build_coff_x86_64_relocatable,
+    IMAGE_REL_AMD64_ADDR64, IMAGE_REL_AMD64_REL32, build_coff_x86_64_relocatable, build_coff_x86_64_relocatable_ex, CoffSymbolDef, CoffUnwindRecord,
 }
 import stage1.opt.elf64_direct_writer.{
     ELF_ALLOC, ELF_FUNC, ELF_OBJECT, ELF_WRITE, ElfError, ElfExtraSection,
@@ -298,4 +298,61 @@ fn coff_extra_section_reloc_addend_rejection() {
         Err(e) => { assert_eq(e, ElfError.InvalidRelocation) },
     }
     assert_eq(read_le(data, 0, 8), 0)
+}
+
+@test("COFF rejects extra .xdata/.pdata when unwind_records is non-empty, allows when empty")
+fn coff_unwind_duplicate_section_rejection() {
+    let text = binary_buffer(16) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, 16) catch { assert_msg(false, "zero text"); return }
+    let extra_data = binary_buffer(8) catch { assert_msg(false, "alloc extra"); return }
+    defer extra_data.drop()
+    binary_zeroes(extra_data, 8) catch { assert_msg(false, "zero extra"); return }
+    let xdata = binary_buffer(8) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    binary_zeroes(xdata, 8) catch { assert_msg(false, "zero xdata"); return }
+
+    let defs = DomainVec[CoffSymbolDef].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    let text_relocs = DomainVec[ElfRelocation].new()
+    defer text_relocs.drop()
+    let empty_relocs = DomainVec[ElfRelocation].new()
+    defer empty_relocs.drop()
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindRecord].new()
+    defer unwinds.drop()
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 8, xdata_offset: 0 })
+
+    // 1. extras contains .xdata with non-empty unwind_records -> Err(DuplicateSection)
+    extras.push(ElfExtraSection { name: ".xdata", flags: ELF_ALLOC, alignment: 4, data: extra_data, relocations: empty_relocs })
+    let r_xdata = build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds)
+    match r_xdata {
+        Ok(b) => { b.drop(); assert_msg(false, "expected DuplicateSection for extra .xdata with unwinds") },
+        Err(e) => { assert_eq(e, ElfError.DuplicateSection) },
+    }
+
+    // 2. extras contains .pdata with non-empty unwind_records -> Err(DuplicateSection)
+    extras.clear()
+    extras.push(ElfExtraSection { name: ".pdata", flags: ELF_ALLOC, alignment: 4, data: extra_data, relocations: empty_relocs })
+    let r_pdata = build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds)
+    match r_pdata {
+        Ok(b) => { b.drop(); assert_msg(false, "expected DuplicateSection for extra .pdata with unwinds") },
+        Err(e) => { assert_eq(e, ElfError.DuplicateSection) },
+    }
+
+    // 3. extras contains .xdata with empty unwind_records -> Ok(...)
+    extras.clear()
+    unwinds.clear()
+    extras.push(ElfExtraSection { name: ".xdata", flags: ELF_ALLOC, alignment: 4, data: extra_data, relocations: empty_relocs })
+    let r_ok = build_coff_x86_64_relocatable_ex(text, defs, externs, text_relocs, extras, xdata, unwinds)
+    match r_ok {
+        Ok(b) => {
+            assert_eq(read_le(b, 2, 2), 2)
+            b.drop()
+        },
+        Err(_e) => { assert_msg(false, "expected Ok when extra .xdata has empty unwind_records") },
+    }
 }
