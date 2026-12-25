@@ -10,7 +10,7 @@ import kova_syntax_arena
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
-import std.fmt.{Buf}
+import std.fmt.{Buf, fmt_i64}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd}
 import stage1.storage.text.{domain_split}
@@ -818,15 +818,6 @@ fn gov_guards_overlap(left: String, right: String) -> bool {
     return true
 }
 
-fn gov_has_legacy_subject_contract(contracts: DomainVec[GovContract], subject: String, annotation: String) -> bool {
-    for candidate in contracts {
-        if candidate.legacy && candidate.subject == subject && candidate.annotation == annotation {
-            return true
-        }
-    }
-    return false
-}
-
 fn gov_guarantee_labels(mask: i64) -> String {
     let mut out = ""
     if (mask & 8) != 0 { out = if out == "" { "@no_io" } else { out + ", @no_io" } }
@@ -909,52 +900,94 @@ fn gov_parse_mod_trusted_ffi(text: String) -> DomainVec[String] {
     return out
 }
 
+fn gov_term_key(subject: String, annotation: String, predicate: String) -> String {
+    return fmt_i64(str_len(subject)) + ":" + subject + "|" +
+        fmt_i64(str_len(annotation)) + ":" + annotation + "|" + predicate
+}
+
+fn gov_legacy_key(subject: String, annotation: String) -> String {
+    return fmt_i64(str_len(subject)) + ":" + subject + "|" + annotation
+}
+
 fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
+    let before_by_id = DomainMap[String, DomainVec[String]].create()
+    let after_by_id = DomainMap[String, DomainVec[String]].create()
+    let before_terms = DomainSet[String].create()
+    let after_terms = DomainSet[String].create()
+    let before_legacy_reqs = DomainSet[String].create()
+    defer {
+        for entry in before_by_id { entry.value.drop() }
+        before_by_id.drop()
+        for entry in after_by_id { entry.value.drop() }
+        after_by_id.drop()
+        before_terms.drop()
+        after_terms.drop()
+        before_legacy_reqs.drop()
+    }
+    for subject in before.functions {
+        let id = gov_identity(subject)
+        if let Some(bucket) = before_by_id.get(id) {
+            bucket.push(subject)
+        } else {
+            let bucket = DomainVec[String].new()
+            bucket.push(subject)
+            let _ = before_by_id.insert(id, bucket)
+        }
+    }
+    for subject in after.functions {
+        let id = gov_identity(subject)
+        if let Some(bucket) = after_by_id.get(id) {
+            bucket.push(subject)
+        } else {
+            let bucket = DomainVec[String].new()
+            bucket.push(subject)
+            let _ = after_by_id.insert(id, bucket)
+        }
+    }
+    for c in before.contracts {
+        let _ = before_terms.insert(gov_term_key(c.subject, c.annotation, c.predicate))
+        if c.legacy && c.annotation == "requires" {
+            let _ = before_legacy_reqs.insert(gov_legacy_key(c.subject, c.annotation))
+        }
+    }
+    for c in after.contracts {
+        let _ = after_terms.insert(gov_term_key(c.subject, c.annotation, c.predicate))
+    }
+
     // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
         if before.approved.contains(old.path) || old.annotation == "requires" || old.legacy { continue }
         let mut missing = false
         let mut overlap = false
         if before.functions.contains(old.subject) {
-            for subject in after.functions {
-                if !gov_guards_overlap(old.subject, subject) { continue }
-                overlap = true
-                if !gov_has_subject_term(after.contracts, subject, old) { missing = true; break }
+            if let Some(bucket) = after_by_id.get(gov_identity(old.subject)) {
+                for subject in bucket {
+                    if !gov_guards_overlap(old.subject, subject) { continue }
+                    overlap = true
+                    if !after_terms.contains(gov_term_key(subject, old.annotation, old.predicate)) {
+                        missing = true
+                        break
+                    }
+                }
             }
         }
-        if (!overlap && !gov_has_term(after.contracts, old)) || missing {
+        if (!overlap && !after_terms.contains(gov_term_key(old.subject, old.annotation, old.predicate))) || missing {
             hps_gov_finding(findings, "E1905", old.path, "removed or changed @" + old.annotation + " on " + old.subject)
         }
     }
     for current in after.contracts {
         if after.approved.contains(current.path) || current.annotation != "requires" { continue }
-        for subject in before.functions {
-            if gov_guards_overlap(subject, current.subject) &&
-               !gov_has_subject_term(before.contracts, subject, current) &&
-               !gov_has_legacy_subject_contract(before.contracts, subject, "requires") {
-                hps_gov_finding(findings, "E1905", current.path, "added or changed @requires on " + current.subject)
-                break
+        if let Some(bucket) = before_by_id.get(gov_identity(current.subject)) {
+            for subject in bucket {
+                if gov_guards_overlap(subject, current.subject) &&
+                   !before_terms.contains(gov_term_key(subject, current.annotation, current.predicate)) &&
+                   !before_legacy_reqs.contains(gov_legacy_key(subject, "requires")) {
+                    hps_gov_finding(findings, "E1905", current.path, "added or changed @requires on " + current.subject)
+                    break
+                }
             }
         }
     }
-}
-
-fn gov_has_subject_term(contracts: DomainVec[GovContract], subject: String, term: GovContract) -> bool {
-    for candidate in contracts {
-        if candidate.subject == subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
-            return true
-        }
-    }
-    return false
-}
-
-fn gov_has_term(contracts: DomainVec[GovContract], term: GovContract) -> bool {
-    for candidate in contracts {
-        if candidate.subject == term.subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
-            return true
-        }
-    }
-    return false
 }
 
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
