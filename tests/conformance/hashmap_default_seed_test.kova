@@ -1,0 +1,253 @@
+package std.collections
+
+import std.collections.{HashKey, HashMap, HashSeed, HashSet, IndexMap, IndexSet, hash_get_bytes}
+
+struct SeedCollidingKey { id: i64 }
+
+impl HashKey for SeedCollidingKey {
+    @no_suspend
+    pub fn hash(self) -> i64 { return 1 }
+    @no_suspend
+    pub fn equal(self, other: SeedCollidingKey) -> bool { return self.id == other.id }
+}
+
+@test("default HashMap and HashSet constructors use non-zero randomized seeds")
+fn default_constructors_use_nonzero_randomized_seeds() {
+    let mut m_new = HashMap[i64, i64].new()
+    let mut m_create = HashMap[i64, i64].create()
+    let mut m_cap0 = HashMap[i64, i64].with_capacity(0)
+    let mut m_cap = HashMap[i64, i64].with_capacity(8)
+    let mut m_try = HashMap[i64, i64].try_with_capacity(8) catch {
+        assert_msg(false, "try_with_capacity failed")
+        return
+    }
+    let mut s_new = HashSet[i64].new()
+    let mut s_cap = HashSet[i64].with_capacity(8)
+    let mut s_try = HashSet[i64].try_with_capacity(8) catch {
+        assert_msg(false, "HashSet.try_with_capacity failed")
+        return
+    }
+    let mut im_new = IndexMap[i64, i64].new()
+    let mut is_new = IndexSet[i64].new()
+
+    assert_msg(m_new.seed.bits != 0, "HashMap.new must use a non-zero default seed")
+    assert_msg(m_create.seed.bits != 0, "HashMap.create must use a non-zero default seed")
+    assert_eq(m_cap0.header, 0)
+    assert_msg(m_cap0.seed.bits != 0, "HashMap.with_capacity(0) must use a non-zero default seed")
+    assert_msg(m_cap.seed.bits != 0, "HashMap.with_capacity must use a non-zero default seed")
+    assert_msg(m_try.seed.bits != 0, "HashMap.try_with_capacity must use a non-zero default seed")
+    assert_msg(s_new.map.seed.bits != 0, "HashSet.new must use a non-zero default seed")
+    assert_msg(s_cap.map.seed.bits != 0, "HashSet.with_capacity must use a non-zero default seed")
+    assert_msg(s_try.map.seed.bits != 0, "HashSet.try_with_capacity must use a non-zero default seed")
+    assert_msg(im_new.entries.seed.bits != 0, "IndexMap.new must use a non-zero default seed")
+    assert_msg(is_new.map.entries.seed.bits != 0, "IndexSet.new must use a non-zero default seed")
+
+    assert_msg(m_new.seed.bits != m_create.seed.bits, "independent default HashMaps should receive distinct seeds")
+    assert_msg(m_new.seed.bits != m_cap0.seed.bits, "new and with_capacity(0) should receive distinct seeds")
+    assert_msg(m_new.seed.bits != m_cap.seed.bits, "new and with_capacity should receive distinct seeds")
+    assert_msg(s_new.map.seed.bits != s_cap.map.seed.bits, "independent default HashSets should receive distinct seeds")
+    assert_msg(s_new.map.seed.bits != s_try.map.seed.bits, "HashSet.new and try_with_capacity should receive distinct seeds")
+    assert_msg(im_new.entries.seed.bits != is_new.map.entries.seed.bits, "IndexMap and IndexSet should receive distinct seeds")
+
+    // Materializing header via insert must preserve the exact seed chosen at construction.
+    let expected_seed = m_new.seed.bits
+    let _ = m_new.insert(7, 70)
+    assert_eq(map_load_header(m_new.header).seed.bits, expected_seed)
+    let expected_cap0_seed = m_cap0.seed.bits
+    let _ = m_cap0.insert(11, 110)
+    assert_eq(m_cap0.seed.bits, expected_cap0_seed)
+    assert_eq(map_load_header(m_cap0.header).seed.bits, expected_cap0_seed)
+    assert_eq(map_load_header(m_cap.header).seed.bits, m_cap.seed.bits)
+    assert_eq(map_load_header(m_try.header).seed.bits, m_try.seed.bits)
+    assert_eq(map_load_header(s_try.map.header).seed.bits, s_try.map.seed.bits)
+    let expected_im_seed = im_new.entries.seed.bits
+    let _ = im_new.insert(1, 10)
+    assert_eq(map_load_header(im_new.entries.header).seed.bits, expected_im_seed)
+    let expected_is_seed = is_new.map.entries.seed.bits
+    assert_msg(is_new.insert(2), "IndexSet.insert")
+    assert_eq(map_load_header(is_new.map.entries.header).seed.bits, expected_is_seed)
+
+    m_new.drop()
+    m_create.drop()
+    m_cap0.drop()
+    m_cap.drop()
+    m_try.drop()
+    s_new.drop()
+    s_cap.drop()
+    s_try.drop()
+    im_new.drop()
+    is_new.drop()
+}
+
+@test("explicit zero seed reproduces deterministic collision layout")
+fn explicit_zero_seed_reproduces_deterministic_collision_layout() {
+    let mut map = HashMap[SeedCollidingKey, i64].with_capacity_and_seed(24, HashSeed.from_bits(0))
+    let state = map_load_header(map.header)
+    assert_eq(map.seed.bits, 0)
+    assert_eq(state.seed.bits, 0)
+
+    let bucket = HashSeed.from_bits(0).mix(1) & (state.capacity - 1)
+    let first = SeedCollidingKey { id: 1 }
+    let second = SeedCollidingKey { id: 2 }
+    let third = SeedCollidingKey { id: 3 }
+    let _ = map.insert(first, 10)
+    let _ = map.insert(second, 20)
+    let _ = map.insert(third, 30)
+
+    assert_eq(map_read_slot(state.slots, bucket), 0)
+    assert_eq(map_read_slot(state.slots, (bucket + 1) & (state.capacity - 1)), 1)
+    assert_eq(map_read_slot(state.slots, (bucket + 2) & (state.capacity - 1)), 2)
+
+    // Same non-zero explicit seed also yields identical deterministic bucket layout.
+    let fixed = HashSeed.from_bits(42)
+    let mut a = HashMap[SeedCollidingKey, i64].with_capacity_and_seed(16, fixed)
+    let mut b = HashMap[SeedCollidingKey, i64].with_capacity_and_seed(16, fixed)
+    let _ = a.insert(first, 1)
+    let _ = a.insert(second, 2)
+    let _ = b.insert(first, 1)
+    let _ = b.insert(second, 2)
+    let state_a = map_load_header(a.header)
+    let state_b = map_load_header(b.header)
+    let fixed_bucket = fixed.mix(1) & (state_a.capacity - 1)
+    assert_eq(state_a.seed.bits, 42)
+    assert_eq(state_b.seed.bits, 42)
+    assert_eq(map_read_slot(state_a.slots, fixed_bucket), map_read_slot(state_b.slots, fixed_bucket))
+    assert_eq(
+        map_read_slot(state_a.slots, (fixed_bucket + 1) & (state_a.capacity - 1)),
+        map_read_slot(state_b.slots, (fixed_bucket + 1) & (state_b.capacity - 1)),
+    )
+
+    map.drop()
+    a.drop()
+    b.drop()
+}
+
+@test("rehash, clear, reset, and tombstone rebuild preserve the same map seed")
+fn rehash_clear_reset_and_tombstone_rebuild_preserve_seed() {
+    let mut map = HashMap[SeedCollidingKey, i64].with_capacity(8)
+    let initial_seed = map.seed.bits
+    assert_msg(initial_seed != 0, "default map seed must be non-zero")
+    assert_eq(map_load_header(map.header).seed.bits, initial_seed)
+
+    // Trigger growth and rehash.
+    for id in 0..20 {
+        let _ = map.insert(SeedCollidingKey { id: id }, id * 10)
+    }
+    assert_eq(map.seed.bits, initial_seed)
+    assert_eq(map_load_header(map.header).seed.bits, initial_seed)
+    for id in 0..20 {
+        assert_eq(map.index_get(SeedCollidingKey { id: id }), id * 10)
+    }
+
+    // Create tombstones and force explicit rehash.
+    for id in 0..10 {
+        assert_eq(map.remove(SeedCollidingKey { id: id }) ?? -1, id * 10)
+    }
+    map.rehash() catch {
+        assert_msg(false, "rehash failed")
+        map.drop()
+        return
+    }
+    assert_eq(map_load_header(map.header).seed.bits, initial_seed)
+    for id in 10..20 {
+        assert_eq(map.index_get(SeedCollidingKey { id: id }), id * 10)
+    }
+
+    // Exercise tombstone rebuild inside insert_reserved.
+    let mut small = HashMap[i64, i64].with_capacity(5)
+    let small_seed = small.seed.bits
+    assert_msg(small_seed != 0, "small default map seed must be non-zero")
+    for cycle in 0..12 {
+        let k = cycle * 17 + 1
+        assert_msg(small.insert_reserved(k, cycle).is_ok(), "insert_reserved with tombstone rebuild")
+        assert_eq(small.remove(k) ?? -1, cycle)
+    }
+    assert_eq(map_load_header(small.header).seed.bits, small_seed)
+
+    // clear() and reset() must preserve the map seed.
+    map.clear()
+    assert_eq(map.len(), 0)
+    assert_eq(map_load_header(map.header).seed.bits, initial_seed)
+    let _ = map.insert(SeedCollidingKey { id: 99 }, 990)
+    assert_eq(map.index_get(SeedCollidingKey { id: 99 }), 990)
+
+    map.reset()
+    assert_eq(map.len(), 0)
+    assert_eq(map_load_header(map.header).seed.bits, initial_seed)
+    let _ = map.insert(SeedCollidingKey { id: 100 }, 1000)
+    assert_eq(map.index_get(SeedCollidingKey { id: 100 }), 1000)
+
+    small.drop()
+    map.drop()
+}
+
+@test("HashMap and HashSet lookup and insertion-order iteration contracts hold under randomized seeds")
+fn hashmap_and_hashset_contracts_preserved_under_randomized_seeds() {
+    let mut map = HashMap[String, i64].new()
+    let _ = map.insert("alpha", 1)
+    let _ = map.insert("beta", 2)
+    let _ = map.insert("gamma", 3)
+    let _ = map.insert("delta", 4)
+    assert_eq(map.remove("beta") ?? -1, 2)
+    let _ = map.insert("epsilon", 5)
+
+    assert_eq(map.iter_len(), 4)
+    assert_eq(map.iter_get(0).key, "alpha")
+    assert_eq(map.iter_get(0).value, 1)
+    assert_eq(map.iter_get(1).key, "gamma")
+    assert_eq(map.iter_get(1).value, 3)
+    assert_eq(map.iter_get(2).key, "delta")
+    assert_eq(map.iter_get(2).value, 4)
+    assert_eq(map.iter_get(3).key, "epsilon")
+    assert_eq(map.iter_get(3).value, 5)
+
+    let keys = map.keys()
+    assert_eq(keys.len(), 4)
+    assert_eq(keys[0], "alpha")
+    assert_eq(keys[1], "gamma")
+    assert_eq(keys[2], "delta")
+    assert_eq(keys[3], "epsilon")
+    keys.drop()
+
+    let values = map.values()
+    assert_eq(values.len(), 4)
+    assert_eq(values[0], 1)
+    assert_eq(values[1], 3)
+    assert_eq(values[2], 4)
+    assert_eq(values[3], 5)
+    values.drop()
+
+    assert_eq(hash_get_bytes[i64](mut map, "gamma".as_bytes()) ?? -1, 3)
+    assert_msg(hash_get_bytes[i64](mut map, "beta".as_bytes()).is_none(), "removed key must not be found via hash_get_bytes")
+
+    let mut left = HashSet[String].new()
+    let mut right = HashSet[String].new()
+    assert_msg(left.insert("a"), "insert a")
+    assert_msg(left.insert("b"), "insert b")
+    assert_msg(left.insert("c"), "insert c")
+    assert_msg(right.insert("b"), "insert b")
+    assert_msg(right.insert("d"), "insert d")
+
+    let mut uni = left.union(right)
+    assert_eq(uni.iter_len(), 4)
+    assert_eq(uni.iter_get(0), "a")
+    assert_eq(uni.iter_get(1), "b")
+    assert_eq(uni.iter_get(2), "c")
+    assert_eq(uni.iter_get(3), "d")
+
+    let mut inter = left.intersection(right)
+    assert_eq(inter.iter_len(), 1)
+    assert_eq(inter.iter_get(0), "b")
+
+    let mut diff = left.difference(right)
+    assert_eq(diff.iter_len(), 2)
+    assert_eq(diff.iter_get(0), "a")
+    assert_eq(diff.iter_get(1), "c")
+
+    uni.drop()
+    inter.drop()
+    diff.drop()
+    left.drop()
+    right.drop()
+    map.drop()
+}

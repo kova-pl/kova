@@ -271,3 +271,42 @@ KEEL_WASM_ABI int64_t keel_collection_mix_hash(int64_t hash) {
     bits = (bits ^ (bits >> 27)) * UINT64_C(0x94d049bb133111eb);
     return signed_hash(bits ^ (bits >> 31));
 }
+
+#if defined(__wasm__)
+static KEEL_RT_ATOMIC(uint64_t) collection_seed_secret;
+static KEEL_RT_ATOMIC(uint64_t) collection_seed_nonce;
+
+static uint64_t collection_process_seed_secret(void) {
+    uint64_t secret = keel_rt_atomic_load(&collection_seed_secret, memory_order_acquire);
+    if (secret != 0) return secret;
+
+    const uint64_t addr_a = (uint64_t)(uintptr_t)&collection_seed_secret;
+    const uint64_t addr_b = (uint64_t)(uintptr_t)&keel_collection_default_seed;
+    uint64_t candidate = (uint64_t)keel_collection_mix_hash(
+        signed_hash(addr_a ^ (addr_b * UINT64_C(0x9e3779b97f4a7c15)) ^
+                    UINT64_C(0x9e3779b97f4a7c15)));
+    if (candidate == 0) candidate = UINT64_C(0x9e3779b97f4a7c15);
+
+    uint64_t expected = 0;
+    if (keel_rt_atomic_cas(&collection_seed_secret, &expected, candidate,
+                           memory_order_acq_rel, memory_order_acquire)) {
+        return candidate;
+    }
+    return expected;
+}
+
+KEEL_WASM_ABI int64_t keel_collection_default_seed(void) {
+    const uint64_t secret = collection_process_seed_secret();
+    if (secret == 0) {
+        keel_trap(KEEL_RT_TRAP_TEXT("hash map seed entropy unavailable"));
+        return 0;
+    }
+    for (;;) {
+        const uint64_t seq =
+            keel_rt_atomic_add(&collection_seed_nonce, UINT64_C(1), memory_order_relaxed) + 1U;
+        const uint64_t mixed = (uint64_t)keel_collection_mix_hash(
+            signed_hash(secret ^ (seq * UINT64_C(0x9e3779b97f4a7c15))));
+        if (mixed != 0) return signed_hash(mixed);
+    }
+}
+#endif
