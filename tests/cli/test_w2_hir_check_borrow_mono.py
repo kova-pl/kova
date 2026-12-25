@@ -1091,6 +1091,117 @@ fn main() -> void { let _ = pick(Some(1), true) }
                 self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
                 self.assertIn("E0202", res.stdout + res.stderr)
 
+    def test_borrow_loan_uses_borrowable_arg_not_arg0(self):
+        res_ok = self.run_check(
+            """\
+package main
+
+struct Spec { items: []i64, tag: i64, extra: i64 }
+struct Table { data: []mut i64, len: i64 }
+
+fn merge_table(spec: Spec, mut tbl: Table) -> Table {
+    let _ = spec.tag
+    return tbl
+}
+
+fn read_both(spec: Spec, tbl: Table) -> i64 {
+    return spec.tag + tbl.len
+}
+
+fn run(spec: Spec, mut tbl: Table) -> i64 {
+    tbl = merge_table(spec, tbl)
+    return read_both(spec, tbl)
+}
+
+fn main() -> void {
+    let mut arr: [2]i64 = [1, 2]
+    let _ = run(Spec { items: [], tag: 1, extra: 2 }, Table { data: arr.as_mut_slice(), len: 2 })
+}
+"""
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+        res_bad = self.run_check(
+            """\
+package main
+
+struct Table { data: []mut i64, len: i64 }
+
+fn reborrow_arg1(tag: i64, mut src: []mut i64) -> Table {
+    let _ = tag
+    return Table { data: src, len: src.len() }
+}
+
+fn alias_both(a: []mut i64, b: Table) -> i64 {
+    return a.len() + b.len
+}
+
+fn main() -> void {
+    let mut arr: [2]i64 = [1, 2]
+    let mut s = arr.as_mut_slice()
+    let t = reborrow_arg1(7, mut s)
+    let _ = alias_both(s, t)
+}
+"""
+        )
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertTrue(
+            "E0712" in (res_bad.stdout + res_bad.stderr)
+            or "E0944" in (res_bad.stdout + res_bad.stderr),
+            res_bad.stdout + res_bad.stderr,
+        )
+
+    def test_comptime_if_tail_value_in_match_arm(self):
+        res = self.run_check(
+            """\
+package main
+
+struct Config {
+    flag: bool,
+}
+
+fn decode_flag[T](opt: Option[bool]) -> bool {
+    let mut res_flag: bool = false
+    comptime for (_idx, f) in meta.fields(comptime T) {
+        comptime if f.is_bool {
+            let v: bool = match opt {
+                Some(b) => b,
+                None => {
+                    comptime if f.has_default {
+                        f.default_value
+                    } else {
+                        false
+                    }
+                },
+            }
+            res_flag = v
+        }
+    }
+    return res_flag
+}
+
+fn side_i64() -> i64 { return 1 }
+fn side_void() -> void {}
+
+fn void_stmt_comptime_if[T](opt: Option[i64]) -> void {
+    comptime for (_idx, f) in meta.fields(comptime T) {
+        comptime if f.is_bool {
+            match opt {
+                Some(_) => side_i64(),
+                None => side_void(),
+            }
+        }
+    }
+}
+
+fn main() -> void {
+    let _ = decode_flag[Config](None)
+    void_stmt_comptime_if[Config](Some(1))
+}
+"""
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

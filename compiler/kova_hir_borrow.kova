@@ -619,9 +619,18 @@ fn expr_loan_owner_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
         return peel_place_root_local(hir, e.data1)
     }
     if expr_is_slice_borrow_loan(hir, e) &&
-       (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) && e.data1 != HIR_NONE {
-        let root_id = hir.extra_u32.index_get(hir_i64(e.data1))
-        return peel_place_root_local(hir, root_id)
+       (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
+       e.data1 != HIR_NONE && e.data2 > 0 {
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                let lid = peel_place_root_local(hir, arg_eid)
+                if lid != HIR_NONE { return lid }
+            }
+            ai += 1
+        }
+        return HIR_NONE
     }
     if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
         let base_owner = expr_loan_owner_local(hir, e.data0)
@@ -2188,9 +2197,16 @@ fn collect_expr_borrow_owners(hir: TypedHir, expr_id: ExprId, out: DomainVec[u32
         collect_expr_borrow_owners(hir, e.data1, out, include_aggregates, follow_branches, depth + 1)
         return
     }
-    if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL) &&
+    if (e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL) &&
        expr_is_slice_borrow_loan(hir, e) && e.data1 != HIR_NONE && e.data2 > 0 {
-        collect_expr_borrow_owners(hir, hir.extra_u32.index_get(hir_i64(e.data1)), out, include_aggregates, follow_branches, depth + 1)
+        let mut ai: i64 = 0
+        while ai < hir_i64(e.data2) {
+            let arg_eid = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+            if call_arg_is_borrowable_b(hir, e, ai, arg_eid) {
+                collect_expr_borrow_owners(hir, arg_eid, out, include_aggregates, follow_branches, depth + 1)
+            }
+            ai += 1
+        }
         return
     }
     if include_aggregates {
