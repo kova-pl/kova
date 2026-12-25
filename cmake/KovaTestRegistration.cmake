@@ -71,6 +71,12 @@ add_test(NAME kova_stage2_no_stage0
 add_test(NAME kova_emit_analysis_tests
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_emit_analysis.py"
             "${_keel_public_exe}")
+add_test(NAME kova_emit_analysis_closures_and_filter
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_emit_analysis_closures_and_filter.py)
+set_tests_properties(kova_emit_analysis_closures_and_filter PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
 add_test(NAME kova_live_compiler_opts
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_live_compiler_opts.py"
             "${_keel_public_exe}")
@@ -577,6 +583,14 @@ add_test(NAME kova_cross_manager_transfer_cancel COMMAND "${_keel_public_exe}" t
     --sanitize=mem)
 set_tests_properties(kova_cross_manager_transfer_cancel PROPERTIES TIMEOUT 180
     ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")
+
+add_test(NAME kova_fact_wire_find_item
+    COMMAND "${_keel_public_exe}" run --opt=0
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/fact_wire_find_item_test.kova")
+set_tests_properties(kova_fact_wire_find_item PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
+    TIMEOUT 180)
 
 add_test(NAME kova_verify_z3_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_verify_z3.py)

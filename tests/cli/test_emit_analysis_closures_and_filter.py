@@ -16,14 +16,25 @@ ROOT = Path(__file__).resolve().parents[2]
 def find_kova() -> Path:
     env_bin = os.environ.get("KOVA_BIN")
     if env_bin:
-        return Path(env_bin).resolve()
-    for candidate in (
-        ROOT / "build" / "kova",
-        ROOT / "build" / "linux-x64-release" / "kova",
-        ROOT / "build" / "stage1-bin" / "kova",
-    ):
-        if candidate.is_file():
-            return candidate.resolve()
+        p = Path(env_bin)
+        if p.is_file():
+            return p.resolve()
+        if os.name == "nt" and p.with_suffix(".exe").is_file():
+            return p.with_suffix(".exe").resolve()
+        return p.resolve()
+    names = ("kova.exe", "kova") if os.name == "nt" else ("kova",)
+    dirs = (
+        ROOT / "build",
+        ROOT / "build" / "linux-x64-release",
+        ROOT / "build" / "macos-arm64-release",
+        ROOT / "build" / "windows-x64-release",
+        ROOT / "build" / "stage1-bin",
+    )
+    for d in dirs:
+        for name in names:
+            candidate = d / name
+            if candidate.is_file():
+                return candidate.resolve()
     raise RuntimeError("kova compiler binary not found; set KOVA_BIN")
 
 
@@ -98,6 +109,8 @@ pub fn unrelated_fn(u: UnrelatedStruct) -> i64 {
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")

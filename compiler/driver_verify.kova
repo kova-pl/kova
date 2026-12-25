@@ -19,6 +19,7 @@ import kova_hir_check_expr.{check_expr}
 import kova_hir_derive.{hir_run_derive_pass}
 import kova_hir_model.{
     HirContract, HirFunc, HirStmt, TypedHir,
+    HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_CALL,
     HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD,
     HIR_EXPR_GHOST, HIR_EXPR_IF, HIR_EXPR_INDEX, HIR_EXPR_INDIRECT_CALL,
@@ -335,7 +336,11 @@ fn verify_walk_hir_expr(asts: DomainVec[AstArena], streams: DomainVec[SyntaxToke
     }
     if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_INDEX {
         st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data0, while_map, contracts, errors, depth + 1)
-        return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
+        return st
     }
     if e.kind == HIR_EXPR_BINARY {
         st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
@@ -371,20 +376,26 @@ fn verify_walk_hir_expr(asts: DomainVec[AstArena], streams: DomainVec[SyntaxToke
         return st
     }
     if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
+        if e.kind == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+            return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data2, while_map, contracts, errors, depth + 1)
+        }
         let start = hir_i64(e.data0)
         let len = hir_i64(e.data1)
         let mut i: i64 = 0
-        while i < len {
+        while i < len && start + i < hir.extra_u32.len() {
             st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
             i += 1
         }
         return st
     }
     if e.kind == HIR_EXPR_ENUM_CTOR {
-        let start = hir_i64(e.data2)
-        let len = hir_i64(e.data3)
+        let len = hir_i64(e.data2)
+        if len == 1 {
+            return verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, e.data1, while_map, contracts, errors, depth + 1)
+        }
+        let start = hir_i64(e.data1)
         let mut i: i64 = 0
-        while i < len {
+        while i < len && start + i < hir.extra_u32.len() {
             st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
             i += 1
         }
@@ -394,8 +405,8 @@ fn verify_walk_hir_expr(asts: DomainVec[AstArena], streams: DomainVec[SyntaxToke
         let start = hir_i64(e.data1)
         let len = hir_i64(e.data2)
         let mut i: i64 = 0
-        while i < len {
-            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i * 2 + 1), while_map, contracts, errors, depth + 1)
+        while i < len && start + i < hir.extra_u32.len() {
+            st = verify_walk_hir_expr(asts, streams, file_paths, hir, ctx, st, hir.extra_u32.index_get(start + i), while_map, contracts, errors, depth + 1)
             i += 1
         }
         return st
@@ -502,16 +513,13 @@ fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[
         let body = hir.bodies.index_get(hir_i64(f.body_id))
         let mut st = FnCheckState.new(f.def_id, f.body_id, f, ctx.meta_for_fn(f.def_id), body.local_start)
         st.in_ghost = true
-        let mut li: i64 = 0
-        while li < hir_i64(body.local_len) {
-            let lid = body.local_start + hir_u32(li)
-            if hir_i64(lid) < hir.locals.len() {
-                let loc = hir.locals.index_get(hir_i64(lid))
-                if loc.is_param {
-                    verify_bind_local_id(hir, st, lid)
-                }
+        let mut pi: i64 = 0
+        while pi < hir_i64(f.param_len) {
+            let pidx = hir_i64(f.param_start) + pi
+            if pidx < hir.params.len() {
+                verify_bind_local_id(hir, st, hir.params.index_get(pidx).local_id)
             }
-            li += 1
+            pi += 1
         }
         let done_st = verify_walk_hir_block(
             asts, streams, file_paths, hir, ctx, st, body.root_block, while_map, loop_contracts, errors, 0,

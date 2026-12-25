@@ -374,11 +374,11 @@ def check_cfg_and_special_predicate_contracts(compiler, directory, environment):
     src = directory / "cfg_contracts.kova"
     base_src = (
         "package cfg_contracts\n\n"
-        "@cfg(os: \"linux\")\n"
+        "@cfg(target_os: \"linux\")\n"
         "@requires(x >= 0)\n"
         "@ensures(r => (r | 1) > 0)\n"
         "pub fn mask_op(x: i64) -> i64 { return x | 1 }\n\n"
-        "@cfg(os: \"macos\")\n"
+        "@cfg(target_os: \"macos\")\n"
         "@requires(x >= 0)\n"
         "@ensures(r => (r | 3) > 0)\n"
         "pub fn mask_op(x: i64) -> i64 { return x | 3 }\n"
@@ -406,7 +406,7 @@ def check_cfg_and_special_predicate_contracts(compiler, directory, environment):
     assert rep_bad["ok"] is False, rep_bad
     e1905_msgs = [f["message"] for f in rep_bad["findings"] if f["code"] == "E1905"]
     assert e1905_msgs == [
-        'removed or changed @ensures on fn cfg_contracts::mask_op'
+        'removed or changed @ensures on fn cfg_contracts::mask_op @cfg(3:5:linux,,,)'
     ], rep_bad
 
 
