@@ -9,7 +9,9 @@ import kova_query_graph
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
+import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
+import std.text.{copy_string}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -2629,5 +2631,313 @@ impl StdDemandState {
         if d.files.len() > 0 { return d.files.index_get(0).path }
         return ""
     }
+}
+
+// ── Single-Target Package Graph Loader for `kova query` v3 ────────────────────
+
+fn scan_qload_has_u32(owner_ids: []i64, vals: []u32, pkg_idx: i64, target: u32) -> bool {
+    let mut i: i64 = 0
+    while i < owner_ids.len() {
+        if owner_ids[i] == pkg_idx && vals[i] == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn scan_qload_has_str(owner_ids: []i64, vals: []String, pkg_idx: i64, target: String) -> bool {
+    let mut i: i64 = 0
+    while i < owner_ids.len() {
+        if owner_ids[i] == pkg_idx && str_eq(vals[i], target) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn scan_qload_get_i64(m: HashMap[String, i64], key: String) -> Option[i64] {
+    if let Some(v) = m.get(key) { return Some(v[0]) }
+    return None
+}
+
+fn scan_qload_get_str(m: HashMap[String, String], key: String) -> Option[String] {
+    if let Some(v) = m.get(key) { return Some(v[0]) }
+    return None
+}
+
+// Discover a target `.kova` file (or project directory) plus its same-package
+// siblings and transitive local/std/x imports, register them into `db`, and
+// return the entry package's `pkg_id`.
+pub fn scan_load_package_graph_into_db(
+    db: QueryDb,
+    target_input: String,
+    compiler_exe: String,
+    read_file: fn(String) -> Result[String, String],
+) -> Result[u32, String] {
+    let target = if str_eq(target_input, "") { "." } else { target_input }
+    let roots = scan_discover_search_roots(target, compiler_exe)
+    let entry_abs = scan_normalize_path(roots.entry_file)
+    if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
+        roots.destroy()
+        return Err("cannot locate entry .kova file for '" + target + "'")
+    }
+    let include_tests = scan_ends_with(entry_abs, "_test.kova")
+    let std_prune_enabled = !str_eq(roots.std_dir, "")
+    let std_demand = StdDemandState.new(roots.std_dir, include_tests)
+
+    let mut queue = Vec[String].with_capacity(16)
+    let mut visited = HashMap[String, bool].new()
+    let mut scanned_pkg_dirs = HashMap[String, bool].new()
+    let mut import_file_map = HashMap[String, String].new()
+    let mut file_pkg_map = HashMap[String, String].new()
+    let mut pkg_names = Vec[String].with_capacity(8)
+    let mut pkg_by_name = HashMap[String, i64].new()
+    let mut pkg_fid_owners = Vec[i64].with_capacity(16)
+    let mut pkg_fid_vals = Vec[u32].with_capacity(16)
+    let mut pkg_imp_owners = Vec[i64].with_capacity(16)
+    let mut pkg_imp_vals = Vec[String].with_capacity(16)
+
+    queue.push(entry_abs)
+    let _ = visited.insert(entry_abs, true)
+
+    let mut entry_pkg_name = ""
+    let mut q_head: i64 = 0
+    while q_head < queue.len() {
+        let cur_path = scan_normalize_path(queue.get_or(q_head, ""))
+        q_head += 1
+        let content = read_file(cur_path) catch err_msg {
+            std_demand.destroy()
+            roots.destroy()
+            return Err(err_msg)
+        }
+        let fid = db.register_file(cur_path, content, 0, -1)
+        let hdr = scan_package_imports_detailed(content)
+        let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
+        if q_head == 1 { entry_pkg_name = pname }
+        let _ = file_pkg_map.insert(cur_path, pname)
+
+        if !scan_ends_with(cur_path, ".bmeta") && !str_eq(hdr.pkg_name, "") {
+            let cur_dir_sib = scan_path_dirname(cur_path)
+            if std_prune_enabled && scan_starts_with(pname, "std.") {
+                let sibs = DomainVec[String].with_capacity(8)
+                if q_head == 1 {
+                    std_demand.request_full(cur_dir_sib, pname, sibs)
+                } else {
+                    std_demand.on_file_active(cur_path, pname, sibs)
+                }
+                let mut si: i64 = 0
+                while si < sibs.len() {
+                    let spath = scan_normalize_path(sibs.index_get(si))
+                    si += 1
+                    if !visited.contains(spath) {
+                        let _ = visited.insert(spath, true)
+                        queue.push(spath)
+                    }
+                }
+                sibs.destroy()
+            } else {
+                let dir_key = copy_string(cur_dir_sib + "\n" + pname)
+                if !scanned_pkg_dirs.contains(dir_key) {
+                    let _ = scanned_pkg_dirs.insert(dir_key, true)
+                    let sibs = DomainVec[String].with_capacity(8)
+                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    let mut si: i64 = 0
+                    while si < sibs.len() {
+                        let spath = scan_normalize_path(sibs.index_get(si))
+                        si += 1
+                        if !visited.contains(spath) {
+                            let _ = visited.insert(spath, true)
+                            queue.push(spath)
+                        }
+                    }
+                    sibs.destroy()
+                }
+            }
+        }
+
+        let d_idx = if let Some(ex) = scan_qload_get_i64(pkg_by_name, pname) {
+            ex
+        } else {
+            let idx = pkg_names.len()
+            pkg_names.push(pname)
+            let _ = pkg_by_name.insert(pname, idx)
+            idx
+        }
+        if !scan_qload_has_u32(pkg_fid_owners.as_slice(), pkg_fid_vals.as_slice(), d_idx, fid) {
+            pkg_fid_owners.push(d_idx)
+            pkg_fid_vals.push(fid)
+        }
+
+        let mut ii: i64 = 0
+        while ii < hdr.imports.len() {
+            let spec = hdr.imports.index_get(ii)
+            let imp = copy_string(spec.path)
+            ii += 1
+            if !scan_qload_has_str(pkg_imp_owners.as_slice(), pkg_imp_vals.as_slice(), d_idx, imp) {
+                pkg_imp_owners.push(d_idx)
+                pkg_imp_vals.push(imp)
+            }
+            let imp_key = copy_string(pname + "\n" + imp)
+            let mut resolved_files = DomainVec[String].with_capacity(4)
+            let cur_dir = scan_path_dirname(cur_path)
+            let same_pkg = scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
+            let resolved = same_pkg || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let mut ri: i64 = 0
+            while ri < resolved_files.len() {
+                resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
+                ri += 1
+            }
+            if !resolved && resolved_files.len() == 0 {
+                let header = scan_path_join(cur_dir, imp + ".bmeta")
+                if scan_file_exists(header) { resolved_files.push(header) }
+            }
+            if resolved || resolved_files.len() > 0 {
+                if same_pkg && resolved_files.len() > 0 && !import_file_map.contains(imp_key) {
+                    let _ = import_file_map.insert(imp_key, copy_string(resolved_files.index_get(0)))
+                }
+                let mut handled_std = false
+                if std_prune_enabled && resolved && resolved_files.len() > 0 {
+                    let first_file = resolved_files.index_get(0)
+                    let target_pkg = std_demand.peek_pkg_name(first_file)
+                    if scan_starts_with(target_pkg, "std.") {
+                        handled_std = true
+                        let target_dir = scan_path_dirname(first_file)
+                        if !(str_eq(target_pkg, pname) && str_eq(target_dir, cur_dir)) {
+                            let demanded = DomainVec[String].with_capacity(4)
+                            if spec.is_selective && spec.symbols.len() > 0 {
+                                std_demand.request_symbols(target_dir, target_pkg, spec.symbols, demanded)
+                            } else {
+                                std_demand.request_full(target_dir, target_pkg, demanded)
+                            }
+                            let anchor = copy_string(std_demand.first_active_file(target_dir, target_pkg))
+                            if !str_eq(anchor, "") && !import_file_map.contains(imp_key) {
+                                let _ = import_file_map.insert(imp_key, anchor)
+                            }
+                            let mut di: i64 = 0
+                            while di < demanded.len() {
+                                let dpath = scan_normalize_path(demanded.index_get(di))
+                                di += 1
+                                if !visited.contains(dpath) {
+                                    let _ = visited.insert(dpath, true)
+                                    queue.push(dpath)
+                                }
+                            }
+                            demanded.destroy()
+                        }
+                    }
+                }
+                if !handled_std {
+                    let mut rfi: i64 = 0
+                    while rfi < resolved_files.len() {
+                        let rcopy = scan_normalize_path(resolved_files.index_get(rfi))
+                        if rfi == 0 && !import_file_map.contains(imp_key) {
+                            let _ = import_file_map.insert(imp_key, rcopy)
+                        }
+                        if !visited.contains(rcopy) {
+                            let _ = visited.insert(rcopy, true)
+                            queue.push(rcopy)
+                        }
+                        rfi += 1
+                    }
+                }
+            }
+            resolved_files.destroy()
+        }
+        hdr.destroy()
+    }
+
+    // Sort packages deterministically by package name.
+    let mut order = Vec[i64].with_capacity(pkg_names.len())
+    let mut oi: i64 = 0
+    while oi < pkg_names.len() { order.push(oi); oi += 1 }
+    let mut i: i64 = 1
+    while i < order.len() {
+        let key_idx = order.get_or(i, 0)
+        let key_name = pkg_names.get_or(key_idx, "")
+        let mut j = i - 1
+        while j >= 0 && str_less(key_name, pkg_names.get_or(order.get_or(j, 0), "")) {
+            let _ = order.set(j + 1, order.get_or(j, 0))
+            j -= 1
+        }
+        let _ = order.set(j + 1, key_idx)
+        i += 1
+    }
+
+    let empty_deps = DomainVec[u32].new()
+    let alias_to_pid = DomainMap[String, u32].with_capacity(pkg_names.len() + 8)
+    let alias_ambig = DomainMap[String, bool].with_capacity(8)
+
+    i = 0
+    while i < order.len() {
+        let pi = order.get_or(i, 0)
+        let pname = pkg_names.get_or(pi, "")
+        let fids = DomainVec[u32].with_capacity(4)
+        let mut fi: i64 = 0
+        while fi < pkg_fid_owners.len() {
+            if pkg_fid_owners.get_or(fi, -1) == pi {
+                fids.push(pkg_fid_vals.get_or(fi, 0))
+            }
+            fi += 1
+        }
+        qscan_sort_u32_vec(fids)
+        let pid = db.register_package(pname, fids, empty_deps)
+        scan_register_leaf_alias(pname, pid, alias_to_pid, alias_ambig)
+        fids.destroy()
+        i += 1
+    }
+
+    i = 0
+    while i < order.len() {
+        let pi = order.get_or(i, 0)
+        let pname = pkg_names.get_or(pi, "")
+        let my_pid = db.pkg_by_name.get(pname) ?? { 0 }
+        let fids = DomainVec[u32].with_capacity(4)
+        let mut fi: i64 = 0
+        while fi < pkg_fid_owners.len() {
+            if pkg_fid_owners.get_or(fi, -1) == pi {
+                fids.push(pkg_fid_vals.get_or(fi, 0))
+            }
+            fi += 1
+        }
+        qscan_sort_u32_vec(fids)
+        let dep_pids = DomainVec[u32].with_capacity(8)
+        let mut ki: i64 = 0
+        while ki < pkg_imp_owners.len() {
+            if pkg_imp_owners.get_or(ki, -1) == pi {
+                let imp = pkg_imp_vals.get_or(ki, "")
+                let mut dep_opt: Option[u32] = None
+                let imp_key = pname + "\n" + imp
+                if let Some(fpath) = scan_qload_get_str(import_file_map, imp_key) {
+                    if let Some(target_pname) = scan_qload_get_str(file_pkg_map, fpath) {
+                        dep_opt = db.pkg_by_name.get(target_pname)
+                    }
+                }
+                if dep_opt.is_none() {
+                    dep_opt = resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                }
+                if let Some(dep_pid) = dep_opt {
+                    if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
+                        dep_pids.push(dep_pid)
+                    }
+                }
+            }
+            ki += 1
+        }
+        qscan_sort_u32_vec(dep_pids)
+        let _ = db.register_package(pname, fids, dep_pids)
+        fids.destroy()
+        dep_pids.destroy()
+        i += 1
+    }
+
+    alias_ambig.destroy()
+    alias_to_pid.destroy()
+    empty_deps.destroy()
+    std_demand.destroy()
+    roots.destroy()
+    db.rebuild_reverse_deps()
+
+    let Some(entry_pid) = db.pkg_by_name.get(entry_pkg_name) else {
+        return Err("failed to resolve entry package '" + entry_pkg_name + "'")
+    }
+    return Ok(entry_pid)
 }
 

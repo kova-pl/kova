@@ -4,6 +4,7 @@ import runtime_abi
 import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
+import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_miss, driver_query_v3_from_index_record}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import stage1.storage.vec.{DomainVec}
@@ -12,7 +13,7 @@ import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, byte_address, parse_i64, replace_all, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3]|--format=json|agent|code] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
 
 struct QueryIndex {
     data: String,
@@ -186,6 +187,9 @@ struct QueryOptions {
     agent: bool,
     code: bool,
     schema: i64,
+    semantic: bool,
+    file_path: String,
+    evidence_path: String,
     batch: bool,
     timings: bool,
     layer: String,
@@ -607,8 +611,142 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     return Some(answer)
 }
 
+fn query_record_raw_contract(index: QueryIndex, span: String) -> Option[(String, String, String, String)] {
+    let length = str_len(span)
+    let colon = query_delimiter(byte_address(span), 0, length, 58)
+    if colon == length { return None }
+    let offset = query_number(str_slice(span, 0, colon)) ?? { return None }
+    let size = query_number(str_slice(span, colon + 1, length)) ?? { return None }
+    let available = index.size - 4 - index.payload
+    if offset < 1 || offset >= available || size <= 0 || size >= available - offset { return None }
+    let start = index.payload + offset
+    let end = start + size
+    let base = byte_address(index.data)
+    if query_byte(base, start - 1) != 91 || query_byte(base, end) != 93 { return None }
+    let record = JsonCursor.create(str_slice(index.data, start - 1, end + 1))
+    record.expect_array_start() catch { return None }
+    let first = record.next_array_elem() catch { return None }
+    if !first || record.peek_byte() != 123 { return None }
+    let row = record.read_raw_value() catch { return None }
+    let second = record.next_array_elem() catch { return None }
+    if !second { return None }
+    let _rendered = record.read_string() catch { return None }
+    let metadata = record.next_array_elem() catch { return None }
+    if !metadata { return None }
+    record.expect_array_start() catch { return None }
+    let mut c0 = ""
+    let mut c1 = ""
+    let mut c2 = ""
+    let mut ci: i64 = 0
+    while record.next_array_elem() catch { return None } {
+        let val = record.read_string() catch { return None }
+        if ci == 0 { c0 = val } else if ci == 1 { c1 = val } else if ci == 2 { c2 = val }
+        ci += 1
+    }
+    if ci != 3 { return None }
+    return Some((row, c0, c1, c2))
+}
+
+fn query_row_field_str(row_json: String, field_name: String) -> String {
+    let c = JsonCursor.create(row_json)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let key = next ?? { return "" }
+        if key == field_name {
+            return c.read_string() catch { "" }
+        }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn query_row_card_cleanup(row_json: String) -> String {
+    let c = JsonCursor.create(row_json)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let key = next ?? { return "" }
+        if key == "card" {
+            let card_raw = c.read_raw_value() catch { return "" }
+            return query_row_field_str(card_raw, "cleanup")
+        }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn query_semantic_index_answer(index: QueryIndex, input: QueryInput, options: QueryOptions, compiler_exe: String) -> Option[String] {
+    let key = to_lower(replace_all(input.text, "::", "."))
+    let (_layer, offsets) = query_results(index, key, input.selector, options.layer)
+    if offsets != "" {
+        let spans = domain_split(offsets, ",")
+        defer spans.drop()
+        let mut chosen_ok = false
+        let mut chosen_row = ""
+        let mut chosen_c0 = ""
+        let mut chosen_c1 = ""
+        let mut chosen_c2 = ""
+        for span in spans {
+            if starts_with(span, "@") { continue }
+            if let Some(rec) = query_record_raw_contract(index, span) {
+                let (row_json, c0, c1, c2) = rec
+                let kind = query_row_field_str(row_json, "kind")
+                if kind != "module" && kind != "recipe" {
+                    chosen_ok = true
+                    chosen_row = row_json
+                    chosen_c0 = c0
+                    chosen_c1 = c1
+                    chosen_c2 = c2
+                    break
+                }
+                if !chosen_ok {
+                    chosen_ok = true
+                    chosen_row = row_json
+                    chosen_c0 = c0
+                    chosen_c1 = c1
+                    chosen_c2 = c2
+                }
+            }
+        }
+        if chosen_ok {
+            let mut owner_cleanup = ""
+            let owner = query_row_field_str(chosen_row, "owner")
+            let mod_name = query_row_field_str(chosen_row, "module")
+            if owner != "" && mod_name != "" {
+                let owner_offsets = query_find(index, "e:" + to_lower(mod_name + "." + owner))
+                if owner_offsets != "" {
+                    let ospans = domain_split(owner_offsets, ",")
+                    defer ospans.drop()
+                    if !ospans.is_empty() && !starts_with(ospans.index_get(0), "@") {
+                        if let Some(orec) = query_record_raw_contract(index, ospans.index_get(0)) {
+                            let (orow, _oc0, _oc1, _oc2) = orec
+                            owner_cleanup = query_row_card_cleanup(orow)
+                        }
+                    }
+                }
+            }
+            return Some(driver_query_v3_from_index_record(
+                input.text, chosen_row, chosen_c0, chosen_c1, chosen_c2, owner_cleanup, compiler_exe, !options.batch, options.evidence_path,
+            ))
+        }
+    }
+    let hints = DomainVec[String].new()
+    defer hints.drop()
+    query_suggestions(index, key, hints)
+    let mut sugg_vec = Vec[String].with_capacity(hints.len())
+    for hint in hints {
+        sugg_vec.push(hint)
+    }
+    return Some(driver_query_v3_from_index_miss(
+        input.text, sugg_vec.as_slice(), !options.batch, options.evidence_path,
+    ))
+}
+
 fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, batch: false, timings: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, semantic: false, file_path: "", evidence_path: "", batch: false, timings: false, layer: "", full: false, limit: 0 }
+    let mut schema_explicit = false
+    let mut compact_v3_explicit = false
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
@@ -619,8 +757,29 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
             options.code = true
         } else if arg == "--format=agent" && !options.agent {
             options.agent = true
-        } else if arg == "--schema=3" && options.schema == 2 {
+        } else if arg == "--schema=3" && !schema_explicit {
             options.schema = 3
+            schema_explicit = true
+            compact_v3_explicit = true
+        } else if (arg == "--schema=kova.query.v3" || arg == "--schema=v3") && !schema_explicit {
+            options.schema = 3
+            options.semantic = true
+            schema_explicit = true
+        } else if arg == "--semantic" && !options.semantic {
+            options.semantic = true
+            options.schema = 3
+        } else if (arg == "--file" || arg == "--source") && options.file_path == "" {
+            if at == argv.len() { return None }
+            let fp = trim(argv.index_get(at))
+            at += 1
+            if fp == "" || starts_with(fp, "-") { return None }
+            options.file_path = fp
+        } else if (arg == "--evidence" || arg == "--verify-evidence") && options.evidence_path == "" {
+            if at == argv.len() { return None }
+            let ep = trim(argv.index_get(at))
+            at += 1
+            if ep == "" || starts_with(ep, "-") { return None }
+            options.evidence_path = ep
         } else if (arg == "--layer=l0" || arg == "--layer=all") && options.layer == "" {
             options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
         } else if arg == "--batch" && !options.batch {
@@ -651,10 +810,18 @@ fn query_options(argv: DomainVec[String], inputs: DomainVec[QueryInput]) -> Opti
             inputs.push(QueryInput { text: text, selector: selector })
         }
     }
-    if inputs.is_empty() || (options.agent && options.json) || (options.schema == 3 && !options.json) { return None }
+    if inputs.is_empty() || (options.agent && options.json) { return None }
+    if options.semantic && compact_v3_explicit && options.file_path == "" { return None }
+    if options.file_path != "" && (options.agent || options.code) { return None }
+    if (schema_explicit || (options.semantic && options.file_path == "")) && !options.json { return None }
+    if options.file_path != "" {
+        options.semantic = true
+        if options.json { options.schema = 3 }
+    }
+    if options.evidence_path != "" && (!options.semantic || options.agent || options.code) { return None }
     if inputs.len() > 1 { options.batch = true }
     if options.code {
-        if options.json || options.agent || options.batch { return None }
+        if options.json || options.agent || options.batch || options.file_path != "" { return None }
         let selector = inputs.index_get(0).selector
         if selector != "p:" && selector != "w:" { return None }
     }
@@ -685,13 +852,27 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
     let mut schema = 2
     for arg in argv {
         if arg == "--help" || arg == "-h" { return driver_write(QUERY_USAGE, out, 0) }
-        if arg == "--schema=3" { schema = 3 }
+        if arg == "--schema=3" || arg == "--schema=kova.query.v3" || arg == "--schema=v3" || arg == "--semantic" { schema = 3 }
         if arg == "--json" || arg == "--format=json" { json = true }
     }
     let inputs = DomainVec[QueryInput].new()
     defer inputs.drop()
     let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, schema, out, err) }
     let start = if options.timings { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    let compiler_exe = if !argv.is_empty() { argv.index_get(0) } else { "" }
+    if options.file_path != "" {
+        let mut qtexts = Vec[String].with_capacity(inputs.len())
+        for inp in inputs {
+            if str_len(inp.text) > 256 {
+                return query_error("kova query: query exceeds byte limit\n", 2, json, options.schema, out, err)
+            }
+            qtexts.push(inp.text)
+        }
+        let text = driver_query_v3_from_file(options.file_path, qtexts.as_slice(), compiler_exe, options.batch, options.json, options.evidence_path) catch err_msg {
+            return query_error("kova query: " + err_msg + "\n", 1, json, options.schema, out, err)
+        }
+        return driver_write(text, out, 0)
+    }
     let index = query_load(version, "index/std_query.index", QUERY_SYMBOLS) ?? {
         return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, options.schema, out, err)
     }
@@ -699,9 +880,12 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
     defer builder.close()
     if json && options.batch {
         builder.begin_object()
+        if options.semantic { builder.field_str("schema", QUERY_V3_SCHEMA_ID) }
         builder.field_i64("schema_version", options.schema)
-        builder.field_str("version", index.version)
-        builder.field_str("fingerprint", index.fingerprint)
+        if !options.semantic {
+            builder.field_str("version", index.version)
+            builder.field_str("fingerprint", index.fingerprint)
+        }
         builder.begin_field_array("queries")
     }
     let mut text = ""
@@ -710,11 +894,17 @@ pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String
         if str_len(input.text) > 256 {
             return query_error("kova query: query exceeds byte limit\n", 2, json, options.schema, out, err)
         }
-        let answer = query_answer(index, input, options) ?? {
-            return query_error("kova query: invalid offline index record or unavailable recipe\n", 1, json, options.schema, out, err)
+        let answer = if options.semantic {
+            query_semantic_index_answer(index, input, options, compiler_exe) ?? {
+                return query_error("kova query: invalid offline index record or unavailable symbol\n", 1, json, options.schema, out, err)
+            }
+        } else {
+            query_answer(index, input, options) ?? {
+                return query_error("kova query: invalid offline index record or unavailable recipe\n", 1, json, options.schema, out, err)
+            }
         }
         batch_bytes += str_len(answer) + 1
-        if options.batch && batch_bytes > 8192 {
+        if !options.semantic && options.batch && batch_bytes > 8192 {
             return query_error("kova query: batch exceeds byte limit\n", 2, json, options.schema, out, err)
         }
         if json && options.batch {

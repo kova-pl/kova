@@ -5,10 +5,12 @@ semantics and ABI/layout contracts) and **standard library `@annotation` schemas
 consumed at compile time by pure-Kova `@comptime_derive` recipes (`std.meta` +
 `std.derive`, RFC-0025).
 
-## Core built-in primitives (15)
+## Core built-in primitives
 
-These 15 primitives carry compiler-verified type-system, effect, concurrency,
-ABI, or metaprogramming semantics that cannot be forged by user libraries:
+These core built-in primitives carry compiler-verified type-system, effect, concurrency,
+ABI, or metaprogramming semantics that cannot be forged by user libraries. Additions are
+governed by the curated semantic annotation registry (`scripts/check_annotation_budget.py`)
+rather than an arbitrary numeric cap:
 
 | Annotation | Purpose |
 | --- | --- |
