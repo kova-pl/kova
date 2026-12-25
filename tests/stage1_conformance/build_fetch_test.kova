@@ -785,6 +785,53 @@ fn test_fetch_diamond_dependencies(root: String, fs: BuildCacheFs) {
         "  ]\n}\n"
     assert_eq(fetch_fixture_read(fs, "diamond/app/kova.lock"), expected_up)
 
+    // Multi-candidate importer with the same alias pointing to different packages:
+    // mid@1.0.0 maps alias `helper` -> old_helper@1.0.0; mid@2.0.0 maps `helper` -> new_helper@2.0.0.
+    // PubGrub visits mid@1.0.0 first and selects mid@2.0.0.
+    // Case A: old_helper is not selected anywhere (must not fail with "solver omitted package old_helper").
+    fetch_fixture_dir(fs, "diamond/old_helper")
+    fetch_fixture_dir(fs, "diamond/new_helper")
+    fetch_fixture_dir(fs, "diamond/mid_v1")
+    fetch_fixture_dir(fs, "diamond/mid_v2")
+    fetch_fixture_dir(fs, "diamond/use_mid_v1")
+    fetch_fixture_dir(fs, "diamond/use_mid_v2")
+    fetch_fixture_dir(fs, "diamond/mid_app")
+    fetch_write(fs, "diamond/old_helper/mod.kova", "Mod {name: \"old_helper\", version: \"1.0.0\"}")
+    fetch_write(fs, "diamond/old_helper/lib.kova", "pub fn id() -> i64 { return 1 }")
+    fetch_write(fs, "diamond/new_helper/mod.kova", "Mod {name: \"new_helper\", version: \"2.0.0\"}")
+    fetch_write(fs, "diamond/new_helper/lib.kova", "pub fn id() -> i64 { return 2 }")
+    fetch_write(fs, "diamond/mid_v1/mod.kova", "Mod {name: \"mid\", version: \"1.0.0\", deps: {helper: {package: \"old_helper\", path: \"../old_helper\", version: \"^1.0.0\"}}}")
+    fetch_write(fs, "diamond/mid_v2/mod.kova", "Mod {name: \"mid\", version: \"2.0.0\", deps: {helper: {package: \"new_helper\", path: \"../new_helper\", version: \"^2.0.0\"}}}")
+    fetch_write(fs, "diamond/use_mid_v1/mod.kova", "Mod {name: \"use_mid_v1\", version: \"1.0.0\", deps: {mid: {package: \"mid\", path: \"../mid_v1\", version: \">=1.0.0 <3.0.0\"}}}")
+    fetch_write(fs, "diamond/use_mid_v2/mod.kova", "Mod {name: \"use_mid_v2\", version: \"1.0.0\", deps: {mid: {package: \"mid\", path: \"../mid_v2\", version: \">=2.0.0 <3.0.0\"}}}")
+    fetch_write(fs, "diamond/mid_app/mod.kova", "Mod {name: \"mid_app\", version: \"0.1.0\", deps: {a: {package: \"use_mid_v1\", path: \"../use_mid_v1\"}, b: {package: \"use_mid_v2\", path: \"../use_mid_v2\"}}}")
+    fetch_ok(fetch_dependencies(root + "/diamond/mid_app", online))
+    let h_oh = fetch_must(fetch_package_digest(root + "/diamond/old_helper", false))
+    let h_nh = fetch_must(fetch_package_digest(root + "/diamond/new_helper", false))
+    let h_m2 = fetch_must(fetch_package_digest(root + "/diamond/mid_v2", false))
+    let h_u1 = fetch_must(fetch_package_digest(root + "/diamond/use_mid_v1", false))
+    let h_u2 = fetch_must(fetch_package_digest(root + "/diamond/use_mid_v2", false))
+    let expected_mid_a = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"mid\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_m2) + ",\"url\":\"path:../mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"helper\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"new_helper\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_nh) + ",\"url\":\"path:../new_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"use_mid_v1\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u1) + ",\"url\":\"path:../use_mid_v1\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"use_mid_v2\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u2) + ",\"url\":\"path:../use_mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}}\n" +
+        "  ]\n}\n"
+    assert_eq(fetch_fixture_read(fs, "diamond/mid_app/kova.lock"), expected_mid_a)
+
+    // Case B: old_helper@1.0.0 is also selected via another root dependency;
+    // mid@2.0.0 must still record helper -> 2.0.0 (new_helper), not 1.0.0 (old_helper).
+    fetch_write(fs, "diamond/mid_app/mod.kova", "Mod {name: \"mid_app\", version: \"0.1.0\", deps: {a: {package: \"use_mid_v1\", path: \"../use_mid_v1\"}, b: {package: \"use_mid_v2\", path: \"../use_mid_v2\"}, legacy: {package: \"old_helper\", path: \"../old_helper\"}}}")
+    fetch_ok(fetch_dependencies(root + "/diamond/mid_app", online))
+    let expected_mid_b = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"mid\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_m2) + ",\"url\":\"path:../mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"helper\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"new_helper\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_nh) + ",\"url\":\"path:../new_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"old_helper\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_oh) + ",\"url\":\"path:../old_helper\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}},\n" +
+        "    {\"name\":\"use_mid_v1\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u1) + ",\"url\":\"path:../use_mid_v1\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"use_mid_v2\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_u2) + ",\"url\":\"path:../use_mid_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"mid\":\"2.0.0\"}}\n" +
+        "  ]\n}\n"
+    assert_eq(fetch_fixture_read(fs, "diamond/mid_app/kova.lock"), expected_mid_b)
+
     // Conflicting lazy flags on the same candidate must still fail.
     fetch_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {one: {package: \"shared\", path: \"../shared\", lazy: true}, two: {package: \"shared\", path: \"../shared\", lazy: false}}}")
     fetch_bad(fetch_dependencies(root + "/diamond/app", online), "conflicting dependency selections")

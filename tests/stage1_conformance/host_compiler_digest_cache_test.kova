@@ -4,7 +4,8 @@ package main
 // hfc_file_digest_cached / hfc_shared_compiler_digest.
 import stage1.build_cas.{BuildCacheFs, build_read_cache_text_limit}
 import stage1.build_dag_json.{build_str_slice}
-import stage1.host_frontend_cache.{hfc_file_digest_cached, hfc_shared_compiler_digest}
+import stage1.host_cache_accel.{hca_portable_file_stamp}
+import stage1.host_frontend_cache.{hfc_canonical, hfc_file_digest_cached, hfc_shared_compiler_digest}
 import std.crypto.{sha256_hex}
 import std.process.{Cmd, env_or}
 
@@ -64,53 +65,91 @@ pub fn main() -> i64 {
     let sample_content = "kova-compiler-binary-payload-v1"
     root_fs.write_atomic("fake_kova", sample_content) catch { assert_msg(false, "write fake_kova"); return 1 }
     let target = root + "/fake_kova"
+    let canon_target = hfc_canonical(target)
+    assert_msg(canon_target != "", "canonical target path")
     let expected_v1 = sha256_hex(sample_content)
-    let sidecar_rel = "compiler-digest/" + sha256_hex(target) + ".v1"
+    let sidecar_rel = "compiler-digest/" + sha256_hex(canon_target) + ".v1"
 
-    // 1. Cold miss computes exact SHA-256 and populates sidecar under override dir
+    // 1. Cold miss computes exact SHA-256 and populates exact framed sidecar under override dir
     let cache_a = root + "/cache_a"
     let d1 = must_ok(hfc_file_digest_cached(target, cache_a))
     assert_eq(d1, expected_v1)
 
     let fs_a = BuildCacheFs.open(cache_a) catch { assert_msg(false, "open cache_a"); return 1 }
     defer fs_a.destroy()
+    let meta1 = must_ok(hca_portable_file_stamp(canon_target))
+    let expected_rec1 = f"v1\t{meta1.size}\t{meta1.mtime_ns}\t{expected_v1}\n"
     let rec1 = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
-    assert_msg(rec1 != "", "sidecar record written")
+    assert_eq(rec1, expected_rec1)
 
     // 2. Warm hit returns identical SHA-256
     let d2 = must_ok(hfc_file_digest_cached(target, cache_a))
     assert_eq(d2, expected_v1)
 
-    // 3. Corrupted / tampered sidecar falls back to recompute and repairs sidecar
+    // 3. Corrupted / tampered sidecars (malformed, uppercase hex, truncated hex) recompute and repair
     fs_a.write_atomic(sidecar_rel, "corrupted-frame\n") catch { assert_msg(false, "corrupt sidecar"); return 1 }
     let d3 = must_ok(hfc_file_digest_cached(target, cache_a))
     assert_eq(d3, expected_v1)
-    let rec_repaired = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
-    assert_eq(rec_repaired, rec1)
+    assert_eq(build_read_cache_text_limit(fs_a, sidecar_rel, 256), expected_rec1)
 
-    // 4. Modifying target file size & content invalidates sidecar and refreshes it
+    let upper_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let bad_upper = f"v1\t{meta1.size}\t{meta1.mtime_ns}\t{upper_hex}\n"
+    fs_a.write_atomic(sidecar_rel, bad_upper) catch { assert_msg(false, "write uppercase sidecar"); return 1 }
+    let d3_upper = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d3_upper, expected_v1)
+    assert_eq(build_read_cache_text_limit(fs_a, sidecar_rel, 256), expected_rec1)
+
+    let trunc_hex = build_str_slice(expected_v1, 0, 63)
+    let bad_trunc = f"v1\t{meta1.size}\t{meta1.mtime_ns}\t{trunc_hex}\n"
+    fs_a.write_atomic(sidecar_rel, bad_trunc) catch { assert_msg(false, "write truncated sidecar"); return 1 }
+    let d3_trunc = must_ok(hfc_file_digest_cached(target, cache_a))
+    assert_eq(d3_trunc, expected_v1)
+    assert_eq(build_read_cache_text_limit(fs_a, sidecar_rel, 256), expected_rec1)
+
+    // 4. Modifying target file size & content invalidates sidecar and refreshes exact frame
     let sample_v2 = "kova-compiler-binary-payload-v2-longer"
     let expected_v2 = sha256_hex(sample_v2)
     root_fs.write_atomic("fake_kova", sample_v2) catch { assert_msg(false, "write v2"); return 1 }
     let d4 = must_ok(hfc_file_digest_cached(target, cache_a))
     assert_eq(d4, expected_v2)
+    let meta_v2 = must_ok(hca_portable_file_stamp(canon_target))
+    let expected_rec_v2 = f"v1\t{meta_v2.size}\t{meta_v2.mtime_ns}\t{expected_v2}\n"
     let rec_v2 = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
-    assert_msg(rec_v2 != "" && rec_v2 != rec1, "sidecar refreshed on size/content change")
+    assert_eq(rec_v2, expected_rec_v2)
+    assert_msg(rec_v2 != rec1, "sidecar refreshed on size/content change")
 
-    // 5. Modifying mtime only (same size) also invalidates and recomputes cleanly
-    run_cmd3("touch", "-d", "2020-01-01 00:00:00", target)
+    // 5. Modifying mtime only (same size) also invalidates and recomputes cleanly (POSIX touch -t)
+    run_cmd3("touch", "-t", "202001010000", target)
     let d5 = must_ok(hfc_file_digest_cached(target, cache_a))
     assert_eq(d5, expected_v2)
+    let meta_mtime = must_ok(hca_portable_file_stamp(canon_target))
+    let expected_rec_mtime = f"v1\t{meta_mtime.size}\t{meta_mtime.mtime_ns}\t{expected_v2}\n"
     let rec_mtime = build_read_cache_text_limit(fs_a, sidecar_rel, 256)
-    assert_msg(rec_mtime != "" && rec_mtime != rec_v2, "sidecar refreshed on mtime change")
+    assert_eq(rec_mtime, expected_rec_mtime)
+    assert_msg(rec_mtime != rec_v2, "sidecar refreshed on mtime change")
 
-    // 6. Read-only cache directory must not cause an error
+    // 6. Negative & edge paths: non-existent path returns Err; 0-byte file returns sha256("") without sidecar
+    let missing_path = root + "/does_not_exist_kova"
+    match hfc_file_digest_cached(missing_path, cache_a) {
+        Ok(_) => { assert_msg(false, "non-existent path must fail") },
+        Err(msg) => { assert_eq(msg, "cannot resolve compiler executable") },
+    }
+    root_fs.write_atomic("empty_kova", "") catch { assert_msg(false, "write empty_kova"); return 1 }
+    let empty_target = root + "/empty_kova"
+    let canon_empty = hfc_canonical(empty_target)
+    assert_msg(canon_empty != "", "canonical empty target")
+    let empty_sidecar_rel = "compiler-digest/" + sha256_hex(canon_empty) + ".v1"
+    let d_empty = must_ok(hfc_file_digest_cached(empty_target, cache_a))
+    assert_eq(d_empty, sha256_hex(""))
+    assert_eq(build_read_cache_text_limit(fs_a, empty_sidecar_rel, 256), "")
+
+    // 7. Read-only cache directory must not cause an error
     let ro_cache = root + "/ro_cache"
     assert_eq(unsafe { chmod(ro_cache, 365) }, builtin.truncate[i32](0))
     let d_ro = must_ok(hfc_file_digest_cached(target, ro_cache))
     assert_eq(d_ro, expected_v2)
 
-    // 7. KOVA_NO_CACHE=1 bypasses sidecar read and write
+    // 8. KOVA_NO_CACHE=1 bypasses sidecar read and write
     let cache_b = root + "/cache_b"
     let _ = set_env("KOVA_NO_CACHE", "1")
     let d_nc = must_ok(hfc_file_digest_cached(target, cache_b))
@@ -119,7 +158,7 @@ pub fn main() -> i64 {
     defer fs_b.destroy()
     assert_eq(build_read_cache_text_limit(fs_b, sidecar_rel, 256), "")
 
-    // 8. hfc_shared_compiler_digest(override) succeeds and is consistent across cold/warm calls
+    // 9. hfc_shared_compiler_digest(override) succeeds and is consistent across cold/warm calls
     let _ = set_env("KOVA_NO_CACHE", "0")
     let self_cold = must_ok(hfc_shared_compiler_digest(cache_b))
     let self_warm = must_ok(hfc_shared_compiler_digest(cache_b))
