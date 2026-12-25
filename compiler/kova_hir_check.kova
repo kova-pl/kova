@@ -888,7 +888,14 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let mut val_e: ExprId = HIR_NONE
         let mut st1 = st
         if sn.data0 != AST_NONE {
-            let (ve, next_st) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, st.ret_type)
+            let mut ret_expected = st.ret_type
+            if ret_expected == HIR_NONE && st.closure_frames.len() > 0 {
+                let cf0 = st.closure_frames.index_get(st.closure_frames.len() - 1)
+                if cf0.inferred_ret_type != HIR_NONE {
+                    ret_expected = cf0.inferred_ret_type
+                }
+            }
+            let (ve, next_st) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, ret_expected)
             val_e = ve
             st1 = next_st
             let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
@@ -899,6 +906,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     cf.inferred_ret_type = vty
                     let mut cfs = st1.closure_frames
                     cfs.index_set(top_ci, cf)
+                } else if st1.ret_type == HIR_NONE &&
+                          !hir.pool.is_error_or_unknown(cf.inferred_ret_type) &&
+                          !hir.pool.types_compatible(cf.inferred_ret_type, vty) {
+                    hir.diags.error("E0202", sn.span,
+                        "return type mismatch: expected `" + hir.pool.canonical_type_key(cf.inferred_ret_type) +
+                        "`, got `" + hir.pool.canonical_type_key(vty) + "`")
                 }
             }
             if st1.ret_type != HIR_NONE && vty != HIR_NONE {
@@ -916,6 +929,19 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     "`, got `" + hir.pool.canonical_type_key(vty) + "`")
             }
             hir_check_effects_of_escape(hir, val_e, sn.span, "returned from function")
+        } else if st1.ret_type == HIR_NONE && st1.closure_frames.len() > 0 {
+            let top_ci = st1.closure_frames.len() - 1
+            let mut cf = st1.closure_frames.index_get(top_ci)
+            if cf.inferred_ret_type == HIR_NONE {
+                cf.inferred_ret_type = HIR_TID_VOID
+                let mut cfs = st1.closure_frames
+                cfs.index_set(top_ci, cf)
+            } else if !hir.pool.is_error_or_unknown(cf.inferred_ret_type) &&
+                      !hir.pool.types_compatible(cf.inferred_ret_type, HIR_TID_VOID) {
+                hir.diags.error("E0202", sn.span,
+                    "return type mismatch: expected `" + hir.pool.canonical_type_key(cf.inferred_ret_type) +
+                    "`, got `void`")
+            }
         }
         let sid = hir.alloc_stmt(HIR_STMT_RETURN, 0, st1.ret_type, sn.span, val_e, 0, 0, 0)
         return (sid, HIR_TID_VOID, st1)
@@ -1134,7 +1160,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
     }
 
     if sn.kind == AST_STMT_EXPR {
-        let (e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, HIR_NONE)
+        let stmt_expr_k = arena.node(sn.data0).kind
+        let stmt_expected = if stmt_expr_k == AST_EXPR_IF || stmt_expr_k == AST_EXPR_MATCH { HIR_TID_VOID } else { HIR_NONE }
+        let (e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, stmt_expected)
         let erow = hir.exprs.index_get(hir_i64(e))
         // Consume frontend-only `@must_use` check!
         if erow.kind == HIR_EXPR_CALL && erow.data0 != HIR_NONE && !st1.allow_must_use {
@@ -1300,10 +1328,22 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
                     }
                 }
                 if branch != AST_NONE {
-                    let (blk, _, next) = check_block(arena, stream_opt, hir, ctx, cur_st, branch, HIR_TID_VOID)
-                    cur_st = next
-                    let expr = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, inner.span, blk, 0, 0, 0)
-                    stmt_ids.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, inner.span, expr, 0, 0, 0))
+                    if is_last {
+                        let (blk, blk_ty, next) = check_block(arena, stream_opt, hir, ctx, cur_st, branch, expected)
+                        cur_st = next
+                        let expr = hir.alloc_expr(HIR_EXPR_BLOCK, 0, blk_ty, inner.span, blk, 0, 0, 0)
+                        if blk_ty == HIR_TID_VOID && (expected == HIR_NONE || expected == HIR_TID_VOID) {
+                            stmt_ids.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, inner.span, expr, 0, 0, 0))
+                        } else {
+                            tail_expr = expr
+                            block_ty = blk_ty
+                        }
+                    } else {
+                        let (blk, _, next) = check_block(arena, stream_opt, hir, ctx, cur_st, branch, HIR_TID_VOID)
+                        cur_st = next
+                        let expr = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, inner.span, blk, 0, 0, 0)
+                        stmt_ids.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, inner.span, expr, 0, 0, 0))
+                    }
                 }
                 i += 1
                 continue
@@ -1344,7 +1384,11 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
             }
         }
         if is_last && s_ast.kind == AST_STMT_EXPR {
-            let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, if expected != HIR_NONE && expected != HIR_TID_VOID { expected } else { HIR_NONE })
+            let tail_k = arena.node(s_ast.data0).kind
+            let tail_expected = if expected != HIR_NONE && expected != HIR_TID_VOID { expected }
+                else if expected == HIR_TID_VOID && (tail_k == AST_EXPR_IF || tail_k == AST_EXPR_MATCH) { HIR_TID_VOID }
+                else { HIR_NONE }
+            let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, tail_expected)
             cur_st = next_st
             let erow = hir.exprs.index_get(hir_i64(e))
             if erow.type_id == HIR_TID_VOID && (expected == HIR_NONE || expected == HIR_TID_VOID) {

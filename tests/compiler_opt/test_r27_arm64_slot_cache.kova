@@ -4,7 +4,7 @@
 package compiler_opt_r27_arm64_slot_cache_tests
 
 import stage1.direct_aarch64.arm64_isa.{
-    CodeBuf, Reg, SP, X0, X9, X10, X11, X12, X13, X16, X17,
+    CodeBuf, Reg, SP, X0, X2, X7, X9, X10, X11, X12, X13, X16, X17,
 }
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, is_pool_gp}
 import stage1.storage.bytes.{DomainBytes}
@@ -484,5 +484,61 @@ fn test_multi_round_gp_pool_alloc_and_release() -> Result[void, String] {
         }
     }
     assert_eq(final_mask, expected_mask)
+    return Ok(void)
+}
+
+@test("ABI temp registers X0..X7 are excluded from slot cache including spill path")
+fn test_abi_temp_regs_excluded_from_slot_cache() -> Result[void, String] {
+    let mut code = CodeBuf.with_capacity(256) catch err { return Err(err.message()) }
+    defer code.destroy()
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    let slot_x0 = ra.alloc_slot(8, 8)
+    let slot_x2 = ra.alloc_slot(8, 8)
+    let slot_x7 = ra.alloc_slot(8, 8)
+
+    ra.store_op_to_slot(code, Operand.Reg(X0, 8, true), slot_x0, 8, false)
+    let p0 = code.pos()
+    let r0 = ra.materialize_gp(code, Operand.Slot(slot_x0, 8, true, false), X16)
+    assert_msg(r0.eq(X16), "X0 must not be cached in slot cache")
+    assert_eq(code.pos() - p0, 4)
+    assert_eq(le_word(code.buf, p0, 4), expected_ldr_sp(X16, builtin.to[i64](slot_x0), 8, true))
+
+    ra.store_op_to_slot(code, Operand.Reg(X2, 8, true), slot_x2, 8, false)
+    let p2 = code.pos()
+    let r2 = ra.materialize_gp(code, Operand.Slot(slot_x2, 8, true, false), X16)
+    assert_msg(r2.eq(X16), "X2 must not be cached in slot cache")
+    assert_eq(code.pos() - p2, 4)
+    assert_eq(le_word(code.buf, p2, 4), expected_ldr_sp(X16, builtin.to[i64](slot_x2), 8, true))
+
+    ra.store_op_to_slot(code, Operand.Reg(X7, 8, false), slot_x7, 8, false)
+    let p7 = code.pos()
+    let r7 = ra.materialize_gp(code, Operand.Slot(slot_x7, 8, false, false), X16)
+    assert_msg(r7.eq(X16), "X7 must not be cached in slot cache")
+    assert_eq(code.pos() - p7, 4)
+    assert_eq(le_word(code.buf, p7, 4), expected_ldr_sp(X16, builtin.to[i64](slot_x7), 8, false))
+
+    // Exhaust all 5 pool GP registers (X9..X13) to force finish_gp_result(..., X2, 8, true) spill.
+    let g0 = ra.alloc_gp()
+    let g1 = ra.alloc_gp()
+    let g2 = ra.alloc_gp()
+    let g3 = ra.alloc_gp()
+    let g4 = ra.alloc_gp()
+    assert_msg(
+        g0.is_some() && g1.is_some() && g2.is_some() && g3.is_some() && g4.is_some(),
+        "exhaust all 5 pool GP registers",
+    )
+    let spilled = ra.finish_gp_result(code, X2, 8, true)
+    let ps = code.pos()
+    let rs = ra.materialize_gp(code, spilled, X16)
+    assert_msg(rs.eq(X16), "spilled 8-byte X2 result must reload via ldr instead of reusing X2")
+    assert_eq(code.pos() - ps, 4)
+
+    ra.free_gp(X9)
+    ra.free_gp(X10)
+    ra.free_gp(X11)
+    ra.free_gp(X12)
+    ra.free_gp(X13)
     return Ok(void)
 }

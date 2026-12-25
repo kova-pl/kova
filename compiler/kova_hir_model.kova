@@ -49,6 +49,24 @@ pub const HIR_SUSP_MAY: u8 = 2
 pub const HIR_XFER_SEND: u8 = 0
 pub const HIR_XFER_THREAD_BOUND: u8 = 1
 
+// Reserved file_id for HIR-synthesized AST nodes (derives, @test entrypoints).
+// Must never collide with real QueryDb / AstArena file IDs.
+pub const HIR_SYNTHETIC_FILE_ID: u16 = 65535
+
+pub fn hir_is_synthetic_file_id(file_id: u16) -> bool {
+    return file_id == HIR_SYNTHETIC_FILE_ID
+}
+
+pub fn hir_is_synthetic_span(span: AstSpan) -> bool {
+    return span.file_id == HIR_SYNTHETIC_FILE_ID
+}
+
+pub struct HirSyntheticSpanOrigin {
+    pub syn_tok_start: u32,
+    pub syn_tok_end: u32,
+    pub origin_span: AstSpan,
+}
+
 // ── HIR Statement Kinds ───────────────────────────────────────────────────────
 
 pub const HIR_STMT_EMPTY: u16 = 0
@@ -238,6 +256,8 @@ pub struct HirTypeParamBound {
     pub param_idx: u32,
     pub trait_id: DefId,
     pub trait_sym: SymId,
+    pub trait_arg_start: u32,
+    pub trait_arg_len: u32,
 }
 
 pub struct HirMonoCallSite {
@@ -259,6 +279,8 @@ pub struct HirImplDef {
     pub def_id: DefId,
     pub trait_sym: SymId,
     pub trait_arg_type_id: TypeId,
+    pub trait_arg_start: u32,
+    pub trait_arg_len: u32,
     pub target_type_id: TypeId,
     pub is_no_suspend: bool,
     pub is_imported: bool,
@@ -284,6 +306,7 @@ pub struct HirGlobal {
     pub type_id: TypeId,
     pub kind: u8,
     pub is_pub: bool,
+    pub is_imported: bool,
     pub is_const: bool,
     pub is_tls: bool,
     pub has_const_int: bool,
@@ -622,6 +645,9 @@ pub struct TypedHir {
     pub impls: DomainVec[HirImplDef],
     pub impl_head_types: DomainMap[i64, TypeId],
     pub impl_trait_ids: DomainMap[i64, DefId],
+    pub impl_type_param_lens: DomainMap[i64, u32],
+    pub impl_type_param_bounds: DomainVec[HirTypeParamBound],
+    pub impl_assoc_types: DomainMap[String, TypeId],
     pub rodata_blobs: DomainVec[HirRodataBlob],
     pub rodata_bytes: DomainVec[u8],
     pub globals: DomainVec[HirGlobal],
@@ -644,6 +670,7 @@ pub struct TypedHir {
     pub imported_shared_monos: DomainMap[String, bool],
     pub extra_u32: DomainVec[u32],
     pub diags: HirDiagnostics,
+    pub synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin],
     // Annotation stripping audit counters (zero raw frontend annotations retained!)
     pub stripped_frontend_annotations: u32,
     pub preserved_abi_flags_count: u32,
@@ -680,6 +707,9 @@ impl TypedHir {
             impls: DomainVec[HirImplDef].with_capacity(8),
             impl_head_types: DomainMap[i64, TypeId].with_capacity(8),
             impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
+            impl_type_param_lens: DomainMap[i64, u32].with_capacity(8),
+            impl_type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(8),
+            impl_assoc_types: DomainMap[String, TypeId].with_capacity(8),
             rodata_blobs: DomainVec[HirRodataBlob].with_capacity(4),
             rodata_bytes: DomainVec[u8].with_capacity(64),
             globals: DomainVec[HirGlobal].with_capacity(8),
@@ -702,6 +732,7 @@ impl TypedHir {
             imported_shared_monos: DomainMap[String, bool].with_capacity(16),
             extra_u32: DomainVec[u32].with_capacity(128),
             diags: HirDiagnostics.new(),
+            synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin].with_capacity(4),
             stripped_frontend_annotations: 0,
             preserved_abi_flags_count: 0,
             xpkg_site_index_builds: 0,
@@ -728,6 +759,9 @@ impl TypedHir {
         self.impls.destroy()
         self.impl_head_types.destroy()
         self.impl_trait_ids.destroy()
+        self.impl_type_param_lens.destroy()
+        self.impl_type_param_bounds.destroy()
+        self.impl_assoc_types.destroy()
         self.rodata_blobs.destroy()
         self.rodata_bytes.destroy()
         self.globals.destroy()
@@ -749,6 +783,33 @@ impl TypedHir {
         self.imported_shared_monos.destroy()
         self.extra_u32.destroy()
         self.diags.destroy()
+        self.synthetic_span_origins.destroy()
+    }
+
+    pub fn record_synthetic_span_origin(self, syn_span: AstSpan, origin_span: AstSpan) -> void {
+        if !hir_is_synthetic_span(syn_span) || hir_is_synthetic_span(origin_span) { return }
+        self.synthetic_span_origins.push(HirSyntheticSpanOrigin {
+            syn_tok_start: syn_span.tok_start,
+            syn_tok_end: syn_span.tok_end,
+            origin_span: origin_span,
+        })
+    }
+
+    pub fn resolve_synthetic_origin(self, span: AstSpan) -> Option[AstSpan] {
+        if !hir_is_synthetic_span(span) { return Some(span) }
+        let mut i: i64 = 0
+        while i < self.synthetic_span_origins.len() {
+            let entry = self.synthetic_span_origins.index_get(i)
+            if span.tok_start >= entry.syn_tok_start &&
+                (span.tok_start < entry.syn_tok_end ||
+                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) {
+                if !hir_is_synthetic_span(entry.origin_span) {
+                    return Some(entry.origin_span)
+                }
+            }
+            i += 1
+        }
+        return None
     }
 
     pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
@@ -862,7 +923,41 @@ impl TypedHir {
         return false
     }
 
-    fn find_trait_impl_method_exact_ty(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+    fn impl_matches_trait_args_with_bindings(self, im: HirImplDef, req_args: DomainVec[u32], bindings: DomainMap[i64, TypeId]) -> bool {
+        if req_args.len() == 0 { return true }
+        if hir_i64(im.trait_arg_len) == req_args.len() {
+            let mut k: i64 = 0
+            while k < req_args.len() {
+                let idx = hir_i64(im.trait_arg_start) + k
+                if idx >= self.extra_u32.len() { return false }
+                let im_arg = self.extra_u32.index_get(idx)
+                let req_arg = req_args.index_get(k)
+                if hir_type_contains_param(self.pool, im_arg) {
+                    if !hir_match_impl_head_rec(self.pool, im_arg, req_arg, bindings) {
+                        return false
+                    }
+                } else if im_arg != req_arg &&
+                   !str_eq(self.pool.canonical_type_key(im_arg), self.pool.canonical_type_key(req_arg)) {
+                    return false
+                }
+                k += 1
+            }
+            return true
+        }
+        if im.trait_arg_len == 0 && req_args.len() == 1 && im.trait_arg_type_id != HIR_NONE {
+            let req_arg = req_args.index_get(0)
+            if hir_type_contains_param(self.pool, im.trait_arg_type_id) {
+                return hir_match_impl_head_rec(self.pool, im.trait_arg_type_id, req_arg, bindings)
+            }
+            if im.trait_arg_type_id == req_arg ||
+               str_eq(self.pool.canonical_type_key(im.trait_arg_type_id), self.pool.canonical_type_key(req_arg)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn find_trait_impl_method_exact_ty_with_args(self, trait_id: DefId, type_id: TypeId, method_name: String, req_args: DomainVec[u32]) -> DefId {
         if trait_id == HIR_NONE || type_id == HIR_NONE { return HIR_NONE }
         let trow = self.pool.type_row(type_id)
         let base_tid = if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < self.types.len() {
@@ -876,6 +971,7 @@ impl TypedHir {
                 i += 1
                 continue
             }
+            let bindings = DomainMap[i64, TypeId].with_capacity(4)
             let mut is_exact = false
             let mut is_gen = false
             if let Some(head_tid) = self.impl_head_types.get(hir_i64(im.def_id)) {
@@ -883,11 +979,9 @@ impl TypedHir {
                    str_eq(self.pool.canonical_type_key(head_tid), self.pool.canonical_type_key(type_id)) {
                     is_exact = true
                 } else if hir_type_contains_param(self.pool, head_tid) {
-                    let bindings = DomainMap[i64, TypeId].with_capacity(4)
                     if hir_match_impl_head_rec(self.pool, head_tid, type_id, bindings) {
                         is_gen = true
                     }
-                    bindings.destroy()
                 }
             } else {
                 if im.target_type_id == type_id ||
@@ -901,7 +995,13 @@ impl TypedHir {
                     }
                 }
             }
-            if is_exact || is_gen {
+            let args_ok = if (is_exact || is_gen) && req_args.len() > 0 {
+                self.impl_matches_trait_args_with_bindings(im, req_args, bindings)
+            } else {
+                is_exact || is_gen
+            }
+            bindings.destroy()
+            if args_ok {
                 let mut mi: i64 = 0
                 while mi < hir_i64(im.method_len) {
                     let fid = self.extra_u32.index_get(hir_i64(im.method_start) + mi)
@@ -921,9 +1021,9 @@ impl TypedHir {
         return generic_match
     }
 
-    pub fn find_trait_impl_method(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+    pub fn find_trait_impl_method_with_args(self, trait_id: DefId, type_id: TypeId, method_name: String, req_args: DomainVec[u32]) -> DefId {
         if trait_id == HIR_NONE || type_id == HIR_NONE { return HIR_NONE }
-        let direct = self.find_trait_impl_method_exact_ty(trait_id, type_id, method_name)
+        let direct = self.find_trait_impl_method_exact_ty_with_args(trait_id, type_id, method_name, req_args)
         if direct != HIR_NONE { return direct }
         let mut cur = type_id
         let mut depth: i64 = 0
@@ -931,7 +1031,7 @@ impl TypedHir {
             let r = self.pool.type_row(cur)
             if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
                 cur = r.first
-                let hit = self.find_trait_impl_method_exact_ty(trait_id, cur, method_name)
+                let hit = self.find_trait_impl_method_exact_ty_with_args(trait_id, cur, method_name, req_args)
                 if hit != HIR_NONE { return hit }
                 depth += 1
             } else {
@@ -939,6 +1039,12 @@ impl TypedHir {
             }
         }
         return HIR_NONE
+    }
+
+    pub fn find_trait_impl_method(self, trait_id: DefId, type_id: TypeId, method_name: String) -> DefId {
+        let empty = DomainVec[u32].with_capacity(0)
+        defer empty.destroy()
+        return self.find_trait_impl_method_with_args(trait_id, type_id, method_name, empty)
     }
 
     pub fn find_type_def(self, def_id: DefId) -> Option[HirTypeDef] {
@@ -985,6 +1091,31 @@ impl TypedHir {
         return HIR_NONE
     }
 
+    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> i64 {
+        let mut bi: i64 = 0
+        while bi < self.type_param_bounds.len() {
+            let b = self.type_param_bounds.index_get(bi)
+            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
+                let tidx = hir_i64(b.trait_id)
+                if tidx >= 0 && tidx < self.traits.len() {
+                    let tr = self.traits.index_get(tidx)
+                    let mut mi: i64 = 0
+                    while mi < hir_i64(tr.method_len) {
+                        let tm_idx = tr.method_start + hir_u32(mi)
+                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
+                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
+                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
+                            return bi
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            bi += 1
+        }
+        return -1
+    }
+
     pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> u32 {
         let mut bi: i64 = 0
         while bi < self.type_param_bounds.len() {
@@ -1015,6 +1146,25 @@ impl TypedHir {
         while bi < self.type_param_bounds.len() {
             if self.type_param_bounds.index_get(bi).owner_fn_id == fn_id {
                 return true
+            }
+            bi += 1
+        }
+        return false
+    }
+
+    pub fn fn_has_unresolved_trait_bound(self, fn_id: DefId) -> bool {
+        let mut bi: i64 = 0
+        while bi < self.type_param_bounds.len() {
+            let b = self.type_param_bounds.index_get(bi)
+            if b.owner_fn_id == fn_id && b.trait_id == HIR_NONE {
+                let tname = self.pool.sym_text(b.trait_sym)
+                let is_builtin = str_eq(tname, "Copy") || str_eq(tname, "Send") || str_eq(tname, "Sync") ||
+                    str_eq(tname, "Drop") || str_eq(tname, "Sized") ||
+                    str_eq(tname, "BitwiseCopy") || str_eq(tname, "AnyBitPattern") || str_eq(tname, "NoPadding") ||
+                    str_eq(tname, "std.prelude.Copy") || str_eq(tname, "std.prelude.Send") ||
+                    str_eq(tname, "std.prelude.Sync") || str_eq(tname, "std.prelude.Drop") ||
+                    str_eq(tname, "std.prelude.Sized")
+                if !is_builtin { return true }
             }
             bi += 1
         }

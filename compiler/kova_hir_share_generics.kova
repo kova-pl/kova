@@ -657,7 +657,7 @@ fn sg_encode_body_inner(hir: TypedHir, f: HirFunc, body: HirBody, ectx: SgEncCtx
     while bi < bounds.len() {
         let b = bounds.index_get(bi)
         sg_put_u32(buf, b.param_idx)?
-        sg_put_str(buf, hir.pool.sym_text(b.trait_sym))?
+        sg_put_str(buf, hir_format_bound_trait_with_args(hir, b))?
         bi += 1
     }
 
@@ -1122,13 +1122,51 @@ fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId
     while bi < hir_i64(bound_n) {
         let (pidx, rb1) = sg_read_u32(r)?
         let (tname, rb2) = sg_read_str(rb1)?; r = rb2
-        let tid = ctx.trait_by_name.get(tname) ?? HIR_NONE
-        hir.type_param_bounds.push(HirTypeParamBound {
-            owner_fn_id: fn_def_id,
-            param_idx: pidx,
-            trait_id: tid,
-            trait_sym: hir.pool.intern_sym(tname),
-        })
+        let b_args = DomainVec[u32].with_capacity(4)
+        let (base_tname, tid) = hir_parse_bound_trait_and_args(hir, ctx, tname, b_args)
+        let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
+        let ba_len = hir_u32(b_args.len())
+        let mut matched = false
+        let mut ei: i64 = 0
+        while ei < hir.type_param_bounds.len() {
+            let mut eb = hir.type_param_bounds.index_get(ei)
+            if eb.owner_fn_id == fn_def_id && eb.param_idx == pidx && eb.trait_id == tid {
+                if eb.trait_arg_len == 0 && ba_len > 0 {
+                    eb.trait_arg_start = ba_start
+                    eb.trait_arg_len = ba_len
+                    let mut bref = hir.type_param_bounds
+                    bref.index_set(ei, eb)
+                    matched = true
+                    break
+                } else if eb.trait_arg_len == ba_len {
+                    let mut same = true
+                    let mut ak: i64 = 0
+                    while ak < b_args.len() {
+                        if hir.extra_u32.index_get(hir_i64(eb.trait_arg_start) + ak) != b_args.index_get(ak) {
+                            same = false
+                            break
+                        }
+                        ak += 1
+                    }
+                    if same {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            ei += 1
+        }
+        b_args.destroy()
+        if !matched {
+            hir.type_param_bounds.push(HirTypeParamBound {
+                owner_fn_id: fn_def_id,
+                param_idx: pidx,
+                trait_id: tid,
+                trait_sym: hir.pool.intern_sym(base_tname),
+                trait_arg_start: ba_start,
+                trait_arg_len: ba_len,
+            })
+        }
         bi += 1
     }
 

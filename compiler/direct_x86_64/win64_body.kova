@@ -24,7 +24,7 @@ import stage1.direct_x86_64.x64_isa.{
 }
 import stage1.pir.cbpir_format.{
     CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
-    CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
+    CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
     CBPIR_IF_SCOPED, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
     CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
@@ -83,6 +83,7 @@ struct Win64Body {
     ret: X64CallPlan,
     hidden: i64,
     failure: Win64Slot,
+    allow_internal_weak: bool,
 }
 
 fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Win64Slot, DirectError] {
@@ -97,6 +98,17 @@ fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size:
         let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
         c.load_mem(reg_r11(), src, from + i, n, false)
         c.store_mem(reg_r11(), dst, to + i, n)
+        i += n
+    }
+}
+
+fn zero_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, size: i64) {
+    c.mov_ri64(reg_rax(), 0)
+    let mut i: i64 = 0
+    while i < size {
+        let left = size - i
+        let n = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+        c.store_mem(reg_rax(), dst, to + i, n)
         i += n
     }
 }
@@ -146,9 +158,18 @@ fn link_name(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[String, DirectError] 
     return Ok(link)
 }
 
-fn supported(f: CbpirFuncDecl) -> Result[void, DirectError] {
+fn is_internal_weak_fn(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> bool {
+    return allow_internal_weak && fn_id != cur.entry_fn_id && (f.flags & CBPIR_FN_WEAK_ODR) != 0 &&
+        (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+        f.export_sym == CBPIR_NONE && f.pod_index != CBPIR_NONE
+}
+
+fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> Result[void, DirectError] {
     if (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0 {
         return Err(DirectError.Fallback("special function ABI"))
+    }
+    if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_weak_fn(cur, fn_id, f, allow_internal_weak) {
+        return Err(DirectError.Fallback("Win64 COFF weak_odr COMDAT"))
     }
     return Ok(void)
 }
@@ -171,7 +192,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
             name == "print_f64" || name == "trap" || name == "assert_eq" { name = "keel_" + name }
     } else {
         let f = cur.func_row(u32_to_i64(ins.op2))?
-        supported(f)?
+        supported(cur, ins.op2, f, b.allow_internal_weak)?
         external = (f.flags & CBPIR_FN_EXTERN) != 0
         name = link_name(cur, f)?
     }
@@ -377,8 +398,7 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
 fn wrap(b: Win64Body, dst: Win64Slot, kind: u32, v: Win64Slot) -> Result[void, DirectError] {
     let c = b.code
     let sp = reg_rsp()
-    c.mov_ri64(reg_rax(), 0)
-    for i in 0..((dst.size + 7) / 8) { c.store_mem(reg_rax(), sp, dst.off + i * 8, 8) }
+    zero_bytes(c, sp, dst.off, dst.size)
     if kind == CBPIR_WRAP_NONE {
         if b.cur.niche_opt(dst.tid) {
             let t = b.cur.type_row(dst.tid)?
@@ -721,8 +741,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let args = DomainVec[TaggedArg].new()
         defer args.drop()
         if tagged { cur.parse_tagged_args(ins.op0, ins.op1, args)? }
-        c.mov_ri64(a, 0)
-        for i in 0..((dst.size + 7) / 8) { c.store_mem(a, sp, dst.off + i * 8, 8) }
+        zero_bytes(c, sp, dst.off, dst.size)
         initialize_niche_defaults(b, dst)?
         let count = if tagged { (args.len() - 1) / 2 } else { u32_to_i64(ins.op1) }
         for i in 0..count {
@@ -957,18 +976,18 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
     return Ok(dst)
 }
 
-fn finish(unit: ObjUnit, c: X64CodeBuf, plan: X64ProloguePlan, name: String) -> Result[void, DirectError] {
+fn finish(unit: ObjUnit, c: X64CodeBuf, plan: X64ProloguePlan, name: String, is_global: bool) -> Result[void, DirectError] {
     x64_emit_epilogue(c, plan)
     c.patch_branches()?
     unit.text.append_bytes(c.buf) catch { return Err(DirectError.Encode("oom x64 text")) }
     for i in 0..c.relocs.len() { unit.text_relocs.push(c.relocs.index_get(i)) }
-    let _ = unit.define_func(name, true, c.base_offset, c.pos())
+    let _ = unit.define_func(name, is_global, c.base_offset, c.pos())
     unit.add_unwind_info(x64_finalize_unwind(plan, unit.text.len()), plan.unwind_ops)
     return Ok(void)
 }
 
-fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) -> Result[void, DirectError] {
-    supported(f)?
+fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, allow_internal_weak: bool) -> Result[void, DirectError] {
+    supported(cur, pod.fn_id, f, allow_internal_weak)?
     let name = link_name(cur, f)?
     let ret = x64_assign_func_plan(cur, DirectAbi.Win64, f)?
     defer ret.destroy()
@@ -1022,10 +1041,11 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
         transfer(c, ret.param_locs.index_get(i), locals.index_get(i).slot, true, false)?
     }
     let b = Win64Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
-        locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure }
+        locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure,
+        allow_internal_weak: allow_internal_weak }
     let _ = block(b, pod.entry_block)?
     c.bind_label(b.exit_label)
-    finish(unit, c, plan, name)?
+    finish(unit, c, plan, name, !is_internal_weak_fn(cur, pod.fn_id, f, allow_internal_weak))?
     if f.export_sym != CBPIR_NONE {
         let alias = cur.sym_str(f.export_sym)?
         if alias != name { let _ = unit.define_func(alias, true, c.base_offset, c.pos()) }
@@ -1035,13 +1055,14 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
 
 pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions) -> Result[void, DirectError] {
     if cur.global_count != 0 { return Err(DirectError.Fallback("Win64 globals")) }
+    let allow_internal_weak = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
         let id = u32_to_i64(pod.fn_id)
         if !direct_shard_contains(opts.shard_fns, id) { continue }
         let f = cur.func_row(id)?
         if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
-        function(cur, unit, f, pod) catch err {
+        function(cur, unit, f, pod, allow_internal_weak) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(f.name_sym)?)))
             }
@@ -1064,7 +1085,7 @@ pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions) ->
         c.call_sym(unit.intern_sym("keel_rt_domain_shutdown"))
         if cur.is_void(f.ret_type) { c.mov_ri64(reg_rax(), 0) }
         else { c.load_mem(reg_rax(), reg_rsp(), 32, 4, false) }
-        finish(unit, c, plan, "main")?
+        finish(unit, c, plan, "main", true)?
     }
     return Ok(void)
 }

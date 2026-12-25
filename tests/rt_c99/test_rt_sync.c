@@ -2556,6 +2556,167 @@ static void test_stackless_uninterruptible_drains(void) {
     keel_ws_sched_destroy(ws);
 }
 
+typedef struct {
+    uint32_t park_kind;
+    uint64_t deadline_ns;
+    TestSemaphore child_parking;
+    TEST_ATOMIC(bool) child_exited;
+    TEST_ATOMIC(bool) saw_canceled;
+    TEST_ATOMIC(bool) io_ready;
+    int64_t last_status;
+} SlLinkedParkCancelArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlLinkedParkCancelArg* arg;
+} SlLinkedParkCancelFrame;
+
+static int32_t sl_linked_park_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlLinkedParkCancelFrame* f = (SlLinkedParkCancelFrame*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        test_semaphore_post(&f->arg->child_parking);
+        return keel_sl_park_commit(ctx, f->arg->park_kind, f->arg->deadline_ns, NULL, NULL);
+    }
+    if (!keel_task_is_canceled()) {
+        return keel_sl_park_commit(ctx, f->arg->park_kind, f->arg->deadline_ns, NULL, NULL);
+    }
+    f->arg->last_status = keel_sl_last_status();
+    test_store_explicit(&f->arg->saw_canceled, true, TEST_RELEASE);
+    test_store_explicit(&f->arg->child_exited, true, TEST_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_linked_park_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_linked_park_child_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlLinkedParkCancelFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlLinkedParkCancelArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_linked_park_child_resume, sl_linked_park_child_destroy,
+                         "sl_linked_park_child", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    int64_t scope;
+    int32_t result;
+    TestSemaphore join_armed;
+    TEST_ATOMIC(bool) parent_done;
+} SlLinkedJoinParentArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlLinkedJoinParentArg* arg;
+} SlLinkedJoinParentFrame;
+
+static int32_t sl_linked_join_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlLinkedJoinParentFrame* f = (SlLinkedJoinParentFrame*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        test_semaphore_post(&f->arg->join_armed);
+        if (keel_sl_vscope_join_init(ctx, f->arg->scope, &f->arg->result))
+            return KEEL_POLL_TAILCALL;
+    }
+    test_store_explicit(&f->arg->parent_done, true, TEST_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_linked_join_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_linked_join_parent_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlLinkedJoinParentFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlLinkedJoinParentArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_linked_join_parent_resume, sl_linked_join_parent_destroy,
+                         "sl_linked_join_parent", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_stackless_scope_cancel_linked_park(void) {
+    const struct {
+        uint32_t park_kind;
+        bool with_long_deadline;
+    } cases[] = {
+        {KEEL_SL_PARK_REACTOR, false},
+        {KEEL_SL_PARK_OFFLOAD, false},
+        {KEEL_SL_PARK_REACTOR, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const keel_sl_stats_t before = keel_sl_global_stats();
+        int64_t mgr = keel_vthread_isolated_create(2, 64);
+        CHECK(0, mgr != 0);
+        int64_t scope = keel_vthread_scope_create(mgr, 0);
+        CHECK(0, scope != 0);
+        keel_sl_sched_t* parent_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, parent_sched != NULL);
+
+        SlLinkedParkCancelArg child_arg;
+        memset(&child_arg, 0, sizeof(child_arg));
+        child_arg.park_kind = cases[i].park_kind;
+        child_arg.deadline_ns = cases[i].with_long_deadline ? (uint64_t)after(10 * second) : 0;
+        child_arg.last_status = -99;
+        test_semaphore_init(&child_arg.child_parking);
+        test_init(&child_arg.child_exited, false);
+        test_init(&child_arg.saw_canceled, false);
+        test_init(&child_arg.io_ready, false);
+
+        SlLinkedJoinParentArg parent_arg;
+        memset(&parent_arg, 0, sizeof(parent_arg));
+        parent_arg.scope = scope;
+        parent_arg.result = -99;
+        test_semaphore_init(&parent_arg.join_armed);
+        test_init(&parent_arg.parent_done, false);
+
+        CHECK(0, keel_vscope_spawn_stackless(scope, sl_linked_park_child_init, &child_arg, NULL) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(parent_sched, sl_linked_join_parent_init, &parent_arg, NULL) == 0);
+
+        CHECK(0, test_semaphore_wait(&child_arg.child_parking, (uint64_t)after(5 * second)));
+        CHECK(0, test_semaphore_wait(&parent_arg.join_armed, (uint64_t)after(5 * second)));
+        /* Let the child transition to PARKED + T_WAIT_LINKED before cancelling the scope. */
+        sleep_ms(20);
+        CHECK(0, !test_load_explicit(&child_arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, !test_load_explicit(&parent_arg.parent_done, TEST_ACQUIRE));
+
+        keel_vthread_scope_cancel(scope);
+        CHECK(0, keel_sl_sched_wait_idle(parent_sched, after(2 * second)) == 1);
+        CHECK(0, test_load_explicit(&parent_arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&child_arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&child_arg.saw_canceled, TEST_ACQUIRE));
+        CHECK(0, !test_load_explicit(&child_arg.io_ready, TEST_ACQUIRE));
+        CHECK(0, parent_arg.result == -1);
+        CHECK(0, child_arg.last_status == 1);
+
+        keel_sl_sched_destroy(parent_sched);
+        keel_vthread_scope_destroy(scope);
+        CHECK(0, keel_vthread_destroy_checked(mgr) == 0);
+        test_semaphore_destroy(&parent_arg.join_armed);
+        test_semaphore_destroy(&child_arg.child_parking);
+
+        const keel_sl_stats_t after_stats = keel_sl_global_stats();
+        CHECK(0, after_stats.active == before.active);
+        CHECK(0, after_stats.frame_bytes_live == before.frame_bytes_live);
+    }
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -2592,5 +2753,6 @@ int main(void) {
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     test_stackless_select_cancel_descriptor_lifetime();
     test_stackless_uninterruptible_drains();
+    test_stackless_scope_cancel_linked_park();
     return 0;
 }

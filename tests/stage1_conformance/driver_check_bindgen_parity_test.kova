@@ -12,6 +12,7 @@ import driver_cli
 import driver_check
 import driver_c_bindgen
 import runtime_abi
+import stage1.storage.vec.{DomainVec}
 import std.collections.{Vec}
 import std.json.{json_get_i64, json_get_string}
 import std.os.{args}
@@ -24,16 +25,16 @@ extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) ->
 extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
 
-fn parity_vec[T]() -> Vec[T] {
-    return Vec[T].try_owned_with_capacity(0) ?? { assert_msg(false, "owned fixture vector"); parity_vec[T]() }
+fn parity_vec[T]() -> DomainVec[T] {
+    return DomainVec[T].try_owned_with_capacity(0) ?? { assert_msg(false, "owned fixture vector"); parity_vec[T]() }
 }
 fn parity_ok[T](result: Result[T, String]) -> T {
     return result catch error { assert_msg(false, error); parity_ok(result) }
 }
-fn parity_records_destroy(records: Vec[CHeaderRecord]) {
+fn parity_records_destroy(records: DomainVec[CHeaderRecord]) {
     for record in records { let fields = record.fields; fields.drop() }; records.drop()
 }
-fn parity_exports_destroy(exports: Vec[CHeaderExport]) {
+fn parity_exports_destroy(exports: DomainVec[CHeaderExport]) {
     for function in exports { let params = function.params; params.drop() }; exports.drop()
 }
 fn parity_header() -> String {
@@ -43,25 +44,32 @@ fn parity_header() -> String {
     envelope.push(CHeaderField { name: "nodes", type_name: "[2]Node" })
     node.push(CHeaderField { name: "next", type_name: "*Node" })
     node.push(CHeaderField { name: "value", type_name: "i32" })
-    node.push(CHeaderField { name: "label", type_name: "String" })
+    node.push(CHeaderField { name: "label", type_name: "*const u8" })
     records.push(CHeaderRecord { name: "Envelope", fields: envelope, repr_c: true })
     records.push(CHeaderRecord { name: "Node", fields: node, repr_c: true })
     let params = parity_vec[CHeaderField]()
     params.push(CHeaderField { name: "nodes", type_name: "*[2]Node" })
     params.push(CHeaderField { name: "cursor", type_name: "*mut *Node" })
-    params.push(CHeaderField { name: "label", type_name: "*String" })
+    params.push(CHeaderField { name: "label", type_name: "String" })
+    params.push(CHeaderField { name: "tags", type_name: "**u8" })
     exports.push(CHeaderExport { symbol: "visit", result: "*Node", params: params })
     let header = parity_ok(driver_emit_c_header(records, exports, false))
-    assert_msg(contains(header, "const Node *next;"), "Keel read-only pointer")
+    assert_msg(contains(header, "const Node *next;"), "Kova read-only pointer")
+    assert_msg(contains(header, "const uint8_t *label;"), "pointer-sized C struct string field")
     assert_msg(contains(header, "const Node (*nodes)[2]"), "pointer to array")
     assert_msg(contains(header, "const Node **cursor"), "pointer qualifier belongs to the pointee")
-    assert_msg(contains(header, "const char * const *label"), "String pointee constness")
+    assert_msg(contains(header, "const char *label"), "top-level String parameter")
+    assert_msg(contains(header, "const uint8_t * const *tags"), "nested pointer pointee constness")
     assert_msg(contains(header, "const Node *visit("), "read-only pointer result")
     let Some(producer) = find_byte_offset(header, "struct Node {", 0) else { assert_msg(false, "Node definition"); return "" }
     let Some(consumer) = find_byte_offset(header, "struct Envelope {", 0) else { assert_msg(false, "Envelope definition"); return "" }
     assert_msg(producer < consumer, "complete record before its array consumer")
     assert_msg(parity_ok(driver_emit_c_header(records, exports, false)) == header, "repeatable generation borrows input")
-    assert_eq(records.len(), 2); assert_eq(params.len(), 3)
+    assert_eq(records.len(), 2); assert_eq(params.len(), 4)
+    let bound = parity_ok(driver_bind_c_header(header, "parity.h"))
+    assert_msg(contains(bound, "pub label: *const u8\n"), "bindgen keeps struct string field pointer-sized")
+    assert_msg(contains(bound, "label: String"), "bindgen bridges top-level const char* param")
+    assert_msg(contains(bound, "tags: *const *const u8"), "bindgen preserves nested pointer constness")
     return header
 }
 fn parity_header_errors() {
@@ -72,7 +80,8 @@ fn parity_header_errors() {
     let params = parity_vec[CHeaderField]()
     exports.push(CHeaderExport { symbol: "api", result: "void", params: params })
     for ty in ["void", "[0]u8", "[]u8", "[-1]u8", "[9223372036854775808]u8", "[2]void", "*", "*mut Missing",
-        "*mut [2]Record", "[2]Record", "Result[i32,String]", "ref i32", "u8; injected"] {
+        "*mut [2]Record", "[2]Record", "Result[i32,String]", "ref i32", "u8; injected",
+        "String", "[2]String", "*String", "*const String"] {
         fields.set(0, CHeaderField { name: "data", type_name: ty })
         assert_msg(driver_emit_c_header(records, exports, false).is_err(), "reject unsupported or cyclic C field")
     }
@@ -80,7 +89,7 @@ fn parity_header_errors() {
     assert_msg(driver_emit_c_header(records, exports, false).is_ok(), "array of pointers permits recursion")
     fields.set(0, CHeaderField { name: "data", type_name: "i32" })
     for ty in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool", "char",
-        "String", "*void", "*mut void", "*const i32", "[2][3]u8", "[2]*Record"] {
+        "*const u8", "*mut u8", "*void", "*mut void", "*const i32", "[2][3]u8", "[2]*Record"] {
         fields.set(0, CHeaderField { name: "data", type_name: ty })
         assert_msg(driver_emit_c_header(records, exports, false).is_ok(), "supported C scalar or declarator")
     }
@@ -94,11 +103,14 @@ fn parity_header_errors() {
         assert_msg(driver_emit_c_header(records, exports, false).is_err(), "parameter name validation")
         let _removed = params.pop()
     }
-    for ty in ["void", "[2]u8", "[]u8"] {
+    for ty in ["void", "[2]u8", "[]u8", "*String"] {
         params.push(CHeaderField { name: "arg", type_name: ty })
         assert_msg(driver_emit_c_header(records, exports, false).is_err(), "invalid parameter object type")
         let _removed = params.pop()
     }
+    params.push(CHeaderField { name: "arg", type_name: "String" })
+    assert_msg(driver_emit_c_header(records, exports, false).is_ok(), "top-level String parameter allowed")
+    let _removed_str = params.pop()
     exports.set(0, CHeaderExport { symbol: "api", result: "[2]u8", params: params })
     assert_msg(driver_emit_c_header(records, exports, false).is_err(), "array return rejected")
     exports.set(0, CHeaderExport { symbol: "Record", result: "void", params: params })
@@ -108,6 +120,50 @@ fn parity_header_errors() {
     assert_msg(driver_emit_c_header(records, exports, false).is_err(), "repr(c) required")
     records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
     fields.clear(); assert_msg(driver_emit_c_header(records, exports, false).is_err(), "empty C99 record")
+}
+fn parity_header_layout_asserts() {
+    let exports = parity_vec[CHeaderExport](); defer parity_exports_destroy(exports)
+    let empty_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(empty_records)
+    assert_msg(driver_emit_c_header(empty_records, exports, true).is_ok(), "empty layout_asserts remains ok")
+
+    let missing_size_fields = parity_vec[CHeaderField]()
+    missing_size_fields.push(CHeaderField { name: "data", type_name: "u32", offset: 0 })
+    let missing_size_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(missing_size_records)
+    missing_size_records.push(CHeaderRecord { name: "MissingSize", fields: missing_size_fields, repr_c: true })
+    assert_msg(driver_emit_c_header(missing_size_records, exports, true).is_err(), "layout_asserts requires size when offsets supplied")
+
+    let missing_offset_fields = parity_vec[CHeaderField]()
+    missing_offset_fields.push(CHeaderField { name: "data", type_name: "u32" })
+    let missing_offset_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(missing_offset_records)
+    missing_offset_records.push(CHeaderRecord { name: "MissingOffset", fields: missing_offset_fields, repr_c: true, size: 4 })
+    assert_msg(driver_emit_c_header(missing_offset_records, exports, true).is_err(), "layout_asserts requires offsets when size supplied")
+
+    let fallback_fields = parity_vec[CHeaderField]()
+    fallback_fields.push(CHeaderField { name: "data", type_name: "u32" })
+    let fallback_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(fallback_records)
+    fallback_records.push(CHeaderRecord { name: "FallbackLayout", fields: fallback_fields, repr_c: true })
+    let fallback_header = parity_ok(driver_emit_c_header(fallback_records, exports, true))
+    assert_msg(contains(fallback_header, "#if UINTPTR_MAX == UINT64_MAX"), "fallback layout guarded for 64-bit")
+    assert_msg(contains(fallback_header, "_Static_assert(sizeof(FallbackLayout) == 4, \"FallbackLayout size\");"), "fallback sizeof assert")
+    assert_msg(contains(fallback_header, "_Static_assert(offsetof(FallbackLayout, data) == 0, \"FallbackLayout.data offset\");"), "fallback offsetof assert")
+
+    let packed_fields = parity_vec[CHeaderField]()
+    packed_fields.push(CHeaderField { name: "tag", type_name: "u8", offset: 0 })
+    packed_fields.push(CHeaderField { name: "value", type_name: "u32", offset: 1 })
+    let packed_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(packed_records)
+    packed_records.push(CHeaderRecord { name: "PackedHeader", fields: packed_fields, repr_c: true, size: 5, alignment: 1, packed: true })
+    let header = parity_ok(driver_emit_c_header(packed_records, exports, true))
+    assert_msg(contains(header, "} __attribute__((packed));"), "packed attribute emitted")
+    assert_msg(contains(header, "_Static_assert(sizeof(PackedHeader) == 5, \"PackedHeader size\");"), "numeric sizeof assert")
+    assert_msg(contains(header, "_Static_assert(_Alignof(PackedHeader) == 1, \"PackedHeader alignment\");"), "numeric alignof assert")
+    assert_msg(contains(header, "_Static_assert(offsetof(PackedHeader, value) == 1, \"PackedHeader.value offset\");"), "numeric offsetof assert")
+    assert_msg(!contains(header, "sizeof(PackedHeader) == sizeof(struct PackedHeader)"), "no tautological static_assert")
+
+    let bad_fields = parity_vec[CHeaderField]()
+    bad_fields.push(CHeaderField { name: "x", type_name: "u32", offset: 0 })
+    let bad_records = parity_vec[CHeaderRecord](); defer parity_records_destroy(bad_records)
+    bad_records.push(CHeaderRecord { name: "BadCombo", fields: bad_fields, repr_c: true, size: 4, alignment: 8, packed: true })
+    assert_msg(driver_emit_c_header(bad_records, exports, false).is_err(), "packed with alignment > 1 rejected")
 }
 fn parity_graph() {
     let snapshot = "{\"files\":[" +
@@ -153,7 +209,7 @@ fn parity_diagnostics() {
     report.outcomes.push(outcome); defer driver_check_report_destroy(report)
     assert_msg(!outcome.passed, "error fails target"); assert_eq(outcome.lints.len(), 1)
     let text = driver_check_human(report)
-    assert_msg(contains(text, "dep.kova:3:4: error[E0202]: bad \"value\"\n (use i64)"), "human diagnostic and hint")
+    assert_msg(contains(text, "dep.kova:3:4: error[E0202]: bad \"value\"\n (hint: use i64)"), "human diagnostic and hint")
     assert_msg(ends_with(text, "checked 1 target(s): 0 passed, 1 failed\n"), "human counts")
     let json = driver_check_json(report)
     assert_msg((json_get_i64(json, "failed") catch { assert_msg(false, "JSON counts"); return }) == Some(1), "JSON failure count")
@@ -171,6 +227,7 @@ fn parity_sources(root: String, fs: i64) {
         assert_eq(unsafe { keel_fs_os_mkdir_all(fs, directory) }, 0)
     }
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "mod.kova", "Mod { name: \"parity\", }\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "README.txt", "notes\n") }, 0)
     for file in ["src/z.kova", "src/nested/a.kova", "tests/t.kova", "examples/e.kova", "outside.kova",
         "src/build/skip.kova", "src/.git/skip.kova", "src/kova-out/skip.kova", "src/.kova-cache/skip.kova", "src/node_modules/skip.kova"] {
         assert_eq(unsafe { keel_fs_os_write_atomic(fs, file, "package parity\n") }, 0)
@@ -195,9 +252,9 @@ fn parity_sources(root: String, fs: i64) {
     inputs.clear(); inputs.push(root + "/src/z.kova/...")
     let file = parity_ok(driver_discover_sources(inputs)); assert_eq(file.files.len(), 1); driver_sources_destroy(file)
     inputs.clear(); inputs.push(root + "/empty"); assert_msg(driver_discover_sources(inputs).is_err(), "empty discovery")
-    inputs.clear(); inputs.push(root + "/mod.kova"); assert_msg(driver_discover_sources(inputs).is_err(), "non-source file")
+    inputs.clear(); inputs.push(root + "/README.txt"); assert_msg(driver_discover_sources(inputs).is_err(), "non-source file")
     inputs.clear(); inputs.push(root + "/missing/..."); assert_msg(driver_discover_sources(inputs).is_err(), "missing directory")
-    for file in ["src/z.kova", "src/nested/a.kova", "tests/t.kova", "examples/e.kova", "outside.kova", "mod.kova",
+    for file in ["src/z.kova", "src/nested/a.kova", "tests/t.kova", "examples/e.kova", "outside.kova", "mod.kova", "README.txt",
         "src/build/skip.kova", "src/.git/skip.kova", "src/kova-out/skip.kova", "src/.kova-cache/skip.kova", "src/node_modules/skip.kova",
         "src/nested", "src/build", "src/.git", "src/kova-out", "src/.kova-cache", "src/node_modules", "src", "tests", "examples", "empty"] {
         assert_eq(unsafe { keel_fs_os_remove(fs, file) }, 0)
@@ -207,7 +264,7 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "main.kova", "package parity\nimport helper\nfn main() -> i64 { return answer() }\n") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "helper.kova", "package parity\npub fn answer() -> i64 { return 0 }\n") }, 0)
     defer { let _main = unsafe { keel_fs_os_remove(fs, "main.kova") }; let _helper = unsafe { keel_fs_os_remove(fs, "helper.kova") } }
-    let flags = parity_vec[String](); defer flags.drop()
+    let mut flags = Vec[String].new(); defer flags.drop()
     flags.push("check"); flags.push(root + "/main.kova"); flags.push("--emit-sema-json")
     let process = (Cmd.new(compiler) catch { assert(false); return }).args(flags).max_output_bytes(1048576).timeout(Duration.from_ms(30000)).output() catch { assert_msg(false, "reference compiler"); return }; defer process.drop()
     assert_eq(process.exit_code, 0)
@@ -224,9 +281,9 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     assert_msg((json_get_i64(json, "checked") catch { assert_msg(false, "native schema"); return }) == Some(2), "native directory check schema")
     // Exercise the C++ emitter through its public tool boundary, then compare
     // declarators rather than include-guard formatting.
-    let abi = "package abi\n@repr(.c) pub struct Node { next: *Node, value: i32, label: String }\n" +
+    let abi = "package abi\n@repr(.c) pub struct Node { next: *Node, value: i32, label: *const u8 }\n" +
         "@repr(.c) pub struct Envelope { nodes: [2]Node }\n" +
-        "@export fn visit(nodes: *[2]Node, cursor: *mut *Node, label: *String) -> *Node { unsafe { return *cursor } }\n"
+        "@export fn visit(nodes: *[2]Node, cursor: *mut *Node, label: String, tags: **u8) -> *Node { unsafe { return *cursor } }\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "abi.kova", abi) }, 0)
     defer { let _source = unsafe { keel_fs_os_remove(fs, "abi.kova") }; let _header = unsafe { keel_fs_os_remove(fs, "abi.h") } }
     flags.clear(); flags.push("emit-header"); flags.push(root + "/abi.kova"); flags.push("-o"); flags.push(root + "/abi.h")
@@ -234,8 +291,8 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     defer emitted.drop(); assert_eq(emitted.exit_code, 0)
     let declarations = unsafe { keel_fs_os_read_string(fs, "abi.h", 1048576) }
     let generated = parity_header()
-    for fragment in ["const Node *next;", "int32_t value;", "const char *label;", "Node nodes[2];",
-        "const Node *visit(const Node (*nodes)[2], const Node **cursor, const char * const *label);"] {
+    for fragment in ["const Node *next;", "int32_t value;", "const uint8_t *label;", "Node nodes[2];",
+        "const Node *visit(const Node (*nodes)[2], const Node **cursor, const char *label, const uint8_t * const *tags);"] {
         assert_msg(contains(declarations, fragment) && contains(generated, fragment), "native/stage1 C declarator parity")
     }
 }
@@ -244,8 +301,10 @@ fn main() -> i64 {
     with (mem: arena) {
         let arguments = args(); defer arguments.drop(); let header = parity_header()
         if arguments.len() > 1 && arguments.index_get(1) == "--header" { println(header); return 0 }
-        parity_header_errors(); parity_graph(); parity_diagnostics()
-        let root = unsafe { keel_make_temp_dir("keel-check-bindgen-parity.") }; assert_msg(root != "", "fixture directory")
+        parity_header_errors(); parity_header_layout_asserts(); parity_graph(); parity_diagnostics()
+        let raw_root = unsafe { keel_make_temp_dir("keel-check-bindgen-parity.") }; assert_msg(raw_root != "", "fixture directory")
+        let resolved_root = unsafe { keel_path_realpath(raw_root) }
+        let root = if resolved_root != "" { resolved_root } else { raw_root }
         defer { let _removed = unsafe { keel_remove_dir(root) } }
         let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem")
         defer { unsafe { keel_fs_os_destroy(fs) } }

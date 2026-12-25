@@ -418,5 +418,483 @@ fn main() -> i64 {
                 self.command(executable)
 
 
+    def test_stackless_mut_array_arg_evaluated_once_across_suspending_arg(self):
+        source = self.write("mut_arr_susp.kova", """\
+package mut_arr_susp
+import std.time.{Deadline}
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+fn next_idx(mut calls: i64) -> i64 {
+    calls += 1
+    return calls - 1
+}
+
+fn susp_delta() -> i64 {
+    unsafe { keel_coro_yield() }
+    return 5
+}
+
+fn bump_mut_and_susp(mut slot: i64, delta: i64) {
+    unsafe { keel_coro_yield() }
+    slot += delta
+}
+
+fn run_case() {
+    let mut arr: [4]i64 = [100, 200, 300, 400]
+    let mut calls: i64 = 0
+    bump_mut_and_susp(mut arr[next_idx(mut calls)], susp_delta())
+    assert_eq(calls, 1)
+    assert_eq(arr[0], 105)
+    assert_eq(arr[1], 200)
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { run_case() }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        executable = self.executable()
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.command(KOVA, "build", source, "--coro-mode=stackless", "--verify-llvm", opt, "-o", executable)
+                self.command(executable)
+
+    def test_stackless_set_and_update_with_suspending_lvalue_address(self):
+        source = self.write("set_update_susp_lval.kova", """\
+package set_update_susp_lval
+import std.time.{Deadline}
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+fn susp_idx(mut calls: i64, idx: i64) -> i64 {
+    calls += 1
+    unsafe { keel_coro_yield() }
+    return idx
+}
+
+fn susp_val(v: i64) -> i64 {
+    unsafe { keel_coro_yield() }
+    return v
+}
+
+fn run_case() {
+    let mut arr: [4]i64 = [1, 2, 3, 4]
+    let mut c1: i64 = 0
+    let base: i64 = 19
+    arr[susp_idx(mut c1, 1)] = base + 1
+    assert_eq(c1, 1)
+    assert_eq(arr[1], 20)
+
+    let mut c2: i64 = 0
+    arr[susp_idx(mut c2, 1)] += susp_val(22)
+    assert_eq(c2, 1)
+    assert_eq(arr[1], 42)
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { run_case() }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        executable = self.executable()
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.command(KOVA, "build", source, "--coro-mode=stackless", "--verify-llvm", opt, "-o", executable)
+                self.command(executable)
+
+    def test_stackless_dyn_call_side_effect_order_receiver_then_args(self):
+        source = self.write("dyn_call_order.kova", """\
+package dyn_call_order
+import std.time.{Deadline}
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+trait Adder {
+    fn add_scaled(self, a: i64, b: i64) -> i64
+}
+
+struct Scale { k: i64 }
+
+impl Adder for Scale {
+    fn add_scaled(self, a: i64, b: i64) -> i64 {
+        unsafe { keel_coro_yield() }
+        return self.k * a + b
+    }
+}
+
+fn make_recv(mut order: [4]i64, mut step: i64) -> dyn Adder {
+    order[step] = 1
+    step += 1
+    unsafe { keel_coro_yield() }
+    return Scale { k: 10 }
+}
+
+fn make_arg1(mut order: [4]i64, mut step: i64) -> i64 {
+    order[step] = 2
+    step += 1
+    unsafe { keel_coro_yield() }
+    return 4
+}
+
+fn make_arg2(mut order: [4]i64, mut step: i64) -> i64 {
+    order[step] = 3
+    step += 1
+    unsafe { keel_coro_yield() }
+    return 2
+}
+
+fn run_case() {
+    let mut order: [4]i64 = [0, 0, 0, 0]
+    let mut step: i64 = 0
+    let res = make_recv(mut order, mut step).add_scaled(
+        make_arg1(mut order, mut step),
+        make_arg2(mut order, mut step),
+    )
+    assert_eq(step, 3)
+    assert_eq(order[0], 1)
+    assert_eq(order[1], 2)
+    assert_eq(order[2], 3)
+    assert_eq(res, 42)
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { run_case() }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        executable = self.executable()
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.command(KOVA, "build", source, "--coro-mode=stackless", "--verify-llvm", opt, "-o", executable)
+                self.command(executable)
+
+    def test_stackless_set_and_update_left_to_right_order_across_suspend(self):
+        source = self.write("set_update_ltr.kova", """\
+package set_update_ltr
+import std.time.{Deadline}
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+fn lhs_idx(mut order: [4]i64, mut step: i64, idx: i64) -> i64 {
+    order[step] = 1
+    step += 1
+    unsafe { keel_coro_yield() }
+    return idx
+}
+
+fn rhs_val(mut order: [4]i64, mut step: i64, v: i64) -> i64 {
+    order[step] = 2
+    step += 1
+    unsafe { keel_coro_yield() }
+    return v
+}
+
+fn bump_idx(mut idx: i64, v: i64) -> i64 {
+    idx += 1
+    unsafe { keel_coro_yield() }
+    return v
+}
+
+fn run_case() {
+    let mut arr: [4]i64 = [10, 20, 30, 40]
+    let mut order1: [4]i64 = [0, 0, 0, 0]
+    let mut step1: i64 = 0
+    arr[lhs_idx(mut order1, mut step1, 1)] = rhs_val(mut order1, mut step1, 77)
+    assert_eq(step1, 2)
+    assert_eq(order1[0], 1)
+    assert_eq(order1[1], 2)
+    assert_eq(arr[1], 77)
+
+    let mut order2: [4]i64 = [0, 0, 0, 0]
+    let mut step2: i64 = 0
+    arr[lhs_idx(mut order2, mut step2, 2)] += rhs_val(mut order2, mut step2, 12)
+    assert_eq(step2, 2)
+    assert_eq(order2[0], 1)
+    assert_eq(order2[1], 2)
+    assert_eq(arr[2], 42)
+
+    let mut idx: i64 = 0
+    arr[idx] = bump_idx(mut idx, 99)
+    assert_eq(idx, 1)
+    assert_eq(arr[0], 99)
+    assert_eq(arr[1], 77)
+
+    let mut x: i64 = 5
+    x += bump_idx(mut x, 10)
+    assert_eq(x, 15)
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { run_case() }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        executable = self.executable()
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.command(KOVA, "build", source, "--coro-mode=stackless", "--verify-llvm", opt, "-o", executable)
+                self.command(executable)
+
+    def test_stackless_mut_ptr_local_and_ptr_field_place_addr(self):
+        source = self.write("mut_ptr_and_field.kova", """\
+package mut_ptr_and_field
+import std.time.{Deadline}
+import std.task.{TaskMgr}
+
+extern "C" fn keel_coro_yield()
+
+struct Inner { x: i64 }
+struct Holder { p: *mut Inner }
+
+fn retarget(mut p: *mut i64, target: *mut i64) {
+    unsafe { keel_coro_yield() }
+    p = target
+}
+
+fn susp_val(v: i64) -> i64 {
+    unsafe { keel_coro_yield() }
+    return v
+}
+
+fn bump_field(mut v: i64, delta: i64) {
+    unsafe { keel_coro_yield() }
+    v += delta
+}
+
+@no_suspend
+fn sync_retarget(mut p: *mut i64, target: *mut i64) {
+    p = target
+}
+
+fn forward_mut_ptr_to_sync(mut p: *mut i64, target: *mut i64) {
+    unsafe { keel_coro_yield() }
+    sync_retarget(mut p, target)
+    assert_eq(unsafe { *p }, 99)
+}
+
+@no_suspend
+fn write_via_ptr(p: *mut i64, v: i64) {
+    unsafe { *p = v }
+}
+
+fn forward_addr_local_borrow_mut_across_suspend(mut x: i64) {
+    write_via_ptr(unsafe { builtin.stack_addr(x) }, susp_val(88))
+}
+
+fn run_case() {
+    let mut a: i64 = 10
+    let mut b: i64 = 99
+    let mut p: *mut i64 = unsafe { builtin.stack_addr(a) }
+    let tb: *mut i64 = unsafe { builtin.stack_addr(b) }
+    retarget(mut p, tb)
+    assert_eq(a, 10)
+    assert_eq(b, 99)
+    assert_eq(unsafe { *p }, 99)
+
+    let mut p2: *mut i64 = unsafe { builtin.stack_addr(a) }
+    forward_mut_ptr_to_sync(mut p2, tb)
+    assert_eq(a, 10)
+    assert_eq(b, 99)
+    assert_eq(unsafe { *p2 }, 99)
+
+    let mut local_x: i64 = 5
+    write_via_ptr(unsafe { builtin.stack_addr(local_x) }, susp_val(77))
+    assert_eq(local_x, 77)
+    forward_addr_local_borrow_mut_across_suspend(mut local_x)
+    assert_eq(local_x, 88)
+
+    let mut inner = Inner { x: 1 }
+    let mut h = Holder { p: unsafe { builtin.stack_addr(inner) } }
+    h.p.x = susp_val(42)
+    assert_eq(inner.x, 42)
+    h.p.x += susp_val(8)
+    assert_eq(inner.x, 50)
+    bump_field(mut h.p.x, susp_val(5))
+    assert_eq(inner.x, 55)
+    write_via_ptr(unsafe { builtin.stack_addr(h.p.x) }, susp_val(91))
+    assert_eq(inner.x, 91)
+}
+
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    assert(mgr.spawn(move || { run_case() }).is_ok())
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        executable = self.executable()
+        for opt in ("--opt=0", "--opt=2"):
+            with self.subTest(opt=opt):
+                self.command(KOVA, "build", source, "--coro-mode=stackless", "--verify-llvm", opt, "-o", executable)
+                self.command(executable)
+
+    def test_stackless_addr_local_value_id_collision_and_raw_ssa_alloca(self):
+        source = self.write("addr_local_and_alloca.kova", """\
+package addr_local_and_alloca
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_CORO_SPLIT_DONE,
+    CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_CONST,
+    CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_RETURN, CBPIR_OP_STORE,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_TY_I64, CBPIR_TY_PTR_MUT, CBPIR_TY_VOID,
+    CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+    cbpir_validate_blob,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn verify_addr_local_value_id_collision() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_ptr_i64 = pool.intern_type("*mut i64", CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })?
+    // First interned symbol gets SymbolId 0, intentionally colliding with ValueId 0.
+    let s_local = pool.intern_sym("x_sym0")?
+    assert_eq(s_local as i64, 0)
+    let s_fn = pool.intern_sym("addr_local_collision_coro")?
+    let c11 = pool.intern_const_scalar(11, CBPIR_CONST_INT, t_i64)?
+    let c99 = pool.intern_const_scalar(99, CBPIR_CONST_INT, t_i64)?
+
+    // inst 0 (ValueId 0): CONST 99 (rvalue whose address is taken via ADDR_LOCAL(op0=0, op1=1))
+    // inst 1: CONST 11
+    // inst 2: LET s_local(SymbolId 0) = inst 1
+    // inst 3: ADDR_LOCAL op0=0, op1=1 (ValueId 0, NOT SymbolId 0!)
+    // inst 4: SUSPEND_YIELD
+    // inst 5: LOAD(inst 3)
+    // inst 6: RETURN(inst 5)
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c99, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c11, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: 2, type_id: t_i64, op0: s_local, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADDR_LOCAL, flags: 0, result_id: 3, type_id: t_ptr_i64, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LOAD, flags: 0, result_id: 5, type_id: t_i64, op0: 3, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0 = pool.push_extra(2)?; let _ = pool.push_extra(3)?
+    let _ = pool.push_extra(4)?; let _ = pool.push_extra(6)?
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+    let hdr = cbpir_validate_blob(split)?
+    assert_msg((hdr.module_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0, "split done flag set")
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+    return Ok(void)
+}
+
+fn verify_raw_ssa_alloca_across_suspend() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_ty(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_ty(CBPIR_TY_I64))?
+    let t_ptr_i64 = pool.intern_type("*mut i64", CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: t_i64, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })?
+    let s_fn = pool.intern_sym("raw_ssa_alloca_coro")?
+    let c42 = pool.intern_const_scalar(42, CBPIR_CONST_INT, t_i64)?
+
+    // Raw-SSA pod (has CBPIR_OP_JUMP so plan.is_raw_ssa == true):
+    //   bb0:
+    //     0: ALLOCA i64 -> *mut i64
+    //     1: CONST 42
+    //     2: STORE(0, 1)
+    //     3: JUMP bb1
+    //   bb1:
+    //     4: SUSPEND_YIELD
+    //     5: LOAD(0) -> i64
+    //     6: RETURN(5)
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ALLOCA, flags: 0, result_id: 0, type_id: t_ptr_i64, op0: t_i64, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c42, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_STORE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_JUMP, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LOAD, flags: 0, result_id: 5, type_id: t_i64, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0 = pool.push_extra(0)?; let _ = pool.push_extra(1)?
+    let _ = pool.push_extra(2)?; let _ = pool.push_extra(3)?
+    let b1 = pool.push_extra(4)?; let _ = pool.push_extra(5)?
+    let _ = pool.push_extra(6)?
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre = pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, true)?
+    defer pre.drop()
+    let split = pir_coro_split_blob(pre)?
+    defer split.drop()
+    let hdr = cbpir_validate_blob(split)?
+    assert_msg((hdr.module_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0, "split done flag set")
+    let rep = cbpir_verify(split)?
+    rep.destroy()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert(verify_addr_local_value_id_collision().is_ok())
+    assert(verify_raw_ssa_alloca_across_suspend().is_ok())
+    return 0
+}
+""")
+        self.command(KOVA, "run", source)
+
 if __name__ == "__main__":
     unittest.main()

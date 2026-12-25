@@ -500,6 +500,33 @@ pub fn offload_poll_async(job_addr: usize, out_status: usize, out_result: usize)
     }
 }
 
+@export("kova_offload_cancel_async")
+pub fn offload_cancel_async(job_addr: usize) -> bool {
+    if job_addr == 0 { return true }
+    let job = at[Job](job_addr)
+    unsafe {
+        let owner = (*job).pool
+        let pool = at[Pool](owner)
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        put[bool](job_addr + JOB_CANCELED, true)
+        let mut done = (*job).phase == DONE
+        if (*job).phase == QUEUED {
+            remove(job)
+            promote(owner, pool)
+            put[i32](job_addr + JOB_PHASE, DONE)
+            put[i32](job_addr + JOB_STATUS, IO_CANCELED)
+            put[i64](job_addr + JOB_RESULT, 0)
+            put[usize](job_addr + JOB_NOTIFY_CB, 0)
+            done = true
+        } else if (*job).phase == DONE && (*job).status == IO_OK {
+            put[i32](job_addr + JOB_STATUS, IO_CANCELED)
+        }
+        keel_os_mutex_unlock(gate)
+        return done
+    }
+}
+
 fn release_async_impl(job_addr: usize) -> bool {
     if job_addr == 0 { return false }
     let job = at[Job](job_addr)

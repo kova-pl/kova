@@ -39,9 +39,33 @@ fn hir_reject_fast_math(hir: TypedHir, cbpir_fn_flags: u32, span: AstSpan) -> vo
 
 // ── Pass 1 & 2: Collect Top-Level Declarations ────────────────────────────────
 
+fn hir_parse_csv_names(csv: String, out: DomainVec[String]) {
+    let n = str_len(csv)
+    if n == 0 { return }
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        if i == n || str_at(csv, i) == 44 {
+            if i > start {
+                out.push(str_slice(csv, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
 pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], mut hir: TypedHir, mut ctx: HirResolveContext,
                     file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
                     impl_is_no_suspend: bool, parent_tparams_node: u32) -> DefId {
+    return register_fn_decl_with_parent_arena(arena, stream_opt, arena, hir, ctx,
+        file_idx, fn_node_id, owner_type_id, self_type_id, impl_id, impl_is_no_suspend, parent_tparams_node, HIR_NONE)
+}
+
+fn register_fn_decl_with_parent_arena(arena: AstArena, stream_opt: Option[SyntaxTokenStream], parent_arena: AstArena,
+                    mut hir: TypedHir, mut ctx: HirResolveContext,
+                    file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
+                    impl_is_no_suspend: bool, parent_tparams_node: u32, synth_trait_id: DefId) -> DefId {
     let fn_node = arena.node(fn_node_id)
     let name = arena.str_at(fn_node.data0)
     let hdr = hir_i64(fn_node.data1)
@@ -61,9 +85,49 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     defer tmap.destroy()
     let all_tp_ids = DomainVec[u32].with_capacity(8)
     defer all_tp_ids.destroy()
-    // Inherit enclosing impl type parameters in index order, then add fn's own type params
-    let parent_tp_count = collect_type_params_into_map_with_offset(arena, hir, parent_tparams_node, 0, tmap, all_tp_ids)
+    // Inherit enclosing impl type parameters from the impl file's arena in index order,
+    // bind synthesized trait type parameters to the impl's trait arguments, then add fn's own type params.
+    let parent_tp_count = collect_type_params_into_map_with_offset(parent_arena, hir, parent_tparams_node, 0, tmap, all_tp_ids)
+    if synth_trait_id != HIR_NONE && impl_id != HIR_NONE && hir_i64(impl_id) < hir.impls.len() {
+        if let Some(tr_tp_csv) = hir.attributes.get("$tr_tparams$" + hir_fmt_i64(hir_i64(synth_trait_id))) {
+            let tr_tp_names = DomainVec[String].with_capacity(4)
+            hir_parse_csv_names(tr_tp_csv, tr_tp_names)
+            let im_ref = hir.impls.index_get(hir_i64(impl_id))
+            let mut tpi: i64 = 0
+            while tpi < tr_tp_names.len() {
+                let mut arg_tid = HIR_NONE
+                if tpi < hir_i64(im_ref.trait_arg_len) {
+                    let idx = hir_i64(im_ref.trait_arg_start) + tpi
+                    if idx < hir.extra_u32.len() {
+                        arg_tid = hir.extra_u32.index_get(idx)
+                    }
+                } else if tpi == 0 && im_ref.trait_arg_type_id != HIR_NONE {
+                    arg_tid = im_ref.trait_arg_type_id
+                }
+                if arg_tid != HIR_NONE {
+                    let _ = tmap.insert(tr_tp_names.index_get(tpi), arg_tid)
+                }
+                tpi += 1
+            }
+            tr_tp_names.destroy()
+        }
+    }
     let own_tp_count = collect_type_params_into_map_with_offset(arena, hir, tparams_node, parent_tp_count, tmap, all_tp_ids)
+    if impl_id != HIR_NONE {
+        if let Some(acsv) = hir.attributes.get("$im_assocs$" + hir_fmt_i64(hir_i64(impl_id))) {
+            let anames = DomainVec[String].with_capacity(4)
+            hir_parse_csv_names(acsv, anames)
+            let mut ai: i64 = 0
+            while ai < anames.len() {
+                let aname = anames.index_get(ai)
+                if let Some(atid) = hir.impl_assoc_types.get(hir_fmt_i64(hir_i64(impl_id)) + "." + aname) {
+                    let _ = tmap.insert("Self." + aname, atid)
+                }
+                ai += 1
+            }
+            anames.destroy()
+        }
+    }
     let tp_len: u32 = parent_tp_count + own_tp_count
     let tp_start: u32 = if tp_len > 0 { hir.push_extra_vec(all_tp_ids) } else { 0 }
 
@@ -194,9 +258,9 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     let link_str = hir_mangle_fn_link(hir.module.pkg_name, full_name, is_extern, is_method, is_generic)
     let link_sym = hir.pool.intern_sym(link_str)
 
-    // Record trait bounds from enclosing impl and function type parameters
-    hir_record_type_param_bounds(arena, hir, ctx, parent_tparams_node, def_id, 0)
-    hir_record_type_param_bounds(arena, hir, ctx, tparams_node, def_id, parent_tp_count)
+    // Record trait bounds from enclosing impl (using impl's arena) and function type parameters
+    hir_record_type_param_bounds(parent_arena, None, hir, ctx, parent_tparams_node, def_id, 0, tmap, self_type_id)
+    hir_record_type_param_bounds(arena, stream_opt, hir, ctx, tparams_node, def_id, parent_tp_count, tmap, self_type_id)
 
     hir.funcs.push(HirFunc {
         def_id: def_id,
@@ -351,6 +415,52 @@ fn hir_concrete_inst_link_tag(hir: TypedHir, head_tid: TypeId) -> String {
         return hir_sanitize_link_part(hir.pool.canonical_type_key(head_tid))
     }
     return ""
+}
+
+fn hir_trait_args_vec_link_tag(hir: TypedHir, targs: DomainVec[u32]) -> String {
+    if targs.len() == 0 { return "" }
+    let mut out = ""
+    let mut k: i64 = 0
+    while k < targs.len() {
+        let part = hir_sanitize_link_part(hir.pool.canonical_type_key(targs.index_get(k)))
+        if k == 0 {
+            out = part
+        } else {
+            out = out + "$" + part
+        }
+        k += 1
+    }
+    return out
+}
+
+fn hir_trait_args_link_tag(hir: TypedHir, im: HirImplDef) -> String {
+    let cap = if im.trait_arg_len > 0 { hir_i64(im.trait_arg_len) } else { 1 }
+    let targs = DomainVec[u32].with_capacity(cap)
+    defer targs.destroy()
+    if im.trait_arg_len > 0 {
+        let mut k: i64 = 0
+        while k < hir_i64(im.trait_arg_len) {
+            let idx = hir_i64(im.trait_arg_start) + k
+            if idx < hir.extra_u32.len() {
+                targs.push(hir.extra_u32.index_get(idx))
+            }
+            k += 1
+        }
+    } else if im.trait_arg_type_id != HIR_NONE {
+        targs.push(im.trait_arg_type_id)
+    }
+    return hir_trait_args_vec_link_tag(hir, targs)
+}
+
+fn hir_trait_disamb_prefix(short_tr: String, targ_tag: String, inst_tag: String) -> String {
+    let mut pfx = "$tr$" + short_tr + "$"
+    if !str_eq(targ_tag, "") {
+        pfx = pfx + "ta$" + targ_tag + "$"
+    }
+    if !str_eq(inst_tag, "") {
+        pfx = pfx + inst_tag + "$"
+    }
+    return pfx
 }
 
 fn hir_decode_imported_trait_meta(hir: TypedHir,
@@ -671,7 +781,9 @@ fn hir_impl_heads_overlap(hir: TypedHir, prev: SeenImplHead, all_seen_args: Doma
 fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: TypeId,
                               target_tid: TypeId, trait_args: DomainVec[u32],
                               trait_tp_len: u32, impl_tp_len: u32,
-                              is_imported: bool, has_meta: bool) -> bool {
+                              is_imported: bool, has_meta: bool,
+                              impl_assocs: DomainMap[String, TypeId],
+                              trait_req_assocs: DomainMap[String, bool]) -> bool {
     if expected_ty == actual_ty { return true }
     if expected_ty == HIR_TID_ERROR || actual_ty == HIR_TID_ERROR || actual_ty == HIR_TID_UNKNOWN { return true }
     if expected_ty == HIR_TID_UNKNOWN { return is_imported }
@@ -681,11 +793,22 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
         let ename = hir.pool.sym_text(er.name_sym)
         if str_eq(ename, "Self") {
             let empty_args = DomainVec[u32].with_capacity(0)
-            let ok = hir_trait_sig_type_matches(hir, target_tid, actual_ty, target_tid, empty_args, 0, 0, is_imported, has_meta)
+            let ok = hir_trait_sig_type_matches(hir, target_tid, actual_ty, target_tid, empty_args, 0, 0, is_imported, has_meta, impl_assocs, trait_req_assocs)
             empty_args.destroy()
             return ok
         }
-        if hir_str_has_dot(ename) { return true }
+        if hir_str_has_dot(ename) {
+            let assoc_name = hir_last_dot_segment(ename)
+            if let Some(bound_tid) = impl_assocs.get(assoc_name) {
+                let empty_args = DomainVec[u32].with_capacity(0)
+                let ok = hir_trait_sig_type_matches(hir, bound_tid, actual_ty, target_tid, empty_args, 0, 0, false, true, impl_assocs, trait_req_assocs)
+                empty_args.destroy()
+                return ok
+            }
+            if trait_req_assocs.contains(assoc_name) { return true }
+            if is_imported && !has_meta { return true }
+            return false
+        }
         if is_imported && !has_meta { return true }
         if er.first < trait_tp_len {
             let tidx = hir_i64(er.first)
@@ -693,7 +816,7 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
                 let targ = trait_args.index_get(tidx)
                 if targ != HIR_NONE {
                     let empty_args = DomainVec[u32].with_capacity(0)
-                    let ok = hir_trait_sig_type_matches(hir, targ, actual_ty, target_tid, empty_args, 0, 0, is_imported, has_meta)
+                    let ok = hir_trait_sig_type_matches(hir, targ, actual_ty, target_tid, empty_args, 0, 0, is_imported, has_meta, impl_assocs, trait_req_assocs)
                     empty_args.destroy()
                     return ok
                 }
@@ -705,7 +828,7 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
     if ar.kind == HIR_TY_PARAM {
         let aname = hir.pool.sym_text(ar.name_sym)
         if str_eq(aname, "Self") {
-            return hir_trait_sig_type_matches(hir, expected_ty, target_tid, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta)
+            return hir_trait_sig_type_matches(hir, expected_ty, target_tid, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs)
         }
         return false
     }
@@ -713,19 +836,19 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
     if er.kind <= HIR_TY_UNKNOWN { return expected_ty == actual_ty }
     if er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT || er.kind == HIR_TY_SLICE ||
        er.kind == HIR_TY_SLICE_MUT || er.kind == HIR_TY_OPT || er.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta)
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs)
     }
     if er.kind == HIR_TY_REF {
         if er.tag_bits != ar.tag_bits { return false }
-        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta)
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs)
     }
     if er.kind == HIR_TY_ARRAY {
         if er.second != ar.second { return false }
-        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta)
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs)
     }
     if er.kind == HIR_TY_RES {
-        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta) &&
-               hir_trait_sig_type_matches(hir, er.second, ar.second, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta)
+        return hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs) &&
+               hir_trait_sig_type_matches(hir, er.second, ar.second, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs)
     }
     if er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM {
         if er.def_id != ar.def_id || er.extra_len != ar.extra_len { return false }
@@ -733,7 +856,7 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
         while i < hir_i64(er.extra_len) {
             let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
             let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
-            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta) { return false }
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs) { return false }
             i += 1
         }
         return true
@@ -744,19 +867,19 @@ fn hir_trait_sig_type_matches(hir: TypedHir, expected_ty: TypeId, actual_ty: Typ
         while i < hir_i64(er.extra_len) {
             let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
             let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
-            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta) { return false }
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs) { return false }
             i += 1
         }
         return true
     }
     if er.kind == HIR_TY_FNPTR || er.kind == HIR_TY_CLOSURE {
         if er.tag_bits != ar.tag_bits || er.extra_len != ar.extra_len { return false }
-        if !hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta) { return false }
+        if !hir_trait_sig_type_matches(hir, er.first, ar.first, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs) { return false }
         let mut i: i64 = 0
         while i < hir_i64(er.extra_len) {
             let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
             let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
-            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta) { return false }
+            if !hir_trait_sig_type_matches(hir, ea, aa, target_tid, trait_args, trait_tp_len, impl_tp_len, is_imported, has_meta, impl_assocs, trait_req_assocs) { return false }
             i += 1
         }
         return true
@@ -770,6 +893,8 @@ struct PendingTraitImplCheck {
     trait_name: String,
     trait_arg_start: i64,
     trait_arg_len: i64,
+    assoc_start: i64,
+    assoc_len: i64,
     owner_tid: TypeId,
     target_tid: TypeId,
     impl_tp_len: u32,
@@ -784,6 +909,9 @@ struct PendingTraitImplCheck {
 fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            hir: TypedHir, ctx: HirResolveContext, chk: PendingTraitImplCheck,
                            all_pending_trait_args: DomainVec[u32],
+                           all_impl_assoc_names: DomainVec[String],
+                           all_impl_assoc_tids: DomainVec[TypeId],
+                           all_impl_assoc_spans: DomainVec[AstSpan],
                            all_method_decl_effs: DomainVec[u64],
                            trait_method_has_default: DomainMap[i64, bool],
                            trait_method_default_file: DomainMap[i64, i64],
@@ -805,6 +933,46 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     while tai < chk.trait_arg_len {
         trait_args.push(all_pending_trait_args.index_get(chk.trait_arg_start + tai))
         tai += 1
+    }
+
+    // Validate associated types: collect required associated types from trait,
+    // reject unknown associated types in impl, and emit E0722 for missing ones.
+    let req_assocs = DomainVec[String].with_capacity(4)
+    defer req_assocs.destroy()
+    let req_assoc_set = DomainMap[String, bool].with_capacity(4)
+    defer req_assoc_set.destroy()
+    if let Some(tr_acsv) = hir.attributes.get("$tr_assocs$" + hir_fmt_i64(hir_i64(chk.trait_id))) {
+        hir_parse_csv_names(tr_acsv, req_assocs)
+        let mut rai: i64 = 0
+        while rai < req_assocs.len() {
+            let _ = req_assoc_set.insert(req_assocs.index_get(rai), true)
+            rai += 1
+        }
+    }
+    let impl_assocs = DomainMap[String, TypeId].with_capacity(chk.assoc_len + 2)
+    defer impl_assocs.destroy()
+    let mut iai: i64 = 0
+    while iai < chk.assoc_len {
+        let aname = all_impl_assoc_names.index_get(chk.assoc_start + iai)
+        let atid = all_impl_assoc_tids.index_get(chk.assoc_start + iai)
+        let aspan = all_impl_assoc_spans.index_get(chk.assoc_start + iai)
+        if !req_assoc_set.contains(aname) {
+            hir.diags.error("E0724", aspan,
+                "associated type `" + aname + "` is not a member of trait `" + chk.trait_name + "`")
+        } else {
+            let _ = impl_assocs.insert(aname, atid)
+        }
+        iai += 1
+    }
+    let mut rci: i64 = 0
+    while rci < req_assocs.len() {
+        let req_assoc = req_assocs.index_get(rci)
+        if !impl_assocs.contains(req_assoc) {
+            hir.diags.error("E0722", chk.span,
+                "missing associated type `" + req_assoc + "` in implementation of trait `" +
+                chk.trait_name + "` for `" + target_desc + "`")
+        }
+        rci += 1
     }
 
     // Reject unknown (extra) and duplicate methods inside `impl Trait for Type`
@@ -843,6 +1011,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
 
     let ordered_methods = DomainVec[u32].with_capacity(hir_i64(tr.method_len))
     defer ordered_methods.destroy()
+    let mut all_slots_filled = true
     let mut tmi: i64 = 0
     while tmi < hir_i64(tr.method_len) {
         let tm_idx = hir_i64(tr.method_start) + tmi
@@ -867,24 +1036,37 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                 hir.diags.error("E0723", chk.span,
                     "missing required method `" + req_name + "` in implementation of trait `" +
                     chk.trait_name + "` for `" + target_desc + "`")
-            } else if let Some(def_fi) = trait_method_default_file.get(tm_idx) {
-                if let Some(def_node) = trait_method_default_node.get(tm_idx) {
-                    if def_fi >= 0 && def_fi < asts.len() {
-                        let def_arena = asts.index_get(def_fi)
-                        let def_stream_opt: Option[SyntaxTokenStream] = if def_fi < streams.len() { Some(streams.index_get(def_fi)) } else { None }
-                        let parent_tp = if def_fi == chk.file_idx { chk.tparams_node } else { AST_NONE }
-                        let def_no_susp = chk.impl_no_susp || tr.is_no_suspend || tm.is_no_suspend
-                        let def_fid = register_fn_decl(def_arena, def_stream_opt, hir, ctx, def_fi, def_node,
-                            chk.owner_tid, chk.target_tid, chk.impl_id, def_no_susp, parent_tp)
-                        let mut mf_pub = hir.funcs.index_get(hir_i64(def_fid))
-                        if !mf_pub.is_pub {
-                            mf_pub.is_pub = true
-                            mf_pub.cbpir_flags = mf_pub.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
-                            let mut fs_pub = hir.funcs
-                            fs_pub.index_set(hir_i64(def_fid), mf_pub)
+                all_slots_filled = false
+            } else {
+                let mut synthesized = false
+                if let Some(def_fi) = trait_method_default_file.get(tm_idx) {
+                    if let Some(def_node) = trait_method_default_node.get(tm_idx) {
+                        if def_fi >= 0 && def_fi < asts.len() {
+                            let def_arena = asts.index_get(def_fi)
+                            let def_stream_opt: Option[SyntaxTokenStream] = if def_fi < streams.len() { Some(streams.index_get(def_fi)) } else { None }
+                            let parent_arena = if chk.file_idx >= 0 && chk.file_idx < asts.len() { asts.index_get(chk.file_idx) } else { def_arena }
+                            let parent_tp = if chk.file_idx >= 0 && chk.file_idx < asts.len() { chk.tparams_node } else { AST_NONE }
+                            let def_no_susp = chk.impl_no_susp || tr.is_no_suspend || tm.is_no_suspend
+                            let def_fid = register_fn_decl_with_parent_arena(def_arena, def_stream_opt, parent_arena, hir, ctx, def_fi, def_node,
+                                chk.owner_tid, chk.target_tid, chk.impl_id, def_no_susp, parent_tp, chk.trait_id)
+                            let mut mf_pub = hir.funcs.index_get(hir_i64(def_fid))
+                            if !mf_pub.is_pub {
+                                mf_pub.is_pub = true
+                                mf_pub.cbpir_flags = mf_pub.cbpir_flags | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI
+                                let mut fs_pub = hir.funcs
+                                fs_pub.index_set(hir_i64(def_fid), mf_pub)
+                            }
+                            ordered_methods.push(def_fid)
+                            synthesized = true
                         }
-                        ordered_methods.push(def_fid)
                     }
+                }
+                if !synthesized {
+                    hir.diags.error("E0723", chk.span,
+                        "default method `" + req_name + "` of imported trait `" + chk.trait_name +
+                        "` has no available body/template for `" + target_desc +
+                        "`; provide an explicit implementation")
+                    all_slots_filled = false
                 }
             }
             tmi += 1
@@ -951,7 +1133,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                             "` has incompatible mut/move qualifier with trait `" + chk.trait_name + "`")
                     }
                     if !hir_trait_sig_type_matches(hir, tp.type_id, mp.type_id, chk.target_tid, trait_args,
-                            trait_tp_len, chk.impl_tp_len, tr.is_imported, has_meta) {
+                            trait_tp_len, chk.impl_tp_len, tr.is_imported, has_meta, impl_assocs, req_assoc_set) {
                         hir.diags.error("E0724", mf.span,
                             "parameter " + hir_fmt_i64(pi + 1) + " of method `" + req_name +
                             "` in `impl " + chk.trait_name + " for " + target_desc +
@@ -965,7 +1147,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
 
         // 4. Return type compatibility
         if !hir_trait_sig_type_matches(hir, tm.ret_type, mf.ret_type, chk.target_tid, trait_args,
-                trait_tp_len, chk.impl_tp_len, tr.is_imported, has_meta) {
+                trait_tp_len, chk.impl_tp_len, tr.is_imported, has_meta, impl_assocs, req_assoc_set) {
             hir.diags.error("E0724", mf.span,
                 "return type of method `" + req_name + "` in `impl " + chk.trait_name + " for " + target_desc +
                 "` is `" + hir.pool.canonical_type_key(mf.ret_type) +
@@ -1000,8 +1182,9 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
         tmi += 1
     }
 
-    // Align `im` method slots to `tr` declaration order (required for `dyn Trait` vtable dispatch)
-    if ordered_methods.len() > 0 {
+    // Align `im` method slots 1-to-1 with `tr` declaration order (required for `dyn Trait` vtable dispatch).
+    // Never overwrite with a shortened list when any required or default method slot is missing.
+    if all_slots_filled && ordered_methods.len() == hir_i64(tr.method_len) && ordered_methods.len() > 0 {
         im.method_start = hir.push_extra_vec(ordered_methods)
         im.method_len = hir_u32(ordered_methods.len())
         let mut ims = hir.impls
@@ -1022,11 +1205,16 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         } else { target_tid }
         let target_key = hir.pool.canonical_type_key(target_tid)
         let owner_key = hir.pool.canonical_type_key(owner_tid)
-        let mut tr_id = ctx.trait_by_name.get(eim.trait_name) ?? HIR_NONE
-        if tr_id == HIR_NONE && !str_eq(eim.pkg_name, "") {
+        let short_tr = hir_last_dot_segment(eim.trait_name)
+        let mut tr_id = HIR_NONE
+        if !str_eq(short_tr, eim.trait_name) {
+            tr_id = ctx.trait_by_name.get(eim.trait_name) ?? HIR_NONE
+        } else if !str_eq(eim.pkg_name, "") {
             tr_id = ctx.trait_by_name.get(eim.pkg_name + "." + eim.trait_name) ?? HIR_NONE
         }
-        let short_tr = hir_last_dot_segment(eim.trait_name)
+        if tr_id == HIR_NONE {
+            tr_id = ctx.trait_by_name.get(eim.trait_name) ?? HIR_NONE
+        }
         if tr_id == HIR_NONE && !str_eq(short_tr, eim.trait_name) {
             tr_id = ctx.trait_by_name.get(short_tr) ?? HIR_NONE
         }
@@ -1052,22 +1240,68 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 continue
             }
         }
+        let imp_targs = DomainVec[u32].with_capacity(hir_i64(eim.trait_arg_len))
+        let mut raw_targ_tag = ""
+        let mut taj: i64 = 0
+        while taj < hir_i64(eim.trait_arg_len) {
+            let aidx = hir_i64(eim.trait_arg_start) + taj
+            if aidx < imports.str_pool.len() {
+                let raw_arg_key = imports.str_pool.index_get(aidx)
+                let san_arg = hir_sanitize_link_part(raw_arg_key)
+                if str_eq(raw_targ_tag, "") {
+                    raw_targ_tag = san_arg
+                } else {
+                    raw_targ_tag = raw_targ_tag + "$" + san_arg
+                }
+                imp_targs.push(hir_resolve_type_key_str(hir, ctx, raw_arg_key))
+            }
+            taj += 1
+        }
         let mut impl_id = HIR_NONE
         let mut existing_impl_i: i64 = 0
         while existing_impl_i < hir.impls.len() {
             let existing_impl = hir.impls.index_get(existing_impl_i)
-            if (existing_impl.target_type_id == target_tid ||
-                hir.pool.canonical_type_key(existing_impl.target_type_id) == target_key) &&
-               str_eq(hir.pool.sym_text(existing_impl.trait_sym), eim.trait_name) {
-                impl_id = existing_impl.def_id
-                break
+            let existing_head = hir.impl_head_types.get(hir_i64(existing_impl.def_id)) ?? existing_impl.target_type_id
+            let existing_tr_id = hir.impl_trait_ids.get(hir_i64(existing_impl.def_id)) ?? HIR_NONE
+            let same_trait = if tr_id != HIR_NONE {
+                existing_tr_id == tr_id
+            } else {
+                str_eq(hir.pool.sym_text(existing_impl.trait_sym), eim.trait_name)
+            }
+            if (existing_head == target_tid ||
+                hir.pool.canonical_type_key(existing_head) == target_key) &&
+               same_trait &&
+               hir_i64(existing_impl.trait_arg_len) == imp_targs.len() {
+                let mut args_same = true
+                let mut ak: i64 = 0
+                while ak < imp_targs.len() {
+                    if hir.extra_u32.index_get(hir_i64(existing_impl.trait_arg_start) + ak) != imp_targs.index_get(ak) {
+                        args_same = false
+                        break
+                    }
+                    ak += 1
+                }
+                if args_same {
+                    impl_id = existing_impl.def_id
+                    break
+                }
             }
             existing_impl_i += 1
         }
         if impl_id == HIR_NONE { impl_id = hir_u32(hir.impls.len()) }
         let inst_tag = hir_concrete_inst_link_tag(hir, target_tid)
-        let enc_pfx = "$tr$" + short_tr + "$"
-        let enc_inst_pfx = if !str_eq(inst_tag, "") { "$tr$" + short_tr + "$" + inst_tag + "$" } else { "" }
+        let targ_tag = hir_trait_args_vec_link_tag(hir, imp_targs)
+        let disamb_tr = if !str_eq(short_tr, eim.trait_name) {
+            let dot_pos = str_len(eim.trait_name) - str_len(short_tr) - 1
+            let tr_pkg = if dot_pos > 0 { str_slice(eim.trait_name, 0, dot_pos) } else { "" }
+            if !str_eq(tr_pkg, "") { hir_sanitize_link_part(tr_pkg) + "$" + short_tr } else { short_tr }
+        } else {
+            short_tr
+        }
+        let enc_exact_pfx = hir_trait_disamb_prefix(disamb_tr, targ_tag, inst_tag)
+        let enc_raw_pfx = hir_trait_disamb_prefix(disamb_tr, raw_targ_tag, inst_tag)
+        let enc_short_exact_pfx = hir_trait_disamb_prefix(short_tr, targ_tag, inst_tag)
+        let enc_short_raw_pfx = hir_trait_disamb_prefix(short_tr, raw_targ_tag, inst_tag)
 
         let method_ids = DomainVec[u32].with_capacity(4)
         if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
@@ -1077,15 +1311,15 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
                 let mname = hir.pool.sym_text(tm.name_sym)
                 let mut matched_fi: i64 = -1
-                // Pass A: Prefer disambiguated `$tr$<Trait>$[<inst>$]<mname>` imported method
+                // Pass A: Prefer disambiguated `$tr$<Trait>$[ta$<targs>$][<inst>$]<mname>` imported method
                 let mut fi: i64 = 0
                 while fi < hir.funcs.len() {
                     let f = hir.funcs.index_get(fi)
                     if f.is_imported && f.is_method && f.impl_id == HIR_NONE &&
                        (f.owner_type_id == owner_tid || hir.pool.canonical_type_key(f.owner_type_id) == owner_key) {
                         let fn_str = hir.pool.sym_text(f.name_sym)
-                        if (!str_eq(enc_inst_pfx, "") && str_eq(fn_str, enc_inst_pfx + mname)) ||
-                           (str_eq(enc_inst_pfx, "") && str_eq(fn_str, enc_pfx + mname)) {
+                        if str_eq(fn_str, enc_exact_pfx + mname) || str_eq(fn_str, enc_raw_pfx + mname) ||
+                           str_eq(fn_str, enc_short_exact_pfx + mname) || str_eq(fn_str, enc_short_raw_pfx + mname) {
                             matched_fi = fi
                             break
                         }
@@ -1119,10 +1353,14 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         }
         let ms = if method_ids.len() > 0 { hir.push_extra_vec(method_ids) } else { hir_u32(0) }
         if existing_impl_i >= hir.impls.len() {
+            let ta_start = if imp_targs.len() > 0 { hir.push_extra_vec(imp_targs) } else { hir_u32(0) }
+            let first_targ = if imp_targs.len() > 0 { imp_targs.index_get(0) } else { HIR_NONE }
             hir.impls.push(HirImplDef {
                 def_id: impl_id,
                 trait_sym: hir.pool.intern_sym(eim.trait_name),
-                trait_arg_type_id: HIR_NONE,
+                trait_arg_type_id: first_targ,
+                trait_arg_start: ta_start,
+                trait_arg_len: hir_u32(imp_targs.len()),
                 target_type_id: owner_tid,
                 is_no_suspend: eim.is_no_suspend,
                 is_imported: true,
@@ -1141,7 +1379,95 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
         if tr_id != HIR_NONE {
             let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), tr_id)
         }
+        if eim.type_param_count > 0 && hir.impl_type_param_lens.get(hir_i64(impl_id)).is_none() {
+            let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), eim.type_param_count)
+            let mut bound_i: i64 = 0
+            while bound_i < hir_i64(eim.bound_len) {
+                let bound_raw = imports.str_pool.index_get(hir_i64(eim.bound_start) + bound_i)
+                let sep = hir_find_top_level_char(bound_raw, 124)
+                if sep > 0 {
+                    let param_raw = str_slice(bound_raw, 0, sep)
+                    let trait_raw = str_slice(bound_raw, sep + 1, str_len(bound_raw))
+                    let param_idx = if let Some(v) = hir_parse_int_literal(param_raw) {
+                        if v >= 0 { hir_u32(v) } else { 0 }
+                    } else { 0 }
+                    let b_args = DomainVec[u32].with_capacity(4)
+                    let (base_trait_raw, parsed_tid) = hir_parse_bound_trait_and_args(hir, ctx, trait_raw, b_args)
+                    let mut b_trait_id = parsed_tid
+                    if b_trait_id == HIR_NONE && !str_eq(eim.pkg_name, "") {
+                        b_trait_id = ctx.trait_by_name.get(eim.pkg_name + "." + base_trait_raw) ?? HIR_NONE
+                    }
+                    let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
+                    let ba_len = hir_u32(b_args.len())
+                    b_args.destroy()
+                    hir.impl_type_param_bounds.push(HirTypeParamBound {
+                        owner_fn_id: impl_id,
+                        param_idx: param_idx,
+                        trait_id: b_trait_id,
+                        trait_sym: hir.pool.intern_sym(base_trait_raw),
+                        trait_arg_start: ba_start,
+                        trait_arg_len: ba_len,
+                    })
+                }
+                bound_i += 1
+            }
+        }
+        imp_targs.destroy()
         method_ids.destroy()
+        i += 1
+    }
+}
+
+fn hir_record_impl_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
+                                     tparams_node: u32, impl_id: DefId,
+                                     tmap: DomainMap[String, u32], self_ty: TypeId) -> void {
+    if tparams_node == AST_NONE || impl_id == HIR_NONE { return }
+    let list_node = arena.node(tparams_node)
+    if list_node.kind != AST_LIST { return }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    let mut tp_idx: u32 = 0
+    while i < count {
+        let tp_node = arena.node(arena.extra_at(hir_u32(start + i)))
+        if tp_node.kind == AST_TYPE_PARAM {
+            if (tp_node.flags & AST_FLAG_CONST) == 0 {
+                let b_start = hir_i64(tp_node.data1)
+                let b_len = hir_i64(tp_node.data2)
+                let mut bi: i64 = 0
+                while bi < b_len {
+                    let bnode = arena.node(arena.extra_at(hir_u32(b_start + bi)))
+                    if bnode.kind == AST_TYPE_NAMED {
+                        let raw_b = arena.str_at(bnode.data0)
+                        let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
+                        let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                        if tr_id == HIR_NONE {
+                            tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                        }
+                        let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
+                        let mut ai: i64 = 0
+                        while ai < hir_i64(bnode.data2) {
+                            let arg_node = arena.extra_at(hir_u32(hir_i64(bnode.data1) + ai))
+                            b_args.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, self_ty, arg_node))
+                            ai += 1
+                        }
+                        let ba_start = if b_args.len() > 0 { hir.push_extra_vec(b_args) } else { hir_u32(0) }
+                        let ba_len = hir_u32(b_args.len())
+                        b_args.destroy()
+                        hir.impl_type_param_bounds.push(HirTypeParamBound {
+                            owner_fn_id: impl_id,
+                            param_idx: tp_idx,
+                            trait_id: tr_id,
+                            trait_sym: hir.pool.intern_sym(lookup),
+                            trait_arg_start: ba_start,
+                            trait_arg_len: ba_len,
+                        })
+                    }
+                    bi += 1
+                }
+            }
+            tp_idx += 1
+        }
         i += 1
     }
 }
@@ -1165,6 +1491,25 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
             }
         }
         bi += 1
+    }
+    let mut ibi: i64 = 0
+    while ibi < hir.impl_type_param_bounds.len() {
+        let mut bound = hir.impl_type_param_bounds.index_get(ibi)
+        if bound.trait_id == HIR_NONE {
+            let name = hir.pool.sym_text(bound.trait_sym)
+            let mut ti: i64 = 0
+            while ti < hir.traits.len() {
+                let tr = hir.traits.index_get(ti)
+                if !tr.is_imported && hir.pool.sym_text(tr.name_sym) == hir_last_dot_segment(name) {
+                    bound.trait_id = tr.def_id
+                    let mut ibounds_ref = hir.impl_type_param_bounds
+                    ibounds_ref.index_set(ibi, bound)
+                    break
+                }
+                ti += 1
+            }
+        }
+        ibi += 1
     }
 }
 
@@ -1195,17 +1540,27 @@ fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
                 let mname = hir.pool.sym_text(f.name_sym)
                 let mut enc = ""
                 if im.trait_sym != HIR_NONE {
-                    let raw_tname = if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(f.impl_id)) {
+                    let mut raw_tname = hir.pool.sym_text(im.trait_sym)
+                    let mut tr_pkg = ""
+                    if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(f.impl_id)) {
                         if rtid != HIR_NONE && hir_i64(rtid) < hir.traits.len() {
-                            hir.pool.sym_text(hir.traits.index_get(hir_i64(rtid)).name_sym)
-                        } else { hir.pool.sym_text(im.trait_sym) }
-                    } else { hir.pool.sym_text(im.trait_sym) }
-                    let tname = hir_last_dot_segment(raw_tname)
-                    enc = if !str_eq(inst_tag, "") {
-                        "$tr$" + tname + "$" + inst_tag + "$" + mname
-                    } else {
-                        "$tr$" + tname + "$" + mname
+                            let tr_def = hir.traits.index_get(hir_i64(rtid))
+                            raw_tname = hir.pool.sym_text(tr_def.name_sym)
+                            if tr_def.is_imported {
+                                tr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(rtid))) ?? ""
+                            }
+                        }
                     }
+                    let short_tname = hir_last_dot_segment(raw_tname)
+                    let disamb_tr = if !str_eq(tr_pkg, "") {
+                        hir_sanitize_link_part(tr_pkg) + "$" + short_tname
+                    } else if !str_eq(short_tname, raw_tname) {
+                        hir_sanitize_link_part(raw_tname)
+                    } else {
+                        short_tname
+                    }
+                    let targ_tag = hir_trait_args_link_tag(hir, im)
+                    enc = hir_trait_disamb_prefix(disamb_tr, targ_tag, inst_tag) + mname
                 } else if !str_eq(inst_tag, "") {
                     enc = "$inst$" + inst_tag + "$" + mname
                 }
@@ -1251,6 +1606,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     defer pending_trait_impl_checks.destroy()
     let all_pending_trait_args = DomainVec[u32].with_capacity(16)
     defer all_pending_trait_args.destroy()
+    let all_impl_assoc_names = DomainVec[String].with_capacity(16)
+    defer all_impl_assoc_names.destroy()
+    let all_impl_assoc_tids = DomainVec[TypeId].with_capacity(16)
+    defer all_impl_assoc_tids.destroy()
+    let all_impl_assoc_spans = DomainVec[AstSpan].with_capacity(16)
+    defer all_impl_assoc_spans.destroy()
     let all_impl_method_decl_effs = DomainVec[u64].with_capacity(32)
     defer all_impl_method_decl_effs.destroy()
 
@@ -1380,6 +1741,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         def_id: impl_id,
                         trait_sym: hir.pool.intern_sym(tr_name),
                         trait_arg_type_id: HIR_NONE,
+                        trait_arg_start: 0,
+                        trait_arg_len: 0,
                         target_type_id: tid,
                         is_no_suspend: false,
                         is_imported: false,
@@ -1442,6 +1805,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         def_id: impl_id,
                         trait_sym: hir.pool.intern_sym(tr_name),
                         trait_arg_type_id: HIR_NONE,
+                        trait_arg_start: 0,
+                        trait_arg_len: 0,
                         target_type_id: tid,
                         is_no_suspend: false,
                         is_imported: false,
@@ -1604,6 +1969,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     kind: gkind,
                     is_pub: (decl.flags & AST_FLAG_PUB) != 0,
                     rodata_id: HIR_NONE,
+                    is_imported: false,
                     is_const: (decl.flags & AST_FLAG_CONST) != 0,
                     is_tls: ann.is_tls,
                     has_const_int: has_int,
@@ -1867,16 +2233,52 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ttmap = DomainMap[String, u32].with_capacity(4)
                 let (_ttp_s, ttp_l) = collect_type_params_into_map(arena, hir, tparams_node, ttmap)
                 let _ = trait_tp_lens.insert(hir_i64(tr_def_id), ttp_l)
+                if tparams_node != AST_NONE {
+                    let tp_list = arena.node(tparams_node)
+                    if tp_list.kind == AST_LIST {
+                        let tp_start = hir_i64(tp_list.data0)
+                        let tp_count = hir_i64(tp_list.data1)
+                        let mut tr_tparams_csv = ""
+                        let mut tpi: i64 = 0
+                        while tpi < tp_count {
+                            let tp_n = arena.node(arena.extra_at(hir_u32(tp_start + tpi)))
+                            if tp_n.kind == AST_TYPE_PARAM {
+                                let tp_name = arena.str_at(tp_n.data0)
+                                if str_eq(tr_tparams_csv, "") {
+                                    tr_tparams_csv = tp_name
+                                } else {
+                                    tr_tparams_csv = tr_tparams_csv + "," + tp_name
+                                }
+                            }
+                            tpi += 1
+                        }
+                        if !str_eq(tr_tparams_csv, "") {
+                            let _ = hir.attributes.insert("$tr_tparams$" + hir_fmt_i64(hir_i64(tr_def_id)), tr_tparams_csv)
+                        }
+                    }
+                }
                 let self_param_tid = hir.pool.intern_type_param("Self", HIR_NONE)
                 // Associated types are symbolic in trait signatures. Collect
                 // them before methods so declaration order is immaterial.
+                let mut tr_assocs_csv = ""
                 for mi in 0..m_len_ast {
                     let member = arena.node(arena.extra_at(hir_u32(m_start_ast + mi)))
                     if member.kind == AST_TYPE_ALIAS {
-                        let key = "Self." + arena.str_at(member.data0)
+                        let aname = arena.str_at(member.data0)
+                        if !str_eq(aname, "") {
+                            if str_eq(tr_assocs_csv, "") {
+                                tr_assocs_csv = aname
+                            } else {
+                                tr_assocs_csv = tr_assocs_csv + "," + aname
+                            }
+                        }
+                        let key = "Self." + aname
                         let assoc = hir.pool.intern_type_param(tname + "." + key, HIR_NONE)
                         let _ = ttmap.insert(key, assoc)
                     }
+                }
+                if !str_eq(tr_assocs_csv, "") {
+                    let _ = hir.attributes.insert("$tr_assocs$" + hir_fmt_i64(hir_i64(tr_def_id)), tr_assocs_csv)
                 }
                 let tm_start = hir_u32(hir.trait_methods.len())
                 let mut tm_count: u32 = 0
@@ -2030,16 +2432,29 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             if !hir.pool.is_error_or_unknown(shead) {
                 let s_arg_start = seen_impl_args.len()
                 let mut s_arg_len: i64 = 0
-                if sim.trait_arg_type_id != HIR_NONE && !hir.pool.is_error_or_unknown(sim.trait_arg_type_id) {
+                let mut any_s_arg_err = false
+                if sim.trait_arg_len > 0 {
+                    let mut sai: i64 = 0
+                    while sai < hir_i64(sim.trait_arg_len) {
+                        let sa = hir.extra_u32.index_get(hir_i64(sim.trait_arg_start) + sai)
+                        if hir.pool.is_error_or_unknown(sa) { any_s_arg_err = true }
+                        seen_impl_args.push(sa)
+                        s_arg_len += 1
+                        sai += 1
+                    }
+                } else if sim.trait_arg_type_id != HIR_NONE {
+                    if hir.pool.is_error_or_unknown(sim.trait_arg_type_id) { any_s_arg_err = true }
                     seen_impl_args.push(sim.trait_arg_type_id)
                     s_arg_len = 1
                 }
-                seen_impl_heads.push(SeenImplHead {
-                    trait_key: hir_impl_trait_group_key(stid, stname),
-                    target_tid: shead,
-                    arg_start: s_arg_start,
-                    arg_len: s_arg_len,
-                })
+                if !any_s_arg_err {
+                    seen_impl_heads.push(SeenImplHead {
+                        trait_key: hir_impl_trait_group_key(stid, stname),
+                        target_tid: shead,
+                        arg_start: s_arg_start,
+                        arg_len: s_arg_len,
+                    })
+                }
             }
         }
         seed_ii += 1
@@ -2124,7 +2539,27 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 if impl_trait_id == HIR_NONE && !str_eq(trait_name, "") {
                     impl_trait_id = hir_resolve_trait_id(ctx, trait_name)
                 }
-                if !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
+                let is_builtin_drop = str_eq(trait_name, "Drop") || str_eq(hir_last_dot_segment(impl_trait_lookup), "Drop")
+                let mut is_orphan = false
+                if !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) {
+                    let target_is_local = target_row.def_id != HIR_NONE && hir_i64(target_row.def_id) < hir.types.len() &&
+                        !hir.types.index_get(hir_i64(target_row.def_id)).is_imported
+                    if impl_trait_id != HIR_NONE && hir_i64(impl_trait_id) < hir.traits.len() {
+                        let tr_is_local = !hir.traits.index_get(hir_i64(impl_trait_id)).is_imported
+                        if !tr_is_local && !target_is_local {
+                            hir.diags.error("E0720", decl.span,
+                                "trait or nominal receiver must be defined in the current package")
+                            is_orphan = true
+                        }
+                    } else if impl_trait_id == HIR_NONE && is_builtin_drop {
+                        if !target_is_local {
+                            hir.diags.error("E0720", decl.span,
+                                "trait or nominal receiver must be defined in the current package")
+                            is_orphan = true
+                        }
+                    }
+                }
+                if !is_orphan && !str_eq(trait_name, "") && !hir.pool.is_error_or_unknown(target_tid) && !any_trait_arg_err {
                     let tgroup = hir_impl_trait_group_key(impl_trait_id, trait_name)
                     let mut overlaps = false
                     let mut si: i64 = 0
@@ -2156,6 +2591,42 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         })
                     }
                 }
+                let assoc_start = all_impl_assoc_names.len()
+                let seen_impl_assocs = DomainMap[String, bool].with_capacity(4)
+                let mut im_assocs_csv = ""
+                let mut aj_m: i64 = 0
+                while aj_m < m_len {
+                    let m_id = arena.extra_at(hir_u32(m_start + aj_m))
+                    let mn = arena.node(m_id)
+                    if mn.kind == AST_TYPE_ALIAS {
+                        let aname = arena.str_at(mn.data0)
+                        if seen_impl_assocs.contains(aname) {
+                            hir.diags.error("E0724", mn.span,
+                                "duplicate associated type `" + aname + "` in `impl " + trait_name + " for " +
+                                hir.pool.canonical_type_key(target_tid) + "`")
+                        } else {
+                            let _ = seen_impl_assocs.insert(aname, true)
+                            let atid = hir_resolve_ast_type(arena, stream_opt, hir, ctx, itmap, target_tid, mn.data1)
+                            all_impl_assoc_names.push(aname)
+                            all_impl_assoc_tids.push(atid)
+                            all_impl_assoc_spans.push(mn.span)
+                            let _ = hir.impl_assoc_types.insert(hir_fmt_i64(hir_i64(impl_id)) + "." + aname, atid)
+                            let _ = itmap.insert("Self." + aname, atid)
+                            if str_eq(im_assocs_csv, "") {
+                                im_assocs_csv = aname
+                            } else {
+                                im_assocs_csv = im_assocs_csv + "," + aname
+                            }
+                        }
+                    }
+                    aj_m += 1
+                }
+                seen_impl_assocs.destroy()
+                if !str_eq(im_assocs_csv, "") {
+                    let _ = hir.attributes.insert("$im_assocs$" + hir_fmt_i64(hir_i64(impl_id)), im_assocs_csv)
+                }
+                let assoc_len = all_impl_assoc_names.len() - assoc_start
+
                 let eff_start = all_impl_method_decl_effs.len()
                 let method_ids = DomainVec[u32].with_capacity(m_len)
                 let mut j: i64 = 0
@@ -2205,10 +2676,13 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     j += 1
                 }
                 let ms = hir.push_extra_vec(method_ids)
+                let ta_start = if trait_args.len() > 0 { hir.push_extra_vec(trait_args) } else { hir_u32(0) }
                 hir.impls.push(HirImplDef {
                     def_id: impl_id,
                     trait_sym: hir.pool.intern_sym_opt(impl_trait_lookup),
                     trait_arg_type_id: trait_arg_tid,
+                    trait_arg_start: ta_start,
+                    trait_arg_len: hir_u32(trait_args.len()),
                     target_type_id: owner_tid,
                     is_no_suspend: impl_no_susp,
                     is_imported: false,
@@ -2219,6 +2693,10 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let _ = hir.impl_head_types.insert(hir_i64(impl_id), target_tid)
                 if impl_trait_id != HIR_NONE {
                     let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), impl_trait_id)
+                }
+                if itp_l > 0 {
+                    let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), itp_l)
+                    hir_record_impl_type_param_bounds(arena, stream_opt, hir, ctx, tparams_node, impl_id, itmap, target_tid)
                 }
                 if !str_eq(trait_name, "") && impl_trait_id != HIR_NONE {
                     let p_arg_start = all_pending_trait_args.len()
@@ -2233,6 +2711,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         trait_name: trait_name,
                         trait_arg_start: p_arg_start,
                         trait_arg_len: trait_args.len(),
+                        assoc_start: assoc_start,
+                        assoc_len: assoc_len,
                         owner_tid: owner_tid,
                         target_tid: target_tid,
                         impl_tp_len: itp_l,
@@ -2245,7 +2725,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     })
                 }
                 trait_args.destroy()
-                if (str_eq(trait_name, "Drop") || str_eq(hir_last_dot_segment(impl_trait_lookup), "Drop")) && target_row.def_id != HIR_NONE {
+                if !is_orphan && is_builtin_drop && target_row.def_id != HIR_NONE {
                     let mut dtd = hir.types.index_get(hir_i64(target_row.def_id))
                     dtd.sema_flags = (dtd.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
                     let mut ts = hir.types
@@ -2264,14 +2744,15 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
 
     // Imported impl heads can bind provider names to downstream private traits
     // after all local trait and function declarations are available.
-    hir_rebind_imported_private_bounds(hir)
     hir_hydrate_imported_impls(hir, ctx, imports, true)
+    hir_rebind_imported_private_bounds(hir)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
     while tci < pending_trait_impl_checks.len() {
         hir_validate_trait_impl(asts, streams, hir, ctx, pending_trait_impl_checks.index_get(tci),
-            all_pending_trait_args, all_impl_method_decl_effs,
+            all_pending_trait_args, all_impl_assoc_names, all_impl_assoc_tids, all_impl_assoc_spans,
+            all_impl_method_decl_effs,
             trait_method_has_default, trait_method_default_file, trait_method_default_node,
             trait_method_eff_flags, trait_tp_lens, trait_method_own_tp_lens, trait_method_has_meta)
         tci += 1
@@ -2536,7 +3017,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             while bound_i < hir.type_param_bounds.len() {
                 let bound = hir.type_param_bounds.index_get(bound_i)
                 if bound.owner_fn_id == f.def_id {
-                    exp.str_pool.push(hir_fmt_u32(bound.param_idx) + "|" + hir.pool.sym_text(bound.trait_sym))
+                    exp.str_pool.push(hir_fmt_u32(bound.param_idx) + "|" + hir_format_bound_trait_with_args(hir, bound))
                     bound_len += 1
                 }
                 bound_i += 1
@@ -2588,11 +3069,23 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 exp.str_pool.push(sig)
                 j += 1
             }
+            let mut exp_m_len = tr.method_len
+            if let Some(tr_acsv) = hir.attributes.get("$tr_assocs$" + hir_fmt_i64(hir_i64(tr.def_id))) {
+                let tr_anames = DomainVec[String].with_capacity(4)
+                hir_parse_csv_names(tr_acsv, tr_anames)
+                let mut tai: i64 = 0
+                while tai < tr_anames.len() {
+                    exp.str_pool.push("$ta$" + tr_anames.index_get(tai))
+                    exp_m_len += 1
+                    tai += 1
+                }
+                tr_anames.destroy()
+            }
             exp.traits.push(ExportedTrait {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(tr.name_sym),
                 method_start: m_start,
-                method_len: tr.method_len,
+                method_len: exp_m_len,
             })
         }
         i += 1
@@ -2603,11 +3096,26 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     i = 0
     while i < hir.impls.len() {
         let im = hir.impls.index_get(i)
-        let exp_trait_name = if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(im.def_id)) {
+        let mut exp_trait_name = hir.pool.sym_text(im.trait_sym)
+        if let Some(rtid) = hir.impl_trait_ids.get(hir_i64(im.def_id)) {
             if rtid != HIR_NONE && hir_i64(rtid) < hir.traits.len() {
-                hir.pool.sym_text(hir.traits.index_get(hir_i64(rtid)).name_sym)
-            } else { hir.pool.sym_text(im.trait_sym) }
-        } else { hir.pool.sym_text(im.trait_sym) }
+                let tr_def = hir.traits.index_get(hir_i64(rtid))
+                let base_name = hir.pool.sym_text(tr_def.name_sym)
+                if tr_def.is_imported {
+                    if let Some(tr_pkg) = hir.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(rtid))) {
+                        if !str_eq(tr_pkg, "") {
+                            exp_trait_name = tr_pkg + "." + base_name
+                        } else {
+                            exp_trait_name = base_name
+                        }
+                    } else {
+                        exp_trait_name = base_name
+                    }
+                } else {
+                    exp_trait_name = base_name
+                }
+            }
+        }
         let is_drop = str_eq(exp_trait_name, "Drop") || str_eq(hir_last_dot_segment(exp_trait_name), "Drop")
         let tr_row = hir.pool.type_row(im.target_type_id)
         let mut target_is_pub = false
@@ -2619,11 +3127,42 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
         }
         if target_is_pub {
             let exp_target_tid = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+            let exp_ta_start = hir_u32(exp.str_pool.len())
+            let mut exp_ta_len: u32 = 0
+            if im.trait_arg_len > 0 {
+                let mut aj: i64 = 0
+                while aj < hir_i64(im.trait_arg_len) {
+                    let arg_tid = hir.extra_u32.index_get(hir_i64(im.trait_arg_start) + aj)
+                    exp.str_pool.push(hir.pool.canonical_type_key(arg_tid))
+                    exp_ta_len += 1
+                    aj += 1
+                }
+            } else if im.trait_arg_type_id != HIR_NONE {
+                exp.str_pool.push(hir.pool.canonical_type_key(im.trait_arg_type_id))
+                exp_ta_len = 1
+            }
+            let itp_count = hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0
+            let bound_start = hir_u32(exp.str_pool.len())
+            let mut bound_len: u32 = 0
+            let mut bound_i: i64 = 0
+            while bound_i < hir.impl_type_param_bounds.len() {
+                let bound = hir.impl_type_param_bounds.index_get(bound_i)
+                if bound.owner_fn_id == im.def_id {
+                    exp.str_pool.push(hir_fmt_u32(bound.param_idx) + "|" + hir_format_bound_trait_with_args(hir, bound))
+                    bound_len += 1
+                }
+                bound_i += 1
+            }
             exp.impls.push(ExportedImpl {
                 pkg_name: hir.module.pkg_name,
                 trait_name: exp_trait_name,
                 target_name: hir.pool.canonical_type_key(exp_target_tid),
+                trait_arg_start: exp_ta_start,
+                trait_arg_len: exp_ta_len,
                 is_no_suspend: im.is_no_suspend,
+                type_param_count: itp_count,
+                bound_start: bound_start,
+                bound_len: bound_len,
             })
         }
         i += 1
@@ -2633,7 +3172,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     i = 0
     while i < hir.globals.len() {
         let g = hir.globals.index_get(i)
-        if g.is_pub && g.is_const {
+        if g.is_pub && g.is_const && !g.is_imported {
             exp.consts.push(ExportedConst {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(g.name_sym),

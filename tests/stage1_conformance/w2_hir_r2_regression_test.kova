@@ -1,0 +1,315 @@
+//! Stage-1 HIR regression tests for PR #887 Round-2 review fixes:
+//! - ISSUE-1: conditional / blanket trait impls whose first method is static (no `self`)
+//!   or returns a wrapper type like `Option[Self]` must still enforce `impl` type-param bounds (E0210).
+//! - ISSUE-2: unannotated closures must check type compatibility across multiple `return`
+//!   statements and between explicit `return` statements and non-diverging tail expressions (E0202).
+package w2_hir_r2_regression_tests
+
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_model.{TypedHir}
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg)
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn assert_has_hir_code(hir: TypedHir, code: String, label: String) {
+    if !hir.diags.has_code(code) {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            eprintln("HIR DIAG [" + label + "] " + d.code + ": " + d.msg)
+            i += 1
+        }
+        assert_msg(false, label + ": expected diagnostic " + code + " not found")
+    }
+}
+
+fn test_issue1_static_method_conditional_impl_bounds() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_src = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct Box[T] { val: T }
+struct NotCopy { x: i64 }
+impl[T: Copyable] Tag for Box[T] {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let b = Box[NotCopy] { val: NotCopy { x: 1 } }
+    let _ = need_tag(b)
+}
+"""
+    let bad_hir = lower_source_to_hir(bad_src, "p2_bad.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_has_hir_code(bad_hir, "E0210", "P2_static_method_trait_bound_bypass")
+
+    let ok_src = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct Box[T] { val: T }
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] Tag for Box[T] {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let b = Box[YesCopy] { val: YesCopy { x: 1 } }
+    let _ = need_tag(b)
+}
+"""
+    let ok_hir = lower_source_to_hir(ok_src, "p2_ok.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "P2_static_method_trait_bound_ok")
+}
+
+fn test_issue1_blanket_static_method_impl_bounds() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_src = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct NotCopy { x: i64 }
+impl[T: Copyable] Tag for T {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let _ = need_tag(NotCopy { x: 1 })
+}
+"""
+    let bad_hir = lower_source_to_hir(bad_src, "p2b_bad.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_has_hir_code(bad_hir, "E0210", "P2b_blanket_static_method_bypass")
+
+    let ok_src = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] Tag for T {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let _ = need_tag(YesCopy { x: 1 })
+}
+"""
+    let ok_hir = lower_source_to_hir(ok_src, "p2b_ok.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "P2b_blanket_static_method_ok")
+}
+
+fn test_issue1_option_self_and_option_t_static_method_bounds() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_opt_self = """
+trait Copyable {}
+trait TryMake {
+    fn try_make() -> Option[Self]
+}
+struct Box[T] { val: T }
+struct NotCopy { x: i64 }
+impl[T: Copyable] TryMake for Box[T] {
+    fn try_make() -> Option[Box[T]] { return None }
+}
+fn need_make[T: TryMake](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let b = Box[NotCopy] { val: NotCopy { x: 1 } }
+    let _ = need_make(b)
+}
+"""
+    let bad_hir = lower_source_to_hir(bad_opt_self, "p2c_bad.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_has_hir_code(bad_hir, "E0210", "P2c_option_self_method_bypass")
+
+    let ok_opt_self = """
+trait Copyable {}
+trait TryMake {
+    fn try_make() -> Option[Self]
+}
+struct Box[T] { val: T }
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] TryMake for Box[T] {
+    fn try_make() -> Option[Box[T]] { return None }
+}
+fn need_make[T: TryMake](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let b = Box[YesCopy] { val: YesCopy { x: 1 } }
+    let _ = need_make(b)
+}
+"""
+    let ok_hir = lower_source_to_hir(ok_opt_self, "p2c_ok.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "P2c_option_self_method_ok")
+
+    let bad_opt_t = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct NotCopy { x: i64 }
+impl[T: Copyable] Tag for Option[T] {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let o: Option[NotCopy] = None
+    let _ = need_tag(o)
+}
+"""
+    let bad_opt_hir = lower_source_to_hir(bad_opt_t, "p2d_bad.kova", 7, empty_exp, HirTargetLayout.host_default())
+    defer bad_opt_hir.destroy()
+    assert_has_hir_code(bad_opt_hir, "E0210", "P2d_option_t_static_method_bypass")
+
+    let ok_opt_t = """
+trait Copyable {}
+trait Tag {
+    fn tag() -> i64
+}
+struct YesCopy { x: i64 }
+impl Copyable for YesCopy {}
+impl[T: Copyable] Tag for Option[T] {
+    fn tag() -> i64 { return 1 }
+}
+fn need_tag[T: Tag](v: T) -> i64 { return 0 }
+fn main() -> void {
+    let o: Option[YesCopy] = None
+    let _ = need_tag(o)
+}
+"""
+    let ok_opt_hir = lower_source_to_hir(ok_opt_t, "p2d_ok.kova", 8, empty_exp, HirTargetLayout.host_default())
+    defer ok_opt_hir.destroy()
+    assert_no_hir_errors(ok_opt_hir, "P2d_option_t_static_method_ok")
+}
+
+fn test_issue2_unannotated_closure_return_consistency() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let bad_ret_tail = """
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return 1
+        }
+        "oops"
+    }
+    let _ = f(true)
+}
+"""
+    let h1 = lower_source_to_hir(bad_ret_tail, "p4a_bad.kova", 9, empty_exp, HirTargetLayout.host_default())
+    defer h1.destroy()
+    assert_has_hir_code(h1, "E0202", "P4a_unannotated_closure_ret_tail_mismatch")
+
+    let bad_two_rets = """
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return 1
+        }
+        return "oops"
+    }
+    let _ = f(true)
+}
+"""
+    let h2 = lower_source_to_hir(bad_two_rets, "p4b_bad.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer h2.destroy()
+    assert_has_hir_code(h2, "E0202", "P4b_unannotated_closure_two_returns_mismatch")
+
+    let bad_bare_ret_vs_val = """
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return
+        }
+        1
+    }
+    let _ = f(true)
+}
+"""
+    let h3 = lower_source_to_hir(bad_bare_ret_vs_val, "p4c_bad.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer h3.destroy()
+    assert_has_hir_code(h3, "E0202", "P4c_unannotated_closure_bare_ret_vs_tail")
+
+    let bad_val_vs_bare_ret = """
+fn main() -> void {
+    let f = |c: bool| {
+        if c {
+            return 1
+        }
+        return
+    }
+    let _ = f(true)
+}
+"""
+    let h4 = lower_source_to_hir(bad_val_vs_bare_ret, "p4d_bad.kova", 12, empty_exp, HirTargetLayout.host_default())
+    defer h4.destroy()
+    assert_has_hir_code(h4, "E0202", "P4d_unannotated_closure_val_vs_bare_ret")
+
+    let ok_matching = """
+fn main() -> void {
+    let f1 = |c: bool| {
+        if c {
+            return 1
+        }
+        2
+    }
+    let f2 = |c: bool, x: u32| {
+        if c {
+            return x
+        }
+        return 1
+    }
+    let f3 = |c: bool| {
+        if c {
+            return
+        }
+    }
+    let f4 = |c: bool| {
+        if c {
+            return 1
+        }
+        if c { return 1 } else { return 2 }
+    }
+    let _ = f1(true)
+    let _ = f2(true, 3)
+    f3(true)
+    let _ = f4(true)
+}
+"""
+    let h_ok = lower_source_to_hir(ok_matching, "p4_ok.kova", 13, empty_exp, HirTargetLayout.host_default())
+    defer h_ok.destroy()
+    assert_no_hir_errors(h_ok, "P4_unannotated_closure_ok")
+}
+
+fn main() -> void {
+    test_issue1_static_method_conditional_impl_bounds()
+    test_issue1_blanket_static_method_impl_bounds()
+    test_issue1_option_self_and_option_t_static_method_bounds()
+    test_issue2_unannotated_closure_return_consistency()
+}

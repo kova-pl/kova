@@ -11,9 +11,9 @@ package pir_match_unmatched_result_tests
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
 import stage1.pir.cbpir_format.{
-    CBPIR_NONE,
-    CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_NOT,
-    CBPIR_OP_SET, CBPIR_OP_STORE, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR,
+    CBPIR_IF_AUX_A, CBPIR_NONE,
+    CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_NOT,
+    CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_STORE, CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR,
     CBPIR_XTAG_SYM,
     CbpirPod,
     cbpir_read_block, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_inst,
@@ -21,7 +21,9 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.cbpir_verify.{cbpir_verify}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.pir.hir_to_cbpir_builtin.{h2c_runtime_trap_sym}
 import stage1.storage.bytes.{DomainBytes}
+import std.err.{isolate}
 import std.text.{starts_with}
 
 fn u32_i64(v: u32) -> i64 {
@@ -46,10 +48,10 @@ fn compile_to_verified_cbpir(src: String, file: String) -> DomainBytes {
         assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
         return DomainBytes.new()
     }
-    cbpir_validate_blob(blob) catch err {
+    if let Err(err) = cbpir_validate_blob(blob) {
         assert_msg(false, file + ": cbpir_validate_blob failed: " + err)
     }
-    cbpir_verify(blob) catch err {
+    if let Err(err) = cbpir_verify(blob) {
         assert_msg(false, file + ": cbpir_verify failed: " + err)
     }
     return blob
@@ -149,6 +151,7 @@ fn assert_complex_match_traps_before_mres_load(
         for k in 0..u32_i64(blk.insts_len) {
             let sid = cbpir_read_extra_u32(blob, blk.insts_start + i64_u32(k))?
             let ins = cbpir_read_inst(blob, pod.insts_start + sid)?
+            let mut is_cur_not_matched = false
             if ins.opcode == CBPIR_OP_LET {
                 let sname = cbpir_read_sym_str(blob, ins.op0)?
                 if starts_with(sname, "$mmatch_") {
@@ -168,10 +171,11 @@ fn assert_complex_match_traps_before_mres_load(
                     not_matched_branches += 1
                     last_branch_op1 = ins.op1
                     last_branch_op2 = ins.op2
-                    last_branch_is_not_matched = true
+                    is_cur_not_matched = true
                     last_stmt_idx = k
                 }
             }
+            last_branch_is_not_matched = is_cur_not_matched
         }
 
         assert_msg(saw_mmatch_let, label + ": outer_blk must bind $mmatch")
@@ -193,13 +197,32 @@ fn assert_complex_match_traps_before_mres_load(
     assert_msg(found_outer >= 0, label + ": expected complex match outer block loading $mres")
     assert_msg(unreach_blk_idx != CBPIR_NONE, label + ": expected unmatched unreachable block")
 
-    // Verify the unmatched exit block terminates with CBPIR_OP_UNREACHABLE and cannot reach $mres load.
+    // Verify the unmatched exit block emits a runtime trap call followed by CBPIR_OP_UNREACHABLE
+    // and performs no load/store/return (cannot reach $mres load).
     let ublk = cbpir_read_block(blob, pod.blocks_start + unreach_blk_idx)?
-    assert_msg(ublk.insts_len == 1, label + ": unmatched exit block must contain exactly 1 statement")
+    assert_msg(ublk.insts_len == 2, label + ": unmatched exit block must contain exactly 2 statements (runtime trap + unreachable)")
     assert_msg(ublk.tail_inst == CBPIR_NONE, label + ": unmatched exit block must not have a tail load")
-    let u_sid = cbpir_read_extra_u32(blob, ublk.insts_start)?
-    let u_ins = cbpir_read_inst(blob, pod.insts_start + u_sid)?
-    assert_msg(u_ins.opcode == CBPIR_OP_UNREACHABLE, label + ": unmatched exit block must terminate with CBPIR_OP_UNREACHABLE")
+    let expected_trap_sym = h2c_runtime_trap_sym()
+    let mut saw_trap_call = false
+    let mut saw_unreachable = false
+    for k in 0..u32_i64(ublk.insts_len) {
+        let u_sid = cbpir_read_extra_u32(blob, ublk.insts_start + i64_u32(k))?
+        let u_ins = cbpir_read_inst(blob, pod.insts_start + u_sid)?
+        assert_msg(u_ins.opcode != CBPIR_OP_LOAD, label + ": unmatched exit block must not load")
+        assert_msg(u_ins.opcode != CBPIR_OP_STORE, label + ": unmatched exit block must not store")
+        assert_msg(u_ins.opcode != CBPIR_OP_RETURN, label + ": unmatched exit block must not return")
+        if k == 0 {
+            assert_msg(u_ins.opcode == CBPIR_OP_CALL, label + ": unmatched exit block stmt 0 must be CBPIR_OP_CALL")
+            assert_msg((u_ins.flags & CBPIR_IF_AUX_A) != 0, label + ": runtime trap call must carry CBPIR_IF_AUX_A")
+            let trap_nm = cbpir_read_sym_str(blob, u_ins.op2)?
+            assert_msg(trap_nm == expected_trap_sym, label + ": unmatched exit block must call runtime trap")
+            saw_trap_call = true
+        } else if k == 1 {
+            assert_msg(u_ins.opcode == CBPIR_OP_UNREACHABLE, label + ": unmatched exit block must terminate with CBPIR_OP_UNREACHABLE")
+            saw_unreachable = true
+        }
+    }
+    assert_msg(saw_trap_call && saw_unreachable, label + ": unmatched exit block must emit runtime trap before CBPIR_OP_UNREACHABLE")
 
     // Verify every store to $mres occurs inside a matched arm execution block that also sets $mmatch = true.
     let mut store_blocks: i64 = 0
@@ -337,4 +360,92 @@ fn test_void_complex_match_no_mres_load_or_trap() -> Result[void, String] {
         }
     }
     return Ok(void)
+}
+
+@test("struct and nested variant literal complex matches trap unmatched path before $mres load")
+fn test_struct_and_nested_variant_complex_matches_trap_before_load() -> Result[void, String] {
+    let src = "package demo\n" +
+        "struct Point { x: i64, y: i64 }\n" +
+        "fn match_point(p: Point) -> i64 {\n" +
+        "    return match p {\n" +
+        "        Point { x: 1, y } => y,\n" +
+        "    }\n" +
+        "}\n" +
+        "fn match_opt(opt: Option[i64]) -> i64 {\n" +
+        "    return match opt {\n" +
+        "        Some(1) => 10,\n" +
+        "    }\n" +
+        "}\n"
+    let blob = compile_to_verified_cbpir(src, "struct_variant_match.kova")
+    defer blob.destroy()
+
+    let pod_point = find_pod_for_fn(blob, "match_point")?
+    assert_complex_match_traps_before_mres_load(blob, pod_point, 1, "struct match_point")?
+
+    let pod_opt = find_pod_for_fn(blob, "match_opt")?
+    assert_complex_match_traps_before_mres_load(blob, pod_opt, 1, "nested variant match_opt")?
+    return Ok(void)
+}
+
+struct RtPoint { x: i64, y: i64 }
+
+fn rt_pick(x: i64) -> i64 {
+    return match x {
+        v if v > 10 => v + 1,
+        v if v > 0 => v + 2,
+    }
+}
+
+fn rt_classify(tag: String) -> i64 {
+    return match tag {
+        "a" => 10,
+        "b" => 20,
+    }
+}
+
+fn rt_match_point(p: RtPoint) -> i64 {
+    return match p {
+        RtPoint { x: 1, y } => y,
+    }
+}
+
+fn rt_match_opt(opt: Option[i64]) -> i64 {
+    return match opt {
+        Some(1) => 10,
+    }
+}
+
+@test("runtime complex match continues past false guards and returns matched arm values")
+fn test_runtime_complex_match_guard_continuation_and_hits() {
+    assert_eq(rt_pick(15), 16)
+    assert_eq(rt_pick(5), 7)
+    assert_eq(rt_classify("a"), 10)
+    assert_eq(rt_classify("b"), 20)
+    assert_eq(rt_match_point(RtPoint { x: 1, y: 42 }), 42)
+    assert_eq(rt_match_opt(Some(1)), 10)
+}
+
+@test("runtime complex match deterministically traps when all arms fail to match")
+fn test_runtime_complex_match_unmatched_traps() {
+    let pick_ok = isolate(|| -> i64 { return rt_pick(5) })
+    assert_eq(match pick_ok { Ok(v) => v, Err(_) => -1 }, 7)
+    let pick_trap = isolate(|| -> i64 { return rt_pick(-5) })
+    assert_eq(match pick_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
+
+    let classify_ok = isolate(|| -> i64 { return rt_classify("a") })
+    assert_eq(match classify_ok { Ok(v) => v, Err(_) => -1 }, 10)
+    let classify_trap = isolate(|| -> i64 { return rt_classify("z") })
+    assert_eq(match classify_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
+
+    let point_ok = isolate(|| -> i64 { return rt_match_point(RtPoint { x: 1, y: 9 }) })
+    assert_eq(match point_ok { Ok(v) => v, Err(_) => -1 }, 9)
+    let point_trap = isolate(|| -> i64 { return rt_match_point(RtPoint { x: 2, y: 9 }) })
+    assert_eq(match point_trap { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
+
+    let opt_ok = isolate(|| -> i64 { return rt_match_opt(Some(1)) })
+    assert_eq(match opt_ok { Ok(v) => v, Err(_) => -1 }, 10)
+    let opt_trap_some = isolate(|| -> i64 { return rt_match_opt(Some(2)) })
+    assert_eq(match opt_trap_some { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
+    let opt_trap_none = isolate(|| -> i64 { return rt_match_opt(None) })
+    assert_eq(match opt_trap_none { Ok(_) => "", Err(info) => info.message }, "non-exhaustive match")
 }

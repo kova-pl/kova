@@ -51,7 +51,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
     CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TY_VOID,
-    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG, CBPIR_TYF_C_ABI, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
     CBPIR_WRAP_SOME,
@@ -728,6 +728,9 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         } else if row.kind == HIR_TY_FNPTR || row.kind == HIR_TY_CLOSURE {
             if (row.tag_bits & HIR_FN_KIND_EXTERN_C) == 0 {
                 kind = CBPIR_TY_CLOSURE
+            } else {
+                kind = CBPIR_TY_FNPTR
+                flags = flags | CBPIR_TYF_C_ABI
             }
             first = h2c_map_ty(ctx, row.first)
             extra_start = h2c_u32(ctx.pool.extra_u32.len())
@@ -909,20 +912,55 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
 pub fn h2c_canonical_fn_name(hir: TypedHir, f: HirFunc) -> String {
     let mut base = hir.pool.sym_text(f.name_sym)
     if f.is_method && !f.is_generic {
-        let mut disambig_ty: TypeId = HIR_NONE
+        let mut appended = false
         if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < hir.impls.len() {
-            disambig_ty = hir.impls.index_get(hir_i64(f.impl_id)).trait_arg_type_id
+            let im = hir.impls.index_get(hir_i64(f.impl_id))
+            if im.trait_arg_len > 1 {
+                let mut tag = ""
+                let mut ai: i64 = 0
+                while ai < hir_i64(im.trait_arg_len) {
+                    let idx = hir_i64(im.trait_arg_start) + ai
+                    if idx < hir.extra_u32.len() {
+                        let atid = hir.extra_u32.index_get(idx)
+                        let tar = hir.pool.type_row(atid)
+                        let part = if tar.kind != HIR_TY_PARAM && tar.name_sym != HIR_NONE {
+                            hir.pool.sym_text(tar.name_sym)
+                        } else {
+                            hir.pool.canonical_type_key(atid)
+                        }
+                        if part != "" {
+                            if tag == "" { tag = part } else { tag = tag + "$" + part }
+                        }
+                    }
+                    ai += 1
+                }
+                if tag != "" {
+                    base = base + "$t$" + tag
+                    appended = true
+                }
+            } else {
+                let disambig_ty = im.trait_arg_type_id
+                if disambig_ty != HIR_NONE {
+                    let tar = hir.pool.type_row(disambig_ty)
+                    if tar.kind != HIR_TY_PARAM && tar.name_sym != HIR_NONE {
+                        let tname = hir.pool.sym_text(tar.name_sym)
+                        if tname != "" {
+                            base = base + "$t$" + tname
+                            appended = true
+                        }
+                    }
+                }
+            }
         }
-        if disambig_ty == HIR_NONE && base == "from" && f.param_len == 1 && hir_i64(f.param_start) < hir.params.len() {
+        if !appended && base == "from" && f.param_len == 1 && hir_i64(f.param_start) < hir.params.len() {
             let pm0 = hir.params.index_get(hir_i64(f.param_start))
-            if !pm0.is_self { disambig_ty = pm0.type_id }
-        }
-        if disambig_ty != HIR_NONE {
-            let tar = hir.pool.type_row(disambig_ty)
-            if tar.kind != HIR_TY_PARAM && tar.name_sym != HIR_NONE {
-                let tname = hir.pool.sym_text(tar.name_sym)
-                if tname != "" {
-                    base = base + "$t$" + tname
+            if !pm0.is_self {
+                let tar = hir.pool.type_row(pm0.type_id)
+                if tar.kind != HIR_TY_PARAM && tar.name_sym != HIR_NONE {
+                    let tname = hir.pool.sym_text(tar.name_sym)
+                    if tname != "" {
+                        base = base + "$t$" + tname
+                    }
                 }
             }
         }

@@ -53,6 +53,22 @@ fn hir_type_has_unknown(hir: TypedHir, tid: TypeId) -> bool {
     return false
 }
 
+fn ast_expr_is_untyped_int_lit(arena: AstArena, nid: u32) -> bool {
+    if nid == AST_NONE { return false }
+    let n = arena.node(nid)
+    if n.kind == AST_EXPR_INT && n.data1 == 0 { return true }
+    if n.kind == AST_EXPR_UNARY && hir_i64(n.data0) == TOK_MINUS {
+        return ast_expr_is_untyped_int_lit(arena, n.data1)
+    }
+    if n.kind == AST_BLOCK && n.data1 == 1 {
+        let s = arena.node(arena.extra_at(n.data0))
+        if s.kind == AST_STMT_EXPR {
+            return ast_expr_is_untyped_int_lit(arena, s.data0)
+        }
+    }
+    return false
+}
+
 fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
     if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
@@ -379,6 +395,26 @@ fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, operand_id, HIR_NONE)
     let ity = hir.exprs.index_get(hir_i64(inner)).type_id
     let ir = hir.pool.type_row(ity)
+    if !hir.pool.is_error_or_unknown(ity) && ir.kind != HIR_TY_PARAM {
+        if ir.kind != HIR_TY_RES && ir.kind != HIR_TY_OPT {
+            hir.diags.error("E0202", span,
+                "cannot use `?` operator on type `" + hir.pool.canonical_type_key(ity) +
+                "`; expected `Result` or `Option`")
+        } else if st1.ret_type != HIR_NONE && !hir.pool.is_error_or_unknown(st1.ret_type) {
+            let ret_row = hir.pool.type_row(st1.ret_type)
+            if ret_row.kind != HIR_TY_PARAM {
+                if ir.kind == HIR_TY_RES && ret_row.kind != HIR_TY_RES {
+                    hir.diags.error("E0202", span,
+                        "`?` on `Result` requires enclosing function to return `Result`, found `" +
+                        hir.pool.canonical_type_key(st1.ret_type) + "`")
+                } else if ir.kind == HIR_TY_OPT && ret_row.kind != HIR_TY_OPT {
+                    hir.diags.error("E0202", span,
+                        "`?` on `Option` requires enclosing function to return `Option`, found `" +
+                        hir.pool.canonical_type_key(st1.ret_type) + "`")
+                }
+            }
+        }
+    }
     let res_ty = if ir.kind == HIR_TY_RES || ir.kind == HIR_TY_OPT { ir.first } else { ity }
     let mut conv_fid: u32 = HIR_NONE
     let mut conv_ret_ty: u32 = 0
@@ -1325,6 +1361,15 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let rty = hir.exprs.index_get(hir_i64(rhs)).type_id
             let res_ty = if inner_ty != HIR_NONE && !hir.pool.is_error_or_unknown(inner_ty) { inner_ty } else { rty }
+            if !hir_expr_diverges(hir, rhs) &&
+               inner_ty != HIR_NONE && !hir.pool.is_error_or_unknown(inner_ty) &&
+               !hir.pool.is_error_or_unknown(rty) &&
+               !hir.pool.types_compatible(res_ty, rty) {
+                hir.diags.error("E0202", node.span,
+                    "`orelse` fallback type mismatch: expected `" +
+                    hir.pool.canonical_type_key(res_ty) + "`, found `" +
+                    hir.pool.canonical_type_key(rty) + "`")
+            }
             let eid = hir.alloc_expr(HIR_EXPR_ORELSE, HIR_EFLAG_NONE, res_ty, node.span, lhs, rhs, 0, 0)
             return (eid, st2)
         }
@@ -1358,7 +1403,17 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             let (rhs, mut st2) = check_expr(arena, stream_opt, hir, ctx, st1, node.data2, ok_ty)
             st2.pop_scope()
-            let res_ty = if ok_ty != HIR_NONE && !hir.pool.is_error_or_unknown(ok_ty) { ok_ty } else { hir.exprs.index_get(hir_i64(rhs)).type_id }
+            let rty = hir.exprs.index_get(hir_i64(rhs)).type_id
+            let res_ty = if ok_ty != HIR_NONE && !hir.pool.is_error_or_unknown(ok_ty) { ok_ty } else { rty }
+            if !hir_expr_diverges(hir, rhs) &&
+               ok_ty != HIR_NONE && !hir.pool.is_error_or_unknown(ok_ty) &&
+               !hir.pool.is_error_or_unknown(rty) &&
+               !hir.pool.types_compatible(res_ty, rty) {
+                hir.diags.error("E0202", node.span,
+                    "`catch` handler type mismatch: expected `" +
+                    hir.pool.canonical_type_key(res_ty) + "`, found `" +
+                    hir.pool.canonical_type_key(rty) + "`")
+            }
             let eid = hir.alloc_expr(HIR_EXPR_CATCH, HIR_EFLAG_NONE, res_ty, node.span, lhs, rhs, err_lid, 0)
             return (eid, st2)
         }
@@ -1738,12 +1793,25 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             }
             i += 1
         }
+        let mut infer_st_targs = false
+        if st_targs.len() == 0 && def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+            let tp_len = hir_i64(hir.types.index_get(hir_i64(def_id)).type_param_len)
+            if tp_len > 0 {
+                infer_st_targs = true
+                let mut tpi: i64 = 0
+                while tpi < tp_len {
+                    st_targs.push(HIR_NONE)
+                    tpi += 1
+                }
+            }
+        }
         i = 0
         while i < f_len {
             let sf = arena.node(arena.extra_at(hir_u32(f_start + i)))
             if sf.kind == AST_EXPR_STRUCT_FIELD && sf.flags != 1 {
                 let fname = arena.str_at(sf.data0)
                 let mut fexp = HIR_NONE
+                let mut raw_fexp = HIR_NONE
                 let mut target_fidx: i64 = -1
                 if def_id != HIR_NONE {
                     let td = hir.types.index_get(hir_i64(def_id))
@@ -1757,6 +1825,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                                 hir.diags.error("E0212", sf.span,
                                     "cannot construct struct `" + hir.pool.sym_text(td.name_sym) + "` with private field `" + fname + "`" + pkg_suffix)
                             }
+                            raw_fexp = fd.type_id
                             fexp = hir_subst_type_list(hir, fd.type_id, st_targs)
                             target_fidx = fk
                             break
@@ -1772,6 +1841,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 // `@effects_of` callback cannot be stored in a struct field!
                 hir_check_effects_of_escape(hir, val_e, sf.span, "stored into struct field `" + fname + "`")
                 let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
+                if infer_st_targs && fexp != HIR_NONE && !hir.pool.is_error_or_unknown(vty) {
+                    hir_unify_generic_param(hir, fexp, vty, st_targs)
+                    fexp = hir_subst_type_list(hir, raw_fexp, st_targs)
+                }
                 if fexp != HIR_NONE && !hir.pool.types_compatible(fexp, vty) &&
                    !(cur_st.is_comptime && hir.pool.is_int(fexp) && hir.pool.is_int(vty)) {
                     let ecode = if hir.pool.is_callable_effect_mismatch(fexp, vty) { "E0729" } else { "E0202" }
@@ -1787,6 +1860,23 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 }
             }
             i += 1
+        }
+        if infer_st_targs && stid != HIR_TID_ERROR && stid != HIR_NONE {
+            let mut all_inferred = true
+            let mut tpi: i64 = 0
+            while tpi < st_targs.len() {
+                let it = st_targs.index_get(tpi)
+                if it == HIR_NONE || hir.pool.is_error_or_unknown(it) {
+                    all_inferred = false
+                    break
+                }
+                tpi += 1
+            }
+            if all_inferred {
+                stid = hir.pool.intern_generic_inst(stid, st_targs)
+            } else {
+                st_targs.clear()
+            }
         }
         if spread_e != HIR_NONE && def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             if st_targs.len() == 0 && stid != HIR_TID_ERROR && stid != HIR_NONE {
@@ -2295,8 +2385,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let (then_blk, then_ty, mut st_then) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
         st_then.pop_scope()
         let mut else_id: u32 = HIR_NONE
-        let then_diverges = then_ty == HIR_TID_VOID && hir_block_terminates(hir, then_blk)
-        let else_expected = if hir.pool.is_error_or_unknown(then_ty) || then_diverges { expected } else { then_ty }
+        let then_diverges = hir_block_diverges(hir, then_blk)
+        let else_expected = if expected == HIR_TID_VOID || hir.pool.is_error_or_unknown(then_ty) || then_diverges { expected } else { then_ty }
         let mut res_ty = if node.data3 == AST_NONE { HIR_TID_VOID } else { then_ty }
         let mut final_st = st_then
         if node.data3 != AST_NONE {
@@ -2310,8 +2400,24 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 else_id = ee
                 final_st = st_e
             }
+            let else_ty = hir.exprs.index_get(hir_i64(else_id)).type_id
+            let else_diverges = hir_expr_diverges(hir, else_id)
+            let then_is_untyped_int = ast_expr_is_untyped_int_lit(arena, node.data2)
+            let else_is_untyped_int = ast_expr_is_untyped_int_lit(arena, node.data3)
             if hir.pool.is_error_or_unknown(res_ty) || then_diverges {
-                res_ty = hir.exprs.index_get(hir_i64(else_id)).type_id
+                res_ty = else_ty
+            } else if then_is_untyped_int && !else_is_untyped_int && hir.pool.is_int(else_ty) {
+                res_ty = else_ty
+            } else if (then_is_untyped_int && hir.pool.is_int(else_ty)) ||
+                      (else_is_untyped_int && hir.pool.is_int(res_ty)) {
+                // Untyped integer literal coerces to peer integer type.
+            } else if expected != HIR_TID_VOID && !else_diverges &&
+                      !hir.pool.is_error_or_unknown(else_ty) &&
+                      !hir.pool.types_compatible(res_ty, else_ty) {
+                hir.diags.error("E0202", node.span,
+                    "`if` and `else` have incompatible types: expected `" +
+                    hir.pool.canonical_type_key(res_ty) + "`, found `" +
+                    hir.pool.canonical_type_key(else_ty) + "`")
             }
         }
         // Nested payloads need recursive pattern dispatch, including the
@@ -2346,6 +2452,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let a_start = hir_i64(node.data1)
         let a_len = hir_i64(node.data2)
         let mut res_ty = if expected != HIR_NONE { expected } else { HIR_TID_UNKNOWN }
+        let mut res_is_untyped_int = false
         let arm_triples = DomainVec[u32].with_capacity(a_len * 3)
         defer arm_triples.destroy()
         let mut i: i64 = 0
@@ -2363,8 +2470,26 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (body_e, mut st3) = check_expr(arena, stream_opt, hir, ctx, cur_st, arm.data2, res_ty)
             st3.pop_scope()
             cur_st = st3
-            if hir.pool.is_error_or_unknown(res_ty) {
-                res_ty = hir.exprs.index_get(hir_i64(body_e)).type_id
+            let arm_ty = hir.exprs.index_get(hir_i64(body_e)).type_id
+            let arm_is_untyped_int = ast_expr_is_untyped_int_lit(arena, arm.data2)
+            if !hir_expr_diverges(hir, body_e) {
+                if hir.pool.is_error_or_unknown(res_ty) {
+                    res_ty = arm_ty
+                    res_is_untyped_int = arm_is_untyped_int
+                } else if res_is_untyped_int && !arm_is_untyped_int && hir.pool.is_int(arm_ty) {
+                    res_ty = arm_ty
+                    res_is_untyped_int = false
+                } else if (res_is_untyped_int && hir.pool.is_int(arm_ty)) ||
+                          (arm_is_untyped_int && hir.pool.is_int(res_ty)) {
+                    // Untyped integer literal coerces to peer integer type.
+                } else if expected != HIR_TID_VOID &&
+                          !hir.pool.is_error_or_unknown(arm_ty) &&
+                          !hir.pool.types_compatible(res_ty, arm_ty) {
+                    hir.diags.error("E0202", arm.span,
+                        "match arms have incompatible types: expected `" +
+                        hir.pool.canonical_type_key(res_ty) + "`, found `" +
+                        hir.pool.canonical_type_key(arm_ty) + "`")
+                }
             }
             arm_triples.push(pat_id)
             arm_triples.push(guard_e)

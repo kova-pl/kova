@@ -15,11 +15,10 @@ import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
-// Version 5 adds ExportedField.expr_default and ExportedVariant.is_struct_payload
-// (skipping 4 reserved for #861's is_struct_payload-only wire layout).
-pub const KQEX_VERSION: u16 = 5
-// Epoch 25 adds ExportedField.expr_default and ExportedVariant.is_struct_payload.
-const KQEX_EPOCH: u16 = 25
+// Version 6 adds ExportedImpl.trait_arg_{start,len}, type_param_count, and bound_{start,len}.
+pub const KQEX_VERSION: u16 = 6
+// Epoch 26 adds ExportedImpl.trait_arg_{start,len}, type_param_count, and bound_{start,len}.
+const KQEX_EPOCH: u16 = 26
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -305,7 +304,12 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_str(out, im.pkg_name)?
         kqc_put_str(out, im.trait_name)?
         kqc_put_str(out, im.target_name)?
+        kqc_put_u32(out, im.trait_arg_start)?
+        kqc_put_u32(out, im.trait_arg_len)?
         kqc_put_u8(out, if im.is_no_suspend { 1 } else { 0 })?
+        kqc_put_u32(out, im.type_param_count)?
+        kqc_put_u32(out, im.bound_start)?
+        kqc_put_u32(out, im.bound_len)?
         i += 1
     }
 
@@ -577,8 +581,23 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (pn, ra) = kqc_read_str(r)?; r = ra
         let (tn, rb) = kqc_read_str(r)?; r = rb
         let (tg, rc) = kqc_read_str(r)?; r = rc
-        let (ns, rd) = kqc_read_u8(r)?; r = rd
-        exports.impls.push(ExportedImpl { pkg_name: pn, trait_name: tn, target_name: tg, is_no_suspend: ns != 0 })
+        let (as_, rd) = kqc_read_u32(r)?; r = rd
+        let (al, re) = kqc_read_u32(r)?; r = re
+        let (ns, rf) = kqc_read_u8(r)?; r = rf
+        let (tp, rg) = kqc_read_u32(r)?; r = rg
+        let (bs, rh) = kqc_read_u32(r)?; r = rh
+        let (bl, ri) = kqc_read_u32(r)?; r = ri
+        exports.impls.push(ExportedImpl {
+            pkg_name: pn,
+            trait_name: tn,
+            target_name: tg,
+            trait_arg_start: as_,
+            trait_arg_len: al,
+            is_no_suspend: ns != 0,
+            type_param_count: tp,
+            bound_start: bs,
+            bound_len: bl,
+        })
         i += 1
     }
 
@@ -612,6 +631,20 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (s, ra) = kqc_read_str(r)?; r = ra
         exports.str_pool.push(s)
         i += 1
+    }
+    let sp_len = exports.str_pool.len()
+    for tr in exports.traits {
+        if qdb_i64(tr.method_start) + qdb_i64(tr.method_len) > sp_len {
+            return Err("cache: invalid trait method range")
+        }
+    }
+    for im in exports.impls {
+        if qdb_i64(im.trait_arg_start) + qdb_i64(im.trait_arg_len) > sp_len {
+            return Err("cache: invalid impl trait_arg range")
+        }
+        if qdb_i64(im.bound_start) + qdb_i64(im.bound_len) > sp_len {
+            return Err("cache: invalid impl bound range")
+        }
     }
 
     // Shared monomorphizations

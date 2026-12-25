@@ -15,7 +15,7 @@ import build_fetch
 import build_script
 import host_cache_accel
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainSet}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.bytes.{DomainBytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
@@ -23,15 +23,27 @@ import std.internal.rt.{keel_buf_free}
 import host_project_build_manifest
 import host_project_build_deps
 
-fn hpb_new_link() -> HpbLink {
-    return HpbLink { objects: DomainVec[String].new(), libraries: DomainVec[String].new() }
+pub fn hpb_new_link() -> HpbLink {
+    return HpbLink {
+        objects: DomainVec[String].new(),
+        libraries: DomainVec[String].new(),
+        tool_versions: DomainMap[String, String].create(),
+        cxx_libs_probed: DomainSet[String].create(),
+        no_typed_new_delete: DomainMap[String, bool].create(),
+    }
 }
 
-fn hpb_link_destroy(link: HpbLink) {
+pub fn hpb_link_destroy(link: HpbLink) {
     let objects = link.objects
     let libraries = link.libraries
+    let tool_versions = link.tool_versions
+    let cxx_libs_probed = link.cxx_libs_probed
+    let no_typed_new_delete = link.no_typed_new_delete
     objects.drop()
     libraries.drop()
+    tool_versions.destroy()
+    cxx_libs_probed.destroy()
+    no_typed_new_delete.destroy()
 }
 
 fn hpb_library(link: HpbLink, name: String) -> Result[void, String] {
@@ -152,14 +164,23 @@ fn hpb_runtime_include() -> String {
 }
 
 fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, String] {
-    if hpb_os() == "macos" { return hpb_library(link, "c++") }
-    if hpb_os() != "linux" { return Ok(void) }
+    if link.cxx_libs_probed.contains(tool) { return Ok(void) }
+    if hpb_os() == "macos" {
+        hpb_library(link, "c++")?
+        let _ = link.cxx_libs_probed.insert(tool)
+        return Ok(void)
+    }
+    if hpb_os() != "linux" {
+        let _ = link.cxx_libs_probed.insert(tool)
+        return Ok(void)
+    }
     if link.musl_libdir != "" {
         for library in ["libc++.a", "libc++abi.a"] {
             let path = host_path_join(link.musl_libdir, library)
             if !hpb_is_file(path) { return Err("native C++ requires " + path) }
             hpb_unique(link.libraries, path)
         }
+        let _ = link.cxx_libs_probed.insert(tool)
         return Ok(void)
     }
     let args = DomainVec[String].new()
@@ -177,10 +198,15 @@ fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, 
         else { hpb_library(link, name)? }
         i += 1
     }
-    return hpb_library(link, "m")
+    hpb_library(link, "m")?
+    let _ = link.cxx_libs_probed.insert(tool)
+    return Ok(void)
 }
 
-fn hpb_cxx_supports_no_typed_new_delete(tool: String, root: String) -> bool {
+fn hpb_cxx_supports_no_typed_new_delete(tool: String, root: String, link: HpbLink) -> bool {
+    if let Some(cached) = link.no_typed_new_delete.get(tool) {
+        return cached
+    }
     let probe = DomainVec[String].new()
     defer probe.drop()
     probe.push(tool)
@@ -189,11 +215,13 @@ fn hpb_cxx_supports_no_typed_new_delete(tool: String, root: String) -> bool {
     probe.push("c++")
     probe.push("-fsyntax-only")
     probe.push("/dev/null")
-    hpb_run(probe, root, false) catch { return false }
-    return true
+    let mut supported = true
+    if let Err(_) = hpb_run(probe, root, false) { supported = false }
+    let _ = link.no_typed_new_delete.insert(tool, supported)
+    return supported
 }
 
-fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[String], root: String,
+pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[String], root: String,
     cache: String, scratch: String, link: HpbLink) -> Result[void, String] {
     let cxx = build_text_ends(source, ".cpp") || build_text_ends(source, ".cc") || build_text_ends(source, ".mm")
     let objc = build_text_ends(source, ".m") || build_text_ends(source, ".mm")
@@ -205,9 +233,15 @@ fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[S
     let args = DomainVec[String].new()
     defer args.drop()
     args.push(tool)
-    args.push("--version")
-    let version = hpb_run(args, root, false)?
-    let _version_flag = args.pop()
+    let version = if let Some(cached) = link.tool_versions.get(tool) {
+        cached
+    } else {
+        args.push("--version")
+        let probed = hpb_run(args, root, false)?
+        let _version_flag = args.pop()
+        let _ = link.tool_versions.insert(tool, probed)
+        probed
+    }
     if hpb_os() == "windows" {
         let crt = unsafe { keel_rt_host_win_crt() }
         let runtime = if crt == "MultiThreaded" { "static" }
@@ -216,7 +250,7 @@ fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainVec[S
             else { "dll" }
         args.push("-fms-runtime-lib=" + runtime)
     } else { args.push("-fPIC") }
-    if cxx && hpb_os() == "macos" && hpb_cxx_supports_no_typed_new_delete(tool, root) {
+    if cxx && hpb_os() == "macos" && hpb_cxx_supports_no_typed_new_delete(tool, root, link) {
         args.push("-fno-typed-cxx-new-delete")
     }
     if link.musl_libdir != "" {
