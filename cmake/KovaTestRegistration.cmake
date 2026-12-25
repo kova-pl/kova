@@ -196,6 +196,13 @@ add_test(NAME kova_bc01_package_conformance
             "${_keel_public_exe}")
 set_tests_properties(kova_bc01_package_conformance PROPERTIES TIMEOUT 240)
 
+add_test(NAME kova_official_offline_pkg_discovery_kov1826
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_official_offline_pkg_discovery_kov1826.py)
+set_tests_properties(kova_official_offline_pkg_discovery_kov1826 PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_native_test_runtime_env}"
+    TIMEOUT 300)
+
 add_test(NAME kova_diagnostic_registry
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_diagnostic_registry.py"
             --compiler "${_keel_public_exe}")
