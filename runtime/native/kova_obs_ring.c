@@ -102,6 +102,9 @@ static void kova_obs_image(void) {
 }
 #elif defined(__linux__)
 #include <link.h>
+#include <sys/auxv.h>
+
+extern const unsigned char __ehdr_start[];
 
 static void kova_obs_notes(const uint8_t *p, size_t left) {
     while (left >= sizeof(ElfW(Nhdr))) {
@@ -157,7 +160,53 @@ static int kova_obs_main_phdr(struct dl_phdr_info *info, size_t size, void *data
 }
 
 static void kova_obs_image(void) {
-    dl_iterate_phdr(kova_obs_main_phdr, NULL);
+    if (dl_iterate_phdr(kova_obs_main_phdr, NULL) && kova_obs_exec_end > kova_obs_exec_start)
+        return;
+    // Static musl (and musl reporting a nonempty main dlpi_name) falls back to auxv.
+    const uintptr_t phdr_addr = (uintptr_t)getauxval(AT_PHDR);
+    const unsigned long phnum = getauxval(AT_PHNUM);
+    if (!phdr_addr || !phnum || getauxval(AT_PHENT) != sizeof(ElfW(Phdr)))
+        return;
+    if (phnum > (UINTPTR_MAX - phdr_addr) / sizeof(ElfW(Phdr)) || phnum > UINT16_MAX)
+        return;
+    const ElfW(Phdr) *phdr = (const ElfW(Phdr) *)phdr_addr;
+    uintptr_t load_bias = 0;
+    bool have_bias = false;
+    for (unsigned long i = 0; i < phnum; ++i) {
+        if (phdr[i].p_type == PT_PHDR && phdr[i].p_vaddr <= phdr_addr) {
+            load_bias = phdr_addr - phdr[i].p_vaddr;
+            have_bias = true;
+            break;
+        }
+    }
+    if (!have_bias) {
+        const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)(const void *)__ehdr_start;
+        const uint64_t phdr_bytes = (uint64_t)phnum * sizeof(ElfW(Phdr));
+        for (unsigned long i = 0; i < phnum; ++i) {
+            if (phdr[i].p_type != PT_LOAD || ehdr->e_phoff < phdr[i].p_offset)
+                continue;
+            const uint64_t rel = (uint64_t)(ehdr->e_phoff - phdr[i].p_offset);
+            if (rel > (uint64_t)phdr[i].p_filesz || phdr_bytes > (uint64_t)phdr[i].p_filesz - rel)
+                continue;
+            if (rel > (uint64_t)UINTPTR_MAX - (uint64_t)phdr[i].p_vaddr)
+                continue;
+            const uintptr_t phdr_vaddr = (uintptr_t)((uint64_t)phdr[i].p_vaddr + rel);
+            if (phdr_vaddr <= phdr_addr) {
+                load_bias = phdr_addr - phdr_vaddr;
+                have_bias = true;
+                break;
+            }
+        }
+    }
+    if (!have_bias)
+        return;
+    struct dl_phdr_info info = {
+        .dlpi_addr = load_bias,
+        .dlpi_name = "",
+        .dlpi_phdr = phdr,
+        .dlpi_phnum = (ElfW(Half))phnum,
+    };
+    (void)kova_obs_main_phdr(&info, sizeof(info), NULL);
 }
 #elif defined(_WIN32)
 static void kova_obs_image(void) {
