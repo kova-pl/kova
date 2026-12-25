@@ -1,0 +1,711 @@
+//! Deterministic state-machine model exploration, edge coverage, and liveness
+//! verification under `SimUniverse` (RFC-0028).
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.state_machine
+
+import std.collections.{Vec}
+import std.fmt.{Buf}
+import std.testing.sim.{SimUniverse}
+
+pub struct TransitionEdge {
+    pub from_state: i64,
+    pub to_state: i64,
+}
+
+pub struct SmExplorationReport {
+    pub runs_completed: i64,
+    pub steps_executed: i64,
+    pub total_edges: i64,
+    pub covered_edges: i64,
+    pub terminal_reached_runs: i64,
+    pub illegal_transitions: i64,
+    pub terminal_escapes: i64,
+    pub liveness_satisfied: bool,
+    pub full_edge_coverage: bool,
+    pub trace_hash: u64,
+}
+
+@unique
+pub struct StateMachineModel {
+    machine_name: String,
+    initial_idx: i64,
+    states: Vec[String],
+    terminals: Vec[bool],
+    edge_from: Vec[i64],
+    edge_to: Vec[i64],
+}
+
+fn sm_json_skip_ws(bytes: []u8, mut pos: i64) -> i64 {
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    return pos
+}
+
+fn sm_parse_json_string(src: String, start: i64) -> Result[(String, i64), String] {
+    let bytes = src.as_bytes()
+    let mut pos = sm_json_skip_ws(bytes, start)
+    if pos >= bytes.len() || bytes[pos] != 34 {
+        return Err("expected JSON string")
+    }
+    pos += 1
+    let mut buf = Buf.with_capacity(16)
+    let mut seg_start = pos
+    while pos < bytes.len() {
+        let b = bytes[pos]
+        if b == 34 {
+            if pos > seg_start {
+                buf.push_str(src[seg_start..pos])
+            }
+            return Ok((buf.into_string(), pos + 1))
+        }
+        if b == 92 {
+            if pos > seg_start {
+                buf.push_str(src[seg_start..pos])
+            }
+            pos += 1
+            if pos >= bytes.len() {
+                return Err("unterminated escape in JSON string")
+            }
+            let esc = bytes[pos]
+            if esc == 34 { buf.push_str("\"") }
+            else if esc == 92 { buf.push_str("\\") }
+            else if esc == 110 { buf.push_str("\n") }
+            else if esc == 114 { buf.push_str("\r") }
+            else if esc == 116 { buf.push_str("\t") }
+            else if esc == 47 { buf.push_str("/") }
+            else { buf.push_str(src[pos..pos + 1]) }
+            pos += 1
+            seg_start = pos
+            continue
+        }
+        pos += 1
+    }
+    return Err("unterminated JSON string")
+}
+
+fn sm_skip_json_value(src: String, start: i64) -> Result[i64, String] {
+    let bytes = src.as_bytes()
+    let mut pos = sm_json_skip_ws(bytes, start)
+    if pos >= bytes.len() { return Err("unexpected end of JSON") }
+    let b = bytes[pos]
+    if b == 34 {
+        let (_, next) = sm_parse_json_string(src, pos)?
+        return Ok(next)
+    }
+    if b == 123 || b == 91 {
+        let open = b
+        let close: u8 = if open == 123 { 125 } else { 93 }
+        let mut depth: i64 = 1
+        pos += 1
+        while pos < bytes.len() && depth > 0 {
+            let c = bytes[pos]
+            if c == 34 {
+                let (_, next) = sm_parse_json_string(src, pos)?
+                pos = next
+                continue
+            }
+            if c == open { depth += 1 }
+            else if c == close { depth -= 1 }
+            pos += 1
+        }
+        if depth != 0 { return Err("unbalanced JSON container") }
+        return Ok(pos)
+    }
+    while pos < bytes.len() {
+        let c = bytes[pos]
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
+            break
+        }
+        pos += 1
+    }
+    return Ok(pos)
+}
+
+fn sm_parse_string_array(src: String, start: i64, mut out: Vec[String]) -> Result[i64, String] {
+    let bytes = src.as_bytes()
+    let mut pos = sm_json_skip_ws(bytes, start)
+    if pos >= bytes.len() || bytes[pos] != 91 {
+        return Err("expected '[' for JSON string array")
+    }
+    pos += 1
+    while pos < bytes.len() {
+        pos = sm_json_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == 93 {
+            return Ok(pos + 1)
+        }
+        let (item, next_pos) = sm_parse_json_string(src, pos)?
+        out.push(item)
+        pos = sm_json_skip_ws(bytes, next_pos)
+        if pos < bytes.len() && bytes[pos] == 44 {
+            pos += 1
+        } else if pos < bytes.len() && bytes[pos] == 93 {
+            return Ok(pos + 1)
+        } else {
+            return Err("expected ',' or ']' in JSON string array")
+        }
+    }
+    return Err("unterminated JSON string array")
+}
+
+fn sm_parse_transitions_array(src: String, start: i64, mut froms: Vec[String], mut tos: Vec[String]) -> Result[i64, String] {
+    let bytes = src.as_bytes()
+    let mut pos = sm_json_skip_ws(bytes, start)
+    if pos >= bytes.len() || bytes[pos] != 91 {
+        return Err("expected '[' for transitions array")
+    }
+    pos += 1
+    while pos < bytes.len() {
+        pos = sm_json_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == 93 {
+            return Ok(pos + 1)
+        }
+        if pos >= bytes.len() || bytes[pos] != 123 {
+            return Err("expected '{' for transition edge object")
+        }
+        pos += 1
+        let mut from_s = ""
+        let mut to_s = ""
+        while pos < bytes.len() {
+            pos = sm_json_skip_ws(bytes, pos)
+            if pos < bytes.len() && bytes[pos] == 125 {
+                pos += 1
+                break
+            }
+            let (key, after_key) = sm_parse_json_string(src, pos)?
+            pos = sm_json_skip_ws(bytes, after_key)
+            if pos >= bytes.len() || bytes[pos] != 58 {
+                return Err("expected ':' in transition edge object")
+            }
+            pos += 1
+            if key == "from" {
+                let (v, np) = sm_parse_json_string(src, pos)?
+                from_s = v
+                pos = np
+            } else if key == "to" {
+                let (v, np) = sm_parse_json_string(src, pos)?
+                to_s = v
+                pos = np
+            } else {
+                pos = sm_skip_json_value(src, pos)?
+            }
+            pos = sm_json_skip_ws(bytes, pos)
+            if pos < bytes.len() && bytes[pos] == 44 {
+                pos += 1
+            }
+        }
+        froms.push(from_s)
+        tos.push(to_s)
+        pos = sm_json_skip_ws(bytes, pos)
+        if pos < bytes.len() && bytes[pos] == 44 {
+            pos += 1
+        } else if pos < bytes.len() && bytes[pos] == 93 {
+            return Ok(pos + 1)
+        } else {
+            return Err("expected ',' or ']' in transitions array")
+        }
+    }
+    return Err("unterminated transitions array")
+}
+
+fn sm_find_name_in_vec(names: Vec[String], target: String) -> i64 {
+    let mut i: i64 = 0
+    while i < names.len() {
+        if names.get_or(i, "") == target { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn sm_json_quote(s: String) -> String {
+    let bytes = s.as_bytes()
+    let mut out = Buf.with_capacity(builtin.lossy_to[usize](bytes.len() + 2))
+    out.push_str("\"")
+    let mut seg: i64 = 0
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > seg { out.push_str(s[seg..i]) }
+            if b == 34 { out.push_str("\\\"") }
+            else if b == 92 { out.push_str("\\\\") }
+            else if b == 10 { out.push_str("\\n") }
+            else if b == 13 { out.push_str("\\r") }
+            else { out.push_str("\\t") }
+            seg = i + 1
+        }
+        i += 1
+    }
+    if bytes.len() > seg { out.push_str(s[seg..bytes.len()]) }
+    out.push_str("\"")
+    return out.into_string()
+}
+
+fn sm_mix_hash(h: u64, v: i64) -> u64 {
+    let vu = builtin.bitcast[u64](v)
+    return (h ^ vu.wrapping_add(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
+impl StateMachineModel {
+    pub fn new(name: String, initial_state: i64) -> StateMachineModel {
+        return StateMachineModel {
+            machine_name: name,
+            initial_idx: initial_state,
+            states: Vec[String].new(),
+            terminals: Vec[bool].new(),
+            edge_from: Vec[i64].new(),
+            edge_to: Vec[i64].new(),
+        }
+    }
+
+    pub fn destroy(move self) -> void {
+        self.states.drop()
+        self.terminals.drop()
+        self.edge_from.drop()
+        self.edge_to.drop()
+    }
+
+    pub fn name(self) -> String { return self.machine_name }
+    pub fn state_count(self) -> i64 { return self.states.len() }
+    pub fn initial_state(self) -> i64 { return self.initial_idx }
+    pub fn edge_count(self) -> i64 { return self.edge_from.len() }
+
+    pub fn add_state(mut self, state_name: String) -> i64 {
+        let idx = self.states.len()
+        self.states.push(state_name)
+        self.terminals.push(false)
+        return idx
+    }
+
+    pub fn add_terminal(mut self, state_idx: i64) -> void {
+        if state_idx >= 0 && state_idx < self.terminals.len() {
+            let _ = self.terminals.set(state_idx, true)
+        }
+    }
+
+    pub fn add_transition(mut self, from_idx: i64, to_idx: i64) -> void {
+        self.edge_from.push(from_idx)
+        self.edge_to.push(to_idx)
+    }
+
+    pub fn state_index(self, state_name: String) -> Option[i64] {
+        let idx = sm_find_name_in_vec(self.states, state_name)
+        if idx < 0 { return None }
+        return Some(idx)
+    }
+
+    pub fn is_terminal(self, state_idx: i64) -> bool {
+        if state_idx < 0 || state_idx >= self.terminals.len() { return false }
+        return self.terminals.get_or(state_idx, false)
+    }
+
+    pub fn find_edge(self, from_idx: i64, to_idx: i64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.edge_from.len() {
+            if self.edge_from.get_or(i, -1) == from_idx && self.edge_to.get_or(i, -1) == to_idx {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn is_legal_transition(self, from_idx: i64, to_idx: i64) -> bool {
+        if self.is_terminal(from_idx) { return false }
+        return self.find_edge(from_idx, to_idx) >= 0
+    }
+
+    /// Parses the first machine in a `kova.smir.state_machine.v1` JSON bundle or a single machine object.
+    pub fn from_smir_json(json: String) -> Result[StateMachineModel, String] {
+        let bytes = json.as_bytes()
+        let mut pos = sm_json_skip_ws(bytes, 0)
+        if pos >= bytes.len() || bytes[pos] != 123 {
+            return Err("SMIR JSON must begin with '{'")
+        }
+        pos += 1
+        let mut machine_start: i64 = 0
+        // Detect bundle wrapper `{"schema": ..., "machines": [ { ... } ]}`.
+        let mut scan = pos
+        while scan < bytes.len() {
+            scan = sm_json_skip_ws(bytes, scan)
+            if scan >= bytes.len() || bytes[scan] == 125 { break }
+            let (key, after_key) = sm_parse_json_string(json, scan)?
+            scan = sm_json_skip_ws(bytes, after_key)
+            if scan >= bytes.len() || bytes[scan] != 58 {
+                return Err("expected ':' in SMIR JSON object")
+            }
+            scan += 1
+            if key == "machines" {
+                scan = sm_json_skip_ws(bytes, scan)
+                if scan >= bytes.len() || bytes[scan] != 91 {
+                    return Err("expected '[' after \"machines\"")
+                }
+                scan = sm_json_skip_ws(bytes, scan + 1)
+                if scan >= bytes.len() || bytes[scan] != 123 {
+                    return Err("SMIR \"machines\" array is empty")
+                }
+                machine_start = scan
+                break
+            }
+            scan = sm_skip_json_value(json, scan)?
+            scan = sm_json_skip_ws(bytes, scan)
+            if scan < bytes.len() && bytes[scan] == 44 { scan += 1 }
+        }
+
+        let mut cur = sm_json_skip_ws(bytes, machine_start)
+        if cur >= bytes.len() || bytes[cur] != 123 {
+            return Err("expected '{' for SMIR machine object")
+        }
+        cur += 1
+
+        let mut mname = ""
+        let mut init_name = ""
+        let mut state_names = Vec[String].new()
+        let mut term_names = Vec[String].new()
+        let mut trans_from = Vec[String].new()
+        let mut trans_to = Vec[String].new()
+        defer state_names.drop()
+        defer term_names.drop()
+        defer trans_from.drop()
+        defer trans_to.drop()
+
+        while cur < bytes.len() {
+            cur = sm_json_skip_ws(bytes, cur)
+            if cur < bytes.len() && bytes[cur] == 125 { break }
+            let (key, after_key) = sm_parse_json_string(json, cur)?
+            cur = sm_json_skip_ws(bytes, after_key)
+            if cur >= bytes.len() || bytes[cur] != 58 {
+                return Err("expected ':' in SMIR machine object")
+            }
+            cur += 1
+            if key == "struct" {
+                let (v, np) = sm_parse_json_string(json, cur)?
+                mname = v
+                cur = np
+            } else if key == "initial" {
+                let (v, np) = sm_parse_json_string(json, cur)?
+                init_name = v
+                cur = np
+            } else if key == "states" {
+                cur = sm_parse_string_array(json, cur, mut state_names)?
+            } else if key == "terminal" {
+                cur = sm_parse_string_array(json, cur, mut term_names)?
+            } else if key == "transitions" {
+                cur = sm_parse_transitions_array(json, cur, mut trans_from, mut trans_to)?
+            } else {
+                cur = sm_skip_json_value(json, cur)?
+            }
+            cur = sm_json_skip_ws(bytes, cur)
+            if cur < bytes.len() && bytes[cur] == 44 { cur += 1 }
+        }
+
+        if state_names.len() == 0 {
+            return Err("SMIR JSON missing states")
+        }
+        let init_idx = sm_find_name_in_vec(state_names, init_name)
+        if init_idx < 0 {
+            return Err("SMIR JSON initial state not found in states")
+        }
+        let mut model = StateMachineModel.new(mname, init_idx)
+        let mut i: i64 = 0
+        while i < state_names.len() {
+            let _ = model.add_state(state_names.get_or(i, ""))
+            i += 1
+        }
+        i = 0
+        while i < term_names.len() {
+            let tidx = sm_find_name_in_vec(state_names, term_names.get_or(i, ""))
+            if tidx >= 0 { model.add_terminal(tidx) }
+            i += 1
+        }
+        i = 0
+        while i < trans_from.len() {
+            let fidx = sm_find_name_in_vec(state_names, trans_from.get_or(i, ""))
+            let tidx = sm_find_name_in_vec(state_names, trans_to.get_or(i, ""))
+            if fidx >= 0 && tidx >= 0 {
+                model.add_transition(fidx, tidx)
+            }
+            i += 1
+        }
+        return Ok(model)
+    }
+
+    pub fn to_smir_json(self) -> String {
+        let mut out = Buf.with_capacity(128)
+        out.push_str("{\"schema\":\"kova.smir.state_machine.v1\",\"machines\":[{\"struct\":")
+        out.push_str(sm_json_quote(self.machine_name))
+        out.push_str(",\"states\":[")
+        let mut i: i64 = 0
+        while i < self.states.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(sm_json_quote(self.states.get_or(i, "")))
+            i += 1
+        }
+        out.push_str("],\"initial\":")
+        out.push_str(sm_json_quote(self.states.get_or(self.initial_idx, "")))
+        out.push_str(",\"terminal\":[")
+        let mut tfirst = true
+        i = 0
+        while i < self.terminals.len() {
+            if self.terminals.get_or(i, false) {
+                if !tfirst { out.push_str(",") }
+                out.push_str(sm_json_quote(self.states.get_or(i, "")))
+                tfirst = false
+            }
+            i += 1
+        }
+        out.push_str("],\"transitions\":[")
+        i = 0
+        while i < self.edge_from.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"from\":")
+            out.push_str(sm_json_quote(self.states.get_or(self.edge_from.get_or(i, -1), "")))
+            out.push_str(",\"to\":")
+            out.push_str(sm_json_quote(self.states.get_or(self.edge_to.get_or(i, -1), "")))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("]}]}")
+        return out.into_string()
+    }
+
+    /// Returns true iff every state reachable from `initial` has a directed path to a terminal state.
+    pub fn check_static_liveness(self) -> bool {
+        let n = self.states.len()
+        if n == 0 || self.initial_idx < 0 || self.initial_idx >= n { return false }
+        let mut reach_from_init = Vec[bool].with_capacity(n)
+        let mut can_reach_term = Vec[bool].with_capacity(n)
+        defer reach_from_init.drop()
+        defer can_reach_term.drop()
+        let mut i: i64 = 0
+        while i < n {
+            reach_from_init.push(i == self.initial_idx)
+            can_reach_term.push(self.terminals.get_or(i, false))
+            i += 1
+        }
+        // Forward reachability from initial.
+        let mut changed = true
+        while changed {
+            changed = false
+            let mut ei: i64 = 0
+            while ei < self.edge_from.len() {
+                let u = self.edge_from.get_or(ei, -1)
+                let v = self.edge_to.get_or(ei, -1)
+                if u >= 0 && v >= 0 && u < n && v < n &&
+                   reach_from_init.get_or(u, false) && !reach_from_init.get_or(v, false) {
+                    let _ = reach_from_init.set(v, true)
+                    changed = true
+                }
+                ei += 1
+            }
+        }
+        // Backward reachability from terminal states.
+        changed = true
+        while changed {
+            changed = false
+            let mut ei: i64 = 0
+            while ei < self.edge_from.len() {
+                let u = self.edge_from.get_or(ei, -1)
+                let v = self.edge_to.get_or(ei, -1)
+                if u >= 0 && v >= 0 && u < n && v < n &&
+                   can_reach_term.get_or(v, false) && !can_reach_term.get_or(u, false) {
+                    let _ = can_reach_term.set(u, true)
+                    changed = true
+                }
+                ei += 1
+            }
+        }
+        i = 0
+        while i < n {
+            if reach_from_init.get_or(i, false) && !can_reach_term.get_or(i, false) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+
+    /// Explores the model graph deterministically under `SimUniverse`, prioritizing uncovered edges.
+    pub fn explore(self, sim: SimUniverse, num_runs: i64, max_steps: i64) -> SmExplorationReport {
+        let total_edges = self.edge_from.len()
+        let mut edge_hits = Vec[bool].with_capacity(total_edges)
+        defer edge_hits.drop()
+        let mut ei: i64 = 0
+        while ei < total_edges {
+            edge_hits.push(false)
+            ei += 1
+        }
+        let mut steps_executed: i64 = 0
+        let mut terminal_reached_runs: i64 = 0
+        let mut hash: u64 = sim.trace_hash() ^ 0x517cc1b727220a95
+        let mut run: i64 = 0
+        while run < num_runs {
+            let mut state = self.initial_idx
+            let mut step: i64 = 0
+            while step < max_steps && !self.is_terminal(state) {
+                let mut uncovered = Vec[i64].new()
+                let mut all_out = Vec[i64].new()
+                let mut k: i64 = 0
+                while k < total_edges {
+                    if self.edge_from.get_or(k, -1) == state {
+                        all_out.push(k)
+                        if !edge_hits.get_or(k, false) {
+                            uncovered.push(k)
+                        }
+                    }
+                    k += 1
+                }
+                if all_out.len() == 0 {
+                    uncovered.drop()
+                    all_out.drop()
+                    break
+                }
+                let chosen_edge = if uncovered.len() > 0 {
+                    let pick = builtin.lossy_to[i64](sim.next_u64() % builtin.lossy_to[u64](uncovered.len()))
+                    uncovered.get_or(pick, all_out.get_or(0, 0))
+                } else {
+                    let pick = builtin.lossy_to[i64](sim.next_u64() % builtin.lossy_to[u64](all_out.len()))
+                    all_out.get_or(pick, 0)
+                }
+                uncovered.drop()
+                all_out.drop()
+                let _ = edge_hits.set(chosen_edge, true)
+                state = self.edge_to.get_or(chosen_edge, state)
+                hash = sm_mix_hash(hash, state)
+                steps_executed += 1
+                step += 1
+            }
+            if self.is_terminal(state) {
+                terminal_reached_runs += 1
+            }
+            run += 1
+        }
+        let mut covered: i64 = 0
+        ei = 0
+        while ei < total_edges {
+            if edge_hits.get_or(ei, false) { covered += 1 }
+            ei += 1
+        }
+        return SmExplorationReport {
+            runs_completed: num_runs,
+            steps_executed: steps_executed,
+            total_edges: total_edges,
+            covered_edges: covered,
+            terminal_reached_runs: terminal_reached_runs,
+            illegal_transitions: 0,
+            terminal_escapes: 0,
+            liveness_satisfied: num_runs > 0 && terminal_reached_runs == num_runs,
+            full_edge_coverage: covered == total_edges,
+            trace_hash: hash,
+        }
+    }
+
+    /// Drives a concrete `@state_machine` implementation under `SimUniverse`, checking every
+    /// observed transition against the SMIR model while measuring edge coverage and liveness.
+    pub fn explore_driver[S](
+        self,
+        sim: SimUniverse,
+        num_runs: i64,
+        max_steps: i64,
+        init_fn: fn() -> S,
+        state_of: fn(S) -> i64,
+        step_fn: fn(S, i64) -> S,
+    ) -> SmExplorationReport {
+        let total_edges = self.edge_from.len()
+        let mut edge_hits = Vec[bool].with_capacity(total_edges)
+        defer edge_hits.drop()
+        let mut ei: i64 = 0
+        while ei < total_edges {
+            edge_hits.push(false)
+            ei += 1
+        }
+        let mut steps_executed: i64 = 0
+        let mut terminal_reached_runs: i64 = 0
+        let mut illegal_transitions: i64 = 0
+        let mut terminal_escapes: i64 = 0
+        let mut hash: u64 = sim.trace_hash() ^ 0x517cc1b727220a95
+        let mut run: i64 = 0
+        while run < num_runs {
+            let mut inst = init_fn()
+            let mut cur_state = state_of(inst)
+            let mut step: i64 = 0
+            while step < max_steps && !self.is_terminal(cur_state) {
+                let mut uncovered = Vec[i64].new()
+                let mut all_out = Vec[i64].new()
+                let mut k: i64 = 0
+                while k < total_edges {
+                    if self.edge_from.get_or(k, -1) == cur_state {
+                        all_out.push(k)
+                        if !edge_hits.get_or(k, false) {
+                            uncovered.push(k)
+                        }
+                    }
+                    k += 1
+                }
+                if all_out.len() == 0 {
+                    uncovered.drop()
+                    all_out.drop()
+                    break
+                }
+                let chosen_edge = if uncovered.len() > 0 {
+                    let pick = builtin.lossy_to[i64](sim.next_u64() % builtin.lossy_to[u64](uncovered.len()))
+                    uncovered.get_or(pick, all_out.get_or(0, 0))
+                } else {
+                    let pick = builtin.lossy_to[i64](sim.next_u64() % builtin.lossy_to[u64](all_out.len()))
+                    all_out.get_or(pick, 0)
+                }
+                let target_state = self.edge_to.get_or(chosen_edge, cur_state)
+                uncovered.drop()
+                all_out.drop()
+
+                inst = step_fn(inst, target_state)
+                let next_state = state_of(inst)
+                if next_state != cur_state {
+                    if self.is_terminal(cur_state) {
+                        terminal_escapes += 1
+                    } else {
+                        let eidx = self.find_edge(cur_state, next_state)
+                        if eidx < 0 {
+                            illegal_transitions += 1
+                        } else {
+                            let _ = edge_hits.set(eidx, true)
+                        }
+                    }
+                }
+                cur_state = next_state
+                hash = sm_mix_hash(hash, cur_state)
+                steps_executed += 1
+                step += 1
+            }
+            if self.is_terminal(cur_state) {
+                terminal_reached_runs += 1
+            }
+            run += 1
+        }
+        let mut covered: i64 = 0
+        ei = 0
+        while ei < total_edges {
+            if edge_hits.get_or(ei, false) { covered += 1 }
+            ei += 1
+        }
+        return SmExplorationReport {
+            runs_completed: num_runs,
+            steps_executed: steps_executed,
+            total_edges: total_edges,
+            covered_edges: covered,
+            terminal_reached_runs: terminal_reached_runs,
+            illegal_transitions: illegal_transitions,
+            terminal_escapes: terminal_escapes,
+            liveness_satisfied: num_runs > 0 && terminal_reached_runs == num_runs &&
+                illegal_transitions == 0 && terminal_escapes == 0,
+            full_edge_coverage: covered == total_edges,
+            trace_hash: hash,
+        }
+    }
+}
