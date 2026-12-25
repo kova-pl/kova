@@ -141,6 +141,8 @@ def _windows_peak_rss(handle: int) -> int | None:
         pmc = PROCESS_MEMORY_COUNTERS()
         pmc.cb = ctypes.sizeof(pmc)
         psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+        psapi.GetProcessMemoryInfo.restype = ctypes.c_int
         ok = psapi.GetProcessMemoryInfo(
             ctypes.c_void_p(handle), ctypes.byref(pmc), pmc.cb
         )
@@ -203,7 +205,10 @@ def run_timed_process(
                 break
             if time.monotonic() >= deadline:
                 timed_out = True
-                proc.kill()
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
                 _, status, rusage = os.wait4(proc.pid, 0)
                 rc = os.waitstatus_to_exitcode(status)
                 proc.returncode = rc
@@ -215,7 +220,10 @@ def run_timed_process(
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
             proc.wait()
         handle = getattr(proc, "_handle", None)
         if handle is not None:
@@ -294,6 +302,8 @@ def collect_environment_metadata(
 
 
 def inspect_binary_symbols(binary: Path) -> set[str] | None:
+    if os.name == "nt":
+        return None
     nm_bin = shutil.which("nm") or shutil.which("llvm-nm")
     if not nm_bin:
         return None
@@ -310,7 +320,7 @@ def inspect_binary_symbols(binary: Path) -> set[str] | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not proc.stdout.strip():
         return None
     found: set[str] = set()
     for match in re.finditer(r"\s_?(kova_(?:obs|exec)_[A-Za-z0-9_]+)", proc.stdout):
@@ -507,7 +517,7 @@ def summarize_mode_rounds(mode: str, round_records: list[dict[str, Any]]) -> dic
             "drop_rate": drop_rate,
             "sampling_rate_ppm": sampling_ppm,
             "active_windows_opened": int(round_records[-1].get("active_windows_opened", 0)) if n else 0,
-            "ring_frozen": bool(round_records[-1].get("ring_frozen", False)) if n else False,
+            "ring_frozen": all(bool(r.get("ring_frozen", False)) for r in round_records) if n else False,
         },
         "rounds": round_records,
     }
@@ -655,9 +665,9 @@ def run_harness(args: argparse.Namespace) -> dict[str, Any]:
     if args.smoke:
         rounds = args.rounds if args.rounds_explicit else 2
         warmup = args.warmup if args.warmup_explicit else 0
-        core_ops = args.ops if args.ops_explicit else 2000
-        slow_ops = args.slow_ops if args.slow_ops_explicit else 800
-        sample_ops = args.sample_ops if args.sample_ops_explicit else 2000
+        core_ops = args.ops if args.ops_explicit else 400
+        slow_ops = args.slow_ops if args.slow_ops_explicit else 400
+        sample_ops = args.sample_ops if args.sample_ops_explicit else 500
         cancel_waves = args.cancel_waves if args.cancel_waves_explicit else 8
         cancel_tasks = args.cancel_tasks_per_wave if args.cancel_tasks_explicit else 2
 
@@ -1176,9 +1186,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-dir", required=True, help="Directory to write obs_cost_ledger.json and obs_cost_ledger.md")
     p.add_argument("--rounds", type=int, default=6, help="Measured rounds per mode (default: 6; smoke: 2)")
     p.add_argument("--warmup", type=int, default=1, help="Warmup rounds per mode (default: 1; smoke: 0)")
-    p.add_argument("--ops", type=int, default=10000, help="Core workload operations per round (default: 10000; smoke: 2000)")
-    p.add_argument("--slow-ops", type=int, default=4000, help="Slow-exporter stress ops per round")
-    p.add_argument("--sample-ops", type=int, default=10000, help="Low-sampling stress ops per round")
+    p.add_argument("--ops", type=int, default=2500, help="Core workload operations per round (default: 2500; smoke: 400)")
+    p.add_argument("--slow-ops", type=int, default=2000, help="Slow-exporter stress ops per round (default: 2000; smoke: 400)")
+    p.add_argument("--sample-ops", type=int, default=2500, help="Low-sampling stress ops per round (default: 2500; smoke: 500)")
     p.add_argument("--cancel-waves", type=int, default=24, help="Cancellation storm waves per round")
     p.add_argument("--cancel-tasks-per-wave", type=int, default=4, help="Tasks per cancellation storm wave")
     p.add_argument("--opt-level", default="-O2", help="Compiler optimization flag (default: -O2)")

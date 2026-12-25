@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -132,6 +133,37 @@ class NoiseDetectionUnitTests(unittest.TestCase):
         ledger["noise_assessment"] = {"noise_detected": False, "needs_retest": False, "cv_threshold": 0.15, "tail_cv_threshold": 0.35, "max_observed_cv": 0.01, "noisy_metrics": [], "verdict": "clean"}
         clean_md = RUNNER.render_markdown_ledger(ledger)
         self.assertIn("CLEAN", clean_md)
+
+
+class SymbolInspectionFallbackTests(unittest.TestCase):
+    def test_windows_returns_none(self) -> None:
+        binary = Path("app.exe")
+        with mock.patch.object(RUNNER.os, "name", "nt"):
+            self.assertIsNone(RUNNER.inspect_binary_symbols(binary))
+
+    def test_empty_stdout_nm_returns_none(self) -> None:
+        binary = Path("app")
+        fake_proc = subprocess.CompletedProcess(
+            args=["nm", "app"], returncode=0, stdout="", stderr="nm: app: no symbols\n"
+        )
+        with mock.patch.object(RUNNER.os, "name", "posix"):
+            with mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/nm"):
+                with mock.patch.object(RUNNER.subprocess, "run", return_value=fake_proc):
+                    self.assertIsNone(RUNNER.inspect_binary_symbols(binary))
+
+    def test_populated_nm_stdout_extracts_obs_symbols(self) -> None:
+        binary = Path("app")
+        fake_proc = subprocess.CompletedProcess(
+            args=["nm", "app"],
+            returncode=0,
+            stdout="0000000100001000 T _kova_obs_ring_freeze\n0000000100001020 T _kova_exec_bind_worker\n",
+            stderr="",
+        )
+        with mock.patch.object(RUNNER.os, "name", "posix"):
+            with mock.patch.object(RUNNER.shutil, "which", return_value="/usr/bin/nm"):
+                with mock.patch.object(RUNNER.subprocess, "run", return_value=fake_proc):
+                    syms = RUNNER.inspect_binary_symbols(binary)
+                    self.assertEqual(syms, {"kova_obs_ring_freeze", "kova_exec_bind_worker"})
 
 
 class KovaObsCostComparisonHarnessE2E(unittest.TestCase):
