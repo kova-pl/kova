@@ -1716,6 +1716,50 @@ pub fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId,
         if (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 { return false }
         let needed_bit = if need_sync { HIR_TSEMA_SYNC } else { HIR_TSEMA_SEND }
         if (td.sema_flags & needed_bit) == 0 { return false }
+        let uses_tp = (td.sema_flags & HIR_TSEMA_USES_TPARAM) != 0
+        if uses_tp && ((r.kind == HIR_TY_STRUCT && td.field_len > 0) || (r.kind == HIR_TY_ENUM && td.variant_len > 0)) {
+            let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            let mut gi: i64 = 0
+            while gi < hir_i64(r.extra_len) {
+                targs.push(hir.pool.extra_at(r.extra_start + hir_u32(gi)))
+                gi += 1
+            }
+            let mut all_ok = true
+            if r.kind == HIR_TY_STRUCT {
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fidx = hir_i64(td.field_start) + fi
+                    if fidx >= hir.fields.len() { break }
+                    let sub_fty = hir_subst_type_list(hir, hir.fields.index_get(fidx).type_id, targs)
+                    if !hir_type_satisfies_marker_in_fn(hir, fn_id, sub_fty, need_sync, depth + 1) {
+                        all_ok = false
+                        break
+                    }
+                    fi += 1
+                }
+            } else {
+                let mut vi: i64 = 0
+                while vi < hir_i64(td.variant_len) && all_ok {
+                    let vidx = hir_i64(td.variant_start) + vi
+                    if vidx >= hir.variants.len() { break }
+                    let vd = hir.variants.index_get(vidx)
+                    let mut pi: i64 = 0
+                    while pi < hir_i64(vd.payload_len) {
+                        let pidx = hir_i64(vd.payload_start) + pi
+                        if pidx >= hir.extra_u32.len() { break }
+                        let sub_pty = hir_subst_type_list(hir, hir.extra_u32.index_get(pidx), targs)
+                        if !hir_type_satisfies_marker_in_fn(hir, fn_id, sub_pty, need_sync, depth + 1) {
+                            all_ok = false
+                            break
+                        }
+                        pi += 1
+                    }
+                    vi += 1
+                }
+            }
+            targs.destroy()
+            return all_ok
+        }
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
             let ga = hir.pool.extra_at(r.extra_start + hir_u32(gi))
@@ -1826,15 +1870,24 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let (body_e, mut st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, body_node, declared_ret)
     st1.ret_type = saved_ret
     let bty = hir.exprs.index_get(hir_i64(body_e)).type_id
+    let mut closure_ret_mismatch = false
     if declared_ret != HIR_NONE &&
        !hir.pool.is_error_or_unknown(declared_ret) &&
        !hir.pool.is_error_or_unknown(bty) &&
        !hir_expr_diverges(hir, body_e) &&
        !hir.pool.types_compatible(declared_ret, bty) {
-        hir.diags.error("E0202", node.span,
+        let derr_code = if hir.pool.is_callable_scoped_escape(declared_ret, bty) {
+            "E0933"
+        } else if hir.pool.is_callable_effect_mismatch(declared_ret, bty) {
+            "E0729"
+        } else {
+            "E0202"
+        }
+        hir.diags.error(derr_code, node.span,
             "closure return type mismatch: expected `" +
             hir.pool.canonical_type_key(declared_ret) + "`, found `" +
             hir.pool.canonical_type_key(bty) + "`")
+        closure_ret_mismatch = true
     }
     let mut actual_ret = if declared_ret != HIR_NONE { declared_ret } else { bty }
 
@@ -1862,6 +1915,10 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             "closure return type mismatch: expected `" +
             hir.pool.canonical_type_key(frame.inferred_ret_type) + "`, found `" +
             hir.pool.canonical_type_key(bty) + "`")
+        closure_ret_mismatch = true
+    }
+    if !closure_ret_mismatch && !hir_expr_diverges(hir, body_e) {
+        hir_check_scoped_fn_escape(hir, body_e, node.span, "returned from closure")
     }
     if ret_node == AST_NONE {
         let mut need_infer = actual_ret == HIR_NONE || hir.pool.is_error_or_unknown(actual_ret) ||

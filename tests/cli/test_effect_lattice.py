@@ -1173,6 +1173,68 @@ fn main() -> i64 {
             execute=True,
         )
 
+    def test_round2_scoped_outer_capture_closure_tail_and_generic_slice_markers(self) -> None:
+        # Outer mut local capture assignment cannot escape `scoped fn` (E0933)
+        self.assert_fails_with(
+            """fn run_with_scoped(mut f: scoped mut fn(scoped fn(i64) -> i64) -> void) -> void {
+    let x: i64 = 42
+    f(|v| v + x)
+}
+fn uaf_escape() -> i64 {
+    let mut slot: Option[scoped fn(i64) -> i64] = None
+    run_with_scoped(|cb| { slot = Some(cb) })
+    return match slot { Some(g) => g(1), None => 0 }
+}
+""",
+            "E0933",
+        )
+        # Closure tail expression returning `scoped fn` rejected with E0933
+        self.assert_fails_with(
+            """fn bad() -> void {
+    let f: fn(scoped fn(i64) -> i64) -> scoped fn(i64) -> i64 = |c| c
+    let _ = f
+}
+""",
+            "E0933",
+        )
+        # Generic struct/enum holding `[]T` requires `T: Sync` (not `T: Send`) to be `Send`
+        self.assert_fails_with(
+            """struct SliceWrap[T] { s: []T }
+fn run_send(job: send fn() -> i64) -> i64 { return job() }
+fn bad[T: Send](xs: []T) -> i64 {
+    let w = SliceWrap[T] { s: xs }
+    return run_send(|| w.s.len())
+}
+""",
+            "E0729",
+        )
+        self.assert_fails_with(
+            """enum SliceEnum[T] { Has([]T), Empty }
+fn run_send(job: send fn() -> i64) -> i64 { return job() }
+fn bad[T: Send](xs: []T) -> i64 {
+    let e = SliceEnum[T].Has(xs)
+    return run_send(|| match e { SliceEnum.Has(s) => s.len(), SliceEnum.Empty => 0 })
+}
+""",
+            "E0729",
+        )
+        # Positive: generic `SliceWrap[T]` with `T: Sync` IS `Send`!
+        self.assert_passes(
+            """struct SliceWrap[T] { s: []T }
+fn run_send(job: send fn() -> i64) -> i64 { return job() }
+fn ok[T: Sync](xs: []T) -> i64 {
+    let w = SliceWrap[T] { s: xs }
+    return run_send(|| w.s.len())
+}
+fn main() -> i64 {
+    let arr: [i64; 3] = [1, 2, 3]
+    assert_eq(ok[i64](arr), 3)
+    return 0
+}
+""",
+            execute=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
