@@ -1440,6 +1440,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_watch_capture_test
         kova_obs_why_diff_evidence_test
         kova_obs_why_diff_cli_tests
+        kova_obs_cost_comparison_harness
         kova_m23_task_arena_tests
         kova_cross_manager_transfer_cancel
         kova_verify_z3_tests

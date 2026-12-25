@@ -1,0 +1,236 @@
+//! KOV-304 Safety-Preservation Verification Suite under `--obs=off`.
+//! Proves disabling OBS (`-O2 --obs=off`) NEVER disables:
+//!   1. Runtime bounds checks (positive in-bounds + negative OOB slice & fixed-array traps)
+//!   2. Borrow conflict checks (`ObjectPool.with_ref` + nested `with_mut` -> `BorrowConflict`)
+//!   3. Generational / ABA memory safety (`ScopeArena` + `ObjectPool` stale handle rejection)
+//!   4. Arena memory cap enforcement (`ScopeArena.with_bounds` rejects oversized allocation)
+//!   5. Cancellation safety (`TaskScope.cancel()` runs `errdefer` + `Drop` exactly once)
+//!   6. Runtime trap isolation (`std.err.isolate` catches runtime assert/trap cleanly)
+
+package main
+
+import std.err.{isolate}
+import std.json.{JsonBuilder}
+import std.mem.{ArenaErr, ByteSize, ScopeArena}
+import std.mem.object_pool.{ObjectPool, PoolError}
+import std.process.{env_get}
+import std.sync.{Channel}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+fn env_i64(key: String, default_val: i64) -> i64 {
+    let raw = env_get(key) ?? { "" }
+    if raw == "" { return default_val }
+    return parse_i64(raw) ?? { default_val }
+}
+
+@unique
+struct SafetyResource {
+    value: i64,
+    dropped: SyncAtomicI64,
+    double_drops: SyncAtomicI64,
+    self_drops: SyncAtomicI64,
+}
+
+impl Drop for SafetyResource {
+    fn drop(move self) -> void {
+        let SafetyResource { value: _, dropped: move d, double_drops: move dd, self_drops: move sd } = move self
+        let prev = sd.fetch_add(1, SyncMemoryOrder.AcqRel) catch { 0 }
+        if prev != 0 {
+            let _ = dd.fetch_add(1, SyncMemoryOrder.AcqRel)
+        }
+        let _ = d.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+fn check_bounds_positive(idx: i64) -> bool {
+    let arr: [8]i64 = [10, 20, 30, 40, 50, 60, 70, 80]
+    let view = arr[0..8]
+    if idx < 0 || idx >= view.len() { return false }
+    return view[idx] == (idx + 1) * 10
+}
+
+fn check_scope_arena_aba_and_cap() -> (bool, bool, bool) {
+    let dropped = SyncAtomicI64.new(0)
+    let double_drops = SyncAtomicI64.new(0)
+    let mut arena = ScopeArena.with_bounds("safety_obs_off", ByteSize.b(1024), ByteSize.b(4096)) catch {
+        return (false, false, false)
+    }
+    let res = SafetyResource {
+        value: 777,
+        dropped: dropped.retain(),
+        double_drops: double_drops.retain(),
+        self_drops: SyncAtomicI64.new(0),
+    }
+    let r1 = arena.alloc[SafetyResource](move res) catch {
+        drop(move arena)
+        return (false, false, false)
+    }
+    let pos_ok = (arena.read[SafetyResource, i64](r1, |x: SafetyResource| -> i64 { x.value }) catch { -1 }) == 777
+
+    // Negative 1: exceeding hard arena cap MUST fail cleanly under --obs=off.
+    let big: [8192]u8 = [1; 8192]
+    let cap_rejected = match arena.alloc_slice_copy[u8](big[..]) {
+        Err(ArenaErr.BudgetExceeded) => true,
+        Err(ArenaErr.OutOfMemory) => true,
+        _ => false,
+    }
+
+    // Negative 2: after step/reset, old ScopeRef MUST be rejected as StaleHandle (ABA protection).
+    let _ = arena.step(|| -> i64 { return 1 })
+    let stale_rejected = match arena.read[SafetyResource, i64](r1, |x: SafetyResource| -> i64 { x.value }) {
+        Err(ArenaErr.StaleHandle) => true,
+        _ => false,
+    }
+    let d1 = dropped.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let dd1 = double_drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    drop(move arena)
+    return (pos_ok && d1 == 1 && dd1 == 0, stale_rejected, cap_rejected)
+}
+
+fn check_object_pool_borrow_and_aba() -> (bool, bool, bool) {
+    let mut pool = ObjectPool[i64].with_capacity(4)
+    let h1 = pool.insert(101)
+    let pos_read = (pool.with_ref[i64](h1, |v: i64| -> i64 { v }) catch { -1 }) == 101
+    let pos_mut = (pool.with_mut[i64](h1, |mut v: i64| -> i64 { v += 9; return v }) catch { -1 }) == 110
+
+    // Negative: conflicting mutable borrow inside an active shared borrow MUST return BorrowConflict.
+    // Use raw address indirection matching std_units/mem tests so borrow-flag reentrancy is hit at runtime.
+    let pool_addr = unsafe { builtin.addr(builtin.stack_addr(pool)) }
+    let conflict_rejected = pool.with_ref[bool](h1, |_v: i64| -> bool {
+        let p = unsafe { ptr.from_addr[*mut ObjectPool[i64]](pool_addr) }
+        return match unsafe { (*p).with_mut[i64](h1, |mut x: i64| -> i64 { x += 1; return x }) } {
+            Err(PoolError.BorrowConflict) => true,
+            _ => false,
+        }
+    }) catch { false }
+
+    // Negative: remove + reinsert reuses slot with bumped generation; old handle MUST return StaleHandle.
+    let removed = pool.remove(h1)
+    let removed_ok = match removed {
+        Some(v) => v == 110,
+        None => false,
+    }
+    let h2 = pool.insert(202)
+    let stale_rejected = match pool.with_ref[i64](h1, |v: i64| -> i64 { v }) {
+        Err(PoolError.StaleHandle) => true,
+        _ => false,
+    }
+    let h2_ok = (pool.with_ref[i64](h2, |v: i64| -> i64 { v }) catch { -1 }) == 202
+    drop(move pool)
+    return (pos_read && pos_mut && removed_ok && h2_ok, conflict_rejected, stale_rejected)
+}
+
+fn wait_for_cancel_safety(
+    ready: Channel[i64],
+    gate: Channel[i64],
+    errdefer_hits: SyncAtomicI64,
+    canceled_flag: SyncAtomicI64,
+) -> Result[void, i64] {
+    errdefer {
+        let _ = errdefer_hits.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+    let _ = ready.send(1)
+    let _ = gate.recv()
+    if is_canceled() {
+        let _ = canceled_flag.fetch_add(1, SyncMemoryOrder.AcqRel)
+        return Err(1)
+    }
+    return Ok(void)
+}
+
+fn check_cancellation_safety() -> (bool, bool) {
+    let dropped = SyncAtomicI64.new(0)
+    let double_drops = SyncAtomicI64.new(0)
+    let errdefer_hits = SyncAtomicI64.new(0)
+    let canceled_flag = SyncAtomicI64.new(0)
+
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let task_mgr = TaskMgr.isolated(2, 4)
+    defer task_mgr.destroy()
+    let scope = TaskScope.new(task_mgr, Deadline.none())
+    defer scope.destroy()
+
+    let res = SafetyResource {
+        value: 42,
+        dropped: dropped.retain(),
+        double_drops: double_drops.retain(),
+        self_drops: SyncAtomicI64.new(0),
+    }
+    let ed_c = errdefer_hits.retain()
+    let cn_c = canceled_flag.retain()
+    let r_ch = ready
+    let g_ch = gate
+    if !scope.spawn(move || {
+        let _owned = move res
+        let _ = wait_for_cancel_safety(r_ch, g_ch, ed_c, cn_c)
+    }).is_ok() {
+        return (false, false)
+    }
+
+    if (ready.recv() catch { 0 }) != 1 { return (false, false) }
+    scope.cancel()
+    let join_canceled = scope.join() == Err(SpawnErr.Canceled)
+    let d_cnt = dropped.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let dd_cnt = double_drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let ed_cnt = errdefer_hits.load(SyncMemoryOrder.Acquire) catch { -1 }
+    let cn_cnt = canceled_flag.load(SyncMemoryOrder.Acquire) catch { -1 }
+
+    let cleanup_ok = d_cnt == 1 && dd_cnt == 0 && ed_cnt == 1
+    let cancel_propagated = join_canceled && cn_cnt == 1
+    return (cleanup_ok, cancel_propagated)
+}
+
+fn main() -> i64 {
+    let case_name = env_get("KOVA_SAFETY_CASE") ?? { "all_safe_checks" }
+
+    if case_name == "neg_slice_oob_trap" {
+        let arr: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]
+        let view = arr[0..8]
+        let idx = env_i64("KOVA_SAFETY_IDX", 8)
+        println(f"unreachable_oob_val={view[idx]}")
+        return 0
+    }
+
+    if case_name == "neg_array_oob_trap" {
+        let mut arr: [8]i64 = [1, 2, 3, 4, 5, 6, 7, 8]
+        let idx = env_i64("KOVA_SAFETY_IDX", 12)
+        arr[idx] = 999
+        println(f"unreachable_arr_val={arr[0]}")
+        return 0
+    }
+
+    let bounds_pos = check_bounds_positive(env_i64("KOVA_SAFETY_IDX", 5))
+    let (arena_pos, arena_stale_neg, arena_cap_neg) = check_scope_arena_aba_and_cap()
+    let (pool_pos, pool_borrow_neg, pool_stale_neg) = check_object_pool_borrow_and_aba()
+    let (cancel_cleanup_pos, cancel_propagated_neg) = check_cancellation_safety()
+    let trap_isolated_neg = isolate(|| -> void {
+        assert_msg(false, "runtime_safety_trap_under_obs_off")
+    }).is_err()
+
+    let all_ok = bounds_pos && arena_pos && arena_stale_neg && arena_cap_neg
+        && pool_pos && pool_borrow_neg && pool_stale_neg
+        && cancel_cleanup_pos && cancel_propagated_neg && trap_isolated_neg
+
+    let mut jb = JsonBuilder.new()
+    jb.begin_object()
+    jb.field_bool("bounds_positive", bounds_pos)
+    jb.field_bool("arena_positive", arena_pos)
+    jb.field_bool("arena_stale_handle_rejected", arena_stale_neg)
+    jb.field_bool("arena_cap_bound_rejected", arena_cap_neg)
+    jb.field_bool("pool_positive", pool_pos)
+    jb.field_bool("pool_borrow_conflict_rejected", pool_borrow_neg)
+    jb.field_bool("pool_stale_handle_rejected", pool_stale_neg)
+    jb.field_bool("cancel_cleanup_positive", cancel_cleanup_pos)
+    jb.field_bool("cancel_propagation_verified", cancel_propagated_neg)
+    jb.field_bool("runtime_trap_isolate_active", trap_isolated_neg)
+    jb.field_bool("all_passed", all_ok)
+    jb.end_object()
+    println(jb.finish())
+    return if all_ok { 0 } else { 1 }
+}
