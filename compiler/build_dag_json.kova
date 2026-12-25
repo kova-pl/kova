@@ -228,58 +228,133 @@ pub fn build_json_raw(text: String, key: String) -> String {
 
 pub fn build_json_flag(text: String, key: String) -> bool { return build_str_eq(build_json_raw(text, key), "true") }
 
+const BUILD_JSON_MAX_DEPTH: i64 = 64
+
+struct BuildJsonEntry { key: String, value: String }
+
+fn build_json_entry_less(a: BuildJsonEntry, b: BuildJsonEntry) -> bool {
+    return build_less(a.key, b.key)
+}
+
+fn build_canonical_write(text: String, start: i64, depth: i64, out: i64) -> Result[i64, String] {
+    if depth > BUILD_JSON_MAX_DEPTH { return Err("bmeta JSON nesting limit") }
+    let mut pos = build_json_ws(text, start)
+    let ch = build_str_at(text, pos)
+    if ch == 123 {
+        if depth >= BUILD_JSON_MAX_DEPTH { return Err("bmeta JSON nesting limit") }
+        pos = build_json_ws(text, pos + 1)
+        if build_str_at(text, pos) == 125 {
+            build_buf_push_str(out, "{}")
+            return Ok(pos + 1)
+        }
+        let entries = DomainVec[BuildJsonEntry].new()
+        defer entries.drop()
+        while true {
+            let decoded = build_json_string(text, pos) catch { return Err("invalid JSON field") }
+            pos = build_json_ws(text, decoded.end)
+            if build_str_at(text, pos) != 58 { return Err("invalid JSON field") }
+            pos += 1
+            let val_buf = build_buf_new()
+            let mut val_owned = true
+            defer { if val_owned { unsafe { keel_buf_free(val_buf) } } }
+            pos = build_canonical_write(text, pos, depth + 1, val_buf)?
+            val_owned = false
+            let val_str = build_buf_as_str(val_buf)
+            entries.push(BuildJsonEntry { key: decoded.value, value: val_str })
+            pos = build_json_ws(text, pos)
+            if build_str_at(text, pos) == 125 { pos += 1; break }
+            if build_str_at(text, pos) != 44 { return Err("invalid JSON field") }
+            pos = build_json_ws(text, pos + 1)
+            if build_str_at(text, pos) == 125 { return Err("invalid JSON field") }
+        }
+        entries.sort_by(build_json_entry_less)
+        build_buf_push_byte(out, 123)
+        let mut i = 0
+        while i < entries.len() {
+            let entry = entries.index_get(i)
+            if i > 0 {
+                if build_str_eq(entries.index_get(i - 1).key, entry.key) { return Err("duplicate JSON key") }
+                build_buf_push_byte(out, 44)
+            }
+            build_buf_push_str(out, build_quote(entry.key))
+            build_buf_push_byte(out, 58)
+            build_buf_push_str(out, entry.value)
+            i += 1
+        }
+        build_buf_push_byte(out, 125)
+        return Ok(pos)
+    }
+    if ch == 91 {
+        if depth >= BUILD_JSON_MAX_DEPTH { return Err("bmeta JSON nesting limit") }
+        pos = build_json_ws(text, pos + 1)
+        build_buf_push_byte(out, 91)
+        if build_str_at(text, pos) == 93 {
+            build_buf_push_byte(out, 93)
+            return Ok(pos + 1)
+        }
+        let mut first = true
+        while true {
+            if !first { build_buf_push_byte(out, 44) }
+            first = false
+            pos = build_canonical_write(text, pos, depth + 1, out)?
+            pos = build_json_ws(text, pos)
+            if build_str_at(text, pos) == 93 {
+                build_buf_push_byte(out, 93)
+                return Ok(pos + 1)
+            }
+            if build_str_at(text, pos) != 44 { return Err("invalid JSON array") }
+            pos = build_json_ws(text, pos + 1)
+            if build_str_at(text, pos) == 93 { return Err("invalid JSON array") }
+        }
+    }
+    if ch == 34 {
+        let decoded = build_json_string(text, pos) catch { return Err("invalid JSON string") }
+        build_buf_push_str(out, build_quote(decoded.value))
+        return Ok(decoded.end)
+    }
+    let end = build_json_scan(text, pos, depth) catch { return Err("invalid JSON scalar") }
+    build_buf_push_str(out, build_str_slice(text, pos, end))
+    return Ok(end)
+}
+
 pub fn build_canonical_json(text: String) -> Result[String, String] { return build_canonical_value(text, 0) }
 pub fn build_canonical_value(text: String, depth: i64) -> Result[String, String] {
-    if depth > 256 { return Err("bmeta JSON nesting limit") }
-    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.skip_ws(); let first = cursor.peek_byte(); let names = DomainVec[String].new()
-    let values = DomainVec[String].new(); defer names.drop(); defer values.drop()
-    if first == 123 { cursor.expect_object_start() catch { return Err("invalid JSON object") }
-        while true { let next = cursor.next_object_field() catch { return Err("invalid JSON field") }; let Some(name) = next else { break }
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = build_canonical_value(raw, depth + 1)?; let mut j = names.len(); names.push(name); values.push(value)
-            while j > 0 && build_less(name, names.index_get(j - 1)) { names.set(j, names.index_get(j - 1)); values.set(j, values.index_get(j - 1)); j -= 1 }
-            names.set(j, name); values.set(j, value)
-        }
-    } else if first == 91 { cursor.expect_array_start() catch { return Err("invalid JSON array") }
-        while cursor.next_array_elem() catch { return Err("invalid JSON array") } {
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(build_canonical_value(raw, depth + 1)?)
-        }
-    } else {
-        let raw = if first == 34 { build_quote(cursor.read_string() catch { return Err("invalid JSON string") })
-        } else { cursor.read_raw_value() catch { return Err("invalid JSON scalar") } }
-        cursor.expect_eof() catch { return Err("trailing JSON bytes") }
-        return Ok(raw)
-    }
-    cursor.expect_eof() catch { return Err("trailing JSON bytes") }; let out = build_buf_new()
-    build_buf_push_str(out, if first == 123 { "{" } else { "[" })
-    let mut i = 0
-    while i < values.len() {
-        if i > 0 { build_buf_push_str(out, ",") }
-        if first == 123 {
-            if i > 0 && build_str_eq(names.index_get(i - 1), names.index_get(i)) { unsafe { keel_buf_free(out) }; return Err("duplicate JSON key") }
-            build_buf_push_str(out, build_quote(names.index_get(i)) + ":")
-        }
-        build_buf_push_str(out, values.index_get(i)); i += 1
-    }
-    build_buf_push_str(out, if first == 123 { "}" } else { "]" })
+    if depth > BUILD_JSON_MAX_DEPTH { return Err("bmeta JSON nesting limit") }
+    let out = build_buf_new()
+    let mut out_owned = true
+    defer { if out_owned { unsafe { keel_buf_free(out) } } }
+    let end = build_canonical_write(text, 0, depth, out)?
+    if build_json_ws(text, end) != text.len() { return Err("trailing JSON bytes") }
+    out_owned = false
     return Ok(build_buf_as_str(out))
 }
 
-pub fn build_json_array(text: String) -> Result[DomainVec[String], String] { let result = DomainVec[String].new()
-    if build_str_eq(text, "") { return Ok(result) }
+pub fn build_json_array(text: String) -> Result[DomainVec[String], String] {
+    let result = DomainVec[String].new()
+    let mut ok = false
+    defer { if !ok { result.drop() } }
+    if build_str_eq(text, "") { ok = true; return Ok(result) }
     let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.expect_array_start() catch { return Err("expected bmeta array") }
     while cursor.next_array_elem() catch { return Err("invalid bmeta array") } {
         result.push(cursor.read_raw_value() catch { return Err("invalid bmeta element") })
     }
     cursor.expect_eof() catch { return Err("trailing bmeta array bytes") }
+    ok = true
     return Ok(result)
 }
 
 pub fn build_string_array(text: String, separator: String) -> Result[String, String] {
-    let items = build_json_array(text)?; let out = build_buf_new(); let mut i = 0
+    let items = build_json_array(text)?
+    defer items.drop()
+    let out = build_buf_new()
+    let mut out_owned = true
+    defer { if out_owned { unsafe { keel_buf_free(out) } } }
+    let mut i = 0
     while i < items.len() {
         let cursor = BuildJsonCursor.create(items.index_get(i)); defer cursor.close(); let item = cursor.read_string() catch { return Err("expected bmeta string element") }
         if i > 0 { build_buf_push_str(out, separator) }
         build_buf_push_str(out, item); i += 1
     }
+    out_owned = false
     return Ok(build_buf_as_str(out))
 }

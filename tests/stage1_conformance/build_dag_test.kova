@@ -175,7 +175,7 @@ fn main() -> i64 {
     // The implicit runtime arena is one 64 KiB chunk. Give the full suite
     // its own allocation scope, released after every conformance case finishes.
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
-    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental(); test_usage_normalization_and_conflicts()
+    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental(); test_usage_normalization_and_conflicts(); test_canonical_json_and_bmeta_leaks()
     }
     return 0
 }
@@ -233,4 +233,37 @@ fn test_usage_normalization_and_conflicts() {
         Ok(rec) => { build_cache_usage_destroy(rec.used); assert_msg(false, "conflicting symbol digest must fail parse") },
         Err(msg) => { assert_msg(build_str_eq(msg, "conflicting symbol reference digest"), msg) },
     }
+}
+
+fn test_canonical_json_and_bmeta_leaks() {
+    // 1. Exact key sorting, whitespace stripping, escapes, and surrogate pair decoding
+    let raw = " { \"z\": [ 3 , 2 , 1 ], \"a\": \"hi\\n\\u0041\\uD83D\\uDE00\", \"m\": { \"b\": true, \"a\": null } } "
+    let expected = "{\"a\":\"hi\\nA\xf0\x9f\x98\x80\",\"m\":{\"a\":null,\"b\":true},\"z\":[3,2,1]}"
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(raw)), expected), "canonical json exact match")
+
+    // 2. Depth 64 (valid) vs depth 65 (rejected)
+    let mut open64 = ""; let mut close64 = ""; let mut d = 0
+    while d < 64 { open64 = open64 + "["; close64 = close64 + "]"; d += 1 }
+    let valid64 = open64 + "0" + close64
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(valid64)), valid64), "depth 64 allowed")
+    let valid64_empty = open64 + close64
+    assert_msg(build_str_eq(expect_ok(build_canonical_json(valid64_empty)), valid64_empty), "depth 64 empty allowed")
+    let invalid65 = "[" + open64 + "0" + close64 + "]"
+    expect_error(build_canonical_json(invalid65))
+    let invalid65_empty = "[" + open64 + close64 + "]"
+    expect_error(build_canonical_json(invalid65_empty))
+
+    // 3. Duplicate keys & malformed JSON error paths
+    expect_error(build_canonical_json("{\"a\":1,\"a\":2}"))
+    expect_error(build_canonical_json("[1,2,]"))
+    expect_error(build_canonical_json("{\"a\":1,}"))
+    expect_error(build_canonical_json("{\"a\":1} trailing"))
+    expect_error(build_canonical_json("\"\uD83D\""))
+
+    // 4. Full build_bmeta_parse_json round-trip with struct + enum layouts
+    let bmeta_json = "{\"version\":1,\"summary\":{\"package\":\"demo\",\"structs\":[{\"name\":\"Point\",\"repr_c\":true,\"repr\":\"c\",\"align\":8,\"layout_fingerprint\":\"fp1\",\"has_private_fields\":false,\"pub_fields\":[{\"name\":\"x\",\"type\":\"i64\",\"align\":8}]}],\"enums\":[{\"name\":\"Opt\",\"variants\":[\"None\",\"Some\"],\"variant_payloads\":{\"None\":[],\"Some\":[\"i64\"]}}]}}"
+    let parsed = expect_ok(build_bmeta_parse_json(bmeta_json))
+    assert_msg(build_str_eq(parsed.pkg, "demo"), "bmeta pkg")
+    assert_eq(parsed.symbols.len(), 2)
+    parsed.symbols.drop()
 }
