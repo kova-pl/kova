@@ -4,10 +4,38 @@ package std.time
 
 import duration
 import zoned
+import std.contracts.sim_caps.{active_clock}
 import std.time.civil.{Timestamp}
 
 import std.internal.rt.{keel_monotonic_now_ns}
 extern "C" fn keel_wall_now_ns() -> i64
+
+@no_alloc
+@no_suspend
+fn scoped_clock_now_ns() -> i64 {
+    let cap = active_clock()
+    if !cap.is_sim() {
+        return unsafe { keel_monotonic_now_ns() }
+    }
+    return cap.now_mono_ns()
+}
+
+/// Returns the current monotonic nanosecond timestamp, honoring any active
+/// `with (clock: ...)` scope and hitting the host monotonic clock with zero
+/// heap allocation when unbound.
+@no_alloc
+@no_suspend
+pub fn now_mono_ns() -> i64 {
+    return scoped_clock_now_ns()
+}
+
+/// Returns the current monotonic `Instant`, honoring any active
+/// `with (clock: ...)` capability scope.
+@no_alloc
+@no_suspend
+pub fn now_mono() -> Instant {
+    return Instant { ticks: scoped_clock_now_ns() }
+}
 
 struct WallClock {
     seconds: i64,
@@ -58,7 +86,7 @@ impl Deadline {
     }
 
     pub fn after(duration: Duration) -> Deadline {
-        let now = unsafe { keel_monotonic_now_ns() }
+        let now = scoped_clock_now_ns()
         let delta = duration.as_ns()
         return Deadline { ticks: if delta <= 0 { now } else { now.saturating_add(delta) } }
     }
@@ -69,7 +97,7 @@ impl Deadline {
 
     @no_suspend
     pub fn expired(self) -> bool {
-        return self.ticks != 0 && unsafe { keel_monotonic_now_ns() } >= self.ticks
+        return self.ticks != 0 && scoped_clock_now_ns() >= self.ticks
     }
 }
 
@@ -84,7 +112,7 @@ impl Instant {
     }
 
     pub fn now() -> Instant {
-        return Instant { ticks: unsafe { keel_monotonic_now_ns() } }
+        return Instant { ticks: scoped_clock_now_ns() }
     }
 
     // A future instant has zero elapsed nanoseconds.

@@ -1,0 +1,120 @@
+//! Contract violation -> SimUniverse automatic counterexample shrinker bridge (RFC-0027).
+//!
+//! Captures contract/invariant violations during deterministic simulation replay,
+//! records them into the active `ObsCap` ledger, reports the failure coordinates to
+//! `std.testing.sim.ScheduleShrinker`, and shrinks to a minimal deterministic
+//! reproducing decision schedule for the same seed.
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.contract_bridge
+
+import std.contracts.sim_caps.{
+    OBS_EVENT_CONTRACT_VIOLATION,
+    active_obs,
+    check_scalar_invariant_oob,
+    obs_record_active,
+}
+import std.testing.sim.{
+    DecisionLog,
+    ReplayFn,
+    ScheduleShrinkResult,
+    ScheduleShrinker,
+}
+
+/// Structured capture of a contract violation observed during simulation replay.
+pub struct ContractViolation {
+    pub violated: bool,
+    pub invariant_id: u64,
+    pub fail_site: u64,
+    pub lhs_val: u64,
+    pub rhs_val: u64,
+    pub transcript_hash: u64,
+}
+
+/// Compact summary of a completed contract counterexample shrink run.
+pub struct ContractShrinkSummary {
+    pub seed: u64,
+    pub invariant_id: u64,
+    pub fail_site: u64,
+    pub original_steps: i64,
+    pub shrunk_steps: i64,
+    pub candidates_tested: i64,
+    pub transcript_hash: u64,
+}
+
+/// Checks a contract condition inside a `ScheduleShrinker` replay callback.
+///
+/// When `cond` is `false`, this records the violation in the active `ObsCap`
+/// ledger and reports `(invariant_id, fail_site)` to `ScheduleShrinker` so the
+/// delta-debugging shrinker automatically minimizes the failing schedule.
+@no_suspend
+pub fn check_sim_contract(
+    cond: bool,
+    outcome: i64,
+    invariant_id: u64,
+    fail_site: u64,
+    lhs_val: u64,
+    rhs_val: u64,
+) -> ContractViolation {
+    let obs = active_obs()
+    let hash = obs.replay_hash()
+    let snap = check_scalar_invariant_oob(
+        cond,
+        builtin.truncate[u32](fail_site),
+        0,
+        0,
+        hash,
+        lhs_val,
+        rhs_val,
+    )
+    if !snap.triggered {
+        return ContractViolation {
+            violated: false,
+            invariant_id: invariant_id,
+            fail_site: fail_site,
+            lhs_val: lhs_val,
+            rhs_val: rhs_val,
+            transcript_hash: hash,
+        }
+    }
+    obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, invariant_id, fail_site)
+    ScheduleShrinker.report_failure(outcome, invariant_id, fail_site)
+    return ContractViolation {
+        violated: true,
+        invariant_id: invariant_id,
+        fail_site: fail_site,
+        lhs_val: lhs_val,
+        rhs_val: rhs_val,
+        transcript_hash: active_obs().replay_hash(),
+    }
+}
+
+/// Shrinks a failing simulation decision log to a minimal deterministic
+/// counterexample schedule reproducing `(invariant_id, fail_site)`.
+pub fn shrink_contract_counterexample(
+    log: DecisionLog,
+    invariant_id: u64,
+    fail_site: u64,
+    replay: ReplayFn,
+    replay_ctx: i64,
+) -> Option[ScheduleShrinkResult] {
+    return ScheduleShrinker.shrink(log, invariant_id, fail_site, replay, replay_ctx)
+}
+
+/// Builds a summary snapshot from a verified `ScheduleShrinkResult`.
+pub fn summarize_shrink(
+    seed: u64,
+    invariant_id: u64,
+    fail_site: u64,
+    result: ScheduleShrinkResult,
+) -> ContractShrinkSummary {
+    return ContractShrinkSummary {
+        seed: seed,
+        invariant_id: invariant_id,
+        fail_site: fail_site,
+        original_steps: result.original_steps(),
+        shrunk_steps: result.shrunk_steps(),
+        candidates_tested: result.candidates_tested(),
+        transcript_hash: result.transcript_hash(),
+    }
+}

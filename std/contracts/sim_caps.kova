@@ -1,8 +1,12 @@
-//! ClockCap / RngCap & `@invariant` (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
+//! ClockCap / RngCap / ObsCap & `@invariant` (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext / RFC-0027):
 //! Zero-cost `@repr(.transparent)` narrow capability wrappers bridged to `keel_sim_chaos_t`
-//! for zero-code-change Deterministic Simulation Testing (DST), paired with pure scalar
+//! for zero-code-change Deterministic Simulation Testing (DST), unified with `with (...)`
+//! RAII task-local capability slots (`clock`, `rng`, `obs`), paired with pure scalar
 //! `@invariant` violation sentinels writing `FatalPacketV1` (`BuildID` + `chaos_seed` +
 //! `transcript_hash` + `active_site_id`) directly into the OOB `MAP_SHARED` flight ring.
+//!
+//! Kept import-free as a leaf contract package so `std.collections`, `std.time`, `std.rand`,
+//! and `std.testing.sim` can all depend on it without import cycles.
 
 package std.contracts.sim_caps
 
@@ -22,6 +26,45 @@ extern "C" fn keel_sim_cap_invariant_fatal(
     lhs_val: u64,
     rhs_val: u64,
 ) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_chaos_init(state: usize, seed: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_chaos_observe(state: usize, event: u32, subject: u64, detail: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_chaos_trace(state: usize, event: u64, subject: u64, detail: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_sim_chaos_replay_hash(state: usize) -> u64
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_local_get(id: i64, out_address: i64) -> bool
+@no_suspend
+extern "C" fn kova_sim_chaos_cell_alloc() -> u64
+@no_suspend
+extern "C" fn kova_sim_chaos_cell_release(handle: u64) -> void
+@no_alloc
+@no_suspend
+extern "C" fn kova_sim_chaos_cancels_delivered(state: usize) -> u64
+
+/// Deterministic named slot keys shared by `with (clock: ..., rng: ..., obs: ...)` scopes.
+pub const SCOPED_CLOCK_SLOT_KEY: String = "kova.cap.clock"
+pub const SCOPED_RNG_SLOT_KEY: String = "kova.cap.rng"
+pub const SCOPED_OBS_SLOT_KEY: String = "kova.cap.obs"
+
+/// Precomputed `Local.named(...)` slot IDs for zero-allocation fast-path lookups.
+pub const SCOPED_CLOCK_SLOT_ID: i64 = -3427233789087509925
+pub const SCOPED_RNG_SLOT_ID: i64 = -3682463911823279824
+pub const SCOPED_OBS_SLOT_ID: i64 = -985345394638228829
+
+/// Size in bytes of the native deterministic simulation chaos state block.
+pub const SIM_CHAOS_STATE_BYTES: i64 = 128
+
+/// Dedicated observation event code for contract violations (kept outside `1..=5`
+/// so it never collides with the 5 native `Chaos` counter slots such as `cancels_delivered`).
+pub const OBS_EVENT_CONTRACT_VIOLATION: u32 = 16
 
 // Zero-cost transparent Clock capability (`0` = production OS monotonic clock;
 // non-zero = deterministic `keel_sim_chaos_t*` virtual clock + FNV-1a transcript).
@@ -34,6 +77,13 @@ pub struct ClockCap {
 // non-zero = deterministic `keel_sim_chaos_t*` SplitMix64 stream + FNV-1a transcript).
 @repr(.transparent)
 pub struct RngCap {
+    pub chaos_handle: u64,
+}
+
+// Zero-cost transparent Observability/Ledger capability (`0` = live no-op fast path;
+// non-zero = deterministic `keel_sim_chaos_t*` transcript & observation ledger).
+@repr(.transparent)
+pub struct ObsCap {
     pub chaos_handle: u64,
 }
 
@@ -63,6 +113,12 @@ impl ClockCap {
 
     @no_alloc
     @no_suspend
+    pub fn is_sim(self) -> bool {
+        return self.chaos_handle != 0
+    }
+
+    @no_alloc
+    @no_suspend
     pub fn now_mono_ns(self) -> i64 {
         return unsafe { keel_sim_cap_clock_now_ns(self.chaos_handle) }
     }
@@ -83,9 +139,200 @@ impl RngCap {
 
     @no_alloc
     @no_suspend
+    pub fn is_sim(self) -> bool {
+        return self.chaos_handle != 0
+    }
+
+    @no_alloc
+    @no_suspend
     pub fn next_u64(self) -> u64 {
         return unsafe { keel_sim_cap_rng_next_u64(self.chaos_handle) }
     }
+}
+
+impl ObsCap {
+    @no_alloc
+    @no_suspend
+    pub fn live() -> ObsCap {
+        return ObsCap { chaos_handle: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_sim_chaos(chaos_ptr_addr: u64) -> ObsCap {
+        return ObsCap { chaos_handle: chaos_ptr_addr }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_sim(self) -> bool {
+        return self.chaos_handle != 0
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn record(self, event: u32, subject: u64, detail: u64) -> void {
+        if self.chaos_handle != 0 {
+            unsafe {
+                keel_sim_chaos_observe(
+                    builtin.lossy_to[usize](self.chaos_handle),
+                    event,
+                    subject,
+                    detail,
+                )
+            }
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn trace(self, event: u64, subject: u64, detail: u64) -> void {
+        if self.chaos_handle != 0 {
+            unsafe {
+                keel_sim_chaos_trace(
+                    builtin.lossy_to[usize](self.chaos_handle),
+                    event,
+                    subject,
+                    detail,
+                )
+            }
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn replay_hash(self) -> u64 {
+        if self.chaos_handle == 0 {
+            return 0
+        }
+        return unsafe { keel_sim_chaos_replay_hash(builtin.lossy_to[usize](self.chaos_handle)) }
+    }
+}
+
+@no_alloc
+@no_suspend
+fn parse_signed_handle(text: String) -> u64 {
+    let n = text.len()
+    if n <= 0 {
+        return 0
+    }
+    let bytes = text.as_bytes()
+    let mut i: i64 = 0
+    let mut neg = false
+    if bytes[0] == 45 {
+        neg = true
+        i = 1
+    }
+    let mut acc: u64 = 0
+    while i < n {
+        let ch = bytes[i]
+        if ch < 48 || ch > 57 {
+            return 0
+        }
+        acc = acc.wrapping_mul(10).wrapping_add(builtin.to[u64](ch - 48))
+        i += 1
+    }
+    if neg {
+        let zero: u64 = 0
+        return zero.wrapping_sub(acc)
+    }
+    return acc
+}
+
+@no_alloc
+@no_suspend
+fn read_scoped_handle(slot_id: i64) -> u64 {
+    let mut buf: [1]String = [""]
+    let view: []String = buf[0..1]
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+    if !unsafe { keel_task_local_get(slot_id, addr) } {
+        return 0
+    }
+    return parse_signed_handle(buf[0])
+}
+
+/// Returns the currently scoped `ClockCap`, or `ClockCap.live()` when unbound.
+@no_alloc
+@no_suspend
+pub fn active_clock() -> ClockCap {
+    return ClockCap { chaos_handle: read_scoped_handle(SCOPED_CLOCK_SLOT_ID) }
+}
+
+/// Returns the currently scoped `RngCap`, or `RngCap.live()` when unbound.
+@no_alloc
+@no_suspend
+pub fn active_rng() -> RngCap {
+    return RngCap { chaos_handle: read_scoped_handle(SCOPED_RNG_SLOT_ID) }
+}
+
+/// Returns the currently scoped `ObsCap`, or `ObsCap.live()` when unbound.
+@no_alloc
+@no_suspend
+pub fn active_obs() -> ObsCap {
+    return ObsCap { chaos_handle: read_scoped_handle(SCOPED_OBS_SLOT_ID) }
+}
+
+/// Records an observation event into the active `with (obs: ...)` ledger if bound.
+@no_alloc
+@no_suspend
+pub fn obs_record_active(event: u32, subject: u64, detail: u64) -> void {
+    active_obs().record(event, subject, detail)
+}
+
+/// Records a trace entry into the active `with (obs: ...)` ledger if bound.
+@no_alloc
+@no_suspend
+pub fn obs_trace_active(event: u64, subject: u64, detail: u64) -> void {
+    active_obs().trace(event, subject, detail)
+}
+
+/// Initializes a caller-owned `SIM_CHAOS_STATE_BYTES` deterministic simulation block.
+@no_alloc
+@no_suspend
+pub fn init_sim_chaos_state(state_addr: usize, seed: u64) -> void {
+    unsafe { keel_sim_chaos_init(state_addr, seed) }
+}
+
+/// Allocates a reference-counted, synchronized `SimWorld` chaos cell initialized with `seed`.
+///
+/// The returned handle carries the low-bit managed tag so task-local snapshots automatically
+/// retain and release it across child tasks and serialize concurrent chaos updates.
+@no_suspend
+pub fn alloc_sim_chaos_cell(seed: u64) -> u64 {
+    let handle = unsafe { kova_sim_chaos_cell_alloc() }
+    if handle == 0 {
+        return 0
+    }
+    unsafe { keel_sim_chaos_init(builtin.lossy_to[usize](handle), seed) }
+    return handle
+}
+
+/// Releases one reference to a managed `SimWorld` chaos cell allocated by `alloc_sim_chaos_cell`.
+@no_suspend
+pub fn release_sim_chaos_cell(handle: u64) -> void {
+    if handle != 0 {
+        unsafe { kova_sim_chaos_cell_release(handle) }
+    }
+}
+
+/// Reads the current FNV-1a replay transcript hash from a simulation chaos block.
+@no_alloc
+@no_suspend
+pub fn sim_chaos_replay_hash(state_addr: usize) -> u64 {
+    if state_addr == 0 {
+        return 0
+    }
+    return unsafe { keel_sim_chaos_replay_hash(state_addr) }
+}
+
+/// Reads the `cancels_delivered` observation counter from a simulation chaos block.
+@no_alloc
+@no_suspend
+pub fn sim_chaos_cancels_delivered(state_addr: usize) -> u64 {
+    if state_addr == 0 {
+        return 0
+    }
+    return unsafe { kova_sim_chaos_cancels_delivered(state_addr) }
 }
 
 // Hot-path scalar `@invariant` check: strictly 1 scalar compare + cold branch (`cmp + jcc`),

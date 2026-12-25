@@ -1,0 +1,112 @@
+//! Unified deterministic simulation fixture for RAII `with (mem, clock, rng, obs)` scopes.
+//!
+//! Bind `let clock = clock_cap_slot()`, `let rng = rng_cap_slot()`, `let obs = obs_cap_slot()`
+//! and enter `with (mem: sim.fault_alloc, clock: sim.clock, rng: sim.rng, obs: sim.ledger) { ... }`
+//! to switch business code (`std.time.now_mono()`, `std.rand.next_u64()`, etc.) into a 100%
+//! deterministic simulation universe with strict stack-frame RAII restoration on normal exit,
+//! nested scopes, early `return`, `?` error propagation, and task panic isolation.
+
+@experimental(reason: "Test and simulation interfaces may change")
+package std.testing.sim.scoped
+
+import std.contracts.sim_caps.{
+    ClockCap,
+    ObsCap,
+    RngCap,
+    SCOPED_CLOCK_SLOT_KEY,
+    SCOPED_OBS_SLOT_KEY,
+    SCOPED_RNG_SLOT_KEY,
+    alloc_sim_chaos_cell,
+    release_sim_chaos_cell,
+    sim_chaos_cancels_delivered,
+    sim_chaos_replay_hash,
+}
+import std.mem.{ArenaMgr, ByteSize}
+import std.task.{Local}
+
+/// Returns the scoped `with (clock: ...)` slot handle.
+pub fn clock_cap_slot() -> Local[ClockCap] {
+    return Local[ClockCap].named(SCOPED_CLOCK_SLOT_KEY)
+}
+
+/// Returns the scoped `with (rng: ...)` slot handle.
+pub fn rng_cap_slot() -> Local[RngCap] {
+    return Local[RngCap].named(SCOPED_RNG_SLOT_KEY)
+}
+
+/// Returns the scoped `with (obs: ...)` slot handle.
+pub fn obs_cap_slot() -> Local[ObsCap] {
+    return Local[ObsCap].named(SCOPED_OBS_SLOT_KEY)
+}
+
+/// Deterministic simulation capability bundle for `with (mem, clock, rng, obs)`.
+///
+/// Owns a bounded `ArenaMgr` (`fault_alloc`) and a reference-counted, synchronized
+/// deterministic chaos cell shared by `clock`, `rng`, and `ledger` so every monotonic
+/// read, random draw, and observation event folds safely into one reproducible FNV-1a
+/// transcript even when inherited by spawned child tasks.
+@unique
+pub struct SimWorld {
+    pub seed: u64,
+    pub fault_alloc: ArenaMgr,
+    pub clock: ClockCap,
+    pub rng: RngCap,
+    pub ledger: ObsCap,
+    chaos_handle: u64,
+}
+
+impl SimWorld {
+    /// Creates a deterministic simulation world with a caller-sized fault arena.
+    pub fn new(seed: u64, arena_bytes: ByteSize) -> SimWorld {
+        let handle = alloc_sim_chaos_cell(seed)
+        assert_msg(handle != 0, "could not allocate SimWorld chaos state")
+        return SimWorld {
+            seed: seed,
+            fault_alloc: ArenaMgr.new(arena_bytes),
+            clock: ClockCap.from_sim_chaos(handle),
+            rng: RngCap.from_sim_chaos(handle),
+            ledger: ObsCap.from_sim_chaos(handle),
+            chaos_handle: handle,
+        }
+    }
+
+    /// Creates a deterministic simulation world with a default 64 KiB bounded arena.
+    pub fn seeded(seed: u64) -> SimWorld {
+        return SimWorld.new(seed, ByteSize.b(65536))
+    }
+
+    /// Returns the deterministic FNV-1a replay transcript hash across all clock,
+    /// RNG, and observation events recorded in this simulation world.
+    @no_alloc
+    @no_suspend
+    pub fn transcript_hash(self) -> u64 {
+        return sim_chaos_replay_hash(builtin.lossy_to[usize](self.chaos_handle))
+    }
+
+    /// Returns the number of cancellation deliveries recorded in this simulation world.
+    @no_alloc
+    @no_suspend
+    pub fn cancels_delivered(self) -> u64 {
+        return sim_chaos_cancels_delivered(builtin.lossy_to[usize](self.chaos_handle))
+    }
+
+    /// Explicitly destroys the simulation world and releases its arena and chaos cell reference.
+    pub fn destroy(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for SimWorld {
+    fn drop(move self) -> void {
+        let SimWorld {
+            seed: _,
+            fault_alloc: move fault_alloc,
+            clock: _,
+            rng: _,
+            ledger: _,
+            chaos_handle: handle,
+        } = move self
+        fault_alloc.destroy()
+        release_sim_chaos_cell(handle)
+    }
+}

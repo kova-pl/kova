@@ -1,11 +1,14 @@
 package rt.debug.sim
 
+import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_load_u64, atomic_store_u64}
 import rt.mem.allocation.{memset}
 import rt.mem.arena_layout.{at, store}
 
 extern "C" fn keel_monotonic_now_ns() -> u64
 
 type EventSink = extern "C" fn(usize, u64, u64, u64)
+
+const CHAOS_CELL_LOCK_OFFSET: usize = 120
 
 @repr(.c)
 struct Chaos {
@@ -27,6 +30,21 @@ struct Chaos {
     on_event_arg: usize,
 }
 
+fn cell_is_managed(state: usize) -> bool {
+    return (state & 1) != 0
+}
+
+fn cell_lock(raw: usize) {
+    let lock_addr = raw + CHAOS_CELL_LOCK_OFFSET
+    while !atomic_cmpxchg_u64_raw(lock_addr, 0, 1, 0) {
+        while atomic_load_u64(lock_addr, .Relaxed) != 0 {}
+    }
+}
+
+fn cell_unlock(raw: usize) {
+    atomic_store_u64(raw + CHAOS_CELL_LOCK_OFFSET, 0, .Release)
+}
+
 fn trace_word(initial: u64, word: u64) -> u64 {
     let mut hash = initial
     let mut shift: u64 = 0
@@ -38,56 +56,111 @@ fn trace_word(initial: u64, word: u64) -> u64 {
 }
 
 @io
-pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
-    let old = unsafe { *at[Chaos](state) }
+fn trace_event_unlocked(raw: usize, event: u64, subject: u64, detail: u64) {
+    let old = unsafe { *at[Chaos](raw) }
     let hash = trace_word(trace_word(trace_word(old.transcript_hash, event), subject), detail)
-    store[u64](state + 8, hash)
+    store[u64](raw + 8, hash)
     if old.on_event != 0 {
-        let callback = unsafe { *at[EventSink](state + 96) }
+        let callback = unsafe { *at[EventSink](raw + 96) }
         unsafe { callback(old.on_event_arg, event, subject, detail) }
     }
 }
 
 @io
+pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
+    if cell_is_managed(state) {
+        let raw = state - 1
+        cell_lock(raw)
+        trace_event_unlocked(raw, event, subject, detail)
+        cell_unlock(raw)
+        return
+    }
+    trace_event_unlocked(state, event, subject, detail)
+}
+
+@io
 pub fn init_chaos(state: usize, seed: u64) {
-    unsafe { let _ = memset(state, 0, builtin.size_of[Chaos]() as usize) }
-    store[u64](state, if seed == 0 { 0x517cc1b727220a95 } else { seed })
-    store[u64](state + 8, 14695981039346656037)
-    trace_event(state, 16, seed, 0)
+    let raw = if cell_is_managed(state) { state - 1 } else { state }
+    unsafe { let _ = memset(raw, 0, builtin.size_of[Chaos]() as usize) }
+    store[u64](raw, if seed == 0 { 0x517cc1b727220a95 } else { seed })
+    store[u64](raw + 8, 14695981039346656037)
+    trace_event_unlocked(raw, 16, seed, 0)
 }
 
 pub fn chaos_chance(state: usize, ppm: u32) -> bool {
     if ppm == 0 { return false }
-    let mut random = unsafe { (*at[Chaos](state)).rng_state }
+    let managed = cell_is_managed(state)
+    let raw = if managed { state - 1 } else { state }
+    if managed { cell_lock(raw) }
+    let mut random = unsafe { (*at[Chaos](raw)).rng_state }
     random ^= random >> 12
     random ^= random << 25
     random ^= random >> 27
-    store[u64](state, random)
-    return random.wrapping_mul(0x2545f4914f6cdd1d) % 1000000 < builtin.to[u64](ppm)
+    store[u64](raw, random)
+    let hit = random.wrapping_mul(0x2545f4914f6cdd1d) % 1000000 < builtin.to[u64](ppm)
+    if managed { cell_unlock(raw) }
+    return hit
 }
 
-pub fn replay_hash(state: usize) -> u64 { return unsafe { (*at[Chaos](state)).transcript_hash } }
+pub fn replay_hash(state: usize) -> u64 {
+    if cell_is_managed(state) {
+        let raw = state - 1
+        cell_lock(raw)
+        let hash = unsafe { (*at[Chaos](raw)).transcript_hash }
+        cell_unlock(raw)
+        return hash
+    }
+    return unsafe { (*at[Chaos](state)).transcript_hash }
+}
+
+pub fn cancels_delivered(state: usize) -> u64 {
+    if state == 0 { return 0 }
+    if cell_is_managed(state) {
+        let raw = state - 1
+        cell_lock(raw)
+        let count = unsafe { (*at[Chaos](raw)).cancels_delivered }
+        cell_unlock(raw)
+        return count
+    }
+    return unsafe { (*at[Chaos](state)).cancels_delivered }
+}
 
 @io
-pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
+fn observe_event_unlocked(raw: usize, event: u32, subject: u64, detail: u64) {
     // The five counters follow leaked_tasks in ABI order.
     if event >= 1 && event <= 5 {
-        let counter = state + 48 + builtin.to[usize](event) * 8
+        let counter = raw + 48 + builtin.to[usize](event) * 8
         let value = unsafe { *at[u64](counter) }
         store[u64](counter, value.wrapping_add(1))
     }
-    trace_event(state, builtin.to[u64](event), subject, detail)
+    trace_event_unlocked(raw, builtin.to[u64](event), subject, detail)
+}
+
+@io
+pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
+    if cell_is_managed(state) {
+        let raw = state - 1
+        cell_lock(raw)
+        observe_event_unlocked(raw, event, subject, detail)
+        cell_unlock(raw)
+        return
+    }
+    observe_event_unlocked(state, event, subject, detail)
 }
 
 @io
 pub fn sim_clock(state: u64) -> u64 {
     if state == 0 { return unsafe { keel_monotonic_now_ns() } }
     let address = builtin.lossy_to[usize](state)
-    let previous = unsafe { (*at[Chaos](address)).dispatches }
+    let managed = cell_is_managed(address)
+    let raw = if managed { address - 1 } else { address }
+    if managed { cell_lock(raw) }
+    let previous = unsafe { (*at[Chaos](raw)).dispatches }
     let count = previous.wrapping_add(1)
-    store[u64](address + 16, count)
+    store[u64](raw + 16, count)
     let now = count.wrapping_mul(1000).wrapping_add(1000000000)
-    trace_event(address, 0xc10c, count, now)
+    trace_event_unlocked(raw, 0xc10c, count, now)
+    if managed { cell_unlock(raw) }
     return now
 }
 
@@ -106,10 +179,14 @@ pub fn sim_random(state: u64) -> u64 {
         return mix_random(now)
     }
     let address = builtin.lossy_to[usize](state)
-    let old = unsafe { *at[Chaos](address) }
+    let managed = cell_is_managed(address)
+    let raw = if managed { address - 1 } else { address }
+    if managed { cell_lock(raw) }
+    let old = unsafe { *at[Chaos](raw) }
     let random = old.rng_state.wrapping_add(0x9e3779b97f4a7c15)
-    store[u64](address, random)
+    store[u64](raw, random)
     let result = mix_random(random)
-    trace_event(address, 0x524e47, old.dispatches, result)
+    trace_event_unlocked(raw, 0x524e47, old.dispatches, result)
+    if managed { cell_unlock(raw) }
     return result
 }

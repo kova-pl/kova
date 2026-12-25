@@ -22,6 +22,7 @@ struct keel_task_local {
     _Atomic size_t refs;
     int64_t id;
     int64_t owned_buffer;
+    uint64_t owned_sim_chaos;
     size_t size;
     size_t field_count;
 #if !defined(__wasm__)
@@ -57,10 +58,65 @@ keel_task_local_t* keel_task_local_retain(keel_task_local_t* local) {
     return local;
 }
 
+enum {
+    KOVA_SIM_CHAOS_CELL_BYTES = 128,
+    KOVA_SIM_CHAOS_CELL_REFS_OFFSET = 112,
+};
+
+static bool kova_is_scoped_sim_slot(int64_t id) {
+    return id == INT64_C(-3427233789087509925) ||
+           id == INT64_C(-3682463911823279824) ||
+           id == INT64_C(-985345394638228829);
+}
+
+static uint64_t kova_parse_signed_handle(const uint8_t* bytes, size_t size) {
+    if (!bytes || size == 0) return 0;
+    size_t i = 0;
+    bool neg = false;
+    if (bytes[0] == (uint8_t)'-') {
+        neg = true;
+        i = 1;
+        if (size == 1) return 0;
+    }
+    uint64_t acc = 0;
+    for (; i < size; ++i) {
+        uint8_t ch = bytes[i];
+        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') return 0;
+        acc = acc * UINT64_C(10) + (uint64_t)(ch - (uint8_t)'0');
+    }
+    return neg ? (UINT64_C(0) - acc) : acc;
+}
+
+KEEL_WASM_ABI uint64_t kova_sim_chaos_cell_alloc(void) {
+    uint8_t* raw = (uint8_t*)malloc(KOVA_SIM_CHAOS_CELL_BYTES);
+    if (!raw) return 0;
+    memset(raw, 0, KOVA_SIM_CHAOS_CELL_BYTES);
+    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    atomic_init(refs, UINT64_C(1));
+    return ((uint64_t)(uintptr_t)raw) | UINT64_C(1);
+}
+
+KEEL_WASM_ABI void kova_sim_chaos_cell_retain(uint64_t handle) {
+    if ((handle & UINT64_C(1)) == 0) return;
+    uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
+    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    atomic_fetch_add_explicit(refs, UINT64_C(1), memory_order_relaxed);
+}
+
+KEEL_WASM_ABI void kova_sim_chaos_cell_release(uint64_t handle) {
+    if ((handle & UINT64_C(1)) == 0) return;
+    uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
+    _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
+    if (atomic_fetch_sub_explicit(refs, UINT64_C(1), memory_order_acq_rel) == UINT64_C(1)) {
+        free(raw);
+    }
+}
+
 void keel_task_local_release(keel_task_local_t* local) {
     while (local && atomic_fetch_sub_explicit(&local->refs, 1, memory_order_acq_rel) == 1) {
         keel_task_local_t* previous = local->previous;
         if (local->owned_buffer) keel_buf_free(local->owned_buffer);
+        if (local->owned_sim_chaos) kova_sim_chaos_cell_release(local->owned_sim_chaos);
         free(local);
         local = previous;
     }
@@ -164,6 +220,7 @@ static keel_task_local_t* push_local(int64_t id, size_t size) {
 #endif
     local->id = id;
     local->owned_buffer = 0;
+    local->owned_sim_chaos = 0;
     local->size = size;
     local->field_count = 0;
     atomic_init(&local->refs, 1);
@@ -206,6 +263,13 @@ KEEL_WASM_ABI int64_t keel_task_local_push(int64_t id, int64_t value_address) {
 #endif
     keel_task_local_t* local = push_local(id, size);
     if (size) memcpy(local->bytes, keel_str_data(value), size);
+    if (size && kova_is_scoped_sim_slot(id)) {
+        uint64_t handle = kova_parse_signed_handle(local->bytes, size);
+        if ((handle & UINT64_C(1)) != 0) {
+            kova_sim_chaos_cell_retain(handle);
+            local->owned_sim_chaos = handle;
+        }
+    }
     return (int64_t)(intptr_t)local;
 }
 
