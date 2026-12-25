@@ -1,0 +1,2274 @@
+//! AI-Native `kova query --json` v3 (`schema: "kova.query.v3"`) Semantic Contract
+//! Extractor (RFC-0024).
+//!
+//! Extracts real compiler-verified facts directly from `TypedHir`, `AstArena`,
+//! and the offline std/x query index — zero placeholder stubs:
+//! - `effects`: 5D effect lattice (`no_io`, `no_global_mut`, `no_alloc`,
+//!   `no_suspend`, `no_panic`), declared contracts, inferred summary,
+//!   `@effects_of(...)` polymorphic parameters, and `scoped`/`send`/`sync`/`with` caps.
+//! - `ownership`: `@unique` / `Copy` / `Send` / `Sync` / `@thread_bound`,
+//!   per-parameter `move`/`mut_borrow`/`borrow`/`copy` + `on_err` payload analysis,
+//!   and `Drop::drop` / cleanup destructor resolution.
+//! - `contracts`: typed `@requires` / `@ensures` / `@invariant` expressions from
+//!   `TypedHir.contracts` and honest static verification status.
+//! - `budgets`: `@budget(max_heap_allocs, max_stack_bytes, allow_recursion)` parsed
+//!   from AST and cross-checked against `E0290` / `E0291` diagnostics.
+//! - `state_machine`: real SMIR JSON from `TypedHir.attributes["$smir$<Struct>"]`.
+//! - `security` & `layer`: `@secret`/`@sensitive`/`@untrusted`/`@sanitizes`/
+//!   `@lock_order`/`@layer` annotations plus package layer provenance.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import session_config.{compile_session_config_from_env}
+import host_platform.{driver_tool_read}
+import driver_sysroot.{sysroot_find_existing_bundle}
+import kova_std_sysroot.{sysroot_hydrate_query_db}
+import driver_lsp_query_nav.{lsp_format_hir_type, lspq_format_func_signature, lspq_format_type_signature}
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_query_model
+import kova_query_graph
+import kova_query_scan
+import stage1.abi_flags.{CBPIR_TYF_THREAD_BOUND}
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.process.{env_get}
+import std.text.{contains, copy_string, ends_with, find_byte_offset, parse_i64, replace_all, starts_with, to_lower, trim}
+
+pub const QUERY_V3_SCHEMA_ID: String = "kova.query.v3"
+
+// ── Helper Data Structures ────────────────────────────────────────────────────
+
+struct Qv3BudgetInfo {
+    declared: bool,
+    has_max_heap: bool,
+    max_heap_allocs: i64,
+    has_max_stack: bool,
+    max_stack_bytes: i64,
+    allow_recursion: bool,
+    status: String,
+}
+
+struct Qv3SecurityInfo {
+    sanitizes: bool,
+    has_lock_order: bool,
+    lock_order: String,
+    has_layer: bool,
+    layer: String,
+}
+
+struct Qv3MatchResult {
+    symbol: String,
+    kind: String,
+    signature: String,
+    file: String,
+    line: i64,
+    item_json: String,
+    effects_summary: String,
+    ownership_summary: String,
+    contracts_summary: String,
+    budgets_summary: String,
+    state_machine_summary: String,
+    layer: String,
+}
+
+// ── String & Token Utilities ──────────────────────────────────────────────────
+
+fn qv3_is_ident_start(ch: i64) -> bool {
+    return ch == 95 || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+fn qv3_is_ident_cont(ch: i64) -> bool {
+    return qv3_is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+fn qv3_is_space(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn qv3_last_segment(s: String) -> String {
+    let n = str_len(s)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(s, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot < 0 { return s }
+    return str_slice(s, last_dot + 1, n)
+}
+
+fn qv3_strip_quotes(raw: String) -> String {
+    let s = trim(raw)
+    let n = str_len(s)
+    if n >= 2 && str_at(s, 0) == 34 && str_at(s, n - 1) == 34 {
+        return str_slice(s, 1, n - 1)
+    }
+    return s
+}
+
+fn qv3_vec_has(items: []String, val: String) -> bool {
+    let mut i: i64 = 0
+    while i < items.len() {
+        if str_eq(items[i], val) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn qv3_vec_push_unique(mut items: Vec[String], val: String) -> void {
+    if str_eq(val, "") { return }
+    if !qv3_vec_has(items.as_slice(), val) {
+        items.push(val)
+    }
+}
+
+fn qv3_parse_nonneg_i64(text: String) -> Option[i64] {
+    let s = trim(text)
+    let n = str_len(s)
+    if n == 0 || n > 18 { return None }
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch < 48 || ch > 57 { return None }
+        i += 1
+    }
+    return parse_i64(s)
+}
+
+fn qv3_parse_u64_dec(s: String) -> u64 {
+    let n = str_len(s)
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            val = val * 10 + builtin.bitcast[u64](ch - 48)
+        }
+        i += 1
+    }
+    return val
+}
+
+fn qv3_span_eq(a: AstSpan, b: AstSpan) -> bool {
+    return a.file_id == b.file_id && a.tok_start == b.tok_start && a.tok_end == b.tok_end
+}
+
+fn qv3_span_within(inner: AstSpan, outer: AstSpan) -> bool {
+    if inner.file_id != outer.file_id { return false }
+    if qv3_span_eq(inner, outer) { return true }
+    let in_s = hir_i64(inner.tok_start)
+    let out_s = hir_i64(outer.tok_start)
+    let out_e = hir_i64(outer.tok_end)
+    if out_e >= out_s {
+        return in_s >= out_s && in_s <= out_e
+    }
+    return false
+}
+
+fn qv3_span_file(db: QueryDb, span: AstSpan) -> String {
+    if hir_is_synthetic_span(span) { return "" }
+    let fidx = qdb_i64(builtin.to[u32](span.file_id))
+    if fidx < 0 || fidx >= db.files.len() { return "" }
+    return db.files.index_get(fidx).path
+}
+
+fn qv3_span_line(span: AstSpan) -> i64 {
+    if hir_is_synthetic_span(span) { return 0 }
+    return hir_i64(span.line)
+}
+
+fn qv3_normalize_query(raw: String) -> String {
+    return trim(replace_all(raw, "::", "."))
+}
+
+fn qv3_matches_symbol(query_norm: String, full_sym: String, owner_sym: String, short_sym: String) -> bool {
+    let q = to_lower(query_norm)
+    if str_eq(q, "*") { return true }
+    if str_eq(q, to_lower(full_sym)) { return true }
+    if !str_eq(owner_sym, "") && str_eq(q, to_lower(owner_sym)) { return true }
+    if !str_eq(short_sym, "") && str_eq(q, to_lower(short_sym)) { return true }
+    return false
+}
+
+fn qv3_near_edit(a: String, b: String, i_in: i64, j_in: i64, edits: i64) -> bool {
+    let mut i = i_in
+    let mut j = j_in
+    let n = str_len(a)
+    let m = str_len(b)
+    if n - i > m - j + edits || m - j > n - i + edits { return false }
+    while i < n && j < m && str_at(a, i) == str_at(b, j) {
+        i += 1
+        j += 1
+    }
+    if i == n || j == m { return true }
+    if edits == 0 { return false }
+    return qv3_near_edit(a, b, i + 1, j + 1, edits - 1) ||
+        qv3_near_edit(a, b, i + 1, j, edits - 1) ||
+        qv3_near_edit(a, b, i, j + 1, edits - 1)
+}
+
+// ── AST Annotation Inspection Helpers ─────────────────────────────────────────
+
+fn qv3_ann_raw_args(arena: AstArena, ann: AstNode) -> String {
+    if ann.flags == 0 { return "" }
+    if ann.data3 != AST_NONE {
+        return arena.str_at(ann.data3)
+    }
+    if let Some(st) = arena.reflection_tokens {
+        let mut s = ""
+        let mut k = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        while k < end && k < st.len() {
+            if st.kinds.index_get(k) != TOK_COMMENT {
+                if !str_eq(s, "") { s = s + " " }
+                s = s + st.texts.index_get(k)
+            }
+            k += 1
+        }
+        return s
+    }
+    return ""
+}
+
+fn qv3_tokenize_raw_args(raw: String, mut out: Vec[String]) -> void {
+    let n = str_len(raw)
+    let mut i: i64 = 0
+    while i < n {
+        while i < n && qv3_is_space(str_at(raw, i)) { i += 1 }
+        if i >= n { break }
+        let ch = str_at(raw, i)
+        if ch == 34 {
+            let start = i
+            i += 1
+            while i < n {
+                if str_at(raw, i) == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if str_at(raw, i) == 34 {
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            out.push(str_slice(raw, start, i))
+            continue
+        }
+        if ch == 58 || ch == 44 || ch == 61 || ch == 40 || ch == 41 || ch == 91 || ch == 93 {
+            out.push(str_slice(raw, i, i + 1))
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n {
+            let c = str_at(raw, i)
+            if qv3_is_space(c) || c == 58 || c == 44 || c == 61 || c == 40 || c == 41 || c == 91 || c == 93 {
+                break
+            }
+            i += 1
+        }
+        out.push(str_slice(raw, start, i))
+    }
+}
+
+fn qv3_find_decl_ann_list_in_arena(arena: AstArena, target_span: AstSpan) -> u32 {
+    if arena.root == AST_NONE { return AST_NONE }
+    let root = arena.node(arena.root)
+    let d_start = hir_i64(root.data1)
+    let d_len = hir_i64(root.data2)
+    let mut i: i64 = 0
+    while i < d_len {
+        let decl = arena.node(arena.extra_at(hir_u32(d_start + i)))
+        if (decl.kind == AST_FN_DECL || decl.kind == AST_STRUCT_DECL ||
+            decl.kind == AST_ENUM_DECL || decl.kind == AST_TRAIT_DECL) &&
+            qv3_span_eq(decl.span, target_span) {
+            return arena.extra_at(hir_u32(hir_i64(decl.data1)))
+        }
+        if decl.kind == AST_CONST_DECL && qv3_span_eq(decl.span, target_span) {
+            return decl.data3
+        }
+        if decl.kind == AST_IMPL_DECL {
+            let ihdr = hir_i64(decl.data0)
+            let m_start = hir_i64(arena.extra_at(hir_u32(ihdr + 4)))
+            let m_len = hir_i64(arena.extra_at(hir_u32(ihdr + 5)))
+            let mut mi: i64 = 0
+            while mi < m_len {
+                let mnode = arena.node(arena.extra_at(hir_u32(m_start + mi)))
+                if mnode.kind == AST_FN_DECL && qv3_span_eq(mnode.span, target_span) {
+                    return arena.extra_at(hir_u32(hir_i64(mnode.data1)))
+                }
+                mi += 1
+            }
+        }
+        if decl.kind == AST_TRAIT_DECL {
+            let thdr = hir_i64(decl.data1)
+            let m_start = hir_i64(arena.extra_at(hir_u32(thdr + 4)))
+            let m_len = hir_i64(arena.extra_at(hir_u32(thdr + 5)))
+            let mut mi: i64 = 0
+            while mi < m_len {
+                let mnode = arena.node(arena.extra_at(hir_u32(m_start + mi)))
+                if mnode.kind == AST_FN_DECL && qv3_span_eq(mnode.span, target_span) {
+                    return arena.extra_at(hir_u32(hir_i64(mnode.data1)))
+                }
+                mi += 1
+            }
+        }
+        i += 1
+    }
+    return AST_NONE
+}
+
+// Returns `(found, ast_index_in_db, ann_list)` without allocating any dummy AstArena.
+fn qv3_find_pkg_ann_list(db: QueryDb, pkg_id: u32, span: AstSpan) -> (bool, i64, u32) {
+    if !hir_is_synthetic_span(span) {
+        let fidx = qdb_i64(builtin.to[u32](span.file_id))
+        if fidx >= 0 && fidx < db.asts.len() {
+            let ae = db.asts.index_get(fidx)
+            if ae.has_arena && ae.arena.root != AST_NONE {
+                let root = ae.arena.node(ae.arena.root)
+                if root.data0 != AST_NONE {
+                    let pkg_node = ae.arena.node(root.data0)
+                    if pkg_node.kind == AST_PACKAGE_DECL && pkg_node.data1 != AST_NONE {
+                        return (true, fidx, pkg_node.data1)
+                    }
+                }
+            }
+        }
+    }
+    let pidx = qdb_i64(pkg_id)
+    if pidx >= 0 && pidx < db.pkgs.len() {
+        let rec = db.pkgs.index_get(pidx)
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fidx = qdb_i64(rec.file_ids.index_get(fi))
+            if fidx >= 0 && fidx < db.asts.len() {
+                let ae = db.asts.index_get(fidx)
+                if ae.has_arena && ae.arena.root != AST_NONE {
+                    let root = ae.arena.node(ae.arena.root)
+                    if root.data0 != AST_NONE {
+                        let pkg_node = ae.arena.node(root.data0)
+                        if pkg_node.kind == AST_PACKAGE_DECL && pkg_node.data1 != AST_NONE {
+                            return (true, fidx, pkg_node.data1)
+                        }
+                    }
+                }
+            }
+            fi += 1
+        }
+    }
+    return (false, -1, AST_NONE)
+}
+
+fn qv3_extract_budget_from_ann_list(arena: AstArena, ann_list: u32, hir: TypedHir, fn_span: AstSpan) -> Qv3BudgetInfo {
+    let mut info = Qv3BudgetInfo {
+        declared: false,
+        has_max_heap: false,
+        max_heap_allocs: 0,
+        has_max_stack: false,
+        max_stack_bytes: 0,
+        allow_recursion: false,
+        status: "unbounded",
+    }
+    if ann_list == AST_NONE { return info }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return info }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut budget_spans = Vec[AstSpan].with_capacity(2)
+    let mut parse_invalid = false
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION && str_eq(qv3_last_segment(arena.str_at(ann.data0)), "budget") {
+            info.declared = true
+            budget_spans.push(ann.span)
+            let raw = qv3_ann_raw_args(arena, ann)
+            let mut toks = Vec[String].with_capacity(12)
+            qv3_tokenize_raw_args(raw, mut toks)
+            let ts = toks.as_slice()
+            if ts.len() == 0 { parse_invalid = true }
+            let mut k: i64 = 0
+            while k < ts.len() {
+                if str_eq(ts[k], ",") { k += 1; continue }
+                let key = ts[k]
+                if k + 2 < ts.len() && (str_eq(ts[k + 1], ":") || str_eq(ts[k + 1], "=")) {
+                    let val = ts[k + 2]
+                    if str_eq(key, "max_heap_allocs") {
+                        if let Some(v) = qv3_parse_nonneg_i64(val) {
+                            info.has_max_heap = true
+                            info.max_heap_allocs = v
+                        } else {
+                            parse_invalid = true
+                        }
+                    } else if str_eq(key, "max_stack_bytes") {
+                        if let Some(v) = qv3_parse_nonneg_i64(val) {
+                            info.has_max_stack = true
+                            info.max_stack_bytes = v
+                        } else {
+                            parse_invalid = true
+                        }
+                    } else if str_eq(key, "allow_recursion") {
+                        if str_eq(val, "true") {
+                            info.allow_recursion = true
+                        } else if str_eq(val, "false") {
+                            info.allow_recursion = false
+                        } else {
+                            parse_invalid = true
+                        }
+                    } else {
+                        parse_invalid = true
+                    }
+                    k += 3
+                    continue
+                }
+                parse_invalid = true
+                k += 1
+            }
+        }
+        i += 1
+    }
+    if info.declared {
+        let mut failed = parse_invalid
+        if !failed {
+            let mut di: i64 = 0
+            while di < hir.diags.items.len() {
+                let d = hir.diags.items.index_get(di)
+                if d.severity == HIR_DIAG_ERROR &&
+                    (str_eq(d.code, "E0290") || str_eq(d.code, "E0291") || str_eq(d.code, "E0803")) {
+                    if qv3_span_within(d.span, fn_span) {
+                        failed = true
+                        break
+                    }
+                    for bsp in budget_spans.as_slice() {
+                        if qv3_span_within(d.span, bsp) {
+                            failed = true
+                            break
+                        }
+                    }
+                    if failed { break }
+                }
+                di += 1
+            }
+        }
+        info.status = if failed { "failed" } else { "checked_static" }
+    }
+    return info
+}
+
+// Inspect AST `@requires`/`@ensures`/`@invariant` spans on a declaration and
+// check whether any HIR diagnostic error targets those contract annotations.
+// Returns `(has_ast_contract_ann, has_contract_error)`.
+fn qv3_audit_contract_anns(
+    arena: AstArena,
+    ann_list: u32,
+    hir: TypedHir,
+    decl_span: AstSpan,
+    want_requires: bool,
+    want_ensures: bool,
+    want_invariant: bool,
+) -> (bool, bool) {
+    if ann_list == AST_NONE { return (false, false) }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return (false, false) }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut spans = Vec[AstSpan].with_capacity(4)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION {
+            let aname = qv3_last_segment(arena.str_at(ann.data0))
+            if (want_requires && str_eq(aname, "requires")) ||
+                (want_ensures && str_eq(aname, "ensures")) ||
+                (want_invariant && str_eq(aname, "invariant")) {
+                spans.push(ann.span)
+            }
+        }
+        i += 1
+    }
+    if spans.len() == 0 { return (false, false) }
+    let mut failed = false
+    let mut di: i64 = 0
+    while di < hir.diags.items.len() {
+        let d = hir.diags.items.index_get(di)
+        if d.severity == HIR_DIAG_ERROR {
+            for csp in spans.as_slice() {
+                if qv3_span_within(d.span, csp) {
+                    failed = true
+                    break
+                }
+            }
+            if !failed && (str_eq(d.code, "E0890") || str_eq(d.code, "E0891") || str_eq(d.code, "E0801")) &&
+                qv3_span_within(d.span, decl_span) {
+                failed = true
+            }
+            if failed { break }
+        }
+        di += 1
+    }
+    return (true, failed)
+}
+
+fn qv3_scan_security_anns(
+    arena: AstArena,
+    ann_list: u32,
+    mut secret_params: Vec[String],
+    mut untrusted_params: Vec[String],
+    mut sec: Qv3SecurityInfo,
+) -> Qv3SecurityInfo {
+    if ann_list == AST_NONE { return sec }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return sec }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut i: i64 = 0
+    while i < count {
+        let ann = arena.node(arena.extra_at(hir_u32(start + i)))
+        if ann.kind == AST_ANNOTATION {
+            let aname = qv3_last_segment(arena.str_at(ann.data0))
+            let raw = qv3_ann_raw_args(arena, ann)
+            if str_eq(aname, "secret") || str_eq(aname, "sensitive") {
+                let mut toks = Vec[String].with_capacity(8)
+                qv3_tokenize_raw_args(raw, mut toks)
+                let mut added = false
+                for t in toks.as_slice() {
+                    if !str_eq(t, ",") && !str_eq(t, ":") && !str_eq(t, "=") && !str_eq(t, "params") && !str_eq(t, "[") && !str_eq(t, "]") {
+                        qv3_vec_push_unique(mut secret_params, qv3_strip_quotes(t))
+                        added = true
+                    }
+                }
+                if !added && str_eq(raw, "") {
+                    qv3_vec_push_unique(mut secret_params, "self")
+                }
+            } else if str_eq(aname, "untrusted") {
+                let mut toks = Vec[String].with_capacity(8)
+                qv3_tokenize_raw_args(raw, mut toks)
+                for t in toks.as_slice() {
+                    if !str_eq(t, ",") && !str_eq(t, ":") && !str_eq(t, "=") && !str_eq(t, "params") && !str_eq(t, "[") && !str_eq(t, "]") {
+                        qv3_vec_push_unique(mut untrusted_params, qv3_strip_quotes(t))
+                    }
+                }
+            } else if str_eq(aname, "sanitizes") || str_eq(aname, "sanitize") {
+                sec.sanitizes = true
+            } else if str_eq(aname, "lock_order") {
+                sec.has_lock_order = true
+                sec.lock_order = qv3_strip_quotes(raw)
+            } else if str_eq(aname, "layer") {
+                let val = qv3_strip_quotes(raw)
+                if !str_eq(val, "") {
+                    sec.has_layer = true
+                    sec.layer = val
+                }
+            }
+        }
+        i += 1
+    }
+    return sec
+}
+
+fn qv3_collect_sensitive_struct_fields(db: QueryDb, td: HirTypeDef, mut sensitive_fields: Vec[String]) -> void {
+    if hir_is_synthetic_span(td.span) { return }
+    let fidx = qdb_i64(builtin.to[u32](td.span.file_id))
+    if fidx < 0 || fidx >= db.asts.len() { return }
+    let ae = db.asts.index_get(fidx)
+    if !ae.has_arena || ae.arena.root == AST_NONE { return }
+    let arena = ae.arena
+    let root = arena.node(arena.root)
+    let d_start = hir_i64(root.data1)
+    let d_len = hir_i64(root.data2)
+    let mut i: i64 = 0
+    while i < d_len {
+        let decl = arena.node(arena.extra_at(hir_u32(d_start + i)))
+        if decl.kind == AST_STRUCT_DECL && qv3_span_eq(decl.span, td.span) {
+            let hdr = hir_i64(decl.data1)
+            let f_start = hir_i64(arena.extra_at(hir_u32(hdr + 2)))
+            let f_len = hir_i64(arena.extra_at(hir_u32(hdr + 3)))
+            let mut fi: i64 = 0
+            while fi < f_len {
+                let fnode = arena.node(arena.extra_at(hir_u32(f_start + fi)))
+                if fnode.kind == AST_FIELD_DECL && fnode.data3 != AST_NONE {
+                    let list_node = arena.node(fnode.data3)
+                    if list_node.kind == AST_LIST {
+                        let a_start = hir_i64(list_node.data0)
+                        let a_cnt = hir_i64(list_node.data1)
+                        let mut ai: i64 = 0
+                        while ai < a_cnt {
+                            let ann = arena.node(arena.extra_at(hir_u32(a_start + ai)))
+                            if ann.kind == AST_ANNOTATION {
+                                let aname = qv3_last_segment(arena.str_at(ann.data0))
+                                if str_eq(aname, "secret") || str_eq(aname, "sensitive") {
+                                    qv3_vec_push_unique(mut sensitive_fields, arena.str_at(fnode.data0))
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+                fi += 1
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+// ── Ownership, Destructor & Type Analysis from TypedHir ───────────────────────
+
+fn qv3_unwrap_result_ok(hir: TypedHir, tid: TypeId) -> TypeId {
+    if tid == HIR_NONE { return HIR_NONE }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_OPT { return r.first }
+    return tid
+}
+
+fn qv3_base_typedef(hir: TypedHir, tid: TypeId) -> Option[HirTypeDef] {
+    if tid == HIR_NONE { return None }
+    let mut cur = tid
+    let mut depth: i64 = 0
+    while depth < 6 && cur != HIR_NONE {
+        let r = hir.pool.type_row(cur)
+        if r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
+            cur = r.first
+            depth += 1
+        } else if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+            return Some(hir.types.index_get(hir_i64(r.def_id)))
+        } else {
+            return None
+        }
+    }
+    return None
+}
+
+fn qv3_type_contains(hir: TypedHir, container: TypeId, needle: TypeId, depth: i64) -> bool {
+    if container == HIR_NONE || needle == HIR_NONE || depth > 5 { return false }
+    if container == needle { return true }
+    let ckey = hir.pool.canonical_type_key(container)
+    let nkey = hir.pool.canonical_type_key(needle)
+    if !str_eq(ckey, "") && str_eq(ckey, nkey) { return true }
+    let r = hir.pool.type_row(container)
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+        r.kind == HIR_TY_REF || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_ARRAY {
+        return qv3_type_contains(hir, r.first, needle, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return qv3_type_contains(hir, r.first, needle, depth + 1) ||
+            qv3_type_contains(hir, r.second, needle, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            if qv3_type_contains(hir, arg, needle, depth + 1) { return true }
+            i += 1
+        }
+        if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(r.def_id))
+            let mut fi: i64 = 0
+            while fi < hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                if qv3_type_contains(hir, fd.type_id, needle, depth + 1) { return true }
+                fi += 1
+            }
+            let mut vi: i64 = 0
+            while vi < hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                let mut pi: i64 = 0
+                while pi < hir_i64(vd.payload_len) {
+                    let pt = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    if qv3_type_contains(hir, pt, needle, depth + 1) { return true }
+                    pi += 1
+                }
+                vi += 1
+            }
+        }
+    }
+    return false
+}
+
+fn qv3_find_destructor(hir: TypedHir, tid: TypeId) -> String {
+    let Some(td) = qv3_base_typedef(hir, tid) else { return "" }
+    let tname = hir.pool.sym_text(td.name_sym)
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE {
+            let tr_name = qv3_last_segment(hir.pool.sym_text(im.trait_sym))
+            if str_eq(tr_name, "Drop") {
+                let target_row = hir.pool.type_row(im.target_type_id)
+                if target_row.def_id == td.def_id || im.target_type_id == td.type_id {
+                    return "Drop::drop"
+                }
+                if let Some(head_tid) = hir.impl_head_types.get(hir_i64(im.def_id)) {
+                    let head_row = hir.pool.type_row(head_tid)
+                    if head_row.def_id == td.def_id || head_tid == td.type_id {
+                        return "Drop::drop"
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f = hir.funcs.index_get(fi)
+        if f.is_method && f.owner_type_id != HIR_NONE {
+            if let Some(otd) = qv3_base_typedef(hir, f.owner_type_id) {
+                if otd.def_id == td.def_id {
+                    let mname = hir.pool.sym_text(f.name_sym)
+                    if str_eq(mname, "drop") { return "Drop::drop" }
+                    if str_eq(mname, "destroy") { return tname + ".destroy" }
+                    if str_eq(mname, "close") { return tname + ".close" }
+                }
+            }
+        }
+        fi += 1
+    }
+    return ""
+}
+
+fn qv3_ownership_kind(hir: TypedHir, tid: TypeId) -> String {
+    if let Some(td) = qv3_base_typedef(hir, tid) {
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return "unique" }
+        let name = hir.pool.sym_text(td.name_sym)
+        if str_eq(name, "SharedBuffer") || str_eq(name, "Channel") || str_eq(name, "Mutex") ||
+            str_eq(name, "RwLock") || str_eq(name, "TaskMgr") || str_eq(name, "Arc") {
+            return "shared_handle"
+        }
+    }
+    if tid != HIR_NONE {
+        let r = hir.pool.type_row(tid)
+        if (r.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return "unique" }
+    }
+    return "value"
+}
+
+fn qv3_fn_has_with_mem_cap(hir: TypedHir, f: HirFunc) -> bool {
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pr = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if pr.type_id != HIR_NONE && hir.pool.type_row(pr.type_id).kind == HIR_TY_MEM {
+            return true
+        }
+        pi += 1
+    }
+    if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let mut li: i64 = 0
+        while li < hir_i64(body.local_len) {
+            let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
+            if loc.type_id != HIR_NONE && hir.pool.type_row(loc.type_id).kind == HIR_TY_MEM {
+                return true
+            }
+            li += 1
+        }
+    }
+    return false
+}
+
+fn qv3_emit_params_json(
+    mut b: JsonBuilder,
+    hir: TypedHir,
+    pkg: String,
+    param_start: u32,
+    param_len: u32,
+    ret_type: TypeId,
+) -> void {
+    b.begin_field_array("params")
+    let ret_row = if ret_type != HIR_NONE { hir.pool.type_row(ret_type) } else { hir.pool.type_row(HIR_TID_VOID) }
+    let ret_is_result = ret_type != HIR_NONE && ret_row.kind == HIR_TY_RES
+    let mut pi: i64 = 0
+    while pi < hir_i64(param_len) {
+        let pr = hir.params.index_get(hir_i64(param_start) + pi)
+        let pname = if pr.is_self { "self" } else { hir.pool.sym_text(pr.name_sym) }
+        let raw_ptype = if pr.is_self && (pr.type_id == HIR_NONE || pr.type_id == HIR_TID_UNKNOWN) {
+            "Self"
+        } else {
+            lsp_format_hir_type(hir.pool, pr.type_id, pkg)
+        }
+        let ptype = if pr.is_self && str_eq(raw_ptype, "unknown") { "Self" } else { raw_ptype }
+        let prow = if pr.type_id != HIR_NONE { hir.pool.type_row(pr.type_id) } else { hir.pool.type_row(HIR_TID_VOID) }
+        let mode = if pr.is_move { "move" }
+            else if pr.is_mut { "mut_borrow" }
+            else if !pr.is_self && pr.type_id != HIR_NONE &&
+                (prow.sema_flags & HIR_TSEMA_COPY) != 0 &&
+                prow.kind != HIR_TY_SLICE && prow.kind != HIR_TY_SLICE_MUT && prow.kind != HIR_TY_REF {
+                "copy"
+            } else { "borrow" }
+        b.begin_object()
+        b.field_str("name", pname)
+        b.field_str("type", ptype)
+        b.field_str("mode", mode)
+        if pr.is_move && ret_is_result && qv3_type_contains(hir, ret_row.second, pr.type_id, 0) {
+            b.field_str("on_err", "returned_in_payload")
+        }
+        if pr.type_id != HIR_NONE && (prow.kind == HIR_TY_FNPTR || prow.kind == HIR_TY_CLOSURE) {
+            let mut quals = Vec[String].with_capacity(8)
+            if (prow.tag_bits & HIR_FN_KIND_SCOPED) != 0 { quals.push("scoped") }
+            if (prow.tag_bits & HIR_FN_KIND_SEND) != 0 { quals.push("send") }
+            if (prow.tag_bits & HIR_FN_KIND_SYNC) != 0 { quals.push("sync") }
+            if (prow.tag_bits & HIR_FN_KIND_PURE) != 0 { quals.push("pure") }
+            if (prow.tag_bits & HIR_FN_KIND_NO_IO) != 0 { quals.push("no_io") }
+            if (prow.tag_bits & HIR_FN_KIND_NO_ALLOC) != 0 { quals.push("no_alloc") }
+            if (prow.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 { quals.push("no_suspend") }
+            if (prow.tag_bits & HIR_FN_KIND_NO_PANIC) != 0 { quals.push("no_panic") }
+            if quals.len() > 0 {
+                b.begin_field_array("qualifiers")
+                for q in quals.as_slice() { b.elem_str(q) }
+                b.end_array()
+            }
+        }
+        b.end_object()
+        pi += 1
+    }
+    b.end_array()
+}
+
+// ── Effects Extraction (5D Lattice + @effects_of + Scoped Caps) ───────────────
+
+fn qv3_emit_effects_json(
+    mut b: JsonBuilder,
+    hir: TypedHir,
+    effect_flags: u64,
+    effects_of_mask: u64,
+    has_analyzed_body: bool,
+    param_start: u32,
+    param_len: u32,
+    has_mem_cap: bool,
+) -> String {
+    let mut declared = Vec[String].with_capacity(6)
+    let mut inferred_may = Vec[String].with_capacity(5)
+    let mut lattice = Vec[String].with_capacity(5)
+    let mut poly_over = Vec[String].with_capacity(4)
+    let mut scoped_caps = Vec[String].with_capacity(4)
+
+    if (effect_flags & HIR_EFF_PURE) != 0 { declared.push("pure") }
+    if (effect_flags & HIR_EFF_NO_IO) != 0 { declared.push("no_io") }
+    if (effect_flags & HIR_EFF_NO_ALLOC) != 0 { declared.push("no_alloc") }
+    if (effect_flags & HIR_EFF_NO_SUSPEND) != 0 { declared.push("no_suspend") }
+    if (effect_flags & HIR_EFF_NO_PANIC) != 0 { declared.push("no_panic") }
+    if (effect_flags & HIR_EFF_IO) != 0 { declared.push("io") }
+
+    if (effect_flags & HIR_EFF_MAY_IO) != 0 { inferred_may.push("may_io") }
+    if (effect_flags & HIR_EFF_IMPURE) != 0 { inferred_may.push("may_global_mut") }
+    if (effect_flags & HIR_EFF_MAY_ALLOC) != 0 { inferred_may.push("may_alloc") }
+    if (effect_flags & (HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND)) != 0 { inferred_may.push("may_suspend") }
+    if (effect_flags & HIR_EFF_MAY_PANIC) != 0 { inferred_may.push("may_panic") }
+
+    let is_poly = effects_of_mask != 0
+    if (effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) != 0 ||
+        (has_analyzed_body && !is_poly && (effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) == 0) {
+        lattice.push("no_io")
+    }
+    if (effect_flags & HIR_EFF_PURE) != 0 ||
+        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_IMPURE) == 0) {
+        lattice.push("no_global_mut")
+    }
+    if (effect_flags & HIR_EFF_NO_ALLOC) != 0 ||
+        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_MAY_ALLOC) == 0) {
+        lattice.push("no_alloc")
+    }
+    if (effect_flags & HIR_EFF_NO_SUSPEND) != 0 ||
+        (has_analyzed_body && !is_poly && (effect_flags & (HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND)) == 0) {
+        lattice.push("no_suspend")
+    }
+    if (effect_flags & HIR_EFF_NO_PANIC) != 0 ||
+        (has_analyzed_body && !is_poly && (effect_flags & HIR_EFF_MAY_PANIC) == 0) {
+        lattice.push("no_panic")
+    }
+
+    if has_mem_cap {
+        qv3_vec_push_unique(mut scoped_caps, "mem")
+    }
+
+    let mut pi: i64 = 0
+    while pi < hir_i64(param_len) {
+        let pr = hir.params.index_get(hir_i64(param_start) + pi)
+        let pname = if pr.is_self { "self" } else { hir.pool.sym_text(pr.name_sym) }
+        if pi < 64 && effects_of_mask != 0 {
+            let bit: u64 = 1 << builtin.bitcast[u64](pi)
+            if (effects_of_mask & bit) != 0 {
+                qv3_vec_push_unique(mut poly_over, pname)
+            }
+        }
+        if pr.type_id != HIR_NONE {
+            let trow = hir.pool.type_row(pr.type_id)
+            if trow.kind == HIR_TY_FNPTR || trow.kind == HIR_TY_CLOSURE {
+                if (trow.tag_bits & HIR_FN_KIND_SCOPED) != 0 {
+                    qv3_vec_push_unique(mut scoped_caps, "scoped(" + pname + ")")
+                }
+                if (trow.tag_bits & HIR_FN_KIND_SEND) != 0 {
+                    qv3_vec_push_unique(mut scoped_caps, "send(" + pname + ")")
+                }
+                if (trow.tag_bits & HIR_FN_KIND_SYNC) != 0 {
+                    qv3_vec_push_unique(mut scoped_caps, "sync(" + pname + ")")
+                }
+            }
+        }
+        pi += 1
+    }
+
+    b.begin_field_object("effects")
+    b.begin_field_array("lattice")
+    for item in lattice.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_array("declared")
+    for item in declared.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_array("inferred_may")
+    for item in inferred_may.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_array("polymorphic_over")
+    for item in poly_over.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.begin_field_array("scoped_caps_required")
+    for item in scoped_caps.as_slice() { b.elem_str(item) }
+    b.end_array()
+    b.end_object()
+
+    let mut summary = ""
+    for item in lattice.as_slice() {
+        if !str_eq(summary, "") { summary = summary + "," }
+        summary = summary + item
+    }
+    if poly_over.len() > 0 {
+        if !str_eq(summary, "") { summary = summary + " " }
+        summary = summary + "effects_of("
+        let mut i: i64 = 0
+        while i < poly_over.len() {
+            if i > 0 { summary = summary + "," }
+            summary = summary + poly_over.get_or(i, "")
+            i += 1
+        }
+        summary = summary + ")"
+    }
+    return summary
+}
+
+fn qv3_emit_budgets_json(mut b: JsonBuilder, info: Qv3BudgetInfo) -> String {
+    b.begin_field_object("budgets")
+    b.field_bool("declared", info.declared)
+    if info.has_max_heap {
+        b.field_i64("max_heap_allocs", info.max_heap_allocs)
+    } else {
+        b.field_null("max_heap_allocs")
+    }
+    if info.has_max_stack {
+        b.field_i64("max_stack_bytes", info.max_stack_bytes)
+    } else {
+        b.field_null("max_stack_bytes")
+    }
+    b.field_bool("allow_recursion", info.allow_recursion)
+    b.field_str("status", info.status)
+    b.end_object()
+
+    if !info.declared { return "unbounded" }
+    let mut s = info.status
+    if info.has_max_heap { s = s + " max_heap_allocs=" + i64_text(info.max_heap_allocs) }
+    if info.has_max_stack { s = s + " max_stack_bytes=" + i64_text(info.max_stack_bytes) }
+    return s
+}
+
+fn qv3_emit_security_json(
+    mut b: JsonBuilder,
+    secret_params: []String,
+    untrusted_params: []String,
+    sensitive_fields: []String,
+    sec: Qv3SecurityInfo,
+) -> void {
+    b.begin_field_object("security")
+    b.begin_field_array("secret_params")
+    for p in secret_params { b.elem_str(p) }
+    b.end_array()
+    b.begin_field_array("untrusted_params")
+    for p in untrusted_params { b.elem_str(p) }
+    b.end_array()
+    b.begin_field_array("sensitive_fields")
+    for f in sensitive_fields { b.elem_str(f) }
+    b.end_array()
+    b.field_bool("sanitizes", sec.sanitizes)
+    if sec.has_lock_order {
+        b.field_str("lock_order", sec.lock_order)
+    } else {
+        b.field_null("lock_order")
+    }
+    b.end_object()
+}
+
+// ── Per-Symbol TypedHir v3 Record Builders ────────────────────────────────────
+
+fn qv3_build_func_match(db: QueryDb, pkg_id: u32, hir: TypedHir, f: HirFunc) -> Qv3MatchResult {
+    let pkg = hir.module.pkg_name
+    let fname = hir.pool.sym_text(f.name_sym)
+    let mut owner_name = ""
+    let mut owner_td_opt: Option[HirTypeDef] = None
+    if f.is_method && f.owner_type_id != HIR_NONE {
+        if let Some(otd) = qv3_base_typedef(hir, f.owner_type_id) {
+            owner_name = hir.pool.sym_text(otd.name_sym)
+            owner_td_opt = Some(otd)
+        }
+    }
+    let full_sym = if !str_eq(owner_name, "") {
+        pkg + "." + owner_name + "." + fname
+    } else {
+        pkg + "." + fname
+    }
+    let kind = if f.is_method { "method" } else { "fn" }
+    let sig = lspq_format_func_signature(hir, f)
+    let file = qv3_span_file(db, f.span)
+    let line = qv3_span_line(f.span)
+
+    // AST annotations for @budget, @secret, @untrusted, @sanitizes, @lock_order, @layer, and contract error spans
+    let mut budget_info = Qv3BudgetInfo {
+        declared: false,
+        has_max_heap: false,
+        max_heap_allocs: 0,
+        has_max_stack: false,
+        max_stack_bytes: 0,
+        allow_recursion: false,
+        status: "unbounded",
+    }
+    let mut secret_params = Vec[String].with_capacity(4)
+    let mut untrusted_params = Vec[String].with_capacity(4)
+    let mut sensitive_fields = Vec[String].with_capacity(4)
+    let mut sec = Qv3SecurityInfo {
+        sanitizes: false,
+        has_lock_order: false,
+        lock_order: "",
+        has_layer: false,
+        layer: "",
+    }
+    let mut has_ast_contract = false
+    let mut contract_failed = false
+
+    // Package-level @layer first (can be overridden by struct/fn @layer).
+    let (has_pkg_ann, pkg_ast_idx, pkg_ann_list) = qv3_find_pkg_ann_list(db, pkg_id, f.span)
+    if has_pkg_ann && pkg_ast_idx >= 0 && pkg_ast_idx < db.asts.len() && pkg_ann_list != AST_NONE {
+        let pkg_ae = db.asts.index_get(pkg_ast_idx)
+        if pkg_ae.has_arena {
+            sec = qv3_scan_security_anns(pkg_ae.arena, pkg_ann_list, mut secret_params, mut untrusted_params, sec)
+        }
+    }
+    if let Some(otd) = owner_td_opt {
+        qv3_collect_sensitive_struct_fields(db, otd, mut sensitive_fields)
+        if !hir_is_synthetic_span(otd.span) {
+            let ofidx = qdb_i64(builtin.to[u32](otd.span.file_id))
+            if ofidx >= 0 && ofidx < db.asts.len() {
+                let oae = db.asts.index_get(ofidx)
+                if oae.has_arena {
+                    let oann = qv3_find_decl_ann_list_in_arena(oae.arena, otd.span)
+                    if oann != AST_NONE {
+                        sec = qv3_scan_security_anns(oae.arena, oann, mut secret_params, mut untrusted_params, sec)
+                        let (ohas_c, ofail_c) = qv3_audit_contract_anns(
+                            oae.arena, oann, hir, otd.span, false, false, true,
+                        )
+                        if ohas_c { has_ast_contract = true }
+                        if ofail_c { contract_failed = true }
+                    }
+                }
+            }
+        }
+    }
+    if !hir_is_synthetic_span(f.span) {
+        let fidx = qdb_i64(builtin.to[u32](f.span.file_id))
+        if fidx >= 0 && fidx < db.asts.len() {
+            let ae = db.asts.index_get(fidx)
+            if ae.has_arena {
+                let ann_list = qv3_find_decl_ann_list_in_arena(ae.arena, f.span)
+                if ann_list != AST_NONE {
+                    budget_info = qv3_extract_budget_from_ann_list(ae.arena, ann_list, hir, f.span)
+                    sec = qv3_scan_security_anns(ae.arena, ann_list, mut secret_params, mut untrusted_params, sec)
+                    let (fhas_c, ffail_c) = qv3_audit_contract_anns(
+                        ae.arena, ann_list, hir, f.span, true, true, false,
+                    )
+                    if fhas_c { has_ast_contract = true }
+                    if ffail_c { contract_failed = true }
+                }
+            }
+        }
+    }
+    let layer = if sec.has_layer { sec.layer } else { pkg }
+
+    // Contracts from TypedHir.contracts
+    let mut reqs = Vec[String].with_capacity(4)
+    let mut enss = Vec[String].with_capacity(4)
+    let mut invs = Vec[String].with_capacity(4)
+    let mut ci: i64 = 0
+    while ci < hir.contracts.len() {
+        let c = hir.contracts.index_get(ci)
+        if c.kind == HIR_CONTRACT_REQUIRES && c.owner_id == f.def_id {
+            reqs.push(c.source_text)
+        } else if c.kind == HIR_CONTRACT_ENSURES && c.owner_id == f.def_id {
+            enss.push(c.source_text)
+        } else if c.kind == HIR_CONTRACT_INVARIANT {
+            if let Some(otd) = owner_td_opt {
+                if c.owner_id == otd.def_id {
+                    invs.push(c.source_text)
+                }
+            }
+        }
+        ci += 1
+    }
+    let has_contracts = reqs.len() > 0 || enss.len() > 0 || invs.len() > 0 || has_ast_contract
+    let verify_status = if !has_contracts { "none" }
+        else if contract_failed { "failed" }
+        else { "checked_static" }
+
+    // State machine SMIR on enclosing struct (if any)
+    let mut smir_json = ""
+    if !str_eq(owner_name, "") {
+        if let Some(raw_smir) = hir.attributes.get("$smir$" + owner_name) {
+            smir_json = raw_smir
+        }
+    }
+
+    // Ownership target type: method owner type or unwrapped return type
+    let target_tid = if f.is_method && f.owner_type_id != HIR_NONE {
+        f.owner_type_id
+    } else {
+        qv3_unwrap_result_ok(hir, f.ret_type)
+    }
+    let own_kind = qv3_ownership_kind(hir, target_tid)
+    let destructor = qv3_find_destructor(hir, target_tid)
+    let target_sema: u32 = if target_tid != HIR_NONE { hir.pool.type_row(target_tid).sema_flags } else { 0 }
+
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    b.field_str("symbol", full_sym)
+    b.field_str("kind", kind)
+    b.field_str("signature", sig)
+    b.field_str("file", file)
+    b.field_i64("line", line)
+
+    let has_analyzed_body = !f.is_extern && f.body_id != HIR_NONE && !(f.is_generic && f.type_param_len > 0)
+    let eff_summary = qv3_emit_effects_json(
+        mut b, hir, f.effect_flags, f.effects_of_param_mask, has_analyzed_body,
+        f.param_start, f.param_len, qv3_fn_has_with_mem_cap(hir, f),
+    )
+
+    // Ownership block
+    b.begin_field_object("ownership")
+    b.field_str("kind", own_kind)
+    b.field_bool("is_unique", (target_sema & HIR_TSEMA_UNIQUE) != 0)
+    b.field_bool("is_copy", (target_sema & HIR_TSEMA_COPY) != 0)
+    b.field_bool("is_send", (target_sema & HIR_TSEMA_SEND) != 0)
+    b.field_bool("is_sync", (target_sema & HIR_TSEMA_SYNC) != 0)
+    b.field_bool("is_thread_bound", (target_sema & HIR_TSEMA_THREAD_BOUND) != 0)
+    qv3_emit_params_json(mut b, hir, pkg, f.param_start, f.param_len, f.ret_type)
+    if !str_eq(destructor, "") {
+        b.field_str("destructor", destructor)
+    } else {
+        b.field_null("destructor")
+    }
+    b.end_object()
+
+    // Contracts block
+    b.begin_field_object("contracts")
+    b.begin_field_array("requires")
+    for r in reqs.as_slice() { b.elem_str(r) }
+    b.end_array()
+    b.begin_field_array("ensures")
+    for e in enss.as_slice() { b.elem_str(e) }
+    b.end_array()
+    b.begin_field_array("invariants")
+    for inv in invs.as_slice() { b.elem_str(inv) }
+    b.end_array()
+    b.field_str("verify_status", verify_status)
+    b.end_object()
+
+    let budgets_summary = qv3_emit_budgets_json(mut b, budget_info)
+
+    if !str_eq(smir_json, "") {
+        b.field_raw("state_machine", smir_json)
+    } else {
+        b.field_null("state_machine")
+    }
+
+    qv3_emit_security_json(mut b, secret_params.as_slice(), untrusted_params.as_slice(), sensitive_fields.as_slice(), sec)
+    b.field_str("layer", layer)
+    b.end_object()
+
+    let contracts_summary = "requires=" + i64_text(reqs.len()) + " ensures=" + i64_text(enss.len()) +
+        " invariants=" + i64_text(invs.len()) + " status=" + verify_status
+    return Qv3MatchResult {
+        symbol: full_sym,
+        kind: kind,
+        signature: sig,
+        file: file,
+        line: line,
+        item_json: b.finish(),
+        effects_summary: eff_summary,
+        ownership_summary: own_kind + (if !str_eq(destructor, "") { " destructor=" + destructor } else { "" }),
+        contracts_summary: contracts_summary,
+        budgets_summary: budgets_summary,
+        state_machine_summary: if !str_eq(smir_json, "") { "state_machine(" + owner_name + ")" } else { "none" },
+        layer: layer,
+    }
+}
+
+fn qv3_build_type_match(db: QueryDb, pkg_id: u32, hir: TypedHir, td: HirTypeDef) -> Qv3MatchResult {
+    let pkg = hir.module.pkg_name
+    let tname = hir.pool.sym_text(td.name_sym)
+    let full_sym = pkg + "." + tname
+    let kind = if td.kind == HIR_TY_ENUM { "enum" } else if td.kind == HIR_TY_TRAIT { "trait" } else { "struct" }
+    let sig = lspq_format_type_signature(hir, td)
+    let file = qv3_span_file(db, td.span)
+    let line = qv3_span_line(td.span)
+
+    let mut secret_params = Vec[String].with_capacity(2)
+    let mut untrusted_params = Vec[String].with_capacity(2)
+    let mut sensitive_fields = Vec[String].with_capacity(4)
+    let mut sec = Qv3SecurityInfo {
+        sanitizes: false,
+        has_lock_order: false,
+        lock_order: "",
+        has_layer: false,
+        layer: "",
+    }
+    let mut has_ast_inv = false
+    let mut inv_failed = false
+
+    let (has_pkg_ann, pkg_ast_idx, pkg_ann_list) = qv3_find_pkg_ann_list(db, pkg_id, td.span)
+    if has_pkg_ann && pkg_ast_idx >= 0 && pkg_ast_idx < db.asts.len() && pkg_ann_list != AST_NONE {
+        let pkg_ae = db.asts.index_get(pkg_ast_idx)
+        if pkg_ae.has_arena {
+            sec = qv3_scan_security_anns(pkg_ae.arena, pkg_ann_list, mut secret_params, mut untrusted_params, sec)
+        }
+    }
+    if !hir_is_synthetic_span(td.span) {
+        let fidx = qdb_i64(builtin.to[u32](td.span.file_id))
+        if fidx >= 0 && fidx < db.asts.len() {
+            let ae = db.asts.index_get(fidx)
+            if ae.has_arena {
+                let ann_list = qv3_find_decl_ann_list_in_arena(ae.arena, td.span)
+                if ann_list != AST_NONE {
+                    sec = qv3_scan_security_anns(ae.arena, ann_list, mut secret_params, mut untrusted_params, sec)
+                    let (hc, fc) = qv3_audit_contract_anns(
+                        ae.arena, ann_list, hir, td.span, false, false, true,
+                    )
+                    has_ast_inv = hc
+                    inv_failed = fc
+                }
+            }
+        }
+    }
+    qv3_collect_sensitive_struct_fields(db, td, mut sensitive_fields)
+    let layer = if sec.has_layer { sec.layer } else { pkg }
+
+    let mut invs = Vec[String].with_capacity(4)
+    let mut ci: i64 = 0
+    while ci < hir.contracts.len() {
+        let c = hir.contracts.index_get(ci)
+        if c.kind == HIR_CONTRACT_INVARIANT && c.owner_id == td.def_id {
+            invs.push(c.source_text)
+        }
+        ci += 1
+    }
+    let has_invs = invs.len() > 0 || has_ast_inv
+    let verify_status = if !has_invs { "none" }
+        else if inv_failed { "failed" }
+        else { "checked_static" }
+
+    let smir_json = hir.attributes.get("$smir$" + tname) ?? { "" }
+    let own_kind = qv3_ownership_kind(hir, td.type_id)
+    let destructor = qv3_find_destructor(hir, td.type_id)
+    let is_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
+    let is_copy = (td.sema_flags & HIR_TSEMA_COPY) != 0
+    let is_send = (td.sema_flags & HIR_TSEMA_SEND) != 0
+    let is_sync = (td.sema_flags & HIR_TSEMA_SYNC) != 0
+    let is_thread_bound = (td.sema_flags & HIR_TSEMA_THREAD_BOUND) != 0 ||
+        (td.cbpir_flags & CBPIR_TYF_THREAD_BOUND) != 0
+
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    b.field_str("symbol", full_sym)
+    b.field_str("kind", kind)
+    b.field_str("signature", sig)
+    b.field_str("file", file)
+    b.field_i64("line", line)
+
+    b.begin_field_object("effects")
+    b.begin_field_array("lattice"); b.end_array()
+    b.begin_field_array("declared"); b.end_array()
+    b.begin_field_array("inferred_may"); b.end_array()
+    b.begin_field_array("polymorphic_over"); b.end_array()
+    b.begin_field_array("scoped_caps_required"); b.end_array()
+    b.end_object()
+
+    b.begin_field_object("ownership")
+    b.field_str("kind", own_kind)
+    b.field_bool("is_unique", is_unique)
+    b.field_bool("is_copy", is_copy)
+    b.field_bool("is_send", is_send)
+    b.field_bool("is_sync", is_sync)
+    b.field_bool("is_thread_bound", is_thread_bound)
+    b.begin_field_array("params"); b.end_array()
+    if !str_eq(destructor, "") {
+        b.field_str("destructor", destructor)
+    } else {
+        b.field_null("destructor")
+    }
+    b.end_object()
+
+    b.begin_field_object("contracts")
+    b.begin_field_array("requires"); b.end_array()
+    b.begin_field_array("ensures"); b.end_array()
+    b.begin_field_array("invariants")
+    for inv in invs.as_slice() { b.elem_str(inv) }
+    b.end_array()
+    b.field_str("verify_status", verify_status)
+    b.end_object()
+
+    let _bs = qv3_emit_budgets_json(mut b, Qv3BudgetInfo {
+        declared: false, has_max_heap: false, max_heap_allocs: 0,
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+    })
+
+    if !str_eq(smir_json, "") {
+        b.field_raw("state_machine", smir_json)
+    } else {
+        b.field_null("state_machine")
+    }
+
+    qv3_emit_security_json(mut b, secret_params.as_slice(), untrusted_params.as_slice(), sensitive_fields.as_slice(), sec)
+    b.field_str("layer", layer)
+    b.end_object()
+
+    return Qv3MatchResult {
+        symbol: full_sym,
+        kind: kind,
+        signature: sig,
+        file: file,
+        line: line,
+        item_json: b.finish(),
+        effects_summary: "",
+        ownership_summary: own_kind + (if is_copy { " copy" } else { "" }) +
+            (if !str_eq(destructor, "") { " destructor=" + destructor } else { "" }),
+        contracts_summary: "invariants=" + i64_text(invs.len()) + " status=" + verify_status,
+        budgets_summary: "unbounded",
+        state_machine_summary: if !str_eq(smir_json, "") { "state_machine(" + tname + ")" } else { "none" },
+        layer: layer,
+    }
+}
+
+fn qv3_build_trait_match(db: QueryDb, pkg_id: u32, hir: TypedHir, tr: HirTraitDef) -> Qv3MatchResult {
+    let pkg = hir.module.pkg_name
+    let tr_name = hir.pool.sym_text(tr.name_sym)
+    let full_sym = pkg + "." + tr_name
+    let mut sig = ""
+    if tr.is_no_suspend { sig = sig + "@no_suspend " }
+    if tr.is_pub { sig = sig + "pub " }
+    sig = sig + "trait " + tr_name
+    let file = qv3_span_file(db, tr.span)
+    let line = qv3_span_line(tr.span)
+
+    let mut secret_params = Vec[String].with_capacity(2)
+    let mut untrusted_params = Vec[String].with_capacity(2)
+    let sensitive_fields = Vec[String].with_capacity(0)
+    let mut sec = Qv3SecurityInfo {
+        sanitizes: false, has_lock_order: false, lock_order: "", has_layer: false, layer: "",
+    }
+    let (has_pkg_ann, pkg_ast_idx, pkg_ann_list) = qv3_find_pkg_ann_list(db, pkg_id, tr.span)
+    if has_pkg_ann && pkg_ast_idx >= 0 && pkg_ast_idx < db.asts.len() && pkg_ann_list != AST_NONE {
+        let pkg_ae = db.asts.index_get(pkg_ast_idx)
+        if pkg_ae.has_arena {
+            sec = qv3_scan_security_anns(pkg_ae.arena, pkg_ann_list, mut secret_params, mut untrusted_params, sec)
+        }
+    }
+    if !hir_is_synthetic_span(tr.span) {
+        let fidx = qdb_i64(builtin.to[u32](tr.span.file_id))
+        if fidx >= 0 && fidx < db.asts.len() {
+            let ae = db.asts.index_get(fidx)
+            if ae.has_arena {
+                let ann_list = qv3_find_decl_ann_list_in_arena(ae.arena, tr.span)
+                if ann_list != AST_NONE {
+                    sec = qv3_scan_security_anns(ae.arena, ann_list, mut secret_params, mut untrusted_params, sec)
+                }
+            }
+        }
+    }
+    let layer = if sec.has_layer { sec.layer } else { pkg }
+
+    let eff_flags: u64 = if tr.is_no_suspend { HIR_EFF_NO_SUSPEND } else { HIR_EFF_NONE }
+
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    b.field_str("symbol", full_sym)
+    b.field_str("kind", "trait")
+    b.field_str("signature", sig)
+    b.field_str("file", file)
+    b.field_i64("line", line)
+
+    let eff_summary = qv3_emit_effects_json(mut b, hir, eff_flags, 0, false, 0, 0, false)
+
+    b.begin_field_object("ownership")
+    b.field_str("kind", "value")
+    b.field_bool("is_unique", false)
+    b.field_bool("is_copy", false)
+    b.field_bool("is_send", false)
+    b.field_bool("is_sync", false)
+    b.field_bool("is_thread_bound", false)
+    b.begin_field_array("params"); b.end_array()
+    b.field_null("destructor")
+    b.end_object()
+
+    b.begin_field_object("contracts")
+    b.begin_field_array("requires"); b.end_array()
+    b.begin_field_array("ensures"); b.end_array()
+    b.begin_field_array("invariants"); b.end_array()
+    b.field_str("verify_status", "none")
+    b.end_object()
+
+    let _bs = qv3_emit_budgets_json(mut b, Qv3BudgetInfo {
+        declared: false, has_max_heap: false, max_heap_allocs: 0,
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+    })
+    b.field_null("state_machine")
+    qv3_emit_security_json(mut b, secret_params.as_slice(), untrusted_params.as_slice(), sensitive_fields.as_slice(), sec)
+    b.field_str("layer", layer)
+    b.end_object()
+
+    return Qv3MatchResult {
+        symbol: full_sym,
+        kind: "trait",
+        signature: sig,
+        file: file,
+        line: line,
+        item_json: b.finish(),
+        effects_summary: eff_summary,
+        ownership_summary: "value",
+        contracts_summary: "none",
+        budgets_summary: "unbounded",
+        state_machine_summary: "none",
+        layer: layer,
+    }
+}
+
+fn qv3_parse_trait_method_flags(hir: TypedHir, tm_idx: i64) -> u64 {
+    let Some(meta) = hir.attributes.get("$trm_meta$" + i64_text(tm_idx)) else {
+        return HIR_EFF_NONE
+    }
+    let mlen = str_len(meta)
+    let mut field: i64 = 0
+    let mut pos: i64 = 0
+    let mut fstart: i64 = 0
+    while pos <= mlen {
+        let at_end = pos == mlen
+        let is_sep = !at_end && str_at(meta, pos) == 95
+        if at_end || is_sep {
+            if field == 3 {
+                return qv3_parse_u64_dec(str_slice(meta, fstart, pos))
+            }
+            field += 1
+            fstart = pos + 1
+        }
+        pos += 1
+    }
+    return HIR_EFF_NONE
+}
+
+fn qv3_build_trait_method_match(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    tr: HirTraitDef,
+    tm: HirTraitMethodDef,
+    tm_idx: i64,
+) -> Qv3MatchResult {
+    let pkg = hir.module.pkg_name
+    let tr_name = hir.pool.sym_text(tr.name_sym)
+    let mname = hir.pool.sym_text(tm.name_sym)
+    let full_sym = pkg + "." + tr_name + "." + mname
+    let mut eff_flags = qv3_parse_trait_method_flags(hir, tm_idx)
+    if tr.is_no_suspend || tm.is_no_suspend {
+        eff_flags = eff_flags | HIR_EFF_NO_SUSPEND
+    }
+    let mut sig = ""
+    if (eff_flags & HIR_EFF_PURE) != 0 { sig = sig + "@pure " }
+    if (eff_flags & HIR_EFF_NO_IO) != 0 { sig = sig + "@no_io " }
+    if (eff_flags & HIR_EFF_NO_ALLOC) != 0 { sig = sig + "@no_alloc " }
+    if (eff_flags & HIR_EFF_NO_SUSPEND) != 0 { sig = sig + "@no_suspend " }
+    if (eff_flags & HIR_EFF_NO_PANIC) != 0 { sig = sig + "@no_panic " }
+    if tm.effects_of_param_mask != 0 {
+        let mut eo = "@effects_of("
+        let mut cnt: i64 = 0
+        let mut pi: i64 = 0
+        while pi < hir_i64(tm.param_len) && pi < 64 {
+            let bit: u64 = 1 << builtin.bitcast[u64](pi)
+            if (tm.effects_of_param_mask & bit) != 0 {
+                if cnt > 0 { eo = eo + ", " }
+                let pr = hir.params.index_get(hir_i64(tm.param_start) + pi)
+                eo = eo + hir.pool.sym_text(pr.name_sym)
+                cnt += 1
+            }
+            pi += 1
+        }
+        if cnt > 0 { sig = sig + eo + ") " }
+    }
+    sig = sig + "fn " + mname + "("
+    let mut pi: i64 = 0
+    while pi < hir_i64(tm.param_len) {
+        if pi > 0 { sig = sig + ", " }
+        let pr = hir.params.index_get(hir_i64(tm.param_start) + pi)
+        if pr.is_move { sig = sig + "move " }
+        if pr.is_mut { sig = sig + "mut " }
+        if pr.is_self {
+            sig = sig + "self"
+        } else {
+            sig = sig + hir.pool.sym_text(pr.name_sym) + ": " + lsp_format_hir_type(hir.pool, pr.type_id, pkg)
+        }
+        pi += 1
+    }
+    sig = sig + ")"
+    if tm.ret_type != HIR_NONE && tm.ret_type != HIR_TID_VOID {
+        sig = sig + " -> " + lsp_format_hir_type(hir.pool, tm.ret_type, pkg)
+    } else if tm.ret_type == HIR_TID_VOID {
+        sig = sig + " -> void"
+    }
+
+    let file = qv3_span_file(db, tm.span)
+    let line = qv3_span_line(tm.span)
+
+    let mut budget_info = Qv3BudgetInfo {
+        declared: false, has_max_heap: false, max_heap_allocs: 0,
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+    }
+    let mut secret_params = Vec[String].with_capacity(4)
+    let mut untrusted_params = Vec[String].with_capacity(4)
+    let sensitive_fields = Vec[String].with_capacity(0)
+    let mut sec = Qv3SecurityInfo {
+        sanitizes: false, has_lock_order: false, lock_order: "", has_layer: false, layer: "",
+    }
+    let mut reqs = Vec[String].with_capacity(2)
+    let mut enss = Vec[String].with_capacity(2)
+    let mut has_ast_contract = false
+    let mut contract_failed = false
+
+    let (has_pkg_ann, pkg_ast_idx, pkg_ann_list) = qv3_find_pkg_ann_list(db, pkg_id, tm.span)
+    if has_pkg_ann && pkg_ast_idx >= 0 && pkg_ast_idx < db.asts.len() && pkg_ann_list != AST_NONE {
+        let pkg_ae = db.asts.index_get(pkg_ast_idx)
+        if pkg_ae.has_arena {
+            sec = qv3_scan_security_anns(pkg_ae.arena, pkg_ann_list, mut secret_params, mut untrusted_params, sec)
+        }
+    }
+    if !hir_is_synthetic_span(tr.span) {
+        let tfidx = qdb_i64(builtin.to[u32](tr.span.file_id))
+        if tfidx >= 0 && tfidx < db.asts.len() {
+            let tae = db.asts.index_get(tfidx)
+            if tae.has_arena {
+                let tann = qv3_find_decl_ann_list_in_arena(tae.arena, tr.span)
+                if tann != AST_NONE {
+                    sec = qv3_scan_security_anns(tae.arena, tann, mut secret_params, mut untrusted_params, sec)
+                }
+            }
+        }
+    }
+    if !hir_is_synthetic_span(tm.span) {
+        let fidx = qdb_i64(builtin.to[u32](tm.span.file_id))
+        if fidx >= 0 && fidx < db.asts.len() {
+            let ae = db.asts.index_get(fidx)
+            if ae.has_arena {
+                let ann_list = qv3_find_decl_ann_list_in_arena(ae.arena, tm.span)
+                if ann_list != AST_NONE {
+                    budget_info = qv3_extract_budget_from_ann_list(ae.arena, ann_list, hir, tm.span)
+                    sec = qv3_scan_security_anns(ae.arena, ann_list, mut secret_params, mut untrusted_params, sec)
+                    let (hc, fc) = qv3_audit_contract_anns(
+                        ae.arena, ann_list, hir, tm.span, true, true, false,
+                    )
+                    has_ast_contract = hc
+                    contract_failed = fc
+                    // Also capture raw @requires / @ensures expressions declared on the trait method.
+                    let list_node = ae.arena.node(ann_list)
+                    if list_node.kind == AST_LIST {
+                        let a_start = hir_i64(list_node.data0)
+                        let a_cnt = hir_i64(list_node.data1)
+                        let mut ai: i64 = 0
+                        while ai < a_cnt {
+                            let ann = ae.arena.node(ae.arena.extra_at(hir_u32(a_start + ai)))
+                            if ann.kind == AST_ANNOTATION {
+                                let aname = qv3_last_segment(ae.arena.str_at(ann.data0))
+                                let raw = trim(qv3_ann_raw_args(ae.arena, ann))
+                                if str_eq(aname, "requires") && !str_eq(raw, "") {
+                                    qv3_vec_push_unique(mut reqs, raw)
+                                } else if str_eq(aname, "ensures") && !str_eq(raw, "") {
+                                    qv3_vec_push_unique(mut enss, raw)
+                                }
+                            }
+                            ai += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let layer = if sec.has_layer { sec.layer } else { pkg }
+    let has_contracts = reqs.len() > 0 || enss.len() > 0 || has_ast_contract
+    let verify_status = if !has_contracts { "none" }
+        else if contract_failed { "failed" }
+        else { "checked_static" }
+
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    b.field_str("symbol", full_sym)
+    b.field_str("kind", "trait_method")
+    b.field_str("signature", sig)
+    b.field_str("file", file)
+    b.field_i64("line", line)
+
+    let eff_summary = qv3_emit_effects_json(
+        mut b, hir, eff_flags, tm.effects_of_param_mask, false, tm.param_start, tm.param_len, false,
+    )
+
+    b.begin_field_object("ownership")
+    b.field_str("kind", "value")
+    b.field_bool("is_unique", false)
+    b.field_bool("is_copy", false)
+    b.field_bool("is_send", false)
+    b.field_bool("is_sync", false)
+    b.field_bool("is_thread_bound", false)
+    qv3_emit_params_json(mut b, hir, pkg, tm.param_start, tm.param_len, tm.ret_type)
+    b.field_null("destructor")
+    b.end_object()
+
+    b.begin_field_object("contracts")
+    b.begin_field_array("requires")
+    for r in reqs.as_slice() { b.elem_str(r) }
+    b.end_array()
+    b.begin_field_array("ensures")
+    for e in enss.as_slice() { b.elem_str(e) }
+    b.end_array()
+    b.begin_field_array("invariants"); b.end_array()
+    b.field_str("verify_status", verify_status)
+    b.end_object()
+
+    let budgets_summary = qv3_emit_budgets_json(mut b, budget_info)
+    b.field_null("state_machine")
+    qv3_emit_security_json(mut b, secret_params.as_slice(), untrusted_params.as_slice(), sensitive_fields.as_slice(), sec)
+    b.field_str("layer", layer)
+    b.end_object()
+
+    return Qv3MatchResult {
+        symbol: full_sym,
+        kind: "trait_method",
+        signature: sig,
+        file: file,
+        line: line,
+        item_json: b.finish(),
+        effects_summary: eff_summary,
+        ownership_summary: "value",
+        contracts_summary: "requires=" + i64_text(reqs.len()) + " ensures=" + i64_text(enss.len()) + " status=" + verify_status,
+        budgets_summary: budgets_summary,
+        state_machine_summary: "none",
+        layer: layer,
+    }
+}
+
+fn qv3_search_pkg_hir(
+    db: QueryDb,
+    pkg_id: u32,
+    hir: TypedHir,
+    query_norm: String,
+    include_imported: bool,
+    mut matches: Vec[Qv3MatchResult],
+    mut all_candidates: Vec[String],
+) -> void {
+    let pkg = hir.module.pkg_name
+
+    // 1. Functions and methods (including generic templates; excluding monomorphized clones)
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let f_idx = fi
+        let f = hir.funcs.index_get(fi)
+        fi += 1
+        if hir.mono_origin_fn.contains(f_idx) { continue }
+        if f.is_imported && !include_imported { continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        if starts_with(fname, "$") || contains(fname, "$m$") { continue }
+        let mut owner_name = ""
+        if f.is_method && f.owner_type_id != HIR_NONE {
+            if let Some(otd) = qv3_base_typedef(hir, f.owner_type_id) {
+                owner_name = hir.pool.sym_text(otd.name_sym)
+            }
+        }
+        let full_sym = if !str_eq(owner_name, "") {
+            pkg + "." + owner_name + "." + fname
+        } else {
+            pkg + "." + fname
+        }
+        let owner_sym = if !str_eq(owner_name, "") { owner_name + "." + fname } else { "" }
+        let short_sym = if str_eq(owner_name, "") { fname } else { "" }
+        qv3_vec_push_unique(mut all_candidates, if !str_eq(owner_sym, "") { owner_sym } else { fname })
+        if qv3_matches_symbol(query_norm, full_sym, owner_sym, short_sym) {
+            matches.push(qv3_build_func_match(db, pkg_id, hir, f))
+        }
+    }
+
+    // 2. Structs and enums
+    let mut ti: i64 = 0
+    while ti < hir.types.len() {
+        let td = hir.types.index_get(ti)
+        ti += 1
+        if td.is_imported && !include_imported { continue }
+        let tname = hir.pool.sym_text(td.name_sym)
+        if starts_with(tname, "$") { continue }
+        let full_sym = pkg + "." + tname
+        qv3_vec_push_unique(mut all_candidates, tname)
+        if qv3_matches_symbol(query_norm, full_sym, "", tname) {
+            matches.push(qv3_build_type_match(db, pkg_id, hir, td))
+        }
+    }
+
+    // 3. Traits and trait methods
+    let mut tri: i64 = 0
+    while tri < hir.traits.len() {
+        let tr = hir.traits.index_get(tri)
+        tri += 1
+        if tr.is_imported && !include_imported { continue }
+        let tr_name = hir.pool.sym_text(tr.name_sym)
+        if starts_with(tr_name, "$") { continue }
+        let tr_full_sym = pkg + "." + tr_name
+        qv3_vec_push_unique(mut all_candidates, tr_name)
+        if qv3_matches_symbol(query_norm, tr_full_sym, "", tr_name) {
+            matches.push(qv3_build_trait_match(db, pkg_id, hir, tr))
+        }
+        let mut mi: i64 = 0
+        while mi < hir_i64(tr.method_len) {
+            let tm_idx = hir_i64(tr.method_start) + mi
+            if tm_idx >= 0 && tm_idx < hir.trait_methods.len() {
+                let tm = hir.trait_methods.index_get(tm_idx)
+                let mname = hir.pool.sym_text(tm.name_sym)
+                let full_sym = pkg + "." + tr_name + "." + mname
+                let owner_sym = tr_name + "." + mname
+                qv3_vec_push_unique(mut all_candidates, owner_sym)
+                if qv3_matches_symbol(query_norm, full_sym, owner_sym, "") {
+                    matches.push(qv3_build_trait_method_match(db, pkg_id, hir, tr, tm, tm_idx))
+                }
+            }
+            mi += 1
+        }
+    }
+}
+
+fn qv3_encode_envelope(query_text: String, matches: []Qv3MatchResult, candidates: []String, include_schema_header: bool) -> String {
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    if include_schema_header {
+        b.field_str("schema", QUERY_V3_SCHEMA_ID)
+        b.field_i64("schema_version", 3)
+    }
+    b.field_str("query", query_text)
+    b.field_bool("found", matches.len() > 0)
+    if matches.len() > 0 {
+        let primary = matches[0]
+        // Emit primary RFC-0024 semantic fields directly at top level while also
+        // providing the full `results` array for multi-match consumers.
+        let cursor = JsonCursor.create(primary.item_json)
+        let mut ok = true
+        cursor.expect_object_start() catch { ok = false }
+        while ok {
+            let next = cursor.next_object_field() catch { break }
+            let Some(k) = next else { break }
+            let raw_val = cursor.read_raw_value() catch { break }
+            if !str_eq(k, "schema") {
+                b.field_raw(k, raw_val)
+            }
+        }
+    }
+    b.begin_field_array("results")
+    let mut i: i64 = 0
+    while i < matches.len() {
+        b.elem_raw(matches[i].item_json)
+        i += 1
+    }
+    b.end_array()
+    b.begin_field_array("suggestions")
+    if matches.len() == 0 {
+        let qlow = to_lower(qv3_normalize_query(query_text))
+        let mut count: i64 = 0
+        for cand in candidates {
+            if count >= 5 { break }
+            if qv3_near_edit(qlow, to_lower(cand), 0, 0, 2) || contains(to_lower(cand), qlow) {
+                b.elem_str(cand)
+                count += 1
+            }
+        }
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+fn qv3_format_text(query_text: String, matches: []Qv3MatchResult) -> String {
+    if matches.len() == 0 {
+        return "No results for '" + query_text + "'\n"
+    }
+    let mut out = ""
+    for m in matches {
+        if !str_eq(out, "") { out = out + "\n" }
+        out = out + m.symbol + " (" + m.kind + ")\n"
+        out = out + "  signature: " + m.signature + "\n"
+        if !str_eq(m.effects_summary, "") { out = out + "  effects: " + m.effects_summary + "\n" }
+        out = out + "  ownership: " + m.ownership_summary + "\n"
+        out = out + "  contracts: " + m.contracts_summary + "\n"
+        out = out + "  budgets: " + m.budgets_summary + "\n"
+        if !str_eq(m.state_machine_summary, "none") { out = out + "  state_machine: " + m.state_machine_summary + "\n" }
+        out = out + "  layer: " + m.layer + "\n"
+    }
+    return out
+}
+
+// ── Public Entrypoint 1: Live TypedHir Query Over Source File / Project ───────
+
+fn qv3_run_file_queries(
+    target_path: String,
+    lookup_queries: []String,
+    display_queries: []String,
+    compiler_exe: String,
+    batch: bool,
+    json_mode: bool,
+    include_schema_header: bool,
+) -> Result[String, String] {
+    let db = QueryDb.new()
+    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let bundle = if !str_eq(sysroot_override, "") {
+        sysroot_override
+    } else {
+        sysroot_find_existing_bundle(compiler_exe)
+    }
+    if !str_eq(bundle, "") && scan_file_exists(bundle) {
+        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
+    }
+
+    let entry_pid = scan_load_package_graph_into_db(db, target_path, compiler_exe, driver_tool_read) catch err_msg {
+        db.destroy()
+        return Err(err_msg)
+    }
+    let _ok = db.query_pkg_hir(entry_pid)
+
+    let mut out_text = ""
+    let mut batch_builder = JsonBuilder.create()
+    defer batch_builder.close()
+    if json_mode && batch {
+        batch_builder.begin_object()
+        batch_builder.field_str("schema", QUERY_V3_SCHEMA_ID)
+        batch_builder.field_i64("schema_version", 3)
+        batch_builder.begin_field_array("queries")
+    }
+
+    let mut qi: i64 = 0
+    while qi < lookup_queries.len() {
+        let lookup_text = lookup_queries[qi]
+        let display_text = if qi < display_queries.len() { display_queries[qi] } else { lookup_text }
+        let qnorm = qv3_normalize_query(lookup_text)
+        let mut matches = Vec[Qv3MatchResult].with_capacity(4)
+        let mut candidates = Vec[String].with_capacity(16)
+
+        // Search entry package HIR first (non-imported declarations).
+        let eidx = qdb_i64(entry_pid)
+        if eidx >= 0 && eidx < db.pkg_hirs.len() {
+            let he = db.pkg_hirs.index_get(eidx)
+            if he.has_hir {
+                qv3_search_pkg_hir(db, entry_pid, he.hir, qnorm, false, mut matches, mut candidates)
+            }
+        }
+        // If no local match, search all other loaded packages in deterministic pkg_id order.
+        if matches.len() == 0 {
+            let mut pi: i64 = 0
+            while pi < db.pkgs.len() {
+                let pid = qdb_u32(pi)
+                if pid != entry_pid {
+                    let _dep_ok = db.query_pkg_hir(pid)
+                    let dhe = db.pkg_hirs.index_get(pi)
+                    if dhe.has_hir {
+                        qv3_search_pkg_hir(db, pid, dhe.hir, qnorm, false, mut matches, mut candidates)
+                    }
+                }
+                pi += 1
+            }
+        }
+
+        if json_mode {
+            let env_json = qv3_encode_envelope(
+                display_text, matches.as_slice(), candidates.as_slice(), !batch && include_schema_header,
+            )
+            if batch {
+                batch_builder.elem_raw(env_json)
+            } else {
+                out_text = env_json + "\n"
+            }
+        } else {
+            out_text = out_text + qv3_format_text(display_text, matches.as_slice())
+        }
+        qi += 1
+    }
+
+    db.destroy()
+    if json_mode && batch {
+        batch_builder.end_array()
+        batch_builder.end_object()
+        return Ok(batch_builder.finish() + "\n")
+    }
+    return Ok(out_text)
+}
+
+pub fn driver_query_v3_from_file(
+    target_path: String,
+    queries: []String,
+    compiler_exe: String,
+    batch: bool,
+    json_mode: bool,
+) -> Result[String, String] {
+    return qv3_run_file_queries(target_path, queries, queries, compiler_exe, batch, json_mode, true)
+}
+
+// ── Public Entrypoint 2: Offline Index + Live Source Promotion for Std/X ─────
+
+fn qv3_resolve_index_source_path(rel_file: String, compiler_exe: String) -> String {
+    if str_eq(rel_file, "") { return "" }
+    if scan_file_exists(rel_file) { return scan_normalize_path(rel_file) }
+    let sess = compile_session_config_from_env()
+    let std_dir = sess.std_dir
+    if !str_eq(std_dir, "") {
+        let parent = scan_path_dirname(std_dir)
+        let cand1 = scan_path_join(parent, rel_file)
+        if scan_file_exists(cand1) { return scan_normalize_path(cand1) }
+        if starts_with(rel_file, "std/") {
+            let cand2 = scan_path_join(std_dir, str_slice(rel_file, 4, str_len(rel_file)))
+            if scan_file_exists(cand2) { return scan_normalize_path(cand2) }
+        }
+    }
+    if !str_eq(sess.installed_root, "") {
+        let cand3 = scan_path_join(sess.installed_root, rel_file)
+        if scan_file_exists(cand3) { return scan_normalize_path(cand3) }
+    }
+    if !str_eq(compiler_exe, "") {
+        let dir = scan_path_dirname(compiler_exe)
+        let prefix = scan_path_dirname(dir)
+        let cand4 = scan_path_join(prefix, rel_file)
+        if scan_file_exists(cand4) { return scan_normalize_path(cand4) }
+        let up2 = scan_path_dirname(prefix)
+        let cand5 = scan_path_join(up2, rel_file)
+        if scan_file_exists(cand5) { return scan_normalize_path(cand5) }
+    }
+    return ""
+}
+
+// Extract the `Err` type argument from `Result[Ok, Err]` at top-level bracket depth.
+fn qv3_extract_result_err_type(ret_text: String) -> String {
+    let s = trim(ret_text)
+    if !starts_with(s, "Result[") || !ends_with(s, "]") { return "" }
+    let inner = str_slice(s, 7, str_len(s) - 1)
+    let n = str_len(inner)
+    let mut bdepth: i64 = 0
+    let mut pdepth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = str_at(inner, i)
+        if c == 91 { bdepth += 1 }
+        else if c == 93 && bdepth > 0 { bdepth -= 1 }
+        else if c == 40 { pdepth += 1 }
+        else if c == 41 && pdepth > 0 { pdepth -= 1 }
+        else if c == 44 && bdepth == 0 && pdepth == 0 {
+            return trim(str_slice(inner, i + 1, n))
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Check whether `needle` appears in `haystack` on whole identifier/type boundaries
+// (e.g., `T` matches `CapacityRejected[T]` or `T`, but NOT `Timeout`).
+fn qv3_type_str_contains_whole(haystack: String, needle: String) -> bool {
+    let h = trim(haystack)
+    let nd = trim(needle)
+    let hl = str_len(h)
+    let nl = str_len(nd)
+    if nl == 0 || nl > hl { return false }
+    let mut pos: i64 = 0
+    while pos <= hl - nl {
+        let Some(at) = find_byte_offset(h, nd, pos) else { return false }
+        let left_ok = at == 0 || !qv3_is_ident_cont(str_at(h, at - 1))
+        let right_ok = at + nl == hl || !qv3_is_ident_cont(str_at(h, at + nl))
+        if left_ok && right_ok { return true }
+        pos = at + 1
+    }
+    return false
+}
+
+fn qv3_parse_sig_params_into_builder(mut b: JsonBuilder, sig: String, ret_text: String) -> void {
+    b.begin_field_array("params")
+    let err_type = qv3_extract_result_err_type(ret_text)
+    let Some(lp) = find_byte_offset(sig, "(", 0) else {
+        b.end_array()
+        return
+    }
+    let n = str_len(sig)
+    let mut depth: i64 = 0
+    let mut rp: i64 = -1
+    let mut i = lp
+    while i < n {
+        let c = str_at(sig, i)
+        if c == 40 { depth += 1 }
+        else if c == 41 {
+            depth -= 1
+            if depth == 0 { rp = i; break }
+        }
+        i += 1
+    }
+    if rp <= lp + 1 {
+        b.end_array()
+        return
+    }
+    let inner = str_slice(sig, lp + 1, rp)
+    let in_len = str_len(inner)
+    let mut seg_start: i64 = 0
+    let mut bdepth: i64 = 0
+    let mut pdepth: i64 = 0
+    let mut k: i64 = 0
+    while k <= in_len {
+        let at_end = k == in_len
+        let c = if at_end { 44 } else { str_at(inner, k) }
+        if !at_end {
+            if c == 91 { bdepth += 1 }
+            else if c == 93 && bdepth > 0 { bdepth -= 1 }
+            else if c == 40 { pdepth += 1 }
+            else if c == 41 && pdepth > 0 { pdepth -= 1 }
+        }
+        if (at_end || c == 44) && bdepth == 0 && pdepth == 0 {
+            let mut item = trim(str_slice(inner, seg_start, k))
+            seg_start = k + 1
+            if !str_eq(item, "") {
+                let mut is_move = false
+                let mut is_mut = false
+                if starts_with(item, "move ") {
+                    is_move = true
+                    item = trim(str_slice(item, 5, str_len(item)))
+                }
+                if starts_with(item, "mut ") {
+                    is_mut = true
+                    item = trim(str_slice(item, 4, str_len(item)))
+                }
+                let mut pname = item
+                let mut ptype = ""
+                if let Some(col) = find_byte_offset(item, ":", 0) {
+                    pname = trim(str_slice(item, 0, col))
+                    ptype = trim(str_slice(item, col + 1, str_len(item)))
+                }
+                let mode = if is_move { "move" }
+                    else if is_mut { "mut_borrow" }
+                    else if str_eq(pname, "self") || starts_with(ptype, "[]") || starts_with(ptype, "ref ") { "borrow" }
+                    else { "copy" }
+                b.begin_object()
+                b.field_str("name", pname)
+                if !str_eq(ptype, "") { b.field_str("type", ptype) }
+                b.field_str("mode", mode)
+                if is_move && !str_eq(err_type, "") && qv3_type_str_contains_whole(err_type, ptype) {
+                    b.field_str("on_err", "returned_in_payload")
+                }
+                b.end_object()
+            }
+        }
+        k += 1
+    }
+    b.end_array()
+}
+
+fn qv3_build_from_index_metadata(
+    query_text: String,
+    row_json: String,
+    contract_0: String,
+    contract_1: String,
+    contract_2: String,
+    owner_cleanup: String,
+    include_schema_header: bool,
+) -> String {
+    let mut symbol = ""
+    let mut kind = ""
+    let mut module_name = ""
+    let mut file = ""
+    let mut line: i64 = 0
+    let mut sig = ""
+    let mut cleanup = owner_cleanup
+
+    let cursor = JsonCursor.create(row_json)
+    let mut ok = true
+    cursor.expect_object_start() catch { ok = false }
+    while ok {
+        let next = cursor.next_object_field() catch { break }
+        let Some(k) = next else { break }
+        if str_eq(k, "symbol") { symbol = cursor.read_string() catch { "" } }
+        else if str_eq(k, "kind") { kind = cursor.read_string() catch { "" } }
+        else if str_eq(k, "module") { module_name = cursor.read_string() catch { "" } }
+        else if str_eq(k, "file") { file = cursor.read_string() catch { "" } }
+        else if str_eq(k, "line") { line = cursor.read_i64() catch { 0 } }
+        else if str_eq(k, "signature") { sig = cursor.read_string() catch { "" } }
+        else if str_eq(k, "card") {
+            let card_raw = cursor.read_raw_value() catch { "" }
+            let cc = JsonCursor.create(card_raw)
+            let mut cok = true
+            cc.expect_object_start() catch { cok = false }
+            while cok {
+                let cn = cc.next_object_field() catch { break }
+                let Some(ck) = cn else { break }
+                if str_eq(ck, "constructor") && str_eq(sig, "") {
+                    sig = cc.read_string() catch { "" }
+                } else if str_eq(ck, "cleanup") {
+                    cleanup = cc.read_string() catch { "" }
+                } else {
+                    cc.skip_value() catch { break }
+                }
+            }
+        } else {
+            cursor.skip_value() catch { break }
+        }
+    }
+
+    let mut declared = Vec[String].with_capacity(6)
+    let mut lattice = Vec[String].with_capacity(5)
+    if contains(sig, "@pure") { declared.push("pure"); lattice.push("no_io"); lattice.push("no_global_mut") }
+    if contains(sig, "@no_io") { declared.push("no_io"); qv3_vec_push_unique(mut lattice, "no_io") }
+    if contains(sig, "@no_alloc") { declared.push("no_alloc"); qv3_vec_push_unique(mut lattice, "no_alloc") }
+    if contains(sig, "@no_suspend") { declared.push("no_suspend"); qv3_vec_push_unique(mut lattice, "no_suspend") }
+    if contains(sig, "@no_panic") { declared.push("no_panic"); qv3_vec_push_unique(mut lattice, "no_panic") }
+    if contains(sig, "@io") { declared.push("io") }
+
+    let destructor = if contains(cleanup, ".drop()") { "Drop::drop" }
+        else if contains(cleanup, ".destroy()") { "destroy" }
+        else if contains(cleanup, ".close()") { "close" }
+        else { "" }
+    let is_unique = str_eq(contract_0, "unique")
+    let is_thread_bound = contains(sig, "@thread_bound")
+    let is_copy = !is_unique && str_eq(destructor, "") && str_eq(contract_1, "copy")
+    let is_send = !is_thread_bound
+    let is_sync = !is_thread_bound
+
+    // Build canonical per-item JSON first so top-level fields and `results[0]` stay identical.
+    let mut item_b = JsonBuilder.create()
+    defer item_b.close()
+    item_b.begin_object()
+    item_b.field_str("schema", QUERY_V3_SCHEMA_ID)
+    item_b.field_str("symbol", symbol)
+    item_b.field_str("kind", kind)
+    item_b.field_str("signature", sig)
+    item_b.field_str("file", file)
+    item_b.field_i64("line", line)
+
+    item_b.begin_field_object("effects")
+    item_b.begin_field_array("lattice")
+    for item in lattice.as_slice() { item_b.elem_str(item) }
+    item_b.end_array()
+    item_b.begin_field_array("declared")
+    for item in declared.as_slice() { item_b.elem_str(item) }
+    item_b.end_array()
+    item_b.begin_field_array("inferred_may"); item_b.end_array()
+    item_b.begin_field_array("polymorphic_over"); item_b.end_array()
+    item_b.begin_field_array("scoped_caps_required"); item_b.end_array()
+    item_b.end_object()
+
+    item_b.begin_field_object("ownership")
+    item_b.field_str("kind", contract_0)
+    item_b.field_str("data_movement", contract_1)
+    item_b.field_str("failure", contract_2)
+    item_b.field_bool("is_unique", is_unique)
+    item_b.field_bool("is_copy", is_copy)
+    item_b.field_bool("is_send", is_send)
+    item_b.field_bool("is_sync", is_sync)
+    item_b.field_bool("is_thread_bound", is_thread_bound)
+    qv3_parse_sig_params_into_builder(mut item_b, sig, contract_2)
+    if !str_eq(destructor, "") { item_b.field_str("destructor", destructor) } else { item_b.field_null("destructor") }
+    item_b.end_object()
+
+    item_b.begin_field_object("contracts")
+    item_b.begin_field_array("requires"); item_b.end_array()
+    item_b.begin_field_array("ensures"); item_b.end_array()
+    item_b.begin_field_array("invariants"); item_b.end_array()
+    item_b.field_str("verify_status", "none")
+    item_b.end_object()
+
+    let _bs = qv3_emit_budgets_json(mut item_b, Qv3BudgetInfo {
+        declared: false, has_max_heap: false, max_heap_allocs: 0,
+        has_max_stack: false, max_stack_bytes: 0, allow_recursion: false, status: "unbounded",
+    })
+    item_b.field_null("state_machine")
+    item_b.begin_field_object("security")
+    item_b.begin_field_array("secret_params"); item_b.end_array()
+    item_b.begin_field_array("untrusted_params"); item_b.end_array()
+    item_b.begin_field_array("sensitive_fields"); item_b.end_array()
+    item_b.field_bool("sanitizes", false)
+    item_b.field_null("lock_order")
+    item_b.end_object()
+    item_b.field_str("layer", module_name)
+    item_b.end_object()
+    let item_json = item_b.finish()
+
+    let mut matches = Vec[Qv3MatchResult].with_capacity(1)
+    matches.push(Qv3MatchResult {
+        symbol: symbol, kind: kind, signature: sig, file: file, line: line,
+        item_json: item_json, effects_summary: "", ownership_summary: contract_0,
+        contracts_summary: "none", budgets_summary: "unbounded",
+        state_machine_summary: "none", layer: module_name,
+    })
+    let empty_cands = Vec[String].with_capacity(0)
+    return qv3_encode_envelope(query_text, matches.as_slice(), empty_cands.as_slice(), include_schema_header)
+}
+
+pub fn driver_query_v3_from_index_record(
+    query_text: String,
+    row_json: String,
+    contract_0: String,
+    contract_1: String,
+    contract_2: String,
+    owner_cleanup: String,
+    compiler_exe: String,
+    include_schema_header: bool,
+) -> String {
+    let mut symbol = ""
+    let mut kind = ""
+    let mut rel_file = ""
+    let cursor = JsonCursor.create(row_json)
+    let mut ok = true
+    cursor.expect_object_start() catch { ok = false }
+    while ok {
+        let next = cursor.next_object_field() catch { break }
+        let Some(k) = next else { break }
+        if str_eq(k, "symbol") { symbol = cursor.read_string() catch { "" } }
+        else if str_eq(k, "kind") { kind = cursor.read_string() catch { "" } }
+        else if str_eq(k, "file") { rel_file = cursor.read_string() catch { "" } }
+        else { cursor.skip_value() catch { break } }
+    }
+
+    if !str_eq(rel_file, "") && !str_eq(kind, "module") && !str_eq(kind, "recipe") {
+        let abs_path = qv3_resolve_index_source_path(rel_file, compiler_exe)
+        if !str_eq(abs_path, "") {
+            let mut lookups = Vec[String].with_capacity(1)
+            let mut displays = Vec[String].with_capacity(1)
+            lookups.push(if !str_eq(symbol, "") { symbol } else { query_text })
+            displays.push(query_text)
+            let live_res = qv3_run_file_queries(
+                abs_path, lookups.as_slice(), displays.as_slice(), compiler_exe, false, true, include_schema_header,
+            )
+            match live_res {
+                Ok(live_json) => {
+                    if contains(live_json, "\"found\":true") {
+                        return trim(live_json)
+                    }
+                },
+                Err(_) => {},
+            }
+        }
+    }
+    return qv3_build_from_index_metadata(
+        query_text, row_json, contract_0, contract_1, contract_2, owner_cleanup, include_schema_header,
+    )
+}
