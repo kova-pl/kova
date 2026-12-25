@@ -230,6 +230,66 @@ fn test_unreachable_holder_invalidation_no_conflict() {
     assert_eq(res.witness, -1)
 }
 
+fn test_owner_mod_then_holder_redef_reads_conflicts() {
+    // Issue loan (0) -> owner invalidates (1) -> holder defines+reads (2).
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    edges.push(1)
+    edges.push(2)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, defines: true, reads: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(!res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, 1)
+    assert_eq(res.witness, 2)
+}
+
+fn test_holder_redef_reads_still_kills_old_loan() {
+    // Issue loan (0) -> holder defines+reads (1) -> owner invalidates (2) -> holder reads (3).
+    // The redefining read at block 1 still kills the old loan at its exit so blocks 2..3 do not conflict.
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 2, defines: true, reads: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, reads: true })
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+
+    let res = check_live_loans(blocks, edges, events, loans)
+    assert(res.complete)
+    assert_eq(res.checked, 1)
+    assert_eq(res.conflict, -1)
+    assert_eq(res.witness, -1)
+}
+
 fn main() {
     let blocks = DomainVec[HirSourceBlock].new()
     let edges = DomainVec[i64].new()
@@ -284,4 +344,6 @@ fn main() {
     test_mutually_exclusive_owner_mod_and_holder_invalidation_passes()
     test_loop_backedge_reachable_holder_invalidation_conflicts()
     test_unreachable_holder_invalidation_no_conflict()
+    test_owner_mod_then_holder_redef_reads_conflicts()
+    test_holder_redef_reads_still_kills_old_loan()
 }
