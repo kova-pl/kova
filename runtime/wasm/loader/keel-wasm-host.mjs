@@ -19,7 +19,6 @@ export function layout(module) {
   return [0, 0, 0, 0]
 }
 
-// Aggregate results are copied out before the poll slot is released.
 function resultAt(entry, memory, slot) {
   const size = entry.keel_wasm_result_size() >>> 0
   if (!size) return
@@ -39,21 +38,19 @@ function resultAt(entry, memory, slot) {
 
 export function bindHost(memory, stack, live, loadChunk, runtime, compile, hints, rtEnv = {}) {
   const pending = new Map(), decoder = new TextDecoder()
-  // Let portable crypto load before the host supplies an entropy provider.
+  // Fallback entropy stubs until the host provides a CSPRNG.
+  rtEnv.keel_crypto_random_bytes = (out, length) => {
+    const count = Number(length)
+    if (!count) return 0
+    if (!out) return -1
+    new Uint8Array(memory.buffer, out >>> 0, count).fill(0)
+    return -3
+  }
   rtEnv.keel_crypto_random_buffer = out => {
     if (!out) return -1
     if (!rtEnv.keel_bytes_capacity(out)) return 0
-    const data = rtEnv.keel_bytes_data(out) >>> 0
-    const length = Number(rtEnv.keel_bytes_len(out))
-    new Uint8Array(memory.buffer, data, length).fill(0)
+    rtEnv.keel_crypto_random_bytes(rtEnv.keel_bytes_data(out), rtEnv.keel_bytes_len(out))
     rtEnv.keel_bytes_commit(out, 0n)
-    return -3
-  }
-  rtEnv.keel_crypto_random_bytes = (out, len) => {
-    const count = Number(len)
-    if (count === 0) return 0
-    if (!out) return -1
-    new Uint8Array(memory.buffer, out >>> 0, count).fill(0)
     return -3
   }
 
