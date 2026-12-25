@@ -356,31 +356,58 @@ pub fn build_cache_lines(text: String) -> Result[DomainVec[String], String] {
     let lines = build_cache_fields(build_str_slice(text, 0, text.len() - 1), 10)
     return Ok(lines)
 }
+fn build_used_symbols_pkg_less(a: BuildUsedSymbols, b: BuildUsedSymbols) -> bool {
+    return build_less(a.pkg, b.pkg)
+}
+fn build_used_symbol_less(a: BuildUsedSymbol, b: BuildUsedSymbol) -> bool {
+    if !build_str_eq(a.name, b.name) { return build_less(a.name, b.name) }
+    return build_less(a.digest, b.digest)
+}
 pub fn build_cache_normalize_usage(used: DomainVec[BuildUsedSymbols]) -> DomainVec[BuildUsedSymbols] {
-    let result = DomainVec[BuildUsedSymbols].new(); let mut i = 0
-    while i < used.len() { let usage = used.index_get(i)
-        let refs = DomainVec[BuildUsedSymbol].new(); let negative = DomainVec[String].new(); let mut j = 0
-        while j < usage.referenced.len() { let ref = usage.referenced.index_get(j); let mut k = 0
-            while k < refs.len() && build_less(refs.index_get(k).name, ref.name) { k += 1 }
-            if k == refs.len() || !build_str_eq(refs.index_get(k).name, ref.name) {
-                let mut slot = refs.len(); refs.push(ref)
-                while slot > k { refs.set(slot, refs.index_get(slot - 1)); slot -= 1 }; refs.set(k, ref)
-            }
-            j += 1
+    let result = DomainVec[BuildUsedSymbols].new()
+    if used.is_empty() { return result }
+    let sorted = DomainVec[BuildUsedSymbols].new()
+    defer sorted.drop()
+    let mut i = 0
+    while i < used.len() { sorted.push(used.index_get(i)); i += 1 }
+    sorted.sort_by(build_used_symbols_pkg_less)
+    i = 0
+    while i < sorted.len() {
+        let pkg = sorted.index_get(i).pkg
+        let all_refs = DomainVec[BuildUsedSymbol].new()
+        let all_neg = DomainVec[String].new()
+        while i < sorted.len() && build_str_eq(sorted.index_get(i).pkg, pkg) {
+            let usage = sorted.index_get(i)
+            let mut j = 0
+            while j < usage.referenced.len() { all_refs.push(usage.referenced.index_get(j)); j += 1 }
+            j = 0
+            while j < usage.negative.len() { all_neg.push(usage.negative.index_get(j)); j += 1 }
+            i += 1
         }
-        j = 0
-        while j < usage.negative.len() { let name = usage.negative.index_get(j); let mut k = 0
-            while k < negative.len() && build_less(negative.index_get(k), name) { k += 1 }
-            if k == negative.len() || !build_str_eq(negative.index_get(k), name) {
-                let mut slot = negative.len(); negative.push(name)
-                while slot > k { negative.set(slot, negative.index_get(slot - 1)); slot -= 1 }; negative.set(k, name)
+        all_refs.sort_by(build_used_symbol_less)
+        let refs = DomainVec[BuildUsedSymbol].new()
+        let mut r = 0
+        while r < all_refs.len() {
+            let item = all_refs.index_get(r)
+            if r == 0 || !build_str_eq(all_refs.index_get(r - 1).name, item.name) ||
+                !build_str_eq(all_refs.index_get(r - 1).digest, item.digest) {
+                refs.push(item)
             }
-            j += 1
+            r += 1
         }
-        let package = usage.pkg; let normalized = BuildUsedSymbols { pkg: package, referenced: refs, negative: negative }
-        let mut slot = result.len(); result.push(normalized)
-        while slot > 0 && build_less(package, result.index_get(slot - 1).pkg) { result.set(slot, result.index_get(slot - 1)); slot -= 1 }
-        result.set(slot, normalized); i += 1
+        all_refs.drop()
+        all_neg.sort_by(build_less)
+        let negative = DomainVec[String].new()
+        let mut n = 0
+        while n < all_neg.len() {
+            let name = all_neg.index_get(n)
+            if n == 0 || !build_str_eq(all_neg.index_get(n - 1), name) {
+                negative.push(name)
+            }
+            n += 1
+        }
+        all_neg.drop()
+        result.push(BuildUsedSymbols { pkg: pkg, referenced: refs, negative: negative })
     }
     return result
 }
@@ -451,6 +478,21 @@ pub fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String
     }
     if positive != seen_positive || negative != seen_negative { return Err("truncated symbol usage") }
     let normalized = build_cache_normalize_usage(used); build_cache_usage_destroy(used); ok = true
+    let mut norm_ok = false
+    defer { if !norm_ok { build_cache_usage_destroy(normalized) } }
+    let mut pi = 0
+    while pi < normalized.len() {
+        let refs = normalized.index_get(pi).referenced
+        let mut ri = 1
+        while ri < refs.len() {
+            if build_str_eq(refs.index_get(ri - 1).name, refs.index_get(ri).name) {
+                return Err("conflicting symbol reference digest")
+            }
+            ri += 1
+        }
+        pi += 1
+    }
+    norm_ok = true
     return Ok(BuildCacheRecord { digest: digest, size: size, bmeta: if build_str_eq(bmeta, "-") { "" } else { bmeta }, bmeta_size: bmeta_size, used: normalized })
 }
 // A byte-preserving package -> logical bmeta path mapping, independent of host

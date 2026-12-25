@@ -5,6 +5,7 @@ package kova_stage1
 import build_dag
 import build_cas
 import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
 import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
@@ -174,7 +175,62 @@ fn main() -> i64 {
     // The implicit runtime arena is one 64 KiB chunk. Give the full suite
     // its own allocation scope, released after every conformance case finishes.
     let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
-    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental()
+    with (mem: arena) { test_hash_vectors(); test_topology(); test_codec(); test_cutoff(); test_cas_and_incremental(); test_usage_normalization_and_conflicts()
     }
     return 0
+}
+
+fn test_usage_normalization_and_conflicts() {
+    let art = build_blake3_hex("artifact-f5")
+    let d_a = build_blake3_hex("sym-a")
+    let d_b = build_blake3_hex("sym-b")
+    let d_b2 = build_blake3_hex("sym-b-conflict")
+
+    // 1. Duplicate pkg entries with unsorted & duplicate referenced/negative symbols
+    let used = DomainVec[BuildUsedSymbols].new()
+    let r1 = DomainVec[BuildUsedSymbol].new()
+    r1.push(BuildUsedSymbol { name: "zebra", digest: d_b })
+    r1.push(BuildUsedSymbol { name: "alpha", digest: d_a })
+    let n1 = DomainVec[String].new()
+    n1.push("neg_z"); n1.push("neg_a")
+    used.push(BuildUsedSymbols { pkg: "pkg_a", referenced: r1, negative: n1 })
+
+    let r2 = DomainVec[BuildUsedSymbol].new()
+    r2.push(BuildUsedSymbol { name: "alpha", digest: d_a })
+    r2.push(BuildUsedSymbol { name: "mid", digest: d_b })
+    let n2 = DomainVec[String].new()
+    n2.push("neg_a"); n2.push("neg_m")
+    used.push(BuildUsedSymbols { pkg: "pkg_a", referenced: r2, negative: n2 })
+
+    let rendered = build_cache_render_action(art, 123, used)
+    build_cache_usage_destroy(used)
+    let expected = "keel.action.v3\n-\t-\n" + art + "\tartifact\t123\n@used-symbols\n" +
+        "U\t" + build_cache_hex("pkg_a") + "\t3\t3\n" +
+        "P\t" + build_cache_hex("alpha") + "\t" + d_a + "\n" +
+        "P\t" + build_cache_hex("mid") + "\t" + d_b + "\n" +
+        "P\t" + build_cache_hex("zebra") + "\t" + d_b + "\n" +
+        "N\t" + build_cache_hex("neg_a") + "\n" +
+        "N\t" + build_cache_hex("neg_m") + "\n" +
+        "N\t" + build_cache_hex("neg_z") + "\n"
+    assert_msg(build_str_eq(rendered, expected), "duplicate pkg usage must merge into exact canonical action text")
+    let parsed = expect_ok(build_cache_parse_action(rendered))
+    assert_eq(parsed.used.len(), 1)
+    assert_eq(parsed.used.index_get(0).referenced.len(), 3)
+    assert_eq(parsed.used.index_get(0).negative.len(), 3)
+    build_cache_usage_destroy(parsed.used)
+
+    // 2. Conflicting digests for the same (pkg, symbol) must be preserved during normalize and rejected on parse
+    let bad_used = DomainVec[BuildUsedSymbols].new()
+    let br1 = DomainVec[BuildUsedSymbol].new()
+    br1.push(BuildUsedSymbol { name: "dup_sym", digest: d_b })
+    bad_used.push(BuildUsedSymbols { pkg: "pkg_c", referenced: br1, negative: DomainVec[String].new() })
+    let br2 = DomainVec[BuildUsedSymbol].new()
+    br2.push(BuildUsedSymbol { name: "dup_sym", digest: d_b2 })
+    bad_used.push(BuildUsedSymbols { pkg: "pkg_c", referenced: br2, negative: DomainVec[String].new() })
+    let bad_rendered = build_cache_render_action(art, 99, bad_used)
+    build_cache_usage_destroy(bad_used)
+    match build_cache_parse_action(bad_rendered) {
+        Ok(rec) => { build_cache_usage_destroy(rec.used); assert_msg(false, "conflicting symbol digest must fail parse") },
+        Err(msg) => { assert_msg(build_str_eq(msg, "conflicting symbol reference digest"), msg) },
+    }
 }
