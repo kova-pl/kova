@@ -1,0 +1,154 @@
+import std.bytes.{Bytes}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{byte_slice}
+
+fn repeat_ascii(ch: u8, count: i64) -> String {
+    let mut b = Bytes.try_with_capacity(count) catch { return "" }
+    defer b.drop()
+    for i in 0..count {
+        b.push_byte(ch) catch { return "" }
+    }
+    return b.to_string() catch { return "" }
+}
+
+fn make_ascii_json_string(len: i64) -> String {
+    let mut b = Bytes.try_with_capacity(len + 2) catch { return "" }
+    defer b.drop()
+    b.push_byte(34) catch { return "" }
+    for i in 0..len {
+        b.push_byte(builtin.truncate[u8](97 + (i % 26))) catch { return "" }
+    }
+    b.push_byte(34) catch { return "" }
+    return b.to_string() catch { return "" }
+}
+
+fn make_ctrl_json_string(prefix_len: i64, ctrl_byte: u8) -> String {
+    let mut b = Bytes.try_with_capacity(prefix_len + 4) catch { return "" }
+    defer b.drop()
+    b.push_byte(34) catch { return "" }
+    for i in 0..prefix_len {
+        b.push_byte(120) catch { return "" }
+    }
+    b.push_byte(ctrl_byte) catch { return "" }
+    b.push_byte(34) catch { return "" }
+    return b.to_string() catch { return "" }
+}
+
+fn assert_slice_eq(actual: []u8, expected: []u8) {
+    assert_eq(actual.len(), expected.len())
+    for i in 0..expected.len() {
+        assert_eq(actual[i], expected[i])
+    }
+}
+
+@test
+fn cursor_unescaped_lengths_0_to_96_exact() {
+    let mut n: i64 = 0
+    while n <= 96 {
+        let json = make_ascii_json_string(n)
+        let c = JsonCursor.new(json)
+        let got = c.read_str_slice() catch { assert(false); return }
+        assert_eq(got.len(), n)
+        for i in 0..n {
+            assert_eq(got[i], builtin.truncate[u8](97 + (i % 26)))
+        }
+        assert(c.expect_eof().is_ok())
+        n += 1
+    }
+}
+
+@test
+fn cursor_unescaped_32b_boundary_quote_escape_control() {
+    let boundaries: [5]i64 = [31, 32, 33, 63, 64]
+    for bi in 0..5 {
+        let pos = boundaries[bi]
+        let prefix = repeat_ascii(120, pos)
+
+        // Quote right at boundary
+        let q_json = f"\"{prefix}\""
+        let cq = JsonCursor.new(q_json)
+        let slice = cq.read_str_slice() catch { assert(false); return }
+        assert_eq(slice.len(), pos)
+        assert(cq.expect_eof().is_ok())
+
+        // Escape right at boundary: read_str_slice rejects with InvalidEscape, read_string decodes exact text
+        let e_json = f"\"{prefix}\\nZ\""
+        let ce1 = JsonCursor.new(e_json)
+        match ce1.read_str_slice() {
+            Err(JsonDecodeErr.InvalidEscape) => {},
+            _ => assert(false),
+        }
+        let ce2 = JsonCursor.new(e_json)
+        let decoded = ce2.read_string() catch { assert(false); return }
+        assert_eq(decoded, f"{prefix}\nZ")
+        assert(ce2.expect_eof().is_ok())
+
+        // Raw control byte (0x1f and 0x0a) right at boundary must fail with InvalidSyntax
+        let cc1 = JsonCursor.new(make_ctrl_json_string(pos, 0x1f))
+        match cc1.read_str_slice() {
+            Err(JsonDecodeErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+        let cc2 = JsonCursor.new(make_ctrl_json_string(pos, 0x0a))
+        match cc2.read_str_slice() {
+            Err(JsonDecodeErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+    }
+}
+
+@test
+fn cursor_unescaped_utf8_valid_and_invalid_across_8b_and_32b_boundaries() {
+    // Valid 2-byte ("é"), 3-byte ("中"), 4-byte ("😀") UTF-8 crossing 8B and 32B boundaries
+    let offsets: [6]i64 = [6, 7, 30, 31, 62, 63]
+    for oi in 0..6 {
+        let pad = repeat_ascii(97, offsets[oi])
+        let tail = repeat_ascii(98, 40)
+
+        let s2 = f"{pad}é{tail}"
+        let c2 = JsonCursor.new(f"\"{s2}\"")
+        let g2 = c2.read_str_slice() catch { assert(false); return }
+        assert_slice_eq(g2, s2.as_bytes())
+        assert(c2.expect_eof().is_ok())
+
+        let s3 = f"{pad}中{tail}"
+        let c3 = JsonCursor.new(f"\"{s3}\"")
+        let g3 = c3.read_str_slice() catch { assert(false); return }
+        assert_slice_eq(g3, s3.as_bytes())
+        assert(c3.expect_eof().is_ok())
+
+        let s4 = f"{pad}😀{tail}"
+        let c4 = JsonCursor.new(f"\"{s4}\"")
+        let g4 = c4.read_str_slice() catch { assert(false); return }
+        assert_slice_eq(g4, s4.as_bytes())
+        assert(c4.expect_eof().is_ok())
+    }
+
+    // Invalid UTF-8 negative paths across 8B and 32B boundaries:
+    // lone continuation (0xA9), truncated 3-byte (0xE4 0xB8), truncated 4-byte (0xF0 0x9F 0x98).
+    let lone_cont = byte_slice("é", 1, 2)
+    let trunc3 = byte_slice("中", 0, 2)
+    let trunc4 = byte_slice("😀", 0, 3)
+    let bad_offsets: [4]i64 = [7, 31, 32, 63]
+    for oi in 0..4 {
+        let pad = repeat_ascii(97, bad_offsets[oi])
+
+        let c_lone = JsonCursor.new(f"\"{pad}{lone_cont}\"")
+        match c_lone.read_str_slice() {
+            Err(JsonDecodeErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+
+        let c_t3 = JsonCursor.new(f"\"{pad}{trunc3}\"")
+        match c_t3.read_str_slice() {
+            Err(JsonDecodeErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+
+        let c_t4 = JsonCursor.new(f"\"{pad}{trunc4}\"")
+        match c_t4.read_str_slice() {
+            Err(JsonDecodeErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+    }
+}
