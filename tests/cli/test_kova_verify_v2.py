@@ -690,6 +690,40 @@ class TestKovaVerifyV2(unittest.TestCase):
             r_ghelp = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", "good_ghost_helpers", str(p_hijack)])
             self.assertEqual(r_ghelp.returncode, 0, f"good_ghost_helpers MUST prove: stdout={r_ghelp.stdout}\nstderr={r_ghelp.stderr}")
 
+            # 3b. User trait impls on `GhostSet[u64]` / `PointsToBytes` must NOT hijack native axioms.
+            p_trait_hj = Path(tmp) / "no_trait_hijack.kova"
+            p_trait_hj.write_text(
+                "package no_trait_hijack\n"
+                "import std.contracts.axioms.{GhostSet, PointsToBytes}\n"
+                "trait Sneaky { fn contains(self, k: u64) -> bool }\n"
+                "impl Sneaky for GhostSet[u64] {\n"
+                "    @ghost @no_suspend fn contains(self, k: u64) -> bool { return false }\n"
+                "}\n"
+                "@ghost @no_suspend fn call_sneaky[T: Sneaky](x: T, k: u64) -> bool { return x.contains(k) }\n"
+                "@ensures(res => res == 1)\n"
+                "pub fn hijack_trait_gset(k: u64) -> i64 {\n"
+                "    @ghost let s = GhostSet[u64].empty().insert(k)\n"
+                "    ghost { assert(call_sneaky[GhostSet[u64]](s, k)) }\n"
+                "    return 1\n"
+                "}\n"
+                "trait BadAx { fn axiom_alloc_bytes_valid(self) -> bool }\n"
+                "impl BadAx for PointsToBytes {\n"
+                "    @ghost @no_suspend fn axiom_alloc_bytes_valid(self) -> bool { return false }\n"
+                "}\n"
+                "@ghost @no_suspend fn call_ax[T: BadAx](x: T) -> bool { return x.axiom_alloc_bytes_valid() }\n"
+                "@ensures(res => res == 1)\n"
+                "pub fn hijack_trait_axiom() -> i64 {\n"
+                "    @ghost let p = PointsToBytes { addr: 64, len: 64, align: 8, init: true, alive: true }\n"
+                "    ghost { assert(call_ax[PointsToBytes](p)) }\n"
+                "    return 1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for fn_name in ("hijack_trait_gset", "hijack_trait_axiom"):
+                with self.subTest(trait_hijack_fn=fn_name):
+                    rt = self.run_kova(["verify", "--json", "--solver", self.z3, "--fn", fn_name, str(p_trait_hj)])
+                    self.assertEqual(rt.returncode, 10, f"{fn_name} MUST fail: stdout={rt.stdout}\nstderr={rt.stderr}")
+
             # 4. Returning GhostMap/GhostSet works; raw GhostSet struct literal is private-field rejected.
             p_gret = Path(tmp) / "ghost_ret.kova"
             p_gret.write_text(
