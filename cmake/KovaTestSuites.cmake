@@ -1250,6 +1250,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_os_crypto_prod_tests
         kova_rt_obs_stub_tests
         kova_m23_task_arena_tests
+        kova_cross_manager_transfer_cancel
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

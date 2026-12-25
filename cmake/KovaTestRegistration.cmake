@@ -548,3 +548,9 @@ keel_source_path(_keel_bc04_numeric_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/issu
 add_test(NAME kova_bc04_numeric COMMAND "${_keel_public_exe}" test
     "${_keel_bc04_numeric_test}")
 set_tests_properties(kova_bc04_numeric PROPERTIES TIMEOUT 120)
+
+add_test(NAME kova_cross_manager_transfer_cancel COMMAND "${_keel_public_exe}" test
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_units/mem/cross_manager_transfer_cancel_test.kova"
+    --sanitize=mem)
+set_tests_properties(kova_cross_manager_transfer_cancel PROPERTIES TIMEOUT 180
+    ENVIRONMENT "KOVA_NO_CACHE=1;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}")

@@ -1,0 +1,2272 @@
+//! RFC 0010 / RFC 0011 Black-Box Contract Regression Suite (KOV-1824):
+//! Cross-Manager Transfer, Cancellation, Generation Reuse (ABA), and Cleanup.
+//!
+//! This suite executes the EXACT SAME black-box conformance contract across BOTH:
+//!   1. `NormalOwnershipMgr` — normal allocator / ownership manager backed by
+//!      `Unique` heap payloads + `ArenaMgr` (`ArenaRef`) + `ScopeArena` (`ScopeRef`/`ScopeView`)
+//!      + `SharedHandle`/`WeakHandle` leases.
+//!   2. `PooledGenMgr` — pooled / generational handle manager backed by
+//!      `PoolMgr` (fixed-slot storage with observable `live_slots()`) + `ObjectPool[T]`
+//!      (64-bit generational `PoolHandle[T]`) + `SharedHandle`/`WeakHandle` leases.
+//!
+//! It also verifies heterogeneous transfers (`NormalOwnershipMgr <-> PooledGenMgr`),
+//! `Vec.with_capacity_in` across `ArenaMgr` and `PoolMgr`, and `FrozenVersionSlot` /
+//! `EpochDomain` lease-pinned pooled storage reclamation under task cancellation.
+//!
+//! ============================================================================
+//! RESPONSIBILITY MATRIX: NormalOwnershipMgr vs PooledGenMgr (4 Modes x 4 Outcomes)
+//! ============================================================================
+//!
+//! | Mode | Outcome | NormalOwnershipMgr (`Unique`/`Heap`/`ArenaMgr`/`ScopeArena`) | PooledGenMgr (`PoolMgr` + `ObjectPool` + `PoolHandle`) |
+//! | :--- | :--- | :--- | :--- |
+//! | (a) Short borrow | (1) Normal success | Validates `ScopeRef` gen + `ArenaRef` borrow guard; zero transfer, 0 drops while live, 1 drop on owner teardown. | Validates `PoolHandle` gen + `ObjectPool` borrow flags (`with_ref`/`with_mut`); zero transfer, `PoolMgr.live_slots` stays pinned until teardown. |
+//! | (a) Short borrow | (2) Pre-commit `Err`/`?` | Early `?` before write leaves payload unchanged, borrow unacquired/released, owner retains 1 live resource. | Early `?` before write leaves payload unchanged, `ObjectPool` flags clean, `PoolMgr.live_slots` intact. |
+//! | (a) Short borrow | (3) Post-commit `Err`/trap | `Err` releases `ArenaRef` borrow guard; `isolate` trap unwinds owner and drops payload exactly once (`double_drops == 0`). | `Err` releases `ObjectPool` borrow flag; `isolate` trap unwinds `ObjectPool` and reclaims `PoolMgr` slot exactly once (`live_slots == 0`). |
+//! | (a) Short borrow | (4) Cancel + ABA reuse | `TaskScope.cancel()` runs `errdefer` + owner `Drop` once; `ScopeArena.reset()` bumps incarnation so reused address rejects stale `ScopeRef` (`StaleHandle`). | `TaskScope.cancel()` runs `errdefer` + `ObjectPool::drop` once (`live_slots == 0`); slot remove+reinsert bumps `PoolHandle.generation` so stale handle fails cleanly (`StaleHandle`). |
+//! | (b) Independent copy | (1) Normal success | Allocates independent `TrackedResource` with fresh drop counter; mutating or dropping source never affects copy; both drop once. | Allocates independent `TrackedResource` with its own `PoolMgr` slot; mutating or dropping source never affects copy; each slot reclaims once. |
+//! | (b) Independent copy | (2) Pre-commit `Err`/`?` | Dest capacity/validation rejection before commit drops any transient copy once; source remains intact and live. | Dest `ObjectPool`/`PoolMgr` capacity rejection drops transient copy once and frees its transient slot; source remains intact. |
+//! | (b) Independent copy | (3) Post-commit `Err`/trap | Post-commit `Err`/trap unwinds dest copy exactly once; source manager retains intact original resource. | Post-commit `Err`/trap unwinds dest copy and returns dest `PoolMgr` slot to 0; source slot remains pinned and readable. |
+//! | (b) Independent copy | (4) Cancel + ABA reuse | Cancelled worker drops its independent copy once; source survives; reset+reuse rejects stale source handle on clone (`StaleHandle`). | Cancelled worker drops its independent copy and reclaims dest slot; source slot remove+reuse rejects stale source handle on clone (`StaleHandle`). |
+//! | (c) Lease / ref-counted | (1) Normal success | `SharedHandle` lease outlives owner removal/drop; `WeakHandle` stays alive until last lease drops, then drops payload once and `upgrade() == None`. | `SharedHandle` lease pins underlying `PoolMgr` slot (`live_slots >= 1`) even after `ObjectPool` retires/drops; slot reclaims ONLY when last lease drops. |
+//! | (c) Lease / ref-counted | (2) Pre-commit `Err`/`?` | Stale/invalid handle or pre-commit check rejects lease acquisition cleanly without altering refcounts or dropping payload. | Stale/invalid `PoolHandle` or pre-commit check rejects lease acquisition cleanly without altering refcounts or reclaiming `PoolMgr` slot. |
+//! | (c) Lease / ref-counted | (3) Post-commit `Err`/trap | Consumer `Err`/trap unwinds its lease (refcount -1); payload stays live for remaining holders and drops once when last holder drops. | Consumer `Err`/trap unwinds its lease; `PoolMgr` slot stays pinned for remaining leases and reclaims to 0 ONLY when last lease releases. |
+//! | (c) Lease / ref-counted | (4) Cancel + ABA reuse | Worker holds lease while owner retires & reuses generation (old handle -> `StaleHandle`); `TaskScope.cancel()` unwinds worker lease and drops old payload once. | Worker holds lease while `ObjectPool` retires & reuses slot (`live_slots == 2`, old handle -> `StaleHandle`); `TaskScope.cancel()` unwinds lease -> old slot reclaims (`live_slots == 1`). |
+//! | (d) Cross-mgr transfer | (1) Normal success | Moves unique payload to dest (`src.live == 0`, old handle stale, `dst.live == 1`, 0 drops during transfer); drops once on dest teardown. | Detaches source `PoolMgr` slot on commit and binds dest backing (`src.live_slots == 0`, `dst.live_slots == 1`, 0 drops during transfer); drops once on dest teardown. |
+//! | (d) Cross-mgr transfer | (2) Pre-commit `Err`/`?` | Pre-commit validation or full dest (`CapacityExceeded`) leaves payload owned and intact in `src` (0 drops, `dst.live == 0`). | Pre-commit validation or full dest leaves payload + `PoolMgr` slot intact in `src` (0 drops, `src.live_slots == 1`, `dst` untouched). |
+//! | (d) Cross-mgr transfer | (3) Post-commit `Err`/trap | After commit, `src` no longer owns payload; `Err`/trap in dest unwinds dest and drops payload exactly once (zero double-free by `src`). | After commit, `src` slot is already released and `PoolHandle` invalidated; `Err`/trap in dest unwinds dest and reclaims dest slot exactly once. |
+//! | (d) Cross-mgr transfer | (4) Cancel + ABA reuse | Source reuses reset slot (`h_old` -> `StaleHandle`); `TaskScope.cancel()` on dest worker unwinds dest and drops transferred payload once while source's new item survives. | Source reuses vacated slot index (`h_old` -> `StaleHandle`); `TaskScope.cancel()` on dest worker reclaims dest slot and drops transferred payload once while source's new item survives. |
+
+package tests.std_units.mem
+
+import std.collections.{Vec}
+import std.err.{isolate}
+import std.mem.{ArenaErr, ArenaMgr, ArenaRef, ByteSize, PoolMgr, ScopeArena, ScopeRef}
+import std.mem.epoch_domain.{EpochDomain, EpochErr}
+import std.mem.frozen_version_slot.{FrozenLease, FrozenVersionSlot, VersionSlotErr, VersionSlotValue}
+import std.mem.object_pool.{ObjectPool, PoolError, PoolHandle}
+import std.mem.shared_handle.{HandleError, SharedHandle, WeakHandle}
+import std.sync.{Channel}
+import std.sync.arc.{Arc}
+import std.sync.atomic.{SyncAtomicI64, SyncMemoryOrder}
+import std.task.{SpawnErr, TaskMgr, TaskScope, is_canceled, monotonic_now_ns}
+import std.time.{Deadline}
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic Drop & Slot-Reclaim Accounting
+// ---------------------------------------------------------------------------
+
+enum ContractErr {
+    StaleHandle,
+    CapacityExceeded,
+    BorrowConflict,
+    PreCommitRejected,
+    PostCommitFailed,
+    Closed,
+}
+
+@unique
+struct DropTracker {
+    created: SyncAtomicI64,
+    dropped: SyncAtomicI64,
+    double_drops: SyncAtomicI64,
+    slots_reclaimed: SyncAtomicI64,
+}
+
+impl DropTracker {
+    @no_suspend
+    fn new() -> DropTracker {
+        return DropTracker {
+            created: SyncAtomicI64.new(0),
+            dropped: SyncAtomicI64.new(0),
+            double_drops: SyncAtomicI64.new(0),
+            slots_reclaimed: SyncAtomicI64.new(0),
+        }
+    }
+
+    @no_suspend
+    fn retain_clone(self) -> DropTracker {
+        return DropTracker {
+            created: self.created.retain(),
+            dropped: self.dropped.retain(),
+            double_drops: self.double_drops.retain(),
+            slots_reclaimed: self.slots_reclaimed.retain(),
+        }
+    }
+
+    @no_suspend
+    fn created_count(self) -> i64 {
+        return self.created.load(SyncMemoryOrder.Acquire) catch { -1 }
+    }
+
+    @no_suspend
+    fn dropped_count(self) -> i64 {
+        return self.dropped.load(SyncMemoryOrder.Acquire) catch { -1 }
+    }
+
+    @no_suspend
+    fn double_drop_count(self) -> i64 {
+        return self.double_drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    }
+
+    @no_suspend
+    fn slots_reclaimed_count(self) -> i64 {
+        return self.slots_reclaimed.load(SyncMemoryOrder.Acquire) catch { -1 }
+    }
+
+    @no_suspend
+    fn make_resource(self, id: i64, value: i64) -> (TrackedResource, ResourceProbe) {
+        let _ = self.created.fetch_add(1, SyncMemoryOrder.AcqRel)
+        let self_drops = SyncAtomicI64.new(0)
+        let probe = ResourceProbe { id: id, self_drops: self_drops.retain() }
+        let res = TrackedResource {
+            id: id,
+            value: value,
+            total_drops: self.dropped.retain(),
+            double_drops: self.double_drops.retain(),
+            self_drops: move self_drops,
+            pool_backing: None,
+        }
+        return (move res, move probe)
+    }
+}
+
+@unique
+struct ResourceProbe {
+    id: i64,
+    self_drops: SyncAtomicI64,
+}
+
+impl ResourceProbe {
+    @no_suspend
+    fn drop_count(self) -> i64 {
+        return self.self_drops.load(SyncMemoryOrder.Acquire) catch { -1 }
+    }
+}
+
+@no_suspend
+fn spin_lock(gate: SyncAtomicI64) -> void {
+    while true {
+        let (_, acquired) = gate.compare_exchange(0, 1, SyncMemoryOrder.Acquire, SyncMemoryOrder.Relaxed) catch {
+            assert(false)
+            (0, false)
+        }
+        if acquired {
+            return
+        }
+    }
+}
+
+@no_suspend
+fn spin_unlock(gate: SyncAtomicI64) -> void {
+    let _ = gate.store(0, SyncMemoryOrder.Release)
+}
+
+// Shared owner for a `PoolMgr` so that active leases outliving a `PooledGenMgr`
+// keep the pool alive until the last lease releases its slot, guaranteeing zero
+// UAF and deterministic `PoolMgr.live_slots()` checks under `--sanitize=mem`.
+@unique
+struct PoolBackingOwner {
+    pool: PoolMgr,
+    gate: SyncAtomicI64,
+    reclaimed: SyncAtomicI64,
+}
+
+impl Drop for PoolBackingOwner {
+    fn drop(move self) -> void {
+        let PoolBackingOwner { pool: pool, gate: move _gate, reclaimed: move _reclaimed } = move self
+        assert_eq(pool.live_slots(), 0)
+        pool.destroy()
+    }
+}
+
+@unique
+struct PoolSlotPin {
+    owner: Arc[PoolBackingOwner],
+    pool: PoolMgr,
+    gate: SyncAtomicI64,
+    reclaimed: SyncAtomicI64,
+    slot_addr: i64,
+}
+
+impl PoolSlotPin {
+    @no_suspend
+    fn try_acquire(owner: Arc[PoolBackingOwner], pool: PoolMgr, gate: SyncAtomicI64, reclaimed: SyncAtomicI64) -> Result[PoolSlotPin, ContractErr] {
+        spin_lock(gate)
+        let addr = pool.alloc_slot()
+        spin_unlock(gate)
+        if addr == 0 {
+            return Err(ContractErr.CapacityExceeded)
+        }
+        return Ok(PoolSlotPin {
+            owner: owner.clone(),
+            pool: pool,
+            gate: gate.retain(),
+            reclaimed: reclaimed.retain(),
+            slot_addr: addr,
+        })
+    }
+}
+
+impl Drop for PoolSlotPin {
+    fn drop(move self) -> void {
+        let PoolSlotPin {
+            owner: move owner,
+            pool: pool,
+            gate: move gate,
+            reclaimed: move reclaimed,
+            slot_addr: slot_addr,
+        } = move self
+        if slot_addr != 0 {
+            spin_lock(gate)
+            let released = pool.free_slot(slot_addr)
+            if released {
+                let _ = reclaimed.fetch_add(1, SyncMemoryOrder.AcqRel)
+            }
+            spin_unlock(gate)
+            assert(released)
+        }
+        drop(move gate)
+        drop(move reclaimed)
+        drop(move owner)
+    }
+}
+
+@no_suspend
+fn pooled_backing_live_slots(pool: PoolMgr, gate: SyncAtomicI64) -> i64 {
+    spin_lock(gate)
+    let live = pool.live_slots()
+    spin_unlock(gate)
+    return live
+}
+
+@unique
+struct TrackedResource {
+    id: i64,
+    value: i64,
+    total_drops: SyncAtomicI64,
+    double_drops: SyncAtomicI64,
+    self_drops: SyncAtomicI64,
+    pool_backing: Option[PoolSlotPin],
+}
+
+impl TrackedResource {
+    @no_suspend
+    fn attach_pool_slot(mut self, move pin: PoolSlotPin) -> void {
+        self.pool_backing = Some(move pin)
+    }
+
+    @no_suspend
+    fn detach_pool_slot(mut self) -> void {
+        self.pool_backing = None
+    }
+}
+
+impl Drop for TrackedResource {
+    fn drop(move self) -> void {
+        let TrackedResource {
+            id: _id,
+            value: _value,
+            total_drops: move total_drops,
+            double_drops: move double_drops,
+            self_drops: move self_drops,
+            pool_backing: move pool_backing,
+        } = move self
+        let prev = self_drops.fetch_add(1, SyncMemoryOrder.AcqRel) catch { -1 }
+        if prev != 0 {
+            let _ = double_drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+        }
+        let _ = total_drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+        // Release pooled slot backing only when the resource itself actually drops.
+        drop(move pool_backing)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Uniform Black-Box Handle, Lease, and ContractManager Trait
+// ---------------------------------------------------------------------------
+
+struct ManagedHandle {
+    slot_index: u32,
+    generation: u64,
+    scope_ref: Option[ScopeRef[i64]],
+    pool_handle: PoolHandle[PooledSlot],
+}
+
+@no_suspend
+fn empty_handle() -> ManagedHandle {
+    return ManagedHandle {
+        slot_index: 0,
+        generation: 0,
+        scope_ref: None,
+        pool_handle: PoolHandle[PooledSlot].null(),
+    }
+}
+
+@unique
+struct ResourceLease {
+    handle: SharedHandle[TrackedResource],
+    weak: WeakHandle[TrackedResource],
+}
+
+fn read_shared_resource(shared: SharedHandle[TrackedResource]) -> Result[i64, ContractErr] {
+    let val = shared.with[i64](|res: TrackedResource| -> i64 { res.value }) catch {
+        return Err(ContractErr.Closed)
+    }
+    return Ok(val)
+}
+
+fn update_shared_resource(shared: SharedHandle[TrackedResource], f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
+    let out = shared.with_lock[i64](|mut res: TrackedResource| -> i64 {
+        let mut v = res.value
+        let r = f(mut v)
+        res.value = v
+        return r
+    }) catch {
+        return Err(ContractErr.Closed)
+    }
+    return Ok(out)
+}
+
+impl ResourceLease {
+    fn read_value(self) -> Result[i64, ContractErr] {
+        return read_shared_resource(self.handle)
+    }
+
+    @no_suspend
+    fn strong_count(self) -> i64 {
+        return self.handle.strong_count()
+    }
+
+    @no_suspend
+    fn clone_lease(self) -> ResourceLease {
+        return ResourceLease {
+            handle: self.handle.clone_handle(),
+            weak: self.weak.clone_weak(),
+        }
+    }
+
+    @no_suspend
+    fn weak_observer(self) -> WeakHandle[TrackedResource] {
+        return self.weak.clone_weak()
+    }
+}
+
+// Shared black-box contract implemented identically by NormalOwnershipMgr and PooledGenMgr.
+trait ContractManager {
+    @no_suspend
+    fn admit_owned(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr]
+    @no_suspend
+    fn admit_leased(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr]
+    @no_suspend
+    fn validate_handle(self, h: ManagedHandle) -> Result[void, ContractErr]
+    fn read_borrow(self, h: ManagedHandle, f: @no_suspend fn(i64) -> i64) -> Result[i64, ContractErr]
+    fn write_borrow(mut self, h: ManagedHandle, f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr]
+    @no_suspend
+    fn write_owned_nosuspend(mut self, h: ManagedHandle, delta: i64) -> Result[i64, ContractErr]
+    fn clone_independent(self, h: ManagedHandle, tracker: DropTracker, new_id: i64) -> Result[(TrackedResource, ResourceProbe), ContractErr]
+    @no_suspend
+    fn acquire_lease(self, h: ManagedHandle) -> Result[ResourceLease, ContractErr]
+    @no_suspend
+    fn take_for_transfer(mut self, h: ManagedHandle) -> Result[TrackedResource, ContractErr]
+    @no_suspend
+    fn retire_slot(mut self, h: ManagedHandle) -> Result[void, ContractErr]
+    @no_suspend
+    fn force_reuse_cycle(mut self, move replacement: TrackedResource) -> Result[ManagedHandle, ContractErr]
+    @no_suspend
+    fn live_entries(self) -> i64
+    @no_suspend
+    fn backing_live_slots(self) -> i64
+    @no_suspend
+    fn can_admit(self) -> bool
+}
+
+// ---------------------------------------------------------------------------
+// 3. Backend A: NormalOwnershipMgr (`Unique` + `Heap` + `ArenaMgr` + `ScopeArena`)
+// ---------------------------------------------------------------------------
+
+@unique
+enum NormalCell {
+    Empty,
+    Owned(TrackedResource),
+    Leased(SharedHandle[TrackedResource]),
+}
+
+impl Drop for NormalCell {
+    fn drop(move self) -> void {
+        match move self {
+            NormalCell.Empty => {},
+            NormalCell.Owned(move res) => { drop(move res) },
+            NormalCell.Leased(move shared) => { drop(move shared) },
+        }
+    }
+}
+
+@unique
+struct NormalSlot {
+    generation: u64,
+    arena_ref: ArenaRef[i64],
+    cell: NormalCell,
+}
+
+@unique
+struct NormalOwnershipMgr {
+    capacity: i64,
+    live: i64,
+    arena: ArenaMgr,
+    scope: ScopeArena,
+    slots: Vec[NormalSlot],
+}
+
+impl NormalOwnershipMgr {
+    @no_suspend
+    fn new(capacity: i64) -> NormalOwnershipMgr {
+        let arena = ArenaMgr.new(ByteSize.b(65536))
+        let scope = match ScopeArena.named(65536, "normal-mgr") {
+            Ok(move s) => move s,
+            Err(_) => {
+                assert_msg(false, "ScopeArena.named failed")
+                return panic_normal()
+            },
+        }
+        return NormalOwnershipMgr {
+            capacity: capacity,
+            live: 0,
+            arena: arena,
+            scope: move scope,
+            slots: Vec[NormalSlot].with_capacity(capacity),
+        }
+    }
+
+    @no_suspend
+    fn alloc_entry(mut self, move cell: NormalCell) -> Result[ManagedHandle, ContractErr] {
+        if self.live >= self.capacity {
+            drop(move cell)
+            return Err(ContractErr.CapacityExceeded)
+        }
+        // Find a recycled vacant slot first so reuse tests exercise ABA on the same index.
+        let mut reuse_idx: i64 = -1
+        {
+            let slot_slice = self.slots.as_slice()
+            let mut i: i64 = 0
+            while i < slot_slice.len() {
+                let is_empty = match slot_slice[i].cell {
+                    NormalCell.Empty => true,
+                    _ => false,
+                }
+                if is_empty {
+                    reuse_idx = i
+                    break
+                }
+                i += 1
+            }
+        }
+        let sref = self.scope.alloc_pod[i64](self.live + 1) catch {
+            drop(move cell)
+            return Err(ContractErr.CapacityExceeded)
+        }
+        if reuse_idx >= 0 {
+            let mut next_gen: u64 = 0
+            {
+                let mut_slots = self.slots.as_mut_slice()
+                next_gen = mut_slots[reuse_idx].generation + 1
+                mut_slots[reuse_idx].generation = next_gen
+                let old_empty = swap_normal_cell(mut mut_slots[reuse_idx], move cell)
+                drop(move old_empty)
+            }
+            self.live += 1
+            return Ok(ManagedHandle {
+                slot_index: builtin.truncate[u32](reuse_idx),
+                generation: next_gen,
+                scope_ref: Some(sref),
+                pool_handle: PoolHandle[PooledSlot].null(),
+            })
+        }
+        let Some(aref) = ArenaRef[i64].try_alloc(self.arena) else {
+            drop(move cell)
+            return Err(ContractErr.CapacityExceeded)
+        }
+        let idx = self.slots.len()
+        self.slots.push(NormalSlot {
+            generation: 1,
+            arena_ref: aref,
+            cell: move cell,
+        })
+        self.live += 1
+        return Ok(ManagedHandle {
+            slot_index: builtin.truncate[u32](idx),
+            generation: 1,
+            scope_ref: Some(sref),
+            pool_handle: PoolHandle[PooledSlot].null(),
+        })
+    }
+}
+
+@no_suspend
+fn panic_normal() -> NormalOwnershipMgr {
+    assert_msg(false, "unreachable")
+    return NormalOwnershipMgr.new(1)
+}
+
+impl Drop for NormalOwnershipMgr {
+    fn drop(move self) -> void {
+        let NormalOwnershipMgr {
+            capacity: _cap,
+            live: _live,
+            arena: arena,
+            scope: move scope,
+            slots: move slots,
+        } = move self
+        drop(move slots)
+        drop(move scope)
+        arena.destroy()
+    }
+}
+
+@no_suspend
+fn swap_normal_cell(mut slot: NormalSlot, move replacement: NormalCell) -> NormalCell {
+    // Move existing cell out without invoking Drop on it, replacing with replacement.
+    let ptr_cell = unsafe { builtin.stack_addr(slot.cell) }
+    let prev = unsafe { *ptr_cell }
+    unsafe { *ptr_cell = move replacement }
+    return move prev
+}
+
+@no_suspend
+fn set_normal_owned_value(mut slot: NormalSlot, new_val: i64) -> void {
+    let extracted = swap_normal_cell(mut slot, NormalCell.Empty)
+    match move extracted {
+        NormalCell.Owned(move res) => {
+            let mut updated = move res
+            updated.value = new_val
+            let old_empty = swap_normal_cell(mut slot, NormalCell.Owned(move updated))
+            drop(move old_empty)
+        },
+        other => {
+            let old_empty = swap_normal_cell(mut slot, move other)
+            drop(move old_empty)
+        },
+    }
+}
+
+@no_suspend
+fn swap_pooled_slot(mut slot: PooledSlot, move replacement: PooledSlot) -> PooledSlot {
+    let ptr_slot = unsafe { builtin.stack_addr(slot) }
+    let prev = unsafe { *ptr_slot }
+    unsafe { *ptr_slot = move replacement }
+    return move prev
+}
+
+@no_suspend
+fn set_pooled_owned_value(mut slot: PooledSlot, new_val: i64) -> void {
+    let extracted = swap_pooled_slot(mut slot, PooledSlot.Empty)
+    match move extracted {
+        PooledSlot.Owned(move res) => {
+            let mut updated = move res
+            updated.value = new_val
+            let old_empty = swap_pooled_slot(mut slot, PooledSlot.Owned(move updated))
+            drop(move old_empty)
+        },
+        other => {
+            let old_empty = swap_pooled_slot(mut slot, move other)
+            drop(move old_empty)
+        },
+    }
+}
+
+impl ContractManager for NormalOwnershipMgr {
+    @no_suspend
+    fn admit_owned(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        return self.alloc_entry(NormalCell.Owned(move res))
+    }
+
+    @no_suspend
+    fn admit_leased(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        let shared = SharedHandle[TrackedResource].new(move res)
+        return self.alloc_entry(NormalCell.Leased(move shared))
+    }
+
+    @no_suspend
+    fn validate_handle(self, h: ManagedHandle) -> Result[void, ContractErr] {
+        let Some(sref) = h.scope_ref else {
+            return Err(ContractErr.StaleHandle)
+        }
+        let _ = self.scope.get[i64](sref) catch {
+            return Err(ContractErr.StaleHandle)
+        }
+        let idx = builtin.to[i64](h.slot_index)
+        if idx < 0 || idx >= self.slots.len() {
+            return Err(ContractErr.StaleHandle)
+        }
+        let slot_slice = self.slots.as_slice()
+        if slot_slice[idx].generation != h.generation {
+            return Err(ContractErr.StaleHandle)
+        }
+        let occupied = match slot_slice[idx].cell {
+            NormalCell.Empty => false,
+            _ => true,
+        }
+        if !occupied {
+            return Err(ContractErr.StaleHandle)
+        }
+        return Ok(void)
+    }
+
+    fn read_borrow(self, h: ManagedHandle, f: @no_suspend fn(i64) -> i64) -> Result[i64, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let slot_slice = self.slots.as_slice()
+        let aref = slot_slice[idx].arena_ref
+        if !aref.try_borrow_read() {
+            return Err(ContractErr.BorrowConflict)
+        }
+        defer aref.end_borrow_read()
+        let val = match slot_slice[idx].cell {
+            NormalCell.Owned(res) => res.value,
+            NormalCell.Leased(shared) => read_shared_resource(shared)?,
+            NormalCell.Empty => { return Err(ContractErr.StaleHandle) },
+        }
+        return Ok(f(val))
+    }
+
+    fn write_borrow(mut self, h: ManagedHandle, f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let mut_slots = self.slots.as_mut_slice()
+        let aref = mut_slots[idx].arena_ref
+        if !aref.try_borrow_write() {
+            return Err(ContractErr.BorrowConflict)
+        }
+        defer aref.end_borrow_write()
+        let mut is_owned = false
+        let mut cur_val: i64 = 0
+        match mut_slots[idx].cell {
+            NormalCell.Owned(res) => {
+                is_owned = true
+                cur_val = res.value
+            },
+            NormalCell.Leased(shared) => {
+                return update_shared_resource(shared, f)
+            },
+            NormalCell.Empty => { return Err(ContractErr.StaleHandle) },
+        }
+        assert(is_owned)
+        let out = f(mut cur_val)
+        set_normal_owned_value(mut mut_slots[idx], cur_val)
+        return Ok(out)
+    }
+
+    @no_suspend
+    fn write_owned_nosuspend(mut self, h: ManagedHandle, delta: i64) -> Result[i64, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let mut_slots = self.slots.as_mut_slice()
+        let aref = mut_slots[idx].arena_ref
+        if !aref.try_borrow_write() {
+            return Err(ContractErr.BorrowConflict)
+        }
+        defer aref.end_borrow_write()
+        let mut next_val: i64 = 0
+        match mut_slots[idx].cell {
+            NormalCell.Owned(res) => {
+                next_val = res.value + delta
+            },
+            _ => { return Err(ContractErr.Closed) },
+        }
+        set_normal_owned_value(mut mut_slots[idx], next_val)
+        return Ok(next_val)
+    }
+
+    fn clone_independent(self, h: ManagedHandle, tracker: DropTracker, new_id: i64) -> Result[(TrackedResource, ResourceProbe), ContractErr] {
+        let snapshot = self.read_borrow(h, |v: i64| -> i64 { v })?
+        return Ok(tracker.make_resource(new_id, snapshot))
+    }
+
+    @no_suspend
+    fn acquire_lease(self, h: ManagedHandle) -> Result[ResourceLease, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let slot_slice = self.slots.as_slice()
+        match slot_slice[idx].cell {
+            NormalCell.Leased(shared) => {
+                let cloned = shared.clone_handle()
+                let weak = cloned.downgrade()
+                return Ok(ResourceLease { handle: move cloned, weak: move weak })
+            },
+            _ => { return Err(ContractErr.Closed) },
+        }
+    }
+
+    @no_suspend
+    fn take_for_transfer(mut self, h: ManagedHandle) -> Result[TrackedResource, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let mut extracted_opt: Option[NormalCell] = None
+        {
+            let mut_slots = self.slots.as_mut_slice()
+            let is_owned = match mut_slots[idx].cell {
+                NormalCell.Owned(_) => true,
+                _ => false,
+            }
+            if !is_owned {
+                return Err(ContractErr.Closed)
+            }
+            // Bump generation immediately on take so `h` becomes permanently stale.
+            mut_slots[idx].generation += 1
+            let prev = NormalCell.Empty
+            extracted_opt = Some(swap_normal_cell(mut mut_slots[idx], move prev))
+        }
+        self.live -= 1
+        match move extracted_opt {
+            Some(NormalCell.Owned(move res)) => { return Ok(move res) },
+            _ => {
+                assert(false)
+                return Err(ContractErr.StaleHandle)
+            },
+        }
+    }
+
+    @no_suspend
+    fn retire_slot(mut self, h: ManagedHandle) -> Result[void, ContractErr] {
+        self.validate_handle(h)?
+        let idx = builtin.to[i64](h.slot_index)
+        let mut retired_opt: Option[NormalCell] = None
+        {
+            let mut_slots = self.slots.as_mut_slice()
+            mut_slots[idx].generation += 1
+            retired_opt = Some(swap_normal_cell(mut mut_slots[idx], NormalCell.Empty))
+        }
+        self.live -= 1
+        drop(move retired_opt)
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn force_reuse_cycle(mut self, move replacement: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        // Resetting ScopeArena bumps its incarnation generation while reusing bump storage.
+        self.scope.reset()
+        return self.admit_owned(move replacement)
+    }
+
+    @no_suspend
+    fn live_entries(self) -> i64 {
+        return self.live
+    }
+
+    @no_suspend
+    fn backing_live_slots(self) -> i64 {
+        return self.live
+    }
+
+    @no_suspend
+    fn can_admit(self) -> bool {
+        return self.live < self.capacity
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Backend B: PooledGenMgr (`PoolMgr` + `ObjectPool` + `PoolHandle`)
+// ---------------------------------------------------------------------------
+
+@unique
+enum PooledSlot {
+    Empty,
+    Owned(TrackedResource),
+    Leased(SharedHandle[TrackedResource]),
+}
+
+impl Drop for PooledSlot {
+    fn drop(move self) -> void {
+        match move self {
+            PooledSlot.Empty => {},
+            PooledSlot.Owned(move res) => { drop(move res) },
+            PooledSlot.Leased(move shared) => { drop(move shared) },
+        }
+    }
+}
+
+@unique
+struct PooledGenMgr {
+    capacity: i64,
+    backing: Arc[PoolBackingOwner],
+    pool_mgr: PoolMgr,
+    gate: SyncAtomicI64,
+    reclaimed: SyncAtomicI64,
+    pool: ObjectPool[PooledSlot],
+}
+
+impl PooledGenMgr {
+    @no_suspend
+    fn new(capacity: i64, tracker: DropTracker) -> PooledGenMgr {
+        // Allocate enough PoolMgr slots to hold live + leased-but-retired entries so
+        // slot reuse while an old lease is active is deterministically observable.
+        let physical_slots = if capacity > 0 { capacity * 2 + 2 } else { 2 }
+        let pool_mgr = PoolMgr.new(64, physical_slots)
+        let gate = SyncAtomicI64.new(0)
+        let reclaimed = tracker.slots_reclaimed.retain()
+        let backing = Arc[PoolBackingOwner].new(PoolBackingOwner {
+            pool: pool_mgr,
+            gate: gate.retain(),
+            reclaimed: reclaimed.retain(),
+        })
+        let obj_pool = ObjectPool[PooledSlot].bounded("pooled-gen-mgr", capacity) catch {
+            assert_msg(false, "ObjectPool.bounded failed")
+            ObjectPool[PooledSlot].new()
+        }
+        return PooledGenMgr {
+            capacity: capacity,
+            backing: move backing,
+            pool_mgr: pool_mgr,
+            gate: move gate,
+            reclaimed: move reclaimed,
+            pool: move obj_pool,
+        }
+    }
+}
+
+impl Drop for PooledGenMgr {
+    fn drop(move self) -> void {
+        let PooledGenMgr {
+            capacity: _cap,
+            backing: move backing,
+            pool_mgr: _pm,
+            gate: move gate,
+            reclaimed: move reclaimed,
+            pool: move pool,
+        } = move self
+        // Drop the ObjectPool first so every owned entry releases its PoolSlotPin
+        // before releasing the PoolBackingOwner reference.
+        drop(move pool)
+        drop(move gate)
+        drop(move reclaimed)
+        drop(move backing)
+    }
+}
+
+@no_suspend
+fn map_pool_err(err: PoolError) -> ContractErr {
+    return match err {
+        PoolError.StaleHandle => ContractErr.StaleHandle,
+        PoolError.AlreadyRemoved => ContractErr.StaleHandle,
+        PoolError.InvalidIndex => ContractErr.StaleHandle,
+        PoolError.PoolFull => ContractErr.CapacityExceeded,
+        PoolError.OutOfMemory => ContractErr.CapacityExceeded,
+        PoolError.BorrowConflict => ContractErr.BorrowConflict,
+    }
+}
+
+impl ContractManager for PooledGenMgr {
+    @no_suspend
+    fn admit_owned(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        let mut owned = move res
+        if self.pool.len() >= self.capacity {
+            drop(move owned)
+            return Err(ContractErr.CapacityExceeded)
+        }
+        let pin = PoolSlotPin.try_acquire(self.backing, self.pool_mgr, self.gate, self.reclaimed) catch err {
+            drop(move owned)
+            return Err(err)
+        }
+        owned.attach_pool_slot(move pin)
+        let ph = self.pool.try_insert(PooledSlot.Owned(move owned)) catch err {
+            return Err(map_pool_err(err))
+        }
+        return Ok(ManagedHandle {
+            slot_index: ph.slot_index(),
+            generation: builtin.to[u64](ph.generation_id()),
+            scope_ref: None,
+            pool_handle: ph,
+        })
+    }
+
+    @no_suspend
+    fn admit_leased(mut self, move res: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        let mut owned = move res
+        if self.pool.len() >= self.capacity {
+            drop(move owned)
+            return Err(ContractErr.CapacityExceeded)
+        }
+        let pin = PoolSlotPin.try_acquire(self.backing, self.pool_mgr, self.gate, self.reclaimed) catch err {
+            drop(move owned)
+            return Err(err)
+        }
+        owned.attach_pool_slot(move pin)
+        let shared = SharedHandle[TrackedResource].new(move owned)
+        let ph = self.pool.try_insert(PooledSlot.Leased(move shared)) catch err {
+            return Err(map_pool_err(err))
+        }
+        return Ok(ManagedHandle {
+            slot_index: ph.slot_index(),
+            generation: builtin.to[u64](ph.generation_id()),
+            scope_ref: None,
+            pool_handle: ph,
+        })
+    }
+
+    @no_suspend
+    fn validate_handle(self, h: ManagedHandle) -> Result[void, ContractErr] {
+        self.pool.validate(h.pool_handle) catch err {
+            return Err(map_pool_err(err))
+        }
+        return Ok(void)
+    }
+
+    fn read_borrow(self, h: ManagedHandle, f: @no_suspend fn(i64) -> i64) -> Result[i64, ContractErr] {
+        let raw_val = self.pool.with_ref[i64](h.pool_handle, |slot: PooledSlot| -> i64 {
+            match slot {
+                PooledSlot.Owned(res) => res.value,
+                PooledSlot.Leased(shared) => read_shared_resource(shared) catch { -999999 },
+                PooledSlot.Empty => -999999,
+            }
+        }) catch err {
+            return Err(map_pool_err(err))
+        }
+        if raw_val == -999999 {
+            return Err(ContractErr.Closed)
+        }
+        return Ok(f(raw_val))
+    }
+
+    fn write_borrow(mut self, h: ManagedHandle, f: @no_suspend fn(mut i64) -> i64) -> Result[i64, ContractErr] {
+        let out = self.pool.with_mut[i64](h.pool_handle, |mut slot: PooledSlot| -> i64 {
+            let mut is_owned = false
+            let mut cur_val: i64 = 0
+            match slot {
+                PooledSlot.Owned(res) => {
+                    is_owned = true
+                    cur_val = res.value
+                },
+                PooledSlot.Leased(shared) => {
+                    return update_shared_resource(shared, f) catch { -999999 }
+                },
+                PooledSlot.Empty => { return -999999 },
+            }
+            assert(is_owned)
+            let r = f(mut cur_val)
+            set_pooled_owned_value(mut slot, cur_val)
+            return r
+        }) catch err {
+            return Err(map_pool_err(err))
+        }
+        if out == -999999 {
+            return Err(ContractErr.Closed)
+        }
+        return Ok(out)
+    }
+
+    @no_suspend
+    fn write_owned_nosuspend(mut self, h: ManagedHandle, delta: i64) -> Result[i64, ContractErr] {
+        let out = self.pool.with_mut[i64](h.pool_handle, |mut slot: PooledSlot| -> i64 {
+            let mut next_val: i64 = 0
+            match slot {
+                PooledSlot.Owned(res) => {
+                    next_val = res.value + delta
+                },
+                _ => { return -999999 },
+            }
+            set_pooled_owned_value(mut slot, next_val)
+            return next_val
+        }) catch err {
+            return Err(map_pool_err(err))
+        }
+        if out == -999999 {
+            return Err(ContractErr.Closed)
+        }
+        return Ok(out)
+    }
+
+    fn clone_independent(self, h: ManagedHandle, tracker: DropTracker, new_id: i64) -> Result[(TrackedResource, ResourceProbe), ContractErr] {
+        let snapshot = self.read_borrow(h, |v: i64| -> i64 { v })?
+        return Ok(tracker.make_resource(new_id, snapshot))
+    }
+
+    @no_suspend
+    fn acquire_lease(self, h: ManagedHandle) -> Result[ResourceLease, ContractErr] {
+        let res = self.pool.with_ref[Option[ResourceLease]](h.pool_handle, |slot: PooledSlot| -> Option[ResourceLease] {
+            match slot {
+                PooledSlot.Leased(shared) => {
+                    let cloned = shared.clone_handle()
+                    let weak = cloned.downgrade()
+                    return Some(ResourceLease { handle: move cloned, weak: move weak })
+                },
+                _ => { return None },
+            }
+        }) catch err {
+            return Err(map_pool_err(err))
+        }
+        match move res {
+            Some(move lease) => { return Ok(move lease) },
+            None => { return Err(ContractErr.Closed) },
+        }
+    }
+
+    @no_suspend
+    fn take_for_transfer(mut self, h: ManagedHandle) -> Result[TrackedResource, ContractErr] {
+        let removed = self.pool.try_remove(h.pool_handle) catch err {
+            return Err(map_pool_err(err))
+        }
+        match move removed {
+            PooledSlot.Owned(move res) => {
+                // Transfer commits out of this pool: release this pool's backing slot
+                // WITHOUT dropping the TrackedResource payload itself!
+                let mut owned = move res
+                owned.detach_pool_slot()
+                return Ok(move owned)
+            },
+            PooledSlot.Leased(move shared) => {
+                drop(move shared)
+                return Err(ContractErr.Closed)
+            },
+            PooledSlot.Empty => {
+                return Err(ContractErr.StaleHandle)
+            },
+        }
+    }
+
+    @no_suspend
+    fn retire_slot(mut self, h: ManagedHandle) -> Result[void, ContractErr] {
+        self.pool.delete(h.pool_handle) catch err {
+            return Err(map_pool_err(err))
+        }
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn force_reuse_cycle(mut self, move replacement: TrackedResource) -> Result[ManagedHandle, ContractErr] {
+        // ObjectPool LIFO freelist immediately reuses the vacated slot index with gen + 1.
+        return self.admit_owned(move replacement)
+    }
+
+    @no_suspend
+    fn live_entries(self) -> i64 {
+        return self.pool.len()
+    }
+
+    @no_suspend
+    fn backing_live_slots(self) -> i64 {
+        return pooled_backing_live_slots(self.pool_mgr, self.gate)
+    }
+
+    @no_suspend
+    fn can_admit(self) -> bool {
+        return self.pool.len() < self.capacity
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Shared Cross-Manager Operations (Fallible `?` Pipelines)
+// ---------------------------------------------------------------------------
+
+fn fallible_short_borrow_update[M: ContractManager](
+    mut mgr: M,
+    h: ManagedHandle,
+    fail_pre_commit: bool,
+    fail_post_commit: bool,
+) -> Result[i64, ContractErr] {
+    if fail_pre_commit {
+        return Err(ContractErr.PreCommitRejected)
+    }
+    let updated = mgr.write_borrow(h, |mut v: i64| -> i64 {
+        v += 10
+        return v
+    })?
+    if fail_post_commit {
+        return Err(ContractErr.PostCommitFailed)
+    }
+    return Ok(updated)
+}
+
+fn fallible_independent_clone_into[Src: ContractManager, Dst: ContractManager](
+    src: Src,
+    mut dst: Dst,
+    h_src: ManagedHandle,
+    tracker: DropTracker,
+    new_id: i64,
+    fail_pre_commit: bool,
+    fail_post_commit: bool,
+) -> Result[(ManagedHandle, ResourceProbe), ContractErr] {
+    if fail_pre_commit {
+        return Err(ContractErr.PreCommitRejected)
+    }
+    let (move copy_res, move copy_probe) = src.clone_independent(h_src, tracker, new_id)?
+    let h_dst = dst.admit_owned(move copy_res)?
+    if fail_post_commit {
+        return Err(ContractErr.PostCommitFailed)
+    }
+    return Ok((h_dst, move copy_probe))
+}
+
+@no_suspend
+fn fallible_acquire_lease_flow[M: ContractManager](
+    mgr: M,
+    h: ManagedHandle,
+    fail_pre_commit: bool,
+    fail_post_commit: bool,
+) -> Result[ResourceLease, ContractErr] {
+    if fail_pre_commit {
+        return Err(ContractErr.PreCommitRejected)
+    }
+    let lease = mgr.acquire_lease(h)?
+    if fail_post_commit {
+        // Post-commit failure unwinds `lease` automatically without dropping the
+        // resource while other holders (or the manager) still retain a ref.
+        return Err(ContractErr.PostCommitFailed)
+    }
+    return Ok(move lease)
+}
+
+@no_suspend
+fn fallible_cross_manager_transfer[Src: ContractManager, Dst: ContractManager](
+    mut src: Src,
+    mut dst: Dst,
+    h_src: ManagedHandle,
+    fail_pre_commit: bool,
+    fail_post_commit: bool,
+) -> Result[ManagedHandle, ContractErr] {
+    // Pre-commit gate: validate handle & destination admission BEFORE moving out of src!
+    src.validate_handle(h_src)?
+    if fail_pre_commit {
+        return Err(ContractErr.PreCommitRejected)
+    }
+    if !dst.can_admit() {
+        return Err(ContractErr.CapacityExceeded)
+    }
+    // Commit point: transfer ownership atomically from src -> dst.
+    let res = src.take_for_transfer(h_src)?
+    let h_dst = dst.admit_owned(move res)?
+    if fail_post_commit {
+        // Ownership has ALREADY committed to `dst`; `src` no longer owns it!
+        return Err(ContractErr.PostCommitFailed)
+    }
+    return Ok(h_dst)
+}
+
+@no_suspend
+fn is_stale(res: Result[i64, ContractErr]) -> bool {
+    return match res {
+        Err(ContractErr.StaleHandle) => true,
+        _ => false,
+    }
+}
+
+@no_suspend
+fn is_stale_void(res: Result[void, ContractErr]) -> bool {
+    return match res {
+        Err(ContractErr.StaleHandle) => true,
+        _ => false,
+    }
+}
+
+// Helper to take an Option[T] out of a stack address inside `@no_suspend` `isolate` closures
+// (which must be repeatable `fn() -> void`, not `once fn() -> void`).
+@no_suspend
+fn take_opt_from_addr[T](opt_addr: usize) -> Option[T] {
+    let slot = unsafe { ptr.from_addr[*mut Option[T]](opt_addr) }
+    let prev = unsafe { *slot }
+    unsafe { *slot = None }
+    return move prev
+}
+
+// ---------------------------------------------------------------------------
+// 6. Shared Black-Box Conformance Drivers (4 Modes x 4 Outcomes)
+//    Each driver runs identically on NormalOwnershipMgr AND PooledGenMgr!
+// ---------------------------------------------------------------------------
+
+fn wait_for_cancel_with_errdefer(ready: Channel[i64], gate: Channel[i64], ed: SyncAtomicI64) -> Result[void, ContractErr] {
+    errdefer {
+        let _ = ed.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+    ready.send(1) catch { assert(false) }
+    assert(gate.recv().is_err())
+    let limit = monotonic_now_ns() + 1000000000
+    while !is_canceled() && monotonic_now_ns() < limit {}
+    assert(is_canceled())
+    return Err(ContractErr.Closed)
+}
+
+// Mode (a): Short Borrow x All 4 Lifecycle Outcomes
+fn run_mode_a_short_borrow[M: ContractManager](
+    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+) -> void {
+    // Outcome 1: Normal success
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(101, 42)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_owned(move res) catch { assert(false); return }
+            assert_eq(mgr.live_entries(), 1)
+            assert_eq(mgr.backing_live_slots(), 1)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 42)
+            assert_eq(fallible_short_borrow_update(mut mgr, h, false, false) catch { -1 }, 52)
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 52)
+            assert_eq(tracker.dropped_count(), 0)
+            assert_eq(probe.drop_count(), 0)
+        }
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 2: Pre-commit failure (`Err`/`?` before borrow mutates)
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(102, 70)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_owned(move res) catch { assert(false); return }
+            let pre_err = fallible_short_borrow_update(mut mgr, h, true, false)
+            assert(match pre_err { Err(ContractErr.PreCommitRejected) => true, _ => false })
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 70)
+            assert_eq(mgr.live_entries(), 1)
+            assert_eq(mgr.backing_live_slots(), 1)
+            assert_eq(tracker.dropped_count(), 0)
+        }
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 3: Post-commit failure (`Err` AND `isolate` trap after borrow mutates)
+    {
+        let tracker = DropTracker.new()
+        let (move res_err, move probe_err) = tracker.make_resource(103, 100)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_owned(move res_err) catch { assert(false); return }
+            let post_err = fallible_short_borrow_update(mut mgr, h, false, true)
+            assert(match post_err { Err(ContractErr.PostCommitFailed) => true, _ => false })
+            // Borrow guard must have released cleanly so follow-up read/write succeed.
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 110)
+            assert_eq(tracker.dropped_count(), 0)
+        }
+        assert_eq(probe_err.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+
+        // Post-commit panic/trap inside `isolate`: keep manager in the enclosing scope
+        // so we can observe post-trap state (borrow guard released) AND deterministic Drop!
+        let (move res_trap, move probe_trap) = tracker.make_resource(104, 200)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_owned(move res_trap) catch { assert(false); return }
+            let mgr_addr = unsafe { builtin.addr(builtin.stack_addr(mgr)) }
+            let trapped = isolate(|| -> void {
+                let m_ptr = unsafe { ptr.from_addr[*mut M](mgr_addr) }
+                let updated = unsafe { (*m_ptr).write_owned_nosuspend(h, 5) } catch {
+                    assert(false)
+                    -1
+                }
+                assert_eq(updated, 205)
+                assert_msg(false, "post-commit short-borrow trap")
+            })
+            let Err(trap_info) = trapped else {
+                assert(false)
+                return
+            }
+            assert_msg(trap_info.message == "post-commit short-borrow trap", trap_info.message)
+            // Borrow guard must have released cleanly on trap unwind!
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 205)
+            assert_eq(probe_trap.drop_count(), 0)
+        }
+        assert_eq(probe_trap.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 4: Task cancellation / scope unwind + generation reuse (ABA)
+    {
+        let tracker = DropTracker.new()
+        let (move res_task, move probe_task) = tracker.make_resource(105, 300)
+        let errdefer_ran = SyncAtomicI64.new(0)
+        let ready = Channel[i64].new(1)
+        defer ready.destroy()
+        let gate = Channel[i64].new(1)
+        defer gate.destroy()
+        let task_mgr = TaskMgr.isolated(2, 4)
+        defer task_mgr.destroy()
+        let scope = TaskScope.new(task_mgr, Deadline.none())
+        defer scope.destroy()
+
+        let t_worker = tracker.retain_clone()
+        let ed_worker = errdefer_ran.retain()
+        assert(scope.spawn(move || {
+            let t_w = move t_worker
+            let ed_w = move ed_worker
+            let mut mgr = make_mgr(4, t_w)
+            let h = mgr.admit_owned(move res_task) catch { assert(false); return }
+            assert_eq(mgr.read_borrow(h, |v: i64| -> i64 { v }) catch { -1 }, 300)
+            let _ = wait_for_cancel_with_errdefer(ready, gate, ed_w)
+        }).is_ok())
+
+        assert_eq(ready.recv() catch { 0 }, 1)
+        scope.cancel()
+        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert_eq(probe_task.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+        assert_eq(errdefer_ran.load(SyncMemoryOrder.Acquire) catch { 0 }, 1)
+
+        // Generation reuse (ABA): retire slot, reuse slot index with new generation,
+        // and verify stale handle is rejected cleanly on validate/read/write.
+        let (move res_old, move probe_old) = tracker.make_resource(106, 111)
+        let (move res_new, move probe_new) = tracker.make_resource(107, 222)
+        {
+            let mut mgr = make_mgr(2, tracker)
+            let h_old = mgr.admit_owned(move res_old) catch { assert(false); return }
+            assert(mgr.retire_slot(h_old).is_ok())
+            assert_eq(probe_old.drop_count(), 1)
+            assert_eq(mgr.live_entries(), 0)
+            assert_eq(mgr.backing_live_slots(), 0)
+
+            let h_new = mgr.force_reuse_cycle(move res_new) catch { assert(false); return }
+            assert_eq(h_new.slot_index, h_old.slot_index)
+            assert(is_stale_void(mgr.validate_handle(h_old)))
+            assert(is_stale(mgr.read_borrow(h_old, |v: i64| -> i64 { v })))
+            assert(is_stale(mgr.write_borrow(h_old, |mut v: i64| -> i64 { v += 1; return v })))
+            assert_eq(mgr.read_borrow(h_new, |v: i64| -> i64 { v }) catch { -1 }, 222)
+        }
+        assert_eq(probe_new.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 3)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+}
+
+// Mode (b): Independent Copy / Clone x All 4 Lifecycle Outcomes
+fn run_mode_b_independent_copy[M: ContractManager](
+    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+) -> void {
+    // Outcome 1: Normal success — completely independent lifecycles
+    {
+        let tracker = DropTracker.new()
+        let (move res_src, move probe_src) = tracker.make_resource(201, 50)
+        let mut dst = make_mgr(4, tracker)
+        let mut h_dst = empty_handle()
+        let mut probe_dst_opt: Option[ResourceProbe] = None
+        {
+            let mut src = make_mgr(4, tracker)
+            let h_src = src.admit_owned(move res_src) catch { assert(false); return }
+            let (h_c, move p_c) = fallible_independent_clone_into(src, mut dst, h_src, tracker, 202, false, false) catch {
+                assert(false)
+                return
+            }
+            h_dst = h_c
+            probe_dst_opt = Some(move p_c)
+            // Mutate copy in dst; src must stay completely unaffected.
+            assert_eq(dst.write_borrow(h_dst, |mut v: i64| -> i64 { v += 9; return v }) catch { -1 }, 59)
+            assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 50)
+            assert_eq(tracker.dropped_count(), 0)
+        }
+        // Source dropped: original dropped once, copy still alive & readable!
+        assert_eq(probe_src.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(dst.read_borrow(h_dst, |v: i64| -> i64 { v }) catch { -1 }, 59)
+        drop(move dst)
+        if let Some(move p_dst) = move probe_dst_opt {
+            assert_eq(p_dst.drop_count(), 1)
+        } else {
+            assert(false)
+        }
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 2: Pre-commit failure (explicit reject AND full destination capacity)
+    {
+        let tracker = DropTracker.new()
+        let (move res_src, move probe_src) = tracker.make_resource(203, 60)
+        let (move res_blk, move probe_blk) = tracker.make_resource(204, 99)
+        {
+            let mut src = make_mgr(2, tracker)
+            let mut dst = make_mgr(1, tracker)
+            let h_src = src.admit_owned(move res_src) catch { assert(false); return }
+            let _ = dst.admit_owned(move res_blk) catch { assert(false); return }
+
+            let pre = fallible_independent_clone_into(src, mut dst, h_src, tracker, 205, true, false)
+            assert(match move pre { Err(ContractErr.PreCommitRejected) => true, _ => false })
+            assert_eq(tracker.dropped_count(), 0)
+
+            // Destination is full: transient cloned resource must be dropped once on Err.
+            let full = fallible_independent_clone_into(src, mut dst, h_src, tracker, 206, false, false)
+            assert(match move full { Err(ContractErr.CapacityExceeded) => true, _ => false })
+            assert_eq(tracker.dropped_count(), 1)
+            assert_eq(probe_src.drop_count(), 0)
+            assert_eq(probe_blk.drop_count(), 0)
+            assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 60)
+        }
+        assert_eq(probe_src.drop_count(), 1)
+        assert_eq(probe_blk.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 3)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 3: Post-commit failure (`Err` AND `isolate` trap after copy commits)
+    {
+        let tracker = DropTracker.new()
+        let (move res_src, move probe_src) = tracker.make_resource(207, 75)
+        let mut src = make_mgr(2, tracker)
+        let h_src = src.admit_owned(move res_src) catch { assert(false); return }
+
+        // Post-commit Err: dst unwinds its copy, src stays untouched.
+        {
+            let mut dst = make_mgr(2, tracker)
+            let post = fallible_independent_clone_into(src, mut dst, h_src, tracker, 208, false, true)
+            assert(match move post { Err(ContractErr.PostCommitFailed) => true, _ => false })
+            assert_eq(dst.live_entries(), 1)
+            assert_eq(dst.backing_live_slots(), 1)
+        }
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(probe_src.drop_count(), 0)
+        assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 75)
+
+        // Post-commit trap inside `isolate`: dst cleans up copy on scope unwind, src stays untouched.
+        let (move copy_for_trap, move probe_trap) = src.clone_independent(h_src, tracker, 209) catch {
+            assert(false)
+            return
+        }
+        {
+            let mut dst = make_mgr(2, tracker)
+            let mut trap_box: Option[TrackedResource] = Some(move copy_for_trap)
+            let trap_box_addr = unsafe { builtin.addr(builtin.stack_addr(trap_box)) }
+            let dst_addr = unsafe { builtin.addr(builtin.stack_addr(dst)) }
+            let trapped = isolate(|| -> void {
+                let d_ptr = unsafe { ptr.from_addr[*mut M](dst_addr) }
+                let Some(move owned_copy) = take_opt_from_addr[TrackedResource](trap_box_addr) else {
+                    assert(false)
+                    return
+                }
+                let _ = unsafe { (*d_ptr).admit_owned(move owned_copy) } catch { assert(false); return }
+                assert_msg(false, "post-commit clone trap")
+            })
+            assert(trapped.is_err())
+            assert_eq(dst.live_entries(), 1)
+            assert_eq(dst.backing_live_slots(), 1)
+        }
+        assert_eq(probe_trap.drop_count(), 1)
+        assert_eq(probe_src.drop_count(), 0)
+        assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 75)
+        drop(move src)
+        assert_eq(probe_src.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 3)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 4: Task cancellation + generation reuse (ABA)
+    {
+        let tracker = DropTracker.new()
+        let (move res_src, move probe_src) = tracker.make_resource(210, 88)
+        let mut src = make_mgr(2, tracker)
+        let h_src = src.admit_owned(move res_src) catch { assert(false); return }
+        let (move worker_copy, move probe_worker) = src.clone_independent(h_src, tracker, 211) catch {
+            assert(false)
+            return
+        }
+
+        let ready = Channel[i64].new(1)
+        defer ready.destroy()
+        let gate = Channel[i64].new(1)
+        defer gate.destroy()
+        let task_mgr = TaskMgr.isolated(2, 4)
+        defer task_mgr.destroy()
+        let scope = TaskScope.new(task_mgr, Deadline.none())
+        defer scope.destroy()
+
+        let t_worker = tracker.retain_clone()
+        assert(scope.spawn(move || {
+            let t_w = move t_worker
+            let mut dst = make_mgr(2, t_w)
+            let h_w = dst.admit_owned(move worker_copy) catch { assert(false); return }
+            assert_eq(dst.read_borrow(h_w, |v: i64| -> i64 { v }) catch { -1 }, 88)
+            ready.send(1) catch { assert(false) }
+            let _ = gate.recv()
+            let limit = monotonic_now_ns() + 1000000000
+            while !is_canceled() && monotonic_now_ns() < limit {}
+        }).is_ok())
+
+        assert_eq(ready.recv() catch { 0 }, 1)
+        scope.cancel()
+        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert_eq(probe_worker.drop_count(), 1)
+        assert_eq(probe_src.drop_count(), 0)
+
+        // Retire source and reuse slot -> stale source handle rejected on clone (ABA)!
+        assert(src.retire_slot(h_src).is_ok())
+        assert_eq(probe_src.drop_count(), 1)
+        let (move res_reuse, move probe_reuse) = tracker.make_resource(212, 99)
+        let h_reuse = src.force_reuse_cycle(move res_reuse) catch { assert(false); return }
+        assert_eq(h_reuse.slot_index, h_src.slot_index)
+        let stale_clone = src.clone_independent(h_src, tracker, 213)
+        assert(match move stale_clone { Err(ContractErr.StaleHandle) => true, _ => false })
+        drop(move src)
+        assert_eq(probe_reuse.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 3)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+}
+
+// Mode (c): Lease / Ref-Counted Hold x All 4 Lifecycle Outcomes
+// Explicitly verifies that pooled storage is NEVER reclaimed before the last active lease releases!
+fn run_mode_c_lease_hold[M: ContractManager](
+    make_mgr: @no_suspend fn(i64, DropTracker) -> M,
+    is_pooled: bool,
+) -> void {
+    // Outcome 1: Normal success — owner retires & drops while 2 leases hold storage pinned!
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(301, 500)
+        let mut lease_a_opt: Option[ResourceLease] = None
+        let mut lease_b_opt: Option[ResourceLease] = None
+        let mut weak_opt: Option[WeakHandle[TrackedResource]] = None
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_leased(move res) catch { assert(false); return }
+            assert_eq(mgr.backing_live_slots(), 1)
+            let la = mgr.acquire_lease(h) catch { assert(false); return }
+            let lb = la.clone_lease()
+            let wk = la.weak_observer()
+            assert_eq(la.strong_count(), 3)
+
+            // Retire from manager: entry count drops to 0, handle is stale,
+            // BUT payload AND pooled slot MUST STAY ALIVE!
+            assert(mgr.retire_slot(h).is_ok())
+            assert_eq(mgr.live_entries(), 0)
+            assert(is_stale_void(mgr.validate_handle(h)))
+            assert_eq(probe.drop_count(), 0)
+            if is_pooled {
+                assert_eq(mgr.backing_live_slots(), 1)
+                assert_eq(tracker.slots_reclaimed_count(), 0)
+            }
+            lease_a_opt = Some(move la)
+            lease_b_opt = Some(move lb)
+            weak_opt = Some(move wk)
+        }
+        // Even after manager itself dropped, BOTH leases are still active!
+        assert_eq(probe.drop_count(), 0)
+        assert_eq(tracker.dropped_count(), 0)
+        if is_pooled {
+            assert_eq(tracker.slots_reclaimed_count(), 0)
+        }
+        if let Some(move la) = move lease_a_opt {
+            assert_eq(la.read_value() catch { -1 }, 500)
+            drop(move la)
+        } else { assert(false) }
+        // Still 1 active lease remaining (`lease_b`): MUST NOT drop or reclaim yet!
+        assert_eq(probe.drop_count(), 0)
+        if is_pooled {
+            assert_eq(tracker.slots_reclaimed_count(), 0)
+        }
+        if let Some(move lb) = move lease_b_opt {
+            assert_eq(lb.read_value() catch { -1 }, 500)
+            drop(move lb)
+        } else { assert(false) }
+        // NOW the last active lease released: resource dropped once & pooled slot reclaimed once!
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+        if is_pooled {
+            assert_eq(tracker.slots_reclaimed_count(), 1)
+        }
+        if let Some(move wk) = move weak_opt {
+            assert(!wk.is_alive())
+            assert(wk.upgrade().is_none())
+            drop(move wk)
+        } else { assert(false) }
+    }
+
+    // Outcome 2: Pre-commit failure (pre-commit reject + stale handle lease rejection)
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(302, 510)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_leased(move res) catch { assert(false); return }
+            let pre = fallible_acquire_lease_flow(mgr, h, true, false)
+            assert(match move pre { Err(ContractErr.PreCommitRejected) => true, _ => false })
+            let l_check = mgr.acquire_lease(h) catch { assert(false); return }
+            // Refcount was untouched by failed pre-commit (owner=1 + l_check=1 -> 2).
+            assert_eq(l_check.strong_count(), 2)
+            drop(move l_check)
+            assert_eq(probe.drop_count(), 0)
+        }
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 3: Post-commit failure (`Err` AND `isolate` trap while holding lease)
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(303, 520)
+        {
+            let mut mgr = make_mgr(4, tracker)
+            let h = mgr.admit_leased(move res) catch { assert(false); return }
+
+            // Post-commit Err unwinds transient lease, keeping owner & pooled slot intact.
+            let post = fallible_acquire_lease_flow(mgr, h, false, true)
+            assert(match move post { Err(ContractErr.PostCommitFailed) => true, _ => false })
+            assert_eq(probe.drop_count(), 0)
+            if is_pooled {
+                assert_eq(mgr.backing_live_slots(), 1)
+            }
+
+            // Post-commit trap inside `isolate`: consumer's lease drops cleanly on scope exit;
+            // owner's ref and pooled slot stay live until the last holder releases.
+            {
+                let consumer_lease = mgr.acquire_lease(h) catch { assert(false); return }
+                assert_eq(consumer_lease.strong_count(), 2)
+                assert_eq(consumer_lease.read_value() catch { -1 }, 520)
+                let lease_addr = unsafe { builtin.addr(builtin.stack_addr(consumer_lease)) }
+                let trapped = isolate(|| -> void {
+                    let l_ptr = unsafe { ptr.from_addr[*const ResourceLease](lease_addr) }
+                    assert_eq(unsafe { (*l_ptr).strong_count() }, 2)
+                    assert_msg(false, "post-commit lease consumer trap")
+                })
+                assert(trapped.is_err())
+            }
+            assert_eq(probe.drop_count(), 0)
+            if is_pooled {
+                assert_eq(mgr.backing_live_slots(), 1)
+            }
+            let verify_lease = mgr.acquire_lease(h) catch { assert(false); return }
+            assert_eq(verify_lease.strong_count(), 2)
+            drop(move verify_lease)
+        }
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+        if is_pooled {
+            assert_eq(tracker.slots_reclaimed_count(), 1)
+        }
+    }
+
+    // Outcome 4: Task cancellation + slot reuse (ABA) while worker holds active lease!
+    {
+        let tracker = DropTracker.new()
+        let (move res_old, move probe_old) = tracker.make_resource(304, 600)
+        let (move res_new, move probe_new) = tracker.make_resource(305, 700)
+        {
+            let mut mgr = make_mgr(2, tracker)
+            let h_old = mgr.admit_leased(move res_old) catch { assert(false); return }
+            let worker_lease = mgr.acquire_lease(h_old) catch { assert(false); return }
+            let weak_old = worker_lease.weak_observer()
+
+            let ready = Channel[i64].new(1)
+            defer ready.destroy()
+            let gate = Channel[i64].new(1)
+            defer gate.destroy()
+            let task_mgr = TaskMgr.isolated(2, 4)
+            defer task_mgr.destroy()
+            let scope = TaskScope.new(task_mgr, Deadline.none())
+            defer scope.destroy()
+
+            assert(scope.spawn(move || {
+                let held_lease = move worker_lease
+                assert_eq(held_lease.read_value() catch { -1 }, 600)
+                ready.send(1) catch { assert(false) }
+                let _ = gate.recv()
+                let limit = monotonic_now_ns() + 1000000000
+                while !is_canceled() && monotonic_now_ns() < limit {}
+            }).is_ok())
+
+            assert_eq(ready.recv() catch { 0 }, 1)
+
+            // Retire old entry AND reuse the exact slot index while worker STILL holds `worker_lease`!
+            assert(mgr.retire_slot(h_old).is_ok())
+            let h_new = mgr.force_reuse_cycle(move res_new) catch { assert(false); return }
+            assert_eq(h_new.slot_index, h_old.slot_index)
+
+            // Stale handle MUST fail cleanly (ABA rejected), while new handle reads `res_new`.
+            assert(is_stale_void(mgr.validate_handle(h_old)))
+            assert(match mgr.acquire_lease(h_old) { Err(ContractErr.StaleHandle) => true, _ => false })
+            assert_eq(mgr.read_borrow(h_new, |v: i64| -> i64 { v }) catch { -1 }, 700)
+
+            // CRITICAL: While worker holds `worker_lease`, `res_old` MUST NOT drop or reclaim!
+            assert_eq(probe_old.drop_count(), 0)
+            assert(weak_old.is_alive())
+            if is_pooled {
+                // 2 live slots: 1 for `res_new`, 1 still pinned by `worker_lease` for `res_old`!
+                assert_eq(mgr.backing_live_slots(), 2)
+                assert_eq(tracker.slots_reclaimed_count(), 0)
+            }
+
+            // Cancel worker task -> unwinds `worker_lease` -> drops `res_old` ONCE & reclaims its slot!
+            scope.cancel()
+            assert(scope.join() == Err(SpawnErr.Canceled))
+            assert_eq(probe_old.drop_count(), 1)
+            assert(!weak_old.is_alive())
+            assert(weak_old.upgrade().is_none())
+            if is_pooled {
+                assert_eq(mgr.backing_live_slots(), 1)
+                assert_eq(tracker.slots_reclaimed_count(), 1)
+            }
+            assert_eq(probe_new.drop_count(), 0)
+        }
+        assert_eq(probe_new.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+        if is_pooled {
+            assert_eq(tracker.slots_reclaimed_count(), 2)
+        }
+    }
+}
+
+// Mode (d): Cross-Manager Ownership Transfer x All 4 Lifecycle Outcomes
+// Generic over BOTH `Src` and `Dst`, so it verifies:
+//   - NormalOwnershipMgr -> NormalOwnershipMgr
+//   - PooledGenMgr       -> PooledGenMgr
+//   - NormalOwnershipMgr -> PooledGenMgr
+//   - PooledGenMgr       -> NormalOwnershipMgr
+fn run_mode_d_cross_manager_transfer[Src: ContractManager, Dst: ContractManager](
+    make_src: @no_suspend fn(i64, DropTracker) -> Src,
+    make_dst: @no_suspend fn(i64, DropTracker) -> Dst,
+) -> void {
+    // Outcome 1: Normal success — atomic transfer, zero drops on move, 1 drop on dst teardown
+    {
+        let tracker = DropTracker.new()
+        let (move res, move probe) = tracker.make_resource(401, 900)
+        let mut dst = make_dst(4, tracker)
+        let mut h_dst = empty_handle()
+        {
+            let mut src = make_src(4, tracker)
+            let h_src = src.admit_owned(move res) catch { assert(false); return }
+            assert_eq(src.live_entries(), 1)
+            assert_eq(src.backing_live_slots(), 1)
+            assert_eq(dst.live_entries(), 0)
+
+            h_dst = fallible_cross_manager_transfer(mut src, mut dst, h_src, false, false) catch {
+                assert(false)
+                return
+            }
+            // Source relinquished ownership cleanly; dest owns it; ZERO drops occurred!
+            assert_eq(src.live_entries(), 0)
+            assert_eq(src.backing_live_slots(), 0)
+            assert(is_stale_void(src.validate_handle(h_src)))
+            assert_eq(dst.live_entries(), 1)
+            assert_eq(dst.backing_live_slots(), 1)
+            assert_eq(probe.drop_count(), 0)
+            assert_eq(tracker.dropped_count(), 0)
+        }
+        // Source is destroyed; transferred resource in `dst` MUST still be alive & intact!
+        assert_eq(probe.drop_count(), 0)
+        assert_eq(dst.read_borrow(h_dst, |v: i64| -> i64 { v }) catch { -1 }, 900)
+        drop(move dst)
+        assert_eq(probe.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 2: Pre-commit failure (explicit rejection AND full destination)
+    {
+        let tracker = DropTracker.new()
+        let (move res_src, move probe_src) = tracker.make_resource(402, 910)
+        let (move res_blk, move probe_blk) = tracker.make_resource(403, 911)
+        {
+            let mut src = make_src(2, tracker)
+            let mut dst = make_dst(1, tracker)
+            let h_src = src.admit_owned(move res_src) catch { assert(false); return }
+            let _ = dst.admit_owned(move res_blk) catch { assert(false); return }
+
+            // Explicit pre-commit failure: src still owns intact resource.
+            let pre = fallible_cross_manager_transfer(mut src, mut dst, h_src, true, false)
+            assert(match pre { Err(ContractErr.PreCommitRejected) => true, _ => false })
+            assert_eq(src.live_entries(), 1)
+            assert_eq(src.backing_live_slots(), 1)
+            assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 910)
+            assert_eq(tracker.dropped_count(), 0)
+
+            // Destination full: pre-commit capacity check fails cleanly, src keeps ownership!
+            let full = fallible_cross_manager_transfer(mut src, mut dst, h_src, false, false)
+            assert(match full { Err(ContractErr.CapacityExceeded) => true, _ => false })
+            assert_eq(src.live_entries(), 1)
+            assert_eq(src.backing_live_slots(), 1)
+            assert_eq(dst.live_entries(), 1)
+            assert_eq(dst.backing_live_slots(), 1)
+            assert_eq(src.read_borrow(h_src, |v: i64| -> i64 { v }) catch { -1 }, 910)
+            assert_eq(tracker.dropped_count(), 0)
+        }
+        assert_eq(probe_src.drop_count(), 1)
+        assert_eq(probe_blk.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 3: Post-commit failure (`Err` AND `isolate` trap AFTER commit to dst)
+    {
+        let tracker = DropTracker.new()
+        let (move res_err, move probe_err) = tracker.make_resource(404, 920)
+        {
+            let mut src = make_src(2, tracker)
+            let h_src = src.admit_owned(move res_err) catch { assert(false); return }
+            {
+                let mut dst = make_dst(2, tracker)
+                let post = fallible_cross_manager_transfer(mut src, mut dst, h_src, false, true)
+                assert(match post { Err(ContractErr.PostCommitFailed) => true, _ => false })
+                // Commit already happened: src has 0 live, dst has 1 live!
+                assert_eq(src.live_entries(), 0)
+                assert_eq(src.backing_live_slots(), 0)
+                assert_eq(dst.live_entries(), 1)
+                assert_eq(dst.backing_live_slots(), 1)
+                assert_eq(probe_err.drop_count(), 0)
+            }
+            // Dest scope exited -> resource dropped ONCE by dst!
+            assert_eq(probe_err.drop_count(), 1)
+        }
+        // Source scope exited -> MUST NOT double-drop!
+        assert_eq(probe_err.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 1)
+        assert_eq(tracker.double_drop_count(), 0)
+
+        // Post-commit trap inside `isolate`: commit transfers to `dst`, then traps;
+        // `dst` cleans up ONCE on scope exit and `src2` MUST NOT double-drop!
+        let (move res_trap, move probe_trap) = tracker.make_resource(405, 925)
+        let mut src2 = make_src(2, tracker)
+        let h_src2 = src2.admit_owned(move res_trap) catch { assert(false); return }
+        {
+            let mut dst = make_dst(2, tracker)
+            let src2_addr = unsafe { builtin.addr(builtin.stack_addr(src2)) }
+            let dst_addr = unsafe { builtin.addr(builtin.stack_addr(dst)) }
+            let trapped = isolate(|| -> void {
+                let s_ptr = unsafe { ptr.from_addr[*mut Src](src2_addr) }
+                let d_ptr = unsafe { ptr.from_addr[*mut Dst](dst_addr) }
+                assert(unsafe { (*s_ptr).validate_handle(h_src2) }.is_ok())
+                assert(unsafe { (*d_ptr).can_admit() })
+                let moved = unsafe { (*s_ptr).take_for_transfer(h_src2) } catch {
+                    assert(false)
+                    return
+                }
+                let _ = unsafe { (*d_ptr).admit_owned(move moved) } catch {
+                    assert(false)
+                    return
+                }
+                assert_eq(unsafe { (*d_ptr).live_entries() }, 1)
+                assert_msg(false, "post-commit transfer trap in dest")
+            })
+            assert(trapped.is_err())
+            assert_eq(src2.live_entries(), 0)
+            assert_eq(src2.backing_live_slots(), 0)
+            assert_eq(dst.live_entries(), 1)
+            assert_eq(dst.backing_live_slots(), 1)
+        }
+        assert_eq(probe_trap.drop_count(), 1)
+        drop(move src2)
+        assert_eq(probe_trap.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+
+    // Outcome 4: Task cancellation / scope unwind + generation reuse (ABA)
+    {
+        let tracker = DropTracker.new()
+        let (move res_x, move probe_x) = tracker.make_resource(406, 930)
+        let (move res_reuse, move probe_reuse) = tracker.make_resource(407, 931)
+        let mut src = make_src(2, tracker)
+        let h_src = src.admit_owned(move res_x) catch { assert(false); return }
+
+        let mut dst = make_dst(2, tracker)
+        let h_dst = fallible_cross_manager_transfer(mut src, mut dst, h_src, false, false) catch {
+            assert(false)
+            return
+        }
+        assert_eq(src.live_entries(), 0)
+        assert_eq(src.backing_live_slots(), 0)
+
+        // Move `dst` (owning the transferred resource) into a cancellable TaskScope worker.
+        let ready = Channel[i64].new(1)
+        defer ready.destroy()
+        let gate = Channel[i64].new(1)
+        defer gate.destroy()
+        let task_mgr = TaskMgr.isolated(2, 4)
+        defer task_mgr.destroy()
+        let scope = TaskScope.new(task_mgr, Deadline.none())
+        defer scope.destroy()
+
+        assert(scope.spawn(move || {
+            let held_dst = move dst
+            assert_eq(held_dst.read_borrow(h_dst, |v: i64| -> i64 { v }) catch { -1 }, 930)
+            ready.send(1) catch { assert(false) }
+            let _ = gate.recv()
+            let limit = monotonic_now_ns() + 1000000000
+            while !is_canceled() && monotonic_now_ns() < limit {}
+        }).is_ok())
+
+        assert_eq(ready.recv() catch { 0 }, 1)
+
+        // Reuse vacated slot in `src` while worker holds `dst` -> stale `h_src` rejected (ABA)!
+        let h_reused = src.force_reuse_cycle(move res_reuse) catch { assert(false); return }
+        assert_eq(h_reused.slot_index, h_src.slot_index)
+        assert(is_stale_void(src.validate_handle(h_src)))
+        assert(is_stale(src.read_borrow(h_src, |v: i64| -> i64 { v })))
+        assert_eq(src.read_borrow(h_reused, |v: i64| -> i64 { v }) catch { -1 }, 931)
+
+        // Cancel worker: `dst` unwinds and drops `res_x` ONCE; `src`'s `res_reuse` survives!
+        scope.cancel()
+        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert_eq(probe_x.drop_count(), 1)
+        assert_eq(probe_reuse.drop_count(), 0)
+        assert_eq(src.read_borrow(h_reused, |v: i64| -> i64 { v }) catch { -1 }, 931)
+
+        drop(move src)
+        assert_eq(probe_reuse.drop_count(), 1)
+        assert_eq(tracker.dropped_count(), 2)
+        assert_eq(tracker.double_drop_count(), 0)
+    }
+}
+
+@no_suspend
+fn make_normal_mgr(cap: i64, _tracker: DropTracker) -> NormalOwnershipMgr {
+    return NormalOwnershipMgr.new(cap)
+}
+
+@no_suspend
+fn make_pooled_mgr(cap: i64, tracker: DropTracker) -> PooledGenMgr {
+    return PooledGenMgr.new(cap, tracker)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Shared Black-Box Conformance Tests (16 Matrix Cells x 2 Managers + Cross)
+// ---------------------------------------------------------------------------
+
+@test("Mode (a) Short Borrow x 4 Outcomes — NormalOwnershipMgr")
+fn test_mode_a_short_borrow_normal() {
+    run_mode_a_short_borrow[NormalOwnershipMgr](make_normal_mgr)
+}
+
+@test("Mode (a) Short Borrow x 4 Outcomes — PooledGenMgr")
+fn test_mode_a_short_borrow_pooled() {
+    run_mode_a_short_borrow[PooledGenMgr](make_pooled_mgr)
+}
+
+@test("Mode (b) Independent Copy x 4 Outcomes — NormalOwnershipMgr")
+fn test_mode_b_independent_copy_normal() {
+    run_mode_b_independent_copy[NormalOwnershipMgr](make_normal_mgr)
+}
+
+@test("Mode (b) Independent Copy x 4 Outcomes — PooledGenMgr")
+fn test_mode_b_independent_copy_pooled() {
+    run_mode_b_independent_copy[PooledGenMgr](make_pooled_mgr)
+}
+
+@test("Mode (c) Lease / Ref-Counted Hold x 4 Outcomes — NormalOwnershipMgr")
+fn test_mode_c_lease_hold_normal() {
+    run_mode_c_lease_hold[NormalOwnershipMgr](make_normal_mgr, false)
+}
+
+@test("Mode (c) Lease / Ref-Counted Hold x 4 Outcomes — PooledGenMgr (slot pinned until last lease)")
+fn test_mode_c_lease_hold_pooled() {
+    run_mode_c_lease_hold[PooledGenMgr](make_pooled_mgr, true)
+}
+
+@test("Mode (d) Cross-Manager Transfer x 4 Outcomes — Normal -> Normal")
+fn test_mode_d_transfer_normal_to_normal() {
+    run_mode_d_cross_manager_transfer[NormalOwnershipMgr, NormalOwnershipMgr](make_normal_mgr, make_normal_mgr)
+}
+
+@test("Mode (d) Cross-Manager Transfer x 4 Outcomes — Pooled -> Pooled")
+fn test_mode_d_transfer_pooled_to_pooled() {
+    run_mode_d_cross_manager_transfer[PooledGenMgr, PooledGenMgr](make_pooled_mgr, make_pooled_mgr)
+}
+
+@test("Mode (d) Cross-Manager Transfer x 4 Outcomes — Normal -> Pooled (heterogeneous)")
+fn test_mode_d_transfer_normal_to_pooled() {
+    run_mode_d_cross_manager_transfer[NormalOwnershipMgr, PooledGenMgr](make_normal_mgr, make_pooled_mgr)
+}
+
+@test("Mode (d) Cross-Manager Transfer x 4 Outcomes — Pooled -> Normal (heterogeneous)")
+fn test_mode_d_transfer_pooled_to_normal() {
+    run_mode_d_cross_manager_transfer[PooledGenMgr, NormalOwnershipMgr](make_pooled_mgr, make_normal_mgr)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Direct Public Stdlib Contract Regressions:
+//    - Vec.with_capacity_in (ArenaMgr vs PoolMgr) under transfer, trap & cancel
+//    - FrozenVersionSlot / FrozenLease with pooled slot pinning across cancel
+//    - EpochDomain / EpochLease with pooled slot pinning across publisher drop
+//    - ScopeArena.step + ScopeView generational ABA & unwind cleanup
+// ---------------------------------------------------------------------------
+
+@test("Vec.with_capacity_in ArenaMgr <-> PoolMgr transfer, trap unwind, and task cancel")
+fn test_vec_buffer_manager_transfer_and_cancel() {
+    let tracker = DropTracker.new()
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let pool = PoolMgr.new(512, 8)
+    defer pool.destroy()
+
+    // 1. Move elements from ArenaMgr-backed Vec into PoolMgr-backed Vec, then cancel worker.
+    let (move r1, move p1) = tracker.make_resource(801, 10)
+    let (move r2, move p2) = tracker.make_resource(802, 20)
+    let mut v_arena = Vec[TrackedResource].with_capacity_in(4, arena)
+    v_arena.push(move r1)
+    v_arena.push(move r2)
+
+    let mut v_pool = Vec[TrackedResource].with_capacity_in(4, pool)
+    assert_eq(pool.live_slots(), 2) // manager header + backing buffer slot
+    while let Some(move item) = v_arena.pop() {
+        v_pool.push(move item)
+    }
+    drop(move v_arena)
+    assert_eq(tracker.dropped_count(), 0)
+    assert_eq(v_pool.len(), 2)
+    assert_eq(pool.live_slots(), 2)
+
+    // Move PoolMgr-backed Vec into a cancellable task scope; cancel must drop elements & reclaim pool slots!
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let task_mgr = TaskMgr.isolated(2, 4)
+    defer task_mgr.destroy()
+    let scope = TaskScope.new(task_mgr, Deadline.none())
+    defer scope.destroy()
+
+    assert(scope.spawn(move || {
+        let held_vec = move v_pool
+        assert_eq(held_vec.len(), 2)
+        ready.send(1) catch { assert(false) }
+        let _ = gate.recv()
+        let limit = monotonic_now_ns() + 1000000000
+        while !is_canceled() && monotonic_now_ns() < limit {}
+    }).is_ok())
+
+    assert_eq(ready.recv() catch { 0 }, 1)
+    scope.cancel()
+    assert(scope.join() == Err(SpawnErr.Canceled))
+    assert_eq(p1.drop_count(), 1)
+    assert_eq(p2.drop_count(), 1)
+    assert_eq(pool.live_slots(), 0)
+    assert_eq(tracker.double_drop_count(), 0)
+
+    // 2. Trap unwind inside `isolate` with PoolMgr-backed Vec reclaims all slots and drops once.
+    let (move r3, move p3) = tracker.make_resource(803, 30)
+    {
+        let mut vp = Vec[TrackedResource].with_capacity_in(4, pool)
+        let mut r3_box: Option[TrackedResource] = Some(move r3)
+        let r3_addr = unsafe { builtin.addr(builtin.stack_addr(r3_box)) }
+        let vp_addr = unsafe { builtin.addr(builtin.stack_addr(vp)) }
+        let trapped = isolate(|| -> void {
+            let vp_ptr = unsafe { ptr.from_addr[*mut Vec[TrackedResource]](vp_addr) }
+            let Some(move owned_r3) = take_opt_from_addr[TrackedResource](r3_addr) else {
+                assert(false)
+                return
+            }
+            unsafe { (*vp_ptr).push(move owned_r3) }
+            assert_eq(pool.live_slots(), 2)
+            assert_msg(false, "pooled vec trap unwind")
+        })
+        assert(trapped.is_err())
+        assert_eq(pool.live_slots(), 2)
+    }
+    assert_eq(p3.drop_count(), 1)
+    assert_eq(pool.live_slots(), 0)
+    assert_eq(tracker.dropped_count(), 3)
+    assert_eq(tracker.double_drop_count(), 0)
+}
+
+@unique
+struct PooledVersionPayload {
+    shared: SharedHandle[TrackedResource],
+}
+
+impl VersionSlotValue for PooledVersionPayload {
+    pub fn retain_version(self) -> PooledVersionPayload {
+        return PooledVersionPayload { shared: self.shared.clone_handle() }
+    }
+
+    pub fn release_version(move self) -> void {
+        drop(move self)
+    }
+}
+
+@test("FrozenVersionSlot lease pins pooled slot across publish + cancel until last lease drops")
+fn test_frozen_version_slot_pooled_lease_and_cancel() {
+    let tracker = DropTracker.new()
+    let pool_mgr = PoolMgr.new(64, 4)
+    let pool_gate = SyncAtomicI64.new(0)
+    let reclaimed = tracker.slots_reclaimed.retain()
+    let backing = Arc[PoolBackingOwner].new(PoolBackingOwner {
+        pool: pool_mgr,
+        gate: pool_gate.retain(),
+        reclaimed: reclaimed.retain(),
+    })
+
+    let (move v1_raw, move p1) = tracker.make_resource(901, 1000)
+    let mut v1_res = move v1_raw
+    let pin1 = PoolSlotPin.try_acquire(backing, pool_mgr, pool_gate, reclaimed) catch { assert(false); return }
+    v1_res.attach_pool_slot(move pin1)
+    let v1 = PooledVersionPayload { shared: SharedHandle[TrackedResource].new(move v1_res) }
+
+    let (move v2_raw, move p2) = tracker.make_resource(902, 2000)
+    let mut v2_res = move v2_raw
+    let pin2 = PoolSlotPin.try_acquire(backing, pool_mgr, pool_gate, reclaimed) catch { assert(false); return }
+    v2_res.attach_pool_slot(move pin2)
+    let v2 = PooledVersionPayload { shared: SharedHandle[TrackedResource].new(move v2_res) }
+
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 2)
+    {
+        let slot = FrozenVersionSlot[PooledVersionPayload].new(ByteSize.b(256), move v1, ByteSize.b(64)) catch {
+            assert(false)
+            return
+        }
+        let lease_v1 = slot.acquire_lease() catch { assert(false); return }
+
+        // Worker holds `lease_v1` across v2 publish and slot close until cancelled!
+        let ready = Channel[i64].new(1)
+        defer ready.destroy()
+        let gate = Channel[i64].new(1)
+        defer gate.destroy()
+        let task_mgr = TaskMgr.isolated(2, 4)
+        defer task_mgr.destroy()
+        let scope = TaskScope.new(task_mgr, Deadline.none())
+        defer scope.destroy()
+
+        assert(scope.spawn(move || {
+            let held_lease = move lease_v1
+            let snap = held_lease.get()
+            let got = read_shared_resource(snap.shared) catch { -1 }
+            assert_eq(got, 1000)
+            drop(move snap)
+            ready.send(1) catch { assert(false) }
+            let _ = gate.recv()
+            let limit = monotonic_now_ns() + 1000000000
+            while !is_canceled() && monotonic_now_ns() < limit {}
+        }).is_ok())
+
+        assert_eq(ready.recv() catch { 0 }, 1)
+
+        // Publish v2 while v1 lease is still held -> both pooled slots MUST remain live!
+        let epoch2 = slot.publish(move v2, ByteSize.b(64)) catch { assert(false); 0 }
+        assert_eq(epoch2, 2)
+        assert_eq(p1.drop_count(), 0)
+        assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 2)
+
+        // Cancel worker -> `lease_v1` unwinds -> v1 drops ONCE and reclaims its PoolMgr slot!
+        scope.cancel()
+        assert(scope.join() == Err(SpawnErr.Canceled))
+        assert_eq(p1.drop_count(), 1)
+        assert_eq(p2.drop_count(), 0)
+        assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 1)
+        assert_eq(tracker.slots_reclaimed_count(), 1)
+
+        // Slot closes cleanly -> v2 drops ONCE and reclaims its PoolMgr slot!
+        assert(slot.close().is_ok())
+        assert(match slot.acquire_lease() { Err(VersionSlotErr.SlotClosed) => true, _ => false })
+        assert_eq(p2.drop_count(), 1)
+        assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 0)
+    }
+    assert_eq(tracker.dropped_count(), 2)
+    assert_eq(tracker.double_drop_count(), 0)
+    assert_eq(tracker.slots_reclaimed_count(), 2)
+    drop(move backing)
+}
+
+@test("EpochDomain lease pins pooled slot after publisher drop until last lease releases")
+fn test_epoch_domain_pooled_slot_pinning() {
+    let tracker = DropTracker.new()
+    let pool_mgr = PoolMgr.new(64, 4)
+    let pool_gate = SyncAtomicI64.new(0)
+    let reclaimed = tracker.slots_reclaimed.retain()
+    let backing = Arc[PoolBackingOwner].new(PoolBackingOwner {
+        pool: pool_mgr,
+        gate: pool_gate.retain(),
+        reclaimed: reclaimed.retain(),
+    })
+
+    let (move r1_raw, move p1) = tracker.make_resource(951, 11)
+    let mut r1 = move r1_raw
+    r1.attach_pool_slot(PoolSlotPin.try_acquire(backing, pool_mgr, pool_gate, reclaimed) catch { assert(false); return })
+    let (move r2_raw, move p2) = tracker.make_resource(952, 22)
+    let mut r2 = move r2_raw
+    r2.attach_pool_slot(PoolSlotPin.try_acquire(backing, pool_mgr, pool_gate, reclaimed) catch { assert(false); return })
+
+    let mut domain = EpochDomain[TrackedResource].new(move r1) catch { assert(false); return }
+    let reader = domain.reader()
+    let pinned_old = reader.load()
+    let _ = domain.publish(move r2) catch { assert(false); 0 }
+    assert_eq(domain.try_reclaim(), 0)
+    assert_eq(p1.drop_count(), 0)
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 2)
+
+    // Drop publisher domain while `pinned_old` and `reader` still exist!
+    drop(move domain)
+    assert_eq(p1.drop_count(), 0)
+    assert_eq(p2.drop_count(), 0)
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 2)
+
+    // Release `pinned_old` -> r1 drops once & reclaims slot 1; r2 stays pinned by `reader`.
+    assert_eq(pinned_old.read[i64](|r: TrackedResource| -> i64 { r.value }), 11)
+    drop(move pinned_old)
+    assert_eq(p1.drop_count(), 1)
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 1)
+
+    let latest = reader.load()
+    assert_eq(latest.read[i64](|r: TrackedResource| -> i64 { r.value }), 22)
+    drop(move reader)
+    assert_eq(p2.drop_count(), 0)
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 1)
+
+    // Release last lease -> r2 drops once & reclaims slot 2!
+    drop(move latest)
+    assert_eq(p2.drop_count(), 1)
+    assert_eq(pooled_backing_live_slots(pool_mgr, pool_gate), 0)
+    assert_eq(tracker.dropped_count(), 2)
+    assert_eq(tracker.double_drop_count(), 0)
+    assert_eq(tracker.slots_reclaimed_count(), 2)
+    drop(move backing)
+}
+
+@test("ScopeArena drop-list, trap unwind, and ScopeView ABA rejection")
+fn test_scope_arena_step_trap_and_aba_rejection() {
+    let tracker = DropTracker.new()
+    let (move r1, move p1) = tracker.make_resource(981, 314)
+    let (move r2, move p2) = tracker.make_resource(982, 628)
+    let (move r3, move p3) = tracker.make_resource(983, 942)
+
+    let mut arena = ScopeArena.named(4096, "step-aba") catch { assert(false); return }
+    let ref1 = arena.alloc[TrackedResource](move r1) catch { assert(false); return }
+    let pod1 = arena.alloc_pod[i64](314) catch { assert(false); return }
+    let view = arena.view() catch { assert(false); return }
+    assert_eq(arena.read[TrackedResource, i64](ref1, |r: TrackedResource| -> i64 { r.value }) catch { -1 }, 314)
+    assert_eq(view.get[i64](pod1) catch { -1 }, 314)
+
+    // `step` resets the arena cleanly, running the drop list once and bumping generation.
+    let step_val = arena.step(|| -> i64 { return 77 })
+    assert_eq(step_val, 77)
+    assert_eq(p1.drop_count(), 1)
+
+    // Stale handles from before reset MUST fail cleanly (ABA rejected)!
+    assert(match arena.read[TrackedResource, i64](ref1, |r: TrackedResource| -> i64 { r.value }) {
+        Err(ArenaErr.StaleHandle) => true,
+        _ => false,
+    })
+    assert(match view.get[i64](pod1) {
+        Err(ArenaErr.StaleHandle) => true,
+        _ => false,
+    })
+
+    // Trap unwind of a ScopeArena inside `isolate` drops its owned items once on teardown!
+    {
+        let mut local_arena = ScopeArena.named(4096, "trap-unwind") catch { assert(false); return }
+        let mut r3_box: Option[TrackedResource] = Some(move r3)
+        let r3_addr = unsafe { builtin.addr(builtin.stack_addr(r3_box)) }
+        let la_addr = unsafe { builtin.addr(builtin.stack_addr(local_arena)) }
+        let trapped = isolate(|| -> void {
+            let la_ptr = unsafe { ptr.from_addr[*mut ScopeArena](la_addr) }
+            let Some(move owned_r3) = take_opt_from_addr[TrackedResource](r3_addr) else {
+                assert(false)
+                return
+            }
+            let _ = unsafe { (*la_ptr).alloc[TrackedResource](move owned_r3) } catch { assert(false); return }
+            assert_msg(false, "scope arena trap unwind")
+        })
+        assert(trapped.is_err())
+    }
+    assert_eq(p3.drop_count(), 1)
+
+    // Outer arena remains usable after step; new allocation drops once on teardown.
+    let ref2 = arena.alloc[TrackedResource](move r2) catch { assert(false); return }
+    assert_eq(arena.read[TrackedResource, i64](ref2, |r: TrackedResource| -> i64 { r.value }) catch { -1 }, 628)
+    drop(move arena)
+    drop(move view)
+    assert_eq(p2.drop_count(), 1)
+    assert_eq(tracker.dropped_count(), 3)
+    assert_eq(tracker.double_drop_count(), 0)
+}
