@@ -869,3 +869,586 @@ impl Drop for CausalSlice {
         maps.drop()
     }
 }
+
+// ============================================================================
+// KOV-1879: Build Identity & Strict Causal Event Correlation
+// ============================================================================
+
+/// Immutable build identity stamped onto recordings and symbol tables.
+pub struct BuildIdentity {
+    pub build_id: String,
+    pub code_epoch: String,
+    pub text_rva: u64,
+}
+
+impl BuildIdentity {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(build_id: String, code_epoch: String, text_rva: u64) -> BuildIdentity {
+        return BuildIdentity {
+            build_id: build_id,
+            code_epoch: code_epoch,
+            text_rva: text_rva,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn matches(self, other: BuildIdentity) -> bool {
+        return self.build_id == other.build_id &&
+            self.code_epoch == other.code_epoch &&
+            self.text_rva == other.text_rva
+    }
+}
+
+/// Source-location table entry keyed strictly by `(build_id, site_id)`.
+pub struct SourceLocEntry {
+    pub build_id: String,
+    pub site_id: u32,
+    pub symbol: String,
+    pub file: String,
+    pub line: u32,
+}
+
+/// Strict 4-tuple causal identity key: `(build_id, domain, task_id, resource_gen)`.
+pub struct CausalKey {
+    pub build_id: String,
+    pub domain_id: DomainId,
+    pub task_id: TaskId,
+    pub resource_gen: u64,
+}
+
+impl CausalKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(build_id: String, domain_id: DomainId, task_id: TaskId, resource_gen: u64) -> CausalKey {
+        return CausalKey {
+            build_id: build_id,
+            domain_id: domain_id,
+            task_id: task_id,
+            resource_gen: resource_gen,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn matches(self, other: CausalKey) -> bool {
+        return self.build_id == other.build_id &&
+            self.domain_id.raw == other.domain_id.raw &&
+            self.task_id.raw == other.task_id.raw &&
+            self.resource_gen == other.resource_gen
+    }
+}
+
+/// Captured causal event with recording-level build/worker/resource-generation provenance.
+pub struct RecordedCausalEvent {
+    pub event_id: u64,
+    pub parent_event_id: u64,
+    pub build_id: String,
+    pub worker_id: u32,
+    pub resource_id: u64,
+    pub resource_gen: u64,
+    pub arrival_order: u64,
+    pub record: ObsEventRecord,
+}
+
+impl RecordedCausalEvent {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(
+        event_id: u64,
+        parent_event_id: u64,
+        build_id: String,
+        worker_id: u32,
+        resource_id: u64,
+        resource_gen: u64,
+        arrival_order: u64,
+        record: ObsEventRecord,
+    ) -> RecordedCausalEvent {
+        return RecordedCausalEvent {
+            event_id: event_id,
+            parent_event_id: parent_event_id,
+            build_id: build_id,
+            worker_id: worker_id,
+            resource_id: resource_id,
+            resource_gen: resource_gen,
+            arrival_order: arrival_order,
+            record: record,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn causal_key(self) -> CausalKey {
+        return CausalKey {
+            build_id: self.build_id,
+            domain_id: self.record.domain_id,
+            task_id: self.record.task_id,
+            resource_gen: self.resource_gen,
+        }
+    }
+}
+
+/// Result of resolving `(build_id, site_id)` against a source symbol table.
+@repr(.u8)
+pub enum SourceResolutionStatus {
+    Resolved,
+    BuildIdMismatch,
+    UnknownSite,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn source_resolution_name(status: SourceResolutionStatus) -> String {
+    return match status {
+        SourceResolutionStatus.Resolved => "resolved",
+        SourceResolutionStatus.BuildIdMismatch => "build_id_mismatch",
+        SourceResolutionStatus.UnknownSite => "unknown_site",
+    }
+}
+
+/// Event correlated back to source and its strict `(build_id, domain, task_id, resource_gen)` key.
+pub struct ResolvedCausalNode {
+    pub event_id: u64,
+    pub build_id: String,
+    pub worker_id: u32,
+    pub domain_id: DomainId,
+    pub task_id: TaskId,
+    pub resource_id: u64,
+    pub resource_gen: u64,
+    pub kind: ObsEventKind,
+    pub op: u8,
+    pub site_id: u32,
+    pub resolution: SourceResolutionStatus,
+    pub symbol: String,
+    pub file: String,
+    pub line: u32,
+}
+
+/// Kind of explicitly verified causal edge (never fabricated from wall-clock order).
+@repr(.u8)
+pub enum CausalEdgeKind {
+    ParentEvent,
+    SpanParentChild,
+    WaitToWake,
+    TaskMigration,
+}
+
+/// Directed causal edge verified strictly by identity tuple.
+pub struct CausalEdge {
+    pub from_event_id: u64,
+    pub to_event_id: u64,
+    pub edge_kind: CausalEdgeKind,
+    pub build_id: String,
+    pub domain_id: DomainId,
+    pub task_id: TaskId,
+    pub resource_gen: u64,
+}
+
+/// Explicit reason a causal link could not be closed.
+@repr(.u8)
+pub enum CausalGapReason {
+    MissingParentEvent,
+    MissingParentSpan,
+    MissingWaitBegin,
+    BuildIdMismatch,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn causal_gap_reason_name(reason: CausalGapReason) -> String {
+    return match reason {
+        CausalGapReason.MissingParentEvent => "missing_parent_event",
+        CausalGapReason.MissingParentSpan => "missing_parent_span",
+        CausalGapReason.MissingWaitBegin => "missing_wait_begin",
+        CausalGapReason.BuildIdMismatch => "build_id_mismatch",
+    }
+}
+
+/// Preserved gap record when a parent event/span/wait is missing or mismatched.
+pub struct CausalGap {
+    pub child_event_id: u64,
+    pub expected_parent_id: u64,
+    pub build_id: String,
+    pub domain_id: DomainId,
+    pub task_id: TaskId,
+    pub resource_gen: u64,
+    pub reason: CausalGapReason,
+}
+
+/// Result of correlating a multi-task, cross-worker, out-of-order recording.
+@unique
+pub struct CausalCorrelationReport {
+    pub nodes: Vec[ResolvedCausalNode],
+    pub edges: Vec[CausalEdge],
+    pub gaps: Vec[CausalGap],
+    pub migration_count: u64,
+    pub reused_resource_rejections: u64,
+    pub out_of_order_resolved: u64,
+    pub wall_clock_fabricated_edges: u64,
+}
+
+impl CausalCorrelationReport {
+    pub fn find_node(self, event_id: u64) -> Option[ResolvedCausalNode] {
+        let slice = self.nodes.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].event_id == event_id {
+                return Some(slice[i])
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn has_edge(self, from_id: u64, to_id: u64) -> bool {
+        let slice = self.edges.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].from_event_id == from_id && slice[i].to_event_id == to_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn has_edge_kind(self, from_id: u64, to_id: u64, kind: CausalEdgeKind) -> bool {
+        let slice = self.edges.as_slice()
+        let want: u8 = match kind {
+            CausalEdgeKind.ParentEvent => builtin.truncate[u8](1),
+            CausalEdgeKind.SpanParentChild => builtin.truncate[u8](2),
+            CausalEdgeKind.WaitToWake => builtin.truncate[u8](3),
+            CausalEdgeKind.TaskMigration => builtin.truncate[u8](4),
+        }
+        let mut i: i64 = 0
+        while i < slice.len() {
+            let cur: u8 = match slice[i].edge_kind {
+                CausalEdgeKind.ParentEvent => builtin.truncate[u8](1),
+                CausalEdgeKind.SpanParentChild => builtin.truncate[u8](2),
+                CausalEdgeKind.WaitToWake => builtin.truncate[u8](3),
+                CausalEdgeKind.TaskMigration => builtin.truncate[u8](4),
+            }
+            if slice[i].from_event_id == from_id && slice[i].to_event_id == to_id && cur == want {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn has_gap_for(self, child_event_id: u64, expected_parent_id: u64) -> bool {
+        let slice = self.gaps.as_slice()
+        let mut i: i64 = 0
+        while i < slice.len() {
+            if slice[i].child_event_id == child_event_id &&
+                slice[i].expected_parent_id == expected_parent_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+}
+
+impl Drop for CausalCorrelationReport {
+    fn drop(move self) -> void {
+        let CausalCorrelationReport {
+            nodes: move nodes,
+            edges: move edges,
+            gaps: move gaps,
+            ..
+        } = move self
+        nodes.drop()
+        edges.drop()
+        gaps.drop()
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_wait_begin_op(op: u8) -> bool {
+    return op == wait_wake_op_code(WaitWakeOp.WaitBegin) ||
+        op == wait_wake_op_code(WaitWakeOp.LockContended) ||
+        op == wait_wake_op_code(WaitWakeOp.ChannelBlock) ||
+        op == wait_wake_op_code(WaitWakeOp.IoWait)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn resolve_source_entry(
+    build_id: String,
+    site_id: u32,
+    symbols: []SourceLocEntry,
+) -> (SourceResolutionStatus, String, String, u32) {
+    let mut saw_other_build = false
+    let mut i: i64 = 0
+    while i < symbols.len() {
+        let entry = symbols[i]
+        if entry.site_id == site_id {
+            if entry.build_id == build_id {
+                return (SourceResolutionStatus.Resolved, entry.symbol, entry.file, entry.line)
+            }
+            saw_other_build = true
+        }
+        i += 1
+    }
+    if saw_other_build {
+        return (SourceResolutionStatus.BuildIdMismatch, "", "", 0)
+    }
+    return (SourceResolutionStatus.UnknownSite, "", "", 0)
+}
+
+/// Correlate recorded events strictly by `(build_id, domain, task_id, resource_gen)` back to source.
+///
+/// Hard invariants (KOV-1879):
+/// - Handles cross-worker task migration, reused resource IDs with distinct `resource_gen`,
+///   and out-of-order arrivals across `SPAN`, `WAIT_WAKE`, `MEM`, and `BOUNDARY`.
+/// - Preserves an explicit `CausalGap` whenever a referenced parent event/span/wait is missing
+///   or mismatched across `build_id`.
+/// - NEVER fabricates causality from cross-worker wall-clock (`mono_ns`) or `arrival_order`.
+pub fn correlate_causal_recording(
+    events: []RecordedCausalEvent,
+    symbols: []SourceLocEntry,
+) -> CausalCorrelationReport {
+    let mut nodes = Vec[ResolvedCausalNode].new()
+    let mut edges = Vec[CausalEdge].new()
+    let mut gaps = Vec[CausalGap].new()
+    let mut migration_count: u64 = 0
+    let mut reused_resource_rejections: u64 = 0
+    let mut out_of_order_resolved: u64 = 0
+
+    // Pass 1: Resolve every event's site_id strictly under its own build_id.
+    let mut i: i64 = 0
+    while i < events.len() {
+        let ev = events[i]
+        let (status, sym, file, line) = resolve_source_entry(ev.build_id, ev.record.site_id, symbols)
+        nodes.push(ResolvedCausalNode {
+            event_id: ev.event_id,
+            build_id: ev.build_id,
+            worker_id: ev.worker_id,
+            domain_id: ev.record.domain_id,
+            task_id: ev.record.task_id,
+            resource_id: ev.resource_id,
+            resource_gen: ev.resource_gen,
+            kind: ev.record.kind,
+            op: ev.record.op,
+            site_id: ev.record.site_id,
+            resolution: status,
+            symbol: sym,
+            file: file,
+            line: line,
+        })
+        i += 1
+    }
+
+    // Pass 2: Build explicit causal edges strictly by identity tuples (never wall-clock proximity).
+    i = 0
+    while i < events.len() {
+        let ev = events[i]
+        let ev_key = ev.causal_key()
+
+        // 2a. Explicit parent_event_id correlation (supports out-of-order arrival and worker migration).
+        if ev.parent_event_id != 0 {
+            let mut found_idx: i64 = -1
+            let mut saw_build_mismatch = false
+            let mut j: i64 = 0
+            while j < events.len() {
+                if j != i && events[j].event_id == ev.parent_event_id {
+                    let parent = events[j]
+                    if parent.build_id != ev.build_id {
+                        saw_build_mismatch = true
+                    } else if parent.causal_key().matches(ev_key) {
+                        found_idx = j
+                        break
+                    }
+                }
+                j += 1
+            }
+            if found_idx >= 0 {
+                let parent = events[found_idx]
+                edges.push(CausalEdge {
+                    from_event_id: parent.event_id,
+                    to_event_id: ev.event_id,
+                    edge_kind: CausalEdgeKind.ParentEvent,
+                    build_id: ev.build_id,
+                    domain_id: ev.record.domain_id,
+                    task_id: ev.record.task_id,
+                    resource_gen: ev.resource_gen,
+                })
+                if parent.arrival_order > ev.arrival_order {
+                    out_of_order_resolved += 1
+                }
+                if parent.worker_id != ev.worker_id {
+                    migration_count += 1
+                    edges.push(CausalEdge {
+                        from_event_id: parent.event_id,
+                        to_event_id: ev.event_id,
+                        edge_kind: CausalEdgeKind.TaskMigration,
+                        build_id: ev.build_id,
+                        domain_id: ev.record.domain_id,
+                        task_id: ev.record.task_id,
+                        resource_gen: ev.resource_gen,
+                    })
+                }
+            } else {
+                gaps.push(CausalGap {
+                    child_event_id: ev.event_id,
+                    expected_parent_id: ev.parent_event_id,
+                    build_id: ev.build_id,
+                    domain_id: ev.record.domain_id,
+                    task_id: ev.record.task_id,
+                    resource_gen: ev.resource_gen,
+                    reason: if saw_build_mismatch {
+                        CausalGapReason.BuildIdMismatch
+                    } else {
+                        CausalGapReason.MissingParentEvent
+                    },
+                })
+            }
+        }
+
+        // 2b. SPAN parent_span_id correlation within identical (build_id, domain, task_id, resource_gen).
+        match ev.record.kind {
+            ObsEventKind.Span => {
+                if ev.record.parent_span_id != 0 {
+                    let mut span_parent_idx: i64 = -1
+                    let mut span_build_mismatch = false
+                    let mut j: i64 = 0
+                    while j < events.len() {
+                        if j != i {
+                            let cand = events[j]
+                            let is_span = match cand.record.kind {
+                                ObsEventKind.Span => true,
+                                _ => false,
+                            }
+                            if is_span && cand.record.span_id == ev.record.parent_span_id {
+                                if cand.build_id != ev.build_id {
+                                    span_build_mismatch = true
+                                } else if cand.causal_key().matches(ev_key) {
+                                    span_parent_idx = j
+                                    break
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if span_parent_idx >= 0 {
+                        let parent = events[span_parent_idx]
+                        edges.push(CausalEdge {
+                            from_event_id: parent.event_id,
+                            to_event_id: ev.event_id,
+                            edge_kind: CausalEdgeKind.SpanParentChild,
+                            build_id: ev.build_id,
+                            domain_id: ev.record.domain_id,
+                            task_id: ev.record.task_id,
+                            resource_gen: ev.resource_gen,
+                        })
+                        if parent.arrival_order > ev.arrival_order {
+                            out_of_order_resolved += 1
+                        }
+                        if parent.worker_id != ev.worker_id && ev.parent_event_id != parent.event_id {
+                            migration_count += 1
+                            edges.push(CausalEdge {
+                                from_event_id: parent.event_id,
+                                to_event_id: ev.event_id,
+                                edge_kind: CausalEdgeKind.TaskMigration,
+                                build_id: ev.build_id,
+                                domain_id: ev.record.domain_id,
+                                task_id: ev.record.task_id,
+                                resource_gen: ev.resource_gen,
+                            })
+                        }
+                    } else {
+                        gaps.push(CausalGap {
+                            child_event_id: ev.event_id,
+                            expected_parent_id: ev.record.parent_span_id,
+                            build_id: ev.build_id,
+                            domain_id: ev.record.domain_id,
+                            task_id: ev.record.task_id,
+                            resource_gen: ev.resource_gen,
+                            reason: if span_build_mismatch {
+                                CausalGapReason.BuildIdMismatch
+                            } else {
+                                CausalGapReason.MissingParentSpan
+                            },
+                        })
+                    }
+                }
+            },
+            ObsEventKind.WaitWake => {
+                // 2c. WAIT/WAKE correlation strictly by (build_id, domain, task_id, resource_id, resource_gen).
+                if ev.record.op == wait_wake_op_code(WaitWakeOp.Wake) {
+                    let mut wait_idx: i64 = -1
+                    let mut j: i64 = 0
+                    while j < events.len() {
+                        if j != i {
+                            let cand = events[j]
+                            let is_wait = match cand.record.kind {
+                                ObsEventKind.WaitWake => is_wait_begin_op(cand.record.op),
+                                _ => false,
+                            }
+                            if is_wait && cand.resource_id == ev.resource_id && ev.resource_id != 0 {
+                                if cand.causal_key().matches(ev_key) {
+                                    wait_idx = j
+                                    break
+                                } else {
+                                    // Reused resource_id with mismatched build_id / domain / task_id / resource_gen!
+                                    reused_resource_rejections += 1
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                    if wait_idx >= 0 {
+                        let wait_ev = events[wait_idx]
+                        edges.push(CausalEdge {
+                            from_event_id: wait_ev.event_id,
+                            to_event_id: ev.event_id,
+                            edge_kind: CausalEdgeKind.WaitToWake,
+                            build_id: ev.build_id,
+                            domain_id: ev.record.domain_id,
+                            task_id: ev.record.task_id,
+                            resource_gen: ev.resource_gen,
+                        })
+                        if wait_ev.arrival_order > ev.arrival_order {
+                            out_of_order_resolved += 1
+                        }
+                    } else {
+                        gaps.push(CausalGap {
+                            child_event_id: ev.event_id,
+                            expected_parent_id: ev.resource_id,
+                            build_id: ev.build_id,
+                            domain_id: ev.record.domain_id,
+                            task_id: ev.record.task_id,
+                            resource_gen: ev.resource_gen,
+                            reason: CausalGapReason.MissingWaitBegin,
+                        })
+                    }
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+
+    return CausalCorrelationReport {
+        nodes: move nodes,
+        edges: move edges,
+        gaps: move gaps,
+        migration_count: migration_count,
+        reused_resource_rejections: reused_resource_rejections,
+        out_of_order_resolved: out_of_order_resolved,
+        wall_clock_fabricated_edges: 0,
+    }
+}
