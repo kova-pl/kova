@@ -159,10 +159,38 @@ fn lspq_empty_target() -> LspTargetInfo {
     }
 }
 
+pub fn lspq_collect_dep_pkg_ids(engine: LspQueryEngine, pkg_id: u32, out: DomainVec[u32]) -> void {
+    let visited = DomainMap[i64, bool].with_capacity(16)
+    defer visited.destroy()
+    let _self_v = visited.insert(qdb_i64(pkg_id), true)
+    let queue = DomainVec[u32].with_capacity(16)
+    defer queue.destroy()
+    queue.push(pkg_id)
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.index_get(head)
+        head += 1
+        let cidx = qdb_i64(cur)
+        if cidx < 0 || cidx >= engine.db.pkgs.len() { continue }
+        let rec = engine.db.pkgs.index_get(cidx)
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dep_id = rec.dep_pkg_ids.index_get(di)
+            let didx = qdb_i64(dep_id)
+            if didx >= 0 && didx < engine.db.pkgs.len() && !visited.contains(didx) {
+                let _old = visited.insert(didx, true)
+                out.push(dep_id)
+                queue.push(dep_id)
+            }
+            di += 1
+        }
+    }
+}
+
 fn lspq_resolve_local_func_target(engine: LspQueryEngine, hir: TypedHir, f: HirFunc) -> LspTargetInfo {
+    if f.is_imported || !lspq_is_real_span_file(engine, f.span.file_id) { return lspq_empty_target() }
     let fid = builtin.to[u32](f.span.file_id)
     let fidx = qdb_i64(fid)
-    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(fid)
     let fname = hir.pool.sym_text(f.name_sym)
@@ -178,9 +206,9 @@ fn lspq_resolve_local_func_target(engine: LspQueryEngine, hir: TypedHir, f: HirF
 }
 
 fn lspq_resolve_local_type_target(engine: LspQueryEngine, hir: TypedHir, td: HirTypeDef) -> LspTargetInfo {
+    if td.is_imported || !lspq_is_real_span_file(engine, td.span.file_id) { return lspq_empty_target() }
     let fid = builtin.to[u32](td.span.file_id)
     let fidx = qdb_i64(fid)
-    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(fid)
     let tname = hir.pool.sym_text(td.name_sym)
@@ -195,9 +223,9 @@ fn lspq_resolve_local_type_target(engine: LspQueryEngine, hir: TypedHir, td: Hir
 }
 
 fn lspq_resolve_local_global_target(engine: LspQueryEngine, hir: TypedHir, g: HirGlobal) -> LspTargetInfo {
+    if g.is_imported || !lspq_is_real_span_file(engine, g.span.file_id) { return lspq_empty_target() }
     let fid = builtin.to[u32](g.span.file_id)
     let fidx = qdb_i64(fid)
-    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(fid)
     let gname = hir.pool.sym_text(g.name_sym)
@@ -214,9 +242,9 @@ fn lspq_resolve_local_global_target(engine: LspQueryEngine, hir: TypedHir, g: Hi
 }
 
 fn lspq_resolve_local_field_target(engine: LspQueryEngine, hir: TypedHir, fd: HirFieldDef, owner_name: String) -> LspTargetInfo {
+    if !lspq_is_real_span_file(engine, fd.span.file_id) { return lspq_empty_target() }
     let fid = builtin.to[u32](fd.span.file_id)
     let fidx = qdb_i64(fid)
-    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(fid)
     let fname = hir.pool.sym_text(fd.name_sym)
@@ -232,10 +260,12 @@ fn lspq_resolve_local_field_target(engine: LspQueryEngine, hir: TypedHir, fd: Hi
 }
 
 fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: String, owner_name: String) -> LspTargetInfo {
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let dep_ids = DomainVec[u32].with_capacity(8)
+    defer dep_ids.destroy()
+    lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(di)
+    while di < dep_ids.len() {
+        let dep_id = dep_ids.index_get(di)
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
@@ -243,7 +273,7 @@ fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: St
             let mut fi: i64 = 0
             while fi < dhir.funcs.len() {
                 let df = dhir.funcs.index_get(fi)
-                if !df.is_imported && str_eq(dhir.pool.sym_text(df.name_sym), fn_name) {
+                if !df.is_imported && lspq_is_real_span_file(engine, df.span.file_id) && str_eq(dhir.pool.sym_text(df.name_sym), fn_name) {
                     let df_owner = if df.owner_type_id != HIR_NONE {
                         dhir.pool.sym_text(dhir.pool.type_row(df.owner_type_id).name_sym)
                     } else { "" }
@@ -260,10 +290,12 @@ fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: St
 }
 
 fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: String) -> LspTargetInfo {
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let dep_ids = DomainVec[u32].with_capacity(8)
+    defer dep_ids.destroy()
+    lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(di)
+    while di < dep_ids.len() {
+        let dep_id = dep_ids.index_get(di)
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
@@ -271,7 +303,7 @@ fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: 
             let mut ti: i64 = 0
             while ti < dhir.types.len() {
                 let dt = dhir.types.index_get(ti)
-                if !dt.is_imported && str_eq(dhir.pool.sym_text(dt.name_sym), type_name) {
+                if !dt.is_imported && lspq_is_real_span_file(engine, dt.span.file_id) && str_eq(dhir.pool.sym_text(dt.name_sym), type_name) {
                     return lspq_resolve_local_type_target(engine, dhir, dt)
                 }
                 ti += 1
@@ -283,10 +315,12 @@ fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: 
 }
 
 fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name: String, field_name: String) -> LspTargetInfo {
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let dep_ids = DomainVec[u32].with_capacity(8)
+    defer dep_ids.destroy()
+    lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(di)
+    while di < dep_ids.len() {
+        let dep_id = dep_ids.index_get(di)
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
@@ -294,11 +328,11 @@ fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name
             let mut ti: i64 = 0
             while ti < dhir.types.len() {
                 let dt = dhir.types.index_get(ti)
-                if !dt.is_imported && str_eq(dhir.pool.sym_text(dt.name_sym), owner_name) {
+                if !dt.is_imported && lspq_is_real_span_file(engine, dt.span.file_id) && str_eq(dhir.pool.sym_text(dt.name_sym), owner_name) {
                     let mut fi: i64 = 0
                     while fi < hir_i64(dt.field_len) {
                         let fd = dhir.fields.index_get(hir_i64(dt.field_start) + fi)
-                        if str_eq(dhir.pool.sym_text(fd.name_sym), field_name) {
+                        if lspq_is_real_span_file(engine, fd.span.file_id) && str_eq(dhir.pool.sym_text(fd.name_sym), field_name) {
                             return lspq_resolve_local_field_target(engine, dhir, fd, owner_name)
                         }
                         fi += 1
@@ -313,10 +347,12 @@ fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name
 }
 
 fn lspq_resolve_dep_global_target(engine: LspQueryEngine, pkg_id: u32, global_name: String) -> LspTargetInfo {
-    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let dep_ids = DomainVec[u32].with_capacity(8)
+    defer dep_ids.destroy()
+    lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(di)
+    while di < dep_ids.len() {
+        let dep_id = dep_ids.index_get(di)
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
@@ -324,7 +360,7 @@ fn lspq_resolve_dep_global_target(engine: LspQueryEngine, pkg_id: u32, global_na
             let mut gi: i64 = 0
             while gi < dhir.globals.len() {
                 let dg = dhir.globals.index_get(gi)
-                if str_eq(dhir.pool.sym_text(dg.name_sym), global_name) {
+                if !dg.is_imported && lspq_is_real_span_file(engine, dg.span.file_id) && str_eq(dhir.pool.sym_text(dg.name_sym), global_name) {
                     return lspq_resolve_local_global_target(engine, dhir, dg)
                 }
                 gi += 1
@@ -343,10 +379,9 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
     let mut ti: i64 = 0
     while ti < hir.types.len() {
         let td = hir.types.index_get(ti)
-        if td.is_imported { ti += 1; continue }
+        if td.is_imported || !lspq_is_real_span_file(engine, td.span.file_id) { ti += 1; continue }
         let fid = builtin.to[u32](td.span.file_id)
         let fidx = qdb_i64(fid)
-        if fidx < 0 || fidx >= engine.db.files.len() { ti += 1; continue }
         let ft = engine.db.files.index_get(fidx)
         let st = engine.ensure_stream(fid)
         let src_len = byte_len(ft.content)
@@ -374,7 +409,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         while fi < hir_i64(td.field_len) {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             let fname = hir.pool.sym_text(fd.name_sym)
-            if !str_eq(fname, "") {
+            if !str_eq(fname, "") && lspq_is_real_span_file(engine, fd.span.file_id) {
                 let (foff, flen) = lspq_find_name_token(st, fd.span, fname, src_len)
                 let (fsp_s, fsp_l) = lspq_span_bytes(st, fd.span, src_len)
                 let fty = lsp_format_hir_type(hir.pool, fd.type_id, pkg)
@@ -401,7 +436,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
         while vi < hir_i64(td.variant_len) {
             let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
             let vname = hir.pool.sym_text(vd.name_sym)
-            if !str_eq(vname, "") {
+            if !str_eq(vname, "") && lspq_is_real_span_file(engine, vd.span.file_id) {
                 let (voff, vlen) = lspq_find_name_token(st, vd.span, vname, src_len)
                 let (vsp_s, vsp_l) = lspq_span_bytes(st, vd.span, src_len)
                 out.push(LspQuerySymbol {
@@ -429,7 +464,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
     let mut tri: i64 = 0
     while tri < hir.traits.len() {
         let tr = hir.traits.index_get(tri)
-        if tr.is_imported { tri += 1; continue }
+        if tr.is_imported || !lspq_is_real_span_file(engine, tr.span.file_id) { tri += 1; continue }
         let fid = builtin.to[u32](tr.span.file_id)
         let fidx = qdb_i64(fid)
         if fidx >= 0 && fidx < engine.db.files.len() {
@@ -465,6 +500,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
     let mut gi: i64 = 0
     while gi < hir.globals.len() {
         let g = hir.globals.index_get(gi)
+        if g.is_imported || !lspq_is_real_span_file(engine, g.span.file_id) { gi += 1; continue }
         let fid = builtin.to[u32](g.span.file_id)
         let fidx = qdb_i64(fid)
         if fidx >= 0 && fidx < engine.db.files.len() {
@@ -502,13 +538,12 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
     let mut fni: i64 = 0
     while fni < hir.funcs.len() {
         let f = hir.funcs.index_get(fni)
-        if f.is_imported { fni += 1; continue }
+        if f.is_imported || !lspq_is_real_span_file(engine, f.span.file_id) { fni += 1; continue }
         let fname = hir.pool.sym_text(f.name_sym)
         // Skip synthesized internal closure lift functions (`__closure_*`)
         if str_eq(fname, "") || starts_with(fname, "__closure_") { fni += 1; continue }
         let fid = builtin.to[u32](f.span.file_id)
         let fidx = qdb_i64(fid)
-        if fidx < 0 || fidx >= engine.db.files.len() { fni += 1; continue }
         let ft = engine.db.files.index_get(fidx)
         let st = engine.ensure_stream(fid)
         let src_len = byte_len(ft.content)
@@ -543,7 +578,7 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
             while li < hir_i64(body.local_len) {
                 let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
                 let lname = hir.pool.sym_text(loc.name_sym)
-                if !str_eq(lname, "") && !str_eq(lname, "_") {
+                if !str_eq(lname, "") && !str_eq(lname, "_") && lspq_is_real_span_file(engine, loc.span.file_id) {
                     let lfid = builtin.to[u32](loc.span.file_id)
                     let lfidx = qdb_i64(lfid)
                     if lfidx >= 0 && lfidx < engine.db.files.len() {
@@ -581,24 +616,25 @@ fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec
 fn lspq_append_hir_refs(engine: LspQueryEngine, pkg_id: u32, file_id: u32, hir: TypedHir,
                         arena: AstArena, out: DomainVec[LspQueryRef]) -> void {
     let fidx = qdb_i64(file_id)
+    let target_fid16 = builtin.truncate[u16](fidx)
+    if !lspq_is_real_span_file(engine, target_fid16) { return }
     let ft = engine.db.files.index_get(fidx)
     let st = engine.ensure_stream(file_id)
     let src_len = byte_len(ft.content)
-    let target_fid16 = builtin.truncate[u16](fidx)
     let pkg = hir.module.pkg_name
 
     // 1. Walk TypedHir expressions (skipping HIR_EXPR_ERROR safely!)
     let mut ei: i64 = 0
     while ei < hir.exprs.len() {
         let e = hir.exprs.index_get(ei)
-        if e.kind == HIR_EXPR_ERROR || e.span.file_id != target_fid16 { ei += 1; continue }
+        if e.kind == HIR_EXPR_ERROR || hir_is_synthetic_span(e.span) || e.span.file_id != target_fid16 { ei += 1; continue }
 
         if e.kind == HIR_EXPR_LOCAL {
             let lid = e.data0
             if lid != HIR_NONE && hir_i64(lid) < hir.locals.len() {
                 let loc = hir.locals.index_get(hir_i64(lid))
                 let lname = hir.pool.sym_text(loc.name_sym)
-                if !str_eq(lname, "") {
+                if !str_eq(lname, "") && lspq_is_real_span_file(engine, loc.span.file_id) {
                     let (roff, rlen) = lspq_find_name_token(st, e.span, lname, src_len)
                     let lfid = builtin.to[u32](loc.span.file_id)
                     let lfidx = qdb_i64(lfid)
@@ -761,9 +797,10 @@ fn lspq_append_hir_refs(engine: LspQueryEngine, pkg_id: u32, file_id: u32, hir: 
                 let gname = hir.pool.sym_text(g.name_sym)
                 if !str_eq(gname, "") {
                     let (roff, rlen) = lspq_find_name_token(st, e.span, gname, src_len)
-                    let mut target = lspq_resolve_local_global_target(engine, hir, g)
-                    if !target.found || target.file == "" {
-                        target = lspq_resolve_dep_global_target(engine, pkg_id, gname)
+                    let target = if g.is_imported {
+                        lspq_resolve_dep_global_target(engine, pkg_id, gname)
+                    } else {
+                        lspq_resolve_local_global_target(engine, hir, g)
                     }
                     if target.found {
                         out.push(LspQueryRef {
@@ -814,7 +851,7 @@ fn lspq_append_hir_refs(engine: LspQueryEngine, pkg_id: u32, file_id: u32, hir: 
     let mut ni: i64 = 0
     while ni < arena.nodes.len() {
         let nd = arena.nodes.index_get(ni)
-        if nd.kind == AST_TYPE_NAMED {
+        if nd.kind == AST_TYPE_NAMED && !hir_is_synthetic_span(nd.span) {
             let raw = arena.str_at(nd.data0)
             let short = lspq_last_segment(raw)
             let tdid = hir.find_type_by_name(short)
@@ -876,9 +913,12 @@ pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuer
         }
     }
 
+    let dep_ids = DomainVec[u32].with_capacity(8)
+    defer dep_ids.destroy()
+    lspq_collect_dep_pkg_ids(engine, pkg_id, dep_ids)
     let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dep_id = rec.dep_pkg_ids.index_get(di)
+    while di < dep_ids.len() {
+        let dep_id = dep_ids.index_get(di)
         let _ok = engine.db.query_pkg_hir(dep_id)
         let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
         if dhe.has_hir {
