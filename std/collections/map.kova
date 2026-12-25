@@ -949,10 +949,32 @@ impl[K: HashKey, V] HashMap[K, V] {
         return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
     }
 
-    /// Discard entries in constant time while retaining capacity, except for generation rollover.
+    fn drop_live_entries(self, state: MapHeader) -> void {
+        if state.length <= 0 { return }
+        let data = unsafe { keel_typed_buf_data(state.entries) }
+        let stride = contiguous_stride[MapEntry[K, V]]()
+        let total = state.length + state.holes
+        let mut index: i64 = 0
+        while index < total {
+            let slot_ptr = unsafe {
+                ptr.from_addr[*mut MapEntry[K, V]](builtin.lossy_to[usize](data + index * stride))
+            }
+            if unsafe { (*slot_ptr).alive } {
+                unsafe { (*slot_ptr).alive = false }
+                let entry = unsafe { ptr_load[MapEntry[K, V]](data, index) }
+                builtin.drop_in_place[K](entry.key)
+                builtin.drop_in_place[V](entry.value)
+            }
+            index += 1
+        }
+    }
+
+    /// Drop all live entries and clear the map while retaining capacity.
     pub fn clear(mut self) -> void {
         if self.header == 0 { return }
-        self.clear_buckets(map_load_header(self.header))
+        let state = map_load_header(self.header)
+        self.drop_live_entries(state)
+        self.clear_buckets(state)
     }
 
     /// Clean up live key-value pairs in iteration order and retain capacity.
@@ -983,10 +1005,11 @@ impl[K: HashKey, V] HashMap[K, V] {
         }
     }
 
-    /// Discard entries and return to the minimum bucket count, keeping both backing buffers.
+    /// Drop all live entries and return to the minimum bucket count, keeping both backing buffers.
     pub fn reset(mut self) -> void {
         if self.header == 0 { return }
         let mut state = map_load_header(self.header)
+        self.drop_live_entries(state)
         state.capacity = map_min_capacity()
         self.clear_buckets(state)
     }
@@ -1241,6 +1264,7 @@ impl[K: HashKey, V] Drop for HashMap[K, V] {
     fn drop(move self) -> void {
         if self.header == 0 { return }
         let state = map_load_header(self.header)
+        self.drop_live_entries(state)
         unsafe {
             if state.rank_index != 0 {
                 keel_typed_buf_destroy(state.rank_index)
