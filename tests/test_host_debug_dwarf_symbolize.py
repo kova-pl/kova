@@ -175,13 +175,23 @@ fn push_uleb(b: DomainBytes, mut v: u64) {
         if v == 0 { break }
     }
 }
+fn push_sleb(b: DomainBytes, mut v: i64) {
+    while true {
+        let mut byte = v & 0x7f
+        v >>= 7
+        let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0)
+        if !done { byte |= 0x80 }
+        push_u8(b, builtin.lossy_to[u64](byte))
+        if done { break }
+    }
+}
 fn push_cstr(b: DomainBytes, s: String) {
     let n = byte_len(s)
     for i in 0..n { push_u8(b, builtin.lossy_to[u64](byte_at(s, i))) }
     push_u8(b, 0)
 }
 
-fn push_line_program_v4(blob: DomainBytes, filename: String, start_pc: u64, end_pc: u64, line_delta: u64) {
+fn push_line_program_v4(blob: DomainBytes, filename: String, start_pc: u64, end_pc: u64, line_delta: i64) {
     let unit_start = blob.len()
     push_u32(blob, 0)
     push_u16(blob, 4)
@@ -204,7 +214,7 @@ fn push_line_program_v4(blob: DomainBytes, filename: String, start_pc: u64, end_
     patch_u32(blob, hdr_len_pos, builtin.lossy_to[u64](blob.len() - hdr_start))
 
     push_u8(blob, 0); push_uleb(blob, 9); push_u8(blob, 2); push_u64(blob, start_pc)
-    push_u8(blob, 3); push_uleb(blob, line_delta)
+    push_u8(blob, 3); push_sleb(blob, line_delta)
     push_u8(blob, 1)
     push_u8(blob, 0); push_uleb(blob, 9); push_u8(blob, 2); push_u64(blob, end_pc)
     push_u8(blob, 0); push_uleb(blob, 1); push_u8(blob, 1)
@@ -221,6 +231,7 @@ fn test_dwarf_nested_subprogram_and_inlined() {
     // 1: CU (children=1): stmt_list
     // 2: DW_TAG_subprogram (children=1): name, low_pc, high_pc(data4)
     // 3: DW_TAG_inlined_subroutine (children=0): name, low_pc, high_pc(data4), call_file(data1), call_line(data1)
+    // 4: DW_TAG_inlined_subroutine (children=1): name, low_pc, high_pc(data4), call_file(data1), call_line(data1)
     let abbrev_start = blob.len()
     push_uleb(blob, 1); push_uleb(blob, 0x11); push_u8(blob, 1)
     push_uleb(blob, 0x10); push_uleb(blob, 0x17)
@@ -233,6 +244,14 @@ fn test_dwarf_nested_subprogram_and_inlined() {
     push_u8(blob, 0); push_u8(blob, 0)
 
     push_uleb(blob, 3); push_uleb(blob, 0x1d); push_u8(blob, 0)
+    push_uleb(blob, 0x03); push_uleb(blob, 0x08)
+    push_uleb(blob, 0x11); push_uleb(blob, 0x01)
+    push_uleb(blob, 0x12); push_uleb(blob, 0x06)
+    push_uleb(blob, 0x58); push_uleb(blob, 0x0b)
+    push_uleb(blob, 0x59); push_uleb(blob, 0x0b)
+    push_u8(blob, 0); push_u8(blob, 0)
+
+    push_uleb(blob, 4); push_uleb(blob, 0x1d); push_u8(blob, 1)
     push_uleb(blob, 0x03); push_uleb(blob, 0x08)
     push_uleb(blob, 0x11); push_uleb(blob, 0x01)
     push_uleb(blob, 0x12); push_uleb(blob, 0x06)
@@ -254,10 +273,17 @@ fn test_dwarf_nested_subprogram_and_inlined() {
     push_uleb(blob, 2); push_cstr(blob, "outer"); push_u64(blob, 0x1000); push_u32(blob, 0x40)
     //   inner [0x2000, 0x2050) nested inside outer
     push_uleb(blob, 2); push_cstr(blob, "inner"); push_u64(blob, 0x2000); push_u32(blob, 0x50)
-    //     inlined_helper [0x2010, 0x2020) nested inside inner
-    push_uleb(blob, 3); push_cstr(blob, "inlined_helper"); push_u64(blob, 0x2010); push_u32(blob, 0x10)
+    //     inlined_helper [0x2010, 0x2020) nested inside inner (with 2-level nested inlined_leaf)
+    push_uleb(blob, 4); push_cstr(blob, "inlined_helper"); push_u64(blob, 0x2010); push_u32(blob, 0x10)
     push_u8(blob, 1); push_u8(blob, 42)
+    //       inlined_leaf [0x2012, 0x2018) nested inside inlined_helper
+    push_uleb(blob, 3); push_cstr(blob, "inlined_leaf"); push_u64(blob, 0x2012); push_u32(blob, 0x06)
+    push_u8(blob, 1); push_u8(blob, 77)
+    push_u8(blob, 0) // end inlined_helper children
     push_u8(blob, 0) // end inner children
+    //   inlined_after_inner [0x1020, 0x1030) sibling under outer after inner closes
+    push_uleb(blob, 3); push_cstr(blob, "inlined_after_inner"); push_u64(blob, 0x1020); push_u32(blob, 0x10)
+    push_u8(blob, 1); push_u8(blob, 99)
     push_u8(blob, 0) // end outer children
     push_u8(blob, 0) // end CU children
     patch_u32(blob, cu_start, builtin.lossy_to[u64](blob.len() - cu_start - 4))
@@ -269,10 +295,21 @@ fn test_dwarf_nested_subprogram_and_inlined() {
     }
     defer hdd_destroy_object(image)
 
-    // 0x2015 -> [inlined_helper, inner] and NOT outer
+    // 0x2014 -> [inlined_leaf, inlined_helper, inner] and NOT outer (2-level nested inlined chain)
+    let c0 = DomainVec[HddInlineFrame].new()
+    defer c0.drop()
+    let _ = hdd_symbolize(image, 0x2014, c0) catch { assert_msg(false, "0x2014 failed") }
+    assert_eq(c0.len(), 3)
+    assert_eq(c0.index_get(0).function_name, "inlined_leaf")
+    assert_eq(c0.index_get(1).function_name, "inlined_helper")
+    assert_eq(c0.index_get(1).line, 77)
+    assert_eq(c0.index_get(2).function_name, "inner")
+    assert_eq(c0.index_get(2).line, 42)
+
+    // 0x201a -> [inlined_helper, inner] and NOT outer
     let c1 = DomainVec[HddInlineFrame].new()
     defer c1.drop()
-    let _ = hdd_symbolize(image, 0x2015, c1) catch { assert_msg(false, "0x2015 failed") }
+    let _ = hdd_symbolize(image, 0x201a, c1) catch { assert_msg(false, "0x201a failed") }
     assert_eq(c1.len(), 2)
     assert_eq(c1.index_get(0).function_name, "inlined_helper")
     assert_eq(c1.index_get(1).function_name, "inner")
@@ -291,6 +328,15 @@ fn test_dwarf_nested_subprogram_and_inlined() {
     let _ = hdd_symbolize(image, 0x1010, c3) catch { assert_msg(false, "0x1010 failed") }
     assert_eq(c3.len(), 1)
     assert_eq(c3.index_get(0).function_name, "outer")
+
+    // 0x1025 -> [inlined_after_inner, outer] (proves parents.pop() restored outer after inner closed)
+    let c4 = DomainVec[HddInlineFrame].new()
+    defer c4.drop()
+    let _ = hdd_symbolize(image, 0x1025, c4) catch { assert_msg(false, "0x1025 failed") }
+    assert_eq(c4.len(), 2)
+    assert_eq(c4.index_get(0).function_name, "inlined_after_inner")
+    assert_eq(c4.index_get(1).function_name, "outer")
+    assert_eq(c4.index_get(1).line, 99)
 }
 
 @test("DWARF: CU range pruning skips >=100 non-matching CUs, supports DWARF4/5 ranges, asm CU, and line-tables-only")
@@ -305,6 +351,8 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     // 3: CU with ranges (children=1): ranges(sec_offset), stmt_list
     // 4: CU without ranges (asm, children=1): stmt_list
     // 5: CU line-tables-only (children=0): low_pc, high_pc(data4), stmt_list
+    // 6: CU DWARF5 rnglistx (children=1): rnglists_base(sec_offset), ranges(rnglistx), stmt_list
+    // 7: CU with DW_FORM_addr high_pc (children=1): low_pc(addr), high_pc(addr), stmt_list
     let abbrev_start = blob.len()
     push_uleb(blob, 1); push_uleb(blob, 0x11); push_u8(blob, 1)
     push_uleb(blob, 0x11); push_uleb(blob, 0x01)
@@ -333,6 +381,18 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     push_uleb(blob, 0x10); push_uleb(blob, 0x17)
     push_u8(blob, 0); push_u8(blob, 0)
 
+    push_uleb(blob, 6); push_uleb(blob, 0x11); push_u8(blob, 1)
+    push_uleb(blob, 0x74); push_uleb(blob, 0x17)
+    push_uleb(blob, 0x55); push_uleb(blob, 0x23)
+    push_uleb(blob, 0x10); push_uleb(blob, 0x17)
+    push_u8(blob, 0); push_u8(blob, 0)
+
+    push_uleb(blob, 7); push_uleb(blob, 0x11); push_u8(blob, 1)
+    push_uleb(blob, 0x11); push_uleb(blob, 0x01)
+    push_uleb(blob, 0x12); push_uleb(blob, 0x01)
+    push_uleb(blob, 0x10); push_uleb(blob, 0x17)
+    push_u8(blob, 0); push_u8(blob, 0)
+
     push_u8(blob, 0)
     sections.push(HddSection { name: ".debug_abbrev", start: abbrev_start, end: blob.len() })
 
@@ -343,11 +403,17 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     push_u64(blob, 0); push_u64(blob, 0)
     sections.push(HddSection { name: ".debug_ranges", start: ranges_start, end: blob.len() })
 
-    // .debug_rnglists (DWARF5): DW_RLE_start_length (0x07) for [0x6000, 0x6050) and [0x8000, 0x8050)
+    // .debug_rnglists (DWARF5):
+    // offset 0: DW_RLE_start_length (0x07) for [0x6000, 0x6050) and [0x8000, 0x8050)
+    // offset rnglists_base: 4-byte offset table entry [0] -> relative offset 4 (range [0xB000, 0xB050))
     let rnglists_start = blob.len()
     push_u8(blob, 0x07); push_u64(blob, 0x6000); push_uleb(blob, 0x50)
     push_u8(blob, 0x07); push_u64(blob, 0x8000); push_uleb(blob, 0x50)
     push_u8(blob, 0x00) // DW_RLE_end_of_list
+    let rnglists_base = builtin.lossy_to[u64](blob.len() - rnglists_start)
+    push_u32(blob, 4) // offset table entry 0 -> +4 from rnglists_base
+    push_u8(blob, 0x07); push_u64(blob, 0xB000); push_uleb(blob, 0x50)
+    push_u8(blob, 0x00)
     sections.push(HddSection { name: ".debug_rnglists", start: rnglists_start, end: blob.len() })
 
     // .debug_line programs
@@ -358,6 +424,10 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     push_line_program_v4(blob, "d4_ranges.kova", 0x5000, 0x5050, 25)
     let line_d5 = builtin.lossy_to[u64](blob.len() - line_start)
     push_line_program_v4(blob, "d5_rnglists.kova", 0x8000, 0x8050, 35)
+    let line_d5_idx = builtin.lossy_to[u64](blob.len() - line_start)
+    push_line_program_v4(blob, "d5_rnglistx.kova", 0xB000, 0xB050, 55)
+    let line_addr_hi = builtin.lossy_to[u64](blob.len() - line_start)
+    push_line_program_v4(blob, "addr_highpc.kova", 0xC000, 0xC040, 65)
     let line_asm = builtin.lossy_to[u64](blob.len() - line_start)
     push_line_program_v4(blob, "asm_unit.s", 0x9000, 0x9040, 45)
     let line_only = builtin.lossy_to[u64](blob.len() - line_start)
@@ -402,6 +472,22 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     push_uleb(blob, 2); push_cstr(blob, "fn_d5_noncontig"); push_u64(blob, 0x8000); push_u32(blob, 0x50)
     push_u8(blob, 0)
     patch_u32(blob, cu_d5, builtin.lossy_to[u64](blob.len() - cu_d5 - 4))
+
+    // DWARF5 DW_FORM_rnglistx + DW_AT_rnglists_base CU
+    let cu_d5_idx = blob.len()
+    push_u32(blob, 0); push_u16(blob, 5); push_u8(blob, 1); push_u8(blob, 8); push_u32(blob, 0)
+    push_uleb(blob, 6); push_u32(blob, rnglists_base); push_uleb(blob, 0); push_u32(blob, line_d5_idx)
+    push_uleb(blob, 2); push_cstr(blob, "fn_d5_rnglistx"); push_u64(blob, 0xB000); push_u32(blob, 0x50)
+    push_u8(blob, 0)
+    patch_u32(blob, cu_d5_idx, builtin.lossy_to[u64](blob.len() - cu_d5_idx - 4))
+
+    // Contiguous CU with DW_FORM_addr DW_AT_high_pc
+    let cu_addr_hi = blob.len()
+    push_u32(blob, 0); push_u16(blob, 4); push_u32(blob, 0); push_u8(blob, 8)
+    push_uleb(blob, 7); push_u64(blob, 0xC000); push_u64(blob, 0xC040); push_u32(blob, line_addr_hi)
+    push_uleb(blob, 2); push_cstr(blob, "fn_addr_highpc"); push_u64(blob, 0xC000); push_u32(blob, 0x40)
+    push_u8(blob, 0)
+    patch_u32(blob, cu_addr_hi, builtin.lossy_to[u64](blob.len() - cu_addr_hi - 4))
 
     // -gline-tables-only CU: has CU [0xA000, 0xA040) and stmt_list, NO subprogram DIEs
     let cu_lo = blob.len()
@@ -448,6 +534,22 @@ fn test_dwarf_cu_range_pruning_and_fallbacks() {
     assert_eq(cd5.len(), 1)
     assert_eq(cd5.index_get(0).function_name, "fn_d5_noncontig")
     assert_eq(cd5.index_get(0).file, "d5_rnglists.kova")
+
+    // (b3) DWARF5 DW_FORM_rnglistx + DW_AT_rnglists_base CU
+    let cd5x = DomainVec[HddInlineFrame].new()
+    defer cd5x.drop()
+    let _ = hdd_symbolize(image, 0xB020, cd5x) catch { assert_msg(false, "DWARF5 rnglistx failed") }
+    assert_eq(cd5x.len(), 1)
+    assert_eq(cd5x.index_get(0).function_name, "fn_d5_rnglistx")
+    assert_eq(cd5x.index_get(0).file, "d5_rnglistx.kova")
+
+    // (b4) Contiguous CU with DW_FORM_addr DW_AT_high_pc
+    let caddr = DomainVec[HddInlineFrame].new()
+    defer caddr.drop()
+    let _ = hdd_symbolize(image, 0xC020, caddr) catch { assert_msg(false, "DW_FORM_addr high_pc failed") }
+    assert_eq(caddr.len(), 1)
+    assert_eq(caddr.index_get(0).function_name, "fn_addr_highpc")
+    assert_eq(caddr.index_get(0).file, "addr_highpc.kova")
 
     // (c) Assembly CU without CU-level ranges
     let casm = DomainVec[HddInlineFrame].new()

@@ -223,11 +223,14 @@ pub fn cov_expr_add(exprs: DomainVec[CounterBinaryExpr], lhs_encoded: i64, rhs_e
 
 const COV_EVAL_MAX_I64: i64 = 0x7FFFFFFFFFFFFFFF
 const COV_EVAL_MAX_DEPTH: i64 = 256
+const COV_MEMO_UNVISITED: i64 = -2
+const COV_MEMO_VISITING: i64 = -1
 
-fn cov_eval_counter_bounded(
+fn cov_eval_counter_memo(
     encoded: i64,
     phys_counts: DomainVec[i64],
     exprs: DomainVec[CounterBinaryExpr],
+    memo: DomainVec[i64],
     depth: i64
 ) -> i64 {
     if depth > COV_EVAL_MAX_DEPTH {
@@ -251,26 +254,33 @@ fn cov_eval_counter_bounded(
     if idx < 0 || idx >= exprs.len() {
         return 0
     }
+    let slot = idx * 2 + (if tag == COUNTER_TAG_SUB { 1 } else { 0 })
+    let cached = memo.index_get(slot)
+    if cached == COV_MEMO_VISITING {
+        return -1
+    }
+    if cached >= 0 {
+        return cached
+    }
+    let _ = memo.set(slot, COV_MEMO_VISITING)
     let node = exprs.index_get(idx)
-    let lhs_val = cov_eval_counter_bounded(node.lhs_encoded, phys_counts, exprs, depth + 1)
+    let lhs_val = cov_eval_counter_memo(node.lhs_encoded, phys_counts, exprs, memo, depth + 1)
     if lhs_val < 0 {
         return -1
     }
-    let rhs_val = cov_eval_counter_bounded(node.rhs_encoded, phys_counts, exprs, depth + 1)
+    let rhs_val = cov_eval_counter_memo(node.rhs_encoded, phys_counts, exprs, memo, depth + 1)
     if rhs_val < 0 {
         return -1
     }
+    let mut res: i64 = 0
     if tag == COUNTER_TAG_SUB {
         let diff = lhs_val - rhs_val
-        if diff < 0 {
-            return 0
-        }
-        return diff
+        res = if diff < 0 { 0 } else { diff }
+    } else {
+        res = if lhs_val > COV_EVAL_MAX_I64 - rhs_val { COV_EVAL_MAX_I64 } else { lhs_val + rhs_val }
     }
-    if lhs_val > COV_EVAL_MAX_I64 - rhs_val {
-        return COV_EVAL_MAX_I64
-    }
-    return lhs_val + rhs_val
+    let _ = memo.set(slot, res)
+    return res
 }
 
 pub fn cov_eval_counter(
@@ -278,7 +288,33 @@ pub fn cov_eval_counter(
     phys_counts: DomainVec[i64],
     exprs: DomainVec[CounterBinaryExpr]
 ) -> i64 {
-    let v = cov_eval_counter_bounded(encoded, phys_counts, exprs, 0)
+    let tag = encoded & 3
+    let idx = encoded >> 2
+    if tag == COUNTER_TAG_ZERO {
+        return 0
+    }
+    if tag == COUNTER_TAG_REF {
+        if idx < 0 || idx >= phys_counts.len() {
+            return 0
+        }
+        let v = phys_counts.index_get(idx)
+        if v < 0 {
+            return 0
+        }
+        return v
+    }
+    let n = exprs.len()
+    if idx < 0 || idx >= n {
+        return 0
+    }
+    let mut memo = DomainVec[i64].with_capacity(n * 2)
+    defer memo.drop()
+    let mut i: i64 = 0
+    while i < n * 2 {
+        memo.push(COV_MEMO_UNVISITED)
+        i = i + 1
+    }
+    let v = cov_eval_counter_memo(encoded, phys_counts, exprs, memo, 0)
     if v < 0 {
         return 0
     }
