@@ -536,7 +536,7 @@ static void stats_poller_thread(void* raw) {
             keel_ws_worker_stats_t ws = {0};
             CHECK(keel_ws_sched_worker_stats(ctx->sched, i, &ws));
         }
-        atomic_fetch_add_explicit(&ctx->samples, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&ctx->samples, 1, memory_order_release);
     }
 }
 
@@ -553,6 +553,9 @@ static void test_concurrent_park_wakeup_and_stats_poll(void) {
     atomic_init(&ctx.samples, 0);
     keel_os_thread_t poller;
     CHECK(keel_os_thread_start(&poller, stats_poller_thread, &ctx));
+    while (atomic_load_explicit(&ctx.samples, memory_order_acquire) == 0) {
+        keel_wait_spin_yield();
+    }
 
     atomic_uint done;
     enum { ROUNDS = 128, BURST = 12 };
@@ -562,12 +565,14 @@ static void test_concurrent_park_wakeup_and_stats_poll(void) {
             CHECK(keel_ws_sched_spawn(sched, burst_noop_task, &done) == KEEL_SPAWN_OK);
         }
         CHECK(keel_ws_sched_wait_idle(sched, 0));
-        CHECK(atomic_load_explicit(&done, memory_order_acquire) == BURST);
+        unsigned completed = atomic_load_explicit(&done, memory_order_acquire);
+        CHECK(completed == BURST);
     }
 
     atomic_store_explicit(&ctx.stop, true, memory_order_release);
     keel_os_thread_join(poller);
-    CHECK(atomic_load_explicit(&ctx.samples, memory_order_relaxed) > 0);
+    uint_least64_t sampled = atomic_load_explicit(&ctx.samples, memory_order_acquire);
+    CHECK(sampled > 0);
     keel_ws_sched_destroy(sched);
 }
 

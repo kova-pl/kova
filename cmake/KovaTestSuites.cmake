@@ -724,7 +724,11 @@ keel_enable_warnings(kova_obs_safepoint_tests)
 add_test(NAME kova_obs_safepoint_tests COMMAND kova_obs_safepoint_tests)
 
 add_executable(kova_obs_ring_tests tests/rt_c99/test_kova_obs_ring.c)
+target_compile_features(kova_obs_ring_tests PRIVATE c_std_11)
 kova_link_test_runtime(kova_obs_ring_tests)
+if(NOT WIN32)
+    target_link_libraries(kova_obs_ring_tests PRIVATE Threads::Threads)
+endif()
 if(APPLE)
     target_link_options(kova_obs_ring_tests PRIVATE "LINKER:-dead_strip")
 endif()
@@ -981,6 +985,16 @@ if(UNIX)
     set_tests_properties(kova_obs_log_export_tests PROPERTIES TIMEOUT 30)
     add_dependencies(kova_rt_obs_stub_tests kova_obs_log_export_tests)
 endif()
+add_executable(kova_obs_task_envelope_tests runtime/obs/tests/task_envelope_test.c)
+target_compile_features(kova_obs_task_envelope_tests PRIVATE c_std_11)
+kova_link_test_runtime(kova_obs_task_envelope_tests)
+if(NOT WIN32)
+    target_link_libraries(kova_obs_task_envelope_tests PRIVATE Threads::Threads)
+endif()
+keel_enable_warnings(kova_obs_task_envelope_tests)
+add_test(NAME kova_obs_task_envelope_tests COMMAND kova_obs_task_envelope_tests)
+set_tests_properties(kova_obs_task_envelope_tests PROPERTIES TIMEOUT 30)
+add_dependencies(kova_rt_obs_stub_tests kova_obs_task_envelope_tests)
 if(TARGET kova_flight_recorder_tests)
     add_dependencies(kova_rt_obs_stub_tests kova_flight_recorder_tests)
 endif()
@@ -1164,6 +1178,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_tool_dispatch_tests
         kova_hotpatch_v2
         kova_rt_wasm_json_tests
+        kova_obs_ring_tests
+        kova_rt_sched_pressure_tests
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests
         kova_rt_timer_heap_tests
@@ -1171,12 +1187,14 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_http_tls_tests
         kova_rt_select_cancel
         kova_rt_select_budget
+        kova_rt_core_mem_tests
         kova_rt_arena_dma_reclaim_tests
         kova_rt_mem_arena_obs_tests
         kova_rt_debug_tests
         kova_pal_windows_env_tests
         kova_rt_collections_tests
         kova_obs_log_export_tests
+        kova_obs_task_envelope_tests
         kova_rt_os_crypto_tests
         kova_rt_os_crypto_prod_tests
         kova_rt_obs_stub_tests

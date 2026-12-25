@@ -4,6 +4,9 @@
 #include "../../native/task_envelope.h"
 #include "kova/runtime/rt_types.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 
 static void stackful_child(void* arg) {
@@ -66,6 +69,8 @@ static void test_retry_fanout(void) {
     retry_fanout_t fanout = {
         .budget_address = keel_obs_task_envelope_current()->retry_budget_ptr.address,
     };
+    atomic_init(&fanout.start, false);
+    atomic_init(&fanout.spent, 0);
     assert(fanout.budget_address);
     for (unsigned i = 0; i < 8; ++i) {
         assert(keel_vthread_spawn_native(manager, debit_child, &fanout) == KEEL_SPAWN_OK);
@@ -75,7 +80,8 @@ static void test_retry_fanout(void) {
     assert(keel_task_bind_retry_budget(2));
     atomic_store_explicit(&fanout.start, true, memory_order_release);
     assert(keel_vthread_join(manager, 0) == 1);
-    assert(atomic_load(&fanout.spent) == 37);
+    unsigned spent = atomic_load(&fanout.spent);
+    assert(spent == 37);
     assert(keel_task_debit_retry_budget());
     assert(keel_task_debit_retry_budget());
     assert(!keel_task_debit_retry_budget());
@@ -124,4 +130,5 @@ int main(void) {
     test_nested_trace();
     test_retry_fanout();
     test_task_local_push_owned_buffer_failure_frees_buffer();
+    return 0;
 }
