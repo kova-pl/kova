@@ -198,6 +198,7 @@ fn json_repeated_byte(byte: u8) -> u64 {
 
 @no_alloc
 @no_suspend
+@inline(always)
 fn json_marker_for_rep(rep: u64, word: u64) -> u64 {
     let diff = word ^ rep
     let lows = diff & JSON_BYTE_LOWS
@@ -206,6 +207,7 @@ fn json_marker_for_rep(rep: u64, word: u64) -> u64 {
 
 @no_alloc
 @no_suspend
+@inline(always)
 fn json_marker_for_lt_32(word: u64) -> u64 {
     return ~((word | JSON_BYTE_HIGHS) - JSON_BYTE_CONTROL) & JSON_BYTE_HIGHS
 }
@@ -316,8 +318,45 @@ fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
             pos += 1
         }
     }
-    let quote = json_repeated_byte(34)
-    let slash = json_repeated_byte(92)
+    let quote: u64 = 0x2222222222222222
+    let slash: u64 = 0x5c5c5c5c5c5c5c5c
+    while pos + 32 <= input.size {
+        let base = input.address.wrapping_add(pos)
+        let w0 = unsafe { ptr_load[u64](base, 0) }
+        let s0 = json_marker_for_rep(quote, w0) |
+            json_marker_for_rep(slash, w0) |
+            json_marker_for_lt_32(w0) |
+            (w0 & JSON_BYTE_HIGHS)
+        let w1 = unsafe { ptr_load[u64](base, 1) }
+        let s1 = json_marker_for_rep(quote, w1) |
+            json_marker_for_rep(slash, w1) |
+            json_marker_for_lt_32(w1) |
+            (w1 & JSON_BYTE_HIGHS)
+        let w2 = unsafe { ptr_load[u64](base, 2) }
+        let s2 = json_marker_for_rep(quote, w2) |
+            json_marker_for_rep(slash, w2) |
+            json_marker_for_lt_32(w2) |
+            (w2 & JSON_BYTE_HIGHS)
+        let w3 = unsafe { ptr_load[u64](base, 3) }
+        let s3 = json_marker_for_rep(quote, w3) |
+            json_marker_for_rep(slash, w3) |
+            json_marker_for_lt_32(w3) |
+            (w3 & JSON_BYTE_HIGHS)
+        if (s0 | s1 | s2 | s3) == 0 {
+            pos = pos.wrapping_add(32)
+            continue
+        }
+        if s0 == 0 {
+            if s1 != 0 {
+                pos = pos.wrapping_add(8)
+            } else if s2 != 0 {
+                pos = pos.wrapping_add(16)
+            } else {
+                pos = pos.wrapping_add(24)
+            }
+        }
+        break
+    }
     while pos + 8 <= input.size {
         let word = unsafe { ptr_load[u64](input.address + pos, 0) }
         let stop = json_marker_for_rep(quote, word) |

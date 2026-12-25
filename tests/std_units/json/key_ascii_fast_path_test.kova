@@ -1,0 +1,111 @@
+import std.json.{JsonBuilder, JsonPatch, json_get_path, json_valid}
+
+fn assert_path_i64(doc: String, path: String, expected: i64) {
+    let node = json_get_path(doc, path) catch { assert(false); return }
+    let val = node.as_i64() catch { assert(false); return }
+    assert_eq(val, expected)
+}
+
+@test
+fn key_ascii_equal_unequal_and_prefix_length_mismatch() {
+    // Distinct ASCII keys including shared prefixes of differing lengths must be valid.
+    let doc = "{\"a\":1,\"ab\":2,\"abc\":3,\"alpha\":4,\"alpha_2\":5,\"alpha_20\":6}"
+    assert(json_valid(doc))
+
+    // Exact duplicate ASCII keys must be rejected (quoted=true linear path).
+    assert(!json_valid("{\"alpha\":1,\"alpha_2\":2,\"alpha\":3}"))
+    assert(!json_valid("{\"a\":1,\"ab\":2,\"a\":3}"))
+
+    // Wide object (>16 keys, triggers json_hash_quoted_key + hash bucket lookup)
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    for i in 0..24 {
+        b.field_i64(f"prefix_key_{i}", i)
+    }
+    b.field_i64("prefix_key_1", 99)
+    b.end_object()
+    assert(!json_valid(b.finish()))
+
+    // Wide object with distinct prefix-sharing keys must be valid.
+    let mut b2 = JsonBuilder.new()
+    defer b2.close()
+    b2.begin_object()
+    for i in 0..24 {
+        b2.field_i64(f"prefix_key_{i}", i)
+    }
+    b2.field_i64("prefix_key_100", 100)
+    b2.end_object()
+    assert(json_valid(b2.finish()))
+}
+
+@test
+fn key_escaped_ascii_and_unicode_hash_and_match_parity() {
+    // "a" vs "\u0061" in both small (<=16 keys) and wide (>16 keys, hash index) objects.
+    assert(!json_valid("{\"a\":1,\"\\u0061\":2}"))
+
+    let mut wide_esc = JsonBuilder.new()
+    defer wide_esc.close()
+    wide_esc.begin_object()
+    for i in 0..20 {
+        wide_esc.field_i64(f"k{i}", i)
+    }
+    wide_esc.field_i64("a", 1)
+    wide_esc.end_object()
+    let raw = wide_esc.finish()
+    let prefix = raw[0..(raw.len() - 1)]
+    let dup_wide = f"{prefix},\"\\u0061\":2}}"
+    assert(!json_valid(dup_wide))
+
+    // UTF-8 multibyte vs \uXXXX escape ("café" vs "caf\u00e9") in wide object
+    let dup_utf8 = f"{prefix},\"café\":1,\"caf\\u00e9\":2}}"
+    assert(!json_valid(dup_utf8))
+
+    // Surrogate pair escape vs raw UTF-8 4-byte emoji ("😀" vs "\ud83d\ude00") in wide object
+    let dup_surrogate = f"{prefix},\"😀\":1,\"\\ud83d\\ude00\":2}}"
+    assert(!json_valid(dup_surrogate))
+
+    // Non-matching escaped key must remain valid in wide object
+    let ok_wide = f"{prefix},\"café\":1,\"\\ud83d\\ude00\":2,\"\\u0062\":3}}"
+    assert(json_valid(ok_wide))
+}
+
+@test
+fn key_matches_quoted_and_unquoted_modes_exact_equality() {
+    // Exercises both quoted=true (JsonPatch merge on wide object >16 keys) and
+    // quoted=false (json_get_path decoded key lookup) across ASCII, prefix mismatch,
+    // escaped ASCII ("\u0061"), UTF-8 multibyte, surrogate pair, and literal backslash key.
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    for i in 0..18 {
+        b.field_i64(f"k{i}", i)
+    }
+    b.field_i64("alpha", 1)
+    b.field_i64("alpha_2", 2)
+    b.end_object()
+    let base = b.finish()
+    let head = base[0..(base.len() - 1)]
+    let doc = f"{head},\"\\u0061\":10,\"caf\\u00e9\":20,\"\\ud83d\\ude00\":30,\"p\\\\q\":40}}"
+
+    // 1. quoted=false lookup via json_get_path
+    assert_path_i64(doc, "$.alpha", 1)
+    assert_path_i64(doc, "$.alpha_2", 2)
+    assert(json_get_path(doc, "$.alph").is_err())
+    assert_path_i64(doc, "$.a", 10)
+    assert_path_i64(doc, "$[\"café\"]", 20)
+    assert_path_i64(doc, "$[\"😀\"]", 30)
+    assert_path_i64(doc, "$[\"p\\\\q\"]", 40)
+
+    // 2. quoted=true merge patch on wide object (>16 keys triggers hash table + key match)
+    let patch = JsonPatch.parse("{\"alpha\":100,\"a\":110,\"café\":120,\"😀\":130,\"p\\\\q\":140}") catch {
+        assert(false)
+        return
+    }
+    let applied = patch.apply(doc) catch {
+        assert(false)
+        return
+    }
+    let expected = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k10\":10,\"k11\":11,\"k12\":12,\"k13\":13,\"k14\":14,\"k15\":15,\"k16\":16,\"k17\":17,\"alpha\":100,\"alpha_2\":2,\"\\u0061\":110,\"caf\\u00e9\":120,\"\\ud83d\\ude00\":130,\"p\\\\q\":140}"
+    assert_eq(applied, expected)
+}

@@ -1,6 +1,55 @@
 package tests.std_units.text
 
+import std.bytes.{Bytes}
 import std.text.{memchr, memchr2, memchr3, memrchr, memchr_count}
+
+fn ref_memchr(needle: u8, data: []u8) -> Option[i64] {
+    let mut i: i64 = 0
+    while i < data.len() {
+        if data[i] == needle { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn ref_memchr2(n1: u8, n2: u8, data: []u8) -> Option[i64] {
+    let mut i: i64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == n1 || b == n2 { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn ref_memchr3(n1: u8, n2: u8, n3: u8, data: []u8) -> Option[i64] {
+    let mut i: i64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == n1 || b == n2 || b == n3 { return Some(i) }
+        i += 1
+    }
+    return None
+}
+
+fn ref_memrchr(needle: u8, data: []u8) -> Option[i64] {
+    let mut i = data.len()
+    while i > 0 {
+        i -= 1
+        if data[i] == needle { return Some(i) }
+    }
+    return None
+}
+
+fn ref_memchr_count(needle: u8, data: []u8) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < data.len() {
+        if data[i] == needle { count += 1 }
+        i += 1
+    }
+    return count
+}
 
 @test
 fn memchr_vector_block_and_scalar_tail() {
@@ -40,7 +89,6 @@ fn memchr_unrolled_32_byte_positions_and_subslice_alignments() {
         buf[pos] = 46
         pos += 1
     }
-    // Check unaligned subslices across 32B + 16B + scalar boundaries.
     buf[31] = 88
     buf[47] = 89
     buf[79] = 90
@@ -73,7 +121,6 @@ fn memchr_memrchr_and_count_multiple_hits() {
     assert_eq(memrchr(44, buf[0..0]), None)
     assert_eq(memchr_count(44, buf[0..0]), 0)
 
-    // Multiple hits within the same aligned 8-byte word and full 32-byte saturation.
     let mut dense: [70]u8 = [44; 70]
     assert_eq(memchr(44, dense[..]), Some(0))
     assert_eq(memrchr(44, dense[..]), Some(69))
@@ -87,4 +134,112 @@ fn memchr_memrchr_and_count_multiple_hits() {
     assert_eq(memchr(44, dense[8..16]), Some(2))
     assert_eq(memrchr(44, dense[8..16]), Some(5))
     assert_eq(memchr_count(44, dense[8..16]), 4)
+}
+
+@test
+fn memchr_exhaustive_lengths_0_to_135_parity_with_scalar_ref() {
+    let mut buf: [136]u8 = [55; 136]
+    let mut len: i64 = 0
+    while len <= 135 {
+        let slice = buf[0..len]
+        // Not found
+        assert_eq(memchr(99, slice), ref_memchr(99, slice))
+        assert_eq(memchr2(98, 99, slice), ref_memchr2(98, 99, slice))
+        assert_eq(memchr3(97, 98, 99, slice), ref_memchr3(97, 98, 99, slice))
+        assert_eq(memrchr(99, slice), ref_memrchr(99, slice))
+        assert_eq(memchr_count(99, slice), ref_memchr_count(99, slice))
+
+        if len > 0 {
+            // Tail hit
+            buf[len - 1] = 99
+            let tail_slice = buf[0..len]
+            assert_eq(memchr(99, tail_slice), ref_memchr(99, tail_slice))
+            assert_eq(memchr2(98, 99, tail_slice), ref_memchr2(98, 99, tail_slice))
+            assert_eq(memchr3(97, 98, 99, tail_slice), ref_memchr3(97, 98, 99, tail_slice))
+            assert_eq(memrchr(99, tail_slice), ref_memrchr(99, tail_slice))
+            assert_eq(memchr_count(99, tail_slice), ref_memchr_count(99, tail_slice))
+            // Head + tail hit
+            buf[0] = 99
+            let both_slice = buf[0..len]
+            assert_eq(memchr(99, both_slice), ref_memchr(99, both_slice))
+            assert_eq(memrchr(99, both_slice), ref_memrchr(99, both_slice))
+            assert_eq(memchr_count(99, both_slice), ref_memchr_count(99, both_slice))
+            buf[0] = 55
+            buf[len - 1] = 55
+        }
+        len += 1
+    }
+}
+
+@test
+fn memchr_all_32_byte_alignment_offsets_and_special_bytes() {
+    let mut buf: [224]u8 = [42; 224]
+    let specials: [3]u8 = [0, 128, 255]
+    let mut s_idx: i64 = 0
+    while s_idx < 3 {
+        let needle = specials[s_idx]
+        let mut off: i64 = 0
+        while off < 32 {
+            let sub_len: i64 = 160
+            let hit_pos = off + sub_len - 1
+            buf[hit_pos] = needle
+            let sub = buf[off..(off + sub_len)]
+            assert_eq(memchr(needle, sub), Some(sub_len - 1))
+            assert_eq(memrchr(needle, sub), Some(sub_len - 1))
+            assert_eq(memchr_count(needle, sub), 1)
+            // Duplicate needles
+            assert_eq(memchr2(needle, needle, sub), Some(sub_len - 1))
+            assert_eq(memchr3(needle, needle, needle, sub), Some(sub_len - 1))
+            assert_eq(memchr3(1, needle, 1, sub), Some(sub_len - 1))
+            buf[hit_pos] = 42
+            off += 1
+        }
+        s_idx += 1
+    }
+}
+
+@test
+fn memchr_page_end_boundary_no_overread() {
+    let page_size: i64 = 4096
+    let mut buf = Bytes.try_with_capacity(page_size) catch { assert(false); return }
+    defer buf.drop()
+    for i in 0..page_size {
+        buf.push_byte(33) catch { assert(false); return }
+    }
+    let full = buf.as_slice()
+    assert_eq(memchr(0, full), None)
+    assert_eq(memchr2(0, 255, full), None)
+    assert_eq(memchr3(0, 128, 255, full), None)
+    assert_eq(memrchr(0, full), None)
+    assert_eq(memchr_count(33, full), page_size)
+
+    // Slices ending exactly at the 4096-byte page boundary
+    let mut tail_len: i64 = 1
+    while tail_len <= 135 {
+        let sub = full[(page_size - tail_len)..page_size]
+        assert_eq(memchr(255, sub), None)
+        assert_eq(memchr2(128, 255, sub), None)
+        assert_eq(memchr3(0, 128, 255, sub), None)
+        assert_eq(memrchr(255, sub), None)
+        assert_eq(memchr_count(33, sub), tail_len)
+        tail_len += 1
+    }
+}
+
+@test
+fn memchr_count_exceeds_255_and_flush_chunk_no_overflow() {
+    // 40000 bytes > 240 * 128 = 30720 bytes (exercises multi-flush 8-bit accumulator boundary)
+    let n: i64 = 40000
+    let mut buf = Bytes.try_with_capacity(n) catch { assert(false); return }
+    defer buf.drop()
+    for i in 0..n {
+        buf.push_byte(255) catch { assert(false); return }
+    }
+    let slice = buf.as_slice()
+    assert_eq(memchr_count(255, slice), n)
+    assert_eq(memchr_count(0, slice), 0)
+    assert_eq(memchr_count(255, slice[1..n]), n - 1)
+    assert_eq(memchr_count(255, slice[7..(n - 13)]), n - 20)
+    assert_eq(memchr(255, slice), Some(0))
+    assert_eq(memrchr(255, slice), Some(n - 1))
 }
