@@ -20,6 +20,7 @@ pub const VERIFY_STATUS_UNKNOWN: i64 = 2
 pub const VERIFY_STATUS_MISSING_SOLVER: i64 = 3
 pub const VERIFY_STATUS_SOLVER_ERROR: i64 = 4
 pub const VERIFY_STATUS_EMITTED: i64 = 5
+pub const VERIFY_STATUS_TIMEOUT: i64 = 6
 
 pub struct CounterexampleBinding {
     pub name: String,
@@ -47,7 +48,59 @@ pub fn z3_status_name(status: i64) -> String {
     if status == VERIFY_STATUS_UNKNOWN { return "unknown" }
     if status == VERIFY_STATUS_MISSING_SOLVER { return "missing_solver" }
     if status == VERIFY_STATUS_EMITTED { return "emitted" }
+    if status == VERIFY_STATUS_TIMEOUT { return "timeout" }
     return "solver_error"
+}
+
+pub fn z3_probe_solver_version(solver: String) -> String {
+    if solver == "" { return "none" }
+    let mut cmd = Cmd.new(solver) catch { return "unknown" }
+    cmd.push_arg("--version")
+    cmd.set_timeout(Duration.from_millis(2000))
+    cmd.set_max_output_bytes(4096)
+    let out = (move cmd).output() catch { return "unknown" }
+    let stdout_s = out.stdout_str() catch { "" }
+    let first = z3_first_verdict_token(stdout_s)
+    if first != "" { return first }
+    let stderr_s = out.stderr_str() catch { "" }
+    let first_e = z3_first_verdict_token(stderr_s)
+    if first_e != "" { return first_e }
+    return "unknown"
+}
+
+fn z3_reason_indicates_timeout(text: String) -> bool {
+    return contains(text, "timeout") || contains(text, "canceled") || contains(text, "resource out")
+}
+
+fn z3_extract_reason_unknown(text: String) -> String {
+    let needle = ":reason-unknown"
+    let nlen = byte_len(needle)
+    let tlen = byte_len(text)
+    let mut i: i64 = 0
+    while i + nlen <= tlen {
+        if byte_slice(text, i, i + nlen) == needle {
+            let mut j = i + nlen
+            while j < tlen && z3_is_ws(byte_at(text, j)) { j += 1 }
+            if j < tlen && byte_at(text, j) == 34 {
+                j += 1
+                let start = j
+                while j < tlen && byte_at(text, j) != 34 { j += 1 }
+                if j > start {
+                    return trim(byte_slice(text, start, j))
+                }
+            } else {
+                let start = j
+                while j < tlen && byte_at(text, j) != 41 && byte_at(text, j) != 10 && byte_at(text, j) != 13 {
+                    j += 1
+                }
+                if j > start {
+                    return trim(byte_slice(text, start, j))
+                }
+            }
+        }
+        i += 1
+    }
+    return ""
 }
 
 fn z3_find_on_path(binary_name: String) -> Option[String] {
@@ -268,7 +321,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
     let elapsed = unix_now_ms() - t0
     if timed_out {
         return Z3RunResult {
-            status: VERIFY_STATUS_UNKNOWN,
+            status: VERIFY_STATUS_TIMEOUT,
             raw_output: stdout_s,
             error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
             elapsed_ms: elapsed,
@@ -321,7 +374,46 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
             counterexample: ce,
         }
     }
-    if verdict == "unknown" || verdict == "timeout" {
+    if verdict == "timeout" {
+        return Z3RunResult {
+            status: VERIFY_STATUS_TIMEOUT,
+            raw_output: stdout_s,
+            error_msg: if stderr_s != "" { trim(stderr_s) } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
+            elapsed_ms: elapsed,
+            counterexample: ce,
+        }
+    }
+    if verdict == "unknown" {
+        if z3_reason_indicates_timeout(stdout_s) || z3_reason_indicates_timeout(stderr_s) {
+            return Z3RunResult {
+                status: VERIFY_STATUS_TIMEOUT,
+                raw_output: stdout_s,
+                error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
+                elapsed_ms: elapsed,
+                counterexample: ce,
+            }
+        }
+        if let Ok((_c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", timeout_ms) {
+            if to2 || z3_reason_indicates_timeout(out2) || z3_reason_indicates_timeout(err2) {
+                return Z3RunResult {
+                    status: VERIFY_STATUS_TIMEOUT,
+                    raw_output: stdout_s,
+                    error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
+                    elapsed_ms: unix_now_ms() - t0,
+                    counterexample: ce,
+                }
+            }
+            let reason = z3_extract_reason_unknown(out2)
+            if reason != "" {
+                return Z3RunResult {
+                    status: VERIFY_STATUS_UNKNOWN,
+                    raw_output: stdout_s,
+                    error_msg: "solver returned unknown (" + reason + ")",
+                    elapsed_ms: unix_now_ms() - t0,
+                    counterexample: ce,
+                }
+            }
+        }
         return Z3RunResult {
             status: VERIFY_STATUS_UNKNOWN,
             raw_output: stdout_s,

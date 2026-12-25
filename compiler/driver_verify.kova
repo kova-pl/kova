@@ -45,10 +45,12 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.verify_driver.{
-    VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_USAGE,
-    VerifyOptions, VerifyReport, verify_format_facts_json,
-    verify_format_human, verify_format_json, verify_run_hir,
+    VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
+    VerifyOptions, VerifyReport, verify_finalize_report,
+    verify_format_facts_json, verify_format_human, verify_format_json,
+    verify_format_receipt_json, verify_run_hir,
 }
+import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, copy_string, ends_with, starts_with}
 
@@ -57,18 +59,26 @@ pub fn driver_verify_usage() -> String {
         "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
         "and arithmetic/bounds safety directly from compiler TypedHir using Z3 (QF_BV/QF_ABV).\n\n" +
         "Options:\n" +
-        "  --json                 Emit structured JSON report (schema: kova.verify.v1)\n" +
-        "  --emit-smt2 <dir>      Write deterministic .smt2 VC scripts into <dir> (works even without z3)\n" +
-        "  --emit-facts <path>    Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
-        "  --solver <path>        Path to z3 binary (overrides Z3_BIN and PATH)\n" +
-        "  --timeout-ms <ms>      Per-VC solver timeout in milliseconds (default: 10000)\n" +
-        "  --fn <name>            Verify only the named function\n" +
-        "  --unroll <k>           Bounded unroll limit for unannotated loops (default: 8)\n" +
-        "  -h, --help             Show this help message\n\n" +
-        "Exit codes:\n" +
-        "  0   All verification conditions proved (or emitted via --emit-smt2 without z3)\n" +
-        "  10  Verification failed (counterexample found), unknown, timeout, or unsupported construct\n" +
-        "  2   Invalid usage, compile/contract error, or missing z3 solver\n"
+        "  --json                       Emit structured JSON report (schema: kova.verify.v1)\n" +
+        "  --emit-smt2 <dir>            Write deterministic .smt2 VC scripts into <dir> (works even without z3)\n" +
+        "  --emit-only, --dry-run       Emit/enumerate VCs without invoking z3 (verdict: NOT_CHECKED)\n" +
+        "  --emit-facts <path>          Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
+        "  --emit-receipt <path>        Write verification receipt JSON (schema: kova.verify.receipt.v1)\n" +
+        "  --check-receipt <path>       Validate cached receipt against current digests (verdict: STALE on drift)\n" +
+        "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n" +
+        "  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
+        "  --fn <name>                  Verify only the exact named function\n" +
+        "  --filter <pattern>           Verify contract targets matching substring or `*` glob (0-match -> NO_GOALS)\n" +
+        "  --unroll <k>                 Bounded unroll limit for unannotated loops (default: 8)\n" +
+        "  --assertion-profile <name>   Assertion/verification config profile recorded in receipt digest (default: default)\n" +
+        "  -h, --help                   Show this help message\n\n" +
+        "Exit codes & RFC 0012 verdicts:\n" +
+        "  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
+        "      NOT_CHECKED (export-only), or NO_GOALS (0 matching verification goals)\n" +
+        "  10  FAILED (counterexample), TIMEOUT (solver timeout), UNKNOWN (solver unknown/unsupported),\n" +
+        "      or PARTIAL (some goals proved, >=1 target skipped/uninstantiated/unsupported)\n" +
+        "  11  STALE (cached verification receipt invalidated by config/source/dependency/certificate/scope change)\n" +
+        "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n"
 }
 
 // ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
@@ -257,6 +267,8 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         report.error_message = "cannot read `" + target_file + "`: " + err
         return report
     }
+    report.target_files.push(norm)
+    report.source_file_digests.push(norm + "=" + sha256_hex(src))
 
     // Check if the target file imports upstream packages; if so, compile upstream via QueryDb.
     let hdr = scan_package_imports_detailed(src)
@@ -308,6 +320,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             let up_path = queue.index_get(qi)
             qi += 1
             let up_src = driver_tool_read(up_path) catch { continue }
+            report.dep_digests.push(up_path + "=" + sha256_hex(up_src))
             let up_hdr = scan_package_imports_detailed(up_src)
             defer up_hdr.destroy()
             let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
@@ -524,10 +537,15 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         json_output: false,
         emit_smt2_dir: "",
         emit_facts_path: "",
+        emit_receipt_path: "",
+        check_receipt_path: "",
         solver_path: "",
         timeout_ms: 10000,
         fn_filter: "",
+        pattern_filter: "",
         unroll_bound: 8,
+        emit_only: false,
+        assertion_profile: "default",
     }
     let inputs = DomainVec[String].with_capacity(4)
     defer inputs.destroy()
@@ -541,6 +559,74 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
         if arg == "--json" {
             opts.json_output = true
+            continue
+        }
+        if arg == "--emit-only" || arg == "--dry-run" {
+            opts.emit_only = true
+            continue
+        }
+        if arg == "--emit-receipt" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing file path for --emit-receipt\n", err, DRIVER_USAGE)
+            }
+            opts.emit_receipt_path = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--emit-receipt=") {
+            let val = byte_slice(arg, 15, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing file path for --emit-receipt\n", err, DRIVER_USAGE)
+            }
+            opts.emit_receipt_path = val
+            continue
+        }
+        if arg == "--check-receipt" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing file path for --check-receipt\n", err, DRIVER_USAGE)
+            }
+            opts.check_receipt_path = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--check-receipt=") {
+            let val = byte_slice(arg, 16, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing file path for --check-receipt\n", err, DRIVER_USAGE)
+            }
+            opts.check_receipt_path = val
+            continue
+        }
+        if arg == "--filter" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing pattern for --filter\n", err, DRIVER_USAGE)
+            }
+            opts.pattern_filter = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--filter=") {
+            let val = byte_slice(arg, 9, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing pattern for --filter\n", err, DRIVER_USAGE)
+            }
+            opts.pattern_filter = val
+            continue
+        }
+        if arg == "--assertion-profile" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing value for --assertion-profile\n", err, DRIVER_USAGE)
+            }
+            opts.assertion_profile = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--assertion-profile=") {
+            let val = byte_slice(arg, 20, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing value for --assertion-profile\n", err, DRIVER_USAGE)
+            }
+            opts.assertion_profile = val
             continue
         }
         if arg == "--emit-smt2" {
@@ -656,6 +742,9 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     if inputs.is_empty() {
         return driver_write("kova verify: error: expected at least one <file|dir> target\n" + driver_verify_usage(), err, DRIVER_USAGE)
     }
+    if opts.fn_filter != "" && opts.pattern_filter != "" {
+        return driver_write("kova verify: error: --fn and --filter cannot be combined\n", err, DRIVER_USAGE)
+    }
 
     let sources = driver_discover_sources(inputs) catch msg {
         return driver_write("kova verify: error: " + msg + "\n", err, DRIVER_USAGE)
@@ -672,9 +761,27 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         if report.error_message != "" { break }
     }
 
-    if opts.fn_filter != "" && report.functions_checked == 0 && report.error_message == "" {
+    if opts.fn_filter != "" && report.fn_filter_matches == 0 && report.error_message == "" {
         report.exit_code = VERIFY_EXIT_USAGE
         report.error_message = "no function matching `--fn " + opts.fn_filter + "` found in target"
+    }
+
+    report = verify_finalize_report(opts, |path: String| -> Result[String, String] {
+        return driver_tool_read(path)
+    }, report)
+
+    if opts.emit_receipt_path != "" && report.error_message == "" {
+        let rparent = host_path_dirname(opts.emit_receipt_path)
+        if rparent != "" && rparent != "." {
+            let _ = hps_create_directory(rparent)
+        }
+        let receipt_json = verify_format_receipt_json(report)
+        driver_tool_write(opts.emit_receipt_path, receipt_json) catch werr {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.receipt_fresh = false
+            report.is_stale = false
+            report.error_message = "failed to write --emit-receipt file `" + opts.emit_receipt_path + "`: " + werr
+        }
     }
 
     if opts.emit_facts_path != "" && report.error_message == "" {
@@ -685,6 +792,8 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         let facts_json = verify_format_facts_json(report)
         driver_tool_write(opts.emit_facts_path, facts_json) catch werr {
             report.exit_code = VERIFY_EXIT_USAGE
+            report.receipt_fresh = false
+            report.is_stale = false
             report.error_message = "failed to write --emit-facts file `" + opts.emit_facts_path + "`: " + werr
         }
     }

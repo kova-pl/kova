@@ -40,6 +40,24 @@ def find_z3_bin() -> str | None:
     return shutil.which("z3")
 
 
+def path_without_z3() -> str:
+    """Strip directories containing `z3` / `z3.exe` without breaking Windows DLL loading."""
+    raw = os.environ.get("PATH", "")
+    kept: list[str] = []
+    for entry in raw.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned:
+            continue
+        try:
+            p = Path(cleaned)
+            if (p / "z3").is_file() or (p / "z3.exe").is_file():
+                continue
+        except OSError:
+            pass
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 class TestKovaVerifyZ3(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -59,6 +77,8 @@ class TestKovaVerifyZ3(unittest.TestCase):
             cwd=ROOT,
             env=env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=60,
         )
@@ -78,12 +98,13 @@ class TestKovaVerifyZ3(unittest.TestCase):
             smt_dir = Path(tmp) / "smt_out"
             res = self.run_kova(
                 ["verify", "--json", "--emit-smt2", str(smt_dir), str(self.proved_file)],
-                env_override={"PATH": "", "Z3_BIN": ""},
+                env_override={"PATH": path_without_z3(), "Z3_BIN": ""},
             )
             self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
             payload = json.loads(res.stdout)
             self.assertEqual(payload["schema"], "kova.verify.v1")
-            self.assertEqual(payload["status"], "emitted")
+            self.assertEqual(payload["verdict"], "NOT_CHECKED")
+            self.assertEqual(payload["status"], "not_checked")
             self.assertGreaterEqual(payload["summary"]["goals_emitted"], 10)
             smt_files = sorted(smt_dir.glob("*.smt2"))
             self.assertGreaterEqual(len(smt_files), 10)
@@ -94,7 +115,7 @@ class TestKovaVerifyZ3(unittest.TestCase):
     def test_missing_z3_without_emit_smt2_returns_exit_2_with_hint(self) -> None:
         res = self.run_kova(
             ["verify", str(self.proved_file)],
-            env_override={"PATH": "", "Z3_BIN": ""},
+            env_override={"PATH": path_without_z3(), "Z3_BIN": ""},
         )
         self.assertEqual(res.returncode, 2, f"stdout={res.stdout}\nstderr={res.stderr}")
         self.assertIn("z3", res.stderr.lower())

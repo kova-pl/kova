@@ -1,0 +1,562 @@
+//! Shared Verification Scope, Identity, Invalidation & Receipt Codec (RFC 0012).
+//!
+//! Computes deterministic SHA-256 scope/config/source/dependency/certificate
+//! digests shared across `kova verify --json` reports, verification receipts
+//! (`--emit-receipt` / `--check-receipt`), and PCO proved-facts exports without
+//! introducing a second verifier.
+package stage1.verify.verify_receipt
+
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{byte_at, byte_len}
+
+pub const VERIFY_RECEIPT_SCHEMA: String = "kova.verify.receipt.v1"
+pub const VERIFY_VERIFIER_VERSION: String = "kova-verify-v2"
+
+pub struct VerifyIdentity {
+    pub verifier_version: String,
+    pub receipt_schema: String,
+    pub solver_version: String,
+    pub timeout_ms: i64,
+    pub unroll_bound: i64,
+    pub assertion_profile: String,
+}
+
+impl VerifyIdentity {
+    pub fn empty() -> VerifyIdentity {
+        return VerifyIdentity {
+            verifier_version: VERIFY_VERIFIER_VERSION,
+            receipt_schema: VERIFY_RECEIPT_SCHEMA,
+            solver_version: "none",
+            timeout_ms: 10000,
+            unroll_bound: 8,
+            assertion_profile: "default",
+        }
+    }
+}
+
+pub struct VerifyLiveCounts {
+    pub functions_checked: i64,
+    pub goals_total: i64,
+    pub goals_unsupported: i64,
+    pub skipped_count: i64,
+    pub trusted_premise_count: i64,
+    pub builtin_assume_count: i64,
+    pub export_only: bool,
+}
+
+pub fn verify_compute_master_invalidation(
+    scope_digest: String,
+    config_digest: String,
+    source_digest: String,
+    dependency_digest: String,
+    certificate_digest: String,
+) -> String {
+    let master_payload = "invalidation:v1\nscope=" + scope_digest +
+        "\nconfig=" + config_digest +
+        "\nsource=" + source_digest +
+        "\ndependency=" + dependency_digest +
+        "\ncertificate=" + certificate_digest
+    return sha256_hex(master_payload)
+}
+pub struct VerifyInvalidation {
+    pub scope_digest: String,
+    pub config_digest: String,
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub certificate_digest: String,
+    pub invalidation_digest: String,
+}
+
+impl VerifyInvalidation {
+    pub fn empty() -> VerifyInvalidation {
+        return VerifyInvalidation {
+            scope_digest: "",
+            config_digest: "",
+            source_digest: "",
+            dependency_digest: "",
+            certificate_digest: "",
+            invalidation_digest: "",
+        }
+    }
+}
+
+pub struct ParsedVerifyReceipt {
+    pub schema: String,
+    pub verifier_version: String,
+    pub verdict: String,
+    pub status: String,
+    pub exit_code: i64,
+    pub receipt_digest: String,
+    pub solver_version: String,
+    pub timeout_ms: i64,
+    pub unroll_bound: i64,
+    pub assertion_profile: String,
+    pub scope_digest: String,
+    pub config_digest: String,
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub certificate_digest: String,
+    pub invalidation_digest: String,
+    pub functions_checked: i64,
+    pub goals_total: i64,
+    pub goals_proved: i64,
+    pub goals_failed: i64,
+    pub goals_timeout: i64,
+    pub goals_unknown: i64,
+    pub goals_unsupported: i64,
+    pub goals_emitted: i64,
+    pub goals_infra_error: i64,
+    pub skipped_count: i64,
+    pub trusted_premise_count: i64,
+    pub builtin_assume_count: i64,
+}
+
+impl ParsedVerifyReceipt {
+    pub fn empty() -> ParsedVerifyReceipt {
+        return ParsedVerifyReceipt {
+            schema: "",
+            verifier_version: "",
+            verdict: "",
+            status: "",
+            exit_code: 2,
+            receipt_digest: "",
+            solver_version: "",
+            timeout_ms: 0,
+            unroll_bound: 0,
+            assertion_profile: "",
+            scope_digest: "",
+            config_digest: "",
+            source_digest: "",
+            dependency_digest: "",
+            certificate_digest: "",
+            invalidation_digest: "",
+            functions_checked: 0,
+            goals_total: 0,
+            goals_proved: 0,
+            goals_failed: 0,
+            goals_timeout: 0,
+            goals_unknown: 0,
+            goals_unsupported: 0,
+            goals_emitted: 0,
+            goals_infra_error: 0,
+            skipped_count: 0,
+            trusted_premise_count: 0,
+            builtin_assume_count: 0,
+        }
+    }
+}
+
+fn receipt_str_less(a: String, b: String) -> bool {
+    let la = byte_len(a)
+    let lb = byte_len(b)
+    let n = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < n {
+        let ca = byte_at(a, i)
+        let cb = byte_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return la < lb
+}
+
+pub fn receipt_sort_dedup(src: DomainVec[String]) -> DomainVec[String] {
+    let mut out = DomainVec[String].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        let item = src.index_get(i)
+        i += 1
+        // Insert into sorted position, skipping exact duplicates.
+        let mut dup = false
+        let mut pos = out.len()
+        let mut j: i64 = 0
+        while j < out.len() {
+            let cur = out.index_get(j)
+            if cur == item {
+                dup = true
+                break
+            }
+            if receipt_str_less(item, cur) {
+                pos = j
+                break
+            }
+            j += 1
+        }
+        if dup { continue }
+        out.push(item)
+        let mut k = out.len() - 1
+        while k > pos {
+            out.index_set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        out.index_set(pos, item)
+    }
+    return out
+}
+
+fn receipt_join_lines(prefix: String, items: DomainVec[String]) -> String {
+    let sorted = receipt_sort_dedup(items)
+    defer sorted.destroy()
+    let mut acc = prefix
+    let mut i: i64 = 0
+    while i < sorted.len() {
+        acc = acc + "\n" + sorted.index_get(i)
+        i += 1
+    }
+    return acc
+}
+
+pub fn verify_compute_invalidation(
+    identity: VerifyIdentity,
+    target_files: DomainVec[String],
+    fn_filter: String,
+    pattern_filter: String,
+    export_only: bool,
+    target_functions: DomainVec[String],
+    skipped_keys: DomainVec[String],
+    source_file_digests: DomainVec[String],
+    target_fn_fingerprints: DomainVec[String],
+    dep_digests: DomainVec[String],
+    cert_entries: DomainVec[String],
+    premise_entries: DomainVec[String],
+) -> VerifyInvalidation {
+    let scope_head = "scope:v1\nfn_filter=" + fn_filter +
+        "\npattern_filter=" + pattern_filter +
+        "\nexport_only=" + (if export_only { "1" } else { "0" })
+    let scope_payload = receipt_join_lines(scope_head + "\n[files]", target_files) +
+        receipt_join_lines("\n[functions]", target_functions) +
+        receipt_join_lines("\n[skipped]", skipped_keys)
+    let scope_digest = sha256_hex(scope_payload)
+
+    let config_payload = "config:v1\nverifier=" + identity.verifier_version +
+        "\nsolver_version=" + identity.solver_version +
+        "\ntimeout_ms=" + fmt_i64(identity.timeout_ms) +
+        "\nunroll_bound=" + fmt_i64(identity.unroll_bound) +
+        "\nassertion_profile=" + identity.assertion_profile
+    let config_digest = sha256_hex(config_payload)
+
+    let source_payload = receipt_join_lines("source:v1\n[files]", source_file_digests) +
+        receipt_join_lines("\n[hir_fps]", target_fn_fingerprints)
+    let source_digest = sha256_hex(source_payload)
+
+    let dep_payload = receipt_join_lines("deps:v1\n[upstream]", dep_digests)
+    let dependency_digest = sha256_hex(dep_payload)
+
+    let cert_payload = receipt_join_lines("cert:v1\n[vcs]", cert_entries) +
+        receipt_join_lines("\n[premises]", premise_entries)
+    let certificate_digest = sha256_hex(cert_payload)
+
+    let invalidation_digest = verify_compute_master_invalidation(
+        scope_digest, config_digest, source_digest, dependency_digest, certificate_digest,
+    )
+
+    return VerifyInvalidation {
+        scope_digest: scope_digest,
+        config_digest: config_digest,
+        source_digest: source_digest,
+        dependency_digest: dependency_digest,
+        certificate_digest: certificate_digest,
+        invalidation_digest: invalidation_digest,
+    }
+}
+
+pub fn verify_write_shared_receipt_fields(
+    mut jb: JsonBuilder,
+    identity: VerifyIdentity,
+    inv: VerifyInvalidation,
+    target_files: DomainVec[String],
+    fn_filter: String,
+    pattern_filter: String,
+    export_only: bool,
+    target_functions: DomainVec[String],
+    skipped_keys: DomainVec[String],
+) -> void {
+    let sorted_files = receipt_sort_dedup(target_files)
+    defer sorted_files.destroy()
+    let sorted_fns = receipt_sort_dedup(target_functions)
+    defer sorted_fns.destroy()
+    let sorted_skips = receipt_sort_dedup(skipped_keys)
+    defer sorted_skips.destroy()
+
+    jb.begin_field_object("scope")
+    jb.begin_field_array("target_files")
+    let mut i: i64 = 0
+    while i < sorted_files.len() {
+        jb.elem_str(sorted_files.index_get(i))
+        i += 1
+    }
+    jb.end_array()
+    jb.field_str("fn_filter", fn_filter)
+    jb.field_str("pattern_filter", pattern_filter)
+    jb.field_bool("export_only", export_only)
+    jb.begin_field_array("target_functions")
+    i = 0
+    while i < sorted_fns.len() {
+        jb.elem_str(sorted_fns.index_get(i))
+        i += 1
+    }
+    jb.end_array()
+    jb.begin_field_array("skipped_function_keys")
+    i = 0
+    while i < sorted_skips.len() {
+        jb.elem_str(sorted_skips.index_get(i))
+        i += 1
+    }
+    jb.end_array()
+    jb.end_object()
+
+    jb.begin_field_object("identity")
+    jb.field_str("verifier_version", identity.verifier_version)
+    jb.field_str("receipt_schema", identity.receipt_schema)
+    jb.field_str("solver_version", identity.solver_version)
+    jb.field_i64("timeout_ms", identity.timeout_ms)
+    jb.field_i64("unroll_bound", identity.unroll_bound)
+    jb.field_str("assertion_profile", identity.assertion_profile)
+    jb.end_object()
+
+    jb.begin_field_object("invalidation")
+    jb.field_str("scope_digest", inv.scope_digest)
+    jb.field_str("config_digest", inv.config_digest)
+    jb.field_str("source_digest", inv.source_digest)
+    jb.field_str("dependency_digest", inv.dependency_digest)
+    jb.field_str("certificate_digest", inv.certificate_digest)
+    jb.field_str("invalidation_digest", inv.invalidation_digest)
+    jb.end_object()
+}
+
+pub fn verify_compute_receipt_digest(
+    verdict: String,
+    status: String,
+    exit_code: i64,
+    functions_checked: i64,
+    goals_total: i64,
+    goals_proved: i64,
+    goals_failed: i64,
+    goals_timeout: i64,
+    goals_unknown: i64,
+    goals_unsupported: i64,
+    goals_emitted: i64,
+    goals_infra_error: i64,
+    skipped_count: i64,
+    trusted_premise_count: i64,
+    builtin_assume_count: i64,
+    invalidation_digest: String,
+) -> String {
+    let payload = "receipt_integrity:v1\nverdict=" + verdict +
+        "\nstatus=" + status +
+        "\nexit_code=" + fmt_i64(exit_code) +
+        "\nfunctions=" + fmt_i64(functions_checked) +
+        "\ngoals_total=" + fmt_i64(goals_total) +
+        "\ngoals_proved=" + fmt_i64(goals_proved) +
+        "\ngoals_failed=" + fmt_i64(goals_failed) +
+        "\ngoals_timeout=" + fmt_i64(goals_timeout) +
+        "\ngoals_unknown=" + fmt_i64(goals_unknown) +
+        "\ngoals_unsupported=" + fmt_i64(goals_unsupported) +
+        "\ngoals_emitted=" + fmt_i64(goals_emitted) +
+        "\ngoals_infra_error=" + fmt_i64(goals_infra_error) +
+        "\nskipped_targets=" + fmt_i64(skipped_count) +
+        "\ntrusted_premise_count=" + fmt_i64(trusted_premise_count) +
+        "\nbuiltin_assume_count=" + fmt_i64(builtin_assume_count) +
+        "\ninvalidation_digest=" + invalidation_digest
+    return sha256_hex(payload)
+}
+
+fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeErr] {
+    let mut rec = ParsedVerifyReceipt.empty()
+    let cursor = JsonCursor.create(text)
+    cursor.expect_object_start()?
+    while true {
+        let Some(field) = (cursor.next_object_field()?) else { break }
+        if field == "schema" { rec.schema = cursor.read_string()? }
+        else if field == "verifier_version" { rec.verifier_version = cursor.read_string()? }
+        else if field == "verdict" { rec.verdict = cursor.read_string()? }
+        else if field == "status" { rec.status = cursor.read_string()? }
+        else if field == "exit_code" { rec.exit_code = cursor.read_i64()? }
+        else if field == "receipt_digest" { rec.receipt_digest = cursor.read_string()? }
+        else if field == "identity" {
+            cursor.expect_object_start()?
+            while true {
+                let Some(k) = (cursor.next_object_field()?) else { break }
+                if k == "verifier_version" { rec.verifier_version = cursor.read_string()? }
+                else if k == "solver_version" { rec.solver_version = cursor.read_string()? }
+                else if k == "timeout_ms" { rec.timeout_ms = cursor.read_i64()? }
+                else if k == "unroll_bound" { rec.unroll_bound = cursor.read_i64()? }
+                else if k == "assertion_profile" { rec.assertion_profile = cursor.read_string()? }
+                else { cursor.skip_value()? }
+            }
+        } else if field == "invalidation" {
+            cursor.expect_object_start()?
+            while true {
+                let Some(k) = (cursor.next_object_field()?) else { break }
+                if k == "scope_digest" { rec.scope_digest = cursor.read_string()? }
+                else if k == "config_digest" { rec.config_digest = cursor.read_string()? }
+                else if k == "source_digest" { rec.source_digest = cursor.read_string()? }
+                else if k == "dependency_digest" { rec.dependency_digest = cursor.read_string()? }
+                else if k == "certificate_digest" { rec.certificate_digest = cursor.read_string()? }
+                else if k == "invalidation_digest" { rec.invalidation_digest = cursor.read_string()? }
+                else { cursor.skip_value()? }
+            }
+        } else if field == "summary" {
+            cursor.expect_object_start()?
+            while true {
+                let Some(k) = (cursor.next_object_field()?) else { break }
+                if k == "functions" { rec.functions_checked = cursor.read_i64()? }
+                else if k == "goals_total" { rec.goals_total = cursor.read_i64()? }
+                else if k == "goals_proved" { rec.goals_proved = cursor.read_i64()? }
+                else if k == "goals_failed" { rec.goals_failed = cursor.read_i64()? }
+                else if k == "goals_timeout" { rec.goals_timeout = cursor.read_i64()? }
+                else if k == "goals_unknown" { rec.goals_unknown = cursor.read_i64()? }
+                else if k == "goals_unsupported" { rec.goals_unsupported = cursor.read_i64()? }
+                else if k == "goals_emitted" { rec.goals_emitted = cursor.read_i64()? }
+                else if k == "goals_infra_error" { rec.goals_infra_error = cursor.read_i64()? }
+                else if k == "skipped_targets" { rec.skipped_count = cursor.read_i64()? }
+                else if k == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64()? }
+                else if k == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64()? }
+                else { cursor.skip_value()? }
+            }
+        } else {
+            cursor.skip_value()?
+        }
+    }
+    cursor.expect_eof()?
+    return Ok(rec)
+}
+
+pub fn verify_parse_receipt_json(text: String) -> Result[ParsedVerifyReceipt, String] {
+    let rec = parse_receipt_inner(text) catch {
+        return Err("malformed verification receipt JSON")
+    }
+    if rec.schema != VERIFY_RECEIPT_SCHEMA && rec.schema != "kova.verify.v1" {
+        return Err("unsupported verification receipt schema `" + rec.schema + "` (expected `" + VERIFY_RECEIPT_SCHEMA + "`)")
+    }
+    if rec.verdict == "" || rec.invalidation_digest == "" {
+        return Err("incomplete verification receipt: missing `verdict` or `invalidation.invalidation_digest`")
+    }
+    return Ok(rec)
+}
+
+pub fn verify_check_receipt_freshness(
+    cached: ParsedVerifyReceipt,
+    cur_inv: VerifyInvalidation,
+    cur_id: VerifyIdentity,
+    live: VerifyLiveCounts,
+    reasons: DomainVec[String],
+) -> bool {
+    if cached.verifier_version != cur_id.verifier_version {
+        reasons.push("verifier_version changed (" + cached.verifier_version + " -> " + cur_id.verifier_version + ")")
+    }
+    if cached.scope_digest != cur_inv.scope_digest {
+        reasons.push("scope_digest changed (target files, filters, or verified target set changed)")
+    }
+    if cached.config_digest != cur_inv.config_digest {
+        let mut added = false
+        if cached.assertion_profile != cur_id.assertion_profile {
+            reasons.push("config_digest changed (assertion_profile: " + cached.assertion_profile + " -> " + cur_id.assertion_profile + ")")
+            added = true
+        }
+        if cached.unroll_bound != cur_id.unroll_bound {
+            reasons.push("config_digest changed (unroll_bound: " + fmt_i64(cached.unroll_bound) + " -> " + fmt_i64(cur_id.unroll_bound) + ")")
+            added = true
+        }
+        if cached.timeout_ms != cur_id.timeout_ms {
+            reasons.push("config_digest changed (timeout_ms: " + fmt_i64(cached.timeout_ms) + " -> " + fmt_i64(cur_id.timeout_ms) + ")")
+            added = true
+        }
+        if cached.solver_version != cur_id.solver_version {
+            reasons.push("config_digest changed (solver_version: " + cached.solver_version + " -> " + cur_id.solver_version + ")")
+            added = true
+        }
+        if !added {
+            reasons.push("config_digest changed")
+        }
+    }
+    if cached.source_digest != cur_inv.source_digest {
+        reasons.push("source_digest changed (target source or function HIR fingerprint changed)")
+    }
+    if cached.dependency_digest != cur_inv.dependency_digest {
+        reasons.push("dependency_digest changed (upstream imported dependency changed)")
+    }
+    if cached.certificate_digest != cur_inv.certificate_digest {
+        reasons.push("certificate_digest changed (verification conditions or certificate digest changed)")
+    }
+
+    // Independently verify cached master invalidation_digest and receipt_digest integrity
+    // against the cached receipt's own digests (so legitimate input drift never emits a
+    // spurious tampering error, while forged receipts are caught immediately).
+    let expected_cached_master = verify_compute_master_invalidation(
+        cached.scope_digest, cached.config_digest, cached.source_digest,
+        cached.dependency_digest, cached.certificate_digest,
+    )
+    if cached.invalidation_digest != expected_cached_master {
+        reasons.push("invalidation_digest mismatch (cached receipt master digest is inconsistent with component digests)")
+    } else if reasons.len() == 0 && cached.invalidation_digest != cur_inv.invalidation_digest {
+        reasons.push("invalidation_digest mismatch")
+    }
+
+    let expected_rd = verify_compute_receipt_digest(
+        cached.verdict, cached.status, cached.exit_code,
+        cached.functions_checked, cached.goals_total, cached.goals_proved,
+        cached.goals_failed, cached.goals_timeout, cached.goals_unknown,
+        cached.goals_unsupported, cached.goals_emitted, cached.goals_infra_error,
+        cached.skipped_count, cached.trusted_premise_count, cached.builtin_assume_count,
+        cached.invalidation_digest,
+    )
+    if cached.receipt_digest == "" || cached.receipt_digest != expected_rd {
+        reasons.push("receipt_digest mismatch (cached receipt verdict or summary was modified)")
+    }
+
+    // Restrict reusable cached verdicts strictly to canonical non-failing verdicts
+    // (`PROVED`, `PREMISED`, `NO_GOALS`, `NOT_CHECKED`) with exact status/exit_code match.
+    let reusable = (cached.verdict == "PROVED" && cached.status == "proved" && cached.exit_code == 0) ||
+        (cached.verdict == "PREMISED" && cached.status == "premised" && cached.exit_code == 0) ||
+        (cached.verdict == "NO_GOALS" && cached.status == "no_goals" && cached.exit_code == 0) ||
+        (cached.verdict == "NOT_CHECKED" && cached.status == "not_checked" && cached.exit_code == 0)
+    if !reusable {
+        reasons.push("cached receipt has non-reusable or non-canonical verdict (" +
+            cached.verdict + "/" + cached.status + "/exit=" + fmt_i64(cached.exit_code) + ")")
+    }
+
+    // Cross-check cached structural counts against the current run's recomputed HIR counts
+    // so a forged receipt with zeroed premises/skips can never claim PROVED.
+    if cached.functions_checked != live.functions_checked ||
+       cached.goals_total != live.goals_total ||
+       cached.goals_unsupported != live.goals_unsupported ||
+       cached.skipped_count != live.skipped_count ||
+       cached.trusted_premise_count != live.trusted_premise_count ||
+       cached.builtin_assume_count != live.builtin_assume_count {
+        reasons.push("cached receipt summary counts contradict live verification structure")
+    }
+
+    if cached.verdict == "PROVED" && (
+        live.export_only || live.goals_total <= 0 || cached.goals_proved != live.goals_total ||
+        cached.goals_failed > 0 || cached.goals_timeout > 0 || cached.goals_unknown > 0 ||
+        live.goals_unsupported > 0 || cached.goals_emitted > 0 || cached.goals_infra_error > 0 ||
+        live.skipped_count > 0 || live.trusted_premise_count > 0 || live.builtin_assume_count > 0
+    ) {
+        reasons.push("cached receipt verdict PROVED contradicts live or summary honesty invariants")
+    } else if cached.verdict == "PREMISED" && (
+        live.export_only || live.goals_total <= 0 || cached.goals_proved != live.goals_total ||
+        cached.goals_failed > 0 || cached.goals_timeout > 0 || cached.goals_unknown > 0 ||
+        live.goals_unsupported > 0 || cached.goals_emitted > 0 || cached.goals_infra_error > 0 ||
+        live.skipped_count > 0 || (live.trusted_premise_count <= 0 && live.builtin_assume_count <= 0)
+    ) {
+        reasons.push("cached receipt verdict PREMISED contradicts live or summary honesty invariants")
+    } else if cached.verdict == "NO_GOALS" && (
+        live.goals_total != 0 || cached.goals_proved != 0 || cached.goals_failed != 0 ||
+        cached.goals_timeout != 0 || cached.goals_unknown != 0 || live.goals_unsupported != 0 ||
+        cached.goals_emitted != 0 || cached.goals_infra_error != 0
+    ) {
+        reasons.push("cached receipt verdict NO_GOALS contradicts live or summary honesty invariants")
+    } else if cached.verdict == "NOT_CHECKED" && (
+        !live.export_only || live.goals_total <= 0 || cached.goals_emitted <= 0 ||
+        cached.goals_proved != 0 || cached.goals_failed != 0 || cached.goals_timeout != 0 ||
+        cached.goals_unknown != 0 || cached.goals_infra_error != 0
+    ) {
+        reasons.push("cached receipt verdict NOT_CHECKED contradicts live or summary honesty invariants")
+    }
+
+    return reasons.len() == 0
+}
