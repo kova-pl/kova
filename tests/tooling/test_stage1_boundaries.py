@@ -33,6 +33,7 @@ REQUIRED_FACADES = {
     "driver_doc",
     "driver_fmt_lint",
     "driver_lsp",
+    "driver_query",
     "host_debug_decode",
     "host_platform_services",
     "host_project_build",
