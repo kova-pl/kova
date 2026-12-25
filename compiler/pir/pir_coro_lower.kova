@@ -39,7 +39,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
     CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
     CBPIR_TY_FNPTR, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
-    CBPIR_TY_RES, CBPIR_WRAP_ERR,
+    CBPIR_TY_RES, CBPIR_TY_U8, CBPIR_WRAP_ERR,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
     CbpirInst, CbpirInternPool, CbpirPod,
@@ -309,22 +309,39 @@ fn coro_callee_param_is_mut(pool: CbpirInternPool, ins: CbpirInst, arg_idx: i64)
     return false
 }
 
+// Matches KEEL_TRAP_KIND_BOUNDS_OUT_OF_RANGE in runtime/abi/include/kova/runtime/rt_core.h.
+const CORO_TRAP_KIND_BOUNDS: u64 = 2
+
 fn emit_coro_bounds_check(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                           mut b: RawPodBuilder, idx_u64: u32, len_u64: u32,
                           msg: String) -> Result[void, String] {
+    if b.is_term() { return Ok(void) }
     let in_bounds = b.emit(CBPIR_OP_LT, CBPIR_IF_UNSIGNED, abi.t_bool, idx_u64, len_u64, 0)
     let ok_bb = b.new_block()
     let trap_bb = b.new_block()
     b.branch(in_bounds, ok_bb, trap_bb, abi.t_void)
     b.set_block(trap_bb)
-    let kind_v = b.c_scalar(pool, 0, abi.t_i32)?
+    let kind_v = b.c_scalar(pool, CORO_TRAP_KIND_BOUNDS, abi.t_i32)?
     let trap_fd = pool.funcs.index_get(cf_i64(rt.fn_trap_with_kind))
-    let msg_tid = if trap_fd.params_len >= 2 {
-        pool.fields.index_get(cf_i64(trap_fd.params_start) + 1).type_id
-    } else {
-        abi.t_ptr_void
+    let mut param_msg_tid = abi.t_ptr_u8
+    let mut cstr_tid = abi.t_ptr_u8
+    if trap_fd.params_len >= 2 {
+        param_msg_tid = pool.fields.index_get(cf_i64(trap_fd.params_start) + 1).type_id
+        if param_msg_tid != CBPIR_NONE && cf_i64(param_msg_tid) < pool.types.len() {
+            let pt = pool.types.index_get(cf_i64(param_msg_tid))
+            if (pt.kind == CBPIR_TY_PTR || pt.kind == CBPIR_TY_PTR_MUT) &&
+               pt.first != CBPIR_NONE && cf_i64(pt.first) < pool.types.len() &&
+               pool.types.index_get(cf_i64(pt.first)).kind == CBPIR_TY_U8 {
+                cstr_tid = param_msg_tid
+            }
+        }
     }
-    let msg_v = b.c_cstr(pool, msg, msg_tid)?
+    let msg_cstr = b.c_cstr(pool, msg, cstr_tid)?
+    let msg_v = if param_msg_tid != cstr_tid {
+        b.emit(CBPIR_OP_BITCAST, 0, param_msg_tid, msg_cstr, 0, 0)
+    } else {
+        msg_cstr
+    }
     let targs = DomainVec[u32].with_capacity(2)
     defer targs.drop()
     targs.push(kind_v); targs.push(msg_v)
@@ -360,6 +377,7 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     }
     if ins.opcode == CBPIR_OP_FIELD {
         let base_pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?
+        if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
         let f_pty = coro_intern_ptr_mut(pool, ins.type_id)?
         return Ok((b.field_ptr(base_pl.0, ins.op1, ins.type_id, f_pty), ins.type_id))
     }
@@ -368,8 +386,10 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         let base_ref = pool.extra_u32.index_get(es + 1)
         let idx_ref = pool.extra_u32.index_get(es + 3)
         let base_v = lower_val(pool, abi, rt, plan, mut rctx, mut b, base_ref)?
+        if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
         let base_blk = b.cur_blk
         let idx_v = lower_val(pool, abi, rt, plan, mut rctx, mut b, idx_ref)?
+        if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
         let bv = reload_if_moved(pool, plan, rctx, b, base_ref, base_v, base_blk)
         let data_p = b.emit(CBPIR_OP_EXTRACT, 0, abi.t_ptr_void, bv, 0, 0)
         let base_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, data_p, 0, 0)
@@ -390,7 +410,9 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         let base_ref = pool.extra_u32.index_get(es + 1)
         let idx_ref = pool.extra_u32.index_get(es + 3)
         let base_pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, base_ref)?
+        if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
         let idx_v = lower_val(pool, abi, rt, plan, mut rctx, mut b, idx_ref)?
+        if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
         let base_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, base_pl.0, 0, 0)
         let idx_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, idx_v, 0, 0)
         if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 {
@@ -421,6 +443,7 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         return Ok((lower_val(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?, ins.type_id))
     }
     let v = lower_val(pool, abi, rt, plan, mut rctx, mut b, orig_ref)?
+    if b.is_term() { return Ok((CBPIR_NONE, ins.type_id)) }
     if ins.type_id != CBPIR_NONE && cf_i64(ins.type_id) < pool.types.len() {
         let tk = pool.types.index_get(cf_i64(ins.type_id)).kind
         if tk == CBPIR_TY_PTR || tk == CBPIR_TY_PTR_MUT || tk == CBPIR_TY_REF {
@@ -725,6 +748,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             }
         } else {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, t0_pay)?
+            if b.is_term() { return Ok(CBPIR_NONE) }
             let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, pl.0, rhs_v, 0)
         }
         return Ok(CBPIR_NONE)
@@ -751,6 +775,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             }
         } else {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, t_pay)?
+            if b.is_term() { return Ok(CBPIR_NONE) }
             let nv = b.emit(binop, ins.flags, pl.1, b.emit(CBPIR_OP_LOAD, 0, pl.1, pl.0, 0, 0), rhs_v, 0)
             let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, pl.0, nv, 0)
         }
@@ -768,6 +793,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
             }
         }
         let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
         return Ok(b.emit(CBPIR_OP_BITCAST, 0, ins.type_id, pl.0, 0, 0))
     }
     if op == CBPIR_OP_ALLOCA {
