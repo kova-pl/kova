@@ -157,23 +157,79 @@ pub fn same_entry(fd: i64, parent: i64, name: usize) -> bool {
     return opened.kind >= 0 && entry.kind >= 0 && opened.device == entry.device && opened.inode == entry.inode
 }
 
+pub fn open_beneath_dir(root: Root, relative: usize, split: usize) -> i64 {
+    let separator = load[u8](split)
+    store[u8](split, 0)
+    let fd = unsafe { keel_pal_fs_open_beneath(root.handle, relative, DIRECTORY) }
+    store[u8](split, separator)
+    return fd
+}
+
+@cfg(target_os: "windows")
+pub fn check_parent_fallback(_root: Root, _parent: i64, _relative: usize, _split: usize) -> i32 { return OK }
+
+@cfg(target_os: "macos")
+pub fn check_parent_fallback(_root: Root, _parent: i64, _relative: usize, _split: usize) -> i32 { return OK }
+
+@cfg(target_os: "linux")
+pub fn check_parent_fallback(root: Root, parent: i64, relative: usize, split: usize) -> i32 {
+    return resolve_dir_componentwise(root, parent, relative, split)
+}
+
+@cfg(target_os: "linux")
+pub fn resolve_dir_componentwise(root: Root, parent: i64, relative: usize, split: usize) -> i32 {
+    if split <= relative { return DENIED }
+    let end_sep = load[u8](split)
+    store[u8](split, 0)
+    defer store[u8](split, end_sep)
+    let mut cur = root.handle
+    let mut comp = relative
+    while true {
+        let mut slash = comp
+        while slash < split && load[u8](slash) != 47 { slash += 1 }
+        let sep = load[u8](slash)
+        store[u8](slash, 0)
+        let child = unsafe { keel_pal_fs_open_child(cur, comp, DIRECTORY) }
+        store[u8](slash, sep)
+        if child < 0 {
+            if cur != root.handle { close_fd(cur) }
+            return DENIED
+        }
+        let details = info(child, 0)
+        if details.kind != 2 || details.device != root.device {
+            close_fd(child)
+            if cur != root.handle { close_fd(cur) }
+            return DENIED
+        }
+        if cur != root.handle { close_fd(cur) }
+        cur = child
+        if slash == split {
+            close_fd(cur)
+            let live = info(parent, 0)
+            return if live.kind == 2 && details.kind == 2 && live.device == root.device &&
+                details.device == root.device && live.inode == details.inode { OK } else { DENIED }
+        }
+        comp = slash + 1
+    }
+    return DENIED
+}
+
 pub fn check_parent(root: Root, parent: i64, relative: usize, leaf: usize) -> i32 {
     if root.canonical != 0 {
         return if path_beneath(parent, root.canonical) { OK } else { DENIED }
     }
     if parent == root.handle { return OK }
     let split = leaf - 1
-    let separator = load[u8](split)
-    store[u8](split, 0)
-    let resolved = unsafe { keel_pal_fs_open_beneath(root.handle, relative, DIRECTORY) }
-    store[u8](split, separator)
-    if resolved == -builtin.to[i64](UNSUPPORTED) { return OK }
+    let resolved = open_beneath_dir(root, relative, split)
+    if resolved == -builtin.to[i64](UNSUPPORTED) {
+        return check_parent_fallback(root, parent, relative, split)
+    }
     if resolved < 0 { return DENIED }
     defer close_fd(resolved)
     let live = info(parent, 0)
     let expected = info(resolved, 0)
-    return if live.kind == 2 && expected.kind == 2 && live.device == expected.device &&
-        live.inode == expected.inode { OK } else { DENIED }
+    return if live.kind == 2 && expected.kind == 2 && live.device == root.device &&
+        expected.device == root.device && live.inode == expected.inode { OK } else { DENIED }
 }
 
 pub fn open_child(root: Root, parent: i64, relative: usize, leaf: usize, name: usize, mode: u32) -> i64 {
