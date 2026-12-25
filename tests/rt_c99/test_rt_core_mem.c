@@ -42,12 +42,14 @@
 #endif
 #if !defined(_WIN32)
 #include <limits.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 int64_t keel_rt_wall_timespec_to_ns(struct timespec ts);
 #endif
+void keel_tls_register(void* cell, void (*destroy)(void*));
 void* keel_arena_create(int64_t capacity);
 void keel_arena_destroy(void* arena);
 void* keel_arena_alloc(void* arena, int64_t size);
@@ -1816,6 +1818,416 @@ static void test_island_create_root_invalid_args_no_leak(void) {
     assert(checked_out_chunks() == baseline_chunks);
 }
 
+enum {
+    SCOPE_POOL_CLASS0_BYTES = 65536 + 16,
+    SCOPE_POOL_CLASS1_BYTES = 262144 + 16,
+    /* Class 1 global limit is 24 MiB => floor(24 MiB / 262160) = 95 global
+     * blocks, plus 1 main-thread TLS slot = 96 blocks to saturate global. */
+    SCOPE_POOL_CLASS1_GLOBAL_CAP_COUNT = (24 << 20) / (262144 + 16)
+};
+
+typedef struct {
+    void* buf;
+    int disposed;
+} ScopePoolTestBlock;
+
+static void scope_pool_test_dispose(int64_t root, int64_t address, int64_t bytes) {
+    (void)address;
+    (void)bytes;
+    ScopePoolTestBlock* blk = (ScopePoolTestBlock*)(uintptr_t)root;
+    assert(blk != NULL);
+    blk->disposed += 1;
+    free(blk->buf);
+    blk->buf = NULL;
+}
+
+static void scope_pool_test_init_block(ScopePoolTestBlock* blk) {
+    blk->buf = malloc(64);
+    assert(blk->buf != NULL);
+    blk->disposed = 0;
+}
+
+typedef struct {
+    keel_chunk_mgr_t* arena;
+    ScopePoolTestBlock block;
+    int destroyed;
+} TlsScopeArenaReleaseCtx;
+
+static void tls_destroy_release_scope_arena(void* cell) {
+    TlsScopeArenaReleaseCtx* ctx = (TlsScopeArenaReleaseCtx*)cell;
+    ctx->destroyed += 1;
+    if (ctx->arena) {
+        keel_arena_destroy(ctx->arena);
+        ctx->arena = NULL;
+    }
+    if (ctx->block.buf) {
+        keel_scope_pool_release(
+            0, (int64_t)(uintptr_t)ctx->block.buf,
+            (int64_t)(uintptr_t)&ctx->block, scope_pool_test_dispose);
+    }
+}
+
+typedef struct {
+    ScopePoolTestBlock warm;
+    TlsScopeArenaReleaseCtx tls_ctx;
+    int warm_pool;
+} TlsScopeArenaWorkerArg;
+
+static void tls_scope_arena_worker(void* raw) {
+    TlsScopeArenaWorkerArg* arg = (TlsScopeArenaWorkerArg*)raw;
+    if (arg->warm_pool) {
+        scope_pool_test_init_block(&arg->warm);
+        keel_scope_pool_release(
+            0, (int64_t)(uintptr_t)arg->warm.buf,
+            (int64_t)(uintptr_t)&arg->warm, scope_pool_test_dispose);
+    }
+
+    arg->tls_ctx.arena = keel_arena_create(2 * KEEL_CHUNK_SIZE);
+    assert(arg->tls_ctx.arena != NULL);
+    assert(keel_arena_alloc(arg->tls_ctx.arena, 128) != NULL);
+    scope_pool_test_init_block(&arg->tls_ctx.block);
+    arg->tls_ctx.destroyed = 0;
+    keel_tls_register(&arg->tls_ctx, tls_destroy_release_scope_arena);
+}
+
+static void test_tls_destructor_releases_scope_arena(void) {
+    keel_chunk_pool_drain_all();
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+    const size_t baseline_chunks = checked_out_chunks();
+
+    /* Warm worker: pool_local() initialized before thread teardown. */
+    TlsScopeArenaWorkerArg warm = {0};
+    warm.warm_pool = 1;
+    keel_os_thread_t warm_worker = start_thread(tls_scope_arena_worker, &warm);
+    keel_os_thread_join(warm_worker);
+
+    assert(warm.tls_ctx.destroyed == 1);
+    assert(warm.tls_ctx.arena == NULL);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(checked_out_chunks() == baseline_chunks);
+
+    keel_chunk_pool_drain_all();
+    assert(warm.warm.disposed == 1);
+    assert(warm.tls_ctx.block.disposed == 1);
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+
+    /* Cold worker: first keel_scope_pool_release happens inside TLS destructor. */
+    TlsScopeArenaWorkerArg cold = {0};
+    cold.warm_pool = 0;
+    keel_os_thread_t cold_worker = start_thread(tls_scope_arena_worker, &cold);
+    keel_os_thread_join(cold_worker);
+
+    assert(cold.tls_ctx.destroyed == 1);
+    assert(cold.tls_ctx.arena == NULL);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(checked_out_chunks() == baseline_chunks);
+
+    keel_chunk_pool_drain_all();
+    assert(cold.tls_ctx.block.disposed == 1);
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+}
+
+typedef struct {
+    ScopePoolTestBlock primary;
+    ScopePoolTestBlock reentrant;
+    int64_t tls_bytes_after_reentrant;
+    int reentrant_disposed_immediately;
+} PoolExitDisposeHookCtx;
+
+static void scope_pool_exit_reentrant_dispose(int64_t root, int64_t address, int64_t bytes) {
+    PoolExitDisposeHookCtx* ctx = (PoolExitDisposeHookCtx*)(uintptr_t)root;
+    scope_pool_test_dispose((int64_t)(uintptr_t)&ctx->primary, address, bytes);
+    keel_scope_pool_release(
+        1, (int64_t)(uintptr_t)ctx->reentrant.buf,
+        (int64_t)(uintptr_t)&ctx->reentrant, scope_pool_test_dispose);
+    ctx->tls_bytes_after_reentrant = keel_scope_pool_stat(4);
+    ctx->reentrant_disposed_immediately = ctx->reentrant.disposed;
+}
+
+static void pool_exit_dispose_hook_worker(void* raw) {
+    PoolExitDisposeHookCtx* ctx = (PoolExitDisposeHookCtx*)raw;
+    scope_pool_test_init_block(&ctx->primary);
+    scope_pool_test_init_block(&ctx->reentrant);
+    keel_scope_pool_release(
+        1, (int64_t)(uintptr_t)ctx->primary.buf,
+        (int64_t)(uintptr_t)ctx, scope_pool_exit_reentrant_dispose);
+}
+
+static void test_scope_pool_release_during_pool_exit_dispose(void) {
+    keel_chunk_pool_drain_all();
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+
+    /* Fill global class-1 shard (24 MiB) plus 1 main-thread class-1 TLS slot
+     * so worker exit must dispose its cached block directly instead of
+     * migrating it to the global shard. */
+    ScopePoolTestBlock fillers[SCOPE_POOL_CLASS1_GLOBAL_CAP_COUNT + 1] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(fillers); ++i) {
+        scope_pool_test_init_block(&fillers[i]);
+        keel_scope_pool_release(
+            1, (int64_t)(uintptr_t)fillers[i].buf,
+            (int64_t)(uintptr_t)&fillers[i], scope_pool_test_dispose);
+    }
+    assert(keel_scope_pool_stat(5) == (int64_t)SCOPE_POOL_CLASS1_GLOBAL_CAP_COUNT * SCOPE_POOL_CLASS1_BYTES);
+    const int64_t main_tls_bytes = keel_scope_pool_stat(4);
+
+    PoolExitDisposeHookCtx ctx = {0};
+    keel_os_thread_t worker = start_thread(pool_exit_dispose_hook_worker, &ctx);
+    keel_os_thread_join(worker);
+
+    assert(ctx.primary.disposed == 1);
+    assert(ctx.reentrant.disposed == 1);
+    assert(ctx.reentrant_disposed_immediately == 1);
+    assert(ctx.tls_bytes_after_reentrant == main_tls_bytes);
+    assert(keel_scope_pool_stat(4) == main_tls_bytes);
+
+    keel_chunk_pool_drain_all();
+    for (size_t i = 0; i < ARRAY_COUNT(fillers); ++i) assert(fillers[i].disposed == 1);
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+}
+
+#if !defined(_WIN32)
+typedef struct {
+    pthread_key_t late_key;
+    pthread_key_t early_key;
+    int self_cell;
+    int child_cell;
+    int post_drain_cell;
+    int early_cell;
+    int self_destroys;
+    int child_destroys;
+    int post_drain_destroys;
+    int early_destroys;
+    int late_key_passes;
+} TlsOrderCtx;
+
+static void tls_destroy_child(void* cell) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)((char*)cell - offsetof(TlsOrderCtx, child_cell));
+    ctx->child_destroys += 1;
+}
+
+static void tls_destroy_post_drain(void* cell) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)((char*)cell - offsetof(TlsOrderCtx, post_drain_cell));
+    ctx->post_drain_destroys += 1;
+}
+
+static void tls_destroy_early_cell(void* cell) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)((char*)cell - offsetof(TlsOrderCtx, early_cell));
+    ctx->early_destroys += 1;
+}
+
+static void tls_destroy_self(void* cell) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)((char*)cell - offsetof(TlsOrderCtx, self_cell));
+    ctx->self_destroys += 1;
+    /* Re-registering the same cell during drain must be suppressed. */
+    keel_tls_register(&ctx->self_cell, tls_destroy_self);
+    /* Registering a brand-new cell during drain runs once in the same drain. */
+    keel_tls_register(&ctx->child_cell, tls_destroy_child);
+}
+
+static void early_pthread_key_dtor(void* raw) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)raw;
+    keel_tls_register(&ctx->early_cell, tls_destroy_early_cell);
+}
+
+#ifndef PTHREAD_DESTRUCTOR_ITERATIONS
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#endif
+
+static void late_pthread_key_dtor(void* raw) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)raw;
+    ctx->late_key_passes += 1;
+    if (ctx->late_key_passes >= 2) {
+        /* Passes 2..PTHREAD_DESTRUCTOR_ITERATIONS: tls_drain has finished and
+         * marked drained=true. Re-registering an old cell or a new cell must
+         * NOT re-arm tls_key even on the final destructor pass. */
+        keel_tls_register(&ctx->self_cell, tls_destroy_self);
+        keel_tls_register(&ctx->post_drain_cell, tls_destroy_post_drain);
+    }
+    if (ctx->late_key_passes < PTHREAD_DESTRUCTOR_ITERATIONS) {
+        /* Re-arm this external key through the final POSIX destructor pass so
+         * pass PTHREAD_DESTRUCTOR_ITERATIONS also verifies tombstone persistence. */
+        assert(pthread_setspecific(ctx->late_key, ctx) == 0);
+    }
+}
+
+static void tls_order_worker(void* raw) {
+    TlsOrderCtx* ctx = (TlsOrderCtx*)raw;
+    assert(pthread_setspecific(ctx->early_key, ctx) == 0);
+    keel_tls_register(&ctx->self_cell, tls_destroy_self);
+    assert(pthread_setspecific(ctx->late_key, ctx) == 0);
+}
+
+static void test_tls_teardown_one_shot_and_key_ordering(void) {
+    TlsOrderCtx ctx = {0};
+    assert(pthread_key_create(&ctx.early_key, early_pthread_key_dtor) == 0);
+    assert(pthread_key_create(&ctx.late_key, late_pthread_key_dtor) == 0);
+
+    keel_os_thread_t worker = start_thread(tls_order_worker, &ctx);
+    keel_os_thread_join(worker);
+
+    assert(ctx.late_key_passes == PTHREAD_DESTRUCTOR_ITERATIONS);
+    assert(ctx.self_destroys == 1);
+    assert(ctx.child_destroys == 1);
+    assert(ctx.post_drain_destroys == 0);
+    assert(ctx.early_destroys <= 1);
+
+    assert(pthread_key_delete(ctx.late_key) == 0);
+    assert(pthread_key_delete(ctx.early_key) == 0);
+}
+
+typedef struct {
+    pthread_key_t late_key;
+    ScopePoolTestBlock warm;
+    ScopePoolTestBlock post_exit;
+    int64_t cls;
+    int passes;
+    int64_t tls_bytes_after_post_exit;
+    int64_t global_bytes_before_post_exit;
+    int64_t global_bytes_after_post_exit;
+    int post_exit_disposed_immediately;
+} PostPoolExitCtx;
+
+static void post_pool_exit_key_dtor(void* raw) {
+    PostPoolExitCtx* ctx = (PostPoolExitCtx*)raw;
+    ctx->passes += 1;
+    if (ctx->passes == 1) {
+        /* Re-arm for pass 2 so pass 2 runs strictly after pool_key's pool_exit. */
+        assert(pthread_setspecific(ctx->late_key, ctx) == 0);
+        return;
+    }
+    ctx->global_bytes_before_post_exit = keel_scope_pool_stat(5);
+    keel_scope_pool_release(
+        ctx->cls, (int64_t)(uintptr_t)ctx->post_exit.buf,
+        (int64_t)(uintptr_t)&ctx->post_exit, scope_pool_test_dispose);
+    ctx->tls_bytes_after_post_exit = keel_scope_pool_stat(4);
+    ctx->global_bytes_after_post_exit = keel_scope_pool_stat(5);
+    ctx->post_exit_disposed_immediately = ctx->post_exit.disposed;
+}
+
+static void post_pool_exit_worker(void* raw) {
+    PostPoolExitCtx* ctx = (PostPoolExitCtx*)raw;
+    scope_pool_test_init_block(&ctx->warm);
+    scope_pool_test_init_block(&ctx->post_exit);
+    keel_scope_pool_release(
+        ctx->cls, (int64_t)(uintptr_t)ctx->warm.buf,
+        (int64_t)(uintptr_t)&ctx->warm, scope_pool_test_dispose);
+    assert(pthread_setspecific(ctx->late_key, ctx) == 0);
+}
+
+static void test_scope_pool_release_after_pool_key_exit(void) {
+    /* Case A: global shard has room -> post-exit release publishes to global
+     * shard without allocating a new thread-local cache. */
+    keel_chunk_pool_drain_all();
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+
+    PostPoolExitCtx ctx_global = {0};
+    ctx_global.cls = 0;
+    assert(pthread_key_create(&ctx_global.late_key, post_pool_exit_key_dtor) == 0);
+    keel_os_thread_t w1 = start_thread(post_pool_exit_worker, &ctx_global);
+    keel_os_thread_join(w1);
+    assert(pthread_key_delete(ctx_global.late_key) == 0);
+
+    assert(ctx_global.passes == 2);
+    assert(ctx_global.tls_bytes_after_post_exit == 0);
+    assert(ctx_global.global_bytes_after_post_exit == ctx_global.global_bytes_before_post_exit + SCOPE_POOL_CLASS0_BYTES);
+    assert(ctx_global.post_exit_disposed_immediately == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+
+    keel_chunk_pool_drain_all();
+    assert(ctx_global.warm.disposed == 1);
+    assert(ctx_global.post_exit.disposed == 1);
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+
+    /* Case B: global class-1 shard is full -> post-exit release falls through
+     * to direct disposal without recreating a TLS cache or leaking. */
+    ScopePoolTestBlock fillers[SCOPE_POOL_CLASS1_GLOBAL_CAP_COUNT + 1] = {0};
+    for (size_t i = 0; i < ARRAY_COUNT(fillers); ++i) {
+        scope_pool_test_init_block(&fillers[i]);
+        keel_scope_pool_release(
+            1, (int64_t)(uintptr_t)fillers[i].buf,
+            (int64_t)(uintptr_t)&fillers[i], scope_pool_test_dispose);
+    }
+    assert(keel_scope_pool_stat(5) == (int64_t)SCOPE_POOL_CLASS1_GLOBAL_CAP_COUNT * SCOPE_POOL_CLASS1_BYTES);
+    const int64_t main_tls_bytes = keel_scope_pool_stat(4);
+
+    PostPoolExitCtx ctx_direct = {0};
+    ctx_direct.cls = 1;
+    assert(pthread_key_create(&ctx_direct.late_key, post_pool_exit_key_dtor) == 0);
+    keel_os_thread_t w2 = start_thread(post_pool_exit_worker, &ctx_direct);
+    keel_os_thread_join(w2);
+    assert(pthread_key_delete(ctx_direct.late_key) == 0);
+
+    assert(ctx_direct.passes == 2);
+    assert(ctx_direct.tls_bytes_after_post_exit == main_tls_bytes);
+    assert(ctx_direct.post_exit_disposed_immediately == 1);
+    assert(ctx_direct.warm.disposed == 1);
+    assert(ctx_direct.post_exit.disposed == 1);
+    assert(keel_scope_pool_stat(4) == main_tls_bytes);
+
+    keel_chunk_pool_drain_all();
+    for (size_t i = 0; i < ARRAY_COUNT(fillers); ++i) assert(fillers[i].disposed == 1);
+    assert(keel_scope_pool_stat(0) == 0);
+    assert(keel_scope_pool_stat(4) == 0);
+    assert(keel_scope_pool_stat(5) == 0);
+}
+
+typedef struct {
+    ScopePoolTestBlock block;
+    int pipe_fd;
+} MainExitTlsPoolCtx;
+
+static void main_exit_pipe_dispose(int64_t root, int64_t address, int64_t bytes) {
+    MainExitTlsPoolCtx* ctx = (MainExitTlsPoolCtx*)(uintptr_t)root;
+    scope_pool_test_dispose((int64_t)(uintptr_t)&ctx->block, address, bytes);
+    const char marker = 'D';
+    const ssize_t n = write(ctx->pipe_fd, &marker, 1);
+    (void)n;
+}
+
+static void main_exit_tls_dtor(void* cell) {
+    MainExitTlsPoolCtx* ctx = (MainExitTlsPoolCtx*)cell;
+    keel_scope_pool_release(
+        0, (int64_t)(uintptr_t)ctx->block.buf,
+        (int64_t)(uintptr_t)ctx, main_exit_pipe_dispose);
+}
+
+static void test_main_thread_exit_drains_tls_scope_pool_release(void) {
+    keel_chunk_pool_drain_all();
+    int fds[2];
+    assert(pipe(fds) == 0);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(fds[0]);
+        static MainExitTlsPoolCtx ctx;
+        scope_pool_test_init_block(&ctx.block);
+        ctx.pipe_fd = fds[1];
+        keel_tls_register(&ctx, main_exit_tls_dtor);
+        keel_rt_domain_shutdown();
+        exit(0);
+    }
+    close(fds[1]);
+    expect_child_exit(pid, 0);
+    char marker = 0;
+    assert(read(fds[0], &marker, 1) == 1);
+    assert(marker == 'D');
+    close(fds[0]);
+}
+#endif
+
 int main(void) {
     static void (*const tests[])(void) = {
         test_runtime_core_native_layout,
@@ -1845,6 +2257,11 @@ int main(void) {
         test_custom_mem_descriptor_reuse, test_custom_mem_size_and_align_bounds, test_foreign_borrow_shard_survives_trap,
         test_external_buffer_claim_consumed_once, test_modal_islands, test_modal_island_retirement,
         test_domain_allocation_tracker_concurrent_destroy, test_island_create_root_invalid_args_no_leak,
+        test_tls_destructor_releases_scope_arena, test_scope_pool_release_during_pool_exit_dispose,
+#if !defined(_WIN32)
+        test_tls_teardown_one_shot_and_key_ordering, test_scope_pool_release_after_pool_key_exit,
+        test_main_thread_exit_drains_tls_scope_pool_release,
+#endif
     };
     for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();
     return 0;
