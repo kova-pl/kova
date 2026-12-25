@@ -129,6 +129,21 @@ try {
         throw 'KEEL_CGU_COUNT must be an integer from 1 to 64 or auto.'
     }
 
+    $fromSeed = Select-String -LiteralPath $cmakeCache -Pattern '^KEEL_BOOTSTRAP_FROM_SEED:BOOL=(ON|OFF)$'
+    $prebuiltStage1 = Select-String -LiteralPath $cmakeCache -Pattern '^KEEL_PREBUILT_STAGE1_COMPILER:FILEPATH=(.+)$'
+    $bootstrapCompiler = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_BOOTSTRAP:FILEPATH=(.+)$'
+    $usesSeed = (-not $fromSeed -or $fromSeed.Matches[0].Groups[1].Value -eq 'ON') -and
+        (-not $prebuiltStage1 -or [string]::IsNullOrWhiteSpace($prebuiltStage1.Matches[0].Groups[1].Value)) -and
+        (-not $bootstrapCompiler -or [string]::IsNullOrWhiteSpace($bootstrapCompiler.Matches[0].Groups[1].Value))
+    if ($usesSeed) {
+        $python = Get-Command python -ErrorAction SilentlyContinue
+        if (-not $python) { $python = Get-Command python3 -ErrorAction SilentlyContinue }
+        if (-not $python) { throw 'Python is required to verify bootstrap seeds.' }
+        $seedFetcher = Join-Path $rootDir 'scripts/fetch_bootstrap_seeds.py'
+        $seedManifest = Join-Path $rootDir 'bootstrap/SEED_MANIFEST.txt'
+        Invoke-CheckedNative $python.Source @($seedFetcher, '--manifest', $seedManifest) | Out-Null
+    }
+
     Write-Host '[1/5] Build public kova (Stage-1)'
     Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
     Assert-FixedPoint $stage1 $alias

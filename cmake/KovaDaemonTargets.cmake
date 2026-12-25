@@ -138,5 +138,9 @@ install(FILES runtime/atomic.kova DESTINATION core)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/kova/runtime DESTINATION include/kova)
-install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
-    "${_kova_seed_manifest}" DESTINATION bootstrap)
+if(_kova_seed_bitcode AND _kova_seed_cbpir)
+    install(FILES "${_kova_seed_bitcode}" "${_kova_seed_cbpir}"
+        "${_kova_seed_manifest}" DESTINATION bootstrap)
+else()
+    install(FILES "${_kova_seed_manifest}" DESTINATION bootstrap)
+endif()

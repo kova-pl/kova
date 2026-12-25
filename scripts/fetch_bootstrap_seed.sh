@@ -1,16 +1,31 @@
 #!/bin/sh
 # Fetch and verify the remote bootstrap assets described by SEED_MANIFEST.txt.
-# The tracked seed files remain the local fallback until release hosting is
-# confirmed by the bootstrap policy.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 manifest=${1:-"$script_dir/../bootstrap/SEED_MANIFEST.txt"}
-destination=${2:-${KOVA_SEED_DIR:-"$script_dir/../bootstrap"}}
+destination=${2:-${KOVA_BOOTSTRAP_SEED_DIR:-${KOVA_SEED_DIR:-"$script_dir/../bootstrap"}}}
 
 field() {
     key=$1
     awk -F= -v wanted="$key" '$1 == wanted { print substr($0, index($0, "=") + 1); found=1 } END { if (!found) exit 1 }' "$manifest"
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+verify_asset() {
+    file=$1
+    expected_bytes=$2
+    expected_hash=$3
+    actual_bytes=$(wc -c < "$file" | tr -d '[:space:]')
+    actual_hash=$(sha256_file "$file")
+    [ "$actual_bytes" = "$expected_bytes" ] && [ "$actual_hash" = "$expected_hash" ]
 }
 
 download_asset() {
@@ -20,10 +35,17 @@ download_asset() {
     tag=$4
     template=$5
     output="$destination/$name"
+    if [ -f "$output" ]; then
+        if verify_asset "$output" "$expected_bytes" "$expected_hash"; then
+            printf '%s\n' "$output"
+            return 0
+        fi
+        echo "bootstrap seed verification failed for existing $output" >&2
+        exit 1
+    fi
     if [ -n "${KOVA_SEED_BASE_URL:-}" ]; then
         url="${KOVA_SEED_BASE_URL%/}/$name"
     else
-        url=${template#*'{tag}'}
         prefix=${template%%'{tag}'*}
         suffix=${template#*'{tag}'}
         suffix=${suffix%'{filename}'*}
@@ -33,10 +55,23 @@ download_asset() {
     mkdir -p "$destination"
     temporary="$output.tmp.$$"
     trap 'rm -f "$temporary"' EXIT HUP INT TERM
-    curl --fail --location --silent --show-error --retry 3 "$url" -o "$temporary"
-    actual_bytes=$(wc -c < "$temporary" | tr -d '[:space:]')
-    actual_hash=$(shasum -a 256 "$temporary" | awk '{print $1}')
-    if [ "$actual_bytes" != "$expected_bytes" ] || [ "$actual_hash" != "$expected_hash" ]; then
+    token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+    case "$url" in
+        https://github.com/*|https://api.github.com/*)
+            if [ -n "$token" ]; then
+                curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                    -H "Authorization: Bearer $token" "$url" -o "$temporary"
+            else
+                curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                    "$url" -o "$temporary"
+            fi
+            ;;
+        *)
+            curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "$url" -o "$temporary"
+            ;;
+    esac
+    if ! verify_asset "$temporary" "$expected_bytes" "$expected_hash"; then
         echo "bootstrap seed verification failed for $name" >&2
         exit 1
     fi

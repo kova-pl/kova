@@ -263,17 +263,20 @@ if(EXISTS "${KOVA_BOOTSTRAP_SEED_MANIFEST}")
 endif()
 set(_kova_seed_fetcher "${CMAKE_CURRENT_SOURCE_DIR}/scripts/fetch_bootstrap_seeds.py")
 set(_kova_seed_default "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc")
+set(_kova_seed_bitcode "")
+set(_kova_seed_cbpir "")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_seed_manifest}" "${_kova_seed_fetcher}")
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}"
-    --manifest "${_kova_seed_manifest}" --format json
-    RESULT_VARIABLE _kova_seed_result OUTPUT_VARIABLE _kova_seed_paths
-    ERROR_VARIABLE _kova_seed_error OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT _kova_seed_result STREQUAL "0")
-    message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
-endif()
-string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
-string(JSON _kova_seed_cbpir GET "${_kova_seed_paths}" cbpir)
-if(KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
+if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER AND NOT KOVA_BOOTSTRAP
+   AND KEEL_BOOTSTRAP_SEED STREQUAL _kova_seed_default)
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${_kova_seed_fetcher}"
+        --manifest "${_kova_seed_manifest}" --format json
+        RESULT_VARIABLE _kova_seed_result OUTPUT_VARIABLE _kova_seed_paths
+        ERROR_VARIABLE _kova_seed_error OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(NOT _kova_seed_result STREQUAL "0")
+        message(FATAL_ERROR "Bootstrap seed resolution failed: ${_kova_seed_error}")
+    endif()
+    string(JSON _kova_seed_bitcode GET "${_kova_seed_paths}" bitcode)
+    string(JSON _kova_seed_cbpir GET "${_kova_seed_paths}" cbpir)
     # Keep the cache entry unchanged so subsequent configurations re-resolve it.
     set(KEEL_BOOTSTRAP_SEED "${_kova_seed_bitcode}")
 endif()
