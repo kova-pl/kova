@@ -160,3 +160,67 @@ fn test_hashset_and_indexmap_drop() -> void {
     assert_eq(iv_counts[2], 1)
     assert_eq(iv_counts[3], 1)
 }
+
+@test("HashMap probe, rehash, update, keys, and IndexMap swap_remove preserve exact single drop")
+fn test_hashmap_probe_rehash_update_and_swap_remove() -> void {
+    let mut counts: [24]i64 = [0; 24]
+    let addr = unsafe { builtin.addr(builtin.stack_addr(counts)) }
+
+    // 1. Insert 16 entries (forces collisions + rehash), call keys(), update key 3, then drop map.
+    {
+        let mut m = HashMap[i64, TrackedVal].new()
+        for i in 0..16 {
+            let prev = m.insert(i, TrackedVal { id: i, counts_addr: addr })
+            assert(prev.is_none())
+        }
+        // None of the 16 live entries may have been dropped during probe/rehash.
+        for i in 0..16 {
+            assert_eq(counts[i], 0)
+        }
+
+        // keys() must not drop any value V.
+        let ks = m.keys()
+        assert_eq(ks.len(), 16)
+        for i in 0..16 {
+            assert_eq(counts[i], 0)
+        }
+
+        // Updating key 3 returns old id=3 (dropped when block ends) and stores id=16 (kept alive).
+        {
+            let replaced = m.insert(3, TrackedVal { id: 16, counts_addr: addr })
+            assert(replaced.is_some())
+        }
+        assert_eq(counts[3], 1)
+        assert_eq(counts[16], 0)
+        for i in 0..16 {
+            if i != 3 { assert_eq(counts[i], 0) }
+        }
+    }
+    for i in 0..17 {
+        assert_eq(counts[i], 1)
+    }
+
+    // 2. IndexMap swap_remove and pop_entry preserve exact single drop.
+    {
+        let mut im = IndexMap[i64, TrackedVal].new()
+        let _ = im.insert(10, TrackedVal { id: 17, counts_addr: addr })
+        let _ = im.insert(20, TrackedVal { id: 18, counts_addr: addr })
+        let _ = im.insert(30, TrackedVal { id: 19, counts_addr: addr })
+        {
+            let removed = im.swap_remove(10)
+            assert(removed.is_some())
+        }
+        assert_eq(counts[17], 1)
+        assert_eq(counts[18], 0)
+        assert_eq(counts[19], 0)
+        {
+            let popped = im.pop()
+            assert(popped.is_some())
+        }
+        assert_eq(counts[18], 1)
+        assert_eq(counts[19], 0)
+    }
+    assert_eq(counts[17], 1)
+    assert_eq(counts[18], 1)
+    assert_eq(counts[19], 1)
+}

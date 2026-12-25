@@ -109,6 +109,18 @@ fn map_store_header(header: i64, state: MapHeader) -> void {
     unsafe { ptr_store[MapHeader](keel_typed_buf_data(header), 0, state) }
 }
 
+fn map_entry_ptr[K, V](entries: i64, index: i64) -> *mut MapEntry[K, V] {
+    let data = unsafe { keel_typed_buf_data(entries) }
+    let stride = contiguous_stride[MapEntry[K, V]]()
+    return unsafe {
+        ptr.from_addr[*mut MapEntry[K, V]](builtin.lossy_to[usize](data + index * stride))
+    }
+}
+
+fn map_entry_alive[K, V](entries: i64, index: i64) -> bool {
+    return unsafe { (*map_entry_ptr[K, V](entries, index)).alive }
+}
+
 fn map_entry_at[K, V](entries: i64, index: i64) -> MapEntry[K, V] {
     return unsafe { ptr_load[MapEntry[K, V]](keel_typed_buf_data(entries), index) }
 }
@@ -118,8 +130,11 @@ fn map_store_entry[K, V](entries: i64, index: i64, move entry: MapEntry[K, V]) -
 }
 
 fn map_entry_view[K, V](entries: i64, index: i64) -> MapEntryView[K, V] {
-    let entry = map_entry_at[K, V](entries, index)
-    return MapEntryView[K, V] { key: entry.key, value: entry.value }
+    let slot_ptr = map_entry_ptr[K, V](entries, index)
+    return MapEntryView[K, V] {
+        key: unsafe { (*slot_ptr).key },
+        value: unsafe { (*slot_ptr).value },
+    }
 }
 
 fn map_sort_insertion_threshold() -> i64 { return 32 }
@@ -294,8 +309,10 @@ impl[K: HashKey, V] HashMap[K, V] {
             if slot == map_tombstone_slot() {
                 if deleted < 0 { deleted = index }
             } else {
-                let entry = map_entry_at[K, V](state.entries, slot)
-                if entry.hash == hash && entry.key.equal(key) { return index }
+                let slot_ptr = map_entry_ptr[K, V](state.entries, slot)
+                if unsafe { (*slot_ptr).hash } == hash && unsafe { (*slot_ptr).key.equal(key) } {
+                    return index
+                }
             }
             index = (index + 1) & mask
         }
@@ -307,15 +324,14 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mask = capacity - 1
         let mut index = 0
         while index < state.length + state.holes {
-            let mut entry = map_entry_at[K, V](state.entries, index)
-            if entry.alive {
-                let mut dest = entry.hash & mask
+            let slot_ptr = map_entry_ptr[K, V](state.entries, index)
+            if unsafe { (*slot_ptr).alive } {
+                let mut dest = unsafe { (*slot_ptr).hash } & mask
                 while map_read_slot(state.slots, dest) != map_empty_slot() {
                     dest = (dest + 1) & mask
                 }
                 map_write_slot(state.slots, dest, index)
-                entry.bucket = dest
-                map_store_entry[K, V](state.entries, index, entry)
+                unsafe { (*slot_ptr).bucket = dest }
             }
             index += 1
         }
@@ -428,14 +444,16 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     fn compact(self, mut state: MapHeader) -> MapHeader {
+        let data = unsafe { keel_typed_buf_data(state.entries) }
+        let stride = contiguous_stride[MapEntry[K, V]]()
         let mut dst = 0
         let mut src = 0
         while src < state.length + state.holes {
-            let entry = map_entry_at[K, V](state.entries, src)
-            if entry.alive {
+            let src_ptr = map_entry_ptr[K, V](state.entries, src)
+            if unsafe { (*src_ptr).alive } {
                 if dst != src {
-                    let bucket = entry.bucket
-                    map_store_entry[K, V](state.entries, dst, entry)
+                    let bucket = unsafe { (*src_ptr).bucket }
+                    buffer_copy(data + dst * stride, data + src * stride, stride)
                     map_write_slot(state.slots, bucket, dst)
                 }
                 dst += 1
@@ -479,10 +497,10 @@ impl[K: HashKey, V] HashMap[K, V] {
     }
 
     fn update_entry(mut self, state: MapHeader, dense: i64, key: K, move value: V) -> UpsertReplaced[K, V] {
-        let mut entry = map_entry_at[K, V](state.entries, dense)
-        let old_value = entry.value
-        entry.value = move value
-        map_store_entry[K, V](state.entries, dense, entry)
+        // `value` is the first field (offset 0) of `@repr(C) struct MapEntry[K, V]`.
+        let entry_addr = unsafe { keel_typed_buf_data(state.entries) } + dense * contiguous_stride[MapEntry[K, V]]()
+        let old_value = unsafe { ptr_load[V](entry_addr, 0) }
+        unsafe { ptr_store[V](entry_addr, 0, move value) }
         return UpsertReplaced[K, V] { unadopted_key: key, old_value: move old_value }
     }
 
@@ -679,7 +697,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut rank = 0
         while dense < limit {
             state.scan_steps += 1
-            if map_entry_at[K, V](state.entries, dense).alive {
+            if map_entry_alive[K, V](state.entries, dense) {
                 map_index_store(data, rank, dense)
                 rank += 1
             }
@@ -708,7 +726,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             let mut rank = cur.cursor_rank + 1
             while dense < limit {
                 cur.scan_steps += 1
-                if map_entry_at[K, V](cur.entries, dense).alive {
+                if map_entry_alive[K, V](cur.entries, dense) {
                     if rank == target_rank {
                         cur.cursor_rank = target_rank
                         cur.cursor_dense = dense
@@ -726,7 +744,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             let mut rank = cur.cursor_rank - 1
             while dense >= 0 {
                 cur.scan_steps += 1
-                if map_entry_at[K, V](cur.entries, dense).alive {
+                if map_entry_alive[K, V](cur.entries, dense) {
                     if rank == target_rank {
                         cur.cursor_rank = target_rank
                         cur.cursor_dense = dense
@@ -743,7 +761,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut rank = 0
         while dense < limit {
             cur.scan_steps += 1
-            if map_entry_at[K, V](cur.entries, dense).alive {
+            if map_entry_alive[K, V](cur.entries, dense) {
                 if rank == target_rank {
                     cur.cursor_rank = target_rank
                     cur.cursor_dense = dense
@@ -784,7 +802,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             let mut rank = cur.cursor_rank
             while dense < target_dense {
                 cur.scan_steps += 1
-                if map_entry_at[K, V](cur.entries, dense).alive { rank += 1 }
+                if map_entry_alive[K, V](cur.entries, dense) { rank += 1 }
                 dense += 1
             }
             rank += 1
@@ -798,7 +816,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             let mut rank = cur.cursor_rank
             while dense >= target_dense {
                 cur.scan_steps += 1
-                if map_entry_at[K, V](cur.entries, dense).alive { rank -= 1 }
+                if map_entry_alive[K, V](cur.entries, dense) { rank -= 1 }
                 dense -= 1
             }
             cur.cursor_rank = rank
@@ -810,7 +828,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut rank = 0
         while dense < target_dense {
             cur.scan_steps += 1
-            if map_entry_at[K, V](cur.entries, dense).alive { rank += 1 }
+            if map_entry_alive[K, V](cur.entries, dense) { rank += 1 }
             dense += 1
         }
         cur.cursor_rank = rank
@@ -837,8 +855,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         if index < 0 || index >= state.length { return None }
         let dense = if state.holes == 0 { index } else { self.dense_index_for_rank(state, index) }
         if dense < 0 { return None }
-        let entry = map_entry_at[K, V](state.entries, dense)
-        return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
+        return Some(map_entry_view[K, V](state.entries, dense))
     }
 
     pub fn contains(self, key: K) -> bool {
@@ -873,11 +890,10 @@ impl[K: HashKey, V] HashMap[K, V] {
         let bucket = self.probe(state, key, hash)
         let dense = map_read_slot(state.slots, bucket)
         if dense < 0 { return None }
-        let mut removed = map_entry_at[K, V](state.entries, dense)
-        removed.alive = false
-        map_store_entry[K, V](state.entries, dense, move removed)
-        // Take the payload after marking the slot dead and before compaction.
-        let result = map_entry_view[K, V](state.entries, dense)
+        let slot_ptr = map_entry_ptr[K, V](state.entries, dense)
+        unsafe { (*slot_ptr).alive = false }
+        let entry = map_entry_at[K, V](state.entries, dense)
+        let result = MapEntryView[K, V] { key: move entry.key, value: move entry.value }
         state.holes += 1
         self.finish_remove(state, bucket)
         return Some(move result)
@@ -908,19 +924,21 @@ impl[K: HashKey, V] HashMap[K, V] {
         if dense < 0 { return None }
         let entry = map_entry_at[K, V](state.entries, dense)
         let mut last = state.length + state.holes - 1
-        while !map_entry_at[K, V](state.entries, last).alive {
+        while !map_entry_alive[K, V](state.entries, last) {
             last -= 1
             state.holes -= 1
         }
         if dense != last {
-            let moved = map_entry_at[K, V](state.entries, last)
-            let moved_bucket = moved.bucket
-            map_store_entry[K, V](state.entries, dense, moved)
+            let last_ptr = map_entry_ptr[K, V](state.entries, last)
+            let moved_bucket = unsafe { (*last_ptr).bucket }
+            let data = unsafe { keel_typed_buf_data(state.entries) }
+            let stride = contiguous_stride[MapEntry[K, V]]()
+            buffer_copy(data + dense * stride, data + last * stride, stride)
             map_write_slot(state.slots, moved_bucket, dense)
         }
         unsafe { keel_typed_buf_set_len(state.entries, last) }
         self.finish_remove(state, bucket)
-        return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
+        return Some(MapEntryView[K, V] { key: move entry.key, value: move entry.value })
     }
 
     pub fn swap_remove(mut self, key: K) -> Option[V] {
@@ -937,7 +955,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut state = map_load_header(self.header)
         if state.length == 0 { return None }
         let mut last = state.length + state.holes - 1
-        while last >= 0 && !map_entry_at[K, V](state.entries, last).alive {
+        while last >= 0 && !map_entry_alive[K, V](state.entries, last) {
             last -= 1
             state.holes -= 1
         }
@@ -946,7 +964,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let bucket = entry.bucket
         unsafe { keel_typed_buf_set_len(state.entries, last) }
         self.finish_remove(state, bucket)
-        return Some(MapEntryView[K, V] { key: entry.key, value: entry.value })
+        return Some(MapEntryView[K, V] { key: move entry.key, value: move entry.value })
     }
 
     fn drop_live_entries(self, state: MapHeader) -> void {
@@ -1001,7 +1019,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         self.clear_buckets(state)
         for index in 0..state.length {
             let entry = map_entry_at[K, V](state.entries, index)
-            cleanup(entry.key, entry.value)
+            cleanup(move entry.key, move entry.value)
         }
     }
 
@@ -1032,8 +1050,8 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut output = Vec[K].with_capacity(state.length)
         let mut index = 0
         while index < state.length + state.holes {
-            let entry = map_entry_at[K, V](state.entries, index)
-            if entry.alive { output.push(entry.key) }
+            let slot_ptr = map_entry_ptr[K, V](state.entries, index)
+            if unsafe { (*slot_ptr).alive } { output.push(unsafe { (*slot_ptr).key }) }
             index += 1
         }
         return output
@@ -1044,8 +1062,8 @@ impl[K: HashKey, V] HashMap[K, V] {
         let mut output = Vec[V].with_capacity(state.length)
         let mut index = 0
         while index < state.length + state.holes {
-            let entry = map_entry_at[K, V](state.entries, index)
-            if entry.alive { output.push(entry.value) }
+            let slot_ptr = map_entry_ptr[K, V](state.entries, index)
+            if unsafe { (*slot_ptr).alive } { output.push(unsafe { (*slot_ptr).value }) }
             index += 1
         }
         return output
@@ -1085,8 +1103,8 @@ impl[K: HashKey, V] HashMap[K, V] {
                 let right_bucket = right.bucket
                 map_write_slot(state.slots, left_bucket, j)
                 map_write_slot(state.slots, right_bucket, j - 1)
-                map_store_entry[K, V](state.entries, j, left)
-                map_store_entry[K, V](state.entries, j - 1, right)
+                map_store_entry[K, V](state.entries, j, move left)
+                map_store_entry[K, V](state.entries, j - 1, move right)
                 j -= 1
             }
             i += 1
@@ -1109,13 +1127,13 @@ impl[K: HashKey, V] HashMap[K, V] {
                     map_index_store(perm_data, dst, dst)
                     let moved = map_entry_at[K, V](state.entries, src)
                     let moved_bucket = moved.bucket
-                    map_store_entry[K, V](state.entries, dst, moved)
+                    map_store_entry[K, V](state.entries, dst, move moved)
                     map_write_slot(state.slots, moved_bucket, dst)
                     dst = src
                     src = map_index_load(perm_data, dst)
                 }
                 map_index_store(perm_data, dst, dst)
-                map_store_entry[K, V](state.entries, dst, saved)
+                map_store_entry[K, V](state.entries, dst, move saved)
                 map_write_slot(state.slots, saved_bucket, dst)
             }
             start += 1
@@ -1255,8 +1273,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             assert_msg(false, "HashMap index out of bounds")
         }
         let dense = if state.holes == 0 { index } else { self.dense_index_for_rank(state, index) }
-        let entry = map_entry_at[K, V](state.entries, dense)
-        return MapEntryView[K, V] { key: entry.key, value: entry.value }
+        return map_entry_view[K, V](state.entries, dense)
     }
 }
 
