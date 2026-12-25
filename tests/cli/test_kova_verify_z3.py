@@ -518,6 +518,148 @@ class TestKovaVerifyZ3(unittest.TestCase):
                     cpayload = json.loads(cres.stdout)
                     self.assertEqual(cpayload["status"], "failed", f"{cname}: {cpayload}")
 
+    def test_loop_invariant_lexical_scoping_shadowing_and_sibling_blocks(self) -> None:
+        cases = [
+            (
+                "sibling_blocks_same_name_same_type",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn two_loops_same_name(n: i64) -> i64 {\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n { s = s + 1; i = i + 1 }\n"
+                "    }\n"
+                "    {\n"
+                "        let mut i: i64 = 100\n"
+                "        while i < 100 { i = i + 1 }\n"
+                "    }\n"
+                "    return s\n"
+                "}\n",
+            ),
+            (
+                "subsequent_block_and_body_same_name_diff_type",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn loop_shadow_diff_type(n: i64) -> i64 {\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n {\n"
+                "            s = s + 1\n"
+                "            i = i + 1\n"
+                "            {\n"
+                "                let i: bool = true\n"
+                "                if !i { s = s + 0 }\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "    {\n"
+                "        let i: bool = true\n"
+                "        if !i { s = 0 }\n"
+                "    }\n"
+                "    return s\n"
+                "}\n",
+            ),
+            (
+                "inner_block_shadows_outer_variable",
+                "package main\n"
+                "@requires(n >= 0 && n <= 10)\n"
+                "@ensures(r => r == n)\n"
+                "fn inner_shadows_outer(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 100\n"
+                "    let mut s: i64 = 0\n"
+                "    {\n"
+                "        let mut i: i64 = 0\n"
+                "        @loop_invariant(i >= 0 && i <= n && s == i)\n"
+                "        while i < n { s = s + 1; i = i + 1 }\n"
+                "    }\n"
+                "    if i < 0 { return 0 }\n"
+                "    return s\n"
+                "}\n",
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix="kova-verify-scope-") as tmp:
+            for name, src in cases:
+                with self.subTest(case=name):
+                    p = Path(tmp) / f"{name}.kova"
+                    p.write_text(src, encoding="utf-8")
+                    res = self.run_kova(["verify", "--json", "--solver", self.z3, str(p)])
+                    self.assertEqual(res.returncode, 0, f"{name}: stdout={res.stdout}\nstderr={res.stderr}")
+                    payload = json.loads(res.stdout)
+                    self.assertEqual(payload["status"], "proved", f"{name}: {payload}")
+
+    def test_verify_upstream_diamond_reverse_import_and_mismatched_pkg_name(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-verify-deps-") as tmp:
+            root = Path(tmp)
+            # Case 1: Diamond / reverse BFS order: main imports b then a; a imports b.
+            d1 = root / "diamond"
+            d1.mkdir()
+            (d1 / "b.kova").write_text(
+                "package b\n"
+                "pub struct Boxed { pub v: i64 }\n",
+                encoding="utf-8",
+            )
+            (d1 / "a.kova").write_text(
+                "package a\n"
+                "import b.{Boxed}\n"
+                "pub struct Wrap { pub inner: Boxed }\n",
+                encoding="utf-8",
+            )
+            m1 = d1 / "main.kova"
+            m1.write_text(
+                "package main\n"
+                "import b.{Boxed}\n"
+                "import a.{Wrap}\n"
+                "@requires(x >= 0 && x < 1000)\n"
+                "@ensures(r => r == x + 1)\n"
+                "fn check_diamond(x: i64) -> i64 {\n"
+                "    let w = Wrap { inner: Boxed { v: x } }\n"
+                "    return w.inner.v + 1\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r1 = self.run_kova(["verify", "--json", "--solver", self.z3, str(m1)])
+            self.assertEqual(r1.returncode, 0, f"diamond: stdout={r1.stdout}\nstderr={r1.stderr}")
+            p1 = json.loads(r1.stdout)
+            self.assertEqual(p1["status"], "proved", p1)
+
+            # Case 2: Import path differs from declared package name (sub/util.kova -> package my_util).
+            d2 = root / "mismatch"
+            (d2 / "sub").mkdir(parents=True)
+            (d2 / "sub" / "util.kova").write_text(
+                "package my_util\n"
+                "pub struct Tag { pub id: i64 }\n",
+                encoding="utf-8",
+            )
+            (d2 / "mid.kova").write_text(
+                "package mid\n"
+                "import sub.util.{Tag}\n"
+                "pub struct Holder { pub t: Tag }\n",
+                encoding="utf-8",
+            )
+            m2 = d2 / "main.kova"
+            m2.write_text(
+                "package main\n"
+                "import sub.util.{Tag}\n"
+                "import mid.{Holder}\n"
+                "@requires(x >= 0 && x < 1000)\n"
+                "@ensures(r => r == x + 2)\n"
+                "fn check_mismatch(x: i64) -> i64 {\n"
+                "    let h = Holder { t: Tag { id: x } }\n"
+                "    return h.t.id + 2\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r2 = self.run_kova(["verify", "--json", "--solver", self.z3, str(m2)])
+            self.assertEqual(r2.returncode, 0, f"mismatch: stdout={r2.stdout}\nstderr={r2.stderr}")
+            p2 = json.loads(r2.stdout)
+            self.assertEqual(p2["status"], "proved", p2)
+
 
 if __name__ == "__main__":
     unittest.main()
