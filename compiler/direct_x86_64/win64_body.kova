@@ -2,7 +2,7 @@
 package stage1.direct_x86_64.win64_body
 
 import stage1.direct_common.direct_cbpir.{
-    CbpirCursor, TaggedArg, direct_shard_contains,
+    CbpirCursor, StructPhysicalField, TaggedArg, direct_shard_contains,
 }
 import stage1.direct_common.direct_obj.{
     ObjUnit,
@@ -437,13 +437,22 @@ fn initialize_niche_defaults(b: Win64Body, dst: Win64Slot) -> Result[void, Direc
         return Ok(void)
     }
     if t.kind != CBPIR_TY_STRUCT { return Ok(void) }
-    for i in 0..u32_to_i64(t.extra_len) {
-        let field = b.cur.struct_field_for_abi(dst.tid, i64_to_u32(i), CBPIR_NONE, DirectAbi.Win64)?
+    let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+    defer fields.destroy()
+    let _ = b.cur.struct_fields_for_abi(dst.tid, DirectAbi.Win64, fields)?
+    for i in 0..fields.len() {
+        let field = fields.index_get(i)
+        if field.is_trap_message {
+            return Err(DirectError.Fallback("native trap C string field access"))
+        }
         let child = Win64Slot { off: dst.off + field.offset, tid: field.type_id, size: field.size, signed: false }
         if b.cur.niche_opt(field.type_id) {
             wrap(b, child, CBPIR_WRAP_NONE, Win64Slot { off: 0, tid: field.type_id, size: 0, signed: false })?
-        } else if (b.cur.type_row(field.type_id)?).kind == CBPIR_TY_STRUCT || (b.cur.type_row(field.type_id)?).kind == CBPIR_TY_ARRAY {
-            initialize_niche_defaults(b, child)?
+        } else {
+            let ft = b.cur.type_row(field.type_id)?
+            if ft.kind == CBPIR_TY_STRUCT || ft.kind == CBPIR_TY_ARRAY {
+                initialize_niche_defaults(b, child)?
+            }
         }
     }
     return Ok(void)
@@ -743,20 +752,35 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if tagged { cur.parse_tagged_args(ins.op0, ins.op1, args)? }
         zero_bytes(c, sp, dst.off, dst.size)
         initialize_niche_defaults(b, dst)?
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.destroy()
+        let _ = cur.struct_fields_for_abi(dst.tid, DirectAbi.Win64, fields)?
+        let mut by_decl = DomainVec[i64].with_capacity(if tagged { 0 } else { fields.len() })
+        defer by_decl.drop()
+        if !tagged {
+            for _ in 0..fields.len() { by_decl.push(-1) }
+            for pi in 0..fields.len() {
+                let di = fields.index_get(pi).decl_idx
+                if di >= 0 && di < by_decl.len() { by_decl.index_set(di, pi) }
+            }
+        }
         let count = if tagged { (args.len() - 1) / 2 } else { u32_to_i64(ins.op1) }
         for i in 0..count {
-            let mut fi = i
+            let mut pi: i64 = -1
             if tagged {
-                let key = cur.sym_str(args.index_get(1 + i * 2).payload)?
-                fi = 0
-                while fi < u32_to_i64(t.extra_len) {
-                    let row = cur.field_row(u32_to_i64(t.extra_start) + fi)?
-                    let name = cur.sym_str(row.name_sym)?
-                    if key == name || key == name + "=" { break }
-                    fi += 1
+                let key_sym = args.index_get(1 + i * 2).payload
+                for k in 0..fields.len() {
+                    if cur.sym_eq_key_opt_eq(fields.index_get(k).name_sym, key_sym)? {
+                        pi = k
+                        break
+                    }
                 }
+            } else if i >= 0 && i < by_decl.len() {
+                pi = by_decl.index_get(i)
             }
-            let f = cur.struct_field_for_abi(dst.tid, i64_to_u32(fi), CBPIR_NONE, DirectAbi.Win64)?
+            if pi < 0 { return Err(DirectError.InvalidCbpir("struct field not found")) }
+            let f = fields.index_get(pi)
+            if f.is_trap_message { return Err(DirectError.Fallback("native trap C string field access")) }
             let id = if tagged { args.index_get(2 + i * 2).payload } else { cur.extra_at(u32_to_i64(ins.op0) + i)? }
             let v = value(b, id)?
             if v.size != f.size { return Err(DirectError.Fallback("struct field conversion")) }
