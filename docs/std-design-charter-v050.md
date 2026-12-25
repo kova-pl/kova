@@ -8,21 +8,25 @@ Target APIs below are migration requirements, not claims of B0 availability.
 ## Package boundary
 
 [The manifest](../contracts/std_core_manifest.json) tracks the live tree.
-Its schema-1 tier and target_repo describe older extraction plans. Project
-the 60 package keys through the moves
-below before comparing the freeze. Internal visibility always takes precedence.
+Its schema-1 tier and target_repo describe older extraction plans. The B0
+(`4cc440ad9`) baseline froze 60 package keys (`24` `TIER1_FREEZE`, `15`
+`STD_EXPERIMENTAL`, `17` `MOVE_TO_X` — correcting the prior count-column
+typo of `18` while listing `17` — and `4` `INTERNAL_ONLY`). The table below
+aligns with the 66 live manifest keys after 6 post-B0 package additions.
+Internal visibility always takes precedence.
 
 | Tier | Count | Cutover imports |
 | --- | ---: | --- |
-| TIER1_FREEZE | 24 | std.bytes, std.collections, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
-| STD_EXPERIMENTAL | 15 | std.alloc, std.cli, std.compress, std.crypto, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.testing, std.tls, std.unicode, std.uuid, std.validate |
-| MOVE_TO_X | 18 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.validate, x.yaml |
+| TIER1_FREEZE | 27 | std.bytes, std.cmp, std.collections, std.core, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.par, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
+| STD_EXPERIMENTAL | 18 | std.alloc, std.bits, std.cli, std.compress, std.crypto, std.derive, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.simd, std.testing, std.tls, std.unicode, std.uuid, std.validate |
+| MOVE_TO_X | 17 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.validate, x.yaml |
 | INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
-- Core public contracts stay compatible through 0.5.x. Isolate unstable
-  items such as advanced memory managers and reactors with item-level
-  `@experimental`. Package-level `@experimental` marks the second tier.
-  Surface W0113 on import and show the opt-in and reason in discovery.
+- Core public contracts frozen at B0 stay compatible through 0.5.x. Isolate
+  unstable items such as advanced memory managers and reactors with item-level
+  `@experimental`. Package-level `@experimental` marks the second tier and
+  surfaces W0113 on import while showing the opt-in and reason in discovery
+  (see the post-B0 marker gap tracked for `KOV-1653` below).
 - Ship all 17 extensions in this repository for offline use. The dotenv,
   TOML and YAML codecs share values and binding through `x.config_core`.
   `x.config.layers` composes these codecs. They must not import `x.config`
@@ -35,6 +39,24 @@ below before comparing the freeze. Internal visibility always takes precedence.
 - Reject external imports of internal packages with E0925. Exclude them
   from public suggestions. Keep the public annotation budget at 18/18
   with no new keywords.
+
+### Post-B0 manifest alignment and KOV-1653 tier disputes
+
+Six packages were added to `contracts/std_core_manifest.json` after the B0
+(`4cc440ad9`) snapshot. Listing them in the table above records **live
+manifest alignment only** (KOV-1853); it does **not** retroactively certify
+0.5.x stability guarantees for unreviewed `TIER1_FREEZE` additions and does
+**not** silently promote `STD_EXPERIMENTAL` packages. All tier and marker
+disputes below remain open for `KOV-1653`:
+
+| Post-B0 package | Manifest tier | `std/` `@experimental` marker | Status and `KOV-1653` disposition |
+| --- | --- | --- | --- |
+| std.cmp | TIER1_FREEZE | absent | Manifest-aligned only; post-B0 stability freeze unverified — ratify or demote in `KOV-1653`. |
+| std.core | TIER1_FREEZE | absent | Manifest-aligned only; post-B0 slice/core stability freeze unverified — ratify or demote in `KOV-1653`. |
+| std.par | TIER1_FREEZE | absent | Manifest-aligned only; scoped fork-join concurrency surface unverified — ratify or demote in `KOV-1653`. |
+| std.bits | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/bits/bits.kova` omits `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
+| std.derive | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/derive/*.kova` omit `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
+| std.simd | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/simd/simd.kova` omits `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
 
 ## Capacity and ownership
 
