@@ -8,6 +8,10 @@ import host_project_build
 import stage1.storage.manifest.{domain_manifest_release, domain_workspace_release}
 import host_platform_services
 import driver_fmt_lint
+import driver_inspect_schema.{
+    INSPECT_UNKNOWN, inspect_body_field, inspect_bool_field, inspect_effect_record,
+    inspect_metadata, inspect_validate_profile,
+}
 import driver_lsp
 import driver_stdio
 import stage1.storage.vec.{DomainVec}
@@ -30,52 +34,6 @@ fn inspect_json_string_field(row: String, key: String) -> String {
 fn inspect_json_raw_field(row: String, key: String, fallback: String) -> String {
     let raw = lsp_raw(row, key)
     return if raw == "" { fallback } else { raw }
-}
-
-// Keep a valid empty array distinct from missing, partial or ill-typed facts.
-const INSPECT_UNKNOWN: String = "[\"UNKNOWN\"]"
-
-fn inspect_bool_field(row: String, key: String) -> bool {
-    let value = lsp_raw(row, key)
-    return value == "true" || value == "false"
-}
-
-fn inspect_effect_record(item: String) -> bool {
-    if driver_lint_text(item, "function") == "" { return false }
-    for key in ["may_allocate", "may_suspend", "has_side_effects", "may_evacuate", "may_cold_err"] {
-        if !inspect_bool_field(item, key) { return false }
-    }
-    let sites = JsonCursor.create(lsp_raw(item, "allocations"))
-    sites.expect_array_start() catch { return false }
-    while sites.next_array_elem() catch { return false } {
-        let site = sites.read_raw_value() catch { return false }
-        if driver_lint_text(site, "kind") == "" || (lsp_integer(site, "line") ?? { -1 }) < 0 ||
-            !inspect_bool_field(site, "managed") || !inspect_bool_field(site, "in_loop") { return false }
-    }
-    sites.expect_eof() catch { return false }
-    return true
-}
-
-fn inspect_body_field(snapshot: String, field: String) -> String {
-    if lsp_raw(snapshot, "body_facts_available") != "true" { return INSPECT_UNKNOWN }
-    let raw = lsp_raw(snapshot, field)
-    if field == "inferred_effects" { return inspect_metadata(raw, field) }
-    return if raw == "" { INSPECT_UNKNOWN } else { raw }
-}
-
-fn inspect_metadata(raw: String, field: String) -> String {
-    let cursor = JsonCursor.create(raw)
-    cursor.expect_array_start() catch { return INSPECT_UNKNOWN }
-    while cursor.next_array_elem() catch { return INSPECT_UNKNOWN } {
-        if field == "inferred_effects" {
-            let item = cursor.read_raw_value() catch { return INSPECT_UNKNOWN }
-            if !inspect_effect_record(item) { return INSPECT_UNKNOWN }
-        } else {
-            let _name = cursor.read_string() catch { return INSPECT_UNKNOWN }
-        }
-    }
-    cursor.expect_eof() catch { return INSPECT_UNKNOWN }
-    return raw
 }
 
 fn inspect_source_prefix(path: String, virtual: String) -> (String, String) {
@@ -128,16 +86,6 @@ fn inspect_validate_manifest(text: String) -> Result[void, String] {
             if part == "" || part == "." || part == ".." { return Err("invalid or missing virtual_file") }
         }
     }
-    return Ok(void)
-}
-
-fn inspect_validate_profile(text: String) -> Result[void, String] {
-    let cursor = JsonCursor.create(text)
-    cursor.expect_object_start() catch { return Err("invalid profile report") }
-    while let Some(_key) = cursor.next_object_field() catch { return Err("invalid profile report") } {
-        cursor.skip_value() catch { return Err("invalid profile report") }
-    }
-    cursor.expect_eof() catch { return Err("trailing content") }
     return Ok(void)
 }
 

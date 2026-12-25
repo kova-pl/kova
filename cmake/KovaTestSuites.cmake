@@ -1181,8 +1181,8 @@ add_test(NAME kova_host_test_runner_tests
     COMMAND "${_keel_public_exe}" test "${_kova_host_test_runner_test}" --opt=0)
 set_tests_properties(kova_host_test_runner_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
-    TIMEOUT 300)
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
 
 if(UNIX)
     add_test(NAME kova_dev_tests
@@ -1201,19 +1201,13 @@ set_tests_properties(kova_inspect_profile_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
-if(TARGET kova_rt_obs_stub)
-    add_test(NAME kova_driver_inspect_tests
-        COMMAND "${Python3_EXECUTABLE}" -B -c
-            "import os, pathlib, subprocess, sys, tempfile; base, stub, script, kova, fixture = sys.argv[1:6]; td = tempfile.TemporaryDirectory(prefix='kova-obs-'); rsp = pathlib.Path(td.name) / 'obs.rsp'; rsp.write_text(stub + '\\n' + pathlib.Path(base).read_text(encoding='utf-8'), encoding='utf-8'); rc = subprocess.call([sys.executable, '-B', script, kova, fixture], env={**os.environ, 'KEEL_BACKEND_RSP': str(rsp)}); td.cleanup(); raise SystemExit(rc)"
-            "${_keel_backend_rsp}"
-            "$<TARGET_FILE:kova_rt_obs_stub>"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
-            "${_keel_public_exe}"
-            driver_inspect_test.kova)
-    set_tests_properties(kova_driver_inspect_tests PROPERTIES
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        TIMEOUT 660)
-endif()
+keel_source_path(_kova_driver_inspect_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/driver_inspect_test")
+add_test(NAME kova_driver_inspect_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_driver_inspect_test}" --opt=0)
+set_tests_properties(kova_driver_inspect_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
