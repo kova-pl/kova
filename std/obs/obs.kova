@@ -32,15 +32,39 @@ import std.obs.control_plane.{
 }
 import std.obs.exporter.{
     ObsExportErr, ObsOverflowPolicy, ObsExporter, NoopObsExporter, ObsEmitOutcome,
-    ObsPipelineStats, ExporterChannelStats, FlushReason, FlushReport, SyncFlushFn,
-    ObsPipeline, SyncFlushRegistry, PipelineFlushGuard, with_sync_flush_registry,
-    current_sync_flush_registry, flush_shared_registry, register_sync_flush_hook,
+    ObsPipelineStats, ExporterChannelStats, FlushReason, FlushGuarantee, FlushReport,
+    BoundedFlushReport, ShutdownReport, SyncFlushFn,
+    ObsPipeline, SyncFlushRegistry, PipelineFlushGuard, BoundedFlushGuard,
+    IsolatedSinkHandle, IsolatedObsHub,
+    with_sync_flush_registry, current_sync_flush_registry, flush_shared_registry,
+    flush_shared_registry_with_timeout, register_sync_flush_hook,
     unregister_sync_flush_hook, register_pipeline_for_sync_flush,
     unregister_pipeline_flush, registered_flush_hook_count, flush_all_registered,
-    sync_flush_on_exit, sync_flush_on_panic,
+    flush_all_registered_with_timeout, sync_flush_on_exit, sync_flush_on_panic,
+    sync_flush_on_exit_bounded, sync_flush_on_panic_bounded,
+    forced_termination_flush_report, flush_preserving_result, is_in_exporter_callback,
+    run_void_with_panic_flush, run_registry_with_panic_flush,
+}
+import std.obs.interop.{
+    ShardedHistogram, InteropSummary, EventBatchDedupAggregator, PipelineSpanGuard,
+    valid_histogram_bounds, merge_map_snapshots, merge_shard_slice,
+}
+import std.obs.redaction.{
+    OBS_DEFAULT_MAX_STRING_BYTES, OBS_DEFAULT_MAX_ATTR_DEPTH, OBS_DEFAULT_MAX_REPORT_BYTES,
+    OBS_REDACTED_MARKER, OBS_REDACTED_UNCLASSIFIED_MARKER, OBS_REJECTED_DEPTH_MARKER,
+    OBS_TRUNCATED_SUFFIX, FieldClassification, RedactionAction, RedactionPolicy,
+    RedactionOutcome, RedactionAudit, is_sensitive_key, is_known_safe_key,
+    key_nesting_depth, value_nesting_depth, looks_like_opaque_secret,
+    truncate_utf8_with_marker, scrub_text_patterns, sanitize_classified_value,
+    sanitize_attr, sanitize_message, sanitize_report_payload, sanitize_event_record,
 }
 import std.obs.sinks.log_sink.{LogSink, LogSinkFormat, LogLineCallback}
-import std.obs.sinks.otel_sink.{OtelSink}
+import std.obs.sinks.otel_sink.{
+    OTEL_DEFAULT_CARDINALITY_LIMIT, OTEL_OVERFLOW_ATTR_VALUE, OtelSink,
+    OfflineOtlpSummary, OfflineSliceSummary, OfflineLogSummary, OfflineCompatReport,
+    infer_otlp_metric_unit, parse_otlp_payload_summary, parse_log_json_summary,
+    parse_slice_capsule_summary, compare_otlp_log_slice,
+}
 import std.obs.sinks.slice_sink.{SliceSink, SliceWriteCallback, encode_causal_slice_capsule}
 import std.obs.sinks.sim_ledger_sink.{SimLedgerSink, SimLedgerSummary}
 import fields
@@ -170,9 +194,24 @@ fn copy_export_text(text: String) -> ExportLogText {
     return copied
 }
 
+fn sanitize_legacy_log_value(key: String, value: LogValue) -> LogValue {
+    let policy = RedactionPolicy.default()
+    if is_sensitive_key(key) {
+        return LogValue.Text(OBS_REDACTED_MARKER)
+    }
+    if key_nesting_depth(key) > OBS_DEFAULT_MAX_ATTR_DEPTH {
+        return LogValue.Text(OBS_REJECTED_DEPTH_MARKER)
+    }
+    return match value {
+        LogValue.Text(text) => LogValue.Text(sanitize_attr(key, text, policy).value),
+        _ => value,
+    }
+}
+
 fn export_field(field: TextLogField) -> ExportLogField {
     let key = copy_export_text(field.key)
-    return match field.value {
+    let safe_val = sanitize_legacy_log_value(field.key, field.value)
+    return match safe_val {
         LogValue.Text(text) => ExportLogField {
             key_id: 0, kind: 0, number: 0, key: key, text: copy_export_text(text),
         },
@@ -353,13 +392,14 @@ impl Logger {
         if !self.enabled(level) {
             return ""
         }
+        let safe_msg = sanitize_message(msg, RedactionPolicy.default()).value
         let merged_fields = scoped_log_fields(self.base_fields.merge(fields), true, true)
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
         unsafe { keel_buf_push_str(buffer, "{\"level\":") }
         write_json_string(buffer, level_name(level))
         unsafe { keel_buf_push_str(buffer, ",\"msg\":") }
-        write_json_string(buffer, msg)
+        write_json_string(buffer, safe_msg)
         unsafe { keel_buf_push_str(buffer, ",\"fields\":{") }
         let mut index = merged_fields.size
         while index > 0 {
@@ -368,7 +408,7 @@ impl Logger {
             let field = merged_fields.entries[index]
             write_json_string(buffer, field.key)
             unsafe { keel_buf_push_byte(buffer, 58) }
-            write_json_value(buffer, field.value)
+            write_json_value(buffer, sanitize_legacy_log_value(field.key, field.value))
         }
         unsafe { keel_buf_push_str(buffer, "}}\n") }
         return unsafe { keel_buf_as_str(buffer) } + ""
@@ -395,8 +435,9 @@ impl Logger {
         // Native anchors already carry numeric correlation without consuming field slots.
         let anchor = log_anchor_context()
         let merged = scoped_log_fields(self.base_fields.merge(fields), (anchor & 1) == 0, (anchor & 2) == 0)
+        let safe_msg = sanitize_message(msg, RedactionPolicy.default()).value
         let mut record = empty_export_record(builtin.lossy_to[u32](level_rank(level)), site_id)
-        record.message = copy_export_text(msg)
+        record.message = copy_export_text(safe_msg)
         record.field_count = builtin.lossy_to[u32](merged.size)
         let mut index = 0
         while index < merged.size {
@@ -447,7 +488,8 @@ fn emit_bounded_inner(ev: ObsEvent, capacity: u32) -> EmitReceipt {
     record.anchor.trace_id_hi = ev.trace_id_hi
     record.anchor.trace_id_lo = ev.trace_id_lo
     record.anchor.span_id = ev.span_id
-    record.message = copy_export_text(ev.name)
+    let safe_name = sanitize_message(ev.name, RedactionPolicy.default()).value
+    record.message = copy_export_text(safe_name)
     record.field_count = builtin.lossy_to[u32](merged.size)
     let mut index = 0
     while index < merged.size {
@@ -471,16 +513,17 @@ pub fn emit(ev: ObsEvent) -> EmitReceipt {
     return emit_bounded(ev, LOG_EXPORT_CAPACITY)
 }
 
-/// Record an error report as one standard structured observation event.
+/// Record an error report as one standard structured observation event (default redaction active).
 pub fn record_failure_at[E: ErrorDisplay](move report: Report[E], site_id: u32) -> EmitReceipt {
     let status_name = error_status_name(report.status())
     let current = report.current()
     let code = current.error_code()
+    let safe_err_msg = sanitize_message(current.error_message(), RedactionPolicy.default()).value
     let fields = LogFields.empty()
         .str("error_code", code)
         .str("error_status", status_name)
         .int("site_id", builtin.lossy_to[i64](site_id))
-        .str("error_message", current.error_message())
+        .str("error_message", safe_err_msg)
     let event = ObsEvent.new("report_failure")
         .with_site(site_id)
         .with_fields(fields)
@@ -492,8 +535,8 @@ pub fn record_failure[E: ErrorDisplay](move report: Report[E]) -> EmitReceipt {
     return record_failure_at(move report, site_id)
 }
 
-/// Caller-owned capture for complete report JSON. Structured observation is
-/// still emitted through `record_failure_at`.
+/// Caller-owned capture for complete report JSON (scrubbed by default redaction & payload caps).
+/// Structured observation is still emitted through `record_failure_at`.
 pub struct ReportFailureSink {
     reports: Vec[String],
 }
@@ -506,11 +549,12 @@ impl ReportFailureSink {
     }
 
     pub fn record_at[E: ErrorDisplay](mut self, move report: Report[E], site_id: u32) -> EmitReceipt {
-        let json = report.format_json()
+        let raw_json = report.format_json()
+        let (safe_json, _audit) = sanitize_report_payload(raw_json, RedactionPolicy.default())
         let receipt = record_failure_at(move report, site_id)
         if receipt.admitted {
             if self.reports.len() >= FAILURE_REPORT_CAPACITY { let _ = self.reports.remove(0) }
-            self.reports.push(move json)
+            self.reports.push(move safe_json)
         }
         return receipt
     }
@@ -658,6 +702,12 @@ impl Counter {
         let name = self.name + "_total"
         return metric_type(name, "counter") + metric_sample(name, self.total)
     }
+
+    /// Export this Counter into a unified RFC-0031 `ObsMapSnapshot`.
+    pub fn to_map_snapshot(self, map_id: u32, captured_ns: u64) -> ObsMapSnapshot {
+        let nm = if let Some(series) = self.series { series.descriptor.name_text() } else { self.name + "_total" }
+        return ObsMapSnapshot.counter(map_id, nm, self.value(), captured_ns)
+    }
 }
 
 pub struct Gauge {
@@ -704,6 +754,12 @@ impl Gauge {
     pub fn render_prometheus(self) -> String {
         if let Some(series) = self.series { return series.render_text(false) }
         return metric_type(self.name, "gauge") + metric_sample(self.name, self.current)
+    }
+
+    /// Export this Gauge into a unified RFC-0031 `ObsMapSnapshot`.
+    pub fn to_map_snapshot(self, map_id: u32, captured_ns: u64) -> ObsMapSnapshot {
+        let nm = if let Some(series) = self.series { series.descriptor.name_text() } else { self.name }
+        return ObsMapSnapshot.gauge(map_id, nm, self.value(), captured_ns)
     }
 }
 
@@ -797,6 +853,88 @@ impl Histogram {
             metric_sample(bucket + "{le=\"+Inf\"}", self.total_count) +
             metric_sample(self.name + "_sum", self.total_sum) +
             metric_sample(self.name + "_count", self.total_count)
+    }
+
+    /// Export this Histogram into a unified RFC-0031 `ObsMapSnapshot` with disjoint
+    /// 4-bound + `+Inf` OTLP bucket counts.
+    pub fn to_map_snapshot(self, map_id: u32, captured_ns: u64) -> ObsMapSnapshot {
+        if let Some(series) = self.series {
+            let nm = series.descriptor.name_text()
+            let point = series.snapshot()
+            let OtlpMetricPoint { labels: move labels, data: move data, .. } = move point
+            labels.drop()
+            let mut le: [4]u64 = [1, 10, 100, 1000]
+            let mut bc: [5]u64 = [0; 5]
+            let mut cnt: u64 = 0
+            let mut sm: i64 = 0
+            match move data {
+                OtlpPointData.Histogram(move hist) => {
+                    let OtlpHistogramPoint { bounds: move b, bucket_counts: move c, count: total_c, sum: total_s } = move hist
+                    cnt = if total_c > 0 { builtin.lossy_to[u64](total_c) } else { 0 }
+                    sm = total_s
+                    let n_bounds = b.len()
+                    let finite_copy = if n_bounds < 4 { n_bounds } else { 4 }
+                    let mut i: i64 = 0
+                    let mut last_le: u64 = 0
+                    while i < finite_copy {
+                        let bv = b.index_get(i)
+                        let u_bv = if bv > 0 { builtin.lossy_to[u64](bv) } else { 0 }
+                        if i > 0 && u_bv <= last_le {
+                            last_le = last_le.saturating_add(1)
+                        } else {
+                            last_le = u_bv
+                        }
+                        le[i] = last_le
+                        if i < c.len() {
+                            let cv = c.index_get(i)
+                            bc[i] = if cv > 0 { builtin.lossy_to[u64](cv) } else { 0 }
+                        }
+                        i += 1
+                    }
+                    // Fill any remaining explicit bounds strictly increasing so `valid_histogram_bounds(le)` holds.
+                    while i < 4 {
+                        last_le = last_le.saturating_add(1)
+                        le[i] = last_le
+                        bc[i] = 0
+                        i += 1
+                    }
+                    // Fold all buckets at index >= finite_copy (including any extra bounds and +Inf)
+                    // into trailing `+Inf` slot `bc[4]` so `sum(bc[0..5]) == cnt` ALWAYS holds!
+                    let mut overflow_sum: u64 = 0
+                    let mut j: i64 = finite_copy
+                    while j < c.len() {
+                        let cv = c.index_get(j)
+                        if cv > 0 {
+                            overflow_sum = overflow_sum.wrapping_add(builtin.lossy_to[u64](cv))
+                        }
+                        j += 1
+                    }
+                    bc[4] = overflow_sum
+                    b.drop()
+                    c.drop()
+                },
+                _ => {},
+            }
+            return ObsMapSnapshot.histogram(map_id, nm, cnt, sm, 0, sm, le, bc, captured_ns)
+        }
+        let b0 = if self.first.cumulative > 0 { builtin.lossy_to[u64](self.first.cumulative) } else { 0 }
+        let d1 = self.second.cumulative - self.first.cumulative
+        let b1 = if d1 > 0 { builtin.lossy_to[u64](d1) } else { 0 }
+        let d2 = self.third.cumulative - self.second.cumulative
+        let b2 = if d2 > 0 { builtin.lossy_to[u64](d2) } else { 0 }
+        let d3 = self.fourth.cumulative - self.third.cumulative
+        let b3 = if d3 > 0 { builtin.lossy_to[u64](d3) } else { 0 }
+        let d4 = self.total_count - self.fourth.cumulative
+        let b4 = if d4 > 0 { builtin.lossy_to[u64](d4) } else { 0 }
+        let le: [4]u64 = [
+            builtin.lossy_to[u64](self.first.upper),
+            builtin.lossy_to[u64](self.second.upper),
+            builtin.lossy_to[u64](self.third.upper),
+            builtin.lossy_to[u64](self.fourth.upper),
+        ]
+        let bc: [5]u64 = [b0, b1, b2, b3, b4]
+        let cnt = if self.total_count > 0 { builtin.lossy_to[u64](self.total_count) } else { 0 }
+        return ObsMapSnapshot.histogram(map_id, self.name, cnt, self.total_sum, 0, self.total_sum, le, bc, captured_ns)
     }
 }
 

@@ -1,0 +1,576 @@
+//! Unified Log, Metric (`Counter`/`Gauge`/`Histogram`), and Cross-Task `Span`
+//! Interoperability Bridge over RFC-0031 `ObsPipeline`.
+//!
+//! Guarantees:
+//! - Single-source event correlation across structured logs, metrics, and spans
+//! - Idempotent `seq` deduplication so the same event is NEVER double-counted
+//! - Exact inclusive histogram bucket upper-bound classification + `+Inf` overflow
+//! - Deterministic per-shard `ObsMapSnapshot` merging (Counter, Gauge, Histogram)
+//! - Cross-task W3C `trace_id` / `parent_span_id` inheritance & idempotent cancellation finalization
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.interop
+
+import rt.obs.task_context.{current_task_envelope, set_current_task_trace}
+import std.collections.{HashSet}
+import std.fmt.{fmt_hex_lower}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{
+    OBS_MAP_KIND_COUNTER, OBS_MAP_KIND_GAUGE, OBS_MAP_KIND_HISTOGRAM,
+    OBS_MAP_SNAPSHOT_BUCKETS, OBS_MAP_SNAPSHOT_BUCKET_COUNTS, ObsAttrValue, ObsBatchView,
+    ObsEventKind, ObsEventRecord, ObsMapSnapshot, SpanOp, TaskId, span_op_code,
+}
+import std.obs.exporter.{ObsExportErr, ObsPipeline}
+import std.obs.trace.{span_id as trace_span_slot, trace_id as trace_id_slot}
+import std.task.{Local, is_cancelled, monotonic_now_ns}
+import std.text.{byte_len, byte_slice}
+
+@no_suspend
+fn monotonic_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+fn hex_u64_padded(value: u64) -> String {
+    let hex = fmt_hex_lower(builtin.bitcast[i64](value))
+    let pad = 16 - byte_len(hex)
+    if pad <= 0 { return hex }
+    return byte_slice("0000000000000000", 0, pad) + hex
+}
+
+/// Validate that the 4 explicit histogram upper bounds are strictly increasing.
+@pure
+@no_alloc
+@no_suspend
+pub fn valid_histogram_bounds(bounds: [4]u64) -> bool {
+    return bounds[0] < bounds[1] && bounds[1] < bounds[2] && bounds[2] < bounds[3]
+}
+
+/// Deterministic merge of two per-shard `ObsMapSnapshot`s of the same metric family.
+/// - Counter: additive `sum` and `count`, min/max bounds, latest `captured_ns`.
+/// - Gauge: latest `captured_ns` wins for `sum` (point value), min/max bounds.
+/// - Histogram: requires identical strictly-increasing `bucket_le` bounds; sums `count`,
+///   `sum`, and all 5 disjoint buckets (`bucket_counts[0..4]` + trailing `+Inf`), merges min/max.
+pub fn merge_map_snapshots(a: ObsMapSnapshot, b: ObsMapSnapshot) -> Result[ObsMapSnapshot, ObsExportErr] {
+    if a.metric_kind != b.metric_kind || a.name != b.name {
+        return Err(ObsExportErr.InvalidBatch)
+    }
+    let captured = if b.captured_ns >= a.captured_ns { b.captured_ns } else { a.captured_ns }
+    let min_v = if a.count == 0 {
+        b.min_val
+    } else if b.count == 0 {
+        a.min_val
+    } else if a.min_val <= b.min_val {
+        a.min_val
+    } else {
+        b.min_val
+    }
+    let max_v = if a.count == 0 {
+        b.max_val
+    } else if b.count == 0 {
+        a.max_val
+    } else if a.max_val >= b.max_val {
+        a.max_val
+    } else {
+        b.max_val
+    }
+
+    if a.metric_kind == OBS_MAP_KIND_COUNTER {
+        return Ok(ObsMapSnapshot {
+            map_id: a.map_id,
+            name: a.name,
+            metric_kind: OBS_MAP_KIND_COUNTER,
+            count: a.count.wrapping_add(b.count),
+            sum: a.sum.saturating_add(b.sum),
+            min_val: min_v,
+            max_val: max_v,
+            bucket_le: [0; 4],
+            bucket_counts: [0; 5],
+            captured_ns: captured,
+        })
+    }
+
+    if a.metric_kind == OBS_MAP_KIND_GAUGE {
+        let latest_val = if b.captured_ns >= a.captured_ns { b.sum } else { a.sum }
+        return Ok(ObsMapSnapshot {
+            map_id: a.map_id,
+            name: a.name,
+            metric_kind: OBS_MAP_KIND_GAUGE,
+            count: a.count.wrapping_add(b.count),
+            sum: latest_val,
+            min_val: min_v,
+            max_val: max_v,
+            bucket_le: [0; 4],
+            bucket_counts: [0; 5],
+            captured_ns: captured,
+        })
+    }
+
+    if a.metric_kind == OBS_MAP_KIND_HISTOGRAM {
+        if !valid_histogram_bounds(a.bucket_le) || !valid_histogram_bounds(b.bucket_le) {
+            return Err(ObsExportErr.InvalidBatch)
+        }
+        let mut bi: i64 = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKETS {
+            if a.bucket_le[bi] != b.bucket_le[bi] {
+                return Err(ObsExportErr.InvalidBatch)
+            }
+            bi += 1
+        }
+        let mut merged_counts: [5]u64 = [0; 5]
+        bi = 0
+        while bi < OBS_MAP_SNAPSHOT_BUCKET_COUNTS {
+            merged_counts[bi] = a.bucket_counts[bi].wrapping_add(b.bucket_counts[bi])
+            bi += 1
+        }
+        return Ok(ObsMapSnapshot {
+            map_id: a.map_id,
+            name: a.name,
+            metric_kind: OBS_MAP_KIND_HISTOGRAM,
+            count: a.count.wrapping_add(b.count),
+            sum: a.sum.saturating_add(b.sum),
+            min_val: min_v,
+            max_val: max_v,
+            bucket_le: a.bucket_le,
+            bucket_counts: merged_counts,
+            captured_ns: captured,
+        })
+    }
+
+    return Err(ObsExportErr.InvalidBatch)
+}
+
+/// Merge a non-empty slice of per-worker metric shards deterministically.
+pub fn merge_shard_slice(shards: []ObsMapSnapshot) -> Result[ObsMapSnapshot, ObsExportErr] {
+    if shards.len() == 0 {
+        return Err(ObsExportErr.InvalidBatch)
+    }
+    let mut acc = shards[0]
+    let mut i: i64 = 1
+    while i < shards.len() {
+        acc = merge_map_snapshots(acc, shards[i])?
+        i += 1
+    }
+    return Ok(acc)
+}
+
+/// Per-worker histogram shard storing exact disjoint bucket counts for 4 inclusive
+/// upper bounds (`value <= bucket_le[i]`) plus the trailing `+Inf` overflow bucket.
+pub struct ShardedHistogram {
+    pub map_id: u32,
+    pub name: String,
+    pub bucket_le: [4]u64,
+    pub bucket_counts: [5]u64,
+    pub count: u64,
+    pub sum: i64,
+    pub min_val: i64,
+    pub max_val: i64,
+}
+
+impl ShardedHistogram {
+    pub fn new(map_id: u32, name: String, bounds: [4]u64) -> Result[ShardedHistogram, ObsExportErr] {
+        if !valid_histogram_bounds(bounds) {
+            return Err(ObsExportErr.InvalidBatch)
+        }
+        return Ok(ShardedHistogram {
+            map_id: map_id,
+            name: name,
+            bucket_le: bounds,
+            bucket_counts: [0; 5],
+            count: 0,
+            sum: 0,
+            min_val: 0,
+            max_val: 0,
+        })
+    }
+
+    /// Observe a non-negative measurement into the exact lowest inclusive upper bound (`<= le`),
+    /// or into the `+Inf` overflow bucket (`bucket_counts[4]`) when strictly greater than `bucket_le[3]`.
+    @no_alloc
+    @no_suspend
+    pub fn observe(mut self, value: u64) -> void {
+        let mut idx: i64 = 4
+        if value <= self.bucket_le[0] {
+            idx = 0
+        } else if value <= self.bucket_le[1] {
+            idx = 1
+        } else if value <= self.bucket_le[2] {
+            idx = 2
+        } else if value <= self.bucket_le[3] {
+            idx = 3
+        }
+        self.bucket_counts[idx] = self.bucket_counts[idx].wrapping_add(1)
+        let signed_v = builtin.lossy_to[i64](value)
+        if self.count == 0 {
+            self.min_val = signed_v
+            self.max_val = signed_v
+        } else {
+            if signed_v < self.min_val { self.min_val = signed_v }
+            if signed_v > self.max_val { self.max_val = signed_v }
+        }
+        self.count = self.count.wrapping_add(1)
+        self.sum = self.sum.saturating_add(signed_v)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn bucket_total(self) -> u64 {
+        return self.bucket_counts[0]
+            .wrapping_add(self.bucket_counts[1])
+            .wrapping_add(self.bucket_counts[2])
+            .wrapping_add(self.bucket_counts[3])
+            .wrapping_add(self.bucket_counts[4])
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_snapshot(self, captured_ns: u64) -> ObsMapSnapshot {
+        return ObsMapSnapshot.histogram(
+            self.map_id,
+            self.name,
+            self.count,
+            self.sum,
+            self.min_val,
+            self.max_val,
+            self.bucket_le,
+            self.bucket_counts,
+            captured_ns,
+        )
+    }
+}
+
+/// Summary counters produced by `EventBatchDedupAggregator`.
+pub struct InteropSummary {
+    pub unique_events_counted: u64,
+    pub duplicate_events_skipped: u64,
+    pub log_events_counted: u64,
+    pub span_enters_counted: u64,
+    pub span_exits_counted: u64,
+    pub cancelled_spans_counted: u64,
+    pub truncated_attr_events: u64,
+    pub active_spans_gauge: i64,
+    pub latency_sample_count: u64,
+}
+
+/// Single-source deduplicating aggregator that derives Counter, Gauge, and Histogram
+/// snapshots from an `ObsEventRecord` stream / `ObsBatchView` while guaranteeing
+/// the same event `seq` is NEVER double-counted across retries or fan-out replays.
+@unique
+pub struct EventBatchDedupAggregator {
+    seen_seqs: HashSet[u64],
+    unique_events: u64,
+    duplicate_skipped: u64,
+    log_events: u64,
+    span_enters: u64,
+    span_exits: u64,
+    cancelled_spans: u64,
+    truncated_attrs: u64,
+    active_spans: i64,
+    latency_hist: ShardedHistogram,
+}
+
+impl EventBatchDedupAggregator {
+    pub fn new(latency_metric_name: String, bounds: [4]u64) -> Result[EventBatchDedupAggregator, ObsExportErr] {
+        let hist = ShardedHistogram.new(1003, latency_metric_name, bounds)?
+        return Ok(EventBatchDedupAggregator {
+            seen_seqs: HashSet[u64].new(),
+            unique_events: 0,
+            duplicate_skipped: 0,
+            log_events: 0,
+            span_enters: 0,
+            span_exits: 0,
+            cancelled_spans: 0,
+            truncated_attrs: 0,
+            active_spans: 0,
+            latency_hist: hist,
+        })
+    }
+
+    /// Ingest a single record idempotently by `rec.seq`.
+    /// Returns true if counted for the first time, false if deduplicated (already seen).
+    pub fn ingest_record(mut self, rec: ObsEventRecord) -> bool {
+        if rec.seq != 0 {
+            if self.seen_seqs.contains(rec.seq) {
+                self.duplicate_skipped = self.duplicate_skipped.wrapping_add(1)
+                return false
+            }
+            let _ = self.seen_seqs.insert(rec.seq)
+        }
+        self.unique_events = self.unique_events.wrapping_add(1)
+        if rec.has_truncated_attrs() {
+            self.truncated_attrs = self.truncated_attrs.wrapping_add(1)
+        }
+        if rec.is_log_record() {
+            self.log_events = self.log_events.wrapping_add(1)
+        }
+        match rec.kind {
+            ObsEventKind.Span => {
+                if rec.op == span_op_code(SpanOp.Enter) {
+                    self.span_enters = self.span_enters.wrapping_add(1)
+                    self.active_spans += 1
+                } else if rec.op == span_op_code(SpanOp.Exit) {
+                    self.span_exits = self.span_exits.wrapping_add(1)
+                    if self.active_spans > 0 { self.active_spans -= 1 }
+                    self.latency_hist.observe(rec.arg0)
+                    let mut i: i64 = 0
+                    let count = builtin.to[i64](rec.attr_count)
+                    while i < count && i < 8 {
+                        if rec.attrs[i].key == "cancelled" {
+                            match rec.attrs[i].value {
+                                ObsAttrValue.Bool(flag) => {
+                                    if flag {
+                                        self.cancelled_spans = self.cancelled_spans.wrapping_add(1)
+                                        break
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        i += 1
+                    }
+                }
+            },
+            _ => {},
+        }
+        return true
+    }
+
+    /// Ingest every record in `records` idempotently; returns newly counted event count.
+    pub fn ingest_records(mut self, records: []ObsEventRecord) -> u64 {
+        let mut newly_counted: u64 = 0
+        let mut i: i64 = 0
+        while i < records.len() {
+            if self.ingest_record(records[i]) {
+                newly_counted = newly_counted.wrapping_add(1)
+            }
+            i += 1
+        }
+        return newly_counted
+    }
+
+    pub fn ingest_batch(mut self, batch: ObsBatchView) -> u64 {
+        return self.ingest_records(batch.records)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn summary(self) -> InteropSummary {
+        return InteropSummary {
+            unique_events_counted: self.unique_events,
+            duplicate_events_skipped: self.duplicate_skipped,
+            log_events_counted: self.log_events,
+            span_enters_counted: self.span_enters,
+            span_exits_counted: self.span_exits,
+            cancelled_spans_counted: self.cancelled_spans,
+            truncated_attr_events: self.truncated_attrs,
+            active_spans_gauge: self.active_spans,
+            latency_sample_count: self.latency_hist.count,
+        }
+    }
+
+    pub fn counter_snapshot(self, name: String, captured_ns: u64) -> ObsMapSnapshot {
+        return ObsMapSnapshot.counter(1001, name, builtin.lossy_to[i64](self.unique_events), captured_ns)
+    }
+
+    pub fn gauge_snapshot(self, name: String, captured_ns: u64) -> ObsMapSnapshot {
+        return ObsMapSnapshot.gauge(1002, name, self.active_spans, captured_ns)
+    }
+
+    pub fn histogram_snapshot(self, captured_ns: u64) -> ObsMapSnapshot {
+        return self.latency_hist.to_snapshot(captured_ns)
+    }
+
+    /// Stage Counter, Gauge, and Histogram snapshots onto `pipeline` for unified export.
+    pub fn publish_snapshots(self, mut pipeline: ObsPipeline, counter_name: String, gauge_name: String, captured_ns: u64) -> void {
+        pipeline.record_map_snapshot(self.counter_snapshot(counter_name, captured_ns))
+        pipeline.record_map_snapshot(self.gauge_snapshot(gauge_name, captured_ns))
+        pipeline.record_map_snapshot(self.histogram_snapshot(captured_ns))
+    }
+}
+
+impl Drop for EventBatchDedupAggregator {
+    fn drop(move self) -> void {
+        let EventBatchDedupAggregator { seen_seqs: move s, .. } = move self
+        s.drop()
+    }
+}
+
+/// Cross-task W3C span guard wired directly to `ObsPipeline` with automatic
+/// child-task trace/parent_span inheritance and idempotent cancellation finalization.
+@unique
+pub struct PipelineSpanGuard {
+    pipeline: SharedHandle[ObsPipeline],
+    site_id: u32,
+    name: String,
+    coarse: bool,
+    trace_hi: u64,
+    trace_lo: u64,
+    span_id: u64,
+    parent_span_id: u64,
+    prev_trace_hi: u64,
+    prev_trace_lo: u64,
+    prev_span_id: u64,
+    trace_binding: i64,
+    span_binding: i64,
+    start_ns: u64,
+    cancelled: bool,
+    cancel_reason: String,
+    finalized: bool,
+}
+
+impl PipelineSpanGuard {
+    /// Enter a span bound to `pipeline`, inheriting active `TaskEnvelope` trace/span IDs
+    /// (so spawned child tasks automatically inherit `trace_id` and link `parent_span_id`).
+    pub fn enter(
+        pipeline: SharedHandle[ObsPipeline],
+        site_id: u32,
+        name: String,
+        coarse: bool,
+        explicit_span_id: u64,
+    ) -> PipelineSpanGuard {
+        let env = current_task_envelope()
+        let now_ns = monotonic_u64()
+        let trace_hi = if env.trace_id_hi != 0 || env.trace_id_lo != 0 {
+            env.trace_id_hi
+        } else {
+            0x4bf92f3577b34da6 ^ (builtin.to[u64](site_id) << 16)
+        }
+        let trace_lo = if env.trace_id_hi != 0 || env.trace_id_lo != 0 {
+            env.trace_id_lo
+        } else {
+            let mixed = now_ns ^ 0xa3ce929d0e0e4736
+            if mixed == 0 { 1 } else { mixed }
+        }
+        let parent_span = env.span_id
+        let new_span = if explicit_span_id != 0 {
+            explicit_span_id
+        } else {
+            let candidate = (now_ns ^ (builtin.to[u64](site_id) * 2654435761)) | 1
+            if candidate == parent_span { candidate ^ 0x55aa55aa } else { candidate }
+        }
+
+        let _ = set_current_task_trace(trace_hi, trace_lo, new_span)
+        let trace_hex = hex_u64_padded(trace_hi) + hex_u64_padded(trace_lo)
+        let span_hex = hex_u64_padded(new_span)
+        let trace_bind = trace_id_slot().__push(trace_hex)
+        let span_bind = trace_span_slot().__push(span_hex)
+
+        let mut enter_rec = ObsEventRecord.span_enter(
+            site_id,
+            TaskId.from_envelope(env),
+            trace_hi,
+            trace_lo,
+            new_span,
+            parent_span,
+            name,
+            now_ns,
+        )
+        if coarse {
+            enter_rec = enter_rec.with_coarse_span()
+        }
+        let cloned = pipeline.clone_handle()
+        let _ = cloned.with_lock(|mut p| -> void {
+            let _ = p.emit(enter_rec)
+        })
+
+        return PipelineSpanGuard {
+            pipeline: move cloned,
+            site_id: site_id,
+            name: name,
+            coarse: coarse,
+            trace_hi: trace_hi,
+            trace_lo: trace_lo,
+            span_id: new_span,
+            parent_span_id: parent_span,
+            prev_trace_hi: env.trace_id_hi,
+            prev_trace_lo: env.trace_id_lo,
+            prev_span_id: env.span_id,
+            trace_binding: trace_bind,
+            span_binding: span_bind,
+            start_ns: now_ns,
+            cancelled: false,
+            cancel_reason: "",
+            finalized: false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn trace_id_hi(self) -> u64 { return self.trace_hi }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn trace_id_lo(self) -> u64 { return self.trace_lo }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn span_id_u64(self) -> u64 { return self.span_id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn parent_span_id_u64(self) -> u64 { return self.parent_span_id }
+
+    /// Mark this span as cancelled so finalization tags `cancelled=true` and `cancel_reason`.
+    @no_alloc
+    @no_suspend
+    pub fn mark_cancelled(mut self, reason: String) -> void {
+        self.cancelled = true
+        self.cancel_reason = reason
+    }
+
+    /// Idempotently finalize this span at most once (safe if called before `Drop`).
+    pub fn finish(mut self) -> bool {
+        if self.finalized {
+            return false
+        }
+        self.finalized = true
+        let was_cancelled = self.cancelled || is_cancelled()
+        let end_ns = monotonic_u64()
+        let duration_ns = end_ns.saturating_sub(self.start_ns)
+        let env = current_task_envelope()
+
+        let mut exit_rec = ObsEventRecord.span_exit(
+            self.site_id,
+            TaskId.from_envelope(env),
+            self.trace_hi,
+            self.trace_lo,
+            self.span_id,
+            self.parent_span_id,
+            self.name,
+            duration_ns,
+            end_ns,
+        )
+        if self.coarse {
+            exit_rec = exit_rec.with_coarse_span()
+        }
+        if was_cancelled {
+            exit_rec = exit_rec.with_attr_bool("cancelled", true)
+            if byte_len(self.cancel_reason) > 0 {
+                exit_rec = exit_rec.with_attr_str("cancel_reason", self.cancel_reason)
+            }
+        }
+        let _ = self.pipeline.with_lock(|mut p| -> void {
+            let _ = p.emit(exit_rec)
+        })
+        Local[String].__pop(self.span_binding)
+        Local[String].__pop(self.trace_binding)
+        let _ = set_current_task_trace(self.prev_trace_hi, self.prev_trace_lo, self.prev_span_id)
+        return true
+    }
+}
+
+impl Drop for PipelineSpanGuard {
+    fn drop(move self) -> void {
+        let mut g = move self
+        let _ = g.finish()
+        let PipelineSpanGuard { pipeline: move pipe, .. } = move g
+        pipe.drop()
+    }
+}

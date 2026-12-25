@@ -1,0 +1,374 @@
+//! KOV-1883 (54): Panic, Normal Exit & Bounded Flush Unit Suite.
+//! (Paired with subprocess lifecycle tests in `tests/cli/test_obs_export_lifecycle_and_redaction.py`.)
+//!
+//! Verifies:
+//! - Bounded timeout enforcement with exact exported vs unexported counts
+//! - Recursive exporter re-entry detection (zero deadlock, zero stack overflow)
+//! - Flush failure NEVER swallows original business Result/Error
+//! - Forced termination explicitly marked non-guaranteed (`FlushGuarantee.NonGuaranteedForcedTermination`)
+//! - Early worker exit & hung sink bounded timeout with zero deadlock
+
+package tests.std_units.obs.flush_lifecycle_test
+
+import std.err.{isolate}
+import std.mem.{SharedHandle}
+import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
+import std.obs.exporter.{
+    BoundedFlushReport, FlushGuarantee, FlushReason, IsolatedObsHub, ObsExportErr, ObsExporter,
+    ObsOverflowPolicy, ObsPipeline, SyncFlushRegistry,
+    flush_preserving_result, forced_termination_flush_report, is_in_exporter_callback,
+    register_pipeline_for_sync_flush, run_void_with_panic_flush, sync_flush_on_exit_bounded,
+    sync_flush_on_panic_bounded, with_sync_flush_registry,
+}
+import std.obs.sinks.sim_ledger_sink.{SimLedgerSink}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline, Duration}
+
+@no_suspend
+fn now_u64() -> u64 {
+    let raw = monotonic_now_ns()
+    return if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+}
+
+@no_suspend
+fn busy_wait_ns(duration_ns: u64) -> void {
+    let until = now_u64().saturating_add(duration_ns)
+    while now_u64() < until {}
+}
+
+// Reentrant exporter that attempts to call `sync_flush_on_exit_bounded` & `sync_flush_on_panic_bounded`
+// from inside `export_batch` and `flush`!
+@unique
+struct ReentrantState {
+    reentry_attempts: u64,
+    reentry_rejections_seen: u64,
+    batches_completed: u64,
+}
+
+@unique
+struct ReentrantExporter {
+    state: SharedHandle[ReentrantState],
+}
+
+impl ReentrantExporter {
+    fn new() -> ReentrantExporter {
+        return ReentrantExporter {
+            state: SharedHandle[ReentrantState].new(ReentrantState {
+                reentry_attempts: 0,
+                reentry_rejections_seen: 0,
+                batches_completed: 0,
+            }),
+        }
+    }
+
+    fn clone_handle(self) -> ReentrantExporter {
+        return ReentrantExporter { state: self.state.clone_handle() }
+    }
+
+    fn rejections_seen(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.reentry_rejections_seen }) catch { 0 }
+    }
+
+    fn batches_completed(self) -> u64 {
+        return self.state.with_lock(|mut s| -> u64 { return s.batches_completed }) catch { 0 }
+    }
+}
+
+impl ObsExporter for ReentrantExporter {
+    @no_suspend
+    fn name(self) -> String { return "test.reentrant_exporter" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        let rep = sync_flush_on_exit_bounded(10_000_000)
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.reentry_attempts = s.reentry_attempts.wrapping_add(1)
+            s.reentry_rejections_seen = s.reentry_rejections_seen.wrapping_add(rep.reentry_rejected)
+            s.batches_completed = s.batches_completed.wrapping_add(1)
+        })
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let rep = sync_flush_on_panic_bounded(10_000_000)
+        let _ = self.state.with_lock(|mut s| -> void {
+            s.reentry_attempts = s.reentry_attempts.wrapping_add(1)
+            s.reentry_rejections_seen = s.reentry_rejections_seen.wrapping_add(rep.reentry_rejected)
+        })
+        return Ok(void)
+    }
+}
+
+impl Drop for ReentrantExporter {
+    fn drop(move self) -> void {
+        let ReentrantExporter { state: move st } = move self
+        st.drop()
+    }
+}
+
+// Hung sink that blocks far longer than the flush timeout.
+@unique
+struct HungExporter {
+    hang_ns: u64,
+}
+
+impl ObsExporter for HungExporter {
+    @no_suspend
+    fn name(self) -> String { return "test.hung_exporter" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        busy_wait_ns(self.hang_ns)
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.FlushFailed)
+    }
+}
+
+@test("KOV-1883: recursive exporter re-entry is rejected cleanly without deadlock or stack overflow")
+fn test_recursive_exporter_reentry_guard() {
+    let reg = SyncFlushRegistry.new_shared()
+    defer reg.drop()
+
+    with_sync_flush_registry[void](reg, || {
+        let reent = ReentrantExporter.new()
+        let view = reent.clone_handle()
+        let pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(16).add(move reent))
+        let tok = register_pipeline_for_sync_flush(pipe)
+        assert(tok != 0)
+
+        let t = TaskId.from_parts(1, 1)
+        let _ = pipe.with_lock(|mut p| -> void {
+            let _ = p.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "reent", "ev1", 1, 0, 1, 1000))
+            let _ = p.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "reent", "ev2", 2, 0, 2, 2000))
+        })
+
+        let rep = sync_flush_on_exit_bounded(100_000_000)
+        assert(!rep.timed_out)
+        assert_eq(rep.exported_events, 2)
+        assert_eq(rep.unexported_events, 0)
+        // Both export_batch and flush attempted recursive flush and were rejected cleanly!
+        assert_eq(view.batches_completed(), 1)
+        assert_eq(view.rejections_seen(), 2)
+        pipe.drop()
+    })
+}
+
+@test("KOV-1883: flush failure never swallows original error and forced termination is marked non-guaranteed")
+fn test_error_preservation_and_forced_termination_contract() {
+    let hung = HungExporter { hang_ns: 0 }
+    let pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(8).add(move hung))
+    let t = TaskId.from_parts(2, 1)
+    let _ = pipe.with_lock(|mut p| -> void {
+        let _ = p.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "err", "e1", 1, 0, 1, 100))
+    })
+
+    let business_err: Result[i64, String] = Err("original_business_failure_code_42")
+    let (preserved, flush_rep) = flush_preserving_result[i64, String](move business_err, || -> BoundedFlushReport {
+        return pipe.with_lock(|mut p| -> BoundedFlushReport {
+            return p.flush_with_timeout(FlushReason.GracefulExit, 50_000_000)
+        }) catch { forced_termination_flush_report(1) }
+    })
+    // Flush failed on HungExporter.flush(), yet original business Err MUST remain completely intact!
+    assert_eq(flush_rep.hooks_failed, 1)
+    match preserved {
+        Err(msg) => assert_eq(msg, "original_business_failure_code_42"),
+        Ok(_) => assert(false),
+    }
+
+    // Forced termination MUST explicitly report NonGuaranteedForcedTermination with unexported count!
+    let forced = forced_termination_flush_report(7)
+    assert_eq(forced.unexported_events, 7)
+    assert_eq(forced.exported_events, 0)
+    let is_non_guaranteed = match forced.guarantee {
+        FlushGuarantee.NonGuaranteedForcedTermination => true,
+        _ => false,
+    }
+    assert(is_non_guaranteed)
+    let is_forced_reason = match forced.reason {
+        FlushReason.ForcedTermination => true,
+        _ => false,
+    }
+    assert(is_forced_reason)
+
+    // Calling flush_with_timeout(FlushReason.ForcedTermination, ...) on pipeline also marks non-guaranteed.
+    let _ = pipe.with_lock(|mut p| -> void {
+        let _ = p.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "err", "e2", 2, 0, 2, 200))
+    })
+    let forced_pipe = pipe.with_lock(|mut p| -> BoundedFlushReport {
+        return p.flush_with_timeout(FlushReason.ForcedTermination, 50_000_000)
+    }) catch { forced_termination_flush_report(0) }
+    assert_eq(forced_pipe.unexported_events, 1)
+    let pipe_non_guaranteed = match forced_pipe.guarantee {
+        FlushGuarantee.NonGuaranteedForcedTermination => true,
+        _ => false,
+    }
+    assert(pipe_non_guaranteed)
+    pipe.drop()
+}
+
+@test("KOV-1883: hung sink respects bounded timeout and early worker exit accounts unexported events without deadlock")
+fn test_hung_sink_timeout_and_early_worker_exit() {
+    let fast_sink = SimLedgerSink.new()
+    let fast_view = fast_sink.clone_handle()
+
+    let hung_sink = HungExporter { hang_ns: 250_000_000 } // 250ms hang
+    let early_sink = SimLedgerSink.new()
+    let early_view = early_sink.clone_handle()
+
+    let mut hub = IsolatedObsHub.new(32)
+    let fast_w = hub.add_sink(fast_sink.into_exporter(), 16, ObsOverflowPolicy.DropNewest)
+    let hung_w = hub.add_sink(move hung_sink, 16, ObsOverflowPolicy.DropNewest)
+    let early_w = hub.add_sink(early_sink.into_exporter(), 16, ObsOverflowPolicy.DropNewest)
+
+    let mgr = TaskMgr.isolated(3, 0)
+    defer mgr.destroy()
+
+    let fw = fast_w.clone_handle()
+    let hw = hung_w.clone_handle()
+    let ew = early_w.clone_handle()
+    assert(mgr.spawn(move || { fw.run_worker_loop(4); fw.drop() }).is_ok())
+    assert(mgr.spawn(move || { hw.run_worker_loop(2); hw.drop() }).is_ok())
+    // Early-exiting worker drains at most 1 batch then exits immediately!
+    assert(mgr.spawn(move || {
+        let wait_end = now_u64().saturating_add(30_000_000)
+        while now_u64() < wait_end {
+            let n = ew.drain_once(2) catch { 0 }
+            if n > 0 { break }
+        }
+        ew.mark_worker_exited()
+        ew.drop()
+    }).is_ok())
+
+    let t = TaskId.from_parts(3, 1)
+    let mut k: u64 = 1
+    while k <= 6 {
+        let _ = hub.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "life", "ev", k, 0, builtin.bitcast[i64](k), 0))
+        k += 1
+    }
+
+    // Bounded flush with 30ms timeout MUST return quickly (~30ms, well below 250ms hung sink)!
+    let rep = hub.flush_with_timeout(FlushReason.GracefulExit, 30_000_000)
+    assert(rep.timed_out)
+    assert(rep.elapsed_ns < 180_000_000)
+    assert(rep.exported_events >= 6) // Fast sink exported all 6 events
+    assert(rep.unexported_events > 0) // Hung sink and/or early-exited sink have unexported events
+    assert_eq(fast_view.event_count(), 6)
+    assert(early_view.event_count() <= 2)
+
+    let is_best_effort = match rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(is_best_effort)
+
+    let _ = hub.shutdown_with_timeout(30_000_000)
+    assert(mgr.join(Deadline.after(Duration.from_millis(600))))
+    fast_w.drop()
+    hung_w.drop()
+    early_w.drop()
+}
+
+@unique
+struct SlowFlushSink {
+    flush_ns: u64,
+}
+
+impl ObsExporter for SlowFlushSink {
+    @no_suspend fn name(self) -> String { return "test.slow_flush_sink" }
+    @no_suspend fn export_batch(mut self, _b: ObsBatchView) -> Result[void, ObsExportErr] { return Ok(void) }
+    @no_suspend fn export_slice(mut self, _s: CausalSliceView) -> Result[void, ObsExportErr] { return Ok(void) }
+    @no_suspend fn flush(mut self) -> Result[void, ObsExportErr] {
+        busy_wait_ns(self.flush_ns)
+        return Ok(void)
+    }
+}
+
+@unique
+struct AlwaysFailBatchSink {}
+
+impl ObsExporter for AlwaysFailBatchSink {
+    @no_suspend fn name(self) -> String { return "test.fail_batch_sink" }
+    @no_suspend fn export_batch(mut self, _b: ObsBatchView) -> Result[void, ObsExportErr] { return Err(ObsExportErr.IoFailed) }
+    @no_suspend fn export_slice(mut self, _s: CausalSliceView) -> Result[void, ObsExportErr] { return Err(ObsExportErr.IoFailed) }
+    @no_suspend fn flush(mut self) -> Result[void, ObsExportErr] { return Ok(void) }
+}
+
+@unique
+struct TrappingFlushSink {}
+
+impl ObsExporter for TrappingFlushSink {
+    @no_suspend fn name(self) -> String { return "test.trapping_flush_sink" }
+    @no_suspend fn export_batch(mut self, _b: ObsBatchView) -> Result[void, ObsExportErr] { return Ok(void) }
+    @no_suspend fn export_slice(mut self, _s: CausalSliceView) -> Result[void, ObsExportErr] { return Ok(void) }
+    @no_suspend fn flush(mut self) -> Result[void, ObsExportErr] {
+        assert_msg(false, "EXPORTER_FLUSH_TRAP_MUST_NOT_REPLACE_ORIG")
+        return Ok(void)
+    }
+}
+
+@test("KOV-1882/1883 regressions: slow flush() timeout, failed export guarantee/unexported accounting, and trapping exporter unwind safety")
+fn test_slow_flush_failed_export_and_trap_unwind_regressions() {
+    // 1. Slow flush() (150ms) inside IsolatedObsHub MUST NOT prematurely report Guaranteed!
+    let mut hub = IsolatedObsHub.new(8)
+    let sw = hub.add_sink(SlowFlushSink { flush_ns: 150_000_000 }, 8, ObsOverflowPolicy.DropNewest)
+    let mgr = TaskMgr.isolated(1, 0)
+    defer mgr.destroy()
+    let sw_run = sw.clone_handle()
+    assert(mgr.spawn(move || { sw_run.run_worker_loop(4); sw_run.drop() }).is_ok())
+
+    let rep_slow = hub.flush_with_timeout(FlushReason.GracefulExit, 25_000_000)
+    assert(rep_slow.timed_out)
+    let slow_not_guaranteed = match rep_slow.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(slow_not_guaranteed)
+    let _ = hub.shutdown_with_timeout(200_000_000)
+    assert(mgr.join(Deadline.after(Duration.from_millis(500))))
+    sw.drop()
+
+    // 2. Failing export_batch MUST NOT return Guaranteed and MUST account failed popped events in unexported_events!
+    let mut fail_pipe = ObsPipeline.new(8).add(AlwaysFailBatchSink {})
+    let t = TaskId.from_parts(9, 1)
+    let _ = fail_pipe.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "f", "e1", 1, 0, 1, 100))
+    let _ = fail_pipe.emit(ObsEventRecord.boundary_event(54, t, BoundaryOp.Io, "f", "e2", 2, 0, 2, 200))
+    let fail_rep = fail_pipe.flush_with_timeout(FlushReason.GracefulExit, 50_000_000)
+    assert_eq(fail_rep.exported_events, 0)
+    assert_eq(fail_rep.unexported_events, 2)
+    assert(fail_rep.hooks_failed >= 1)
+    let fail_not_guaranteed = match fail_rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(fail_not_guaranteed)
+
+    // 3. Exporter trapping inside panic-flush MUST NOT replace original panic message OR wedge callback depth!
+    let trap_pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(8).add(TrappingFlushSink {}))
+    let caught = isolate[void](|| {
+        run_void_with_panic_flush(trap_pipe, 50_000_000, || {
+            assert_msg(false, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP")
+        })
+    })
+    match caught {
+        Err(info) => assert_eq(info.message, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP"),
+        Ok(_) => assert(false),
+    }
+    // Callback depth MUST be unwound cleanly to 0 via `defer`!
+    assert(!is_in_exporter_callback())
+    trap_pipe.drop()
+}

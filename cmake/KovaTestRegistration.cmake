@@ -398,7 +398,8 @@ foreach(_suite IN ITEMS
     lsp_semantic_tokens_positions
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
-    llvm_zero_ll_bootstrap)
+    llvm_zero_ll_bootstrap
+    obs_export_lifecycle_and_redaction)
     add_test(NAME kova_${_suite}
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest "tests/cli/test_${_suite}.py")
     set_tests_properties(kova_${_suite} PROPERTIES
