@@ -46,8 +46,8 @@ import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_USAGE,
-    VerifyOptions, VerifyReport, verify_format_human, verify_format_json,
-    verify_run_hir,
+    VerifyOptions, VerifyReport, verify_format_facts_json,
+    verify_format_human, verify_format_json, verify_run_hir,
 }
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, copy_string, ends_with, starts_with}
@@ -59,6 +59,7 @@ pub fn driver_verify_usage() -> String {
         "Options:\n" +
         "  --json                 Emit structured JSON report (schema: kova.verify.v1)\n" +
         "  --emit-smt2 <dir>      Write deterministic .smt2 VC scripts into <dir> (works even without z3)\n" +
+        "  --emit-facts <path>    Export Mode-A proved safety facts JSON (schema: kova.verify.facts.v1)\n" +
         "  --solver <path>        Path to z3 binary (overrides Z3_BIN and PATH)\n" +
         "  --timeout-ms <ms>      Per-VC solver timeout in milliseconds (default: 10000)\n" +
         "  --fn <name>            Verify only the named function\n" +
@@ -191,6 +192,7 @@ fn verify_extract_while_invariants_in_arena(arena: AstArena, stream: SyntaxToken
                 continue
             }
             let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
+            st.in_ghost = true
             let mut li: i64 = 0
             while li < hir_i64(body.local_len) {
                 let lid = body.local_start + hir_u32(li)
@@ -212,6 +214,7 @@ fn verify_extract_while_invariants_in_arena(arena: AstArena, stream: SyntaxToken
                     result_local: HIR_NONE,
                     span: ann.span,
                     source_text: verify_tokens_source_text(stream, start, end),
+                    reason: "",
                 })
             }
         }
@@ -520,6 +523,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     let mut opts = VerifyOptions {
         json_output: false,
         emit_smt2_dir: "",
+        emit_facts_path: "",
         solver_path: "",
         timeout_ms: 10000,
         fn_filter: "",
@@ -553,6 +557,22 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                 return driver_write("kova verify: error: missing directory for --emit-smt2\n", err, DRIVER_USAGE)
             }
             opts.emit_smt2_dir = val
+            continue
+        }
+        if arg == "--emit-facts" {
+            if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                return driver_write("kova verify: error: missing file path for --emit-facts\n", err, DRIVER_USAGE)
+            }
+            opts.emit_facts_path = argv.index_get(i)
+            i += 1
+            continue
+        }
+        if starts_with(arg, "--emit-facts=") {
+            let val = byte_slice(arg, 13, byte_len(arg))
+            if val == "" {
+                return driver_write("kova verify: error: missing file path for --emit-facts\n", err, DRIVER_USAGE)
+            }
+            opts.emit_facts_path = val
             continue
         }
         if arg == "--solver" {
@@ -655,6 +675,18 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     if opts.fn_filter != "" && report.functions_checked == 0 && report.error_message == "" {
         report.exit_code = VERIFY_EXIT_USAGE
         report.error_message = "no function matching `--fn " + opts.fn_filter + "` found in target"
+    }
+
+    if opts.emit_facts_path != "" && report.error_message == "" {
+        let parent = host_path_dirname(opts.emit_facts_path)
+        if parent != "" && parent != "." {
+            let _ = hps_create_directory(parent)
+        }
+        let facts_json = verify_format_facts_json(report)
+        driver_tool_write(opts.emit_facts_path, facts_json) catch werr {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "failed to write --emit-facts file `" + opts.emit_facts_path + "`: " + werr
+        }
     }
 
     if opts.json_output {

@@ -17,7 +17,7 @@ import kova_hir_effects
 import kova_hir_mono
 import kova_hir_derive.{hir_wire_kind}
 import kova_hir_check_expr
-import kova_hir_contracts.{check_bodyless_fn_contracts, check_fn_contracts, check_struct_invariants}
+import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_fn_contracts, check_struct_invariants}
 import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
 import kova_hir_check_call.{validate_transparent_structs}
@@ -795,9 +795,142 @@ fn hir_propagate_pat_loan_owner(hir: TypedHir, pat_id: u32, owner_lid: LocalId, 
     }
 }
 
+fn hir_mark_pat_ghost_locals(hir: TypedHir, pat_id: u32, depth: i64) -> void {
+    if depth > 16 || pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.local_id != HIR_NONE {
+        hir.mark_ghost_local(p.local_id)
+    }
+    if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(p.data1) {
+            hir_mark_pat_ghost_locals(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i), depth + 1)
+            i += 1
+        }
+    } else if p.kind == HIR_PAT_STRUCT {
+        let mut i: i64 = 0
+        while i < builtin.to[i64](p.flags) {
+            hir_mark_pat_ghost_locals(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1), depth + 1)
+            i += 1
+        }
+    }
+}
+
+fn hir_tokens_slice_text(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
+    let mut out = ""
+    let mut i = start
+    while i < end && i < stream.len() {
+        if i > start { out = out + " " }
+        out = out + stream.texts.index_get(i)
+        i += 1
+    }
+    return out
+}
+
+fn hir_check_trusted_premise_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
+                                  hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState,
+                                  sn: AstNode) -> (u32, TypeId, FnCheckState) {
+    if st.unsafe_mem_level < 0 && st.unsafe_ffi_level < 0 {
+        hir.diags.error("E0891", sn.span,
+            "@trusted_premise statement may only be used inside an `unsafe` block")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let ann = arena.node(sn.data0)
+    if ann.kind != AST_ANNOTATION || ann.flags == 0 {
+        hir.diags.error("E0891", sn.span, "@trusted_premise requires a boolean condition expression")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let Some(stream) = stream_opt else {
+        hir.diags.error("E0891", sn.span, "@trusted_premise requires token stream for condition parsing")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let start = hir_i64(ann.data1)
+    let end = hir_i64(ann.data2)
+    if start >= end || end > stream.len() {
+        hir.diags.error("E0891", sn.span, "@trusted_premise requires a boolean condition expression")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    // Split optional trailing `, "reason"` or `, reason: "reason"` at top-level comma.
+    let mut cond_end = end
+    let mut reason_txt = ""
+    let mut depth: i64 = 0
+    let mut ti = start
+    while ti < end {
+        let k = stream.kinds.index_get(ti)
+        if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE { depth += 1 }
+        else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE { if depth > 0 { depth -= 1 } }
+        else if k == TOK_COMMA && depth == 0 {
+            cond_end = ti
+            if ti + 2 == end && stream.kinds.index_get(ti + 1) == TOK_STR {
+                reason_txt = hir_strip_quotes(stream.texts.index_get(ti + 1))
+            } else if ti + 4 == end &&
+                      stream.kinds.index_get(ti + 1) == TOK_IDENT &&
+                      str_eq(stream.texts.index_get(ti + 1), "reason") &&
+                      stream.kinds.index_get(ti + 2) == TOK_COLON &&
+                      stream.kinds.index_get(ti + 3) == TOK_STR {
+                reason_txt = hir_strip_quotes(stream.texts.index_get(ti + 3))
+            } else {
+                hir.diags.error("E0891", sn.span,
+                    "invalid trailing syntax in @trusted_premise; expected `, \"reason\"` or `, reason: \"...\"`")
+                return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+            }
+            break
+        }
+        ti += 1
+    }
+    if start >= cond_end {
+        hir.diags.error("E0891", sn.span, "@trusted_premise requires a boolean condition expression")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let mut parser = syntax_parser_from_stream(stream, start, sn.span.file_id)
+    parser.block_hook = Some(syn_parse_block)
+    parser.expr_hook = Some(parse_expr)
+    let ast_id = parse_expr(parser, 1, false, false)
+    let parse_bad = parser.arena.error_count() != 0 || parser.pos() != cond_end
+    if parse_bad {
+        parser.destroy_state()
+        parser.arena.destroy()
+        hir.diags.error("E0891", sn.span, "invalid syntax in @trusted_premise condition expression")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let expr_start = hir.exprs.len()
+    let stmt_start = hir.stmts.len()
+    let pat_start = hir.pats.len()
+    let prev_ghost = st.in_ghost
+    let prev_ghost_blk = st.in_ghost_block
+    st.in_ghost = true
+    st.in_ghost_block = true
+    let before_errs = hir.error_count()
+    let (cond_eid, next_st) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast_id, HIR_TID_BOOL)
+    st = next_st
+    st.in_ghost = prev_ghost
+    st.in_ghost_block = prev_ghost_blk
+    parser.destroy_state()
+    parser.arena.destroy()
+    if hir.error_count() != before_errs {
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let cond_row = hir.exprs.index_get(hir_i64(cond_eid))
+    if cond_row.type_id != HIR_TID_BOOL {
+        hir.diags.error("E0891", sn.span, "@trusted_premise condition must have type `bool`")
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    if !check_contract_purity(hir, ctx, expr_start, stmt_start, pat_start, "trusted_premise") {
+        return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+    let src_sym = hir.pool.intern_sym(hir_tokens_slice_text(stream, start, cond_end))
+    let rsn_sym = hir.pool.intern_sym(reason_txt)
+    let sid = hir.alloc_stmt(HIR_STMT_TRUSTED_PREMISE, 0, HIR_TID_VOID, sn.span, cond_eid, rsn_sym, src_sym, 0)
+    return (sid, HIR_TID_VOID, st)
+}
+
 fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, mut st: FnCheckState, stmt_id: u32) -> (StmtId, TypeId, FnCheckState) {
     let sn = arena.node(stmt_id)
+
+    if sn.kind == AST_STMT_TRUSTED_PREMISE {
+        return hir_check_trusted_premise_stmt(arena, stream_opt, hir, ctx, st, sn)
+    }
 
     if sn.kind == AST_STMT_EMPTY || sn.kind == AST_ERROR_STMT {
         let kind: u16 = if sn.kind == AST_ERROR_STMT { HIR_STMT_ERROR } else { HIR_STMT_EMPTY }
@@ -805,6 +938,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
     }
 
     if sn.kind == AST_STMT_LET {
+        let is_ghost_let = (sn.flags & AST_FLAG_GHOST) != 0 || st.in_ghost
+        let enter_ghost_blk = (sn.flags & AST_FLAG_GHOST) != 0 || st.in_ghost_block
+        let prev_ghost_let = st.in_ghost
+        let prev_ghost_blk = st.in_ghost_block
+        if is_ghost_let { st.in_ghost = true }
+        if enter_ghost_blk { st.in_ghost_block = true }
         let mut declared_ty: TypeId = HIR_NONE
         if sn.data1 != AST_NONE {
             declared_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, sn.data1)
@@ -822,8 +961,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
         }
         let bind_ty = if declared_ty != HIR_NONE { declared_ty } else { init_ty }
-        let (pat_id, st2) = check_pattern(arena, hir, st1, sn.data0, bind_ty)
+        if !is_ghost_let && hir_type_contains_ghost(hir, bind_ty, 0) {
+            hir.diags.error("E0988", sn.span,
+                "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
+        }
+        let (pat_id, mut st2) = check_pattern(arena, hir, st1, sn.data0, bind_ty)
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
+        if is_ghost_let {
+            hir_mark_pat_ghost_locals(hir, pat_id, 0)
+        }
         if pat_row.kind == HIR_PAT_BIND && pat_row.local_id != HIR_NONE {
             let mut loc = hir.locals.index_get(hir_i64(pat_row.local_id))
             if init_row.kind == HIR_EXPR_STRUCT_LIT && init_row.data3 == 1 {
@@ -850,17 +996,29 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let mut st3 = st2
         let mut else_blk: u32 = HIR_NONE
         if sn.data3 != AST_NONE {
+            if enter_ghost_blk {
+                hir.diags.error("E0988", sn.span, "@ghost let cannot have a diverging `else` branch")
+            }
             let (eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
             else_blk = eb
             st3 = st_e
         }
-        let sid = hir.alloc_stmt(HIR_STMT_LET, 0, bind_ty, sn.span, pat_id, init_e, pat_row.local_id, else_blk)
+        st3.in_ghost = prev_ghost_let
+        st3.in_ghost_block = prev_ghost_blk
+        let sflags: u16 = if is_ghost_let { HIR_SFLAG_GHOST } else { 0 }
+        let sid = hir.alloc_stmt(HIR_STMT_LET, sflags, bind_ty, sn.span, pat_id, init_e, pat_row.local_id, else_blk)
         return (sid, HIR_TID_VOID, st3)
     }
 
     if sn.kind == AST_STMT_ASSIGN {
         let (lhs_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data1, HIR_NONE)
         let lhs_row = hir.exprs.index_get(hir_i64(lhs_e))
+        let targets_ghost = hir_expr_targets_ghost(hir, lhs_e, 0)
+        if st1.in_ghost_block && !targets_ghost {
+            hir.diags.error("E0988", sn.span, "ghost block cannot mutate non-ghost runtime state")
+        } else if !st1.in_ghost && targets_ghost {
+            hir.diags.error("E0988", sn.span, "cannot assign to @ghost state outside a ghost block")
+        }
         // Validate projected assignment place writability and upgrade outer local captures by LocalId.
         let place = analyze_assign_place(hir, lhs_e)
         let mut assigned_outer_capture = false
@@ -891,11 +1049,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
             hir_check_scoped_fn_escape(hir, rhs_e, sn.span, "stored via assignment")
         }
-        let sid = hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, sn.span, sn.data0, lhs_e, rhs_e, 0)
+        let aflags: u16 = if targets_ghost || st2.in_ghost { HIR_SFLAG_GHOST } else { 0 }
+        let sid = hir.alloc_stmt(HIR_STMT_ASSIGN, aflags, HIR_TID_VOID, sn.span, sn.data0, lhs_e, rhs_e, 0)
         return (sid, HIR_TID_VOID, st2)
     }
 
     if sn.kind == AST_STMT_RETURN {
+        if st.in_ghost_block {
+            hir.diags.error("E0988", sn.span, "control-flow `return` is not allowed inside a ghost block")
+        }
         let mut val_e: ExprId = HIR_NONE
         let mut st1 = st
         if sn.data0 != AST_NONE {
@@ -1155,6 +1317,10 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
 
     if sn.kind == AST_STMT_DEFER {
         let is_err = (sn.flags & AST_FLAG_ERRDEFER) != 0
+        if st.in_ghost_block {
+            hir.diags.error("E0988", sn.span,
+                if is_err { "`errdefer` is not allowed inside a ghost block" } else { "`defer` is not allowed inside a ghost block" })
+        }
         let (de, mut st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, HIR_TID_VOID)
         if is_err { st1.has_errdefer = true } else { st1.has_defer = true }
         let kind: u16 = if is_err { HIR_STMT_ERRDEFER } else { HIR_STMT_DEFER }
@@ -1163,10 +1329,16 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
     }
 
     if sn.kind == AST_STMT_BREAK {
+        if st.in_ghost_block {
+            hir.diags.error("E0988", sn.span, "control-flow `break` is not allowed inside a ghost block")
+        }
         return (hir.alloc_stmt(HIR_STMT_BREAK, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
     }
 
     if sn.kind == AST_STMT_CONTINUE {
+        if st.in_ghost_block {
+            hir.diags.error("E0988", sn.span, "control-flow `continue` is not allowed inside a ghost block")
+        }
         return (hir.alloc_stmt(HIR_STMT_CONTINUE, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
     }
 
@@ -2518,6 +2690,8 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         let local_start = hir_u32(hir.locals.len())
 
         let mut st = FnCheckState.new(pb.fn_def_id, body_id, f, fmeta, local_start)
+        let fn_is_ghost = hir_fn_is_ghost(hir, f)
+        if fn_is_ghost { st.in_ghost = true }
         // Populate generic type params in scope
         let mut tpi: i64 = 0
         while tpi < hir_i64(f.type_param_len) {
@@ -2550,6 +2724,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
                 span: f.span,
             })
             pm.local_id = lid
+            if fn_is_ghost { hir.mark_ghost_local(lid) }
             let mut pms = hir.params
             pms.index_set(hir_i64(f.param_start) + p_idx, pm)
             st.bind_local(hir.pool.sym_text(pm.name_sym), lid)

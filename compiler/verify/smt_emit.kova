@@ -9,7 +9,7 @@ import stage1.kova_hir_model.{TypedHir}
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_CHAR, HIR_TY_ENUM,
     HIR_TY_I16, HIR_TY_I32, HIR_TY_I64, HIR_TY_I8, HIR_TY_ISIZE,
-    HIR_TY_OPT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
+    HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
     HIR_TY_STRUCT, HIR_TY_TUPLE, HIR_TY_U16, HIR_TY_U32, HIR_TY_U64,
     HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID, TypeId, hir_i64,
 }
@@ -29,6 +29,11 @@ pub struct SmtType {
     pub is_tuple: bool,
     pub is_option: bool,
     pub is_result: bool,
+    pub is_ghost_set: bool,
+    pub is_ghost_map: bool,
+    pub key_bits: i64,
+    pub key_signed: bool,
+    pub key_is_bool: bool,
     pub fixed_len: i64,
     pub elem_bits: i64,
     pub elem_signed: bool,
@@ -50,6 +55,11 @@ pub fn smt_type_unsupported(name: String) -> SmtType {
         is_tuple: false,
         is_option: false,
         is_result: false,
+        is_ghost_set: false,
+        is_ghost_map: false,
+        key_bits: 0,
+        key_signed: false,
+        key_is_bool: false,
         fixed_len: -1,
         elem_bits: 0,
         elem_signed: false,
@@ -115,6 +125,8 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
     if row.kind == HIR_TY_U32 { return smt_type_bv(32, false, "u32") }
     if row.kind == HIR_TY_U64 { return smt_type_bv(64, false, "u64") }
     if row.kind == HIR_TY_USIZE { return smt_type_bv(64, false, "usize") }
+    if row.kind == HIR_TY_PTR { return smt_type_bv(64, false, "*const") }
+    if row.kind == HIR_TY_PTR_MUT { return smt_type_bv(64, false, "*mut") }
     if row.kind == HIR_TY_CHAR { return smt_type_bv(32, false, "char") }
     if row.kind == HIR_TY_ENUM {
         let ename = hir.pool.sym_text(row.name_sym)
@@ -163,7 +175,53 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
         return smt_type_unsupported("array_unsupported")
     }
     if row.kind == HIR_TY_STRUCT {
-        let mut t = smt_type_unsupported(hir.pool.sym_text(row.name_sym))
+        let raw_name = hir.pool.sym_text(row.name_sym)
+        let row_pkg = hir.pool.sym_text(row.pkg_sym)
+        let def_name = if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+            hir.pool.sym_text(hir.types.index_get(hir_i64(row.def_id)).name_sym)
+        } else { raw_name }
+        let def_pkg = if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+            let dp = hir.pool.sym_text(hir.types.index_get(hir_i64(row.def_id)).pkg_sym)
+            if dp != "" { dp } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+        } else if row_pkg != "" { row_pkg } else { hir.module.pkg_name }
+        let is_axioms_pkg = def_pkg == "std.contracts.axioms"
+        if is_axioms_pkg && (def_name == "GhostSet" || raw_name == "GhostSet" || starts_with(raw_name, "GhostSet$")) && row.extra_len == 1 {
+            let ktid = hir.pool.extra_at(row.extra_start)
+            let kty = smt_type_from_hir(hir, ktid)
+            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map {
+                let mut t = smt_type_unsupported("GhostSet[" + kty.type_name + "]")
+                t.is_ghost_set = true
+                t.key_bits = kty.bits
+                t.key_signed = kty.signed
+                t.key_is_bool = kty.is_bool
+                t.elem_bits = 1
+                t.elem_is_bool = true
+                t.supported = true
+                return t
+            }
+            return smt_type_unsupported("GhostSet[unsupported]")
+        }
+        if is_axioms_pkg && (def_name == "GhostMap" || raw_name == "GhostMap" || starts_with(raw_name, "GhostMap$")) && row.extra_len == 2 {
+            let ktid = hir.pool.extra_at(row.extra_start)
+            let vtid = hir.pool.extra_at(row.extra_start + 1)
+            let kty = smt_type_from_hir(hir, ktid)
+            let vty = smt_type_from_hir(hir, vtid)
+            if kty.supported && (kty.is_bool || kty.bits > 0) && !kty.is_struct && !kty.is_array && !kty.is_ghost_set && !kty.is_ghost_map &&
+               vty.supported && (vty.is_bool || vty.bits > 0) && !vty.is_struct && !vty.is_array && !vty.is_ghost_set && !vty.is_ghost_map {
+                let mut t = smt_type_unsupported("GhostMap[" + kty.type_name + "," + vty.type_name + "]")
+                t.is_ghost_map = true
+                t.key_bits = kty.bits
+                t.key_signed = kty.signed
+                t.key_is_bool = kty.is_bool
+                t.elem_bits = vty.bits
+                t.elem_signed = vty.signed
+                t.elem_is_bool = vty.is_bool
+                t.supported = true
+                return t
+            }
+            return smt_type_unsupported("GhostMap[unsupported]")
+        }
+        let mut t = smt_type_unsupported(raw_name)
         t.is_struct = true
         t.supported = true
         return t
@@ -198,8 +256,34 @@ pub fn smt_array_sort(elem_bits: i64, elem_is_bool: bool) -> String {
     return "(Array (_ BitVec 64) " + smt_scalar_sort(elem_bits, elem_is_bool) + ")"
 }
 
+pub fn smt_typed_array_sort(key_bits: i64, key_is_bool: bool, val_bits: i64, val_is_bool: bool) -> String {
+    return "(Array " + smt_scalar_sort(key_bits, key_is_bool) + " " + smt_scalar_sort(val_bits, val_is_bool) + ")"
+}
+
+pub fn smt_const_array(arr_sort: String, default_expr: String) -> String {
+    return "((as const " + arr_sort + ") " + default_expr + ")"
+}
+
+pub fn smt_array_map_and(a: String, b: String) -> String {
+    return "((_ map and) " + a + " " + b + ")"
+}
+
+pub fn smt_array_map_or(a: String, b: String) -> String {
+    return "((_ map or) " + a + " " + b + ")"
+}
+
+pub fn smt_array_map_not(a: String) -> String {
+    return "((_ map not) " + a + ")"
+}
+
+pub fn smt_default_scalar(bits: i64, is_bool: bool) -> String {
+    if is_bool { return "false" }
+    return smt_zero(bits)
+}
+
 pub fn smt_sort(ty: SmtType) -> String {
     if ty.is_bool { return "Bool" }
+    if ty.is_ghost_set { return smt_typed_array_sort(ty.key_bits, ty.key_is_bool, 1, true) }
     if ty.is_array { return smt_array_sort(ty.elem_bits, ty.elem_is_bool) }
     return "(_ BitVec " + fmt_i64(ty.bits) + ")"
 }
@@ -491,6 +575,7 @@ pub struct SmtDecl {
 
 pub struct SmtScript {
     pub uses_arrays: bool,
+    pub uses_ext_arrays: bool,
     pub comments: DomainVec[String],
     pub decls: DomainVec[SmtDecl],
     pub asserts: DomainVec[String],
@@ -501,6 +586,7 @@ impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
             uses_arrays: false,
+            uses_ext_arrays: false,
             comments: DomainVec[String].with_capacity(8),
             decls: DomainVec[SmtDecl].with_capacity(32),
             asserts: DomainVec[String].with_capacity(32),
@@ -542,7 +628,7 @@ impl SmtScript {
         self.params.push(info)
     }
 
-    pub fn render_base(self, goal_expr: String) -> String {
+    pub fn render_base_prefix(self, goal_expr: String, assert_limit: i64) -> String {
         let mut out = ""
         let mut i: i64 = 0
         while i < self.comments.len() {
@@ -558,7 +644,8 @@ impl SmtScript {
             }
             i += 1
         }
-        out = out + "(set-logic " + (if needs_abv { "QF_ABV" } else { "QF_BV" }) + ")\n"
+        let logic = if self.uses_ext_arrays { "ALL" } else if needs_abv { "QF_ABV" } else { "QF_BV" }
+        out = out + "(set-logic " + logic + ")\n"
         out = out + "(set-option :produce-models true)\n"
         i = 0
         while i < self.decls.len() {
@@ -566,8 +653,9 @@ impl SmtScript {
             out = out + "(declare-const " + d.name + " " + d.sort + ")\n"
             i += 1
         }
+        let limit = if assert_limit < 0 || assert_limit > self.asserts.len() { self.asserts.len() } else { assert_limit }
         i = 0
-        while i < self.asserts.len() {
+        while i < limit {
             out = out + "(assert " + self.asserts.index_get(i) + ")\n"
             i += 1
         }
@@ -577,8 +665,12 @@ impl SmtScript {
         return out
     }
 
-    pub fn render_with_get_value(self, goal_expr: String) -> String {
-        let base = self.render_base(goal_expr)
+    pub fn render_base(self, goal_expr: String) -> String {
+        return self.render_base_prefix(goal_expr, self.asserts.len())
+    }
+
+    pub fn render_with_get_value_prefix(self, goal_expr: String, assert_limit: i64) -> String {
+        let base = self.render_base_prefix(goal_expr, assert_limit)
         if self.params.len() == 0 {
             return base + "(get-model)\n"
         }
@@ -590,5 +682,9 @@ impl SmtScript {
             i += 1
         }
         return base + "(get-value (" + vars + "))\n"
+    }
+
+    pub fn render_with_get_value(self, goal_expr: String) -> String {
+        return self.render_with_get_value_prefix(goal_expr, self.asserts.len())
     }
 }

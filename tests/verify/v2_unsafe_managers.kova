@@ -1,0 +1,272 @@
+//! RFC-0023 Phase 1 (`KOV-1803`) Verified Proof Corpus:
+//! - Unbounded SMT `Array` theory (`GhostSet` / `GhostMap` extensionality, select/store/map)
+//! - Custom `unsafe` `PlayerManager` (generation-checked handles, zero UAF/double-free, Mode A & B)
+//! - `Slab` / `GenPool` alloc-free-reuse ABA-freedom & disjoint byte-range split proof
+//! - `@unique` ownership transfer + `Mutex` ghost-invariant lock/unlock & deadlock-free lock-level order
+package v2_unsafe_managers
+
+import std.contracts.axioms.{
+    ArenaToken, FrozenPerm, GhostMap, GhostSet, InArena, MutexGhost, PointsToBytes, UniquePerm,
+    axiom_alloc_bytes_valid, axiom_arena_destroy, axiom_arena_valid, axiom_atomic_step_valid,
+    axiom_decreases_step, axiom_disjoint_unique, axiom_free_bytes, axiom_freeze,
+    axiom_mutex_lock_valid, axiom_mutex_unlock_valid, axiom_ptr_read_valid,
+    axiom_rc_is_unique, axiom_send_transfer_valid, axiom_split_bytes_valid,
+    axiom_suspend_barrier_valid,
+}
+
+// ── 1. Unbounded SMT Array Theory (`GhostSet` & `GhostMap`) ───────────────────
+
+@requires(k1 != k2)
+@ensures(
+    GhostSet[u64].empty().insert(k1).insert(k2) == GhostSet[u64].empty().insert(k2).insert(k1) &&
+    GhostSet[u64].empty().insert(k1).union(GhostSet[u64].empty().insert(k2)) == GhostSet[u64].empty().insert(k1).insert(k2) &&
+    GhostSet[u64].empty().insert(k1).is_disjoint(GhostSet[u64].empty().insert(k2)) &&
+    GhostSet[u64].empty().insert(k1).is_subset(GhostSet[u64].empty().insert(k1).insert(k2)) &&
+    GhostSet[u64].empty().insert(k1).insert(k2).diff(GhostSet[u64].empty().insert(k1)).contains(k2) &&
+    !GhostSet[u64].empty().insert(k1).insert(k2).diff(GhostSet[u64].empty().insert(k1)).contains(k1)
+)
+pub fn ghost_set_unbounded_laws(k1: u64, k2: u64) -> void {
+    @ghost let empty = GhostSet[u64].empty()
+    @ghost let a = empty.insert(k1).insert(k2)
+    @ghost let b = empty.insert(k2).insert(k1)
+    ghost {
+        assert(a == b)
+        assert(empty.insert(k1).is_disjoint(empty.insert(k2)))
+    }
+}
+
+@requires(k1 != k2)
+@ensures(
+    GhostMap[u64, u64].empty(0).insert(k1, v1).insert(k2, v2).get(k1) == v1 &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).insert(k2, v2).get(k2) == v2 &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).contains_key(k1) &&
+    !GhostMap[u64, u64].empty(0).insert(k1, v1).remove(k1).contains_key(k1) &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).remove(k1).get(k1) == 0 &&
+    GhostMap[u64, u64].empty(0).insert(k1, v1).remove(k1) == GhostMap[u64, u64].empty(0)
+)
+pub fn ghost_map_unbounded_laws(k1: u64, k2: u64, v1: u64, v2: u64) -> void {
+    @ghost let mut m = GhostMap[u64, u64].empty(0)
+    ghost {
+        m = m.insert(k1, v1)
+        m = m.insert(k2, v2)
+        assert(m.get(k1) == v1)
+        assert(m.get(k2) == v2)
+        m = m.remove(k1)
+        assert(!m.contains_key(k1))
+        assert(m.get_or(k1, 99) == 99)
+    }
+}
+
+// ── 2. Custom `unsafe` `PlayerManager` (Generation-Checked Slot Handles) ──────
+
+pub struct PlayerHandle {
+    pub slot_id: u64,
+    pub gen: u64,
+}
+
+@invariant(self.cap > 0 && self.cap <= 4096 && self.active_count <= self.cap && self.slab_base != 0)
+pub struct PlayerManager {
+    pub cap: u64,
+    pub active_count: u64,
+    pub slab_base: u64,
+    @ghost pub slot_alive: GhostSet[u64],
+    @ghost pub slot_gen: GhostMap[u64, u64],
+    @ghost pub slab_perm: PointsToBytes,
+}
+
+@requires(id < mgr.cap && mgr.active_count < mgr.cap && !mgr.slot_alive.contains(id) && mgr.slot_gen.get(id) < 1000000)
+@ensures(res => res.slot_id == id && mgr.active_count <= mgr.cap && mgr.slot_alive.contains(id) && mgr.slot_gen.get(id) == res.gen)
+pub fn player_spawn(mut mgr: PlayerManager, id: u64, next_gen: u64) -> PlayerHandle {
+    let g: u64 = next_gen
+    mgr.active_count = mgr.active_count + 1
+    ghost {
+        mgr.slot_alive = mgr.slot_alive.insert(id)
+        mgr.slot_gen = mgr.slot_gen.insert(id, g)
+    }
+    return PlayerHandle { slot_id: id, gen: g }
+}
+
+@requires(h.slot_id < mgr.cap && mgr.active_count > 0 && mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) == h.gen && h.gen < 1000000)
+@ensures(!mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) == h.gen + 1 && mgr.slot_gen.get(h.slot_id) > h.gen && mgr.active_count <= mgr.cap)
+pub fn player_despawn(mut mgr: PlayerManager, h: PlayerHandle) -> void {
+    mgr.active_count = mgr.active_count - 1
+    let bumped: u64 = h.gen + 1
+    ghost {
+        mgr.slot_alive = mgr.slot_alive.remove(h.slot_id)
+        mgr.slot_gen = mgr.slot_gen.insert(h.slot_id, bumped)
+    }
+}
+
+// Mode A (0 @trusted_premise): pure memory-safety proof via Family 2 byte axioms.
+@requires(
+    h.slot_id < mgr.cap &&
+    mgr.slot_alive.contains(h.slot_id) &&
+    mgr.slot_gen.get(h.slot_id) == h.gen &&
+    axiom_alloc_bytes_valid(mgr.slab_perm) &&
+    mgr.slab_perm.init &&
+    mgr.slab_perm.addr == mgr.slab_base &&
+    mgr.slab_perm.len == mgr.cap * 8
+)
+@ensures(res => res == mgr.slab_base + h.slot_id * 8 && axiom_ptr_read_valid(mgr.slab_perm, res, 8))
+pub fn player_slot_addr_mode_a(mgr: PlayerManager, h: PlayerHandle) -> u64 {
+    let offset = h.slot_id * 8
+    return mgr.slab_base + offset
+}
+
+// Mode B (explicit audited @trusted_premise inside `unsafe` block).
+@requires(h.slot_id < mgr.cap && mgr.slot_alive.contains(h.slot_id) && mgr.slot_gen.get(h.slot_id) == h.gen)
+@ensures(res => res == mgr.slab_base + h.slot_id * 8 && axiom_ptr_read_valid(mgr.slab_perm, res, 8))
+pub fn player_slot_addr_mode_b(mgr: PlayerManager, h: PlayerHandle) -> u64 {
+    let addr = unsafe {
+        @trusted_premise(
+            axiom_alloc_bytes_valid(mgr.slab_perm) && mgr.slab_perm.init && mgr.slab_perm.addr == mgr.slab_base && mgr.slab_perm.len == mgr.cap * 8,
+            reason: "PlayerManager owns initialized contiguous slab backing"
+        )
+        mgr.slab_base + h.slot_id * 8
+    }
+    return addr
+}
+
+// ── 3. `Slab` / `GenPool` Alloc-Free-Reuse (ABA-Freedom) & Disjoint Split ─────
+
+@invariant(self.cap > 0 && self.cap <= 65536 && self.used <= self.cap)
+pub struct GenPool {
+    pub cap: u64,
+    pub used: u64,
+    @ghost pub live: GhostSet[u64],
+    @ghost pub gens: GhostMap[u64, u64],
+}
+
+@requires(slot < pool.cap && pool.used < pool.cap && !pool.live.contains(slot) && pool.gens.get(slot) < 1000000)
+@ensures(res => res.1 > res.0 && pool.live.contains(slot) && pool.gens.get(slot) == res.1 && pool.used <= pool.cap)
+pub fn genpool_alloc_free_reuse(mut pool: GenPool, slot: u64, initial_gen: u64) -> (u64, u64) {
+    let g1 = if initial_gen < 1000000 { initial_gen } else { 0 }
+    // Alloc 1
+    pool.used = pool.used + 1
+    ghost {
+        pool.live = pool.live.insert(slot)
+        pool.gens = pool.gens.insert(slot, g1)
+    }
+    // Free (strictly bumps generation to prevent ABA)
+    let g2 = g1 + 1
+    pool.used = pool.used - 1
+    ghost {
+        pool.live = pool.live.remove(slot)
+        pool.gens = pool.gens.insert(slot, g2)
+    }
+    // Reuse slot with bumped generation g2 > g1
+    pool.used = pool.used + 1
+    ghost {
+        pool.live = pool.live.insert(slot)
+        pool.gens = pool.gens.insert(slot, g2)
+    }
+    return (g1, g2)
+}
+
+pub struct SlabRegion {
+    pub base: u64,
+    pub len: u64,
+    @ghost pub perm: PointsToBytes,
+}
+
+@requires(
+    axiom_alloc_bytes_valid(slab.perm) &&
+    slab.perm.addr == slab.base &&
+    slab.perm.len == slab.len &&
+    mid > 0 && mid < slab.len
+)
+@ensures(res => res.0.len == mid && res.1.len == slab.len - mid && axiom_split_bytes_valid(slab.perm, res.0.perm, res.1.perm, mid) && axiom_disjoint_unique(res.0.perm, res.1.perm))
+pub fn slab_split_disjoint_proof(slab: SlabRegion, mid: u64) -> (SlabRegion, SlabRegion) {
+    let left_len = mid
+    let right_base = slab.base + mid
+    let right_len = slab.len - mid
+    let left = SlabRegion {
+        base: slab.base,
+        len: left_len,
+        perm: PointsToBytes { addr: slab.base, len: left_len, align: slab.perm.align, alive: true, init: slab.perm.init },
+    }
+    let right = SlabRegion {
+        base: right_base,
+        len: right_len,
+        perm: PointsToBytes { addr: right_base, len: right_len, align: 1, alive: true, init: slab.perm.init },
+    }
+    return (left, right)
+}
+
+// ── 4. `@unique` Ownership Transfer + `Mutex` Ghost Invariant Preservation ────
+
+pub struct OwnedBuf {
+    pub ptr: u64,
+    @ghost pub perm: UniquePerm,
+}
+
+@requires(sender.perm.alive && sender.perm.owner_id != dst_owner)
+@ensures(res => !res.0.perm.alive && res.1.perm.alive && res.1.perm.owner_id == dst_owner && axiom_send_transfer_valid(sender.perm, res.0.perm, res.1.perm, dst_owner))
+pub fn unique_transfer_proof(sender: OwnedBuf, dst_owner: u64) -> (OwnedBuf, OwnedBuf) {
+    let sender_after = OwnedBuf {
+        ptr: 0,
+        perm: UniquePerm { owner_id: sender.perm.owner_id, alive: false },
+    }
+    let receiver_after = OwnedBuf {
+        ptr: sender.ptr,
+        perm: UniquePerm { owner_id: dst_owner, alive: true },
+    }
+    return (sender_after, receiver_after)
+}
+
+@invariant(self.value >= 0 && !self.lock.locked && self.lock.inv_holds)
+pub struct GuardedCounter {
+    pub value: i64,
+    @ghost pub lock: MutexGhost,
+}
+
+@requires(axiom_mutex_lock_valid(ctr.lock, thread_lvl) && ctr.value <= 100000 && delta >= 0 && delta <= 100000)
+@ensures(res => res == ctr.value && ctr.value >= 0 && !ctr.lock.locked && ctr.lock.inv_holds)
+pub fn mutex_lock_update_unlock_proof(mut ctr: GuardedCounter, thread_lvl: u32, delta: i64) -> i64 {
+    // Acquire lock (strictly enforces lock_level > thread_lvl for deadlock freedom).
+    ghost {
+        assert(axiom_mutex_lock_valid(ctr.lock, thread_lvl))
+        ctr.lock = MutexGhost { lock_level: ctr.lock.lock_level, locked: true, inv_holds: ctr.lock.inv_holds }
+    }
+    ctr.value = ctr.value + delta
+    let restored = ctr.value >= 0
+    // Unlock must prove invariant restoration via `axiom_mutex_unlock_valid`.
+    ghost {
+        assert(axiom_mutex_unlock_valid(ctr.lock, restored))
+        ctr.lock = MutexGhost {
+            lock_level: ctr.lock.lock_level,
+            locked: false,
+            inv_holds: axiom_mutex_unlock_valid(ctr.lock, restored),
+        }
+    }
+    return ctr.value
+}
+
+// ── 5. Kernel Axioms Coverage (Freeze, Arena Destroy, RC COW, Suspend) ────────
+
+pub struct PhaseCtx {
+    pub rank: i64,
+    @ghost pub bytes: PointsToBytes,
+    @ghost pub arena: ArenaToken,
+    @ghost pub slot: InArena,
+}
+
+@requires(ctx.bytes.alive && ctx.bytes.init && ctx.arena.alive && ctx.arena.epoch == ctx.slot.epoch && ctx.rank > 0)
+@ensures(res => res == ctx.rank - 1)
+pub fn kernel_phase_and_liveness_proof(ctx: PhaseCtx) -> i64 {
+    ghost {
+        let frozen = axiom_freeze(ctx.bytes)
+        assert(frozen.frozen)
+        let freed = axiom_free_bytes(ctx.bytes)
+        assert(!freed.alive)
+        assert(axiom_arena_valid(ctx.arena, ctx.slot))
+        let dead = axiom_arena_destroy(ctx.arena)
+        assert(!axiom_arena_valid(dead, ctx.slot))
+        assert(axiom_rc_is_unique(1))
+        assert(!axiom_rc_is_unique(2))
+        assert(axiom_atomic_step_valid(true, true))
+        assert(axiom_suspend_barrier_valid(true, 0))
+        assert(axiom_decreases_step(ctx.rank, ctx.rank - 1))
+    }
+    return ctx.rank - 1
+}

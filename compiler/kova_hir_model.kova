@@ -38,6 +38,7 @@ pub const HIR_EFF_NO_IO: u64 = 512
 pub const HIR_EFF_NO_PANIC: u64 = 1024
 pub const HIR_EFF_MAY_IO: u64 = 2048
 pub const HIR_EFF_MAY_PANIC: u64 = 4096
+pub const HIR_EFF_GHOST: u64 = 8192
 
 // Unified 5-Dimensional Effect Lattice (`EffectMask`):
 // Dimensions: NO_IO, NO_GLOBAL_MUT (PURE = NO_IO ∩ NO_GLOBAL_MUT), NO_ALLOC, NO_SUSPEND, NO_PANIC
@@ -95,6 +96,13 @@ pub const HIR_STMT_DEFER: u16 = 9
 pub const HIR_STMT_ERRDEFER: u16 = 10
 pub const HIR_STMT_DROP: u16 = 11
 pub const HIR_STMT_ERROR: u16 = 12
+pub const HIR_STMT_TRUSTED_PREMISE: u16 = 13
+
+// HIR Statement Flag Bits
+pub const HIR_SFLAG_GHOST: u16 = 32768
+
+// HIR Field Flag Bits (stripped before PIR/LLVM lowering)
+pub const HIR_FIELD_FLAG_GHOST: u32 = 0x80000000
 
 // ── HIR Expression Kinds ──────────────────────────────────────────────────────
 
@@ -136,6 +144,7 @@ pub const HIR_EXPR_FIELD_COMPOSE: u16 = 34
 pub const HIR_EXPR_FIELD_OP: u16 = 35
 pub const HIR_EXPR_SUSPEND: u16 = 36
 pub const HIR_EXPR_TEMPLATE: u16 = 37
+pub const HIR_EXPR_GHOST: u16 = 38
 
 // HIR Expression Flag Bits
 pub const HIR_EFLAG_NONE: u16 = 0
@@ -503,14 +512,16 @@ pub struct HirCallEdge {
 pub const HIR_CONTRACT_REQUIRES: u32 = 1
 pub const HIR_CONTRACT_ENSURES: u32 = 2
 pub const HIR_CONTRACT_INVARIANT: u32 = 3
+pub const HIR_CONTRACT_TRUSTED_PREMISE: u32 = 5
 
 pub struct HirContract {
-    pub kind: u32,          // HIR_CONTRACT_REQUIRES | ENSURES | INVARIANT
-    pub owner_id: u32,      // FuncId for requires/ensures, TypeDefId for invariant
+    pub kind: u32,          // HIR_CONTRACT_REQUIRES | ENSURES | INVARIANT | TRUSTED_PREMISE
+    pub owner_id: u32,      // FuncId for requires/ensures/trusted_premise, TypeDefId for invariant
     pub expr_id: ExprId,    // typechecked HIR_TID_BOOL expression in TypedHir.exprs
     pub result_local: u32,  // LocalId bound to return value in @ensures (HIR_NONE if unused/requires)
     pub span: AstSpan,
     pub source_text: String,
+    pub reason: String,
 }
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
@@ -609,7 +620,8 @@ pub fn hir_is_frontend_only_annotation(name: String) -> bool {
         str_eq(name, "property") || str_eq(name, "stable") || str_eq(name, "unstable") ||
         str_eq(name, "since") || str_eq(name, "track_caller") || str_eq(name, "no_mangle") ||
         str_eq(name, "observes") || str_eq(name, "pure_api") || str_eq(name, "contract") ||
-        str_eq(name, "assumes") || str_eq(name, "decreases") || str_eq(name, "state_machine")
+        str_eq(name, "assumes") || str_eq(name, "decreases") || str_eq(name, "state_machine") ||
+        str_eq(name, "ghost") || str_eq(name, "trusted_premise")
 }
 
 pub fn hir_is_abi_annotation(name: String) -> bool {
@@ -1208,6 +1220,91 @@ impl TypedHir {
     pub fn error_count(self) -> i64 {
         return self.diags.error_count()
     }
+
+    pub fn mark_ghost_local(self, lid: u32) -> void {
+        if lid == HIR_NONE { return }
+        let _ = self.attributes.insert("$ghost_local$" + self.module.pkg_name + "$" + hir_fmt_u32(lid), "1")
+    }
+
+    pub fn is_ghost_local(self, lid: u32) -> bool {
+        if lid == HIR_NONE { return false }
+        return self.attributes.contains("$ghost_local$" + self.module.pkg_name + "$" + hir_fmt_u32(lid))
+    }
+}
+
+pub fn hir_type_contains_ghost(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 16 || tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.type_row(tid)
+    if (row.sema_flags & HIR_TSEMA_GHOST) != 0 { return true }
+    if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        if (hir.types.index_get(hir_i64(row.def_id)).sema_flags & HIR_TSEMA_GHOST) != 0 { return true }
+    }
+    if row.kind == HIR_TY_REF || row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT ||
+       row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+       row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
+        if row.first != HIR_NONE && row.first != tid && hir_type_contains_ghost(hir, row.first, depth + 1) {
+            return true
+        }
+    }
+    if row.kind == HIR_TY_RES || row.kind == HIR_TY_ERRUNION {
+        if row.first != HIR_NONE && row.first != tid && hir_type_contains_ghost(hir, row.first, depth + 1) {
+            return true
+        }
+        if row.second != HIR_NONE && row.second != tid && hir_type_contains_ghost(hir, row.second, depth + 1) {
+            return true
+        }
+    }
+    if row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM {
+        let mut i: i64 = 0
+        while i < hir_i64(row.extra_len) {
+            let et = hir.pool.extra_at(row.extra_start + hir_u32(i))
+            if et != tid && hir_type_contains_ghost(hir, et, depth + 1) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+pub fn hir_fn_is_ghost(hir: TypedHir, f: HirFunc) -> bool {
+    if (f.effect_flags & HIR_EFF_GHOST) != 0 { return true }
+    if f.owner_type_id != HIR_NONE && hir_type_contains_ghost(hir, f.owner_type_id, 0) { return true }
+    return false
+}
+
+pub fn hir_expr_targets_ghost(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
+    if depth > 16 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
+    let ex = hir.exprs.index_get(hir_i64(eid))
+    if ex.kind == HIR_EXPR_LOCAL {
+        return hir.is_ghost_local(ex.data0)
+    }
+    if ex.kind == HIR_EXPR_FIELD {
+        if ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir.exprs.len() {
+            let rty = hir.exprs.index_get(hir_i64(ex.data0)).type_id
+            let mut trow = hir.pool.type_row(rty)
+            if (trow.kind == HIR_TY_REF || trow.kind == HIR_TY_PTR || trow.kind == HIR_TY_PTR_MUT) && trow.first != HIR_NONE {
+                trow = hir.pool.type_row(trow.first)
+            }
+            if trow.def_id != HIR_NONE && hir_i64(trow.def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(trow.def_id))
+                let fname = hir.pool.sym_text(ex.data1)
+                let mut fi: i64 = 0
+                while fi < hir_i64(td.field_len) {
+                    let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { return true }
+                        break
+                    }
+                    fi += 1
+                }
+            }
+            return hir_expr_targets_ghost(hir, ex.data0, depth + 1)
+        }
+        return false
+    }
+    if ex.kind == HIR_EXPR_INDEX {
+        return hir_expr_targets_ghost(hir, ex.data0, depth + 1)
+    }
+    return false
 }
 
 pub fn hir_mangle_pkg_name(pkg: String) -> String {

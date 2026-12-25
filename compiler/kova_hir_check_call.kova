@@ -1062,6 +1062,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                             }
                         }
                         if is_mut_arg {
+                            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+                                hir.diags.error("E0988", node.span,
+                                    "ghost block cannot pass non-ghost runtime state as `mut`")
+                            }
                             let mut ex = hir.exprs.index_get(hir_i64(ae))
                             ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
                             let mut es = hir.exprs
@@ -1269,6 +1273,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     }
                     if is_mut_arg || (p_idx < hir_i64(tm.param_len) &&
                         implicit_mut_aggregate(hir, ae, hir_i64(tm.param_start) + p_idx)) {
+                        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+                            hir.diags.error("E0988", node.span,
+                                "ghost block cannot pass non-ghost runtime state as `mut`")
+                        }
                         mark_mut_argument(hir, ae, is_mut_arg)
                     }
                     args_out.push(ae)
@@ -1880,6 +1888,31 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
                             a_start: i64, a_len: i64, callee_local_id: u32) -> (ExprId, FnCheckState) {
     let is_callable = hir.pool.is_callable(callee_ty)
     let crow = hir.pool.type_row(callee_ty)
+    if st.in_ghost_block && is_callable {
+        let mut cid = find_closure_id_for_expr(hir, callee_e)
+        if cid == HIR_NONE && callee_local_id != HIR_NONE && hir_i64(callee_local_id) < hir.locals.len() {
+            cid = hir.locals.index_get(hir_i64(callee_local_id)).closure_id
+        }
+        let mut mutates_real = false
+        if cid != HIR_NONE && hir_i64(cid) < hir.closures.len() {
+            let ci = hir.closures.index_get(hir_i64(cid))
+            let mut k: i64 = 0
+            while k < hir_i64(ci.capture_len) {
+                let cap = hir.captures.index_get(hir_i64(ci.capture_start) + k)
+                if cap.by_mut && !hir.is_ghost_local(cap.local_id) {
+                    mutates_real = true
+                    break
+                }
+                k += 1
+            }
+        } else if (crow.tag_bits & (HIR_FN_KIND_MUT_FN | HIR_FN_KIND_ONCE_FN)) != 0 {
+            mutates_real = true
+        }
+        if mutates_real {
+            hir.diags.error("E0988", span,
+                "ghost block cannot invoke mutating closure `" + callee_label + "` over non-ghost runtime state")
+        }
+    }
     let expected_arity = if is_callable { hir_i64(crow.extra_len) } else { 0 }
     if is_callable && a_len != expected_arity {
         hir.diags.error("E0202", span,
@@ -1905,6 +1938,10 @@ fn check_indirect_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let (ae, next_st) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, arg_check_exp)
         st = next_st
         if is_mut_arg {
+            if st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+                hir.diags.error("E0988", span,
+                    "ghost block cannot pass non-ghost runtime state as `mut`")
+            }
             let mut ex = hir.exprs.index_get(hir_i64(ae))
             ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
             let mut es = hir.exprs
@@ -2992,7 +3029,15 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let p_offset: i64 = if has_self { 1 } else { 0 }
     let expected_arity = total_params - p_offset
 
+    if !cur_st.in_ghost && hir_fn_is_ghost(hir, mf) {
+        hir.diags.error("E0988", node.span,
+            "cannot call @ghost method `" + mname + "` in non-ghost runtime code")
+    }
     if has_self && hir.params.index_get(hir_i64(mf.param_start)).is_mut {
+        if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, recv_e, 0) {
+            hir.diags.error("E0988", node.span,
+                "ghost block cannot call mutating method `" + mname + "` on non-ghost runtime state")
+        }
         if !receiver_expr_is_mutable(hir, recv_e) {
             hir.diags.error("E0203", node.span,
                 "method `" + mname + "` requires a mutable receiver; help: add 'mut' to binding")
@@ -3058,6 +3103,10 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if is_mut_arg || (!mf.is_extern && has_fixed_sig && p_idx < total_params &&
             implicit_mut_aggregate(hir, ae, hir_i64(mf.param_start) + p_idx)) {
+            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+                hir.diags.error("E0988", node.span,
+                    "ghost block cannot pass non-ghost runtime state as `mut`")
+            }
             mark_mut_argument(hir, ae, is_mut_arg)
         }
         if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
@@ -3145,6 +3194,10 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                               direct_name: String, fid: DefId, explicit_targs_ast: u32,
                               a_start: i64, a_len: i64, expected: TypeId) -> (ExprId, FnCheckState) {
     let f = hir.funcs.index_get(hir_i64(fid))
+    if !st.in_ghost && hir_fn_is_ghost(hir, f) {
+        hir.diags.error("E0988", node.span,
+            "cannot call @ghost function `" + direct_name + "` in non-ghost runtime code")
+    }
     let fmeta = ctx.meta_for_fn(fid)
     if fmeta.is_deprecated && !st.allow_deprecated {
         hir.diags.warn("W0911", node.span,
@@ -3210,6 +3263,10 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if is_mut_arg || (!f.is_extern && has_fixed_sig && ai < expected_arity &&
             implicit_mut_aggregate(hir, ae, hir_i64(f.param_start) + ai)) {
+            if cur_st.in_ghost_block && !hir_expr_targets_ghost(hir, ae, 0) {
+                hir.diags.error("E0988", node.span,
+                    "ghost block cannot pass non-ghost runtime state as `mut`")
+            }
             mark_mut_argument(hir, ae, is_mut_arg)
             any_callback_loan = true
         }

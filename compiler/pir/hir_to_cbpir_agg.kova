@@ -4,12 +4,12 @@ package stage1.pir.hir_to_cbpir_agg
 
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
-    HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
-    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_subst_type_list,
+    HIR_EFF_GHOST, HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, HIR_FIELD_FLAG_GHOST, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
-    HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
+    HIR_TSEMA_GHOST, HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
     HIR_TY_ARRAY, HIR_TY_MAYBE_UNINIT, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERROR,
     HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
     HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF, HIR_TY_RES, HIR_TY_SLICE,
@@ -147,6 +147,7 @@ pub struct PodBuilder {
     pub pinned: bool,
     pub has_coro: bool,
     pub cur_scope_id: u32,
+    pub next_local_ord: u32,
     pub lower_expr_hook: Option[fn(H2cCtx, PodBuilder, u32) -> Result[(u32, PodBuilder), String]],
 }
 
@@ -170,6 +171,7 @@ impl PodBuilder {
             pinned: false,
             has_coro: false,
             cur_scope_id: 0,
+            next_local_ord: 0,
             lower_expr_hook: None,
         }
     }
@@ -540,6 +542,61 @@ pub fn h2c_suspend_opcode(name: String) -> u16 {
 
 // ── Step 1: Emit Types, Traits, Functions, VTables & Globals ──────────────────
 
+pub fn h2c_is_ghost_type_id(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || hir_i64(tid) >= hir.pool.types.len() { return false }
+    let row = hir.pool.types.index_get(hir_i64(tid))
+    if (row.sema_flags & HIR_TSEMA_GHOST) != 0 { return true }
+    if row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
+        if (hir.types.index_get(hir_i64(row.def_id)).sema_flags & HIR_TSEMA_GHOST) != 0 { return true }
+    }
+    if (row.kind == HIR_TY_REF || row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT) && row.first != HIR_NONE && row.first != tid {
+        return h2c_is_ghost_type_id(hir, row.first)
+    }
+    if row.kind == HIR_TY_PARAM {
+        // Erase generic type parameters that belong solely to `@ghost` types or `@ghost` functions.
+        let mut in_ghost = false
+        let mut in_real = false
+        let mut ti: i64 = 0
+        while ti < hir.types.len() {
+            let td = hir.types.index_get(ti)
+            let is_g = (td.sema_flags & HIR_TSEMA_GHOST) != 0
+            let mut pi: i64 = 0
+            while pi < hir_i64(td.type_param_len) {
+                if hir.extra_u32.index_get(hir_i64(td.type_param_start) + pi) == tid {
+                    if is_g { in_ghost = true } else { in_real = true }
+                }
+                pi += 1
+            }
+            if is_g {
+                let mut fli: i64 = 0
+                while fli < hir_i64(td.field_len) {
+                    if hir.fields.index_get(hir_i64(td.field_start) + fli).type_id == tid {
+                        in_ghost = true
+                    }
+                    fli += 1
+                }
+            }
+            ti += 1
+        }
+        let mut fi: i64 = 0
+        while fi < hir.funcs.len() {
+            let f = hir.funcs.index_get(fi)
+            let f_is_g = (f.effect_flags & HIR_EFF_GHOST) != 0 || (f.owner_type_id != HIR_NONE && h2c_is_ghost_type_id(hir, f.owner_type_id))
+            let mut pi: i64 = 0
+            while pi < hir_i64(f.type_param_len) {
+                if hir.extra_u32.index_get(hir_i64(f.type_param_start) + pi) == tid {
+                    if f_is_g { in_ghost = true } else { in_real = true }
+                }
+                pi += 1
+            }
+            if f_is_g && f.ret_type == tid { in_ghost = true }
+            fi += 1
+        }
+        if in_ghost && !in_real { return true }
+    }
+    return false
+}
+
 pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
     // Resolve complete field and enum variant payload types before reserving CBPIR IDs.
     // Substitution can intern more structs/enums, including nested arrays or generics
@@ -555,8 +612,10 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         depth += 1
         let end = ctx.hir.pool.types.len()
         while next_type < end {
+            let cur_tid = h2c_u32(next_type)
             let row = ctx.hir.pool.types.index_get(next_type)
             next_type += 1
+            if h2c_is_ghost_type_id(ctx.hir, cur_tid) { continue }
             if (row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM) || row.def_id == HIR_NONE || hir_i64(row.def_id) >= ctx.hir.types.len() { continue }
             let td = ctx.hir.types.index_get(hir_i64(row.def_id))
             let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
@@ -567,6 +626,7 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
             if row.kind == HIR_TY_STRUCT {
                 for fi in 0..hir_i64(td.field_len) {
                     let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                     field_types.push(hir_subst_type_list(ctx.hir, fd.type_id, args))
                 }
             } else {
@@ -596,12 +656,17 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         extra_len: 0,
     }
 
-    // Pass 1: Reserve 1:1 slots for all HirInternPool types so forward/cyclic refs resolve cleanly.
+    // Pass 1: Reserve 1:1 slots for non-ghost HirInternPool types; ghost-only types
+    // are erased completely so they never enter CBPIR types/symbols or CGU cache keys.
     let mut i: i64 = 0
     while i < n_hir {
-        let cb_tid = ctx.pool.reserve_type("", placeholder)?
-        ctx.type_map.push(cb_tid)
-        ctx.type_is_affine.push(false)
+        if h2c_is_ghost_type_id(ctx.hir, h2c_u32(i)) {
+            ctx.type_map.push(CBPIR_NONE)
+        } else {
+            let cb_tid = ctx.pool.reserve_type("", placeholder)?
+            ctx.type_map.push(cb_tid)
+            ctx.type_is_affine.push(false)
+        }
         i += 1
     }
 
@@ -610,6 +675,14 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
     ctx.i64_tid = h2c_map_ty(ctx, HIR_TID_I64)
     ctx.u64_tid = h2c_map_ty(ctx, HIR_TID_U64)
     ctx.str_tid = h2c_map_ty(ctx, HIR_TID_STRING)
+    i = 0
+    while i < ctx.type_map.len() {
+        if ctx.type_map.index_get(i) == CBPIR_NONE {
+            let mut tm = ctx.type_map
+            tm.index_set(i, ctx.void_tid)
+        }
+        i += 1
+    }
 
     // Pass 1b: Reserve CBPIR_TY_TRAIT slots for all HirTraitDef declarations.
     i = 0
@@ -634,9 +707,13 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         i += 1
     }
 
-    // Pass 2: Populate every HirInternPool type row into CbpirType + FieldTab/VariantTab/ExtraU32Tab.
+    // Pass 2: Populate every non-ghost HirInternPool type row into CbpirType + FieldTab/VariantTab/ExtraU32Tab.
     i = 0
     while i < n_hir {
+        if h2c_is_ghost_type_id(ctx.hir, h2c_u32(i)) {
+            i += 1
+            continue
+        }
         let row = ctx.hir.pool.types.index_get(i)
         let cb_tid = ctx.type_map.index_get(i)
         let name_str = ctx.hir.pool.sym_text(row.name_sym)
@@ -661,10 +738,14 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
             if row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
                 let td = ctx.hir.types.index_get(hir_i64(row.def_id))
                 extra_start = h2c_u32(ctx.pool.fields.len())
-                extra_len = td.field_len
+                let mut phys_fields: u32 = 0
                 let mut fi: i64 = 0
                 while fi < hir_i64(td.field_len) {
                     let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                        fi += 1
+                        continue
+                    }
                     let fty_cb = h2c_map_ty(ctx, field_types.index_get(field_index))
                     field_index += 1
                     let fsym = ctx.pool.intern_sym_opt(ctx.hir.pool.sym_text(fd.name_sym))?
@@ -674,8 +755,10 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                         align: fd.align,
                         flags: fd.cbpir_flags,
                     }) catch { return Err("hir_to_cbpir: oom struct fields") }
+                    phys_fields += 1
                     fi += 1
                 }
+                extra_len = phys_fields
             }
         } else if row.kind == HIR_TY_ENUM {
             if row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
@@ -992,8 +1075,15 @@ pub fn h2c_local_sym(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32) -> Result[(u
     let loc = ctx.hir.locals.index_get(key)
     let base_name = ctx.hir.pool.sym_text(loc.name_sym)
     // Params keep exact source name so CBPIR_OP_VAR matches entry parameter bindings;
-    // body locals get unique suffix to avoid shadowing collisions.
-    let final_name = if loc.is_param { base_name } else { base_name + "$l" + hir_fmt_u32(lid) }
+    // body locals get per-function lowered ordinal suffix so erased `@ghost` locals
+    // never shift runtime symbol names or CGU codegen cache keys.
+    let final_name = if loc.is_param {
+        base_name
+    } else {
+        let ord = pb.next_local_ord
+        pb.next_local_ord += 1
+        base_name + "$l" + hir_fmt_u32(ord)
+    }
     let sym = ctx.pool.intern_sym(final_name)?
     let _ = pb.local_syms.insert(key, sym)
     return Ok((sym, pb))
