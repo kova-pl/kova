@@ -10,6 +10,14 @@ type EventSink = extern "C" fn(usize, u64, u64, u64)
 
 const CHAOS_CELL_LOCK_OFFSET: usize = 120
 
+// Reserved SimWorld / Chaos event codes:
+//   0        : KEEL_SIM_CHAOS_TRACE (generic trace)
+//   1..=5    : KEEL_SIM_CHAOS_{DIRTY_LOCK,CLEANUP_MISMATCH,DMA_OR_STACK_VIOLATION,TRAP_ISOLATED,CANCEL_DELIVERED}
+//   16..=27  : keel_chaos_event_t (16 = KEEL_CHAOS_SEED / init_chaos, 17..=27 = scheduler events)
+//   32       : OBS_EVENT_CONTRACT_VIOLATION (std.contracts.sim_caps)
+//   0xc10c   : sim_clock virtual timestamp advance
+//   0x524e47 : sim_random deterministic RNG draw
+
 @repr(.c)
 struct Chaos {
     rng_state: u64,
@@ -71,8 +79,16 @@ pub fn trace_event(state: usize, event: u64, subject: u64, detail: u64) {
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
-        trace_event_unlocked(raw, event, subject, detail)
+        let old = unsafe { *at[Chaos](raw) }
+        let hash = trace_word(trace_word(trace_word(old.transcript_hash, event), subject), detail)
+        store[u64](raw + 8, hash)
+        let has_cb = old.on_event != 0
+        let callback = unsafe { *at[EventSink](raw + 96) }
+        let arg = old.on_event_arg
         cell_unlock(raw)
+        if has_cb {
+            unsafe { callback(arg, event, subject, detail) }
+        }
         return
     }
     trace_event_unlocked(state, event, subject, detail)
@@ -141,8 +157,22 @@ pub fn observe_event(state: usize, event: u32, subject: u64, detail: u64) {
     if cell_is_managed(state) {
         let raw = state - 1
         cell_lock(raw)
-        observe_event_unlocked(raw, event, subject, detail)
+        if event >= 1 && event <= 5 {
+            let counter = raw + 48 + builtin.to[usize](event) * 8
+            let value = unsafe { *at[u64](counter) }
+            store[u64](counter, value.wrapping_add(1))
+        }
+        let old = unsafe { *at[Chaos](raw) }
+        let ev = builtin.to[u64](event)
+        let hash = trace_word(trace_word(trace_word(old.transcript_hash, ev), subject), detail)
+        store[u64](raw + 8, hash)
+        let has_cb = old.on_event != 0
+        let callback = unsafe { *at[EventSink](raw + 96) }
+        let arg = old.on_event_arg
         cell_unlock(raw)
+        if has_cb {
+            unsafe { callback(arg, ev, subject, detail) }
+        }
         return
     }
     observe_event_unlocked(state, event, subject, detail)
@@ -159,8 +189,16 @@ pub fn sim_clock(state: u64) -> u64 {
     let count = previous.wrapping_add(1)
     store[u64](raw + 16, count)
     let now = count.wrapping_mul(1000).wrapping_add(1000000000)
-    trace_event_unlocked(raw, 0xc10c, count, now)
+    let old = unsafe { *at[Chaos](raw) }
+    let hash = trace_word(trace_word(trace_word(old.transcript_hash, 0xc10c), count), now)
+    store[u64](raw + 8, hash)
+    let has_cb = old.on_event != 0
+    let callback = unsafe { *at[EventSink](raw + 96) }
+    let arg = old.on_event_arg
     if managed { cell_unlock(raw) }
+    if has_cb {
+        unsafe { callback(arg, 0xc10c, count, now) }
+    }
     return now
 }
 
@@ -186,7 +224,14 @@ pub fn sim_random(state: u64) -> u64 {
     let random = old.rng_state.wrapping_add(0x9e3779b97f4a7c15)
     store[u64](raw, random)
     let result = mix_random(random)
-    trace_event_unlocked(raw, 0x524e47, old.dispatches, result)
+    let hash = trace_word(trace_word(trace_word(old.transcript_hash, 0x524e47), old.dispatches), result)
+    store[u64](raw + 8, hash)
+    let has_cb = old.on_event != 0
+    let callback = unsafe { *at[EventSink](raw + 96) }
+    let arg = old.on_event_arg
     if managed { cell_unlock(raw) }
+    if has_cb {
+        unsafe { callback(arg, 0x524e47, old.dispatches, result) }
+    }
     return result
 }

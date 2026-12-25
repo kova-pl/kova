@@ -215,6 +215,7 @@ class WithScopedCapsAndSimTests(unittest.TestCase):
             "test_contract_to_sim_universe_auto_shrink",
             "test_slice_view_at_noncopy_budget_zero_alloc",
             "test_slice_view_mut_at_populated_noncopy_zero_alloc",
+            "test_on_event_reentrant_clock_and_rng_no_deadlock",
         ]
         for name in expected_tests:
             self.assertIn(f"[PASS] {name}", run.stdout, run.stdout)

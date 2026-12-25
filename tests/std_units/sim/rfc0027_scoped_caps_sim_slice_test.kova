@@ -7,6 +7,9 @@
 
 import std.collections.{Vec}
 import std.contracts.sim_caps.{
+    ClockCap,
+    OBS_EVENT_CONTRACT_VIOLATION,
+    RngCap,
     active_clock,
     active_obs,
     active_rng,
@@ -262,7 +265,7 @@ fn test_sim_world_child_inheritance_post_drop_and_concurrent_access() -> void {
             assert(active_obs().is_sim())
             let t = now_mono_ns()
             let r = next_u64()
-            obs_record_active(16, 808, r)
+            obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, 808, r)
             assert(t >= 1000001000)
             assert(active_obs().replay_hash() != 0)
             done.send(t) catch { assert_msg(false, "done send") }
@@ -295,7 +298,7 @@ fn test_sim_world_child_inheritance_post_drop_and_concurrent_access() -> void {
                 while k < 200 {
                     let t = now_mono_ns()
                     let r = next_u64()
-                    obs_record_active(16, builtin.bitcast[u64](wid), r)
+                    obs_record_active(OBS_EVENT_CONTRACT_VIOLATION, builtin.bitcast[u64](wid), r)
                     assert(t >= 1000001000)
                     k += 1
                 }
@@ -542,4 +545,75 @@ fn test_slice_view_mut_at_populated_noncopy_zero_alloc() -> void {
     let mut empty_buckets = Vec[NonCopyBucket].new()
     defer empty_buckets.drop()
     assert(view_mut_at(empty_buckets.as_mut_slice(), 0, |mut elem| { assert_msg(false, "oob view_mut_at empty"); elem.total = 0; return 0 }).is_none())
+}
+
+type ReentrantEventSink = extern "C" fn(usize, u64, u64, u64)
+
+@repr(.c)
+struct ReentrantEventProbe {
+    pub chaos_handle: u64,
+    pub saw_violation: i64,
+    pub clock_ns: i64,
+    pub rng_val: u64,
+}
+
+@export("reentrant_on_event_cb")
+pub fn reentrant_on_event_cb(arg: usize, event: u64, subject: u64, detail: u64) -> void {
+    let _ = subject
+    let _ = detail
+    if event != builtin.to[u64](OBS_EVENT_CONTRACT_VIOLATION) {
+        return
+    }
+    unsafe {
+        let probe = ptr.from_addr[*mut ReentrantEventProbe](arg)
+        let h = (*probe).chaos_handle
+        let t = ClockCap.from_sim_chaos(h).now_mono_ns()
+        let r = RngCap.from_sim_chaos(h).next_u64()
+        (*probe).saw_violation += 1
+        (*probe).clock_ns = t
+        (*probe).rng_val = r
+    }
+}
+
+@test("on_event callback reentering same SimWorld clock and rng does not deadlock")
+fn test_on_event_reentrant_clock_and_rng_no_deadlock() -> void {
+    assert_eq(OBS_EVENT_CONTRACT_VIOLATION, 32)
+    let sim = SimWorld.seeded(12345)
+    defer sim.destroy()
+    let mut probe = ReentrantEventProbe {
+        chaos_handle: sim.ledger.chaos_handle,
+        saw_violation: 0,
+        clock_ns: 0,
+        rng_val: 0,
+    }
+    let raw = builtin.lossy_to[usize](sim.ledger.chaos_handle - 1)
+    let cb: ReentrantEventSink = reentrant_on_event_cb
+    let arg_ptr: usize = unsafe { builtin.addr(&probe) }
+    unsafe {
+        *ptr.from_addr[*mut ReentrantEventSink](raw + 96) = cb
+        *ptr.from_addr[*mut usize](raw + 104) = arg_ptr
+    }
+
+    // Both observe_event and trace_event release the spinlock before invoking on_event.
+    sim.ledger.record(OBS_EVENT_CONTRACT_VIOLATION, 7001, 9001)
+    assert_eq(probe.saw_violation, 1)
+    assert_eq(probe.clock_ns, 1000001000)
+    assert(probe.rng_val != 0)
+
+    sim.ledger.trace(builtin.to[u64](OBS_EVENT_CONTRACT_VIOLATION), 7002, 9002)
+    assert_eq(probe.saw_violation, 2)
+    assert_eq(probe.clock_ns, 1000002000)
+    assert_eq(sim.cancels_delivered(), 0)
+
+    unsafe {
+        *ptr.from_addr[*mut usize](raw + 96) = 0
+        *ptr.from_addr[*mut usize](raw + 104) = 0
+    }
+
+    // Safe FFI guard: handle == 1 must not dereference NULL + 112 during retain/release.
+    let clock = clock_cap_slot()
+    with (clock: ClockCap.from_sim_chaos(1)) {
+        assert(active_clock().is_sim())
+    }
+    assert(!active_clock().is_sim())
 }

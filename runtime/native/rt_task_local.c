@@ -1,4 +1,5 @@
 #include "kova/runtime/rt_types.h"
+#include "kova/runtime/rt_sim.h"
 #include "rt_task_local_internal.h"
 
 #if defined(__wasm__)
@@ -61,7 +62,14 @@ keel_task_local_t* keel_task_local_retain(keel_task_local_t* local) {
 enum {
     KOVA_SIM_CHAOS_CELL_BYTES = 128,
     KOVA_SIM_CHAOS_CELL_REFS_OFFSET = 112,
+    CHAOS_CELL_LOCK_OFFSET = 120,
 };
+_Static_assert(sizeof(keel_sim_chaos_t) <= KOVA_SIM_CHAOS_CELL_REFS_OFFSET,
+               "keel_sim_chaos_t overlaps refcount slot");
+_Static_assert(CHAOS_CELL_LOCK_OFFSET == KOVA_SIM_CHAOS_CELL_REFS_OFFSET + 8,
+               "CHAOS_CELL_LOCK_OFFSET must immediately follow refcount");
+_Static_assert(CHAOS_CELL_LOCK_OFFSET + 8 <= KOVA_SIM_CHAOS_CELL_BYTES,
+               "CHAOS_CELL_LOCK_OFFSET exceeds cell size");
 
 static bool kova_is_scoped_sim_slot(int64_t id) {
     return id == INT64_C(-3427233789087509925) ||
@@ -97,14 +105,14 @@ KEEL_WASM_ABI uint64_t kova_sim_chaos_cell_alloc(void) {
 }
 
 KEEL_WASM_ABI void kova_sim_chaos_cell_retain(uint64_t handle) {
-    if ((handle & UINT64_C(1)) == 0) return;
+    if (handle <= UINT64_C(1) || (handle & UINT64_C(1)) == 0) return;
     uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
     _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
     atomic_fetch_add_explicit(refs, UINT64_C(1), memory_order_relaxed);
 }
 
 KEEL_WASM_ABI void kova_sim_chaos_cell_release(uint64_t handle) {
-    if ((handle & UINT64_C(1)) == 0) return;
+    if (handle <= UINT64_C(1) || (handle & UINT64_C(1)) == 0) return;
     uint8_t* raw = (uint8_t*)(uintptr_t)(handle - UINT64_C(1));
     _Atomic uint64_t* refs = (_Atomic uint64_t*)(raw + KOVA_SIM_CHAOS_CELL_REFS_OFFSET);
     if (atomic_fetch_sub_explicit(refs, UINT64_C(1), memory_order_acq_rel) == UINT64_C(1)) {
