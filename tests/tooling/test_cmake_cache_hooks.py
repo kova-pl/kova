@@ -886,6 +886,27 @@ int main(int argc, char **argv) {
         probe.unlink()
         assert_recompiled()
 
+    def test_default_seed_cache_flag_matches_bootstrap_mode(self):
+        compiler = self.fake_compiler(self.work)
+        custom_seed = self.work / "custom.bc"
+        custom_seed.write_bytes(b"BC\xc0\xde")
+        offline_env = {
+            **os.environ,
+            "KEEL_GLOBAL_CACHE_DIR": str(self.work / "empty-cas"),
+            "KOVA_SEED_BASE_URL": "http://127.0.0.1:1",
+        }
+        for name, expected, options, env in (
+            ("default-seed", "ON", ("-DKEEL_BOOTSTRAP_FROM_SEED=ON", "-DKOVA_AUTO_BOOTSTRAP_CACHE=OFF"), None),
+            ("prebuilt-kova", "OFF", (f"-DKOVA_PREBUILT_COMPILER={compiler}",), offline_env),
+            ("cached-stage1", "OFF", (f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",), offline_env),
+            ("custom-seed", "OFF", (f"-DKEEL_BOOTSTRAP_SEED={custom_seed}", "-DKEEL_BOOTSTRAP_FROM_SEED=ON"), offline_env),
+        ):
+            with self.subTest(mode=name):
+                build = self.work / f"seed-flag-{name}"
+                self.configure(build, *options, env=env)
+                cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
+                self.assertIn(f"KOVA_BOOTSTRAP_USES_DEFAULT_SEED:INTERNAL={expected}", cache)
+
 
 if __name__ == "__main__":
     unittest.main()

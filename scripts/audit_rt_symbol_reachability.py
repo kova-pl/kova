@@ -317,11 +317,28 @@ def relative(path, root):
         return path.as_posix()
 
 
+def _resolve_manifest_bitcode(manifest):
+    import sys
+
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import fetch_bootstrap_seeds
+
+    fields = fetch_bootstrap_seeds.manifest_fields(manifest)
+    directory = fetch_bootstrap_seeds.resolve(manifest)
+    return directory / fields["bitcode_file"]
+
+
 def seed_references(args, root, candidates):
     if args.seed_symbols_file:
         path = args.seed_symbols_file
         return seed_symbol_list(path, candidates), [{"method": "symbol_list", "path": relative(path, root)}]
     paths = [args.seed_bc] if args.seed_bc else sorted((root / "bootstrap").glob("*.bc"))
+    if not paths:
+        manifest = root / "bootstrap" / "SEED_MANIFEST.txt"
+        if manifest.is_file():
+            paths = [_resolve_manifest_bitcode(manifest)]
     if not paths:
         raise ValueError("no bootstrap/*.bc found; supply --seed-bc or --seed-symbols-file")
     commands = nm_commands(args.nm)

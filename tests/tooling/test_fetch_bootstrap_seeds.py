@@ -34,10 +34,18 @@ class FetchSeedsTests(unittest.TestCase):
                                  metadata("cbpir", "stage1_seed.cbpir", self.data["stage1_seed.cbpir"]) +
                                  metadata("bitcode", "stage1_seed.bc", self.data["stage1_seed.bc"]))
         self.env = os.environ.copy()
-        for key in ("KOVA_SEED_DIR", "KOVA_SEED_BASE_URL", "KEEL_GLOBAL_CACHE_DIR"):
+        for key in (
+            "KOVA_BOOTSTRAP_SEED_DIR",
+            "KOVA_SEED_DIR",
+            "KOVA_SEED_BASE_URL",
+            "KEEL_GLOBAL_CACHE_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+        ):
             self.env.pop(key, None)
         self.env["KEEL_GLOBAL_CACHE_DIR"] = str(self.root / "cache")
         self.env["KOVA_SEED_BASE_URL"] = self.assets.as_uri()
+        self.env["KOVA_SEED_RETRY_DELAY"] = "0"
 
     def run_fetch(self, *args, ok=True):
         result = subprocess.run([sys.executable, str(SCRIPT), "--manifest", str(self.manifest), *args],
@@ -85,6 +93,74 @@ class FetchSeedsTests(unittest.TestCase):
         self.env["KOVA_SEED_DIR"] = str(self.assets)
         self.run_fetch()
         self.assertEqual(Handler.requests, 0)
+
+        self.env.pop("KOVA_SEED_DIR", None)
+        self.env["KOVA_BOOTSTRAP_SEED_DIR"] = str(self.assets)
+        self.env.pop("HOME", None)
+        self.env.pop("USERPROFILE", None)
+        self.run_fetch()
+        self.assertEqual(Handler.requests, 0)
+
+    def test_sha256_bootstrap_seeds_cache_makes_no_requests(self):
+        fake_home = self.root / "home"
+        digest = hashlib.sha256(self.data["stage1_seed.bc"]).hexdigest()
+        sha_dir = fake_home / ".cache" / "kova" / "bootstrap-seeds" / digest
+        sha_dir.mkdir(parents=True)
+        for name, data in self.data.items():
+            (sha_dir / name).write_bytes(data)
+        self.env["HOME"] = str(fake_home)
+        self.env["USERPROFILE"] = str(fake_home)
+        self.env["KOVA_SEED_BASE_URL"] = "http://127.0.0.1:1"
+        resolved = Path(self.run_fetch().stdout.strip())
+        self.assertEqual(resolved, sha_dir.resolve())
+
+    def test_transient_http_error_retries_and_succeeds(self):
+        payloads = self.data
+        class FlakyHandler(http.server.BaseHTTPRequestHandler):
+            attempts = {}
+            def do_GET(self):
+                name = self.path.lstrip("/")
+                count = type(self).attempts.get(name, 0) + 1
+                type(self).attempts[name] = count
+                if count == 1:
+                    self.send_error(503)
+                    return
+                body = payloads[name]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.env["KOVA_SEED_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
+        directory = Path(self.run_fetch().stdout.strip())
+        self.assertEqual((directory / "stage1_seed.bc").read_bytes(), self.data["stage1_seed.bc"])
+        self.assertEqual(FlakyHandler.attempts["stage1_seed.bc"], 2)
+        self.assertEqual(FlakyHandler.attempts["stage1_seed.cbpir"], 2)
+
+    def test_permanent_http_404_fails_without_retry(self):
+        class MissingHandler(http.server.BaseHTTPRequestHandler):
+            requests = 0
+            def do_GET(self):
+                type(self).requests += 1
+                self.send_error(404)
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MissingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.env["KOVA_SEED_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
+        self.run_fetch(ok=False)
+        self.assertEqual(MissingHandler.requests, 1)
 
     def test_optional_runtime_seed(self):
         data = b"runtime bitcode"
@@ -139,19 +215,22 @@ class FetchSeedsTests(unittest.TestCase):
             "--verify-file", str(candidate), "--output", str(snapshot), ok=False).stderr)
         self.assertFalse(snapshot.exists())
 
-    def test_actual_manifest_matches_tracked_seeds(self):
+    def test_actual_manifest_metadata_is_valid_and_published(self):
         sys.path.insert(0, str(ROOT / "scripts"))
         self.addCleanup(sys.path.remove, str(ROOT / "scripts"))
         from fetch_bootstrap_seeds import manifest_fields, seed_specs
         manifest = ROOT / "bootstrap/SEED_MANIFEST.txt"
         fields = manifest_fields(manifest)
         specs = seed_specs(fields)
-        if not all((manifest.parent / name).is_file() for name, _, _ in specs):
-            self.skipTest("tracked seed assets are absent")
-        command = [sys.executable, str(SCRIPT), "--manifest", str(manifest),
-                   "--seed-dir", str(manifest.parent), "--verify-only"]
-        result = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(fields.get("release_status"), "published")
+        self.assertIn("{tag}", fields.get("seed_url_template", ""))
+        self.assertIn("{filename}", fields.get("seed_url_template", ""))
+        self.assertGreaterEqual(len(specs), 2)
+        if all((manifest.parent / name).is_file() for name, _, _ in specs):
+            command = [sys.executable, str(SCRIPT), "--manifest", str(manifest),
+                       "--seed-dir", str(manifest.parent), "--verify-only"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
