@@ -93,8 +93,52 @@ fn c_header_record_index(records: DomainVec[CHeaderRecord], name: String) -> i64
 fn c_header_contains(values: DomainVec[i64], value: i64) -> bool {
     for entry in values { if entry == value { return true } }; return false
 }
+struct CHeaderLayout { size: i64, align: i64, }
+
+fn c_header_align_up(offset: i64, align: i64) -> Result[i64, String] {
+    if align <= 1 { return Ok(offset) }
+    let rem = offset % align
+    if rem == 0 { return Ok(offset) }
+    let pad = align - rem
+    if offset > 9223372036854775807 - pad { return Err("C record layout size overflow") }
+    return Ok(offset + pad)
+}
+
+fn c_header_array_length(count: String) -> Result[i64, String] {
+    if count == "" { return Err("C arrays require a positive constant length") }
+    let mut length: i64 = 0
+    for i in 0..byte_len(count) {
+        let digit = byte_at(count, i) - 48
+        if digit < 0 || digit > 9 || length > (9223372036854775807 - digit) / 10 { return Err("invalid C array length") }
+        length = length * 10 + digit
+    }
+    if length == 0 { return Err("C99 does not support zero-length arrays") }
+    return Ok(length)
+}
+
+fn c_header_type_layout(spelling: String, records: DomainVec[CHeaderRecord],
+    layouts: DomainVec[CHeaderLayout], depth: i64) -> Result[CHeaderLayout, String] {
+    if depth > 64 { return Err("C type nesting exceeds 64") }
+    let ty = trim_ascii(spelling)
+    if starts_with(ty, "*") { return Ok(CHeaderLayout { size: 8, align: 8 }) }
+    if starts_with(ty, "[") {
+        let Some(end) = find_byte_offset(ty, "]", 1) else { return Err("invalid C array type: " + ty) }
+        let length = c_header_array_length(byte_slice(ty, 1, end))?
+        let elem = c_header_type_layout(byte_slice(ty, end + 1, byte_len(ty)), records, layouts, depth + 1)?
+        if elem.size > 0 && length > 9223372036854775807 / elem.size { return Err("C array layout size overflow") }
+        return Ok(CHeaderLayout { size: elem.size * length, align: elem.align })
+    }
+    if ty == "i8" || ty == "u8" || ty == "bool" { return Ok(CHeaderLayout { size: 1, align: 1 }) }
+    if ty == "i16" || ty == "u16" { return Ok(CHeaderLayout { size: 2, align: 2 }) }
+    if ty == "i32" || ty == "u32" || ty == "f32" || ty == "char" { return Ok(CHeaderLayout { size: 4, align: 4 }) }
+    if ty == "i64" || ty == "u64" || ty == "f64" || ty == "isize" || ty == "usize" { return Ok(CHeaderLayout { size: 8, align: 8 }) }
+    let index = c_header_record_index(records, ty)
+    if index >= 0 { return Ok(layouts.index_get(index)) }
+    return Err("no C99 layout for " + ty)
+}
+
 fn c_header_declaration(spelling: String, name: String, read_only: bool, indirect: bool, allow_void: bool,
-    records: DomainVec[CHeaderRecord], dependencies: DomainVec[i64], depth: i64) -> Result[String, String] {
+    allow_string: bool, records: DomainVec[CHeaderRecord], dependencies: DomainVec[i64], depth: i64) -> Result[String, String] {
     if depth > 64 { return Err("C type nesting exceeds 64") }
     let ty = trim_ascii(spelling)
     if starts_with(ty, "*") {
@@ -106,22 +150,18 @@ fn c_header_declaration(spelling: String, name: String, read_only: bool, indirec
         let pointee = trim_ascii(byte_slice(ty, prefix, byte_len(ty)))
         let mut declarator = (if read_only { "* const " } else { "*" }) + name
         if starts_with(pointee, "[") { declarator = "(" + declarator + ")" }
-        return c_header_declaration(pointee, declarator, constant, true, false, records, dependencies, depth + 1)
+        return c_header_declaration(pointee, declarator, constant, true, false, false, records, dependencies, depth + 1)
     }
     if starts_with(ty, "[") {
         let Some(end) = find_byte_offset(ty, "]", 1) else { return Err("invalid C array type: " + ty) }
-        let count = byte_slice(ty, 1, end); let mut length = 0
-        if count == "" { return Err("C arrays require a positive constant length") }
-        for i in 0..byte_len(count) {
-            let digit = byte_at(count, i) - 48
-            if digit < 0 || digit > 9 || length > (9223372036854775807 - digit) / 10 { return Err("invalid C array length") }
-            length = length * 10 + digit
-        }
-        if length == 0 { return Err("C99 does not support zero-length arrays") }
+        let length = c_header_array_length(byte_slice(ty, 1, end))?
         return c_header_declaration(byte_slice(ty, end + 1, byte_len(ty)), name + f"[{length}]",
-            read_only, false, false, records, dependencies, depth + 1)
+            read_only, false, false, false, records, dependencies, depth + 1)
     }
     if ty == "String" {
+        if !allow_string {
+            return Err("String is only supported as a top-level C function parameter or return type; use *const u8 or *mut u8 in repr(C) records and nested types")
+        }
         return Ok("const char " + (if read_only { "* const " } else { "*" }) + name)
     }
     let mut base = c_header_scalar(ty)
@@ -140,6 +180,9 @@ fn c_header_validate_fields(fields: DomainVec[CHeaderField], records: DomainVec[
         let field = fields.index_get(i)
         if !c_header_identifier(field.name) { return Err("invalid C identifier: " + field.name) }
         for j in 0..i { if fields.index_get(j).name == field.name { return Err("duplicate C field or parameter: " + field.name) } }
+        if field.alignment != 0 && (field.alignment < 1 || field.alignment > 4096 || (field.alignment & (field.alignment - 1)) != 0) {
+            return Err("C field alignment must be a power of two in 1..4096: " + field.name)
+        }
         // A parameter name can hide a typedef needed by a later parameter.
         if parameters && c_header_record_index(records, field.name) >= 0 { return Err("C parameter shadows a typedef: " + field.name) }
         if parameters && starts_with(trim_ascii(field.type_name), "[") { return Err("by-value array parameter requires an ABI adapter") }
@@ -166,8 +209,10 @@ pub fn driver_emit_c_header(records: DomainVec[CHeaderRecord], exports: DomainVe
         c_header_validate_fields(function.params, records, true)?
     }
     let done = DomainVec[bool].new(); defer done.drop()
-    for record in records { done.push(false) }
+    let layouts = DomainVec[CHeaderLayout].new(); defer layouts.drop()
+    for record in records { done.push(false); layouts.push(CHeaderLayout { size: 0, align: 1 }) }
     let mut out = "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    let mut layout_checks = ""
     // Forward declarations permit recursive pointer graphs; definitions are
     // ordered by complete-type dependencies, including pointer-to-array types.
     for record in records { out = out + "\ntypedef struct " + record.name + " " + record.name + ";" }
@@ -177,14 +222,43 @@ pub fn driver_emit_c_header(records: DomainVec[CHeaderRecord], exports: DomainVe
         for i in 0..records.len() {
             if done.index_get(i) { continue }
             let record = records.index_get(i); let dependencies = DomainVec[i64].new(); defer dependencies.drop()
-            let mut definition = "\n\nstruct " + record.name + " {\n"
+            let field_decls = DomainVec[String].new(); defer field_decls.drop()
             for field in record.fields {
-                let alignment = if field.alignment > 1 { f"_Alignas({field.alignment}) " } else { "" }
-                definition = definition + "    " + alignment + (c_header_declaration(field.type_name, field.name, false, false, false, records, dependencies, 0)?) + ";\n"
+                let field_decl = c_header_declaration(field.type_name, field.name, false, false, false, false, records, dependencies, 0) catch error {
+                    return Err("C record " + record.name + "." + field.name + ": " + error)
+                }
+                field_decls.push(field_decl)
             }
             let mut ready = true
             for dependency in dependencies { if !done.index_get(dependency) { ready = false } }
-            if ready { out = out + definition + "};"; done.set(i, true); count += 1 }
+            if ready {
+                let mut definition = "\n\nstruct " + record.name + " {\n"
+                let mut offset: i64 = 0
+                let mut record_align: i64 = 1
+                let mut field_asserts = ""
+                for fi in 0..record.fields.len() {
+                    let field = record.fields.index_get(fi)
+                    let field_layout = c_header_type_layout(field.type_name, records, layouts, 0)?
+                    let alignment = if field.alignment > field_layout.align { f"_Alignas({field.alignment}) " } else { "" }
+                    definition = definition + "    " + alignment + field_decls.index_get(fi) + ";\n"
+                    let field_align = if field.alignment > field_layout.align { field.alignment } else { field_layout.align }
+                    offset = c_header_align_up(offset, field_align)?
+                    if layout_asserts {
+                        field_asserts = field_asserts + "\n_Static_assert(offsetof(" + record.name + ", " + field.name + ") == " + f"{offset}" + ", \"" + record.name + "." + field.name + " offset\");"
+                    }
+                    if offset > 9223372036854775807 - field_layout.size { return Err("C record layout size overflow: " + record.name) }
+                    offset = offset + field_layout.size
+                    if field_align > record_align { record_align = field_align }
+                }
+                let total_size = c_header_align_up(offset, record_align)?
+                layouts.set(i, CHeaderLayout { size: total_size, align: record_align })
+                if layout_asserts {
+                    layout_checks = layout_checks + "\n_Static_assert(sizeof(" + record.name + ") == " + f"{total_size}" + ", \"" + record.name + " size\");"
+                    layout_checks = layout_checks + "\n_Static_assert(_Alignof(" + record.name + ") == " + f"{record_align}" + ", \"" + record.name + " align\");"
+                    layout_checks = layout_checks + field_asserts
+                }
+                out = out + definition + "};"; done.set(i, true); count += 1
+            }
         }
         if count == before { return Err("C record has a by-value dependency cycle") }
     }
@@ -195,19 +269,13 @@ pub fn driver_emit_c_header(records: DomainVec[CHeaderRecord], exports: DomainVe
         for i in 0..function.params.len() {
             if i > 0 { params = params + ", " }
             let param = function.params.index_get(i)
-            params = params + (c_header_declaration(param.type_name, param.name, false, false, false, records, dependencies, 0)?)
+            params = params + (c_header_declaration(param.type_name, param.name, false, false, false, true, records, dependencies, 0)?)
         }
         if params == "" { params = "void" }
-        out = out + "\n\n" + (c_header_declaration(function.result, function.symbol + "(" + params + ")", false, false, true, records, dependencies, 0)?) + ";"
+        out = out + "\n\n" + (c_header_declaration(function.result, function.symbol + "(" + params + ")", false, false, true, true, records, dependencies, 0)?) + ";"
     }
-    if layout_asserts {
-        out = out + "\n\n/* C layout checks generated by kova emit-header. */"
-        for record in records {
-            out = out + "\n_Static_assert(sizeof(" + record.name + ") == sizeof(struct " + record.name + "), \"" + record.name + " size\");"
-            for field in record.fields {
-                out = out + "\n_Static_assert(offsetof(" + record.name + ", " + field.name + ") == offsetof(struct " + record.name + ", " + field.name + "), \"" + record.name + "." + field.name + " offset\");"
-            }
-        }
+    if layout_asserts && !records.is_empty() {
+        out = out + "\n\n/* C layout checks generated by kova emit-header. */\n#if UINTPTR_MAX == UINT64_MAX" + layout_checks + "\n#endif"
     }
     // Distinct generated interfaces can be included in the same translation
     // unit. Keep the guard deterministic and independent of output paths.
@@ -300,6 +368,24 @@ fn c_bindgen_tokenize(parser: CBindgenParser) -> Result[void, String] {
                 return Err(c_bindgen_error(parser, CBindgenToken { text: "", offset: start }, "unclosed C comment"))
             }
             offset += 2
+            continue
+        }
+        if ch == 34 {
+            let mut closed = false
+            while offset < size {
+                let c = byte_at(source, offset)
+                offset += 1
+                if c == 92 {
+                    if offset < size { offset += 1 }
+                    continue
+                }
+                if c == 34 { closed = true; break }
+                if c == 10 { break }
+            }
+            if !closed {
+                return Err(c_bindgen_error(parser, CBindgenToken { text: "", offset: start }, "unclosed C string literal"))
+            }
+            parser.tokens.push(CBindgenToken { text: byte_slice(source, start, offset), offset: start })
             continue
         }
         if c_bindgen_name_byte(ch) {
@@ -482,7 +568,8 @@ fn c_bindgen_function(parser: CBindgenParser) -> Result[void, String] {
             let parameter_base = c_bindgen_base(parser)?
             let parameter = c_bindgen_typed(parser, parameter_base, true)?
             if parameter.layer_start < parameter.layer_end && !parser.layers.index_get(parameter.layer_start).pointer {
-                parser.layers.set(parameter.layer_start, CBindgenLayer { pointer: true, read_only: false, count: 0 })
+                let count = parser.layers.index_get(parameter.layer_start).count
+                parser.layers.set(parameter.layer_start, CBindgenLayer { pointer: true, read_only: false, count: count })
             }
             parser.fields.push(parameter)
             if !c_bindgen_take(parser, ",") { break }
@@ -510,7 +597,7 @@ fn c_bindgen_scalar(name: String) -> String {
     return ""
 }
 
-fn c_bindgen_type(parser: CBindgenParser, typed: CBindgenType) -> Result[String, String] {
+fn c_bindgen_type(parser: CBindgenParser, typed: CBindgenType, allow_string_bridge: bool) -> Result[String, String] {
     let mut prefix = ""
     let mut indirect = false
     for index in typed.layer_start..typed.layer_end {
@@ -520,8 +607,8 @@ fn c_bindgen_type(parser: CBindgenParser, typed: CBindgenType) -> Result[String,
             indirect = false
             continue
         }
-        if index + 1 == typed.layer_end && typed.base.text == "char" && typed.read_only && !typed.tagged {
-            return Ok(prefix + "String")
+        if allow_string_bridge && index == typed.layer_start && index + 1 == typed.layer_end && layer.count == 0 && typed.base.text == "char" && typed.read_only && !typed.tagged {
+            return Ok("String")
         }
         let mut pointee = index + 1
         while pointee < typed.layer_end && !parser.layers.index_get(pointee).pointer { pointee += 1 }
@@ -574,6 +661,24 @@ fn c_bindgen_parameter_name(parser: CBindgenParser, function: CBindgenDecl, inde
     return Ok(generated)
 }
 
+fn c_bindgen_skip_static_assert(parser: CBindgenParser) -> Result[void, String] {
+    let start = c_bindgen_peek(parser, 0)
+    c_bindgen_advance(parser)
+    c_bindgen_expect(parser, "(")?
+    let mut depth: i64 = 1
+    while depth > 0 {
+        let tok = c_bindgen_peek(parser, 0)
+        if tok.text == "" {
+            return Err(c_bindgen_error(parser, start, "unclosed C _Static_assert"))
+        }
+        c_bindgen_advance(parser)
+        if tok.text == "(" { depth += 1 }
+        else if tok.text == ")" { depth -= 1 }
+    }
+    c_bindgen_expect(parser, ";")?
+    return Ok(void)
+}
+
 pub fn driver_bind_c_header(source: String, file: String) -> Result[String, String] {
     let tokens = DomainVec[CBindgenToken].new(); defer tokens.drop()
     let cursor = DomainVec[i64].new(); defer cursor.drop(); cursor.push(0)
@@ -586,7 +691,10 @@ pub fn driver_bind_c_header(source: String, file: String) -> Result[String, Stri
         layers: layers, fields: fields, records: records, functions: functions, aliases: aliases }
     c_bindgen_tokenize(parser)?
     while c_bindgen_peek(parser, 0).text != "" {
-        if c_bindgen_take(parser, "typedef") { c_bindgen_record(parser, true)? }
+        let head = c_bindgen_peek(parser, 0).text
+        if head == "_Static_assert" || head == "static_assert" {
+            c_bindgen_skip_static_assert(parser)?
+        } else if c_bindgen_take(parser, "typedef") { c_bindgen_record(parser, true)? }
         else if c_bindgen_peek(parser, 0).text == "struct" &&
             (c_bindgen_peek(parser, 2).text == "{" || c_bindgen_peek(parser, 1).text == "__attribute__") {
             c_bindgen_record(parser, false)?
@@ -599,7 +707,7 @@ pub fn driver_bind_c_header(source: String, file: String) -> Result[String, Stri
         for index in record.first..record.end {
             let field = fields.index_get(index)
             if field.alignment > 1 { out = out + f"    @repr(align: {field.alignment})\n" }
-            out = out + "    pub " + (c_bindgen_kova_name(parser, field.name.token)?) + ": " + (c_bindgen_type(parser, field)?) + "\n"
+            out = out + "    pub " + (c_bindgen_kova_name(parser, field.name.token)?) + ": " + (c_bindgen_type(parser, field, false)?) + "\n"
         }
         out = out + "}\n\n"
     }
@@ -608,10 +716,10 @@ pub fn driver_bind_c_header(source: String, file: String) -> Result[String, Stri
         let mut separator = ""
         for index in function.first + 1..function.end {
             let name = c_bindgen_parameter_name(parser, function, index)?
-            out = out + separator + name + ": " + (c_bindgen_type(parser, fields.index_get(index))?)
+            out = out + separator + name + ": " + (c_bindgen_type(parser, fields.index_get(index), true)?)
             separator = ", "
         }
-        out = out + ") -> " + (c_bindgen_type(parser, fields.index_get(function.first))?) + "\n"
+        out = out + ") -> " + (c_bindgen_type(parser, fields.index_get(function.first), true)?) + "\n"
     }
     return Ok(out)
 }
