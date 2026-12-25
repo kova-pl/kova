@@ -3570,7 +3570,7 @@ fn ea_scan_ast_effects(ctx: EaCtx, arena: AstArena, node_id: u32,
 }
 
 fn ea_build_fn_header(ctx: EaCtx, hir: TypedHir, f: HirFunc, ef: EaFn, is_closure: bool,
-                      override_link: String) -> String {
+                      closure_idx: i64, override_link: String) -> String {
     let ln = if override_link != "" { override_link } else { ef.link_name }
     let b = buf_new()
     defer { buf_free(b) }
@@ -3578,23 +3578,16 @@ fn ea_build_fn_header(ctx: EaCtx, hir: TypedHir, f: HirFunc, ef: EaFn, is_closur
     let dummy_deps = DomainVec[String].new()
     defer dummy_deps.destroy()
     // For lifted closures, emit captured variables first in header so UI lowerer binds them cleanly.
-    if is_closure {
-        let mut ci: i64 = 0
-        while ci < hir.closures.len() {
-            let cl = hir.closures.index_get(ci)
-            if cl.lifted_fn_id == f.def_id {
-                let mut k: i64 = 0
-                while k < ea_i64(cl.capture_len) {
-                    let cap = hir.captures.index_get(ea_i64(cl.capture_start) + k)
-                    let cname = hir.pool.sym_text(cap.name_sym)
-                    let cty = ea_type_ref(ctx, hir, cap.type_id, dummy_deps, 0)
-                    buf_push_byte(b, 44)
-                    buf_push_str(b, ea_json_escape(cname + ":" + cty))
-                    k += 1
-                }
-                break
-            }
-            ci += 1
+    if is_closure && closure_idx >= 0 && closure_idx < hir.closures.len() {
+        let cl = hir.closures.index_get(closure_idx)
+        let mut k: i64 = 0
+        while k < ea_i64(cl.capture_len) {
+            let cap = hir.captures.index_get(ea_i64(cl.capture_start) + k)
+            let cname = hir.pool.sym_text(cap.name_sym)
+            let cty = ea_type_ref(ctx, hir, cap.type_id, dummy_deps, 0)
+            buf_push_byte(b, 44)
+            buf_push_str(b, ea_json_escape(cname + ":" + cty))
+            k += 1
         }
     }
     let mut pi: i64 = 0
@@ -3609,6 +3602,40 @@ fn ea_build_fn_header(ctx: EaCtx, hir: TypedHir, f: HirFunc, ef: EaFn, is_closur
 }
 
 fn ea_lower_all_bodies(ctx: EaCtx) -> void {
+    let lifted_fn_to_closure_idx = DomainMap[i64, i64].with_capacity(16)
+    let closure_id_to_body_eid = DomainMap[i64, u32].with_capacity(16)
+    defer lifted_fn_to_closure_idx.drop()
+    defer closure_id_to_body_eid.drop()
+    let mut pid: i64 = 0
+    while pid < ctx.db.pkg_hirs.len() {
+        let he = ctx.db.pkg_hirs.index_get(pid)
+        if he.has_hir && he.hir.closures.len() > 0 {
+            let hir = he.hir
+            let pkg_shift = pid << 32
+            let mut ci: i64 = 0
+            while ci < hir.closures.len() {
+                let cl = hir.closures.index_get(ci)
+                let key = pkg_shift | ea_i64(cl.lifted_fn_id)
+                if !lifted_fn_to_closure_idx.contains(key) {
+                    let _ = lifted_fn_to_closure_idx.insert(key, ci)
+                }
+                ci += 1
+            }
+            let mut ei: i64 = 0
+            while ei < hir.exprs.len() {
+                let ex = hir.exprs.index_get(ei)
+                if ex.kind == HIR_EXPR_CLOSURE {
+                    let key = pkg_shift | ea_i64(ex.data0)
+                    if !closure_id_to_body_eid.contains(key) {
+                        let _ = closure_id_to_body_eid.insert(key, ex.data1)
+                    }
+                }
+                ei += 1
+            }
+        }
+        pid += 1
+    }
+
     let orig_count = ctx.funcs.len()
     let mut fi: i64 = 0
     while fi < orig_count {
@@ -3653,24 +3680,16 @@ fn ea_lower_all_bodies(ctx: EaCtx) -> void {
             continue
         }
 
+        let mut closure_idx: i64 = -1
         let mut closure_body_eid: u32 = HIR_NONE
         if is_closure {
-            let mut ci: i64 = 0
-            while ci < hir.closures.len() {
-                let cl = hir.closures.index_get(ci)
-                if cl.lifted_fn_id == f.def_id {
-                    let mut ei: i64 = 0
-                    while ei < hir.exprs.len() {
-                        let ex = hir.exprs.index_get(ei)
-                        if ex.kind == HIR_EXPR_CLOSURE && ex.data0 == cl.closure_id {
-                            closure_body_eid = ex.data1
-                            break
-                        }
-                        ei += 1
-                    }
-                    break
+            let pkg_shift = ea_i64(ef.hir_pkg_id) << 32
+            if let Some(cidx) = lifted_fn_to_closure_idx.get(pkg_shift | ea_i64(f.def_id)) {
+                closure_idx = cidx
+                let cl = hir.closures.index_get(cidx)
+                if let Some(beid) = closure_id_to_body_eid.get(pkg_shift | ea_i64(cl.closure_id)) {
+                    closure_body_eid = beid
                 }
-                ci += 1
             }
         }
         let has_hir_body = f.body_id != HIR_NONE && ea_i64(f.body_id) < hir.bodies.len()
@@ -3727,7 +3746,7 @@ fn ea_lower_all_bodies(ctx: EaCtx) -> void {
             }
         }
 
-        let hdr = ea_build_fn_header(ctx, hir, f, ef, is_closure, "")
+        let hdr = ea_build_fn_header(ctx, hir, f, ef, is_closure, closure_idx, "")
         let kb = buf_new()
         defer { buf_free(kb) }
         buf_push_byte(kb, 91)
@@ -3814,8 +3833,8 @@ fn ea_lower_all_bodies(ctx: EaCtx) -> void {
             w.in_functions = false
             w.in_symbols = true
             if base.has_kir_body {
-                let new_hdr = ea_build_fn_header(ctx, hir, f, base, false, mlink)
-                let old_hdr = ea_build_fn_header(ctx, hir, f, base, false, "")
+                let new_hdr = ea_build_fn_header(ctx, hir, f, base, false, -1, mlink)
+                let old_hdr = ea_build_fn_header(ctx, hir, f, base, false, -1, "")
                 let old_prefix = "[" + old_hdr
                 if starts_with(base.kir_body_json, old_prefix) {
                     w.kir_body_json = "[" + new_hdr + byte_slice(base.kir_body_json, byte_len(old_prefix), byte_len(base.kir_body_json))
@@ -4197,12 +4216,19 @@ fn ea_compute_retention(ctx: EaCtx, filter: String,
         return
     }
 
-    // Seed matches from filter.
+    // Seed matches from filter into worklists.
+    let q_struct = DomainVec[i64].new()
+    let q_enum = DomainVec[i64].new()
+    let q_fn = DomainVec[i64].new()
+    defer q_struct.drop()
+    defer q_enum.drop()
+    defer q_fn.drop()
     i = 0
     while i < ctx.structs.len() {
         let s = ctx.structs.index_get(i)
         if ea_pkg_matches_filter(s.pkg_name, filter) || ea_anns_match_filter(ctx, s.ann_start, s.ann_len, filter) {
             ks.index_set(i, true)
+            q_struct.push(i)
         }
         i += 1
     }
@@ -4211,6 +4237,7 @@ fn ea_compute_retention(ctx: EaCtx, filter: String,
         let e = ctx.enums.index_get(i)
         if ea_pkg_matches_filter(e.pkg_name, filter) || ea_anns_match_filter(ctx, e.ann_start, e.ann_len, filter) {
             ke.index_set(i, true)
+            q_enum.push(i)
         }
         i += 1
     }
@@ -4218,99 +4245,109 @@ fn ea_compute_retention(ctx: EaCtx, filter: String,
     while i < ctx.funcs.len() {
         let f = ctx.funcs.index_get(i)
         if f.in_functions && (ea_pkg_matches_filter(f.pkg_name, filter) || ea_anns_match_filter(ctx, f.ann_start, f.ann_len, filter)) {
+            let was_queued = kf.index_get(i) || ksym.index_get(i)
             kf.index_set(i, true)
             ksym.index_set(i, true)
+            if !was_queued { q_fn.push(i) }
         }
         i += 1
     }
 
-    // Fixed-point transitive closure over types and called/referenced symbols.
-    let mut changed = true
-    while changed {
-        changed = false
-        i = 0
-        while i < ctx.structs.len() {
-            if ks.index_get(i) {
-                let s = ctx.structs.index_get(i)
-                let mut di: i64 = 0
-                while di < s.dep_types_len {
-                    let dq = ctx.type_dep_pool.index_get(s.dep_types_start + di)
-                    if let Some(si) = ctx.struct_by_qname.get(dq) {
-                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
-                    }
-                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
-                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
-                    }
-                    di += 1
+    // Worklist transitive closure over types and called/referenced symbols.
+    let mut s_head: i64 = 0
+    let mut e_head: i64 = 0
+    let mut f_head: i64 = 0
+    while s_head < q_struct.len() || e_head < q_enum.len() || f_head < q_fn.len() {
+        while s_head < q_struct.len() {
+            let cur = q_struct.index_get(s_head)
+            s_head += 1
+            let s = ctx.structs.index_get(cur)
+            let mut di: i64 = 0
+            while di < s.dep_types_len {
+                let dq = ctx.type_dep_pool.index_get(s.dep_types_start + di)
+                if let Some(si) = ctx.struct_by_qname.get(dq) {
+                    if !ks.index_get(si) { ks.index_set(si, true); q_struct.push(si) }
                 }
-                let mut li: i64 = 0
-                while li < s.dep_links_len {
-                    let dl = ctx.link_dep_pool.index_get(s.dep_links_start + li)
-                    if let Some(ti) = ctx.fn_by_link.get(dl) {
-                        if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
-                    }
-                    li += 1
+                if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                    if !ke.index_get(ei) { ke.index_set(ei, true); q_enum.push(ei) }
                 }
+                di += 1
             }
-            i += 1
-        }
-        i = 0
-        while i < ctx.enums.len() {
-            if ke.index_get(i) {
-                let e = ctx.enums.index_get(i)
-                let mut di: i64 = 0
-                while di < e.dep_types_len {
-                    let dq = ctx.type_dep_pool.index_get(e.dep_types_start + di)
-                    if let Some(si) = ctx.struct_by_qname.get(dq) {
-                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
+            let mut li: i64 = 0
+            while li < s.dep_links_len {
+                let dl = ctx.link_dep_pool.index_get(s.dep_links_start + li)
+                if let Some(ti) = ctx.fn_by_link.get(dl) {
+                    if !ksym.index_get(ti) {
+                        let was_queued = kf.index_get(ti)
+                        ksym.index_set(ti, true)
+                        if !was_queued { q_fn.push(ti) }
                     }
-                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
-                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
-                    }
-                    di += 1
                 }
+                li += 1
             }
-            i += 1
         }
-        i = 0
-        while i < ctx.funcs.len() {
-            if kf.index_get(i) || ksym.index_get(i) {
-                let f = ctx.funcs.index_get(i)
-                let mut di: i64 = 0
-                while di < f.dep_types_len {
-                    let dq = ctx.type_dep_pool.index_get(f.dep_types_start + di)
-                    if let Some(si) = ctx.struct_by_qname.get(dq) {
-                        if !ks.index_get(si) { ks.index_set(si, true); changed = true }
-                    }
-                    if let Some(ei) = ctx.enum_by_qname.get(dq) {
-                        if !ke.index_get(ei) { ke.index_set(ei, true); changed = true }
-                    }
-                    di += 1
+        while e_head < q_enum.len() {
+            let cur = q_enum.index_get(e_head)
+            e_head += 1
+            let e = ctx.enums.index_get(cur)
+            let mut di: i64 = 0
+            while di < e.dep_types_len {
+                let dq = ctx.type_dep_pool.index_get(e.dep_types_start + di)
+                if let Some(si) = ctx.struct_by_qname.get(dq) {
+                    if !ks.index_get(si) { ks.index_set(si, true); q_struct.push(si) }
                 }
-                let mut li: i64 = 0
-                while li < f.dep_links_len {
-                    let dl = ctx.link_dep_pool.index_get(f.dep_links_start + li)
-                    if let Some(ti) = ctx.fn_by_link.get(dl) {
-                        if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
-                    }
-                    li += 1
+                if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                    if !ke.index_get(ei) { ke.index_set(ei, true); q_enum.push(ei) }
                 }
-                let mut ci: i64 = 0
-                while ci < f.calls_len {
-                    let c = ctx.calls.index_get(f.calls_start + ci)
-                    if c.target_fn_idx >= 0 && !ksym.index_get(c.target_fn_idx) {
-                        ksym.index_set(c.target_fn_idx, true)
-                        changed = true
+                di += 1
+            }
+        }
+        while f_head < q_fn.len() {
+            let cur = q_fn.index_get(f_head)
+            f_head += 1
+            let f = ctx.funcs.index_get(cur)
+            let mut di: i64 = 0
+            while di < f.dep_types_len {
+                let dq = ctx.type_dep_pool.index_get(f.dep_types_start + di)
+                if let Some(si) = ctx.struct_by_qname.get(dq) {
+                    if !ks.index_get(si) { ks.index_set(si, true); q_struct.push(si) }
+                }
+                if let Some(ei) = ctx.enum_by_qname.get(dq) {
+                    if !ke.index_get(ei) { ke.index_set(ei, true); q_enum.push(ei) }
+                }
+                di += 1
+            }
+            let mut li: i64 = 0
+            while li < f.dep_links_len {
+                let dl = ctx.link_dep_pool.index_get(f.dep_links_start + li)
+                if let Some(ti) = ctx.fn_by_link.get(dl) {
+                    if !ksym.index_get(ti) {
+                        let was_queued = kf.index_get(ti)
+                        ksym.index_set(ti, true)
+                        if !was_queued { q_fn.push(ti) }
                     }
-                    if c.link_name != "" {
-                        if let Some(ti) = ctx.fn_by_link.get(c.link_name) {
-                            if !ksym.index_get(ti) { ksym.index_set(ti, true); changed = true }
+                }
+                li += 1
+            }
+            let mut ci: i64 = 0
+            while ci < f.calls_len {
+                let c = ctx.calls.index_get(f.calls_start + ci)
+                if c.target_fn_idx >= 0 && !ksym.index_get(c.target_fn_idx) {
+                    let was_queued = kf.index_get(c.target_fn_idx)
+                    ksym.index_set(c.target_fn_idx, true)
+                    if !was_queued { q_fn.push(c.target_fn_idx) }
+                }
+                if c.link_name != "" {
+                    if let Some(ti) = ctx.fn_by_link.get(c.link_name) {
+                        if !ksym.index_get(ti) {
+                            let was_queued = kf.index_get(ti)
+                            ksym.index_set(ti, true)
+                            if !was_queued { q_fn.push(ti) }
                         }
                     }
-                    ci += 1
                 }
+                ci += 1
             }
-            i += 1
         }
     }
 
