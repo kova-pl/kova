@@ -40,7 +40,7 @@ def backend_libraries(response):
 def compiler_fixture(compiler, build, work, name):
     stage1 = work / "compiler"
     shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "runtime", "x", "core"):
+    for tree in ("std", "runtime", "x"):
         shutil.copytree(ROOT / tree, work / tree)
     compiler = stage_distribution_compiler(compiler, work)
     source = FIXTURES / name

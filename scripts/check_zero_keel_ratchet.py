@@ -9,7 +9,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CEILING = 1384
+CEILING = 1373
 
 
 def update_blockers():

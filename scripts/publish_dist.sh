@@ -354,13 +354,13 @@ def validate_archive(path, target, extension):
     compiler = f"{root}/bin/kova{suffix}"
     companion = f"{root}/bin/kova-obsd{suffix}"
     native_libraries = ("libkova_rt.a", "libkova_crypto_rt.a")
-    shared_core_modules = (
-        "core/obs/event_ring.kova",
-        "core/obs/events.kova",
-        "core/obs/incident_sink.kova",
-        "core/obs/ledger.kova",
-        "core/obs/log_anchor.kova",
-        "core/obs/log_export.kova",
+    runtime_obs_modules = (
+        "runtime/obs/event_ring.kova",
+        "runtime/obs/events.kova",
+        "runtime/obs/incident_sink.kova",
+        "runtime/obs/ledger.kova",
+        "runtime/obs/log_anchor.kova",
+        "runtime/obs/log_export.kova",
     )
 
     files = {}
@@ -442,7 +442,7 @@ def validate_archive(path, target, extension):
                 "AWS-LC.txt", "OpenSSL-LICENSE.txt", "OpenSSL.txt"
             }:
                 pass
-            elif len(parts) >= 3 and parts[1] in {"core", "std", "include", "x"}:
+            elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
                 pass
             elif len(parts) >= 3 and parts[1] == "runtime" and parts[-1].endswith((".kova", ".def", ".mjs")):
                 pass
@@ -469,7 +469,7 @@ def validate_archive(path, target, extension):
         required = {
             compiler,
             *(f"{root}/lib/{library}" for library in native_libraries),
-            *(f"{root}/{module}" for module in shared_core_modules),
+            *(f"{root}/{module}" for module in runtime_obs_modules),
             f"{root}/README.md",
             f"{root}/LICENSE",
         }
@@ -481,7 +481,7 @@ def validate_archive(path, target, extension):
                 raise ValueError(f"archive compiler lacks execute bits: {compiler}")
             if companion in files and not files[companion][1].mode & 0o111:
                 raise ValueError(f"archive companion binary lacks execute bits: {companion}")
-        for directory in ("core/obs", "std", "include"):
+        for directory in ("runtime/obs", "std", "include"):
             prefix = f"{root}/{directory}/"
             if not any(name.startswith(prefix) for name in files):
                 raise ValueError(f"archive is missing {root}/{directory}/")

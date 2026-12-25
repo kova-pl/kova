@@ -76,7 +76,7 @@ def test_generation_exhaustion(tmp_path, opt):
     # Exercise the real bump, clear and free list without billions of inserts.
     # Only the initial conditions change, in a private copy of the SDK.
     sdk = tmp_path / "sdk"
-    for folder in ("std", "core", "runtime"):
+    for folder in ("std", "runtime"):
         shutil.copytree(ROOT / folder, sdk / folder)
     slots = sdk / "std/collections/slotmap.kova"
     source = slots.read_text()

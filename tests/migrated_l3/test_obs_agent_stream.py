@@ -197,7 +197,7 @@ class AgentStreamTests(unittest.TestCase):
         )
         # This white-box probe imports compiler internals. Stage it inside a
         # canonical distribution, as the shared Stage-1 harness does.
-        for tree in ("std", "core", "runtime", "x"):
+        for tree in ("std", "runtime", "x"):
             shutil.copytree(ROOT / tree, cls.work / tree)
         sources = cls.work / "compiler"
         sources.mkdir()

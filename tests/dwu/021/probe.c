@@ -1,4 +1,4 @@
-#include <keel/runtime_sdk.h>
+#include <kova/runtime_sdk.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -20,9 +20,9 @@ _Static_assert(offsetof(keel_str_t, u.sso.meta) == 23, "String inline tag");
 _Static_assert(offsetof(keel_str_t, u.view.meta) == 23, "String view tag");
 
 static int check_abi(void) {
-    const keel_runtime_sdk_abi_t* abi = keel_runtime_sdk_abi();
+    const kova_runtime_sdk_abi_t* abi = kova_runtime_sdk_abi();
     CHECK(abi != NULL);
-    CHECK(abi->abi_version == KEEL_RUNTIME_SDK_ABI_VERSION);
+    CHECK(abi->abi_version == KOVA_RUNTIME_SDK_ABI_VERSION);
     CHECK(abi->descriptor_size == sizeof(*abi));
 #define FIELD(name, expected) CHECK(abi->name == (expected))
     FIELD(pointer_size, sizeof(void*));
@@ -37,10 +37,6 @@ static int check_abi(void) {
     FIELD(allocator_align, _Alignof(keel_allocator_t));
     FIELD(managed_ref_size, sizeof(keel_managed_ref_t));
     FIELD(managed_ref_generation_offset, offsetof(keel_managed_ref_t, generation));
-    FIELD(vec_i64_size, sizeof(keel_vec_i64_t));
-    FIELD(vec_i64_len_offset, offsetof(keel_vec_i64_t, len));
-    FIELD(map_i64_size, sizeof(keel_map_i64_t));
-    FIELD(map_i64_seed_offset, offsetof(keel_map_i64_t, seed));
 #undef FIELD
     return 0;
 }

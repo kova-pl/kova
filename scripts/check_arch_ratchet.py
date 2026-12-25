@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCAN_ROOTS = ("compiler", "scripts", "tools")
 FORBIDDEN = ("--emit-kir", "CBPIR_MOD_CLEANUP_PUSH_COMPAT")
 FORBIDDEN_PATHS = ("experiments/compiler-rewrite", "kova/x/ui", "x/ui/")
+FORBIDDEN_TOP_LEVEL_DIRS = ("core",)
+RETIRED_CORE_IMPORT = re.compile(r"^\s*(?:lazy\s+)?import\s+core\.")
 KEEL_ENV = "keel_env_get(\"KEEL_"
 ZERO_UNSAFE_PACKAGES = ("x/yaml", "x/toml")
 BASELINE_ABSENT_FILES = ("core/math.kova",)
@@ -184,6 +186,9 @@ def native_static_assert_expressions() -> list[str]:
 
 def main() -> int:
     violations: list[str] = []
+    for directory in FORBIDDEN_TOP_LEVEL_DIRS:
+        if (ROOT / directory).exists():
+            violations.append(f"retired top-level directory remains: {directory}/")
     for name in BASELINE_ABSENT_FILES:
         if (ROOT / name).exists():
             violations.append(f"post-#693 file remains: {name}")
@@ -216,6 +221,18 @@ def main() -> int:
     for name in result.stdout.splitlines():
         if any(token in name for token in FORBIDDEN_PATHS):
             violations.append(f"tracked path remains: {name}")
+        if any(name.startswith(f"{directory}/") for directory in FORBIDDEN_TOP_LEVEL_DIRS):
+            violations.append(f"tracked retired core path remains: {name}")
+        if name.endswith(".kova"):
+            file_path = ROOT / name
+            if file_path.is_file():
+                try:
+                    file_text = file_path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                for line_number, line in enumerate(file_text.splitlines(), 1):
+                    if RETIRED_CORE_IMPORT.match(line):
+                        violations.append(f"{name}:{line_number}: retired `import core.` remains")
     if violations:
         print("architecture ratchet failed:", file=sys.stderr)
         print("\n".join(violations), file=sys.stderr)

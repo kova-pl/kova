@@ -68,6 +68,24 @@ class ArchRatchetTests(unittest.TestCase):
             subject.BASELINE_RAW_LAYOUT_CONSTANTS,
         )
 
+    def test_retired_core_dir_and_import_fail_main(self):
+        subject = load_subject()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runtime" / "native").mkdir(parents=True)
+            (root / "core").mkdir(parents=True)
+            (root / "std" / "foo").mkdir(parents=True)
+            (root / "std" / "foo" / "foo.kova").write_text("package std.foo\nimport core.obs.events\n")
+            errors = StringIO()
+            fake_git_files = type("GitFiles", (), {"stdout": "core/legacy.kova\nstd/foo/foo.kova\n"})()
+            with patch.object(subject, "ROOT", root), patch.object(subject, "tracked_files", return_value=[]), patch.object(subject.subprocess, "run", return_value=fake_git_files), redirect_stderr(errors):
+                result = subject.main()
+            self.assertEqual(result, 1)
+            output = errors.getvalue()
+            self.assertIn("retired top-level directory remains: core/", output)
+            self.assertIn("tracked retired core path remains: core/legacy.kova", output)
+            self.assertIn("retired `import core.` remains", output)
+
 
 if __name__ == "__main__":
     unittest.main()

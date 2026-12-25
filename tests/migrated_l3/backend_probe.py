@@ -21,7 +21,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     source_root = work / "source"
     stage1 = source_root / "compiler"
     shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "runtime", "x", "core"):
+    for tree in ("std", "runtime", "x"):
         shutil.copytree(ROOT / tree, source_root / tree)
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
     environment["KEEL_SOURCE_ROOT"] = str(source_root)

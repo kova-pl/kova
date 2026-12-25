@@ -28,7 +28,7 @@ def main():
     else:
         # Preserve the complete distribution used by standalone harness callers.
         shutil.copytree(ROOT / "compiler", root / "compiler")
-        for tree in ("std", "runtime", "x", "core"):
+        for tree in ("std", "runtime", "x"):
             shutil.copytree(ROOT / tree, root / tree)
     for fixture in fixtures:
         shutil.copyfile(fixture, sources / fixture.name)

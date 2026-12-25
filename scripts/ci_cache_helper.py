@@ -778,7 +778,7 @@ def import_candidates(
     for extension in SOURCE_EXTENSIONS:
         flat = relative.with_suffix(extension)
         nested = relative / (leaf + extension)
-        if namespace in {"std", "core"} or (namespace == "rt" and not legacy):
+        if namespace == "std" or (namespace == "rt" and not legacy):
             if namespace == "rt" and not legacy:
                 logical = Path(*parts[1:])
                 logical_flat = logical.with_suffix(extension)
@@ -790,8 +790,6 @@ def import_candidates(
                 continue
             yield nested
             yield flat
-            if name == "core.atomic":
-                yield Path("runtime") / ("atomic" + extension)
         elif namespace == "x" and len(parts) > 1:
             for suffix in (nested, flat):
                 # A staged harness uses the distribution first. For the in-tree

@@ -338,7 +338,7 @@ verify_issue6_bmeta() {
 
 verify_issue7() {
     verify run "$fixtures/core_i7_pos_annotations_comptime.kova" 0
-    verify check "$root_dir/core/obs/task_context.kova" 0
+    verify check "$root_dir/runtime/obs/task_context.kova" 0
     verify check "$fixtures/core_i7_neg_unknown_annotation.kova" 1 E0800
     verify check "$fixtures/core_i7_neg_annotation_target.kova" 1 E0801
     verify check "$fixtures/core_i7_neg_annotation_conflict.kova" 1 E0802

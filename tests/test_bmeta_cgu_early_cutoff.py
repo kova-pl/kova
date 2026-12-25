@@ -75,7 +75,7 @@ class BmetaCguEarlyCutoffTest(unittest.TestCase):
         # @inline is internal to the compiler distribution.
         distribution = self.checkout
         self.compiler = stage_distribution_compiler(COMPILER, distribution)
-        for tree in ("std", "core", "runtime"):
+        for tree in ("std", "runtime"):
             shutil.copytree(ROOT / tree, distribution / tree)
         std = distribution / "std"
         self.env.update(KEEL_INSTALLED_ROOT=str(distribution), KEEL_SOURCE_ROOT=str(distribution),

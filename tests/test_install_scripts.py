@@ -21,12 +21,12 @@ NIGHTLY_STAMPS = (
     "v1.2.3-nightly.20991231", "v1.2.3-nightly.209912312359",
 )
 SHARED_CORE_MODULES = (
-    "core/obs/event_ring.kova",
-    "core/obs/events.kova",
-    "core/obs/incident_sink.kova",
-    "core/obs/ledger.kova",
-    "core/obs/log_anchor.kova",
-    "core/obs/log_export.kova",
+    "runtime/obs/event_ring.kova",
+    "runtime/obs/events.kova",
+    "runtime/obs/incident_sink.kova",
+    "runtime/obs/ledger.kova",
+    "runtime/obs/log_anchor.kova",
+    "runtime/obs/log_export.kova",
 )
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
@@ -56,7 +56,7 @@ def write_release(directory, tag, target, *, omit_runtime=False, omit_shared_cor
         del files["lib/libkova_rt.a"]
     if omit_shared_core:
         files = {name: contents for name, contents in files.items()
-                 if not name.startswith("core/")}
+                 if not name.startswith("runtime/obs/")}
     if extra_files:
         files.update(extra_files)
     if windows:
@@ -146,7 +146,7 @@ class InstallerCases:
         self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
         self.assertEqual((self.prefix / "lib/libkova_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
-        self.assertTrue((self.prefix / "core/obs/ledger.kova").is_file())
+        self.assertTrue((self.prefix / "runtime/obs/ledger.kova").is_file())
         self.assertTrue((self.prefix / "std/core.kova").is_file())
         self.assertTrue((self.prefix / "x/module.kova").is_file())
         self.assertFalse((self.prefix / ".kova-install.lock").exists())
@@ -303,7 +303,7 @@ class InstallerCases:
     def test_archive_missing_shared_core_obs_sources_is_rejected(self):
         write_release(self.assets, STABLE, self.target, omit_shared_core=True)
         original = self.seed_install()
-        self.invoke(error="core/obs")
+        self.invoke(error="runtime/obs")
         self.assert_preserved(original)
 
     def test_upgrade_preserves_files_added_after_staging(self):

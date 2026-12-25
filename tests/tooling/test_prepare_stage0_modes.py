@@ -34,7 +34,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
             lowered_vec = runpy.run_path(str(SCRIPT))["seed_std_source"](legacy_vec)
             self.assertEqual(lowered_vec, (seed / "std/collections/vec.kova").read_text())
 
-            for directory in ("compiler", "core", "runtime"):
+            for directory in ("compiler", "runtime"):
                 for path in (native / directory).rglob("*"):
                     if path.is_file():
                         self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))

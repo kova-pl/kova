@@ -1,8 +1,8 @@
 # Native C runtime SDK
 
-This SDK packages the native runtime object targets into `libkeel_runtime.a`
-(`keel_runtime.lib` on MSVC), with the C11 umbrella header
-`<keel/runtime_sdk.h>` and the `KeelRuntime::Runtime` CMake target. It requires
+This SDK packages the native runtime object targets into `libkova_runtime.a`
+(`kova_runtime.lib` on MSVC), with the C11 umbrella header
+`<kova/runtime_sdk.h>` and the `KovaRuntime::Runtime` CMake target. It requires
 the same native toolchain as the compiler build. Wasm archives and the
 compiler/KIR ABI version are separate contracts.
 
@@ -15,11 +15,11 @@ exist. If another project hook is already in use, include `register.cmake` from
 that hook instead of replacing it. The unmodified root presets do not register
 this directory automatically.
 
-Build the `keel_runtime_sdk` target before installing the `RuntimeSDK`
+Build the `kova_runtime_sdk` target before installing the `RuntimeSDK`
 component:
 
 ```sh
-cmake --build "$build" --target keel_runtime_sdk
+cmake --build "$build" --target kova_runtime_sdk
 cmake --install "$build" --prefix "$prefix" --component RuntimeSDK
 ```
 
@@ -31,8 +31,8 @@ contains the native runtime objects also found in `kova_rt`.
 A consuming CMake project uses:
 
 ```cmake
-find_package(KeelRuntime 1 REQUIRED CONFIG)
-target_link_libraries(my_app PRIVATE KeelRuntime::Runtime)
+find_package(KovaRuntime 1 REQUIRED CONFIG)
+target_link_libraries(my_app PRIVATE KovaRuntime::Runtime)
 ```
 
 Supply the installed prefix through `CMAKE_PREFIX_PATH`. The package supplies
@@ -40,8 +40,8 @@ system link dependencies and checks SHA-256 digests for the archive and each
 public header before importing the target. Headers and digests are captured
 when the archive is built; installation uses that snapshot even if source
 headers have since changed. Rebuild the SDK to publish header changes. With a
-custom library directory, set `KeelRuntime_DIR` to
-`<prefix>/<libdir>/cmake/KeelRuntime`. Move the entire installation to
+custom library directory, set `KovaRuntime_DIR` to
+`<prefix>/<libdir>/cmake/KovaRuntime`. Move the entire installation to
 relocate it. Copying an archive or header from another installation without its
 matching package files is rejected. These digests detect accidental mixing;
 they are not a signature or an authenticity guarantee. Install include and
@@ -53,9 +53,9 @@ shared installed headers, regardless of which configuration the consumer selects
 Release and Debug can share a prefix only when their header snapshots match;
 otherwise install them into separate prefixes or rebuild with matching headers.
 
-`keel_runtime_sdk_abi()` returns borrowed immutable process-lifetime metadata.
-First compare `abi_version` with `KEEL_RUNTIME_SDK_ABI_VERSION` (currently 1)
-and `descriptor_size` with `sizeof(keel_runtime_sdk_abi_t)`. Only then inspect
+`kova_runtime_sdk_abi()` returns borrowed immutable process-lifetime metadata.
+First compare `abi_version` with `KOVA_RUNTIME_SDK_ABI_VERSION` (currently 1)
+and `descriptor_size` with `sizeof(kova_runtime_sdk_abi_t)`. Only then inspect
 the target pointer size, value sizes, alignments and field offsets. The query
 describes the compiled archive rather than computing layouts in the caller.
 An incompatible descriptor change requires an SDK ABI version bump.

@@ -832,12 +832,12 @@ jobs:
             '// import rt.mem\nfn clean() { let text = "import stage1.compiler" }\n',
         )
         self.write_module(root, "std/uses_rt.kova", "import rt.mem\n")
+        self.write_module(root, "std/uses_rt_atomic.kova", "import rt.atomic\n")
+        self.write_module(root, "std/uses_core.kova", "import core.obs.events\n")
         self.write_module(root, "std/uses_stage1.kova", "import stage1.compiler\n")
         self.write_module(root, "runtime/uses_rt.kova", "import rt.mem\n")
         self.write_module(root, "runtime/uses_stage1.kova", "import stage1.compiler\n")
-        self.write_module(root, "core/clean.kova", "import core.leaf\n")
-        self.write_module(root, "core/leaf.kova", "fn leaf() {}\n")
-        self.write_module(root, "core/uses_upper.kova", "import rt.mem\nimport std.mem\n")
+        self.write_module(root, "core/legacy.kova", "fn leaf() {}\n")
 
         result, report = self.audit_json(root)
 
@@ -850,8 +850,8 @@ jobs:
         self.assertEqual(
             violations,
             {
-                ("core", "core/uses_upper.kova", "rt.mem"),
-                ("core", "core/uses_upper.kova", "std.mem"),
+                ("core", "core/legacy.kova", ""),
+                ("std", "std/uses_core.kova", "core.obs.events"),
                 ("std", "std/uses_rt.kova", "rt.mem"),
                 ("std", "std/uses_stage1.kova", "stage1.compiler"),
                 ("rt", "runtime/uses_stage1.kova", "stage1.compiler"),

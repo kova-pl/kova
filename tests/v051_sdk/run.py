@@ -21,7 +21,7 @@ def digest(path):
 
 def fingerprint(root, compiler):
     sdk = [(p.relative_to(root).as_posix(), digest(p))
-           for tree in ("std", "core") for p in sorted((root / tree).rglob("*.kova"))]
+           for tree in ("std", "runtime") for p in sorted((root / tree).rglob("*.kova"))]
     return dict(compiler_sha256=digest(compiler),
                 sdk_sha256=hashlib.sha256(json.dumps(sdk).encode()).hexdigest(),
                 inputs={p.name: digest(p) for p in HERE.iterdir() if p.is_file()},

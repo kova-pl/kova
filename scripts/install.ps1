@@ -281,15 +281,15 @@ try {
     $unpacked = Join-Path $work 'unpacked'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     $package = Join-Path $unpacked $name
-    $sharedCore = @(
-        'core/obs/event_ring.kova',
-        'core/obs/events.kova',
-        'core/obs/incident_sink.kova',
-        'core/obs/ledger.kova',
-        'core/obs/log_anchor.kova',
-        'core/obs/log_export.kova'
+    $runtimeObs = @(
+        'runtime/obs/event_ring.kova',
+        'runtime/obs/events.kova',
+        'runtime/obs/incident_sink.kova',
+        'runtime/obs/ledger.kova',
+        'runtime/obs/log_anchor.kova',
+        'runtime/obs/log_export.kova'
     )
-    foreach ($required in @('bin/kova.exe', 'lib/libkova_rt.a') + $sharedCore) {
+    foreach ($required in @('bin/kova.exe', 'lib/libkova_rt.a') + $runtimeObs) {
         $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue
         if (-not $entry -or $entry.PSIsContainer -or $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Archive is missing $required."
@@ -317,7 +317,7 @@ try {
         $new = Join-Path $transaction 'new'
         $old = Join-Path $transaction 'old'
         [IO.Directory]::CreateDirectory($new) | Out-Null
-        $directories = @('bin', 'lib', 'include', 'runtime', 'core', 'std', 'x', 'index')
+        $directories = @('bin', 'lib', 'include', 'runtime', 'std', 'x', 'index')
         $sharedDirectories = @('bin', 'lib', 'include', 'runtime')
         foreach ($directory in $directories) {
             $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue

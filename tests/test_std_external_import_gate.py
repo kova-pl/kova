@@ -235,7 +235,7 @@ def main():
         distribution = temp / "distribution"
         # Stage only bundled language/runtime sources. Resolving an import
         # must never depend on an ambient checkout or optional x packages.
-        for tree in ("std", "core", "runtime"):
+        for tree in ("std", "runtime"):
             shutil.copytree(ROOT / tree, distribution / tree)
         # Bundled annotation privileges follow the executable's distribution.
         staged_compiler = stage_distribution_compiler(compiler, distribution)
