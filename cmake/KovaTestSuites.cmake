@@ -1159,6 +1159,14 @@ set_tests_properties(kova_sim_bounded_conc_cancel PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 300)
 
+add_test(NAME kova_effects_core_5d_scc
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_effects_core_5d_scc.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_effects_core_5d_scc PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONUTF8=1"
+    TIMEOUT 300)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_test(NAME kova_direct_aarch64_macos_e2e
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_direct_aarch64_macos_e2e.py)
@@ -1294,6 +1302,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_effect_diff_escape_hatches
         kova_public_effect_compat
         kova_effects_hof_trait_ffi_xpkg
+        kova_effects_core_5d_scc
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_rt_atomic_nosuspend

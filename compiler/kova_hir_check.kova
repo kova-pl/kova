@@ -1646,22 +1646,43 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
 
 // ── C2 SCC Effect Propagation & Call-Chain Diagnostics ────────────────────────
 
-fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> String {
+fn susp_str_contains(hay: String, needle: String) -> bool {
+    let hl = str_len(hay)
+    let nl = str_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        if str_eq(str_slice(hay, i, i + nl), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn susp_is_suspend_extern(name: String) -> bool {
+    return susp_str_contains(name, "_coro_yield") || susp_str_contains(name, "_io_reactor_sleep_ns") ||
+        susp_str_contains(name, "_sync_chan_send") || susp_str_contains(name, "_sync_chan_recv") ||
+        susp_str_contains(name, "_vthread_join") || susp_str_contains(name, "_vthread_scope_join")
+}
+
+fn build_suspend_call_chain_avoiding(hir: TypedHir, start_fn: DefId, avoid_idx: i64,
+                                     direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> (bool, String) {
     let n = hir.funcs.len()
+    let start_i = hir_i64(start_fn)
+    if start_i < 0 || start_i >= n { return (false, "<unknown>") }
     let visited = DomainVec[bool].with_capacity(n)
     let parent = DomainVec[i64].with_capacity(n)
     let queue = DomainVec[i64].with_capacity(n)
-    defer visited.destroy()
-    defer parent.destroy()
-    defer queue.destroy()
     let mut i: i64 = 0
     while i < n {
         visited.push(false)
         parent.push(-1)
         i += 1
     }
-    let start_i = hir_i64(start_fn)
     let mut vs = visited
+    if avoid_idx >= 0 && avoid_idx < n && avoid_idx != start_i {
+        vs.index_set(avoid_idx, true)
+    }
     vs.index_set(start_i, true)
     queue.push(start_i)
     let mut found: i64 = -1
@@ -1689,10 +1710,12 @@ fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainV
         }
     }
     if found < 0 {
-        return hir.pool.sym_text(hir.funcs.index_get(start_i).name_sym)
+        visited.destroy()
+        parent.destroy()
+        queue.destroy()
+        return (false, hir.pool.sym_text(hir.funcs.index_get(start_i).name_sym))
     }
     let path = DomainVec[i64].with_capacity(8)
-    defer path.destroy()
     let mut cur = found
     while cur >= 0 {
         path.push(cur)
@@ -1710,7 +1733,66 @@ fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainV
     if !str_eq(reason, "") {
         chain = chain + " -> " + reason
     }
+    path.destroy()
+    visited.destroy()
+    parent.destroy()
+    queue.destroy()
+    return (true, chain)
+}
+
+fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> String {
+    let (_, chain) = build_suspend_call_chain_avoiding(hir, start_fn, -1, direct_susp, direct_reasons)
     return chain
+}
+
+fn susp_span_valid_in_file(sp: AstSpan, file_id: u16) -> bool {
+    return (sp.tok_start > 0 || sp.tok_end > 0) && sp.file_id == file_id
+}
+
+fn build_suspend_call_chain_and_span(hir: TypedHir, start_fn: DefId, f_span: AstSpan,
+                                     direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
+                                     direct_spans: DomainVec[AstSpan], may_susp: DomainVec[bool]) -> (String, AstSpan) {
+    let start_i = hir_i64(start_fn)
+    let n = hir.funcs.len()
+    if start_i < 0 || start_i >= n { return ("<unknown>", f_span) }
+    let mut best_is_direct = direct_susp.index_get(start_i)
+    let mut best_span = if best_is_direct && start_i < direct_spans.len() {
+        direct_spans.index_get(start_i)
+    } else {
+        AstSpan { file_id: 0, tok_start: 0, tok_end: 0 }
+    }
+    let mut best_sub_chain = ""
+    let mut has_best_edge = false
+    let mut ei: i64 = 0
+    while ei < hir.call_edges.len() {
+        let edge = hir.call_edges.index_get(ei)
+        if hir_i64(edge.caller_fn_id) == start_i {
+            let v = hir_i64(edge.callee_fn_id)
+            if v >= 0 && v < n && v != start_i && may_susp.index_get(v) {
+                let esp = edge.span
+                let cur_valid = susp_span_valid_in_file(best_span, f_span.file_id)
+                let cand_valid = susp_span_valid_in_file(esp, f_span.file_id)
+                let prefer = (!best_is_direct && !has_best_edge) ||
+                    (cand_valid && (!cur_valid || esp.tok_start < best_span.tok_start))
+                if prefer {
+                    let (ok_sub, sub_chain) = build_suspend_call_chain_avoiding(hir, edge.callee_fn_id, start_i, direct_susp, direct_reasons)
+                    if ok_sub {
+                        best_is_direct = false
+                        has_best_edge = true
+                        best_sub_chain = sub_chain
+                        best_span = esp
+                    }
+                }
+            }
+        }
+        ei += 1
+    }
+    let diag_span = if susp_span_valid_in_file(best_span, f_span.file_id) { best_span } else { f_span }
+    if has_best_edge {
+        let sname = hir.pool.sym_text(hir.funcs.index_get(start_i).name_sym)
+        return (sname + " -> " + best_sub_chain, diag_span)
+    }
+    return (build_suspend_call_chain(hir, start_fn, direct_susp, direct_reasons), diag_span)
 }
 
 fn prepropagate_suspend_for_mono(mut hir: TypedHir, direct_susp: DomainVec[bool]) -> TypedHir {
@@ -2040,7 +2122,7 @@ fn record_body_expr_owners(hir: TypedHir, fn_idx: i64, root_block: u32, expr_own
 }
 
 fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
-                             closure_direct_susp: DomainVec[bool]) -> TypedHir {
+                             direct_spans: DomainVec[AstSpan], closure_direct_susp: DomainVec[bool]) -> TypedHir {
     let n = hir.funcs.len()
     let expr_owner = DomainVec[i64].with_capacity(hir.exprs.len() + 1)
     defer expr_owner.destroy()
@@ -2084,11 +2166,20 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 if (crow.kind == HIR_TY_FNPTR || crow.kind == HIR_TY_CLOSURE) &&
                    (crow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 {
                     let owner_f = expr_owner.index_get(nl_i)
-                    if owner_f >= 0 && owner_f < n && !direct_susp.index_get(owner_f) {
-                        let mut ds = direct_susp
-                        let mut dr = direct_reasons
-                        ds.index_set(owner_f, true)
-                        dr.index_set(owner_f, "indirect call")
+                    if owner_f >= 0 && owner_f < n {
+                        let cur_sp = direct_spans.index_get(owner_f)
+                        let has_cur = cur_sp.tok_start > 0 || cur_sp.tok_end > 0
+                        let has_new = ex.span.tok_start > 0 || ex.span.tok_end > 0
+                        let take_new = !direct_susp.index_get(owner_f) ||
+                            (has_new && (!has_cur || (ex.span.file_id == cur_sp.file_id && ex.span.tok_start < cur_sp.tok_start)))
+                        if take_new {
+                            let mut ds = direct_susp
+                            let mut dr = direct_reasons
+                            let mut dsp = direct_spans
+                            ds.index_set(owner_f, true)
+                            dr.index_set(owner_f, "indirect call")
+                            dsp.index_set(owner_f, ex.span)
+                        }
                     }
                 }
             }
@@ -2101,6 +2192,13 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     let mut i: i64 = 0
     while i < n {
         let f = hir.funcs.index_get(i)
+        let is_imp_susp = f.is_imported &&
+            ((f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0)
+        let is_ext_susp = f.is_extern && susp_is_suspend_extern(hir.pool.sym_text(f.name_sym))
+        if (is_imp_susp || is_ext_susp) && !direct_susp.index_get(i) {
+            let mut ds = direct_susp
+            ds.index_set(i, true)
+        }
         let init_s = direct_susp.index_get(i) || (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
         may_susp.push(init_s)
         i += 1
@@ -2136,15 +2234,17 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     i = 0
     while i < n {
         if may_susp.index_get(i) {
-            any_coro = true
             let mut f = hir.funcs.index_get(i)
-            f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
-            f.effect_flags = f.effect_flags | HIR_EFF_MAY_SUSPEND
-            if !direct_susp.index_get(i) {
-                f.effect_flags = f.effect_flags | HIR_EFF_INFERRED_SUSPEND
+            if !f.is_extern {
+                any_coro = true
+                f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+                f.effect_flags = f.effect_flags | HIR_EFF_MAY_SUSPEND
+                if !direct_susp.index_get(i) {
+                    f.effect_flags = f.effect_flags | HIR_EFF_INFERRED_SUSPEND
+                }
+                let mut fs = hir.funcs
+                fs.index_set(i, f)
             }
-            let mut fs = hir.funcs
-            fs.index_set(i, f)
             if f.body_id != HIR_NONE {
                 let mut b = hir.bodies.index_get(hir_i64(f.body_id))
                 b.may_suspend = true
@@ -2154,8 +2254,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
             if ((f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0) {
                 let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") || (str_eq(hir.module.pkg_name, "kova_stage1") && str_starts_with(hir.pool.sym_text(f.name_sym), "$closure_fn_"))
                 if !is_rt_pkg {
-                    let chain = build_suspend_call_chain(hir, f.def_id, direct_susp, direct_reasons)
-                    hir.diags.error("E0971", f.span,
+                    let (chain, diag_span) = build_suspend_call_chain_and_span(hir, f.def_id, f.span, direct_susp, direct_reasons, direct_spans, may_susp)
+                    hir.diags.error("E0971", diag_span,
                         "`@no_suspend` function `" + hir.pool.sym_text(f.name_sym) +
                         "` may suspend (call chain: " + chain + ")")
                 }
@@ -2334,10 +2434,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 }
             }
             if !rs && fc.is_extern {
-                let cn = hir.pool.sym_text(fc.name_sym)
-                if str_eq(cn, "keel_coro_yield") || str_eq(cn, "keel_io_reactor_sleep_ns") ||
-                   str_eq(cn, "keel_sync_chan_send") || str_eq(cn, "keel_sync_chan_recv") ||
-                   str_eq(cn, "keel_vthread_join") || str_eq(cn, "keel_vthread_scope_join") {
+                if susp_is_suspend_extern(hir.pool.sym_text(fc.name_sym)) {
                     rs = true
                 }
             }
@@ -2670,12 +2767,15 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     let fn_count_before = hir.funcs.len()
     let direct_susp = DomainVec[bool].with_capacity(fn_count_before + 16)
     let direct_reasons = DomainVec[String].with_capacity(fn_count_before + 16)
+    let direct_spans = DomainVec[AstSpan].with_capacity(fn_count_before + 16)
     defer direct_susp.destroy()
     defer direct_reasons.destroy()
+    let empty_susp_span = AstSpan { file_id: 0, tok_start: 0, tok_end: 0 }
     let mut k: i64 = 0
     while k < fn_count_before {
         direct_susp.push(false)
         direct_reasons.push("")
+        direct_spans.push(empty_susp_span)
         k += 1
     }
 
@@ -2788,12 +2888,15 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         while direct_susp.len() < hir.funcs.len() {
             direct_susp.push(false)
             direct_reasons.push("")
+            direct_spans.push(empty_susp_span)
         }
         if st_done.direct_suspends {
             let mut ds = direct_susp
             let mut dr = direct_reasons
+            let mut dsp = direct_spans
             ds.index_set(hir_i64(pb.fn_def_id), true)
             dr.index_set(hir_i64(pb.fn_def_id), st_done.direct_suspend_reason)
+            dsp.index_set(hir_i64(pb.fn_def_id), st_done.direct_suspend_span)
         }
 
         let local_len = hir_u32(hir.locals.len()) - local_start
@@ -2855,10 +2958,12 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         let mono_s = (f_mono.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
         direct_susp.push(mono_s)
         direct_reasons.push(if mono_s { hir.pool.sym_text(f_mono.name_sym) + "(suspending callback)" } else { "" })
+        direct_spans.push(empty_susp_span)
     }
 
     // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl
-    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, closure_direct_susp)
+    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons, direct_spans, closure_direct_susp)
+    direct_spans.destroy()
     // Propagate HIR_EFF_MAY_ALLOC & HIR_EFF_IMPURE across SCCs & enforce @no_alloc / @pure
     hir = hir_propagate_alloc_and_purity_effects(hir)
     check_contracts_post_effects(hir)

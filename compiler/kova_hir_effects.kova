@@ -579,100 +579,176 @@ fn eff_target_join(a: EffTargetMask, b: EffTargetMask) -> EffTargetMask {
     }
 }
 
+fn eff_empty_span() -> AstSpan {
+    return AstSpan { file_id: 0, tok_start: 0, tok_end: 0 }
+}
+
+fn eff_span_is_valid(sp: AstSpan) -> bool {
+    return sp.tok_start > 0 || sp.tok_end > 0
+}
+
+fn eff_span_valid_in_file(sp: AstSpan, file_id: u16) -> bool {
+    return eff_span_is_valid(sp) && sp.file_id == file_id
+}
+
+fn eff_span_earlier_for_file(cand: AstSpan, cur: AstSpan, owner_file_id: u16) -> bool {
+    if !eff_span_is_valid(cand) { return false }
+    if !eff_span_is_valid(cur) { return true }
+    let cand_same = cand.file_id == owner_file_id
+    let cur_same = cur.file_id == owner_file_id
+    if cand_same && !cur_same { return true }
+    if !cand_same && cur_same { return false }
+    if cand.file_id == cur.file_id { return cand.tok_start < cur.tok_start }
+    return false
+}
+
 struct EffScanState {
+    fn_file_id: DomainVec[u16],
     direct_io: DomainVec[bool],
     direct_io_reason: DomainVec[String],
+    direct_io_span: DomainVec[AstSpan],
     direct_alloc: DomainVec[bool],
     direct_alloc_reason: DomainVec[String],
+    direct_alloc_span: DomainVec[AstSpan],
     direct_impure: DomainVec[bool],
     direct_impure_reason: DomainVec[String],
+    direct_impure_span: DomainVec[AstSpan],
     direct_suspend: DomainVec[bool],
     direct_suspend_reason: DomainVec[String],
+    direct_suspend_span: DomainVec[AstSpan],
     direct_panic: DomainVec[bool],
     direct_panic_reason: DomainVec[String],
+    direct_panic_span: DomainVec[AstSpan],
     edge_from: DomainVec[i64],
     edge_to: DomainVec[i64],
-    edge_seen: DomainMap[i64, bool],
+    edge_span: DomainVec[AstSpan],
+    edge_seen: DomainMap[i64, i64],
     edge_via: DomainMap[i64, String],
     cb_checks: DomainVec[EffCbExpectation],
 }
 
-fn eff_mark_alloc(st: EffScanState, fn_idx: i64, reason: String) -> void {
+fn eff_mark_alloc(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
     if fn_idx < 0 || fn_idx >= st.direct_alloc.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
     if !st.direct_alloc.index_get(fn_idx) {
         let mut da = st.direct_alloc
         let mut dr = st.direct_alloc_reason
+        let mut dsp = st.direct_alloc_span
         da.index_set(fn_idx, true)
         dr.index_set(fn_idx, reason)
-    } else if str_eq(st.direct_alloc_reason.index_get(fn_idx), "") ||
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_alloc_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_alloc_reason.index_get(fn_idx), "") ||
               str_eq(st.direct_alloc_reason.index_get(fn_idx), "closure body allocation") {
         let mut dr = st.direct_alloc_reason
+        let mut dsp = st.direct_alloc_span
         dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
 }
 
-fn eff_mark_impure(st: EffScanState, fn_idx: i64, reason: String) -> void {
+fn eff_mark_impure(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
     if fn_idx < 0 || fn_idx >= st.direct_impure.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
     if !st.direct_impure.index_get(fn_idx) {
         let mut di = st.direct_impure
         let mut dr = st.direct_impure_reason
+        let mut dsp = st.direct_impure_span
         di.index_set(fn_idx, true)
         dr.index_set(fn_idx, reason)
-    } else if str_eq(st.direct_impure_reason.index_get(fn_idx), "") ||
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_impure_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_impure_reason.index_get(fn_idx), "") ||
               str_eq(st.direct_impure_reason.index_get(fn_idx), "mutable capture") {
         let mut dr = st.direct_impure_reason
+        let mut dsp = st.direct_impure_span
         dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
 }
 
-fn eff_mark_io(st: EffScanState, fn_idx: i64, reason: String) -> void {
+fn eff_mark_io(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
     if fn_idx < 0 || fn_idx >= st.direct_io.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
     if !st.direct_io.index_get(fn_idx) {
         let mut dio = st.direct_io
         let mut dr = st.direct_io_reason
+        let mut dsp = st.direct_io_span
         dio.index_set(fn_idx, true)
         dr.index_set(fn_idx, reason)
-    } else if str_eq(st.direct_io_reason.index_get(fn_idx), "") {
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_io_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_io_reason.index_get(fn_idx), "") ||
+              str_eq(st.direct_io_reason.index_get(fn_idx), "closure body I/O") {
         let mut dr = st.direct_io_reason
+        let mut dsp = st.direct_io_span
         dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
     // `@pure = NO_IO ∩ NO_GLOBAL_MUT`, so every I/O operation also taints purity.
-    eff_mark_impure(st, fn_idx, reason)
+    eff_mark_impure(st, fn_idx, reason, span)
 }
 
-fn eff_mark_suspend(st: EffScanState, fn_idx: i64, reason: String) -> void {
+fn eff_mark_suspend(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
     if fn_idx < 0 || fn_idx >= st.direct_suspend.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
     if !st.direct_suspend.index_get(fn_idx) {
         let mut ds = st.direct_suspend
         let mut dr = st.direct_suspend_reason
+        let mut dsp = st.direct_suspend_span
         ds.index_set(fn_idx, true)
         dr.index_set(fn_idx, reason)
-    } else if str_eq(st.direct_suspend_reason.index_get(fn_idx), "") {
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_suspend_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_suspend_reason.index_get(fn_idx), "") {
         let mut dr = st.direct_suspend_reason
+        let mut dsp = st.direct_suspend_span
         dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
 }
 
-fn eff_mark_panic(st: EffScanState, fn_idx: i64, reason: String) -> void {
+fn eff_mark_panic(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
     if fn_idx < 0 || fn_idx >= st.direct_panic.len() { return }
+    let owner_fid = st.fn_file_id.index_get(fn_idx)
     if !st.direct_panic.index_get(fn_idx) {
         let mut dp = st.direct_panic
         let mut dr = st.direct_panic_reason
+        let mut dsp = st.direct_panic_span
         dp.index_set(fn_idx, true)
         dr.index_set(fn_idx, reason)
-    } else if str_eq(st.direct_panic_reason.index_get(fn_idx), "") {
+        dsp.index_set(fn_idx, span)
+    } else if eff_span_earlier_for_file(span, st.direct_panic_span.index_get(fn_idx), owner_fid) ||
+              str_eq(st.direct_panic_reason.index_get(fn_idx), "") ||
+              str_eq(st.direct_panic_reason.index_get(fn_idx), "closure body panic") {
         let mut dr = st.direct_panic_reason
+        let mut dsp = st.direct_panic_span
         dr.index_set(fn_idx, reason)
+        if eff_span_is_valid(span) { dsp.index_set(fn_idx, span) }
     }
 }
 
-fn eff_add_edge(st: EffScanState, from_idx: i64, to_idx: i64, n: i64) -> void {
+fn eff_add_edge(st: EffScanState, from_idx: i64, to_idx: i64, span: AstSpan, via: String, n: i64) -> void {
     if from_idx < 0 || from_idx >= n || to_idx < 0 || to_idx >= n || from_idx == to_idx { return }
     let key = (from_idx << 32) | to_idx
-    if st.edge_seen.contains(key) { return }
-    let _ = st.edge_seen.insert(key, true)
+    if let Some(existing_idx) = st.edge_seen.get(key) {
+        let owner_fid = st.fn_file_id.index_get(from_idx)
+        if existing_idx >= 0 && existing_idx < st.edge_span.len() &&
+           eff_span_earlier_for_file(span, st.edge_span.index_get(existing_idx), owner_fid) {
+            let mut esp = st.edge_span
+            esp.index_set(existing_idx, span)
+            if !str_eq(via, "") || st.edge_via.contains(key) {
+                let _ = st.edge_via.insert(key, via)
+            }
+        }
+        return
+    }
+    let idx = st.edge_from.len()
+    let _ = st.edge_seen.insert(key, idx)
     st.edge_from.push(from_idx)
     st.edge_to.push(to_idx)
+    st.edge_span.push(span)
+    if !str_eq(via, "") { let _ = st.edge_via.insert(key, via) }
 }
 
 fn eff_push_unique_i64(vec: DomainVec[i64], val: i64) -> void {
@@ -1059,7 +1135,7 @@ fn eff_record_cb_expectation(hir: TypedHir, st: EffScanState, arg_eid: ExprId,
 }
 
 fn eff_handle_effects_of_arg(hir: TypedHir, st: EffScanState, owner_idx: i64,
-                             ae_id: ExprId, callee_name: String, param_name: String,
+                             ae_id: ExprId, callee_name: String, param_name: String, span: AstSpan,
                              local_init_expr: DomainMap[i64, u32],
                              mut_reassigned: DomainMap[i64, bool]) -> void {
     if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return }
@@ -1077,31 +1153,25 @@ fn eff_handle_effects_of_arg(hir: TypedHir, st: EffScanState, owner_idx: i64,
     let tm = eff_collect_expr_targets(hir, ae_id, local_init_expr, mut_reassigned, targets, vis, 0)
     let mut ti: i64 = 0
     while ti < targets.len() {
-        let tidx = targets.index_get(ti)
-        let ekey = (owner_idx << 32) | tidx
-        let is_new_edge = owner_idx >= 0 && tidx >= 0 && owner_idx != tidx && !st.edge_seen.contains(ekey)
-        eff_add_edge(st, owner_idx, tidx, hir.funcs.len())
-        if is_new_edge && !st.edge_via.contains(ekey) {
-            let _ = st.edge_via.insert(ekey, cb_label)
-        }
+        eff_add_edge(st, owner_idx, targets.index_get(ti), span, cb_label, hir.funcs.len())
         ti += 1
     }
     targets.destroy()
     vis.destroy()
     if !tm.all_known || tm.may_alloc {
-        eff_mark_alloc(st, owner_idx, cb_label)
+        eff_mark_alloc(st, owner_idx, cb_label, span)
     }
     if !tm.all_known || tm.may_io {
-        eff_mark_io(st, owner_idx, cb_label)
+        eff_mark_io(st, owner_idx, cb_label, span)
     }
     if !tm.all_known || tm.impure {
-        eff_mark_impure(st, owner_idx, cb_label)
+        eff_mark_impure(st, owner_idx, cb_label, span)
     }
     if !tm.all_known || tm.may_suspend {
-        eff_mark_suspend(st, owner_idx, cb_label)
+        eff_mark_suspend(st, owner_idx, cb_label, span)
     }
     if !tm.all_known || tm.may_panic {
-        eff_mark_panic(st, owner_idx, cb_label)
+        eff_mark_panic(st, owner_idx, cb_label, span)
     }
 }
 
@@ -1120,7 +1190,7 @@ fn eff_targs_are_concrete(hir: TypedHir, targs: DomainVec[u32]) -> bool {
 }
 
 fn eff_add_type_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
-                           root_tid: TypeId, drop_by_type_key: DomainMap[String, i64],
+                           root_tid: TypeId, span: AstSpan, drop_by_type_key: DomainMap[String, i64],
                            owner_seen_tys: DomainMap[i64, bool]) -> void {
     if root_tid == HIR_NONE || drop_by_type_key.len() == 0 { return }
     let root_key = hir_i64(root_tid)
@@ -1152,7 +1222,7 @@ fn eff_add_type_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
         let ckey = hir.pool.canonical_type_key(tid)
         if !str_eq(ckey, "") {
             if let Some(drop_fid) = drop_by_type_key.get(ckey) {
-                eff_add_edge(st, owner_idx, drop_fid, n)
+                eff_add_edge(st, owner_idx, drop_fid, span, "", n)
             }
         }
         if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT {
@@ -1215,7 +1285,7 @@ fn eff_add_type_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
 }
 
 fn eff_add_pat_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
-                          pat_id: PatId, drop_by_type_key: DomainMap[String, i64],
+                          pat_id: PatId, span: AstSpan, drop_by_type_key: DomainMap[String, i64],
                           owner_seen_tys: DomainMap[i64, bool]) -> void {
     if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() || drop_by_type_key.len() == 0 { return }
     let work = DomainVec[u32].with_capacity(4)
@@ -1232,13 +1302,13 @@ fn eff_add_pat_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
         let p = hir.pats.index_get(pid_i)
         if p.kind == HIR_PAT_BIND {
             if p.local_id != HIR_NONE && hir_i64(p.local_id) < hir.locals.len() {
-                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, drop_by_type_key, owner_seen_tys)
+                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, span, drop_by_type_key, owner_seen_tys)
             } else if p.type_id != HIR_NONE {
-                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, drop_by_type_key, owner_seen_tys)
+                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, span, drop_by_type_key, owner_seen_tys)
             }
         } else if p.kind == HIR_PAT_WILDCARD {
             if p.type_id != HIR_NONE {
-                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, drop_by_type_key, owner_seen_tys)
+                eff_add_type_drop_edges(hir, st, owner_idx, p.type_id, span, drop_by_type_key, owner_seen_tys)
             }
         } else if p.kind == HIR_PAT_VARIANT {
             let sub_len = builtin.to[i64](p.flags)
@@ -1262,7 +1332,7 @@ fn eff_add_pat_drop_edges(hir: TypedHir, st: EffScanState, owner_idx: i64,
             }
         } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_OR || p.kind == HIR_PAT_SLICE {
             if p.kind == HIR_PAT_SLICE && p.local_id != HIR_NONE && hir_i64(p.local_id) < hir.locals.len() {
-                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, drop_by_type_key, owner_seen_tys)
+                eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(p.local_id)).type_id, span, drop_by_type_key, owner_seen_tys)
             }
             let mut k: i64 = 0
             while k < hir_i64(p.data1) {
@@ -1409,7 +1479,8 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 expr_work.push(blk.tail_expr)
                 if bid == root_block {
                     if owner_ret_ty == HIR_TID_VOID && hir_i64(blk.tail_expr) < hir.exprs.len() {
-                        eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(blk.tail_expr)).type_id, drop_by_type_key, owner_seen_tys)
+                        let tail_e = hir.exprs.index_get(hir_i64(blk.tail_expr))
+                        eff_add_type_drop_edges(hir, st, owner_idx, tail_e.type_id, tail_e.span, drop_by_type_key, owner_seen_tys)
                     }
                     eff_record_cb_expectation(hir, st, blk.tail_expr, owner_ret_ty, blk.span, local_init_expr, mut_reassigned)
                 }
@@ -1423,16 +1494,16 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let s = hir.stmts.index_get(hir_i64(sid))
                     if s.kind == HIR_STMT_LET {
                         if s.data2 != HIR_NONE && hir_i64(s.data2) < hir.locals.len() {
-                            eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(s.data2)).type_id, drop_by_type_key, owner_seen_tys)
+                            eff_add_type_drop_edges(hir, st, owner_idx, hir.locals.index_get(hir_i64(s.data2)).type_id, s.span, drop_by_type_key, owner_seen_tys)
                         }
                         if s.data0 != HIR_NONE {
-                            eff_add_pat_drop_edges(hir, st, owner_idx, s.data0, drop_by_type_key, owner_seen_tys)
+                            eff_add_pat_drop_edges(hir, st, owner_idx, s.data0, s.span, drop_by_type_key, owner_seen_tys)
                         }
                         if s.type_id != HIR_NONE {
-                            eff_add_type_drop_edges(hir, st, owner_idx, s.type_id, drop_by_type_key, owner_seen_tys)
+                            eff_add_type_drop_edges(hir, st, owner_idx, s.type_id, s.span, drop_by_type_key, owner_seen_tys)
                         }
                         if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
-                            eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data1)).type_id, drop_by_type_key, owner_seen_tys)
+                            eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data1)).type_id, s.span, drop_by_type_key, owner_seen_tys)
                             eff_record_cb_expectation(hir, st, s.data1, s.type_id, s.span, local_init_expr, mut_reassigned)
                             expr_work.push(s.data1)
                         }
@@ -1441,7 +1512,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
                             let lhs_ty = hir.exprs.index_get(hir_i64(s.data1)).type_id
                             if hir_i64(s.data0) == TOK_PLUS_EQ && lhs_ty == HIR_TID_STRING {
-                                eff_mark_alloc(st, owner_idx, "string concatenation (+=)")
+                                eff_mark_alloc(st, owner_idx, "string concatenation (+=)", s.span)
                             }
                             if s.data2 != HIR_NONE {
                                 eff_record_cb_expectation(hir, st, s.data2, lhs_ty, s.span, local_init_expr, mut_reassigned)
@@ -1457,13 +1528,13 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
                         if s.data0 != HIR_NONE {
                             if s.kind == HIR_STMT_EXPR && hir_i64(s.data0) < hir.exprs.len() {
-                                eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data0)).type_id, drop_by_type_key, owner_seen_tys)
+                                eff_add_type_drop_edges(hir, st, owner_idx, hir.exprs.index_get(hir_i64(s.data0)).type_id, s.span, drop_by_type_key, owner_seen_tys)
                             }
                             expr_work.push(s.data0)
                         }
                     } else if s.kind == HIR_STMT_WHILE {
                         if s.data0 != HIR_NONE { expr_work.push(s.data0) }
-                        if s.data2 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, s.data2, drop_by_type_key, owner_seen_tys) }
+                        if s.data2 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, s.data2, s.span, drop_by_type_key, owner_seen_tys) }
                         if s.data1 != HIR_NONE { block_work.push(s.data1) }
                     } else if s.kind == HIR_STMT_FOR {
                         if s.data0 != HIR_NONE { expr_work.push(s.data0) }
@@ -1482,16 +1553,16 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
             let e = hir.exprs.index_get(eidx)
 
             if e.kind == HIR_EXPR_NEW {
-                eff_mark_alloc(st, owner_idx, "new allocation")
+                eff_mark_alloc(st, owner_idx, "new allocation", e.span)
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_BINARY {
                 if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
-                    eff_mark_alloc(st, owner_idx, "string concatenation (+)")
+                    eff_mark_alloc(st, owner_idx, "string concatenation (+)", e.span)
                 }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
                 if e.data2 != HIR_NONE { expr_work.push(e.data2) }
             } else if e.kind == HIR_EXPR_TEMPLATE {
-                eff_mark_alloc(st, owner_idx, "string interpolation")
+                eff_mark_alloc(st, owner_idx, "string interpolation", e.span)
                 let mut k: i64 = 0
                 while k < hir_i64(e.data1) {
                     let idx = hir_i64(e.data0) + k
@@ -1504,24 +1575,24 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
                     let g = hir.globals.index_get(hir_i64(e.data0))
                     if !g.is_const || g.is_tls {
-                        eff_mark_impure(st, owner_idx, "mutable global `" + hir.pool.sym_text(g.name_sym) + "`")
+                        eff_mark_impure(st, owner_idx, "mutable global `" + hir.pool.sym_text(g.name_sym) + "`", e.span)
                     }
                 }
             } else if e.kind == HIR_EXPR_FIELD {
                 let ctx_slot = eff_is_context_slot_read(hir, e)
                 if !str_eq(ctx_slot, "") {
-                    eff_mark_io(st, owner_idx, ctx_slot)
+                    eff_mark_io(st, owner_idx, ctx_slot, e.span)
                 }
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_SELECT {
-                eff_mark_io(st, owner_idx, "select")
-                eff_mark_suspend(st, owner_idx, "select")
+                eff_mark_io(st, owner_idx, "select", e.span)
+                eff_mark_suspend(st, owner_idx, "select", e.span)
             } else if e.kind == HIR_EXPR_CLOSURE {
                 // Do not walk nested closure body under `owner_idx`; it is walked under `cl.lifted_fn_id`.
                 if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.closures.len() {
                     let ci = hir.closures.index_get(hir_i64(e.data0))
                     if ci.capture_len > 0 && eff_closure_may_escape(hir, eid) {
-                        eff_mark_alloc(st, owner_idx, "escaping closure capture")
+                        eff_mark_alloc(st, owner_idx, "escaping closure capture", e.span)
                     }
                 }
             } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
@@ -1531,29 +1602,29 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     if e.data3 != HIR_NONE {
                         let bname = hir.pool.sym_text(e.data3)
                         if eff_is_print_name(bname) {
-                            eff_mark_io(st, owner_idx, bname)
+                            eff_mark_io(st, owner_idx, bname, e.span)
                         }
                         if eff_is_panic_builtin(bname) {
-                            eff_mark_panic(st, owner_idx, bname)
+                            eff_mark_panic(st, owner_idx, bname, e.span)
                         }
                         if eff_is_alloc_builtin(bname) {
-                            eff_mark_alloc(st, owner_idx, if str_eq(bname, "$spawn") { "spawn" } else { bname })
+                            eff_mark_alloc(st, owner_idx, if str_eq(bname, "$spawn") { "spawn" } else { bname }, e.span)
                             if str_eq(bname, "$spawn") {
-                                eff_mark_io(st, owner_idx, "spawn")
-                                eff_mark_suspend(st, owner_idx, "spawn")
+                                eff_mark_io(st, owner_idx, "spawn", e.span)
+                                eff_mark_suspend(st, owner_idx, "spawn", e.span)
                             }
                         }
                         if str_eq(bname, "tick_ns") || str_starts_with(bname, "clock_") || str_starts_with(bname, "rand_") {
-                            eff_mark_io(st, owner_idx, bname)
+                            eff_mark_io(st, owner_idx, bname, e.span)
                         }
                         if eff_is_suspend_builtin_name(bname) {
-                            eff_mark_suspend(st, owner_idx, bname)
+                            eff_mark_suspend(st, owner_idx, bname, e.span)
                         }
                         if eff_str_contains(bname, "_abi_select_") || str_starts_with(bname, "$kir.select") {
-                            eff_mark_io(st, owner_idx, "select")
-                            eff_mark_suspend(st, owner_idx, "select")
+                            eff_mark_io(st, owner_idx, "select", e.span)
+                            eff_mark_suspend(st, owner_idx, "select", e.span)
                             if eff_str_contains(bname, "_abi_select_create") {
-                                eff_mark_alloc(st, owner_idx, "select")
+                                eff_mark_alloc(st, owner_idx, "select", e.span)
                             }
                         }
                         if (str_eq(bname, "drop") || str_eq(bname, "builtin.drop_in_place")) && e.data2 >= 1 {
@@ -1573,11 +1644,11 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                                     }
                                 }
                                 if drop_ty != HIR_NONE {
-                                    eff_add_type_drop_edges(hir, st, owner_idx, drop_ty, drop_by_type_key, owner_seen_tys)
+                                    eff_add_type_drop_edges(hir, st, owner_idx, drop_ty, e.span, drop_by_type_key, owner_seen_tys)
                                     let drow = hir.pool.type_row(drop_ty)
                                     if (drow.kind == HIR_TY_PTR || drow.kind == HIR_TY_PTR_MUT || drow.kind == HIR_TY_REF) &&
                                        drow.first != HIR_NONE {
-                                        eff_add_type_drop_edges(hir, st, owner_idx, drow.first, drop_by_type_key, owner_seen_tys)
+                                        eff_add_type_drop_edges(hir, st, owner_idx, drow.first, e.span, drop_by_type_key, owner_seen_tys)
                                     }
                                 }
                             }
@@ -1593,10 +1664,10 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         let astart = hir_i64(e.data1)
                         if tm.effects_of_param_mask != 0 {
                             if (tm_eff & HIR_EFF_IO) != 0 {
-                                eff_mark_io(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_io(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             if (tm_eff & HIR_EFF_MUT_GLOBAL) != 0 {
-                                eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             let mut ai: i64 = 0
                             while ai < alen && (astart + ai) < hir.extra_u32.len() {
@@ -1605,7 +1676,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                                     let tm_pname = if ai < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + ai) < hir.params.len() {
                                         hir.pool.sym_text(hir.params.index_get(hir_i64(tm.param_start) + ai).name_sym)
                                     } else { "" }
-                                    eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, tm_name, tm_pname, local_init_expr, mut_reassigned)
+                                    eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, tm_name, tm_pname, e.span, local_init_expr, mut_reassigned)
                                 }
                                 if ai < hir_i64(tm.param_len) && (hir_i64(tm.param_start) + ai) < hir.params.len() {
                                     let pm = hir.params.index_get(hir_i64(tm.param_start) + ai)
@@ -1615,19 +1686,19 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                             }
                         } else {
                             if (tm_eff & HIR_EFF_NO_ALLOC) == 0 {
-                                eff_mark_alloc(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_alloc(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             if (tm_eff & HIR_EFF_PURE) == 0 {
-                                eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_impure(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             if (tm_eff & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 {
-                                eff_mark_io(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_io(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             if (tm_eff & HIR_EFF_NO_SUSPEND) == 0 && !tm.is_no_suspend {
-                                eff_mark_suspend(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_suspend(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             if (tm_eff & HIR_EFF_NO_PANIC) == 0 {
-                                eff_mark_panic(st, owner_idx, "trait call `" + tm_name + "`")
+                                eff_mark_panic(st, owner_idx, "trait call `" + tm_name + "`", e.span)
                             }
                             let mut ai: i64 = 0
                             while ai < alen && (astart + ai) < hir.extra_u32.len() {
@@ -1644,19 +1715,16 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let callee_idx = hir_i64(e.data0)
                     let cfn = hir.funcs.index_get(callee_idx)
                     let cname = hir.pool.sym_text(cfn.name_sym)
-                    eff_add_edge(st, owner_idx, callee_idx, n)
-                    if owner_idx >= 0 && callee_idx >= 0 && owner_idx != callee_idx {
-                        let _ = st.edge_via.insert((owner_idx << 32) | callee_idx, "")
-                    }
+                    eff_add_edge(st, owner_idx, callee_idx, e.span, "", n)
                     if eff_is_print_name(cname) {
-                        eff_mark_io(st, owner_idx, cname)
+                        eff_mark_io(st, owner_idx, cname, e.span)
                     }
                     if eff_is_panic_builtin(cname) {
-                        eff_mark_panic(st, owner_idx, cname)
+                        eff_mark_panic(st, owner_idx, cname, e.span)
                     }
                     if eff_is_unsafe_cell_mut_call(hir, callee_idx, cfn, e) {
                         let ureason = if str_starts_with(cname, "UnsafeCell.") { cname } else { "UnsafeCell." + cname }
-                        eff_mark_impure(st, owner_idx, ureason)
+                        eff_mark_impure(st, owner_idx, ureason, e.span)
                     }
                     let eff_mask = eff_get_effects_of_mask(hir, callee_idx)
                     let mut orig_callee_idx: i64 = -1
@@ -1686,7 +1754,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                             } else if ai < hir_i64(cfn.param_len) && (hir_i64(cfn.param_start) + ai) < hir.params.len() {
                                 eff_pname = hir.pool.sym_text(hir.params.index_get(hir_i64(cfn.param_start) + ai).name_sym)
                             }
-                            eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, eff_cname, eff_pname, local_init_expr, mut_reassigned)
+                            eff_handle_effects_of_arg(hir, st, owner_idx, ae_id, eff_cname, eff_pname, e.span, local_init_expr, mut_reassigned)
                         }
                         if ai < hir_i64(cfn.param_len) && (hir_i64(cfn.param_start) + ai) < hir.params.len() {
                             let pm = hir.params.index_get(hir_i64(cfn.param_start) + ai)
@@ -1730,16 +1798,16 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         let tm = eff_collect_expr_targets(hir, e.data0, local_init_expr, mut_reassigned, targets, vis, 0)
                         let mut ti: i64 = 0
                         while ti < targets.len() {
-                            eff_add_edge(st, owner_idx, targets.index_get(ti), n)
+                            eff_add_edge(st, owner_idx, targets.index_get(ti), e.span, "", n)
                             ti += 1
                         }
                         targets.destroy()
                         vis.destroy()
-                        if !tm.all_known || tm.may_alloc { eff_mark_alloc(st, owner_idx, label) }
-                        if !tm.all_known || tm.may_io { eff_mark_io(st, owner_idx, label) }
-                        if !tm.all_known || tm.impure { eff_mark_impure(st, owner_idx, label) }
-                        if !tm.all_known || tm.may_suspend { eff_mark_suspend(st, owner_idx, label) }
-                        if !tm.all_known || tm.may_panic { eff_mark_panic(st, owner_idx, label) }
+                        if !tm.all_known || tm.may_alloc { eff_mark_alloc(st, owner_idx, label, e.span) }
+                        if !tm.all_known || tm.may_io { eff_mark_io(st, owner_idx, label, e.span) }
+                        if !tm.all_known || tm.impure { eff_mark_impure(st, owner_idx, label, e.span) }
+                        if !tm.all_known || tm.may_suspend { eff_mark_suspend(st, owner_idx, label, e.span) }
+                        if !tm.all_known || tm.may_panic { eff_mark_panic(st, owner_idx, label, e.span) }
                     }
                     expr_work.push(e.data0)
                 } else if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.locals.len() {
@@ -1756,21 +1824,21 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                                 let tm = eff_collect_expr_targets(hir, init_eid, local_init_expr, mut_reassigned, targets, vis, 0)
                                 let mut ti: i64 = 0
                                 while ti < targets.len() {
-                                    eff_add_edge(st, owner_idx, targets.index_get(ti), n)
+                                    eff_add_edge(st, owner_idx, targets.index_get(ti), e.span, "", n)
                                     ti += 1
                                 }
                                 targets.destroy()
                                 vis.destroy()
-                                if !tm.all_known || tm.may_alloc { eff_mark_alloc(st, owner_idx, label) }
-                                if !tm.all_known || tm.may_io { eff_mark_io(st, owner_idx, label) }
-                                if !tm.all_known || tm.impure { eff_mark_impure(st, owner_idx, label) }
-                                if !tm.all_known || tm.may_suspend { eff_mark_suspend(st, owner_idx, label) }
-                                if !tm.all_known || tm.may_panic { eff_mark_panic(st, owner_idx, label) }
+                                if !tm.all_known || tm.may_alloc { eff_mark_alloc(st, owner_idx, label, e.span) }
+                                if !tm.all_known || tm.may_io { eff_mark_io(st, owner_idx, label, e.span) }
+                                if !tm.all_known || tm.impure { eff_mark_impure(st, owner_idx, label, e.span) }
+                                if !tm.all_known || tm.may_suspend { eff_mark_suspend(st, owner_idx, label, e.span) }
+                                if !tm.all_known || tm.may_panic { eff_mark_panic(st, owner_idx, label, e.span) }
                                 handled_loc = true
                             } else if !loc.is_mut && loc.closure_id != HIR_NONE && hir_i64(loc.closure_id) < hir.closures.len() {
                                 let lfid = hir.closures.index_get(hir_i64(loc.closure_id)).lifted_fn_id
                                 if lfid != HIR_NONE && hir_i64(lfid) < n {
-                                    eff_add_edge(st, owner_idx, hir_i64(lfid), n)
+                                    eff_add_edge(st, owner_idx, hir_i64(lfid), e.span, "", n)
                                     handled_loc = true
                                 }
                             }
@@ -1779,11 +1847,11 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                             let lrow = hir.pool.type_row(loc.type_id)
                             if lrow.kind == HIR_TY_FNPTR || lrow.kind == HIR_TY_CLOSURE {
                                 let is_fnptr = lrow.kind == HIR_TY_FNPTR
-                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { eff_mark_alloc(st, owner_idx, label) }
-                                if !is_fnptr || (lrow.tag_bits & (HIR_FN_KIND_NO_IO | HIR_FN_KIND_PURE)) == 0 { eff_mark_io(st, owner_idx, label) }
-                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_PURE) == 0 { eff_mark_impure(st, owner_idx, label) }
-                                if !is_fnptr || (lrow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 { eff_mark_suspend(st, owner_idx, label) }
-                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_NO_PANIC) == 0 { eff_mark_panic(st, owner_idx, label) }
+                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_NO_ALLOC) == 0 { eff_mark_alloc(st, owner_idx, label, e.span) }
+                                if !is_fnptr || (lrow.tag_bits & (HIR_FN_KIND_NO_IO | HIR_FN_KIND_PURE)) == 0 { eff_mark_io(st, owner_idx, label, e.span) }
+                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_PURE) == 0 { eff_mark_impure(st, owner_idx, label, e.span) }
+                                if !is_fnptr || (lrow.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0 { eff_mark_suspend(st, owner_idx, label, e.span) }
+                                if !is_fnptr || (lrow.tag_bits & HIR_FN_KIND_NO_PANIC) == 0 { eff_mark_panic(st, owner_idx, label, e.span) }
                             }
                         }
                     }
@@ -1929,8 +1997,8 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     }
                 }
             } else if e.kind == HIR_EXPR_SUSPEND {
-                eff_mark_io(st, owner_idx, "suspend")
-                eff_mark_suspend(st, owner_idx, "suspend")
+                eff_mark_io(st, owner_idx, "suspend", e.span)
+                eff_mark_suspend(st, owner_idx, "suspend", e.span)
                 let mut k: i64 = 0
                 while k < hir_i64(e.data2) {
                     let idx = hir_i64(e.data1) + k
@@ -1953,7 +2021,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 if e.data1 != 0 && e.data2 != HIR_NONE { expr_work.push(e.data2) }
             } else if e.kind == HIR_EXPR_IF {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
-                if e.data3 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, e.data3, drop_by_type_key, owner_seen_tys) }
+                if e.data3 != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, e.data3, e.span, drop_by_type_key, owner_seen_tys) }
                 if e.data1 != HIR_NONE {
                     if hir_i64(e.data1) < hir.blocks.len() {
                         let tblk = hir.blocks.index_get(hir_i64(e.data1))
@@ -1976,7 +2044,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     let pat_id = hir.extra_u32.index_get(base)
                     let guard_e = hir.extra_u32.index_get(base + 1)
                     let body_e = hir.extra_u32.index_get(base + 2)
-                    if pat_id != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, pat_id, drop_by_type_key, owner_seen_tys) }
+                    if pat_id != HIR_NONE { eff_add_pat_drop_edges(hir, st, owner_idx, pat_id, e.span, drop_by_type_key, owner_seen_tys) }
                     if guard_e != HIR_NONE { expr_work.push(guard_e) }
                     if body_e != HIR_NONE {
                         eff_record_cb_expectation(hir, st, body_e, e.type_id, e.span, local_init_expr, mut_reassigned)
@@ -1996,13 +2064,12 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
 
 // ── BFS Call-Chain Reconstruction ─────────────────────────────────────────────
 
-fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
-                        direct: DomainVec[bool], direct_reasons: DomainVec[String],
-                        fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
-                        fwd_dst: DomainVec[i64],
-                        edge_via: DomainMap[i64, String]) -> String {
+fn eff_build_call_chain_avoiding(hir: TypedHir, start_idx: i64, avoid_idx: i64,
+                                 direct: DomainVec[bool], direct_reasons: DomainVec[String],
+                                 fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
+                                 fwd_dst: DomainVec[i64], edge_via: DomainMap[i64, String]) -> (bool, String) {
     let n = hir.funcs.len()
-    if start_idx < 0 || start_idx >= n { return "<unknown>" }
+    if start_idx < 0 || start_idx >= n { return (false, "<unknown>") }
     let visited = DomainVec[bool].with_capacity(n)
     let parent = DomainVec[i64].with_capacity(n)
     let queue = DomainVec[i64].with_capacity(16)
@@ -2013,6 +2080,9 @@ fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
         i += 1
     }
     let mut vs = visited
+    if avoid_idx >= 0 && avoid_idx < n && avoid_idx != start_idx {
+        vs.index_set(avoid_idx, true)
+    }
     vs.index_set(start_idx, true)
     queue.push(start_idx)
     let mut head: i64 = 0
@@ -2040,7 +2110,7 @@ fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
         visited.destroy()
         parent.destroy()
         queue.destroy()
-        return eff_display_fn_name(hir, start_idx)
+        return (false, eff_display_fn_name(hir, start_idx))
     }
     let path = DomainVec[i64].with_capacity(8)
     let mut cur = found
@@ -2074,7 +2144,59 @@ fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
     visited.destroy()
     parent.destroy()
     queue.destroy()
+    return (true, chain)
+}
+
+fn eff_build_call_chain(hir: TypedHir, start_idx: i64,
+                        direct: DomainVec[bool], direct_reasons: DomainVec[String],
+                        fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
+                        fwd_dst: DomainVec[i64], edge_via: DomainMap[i64, String]) -> String {
+    let (_, chain) = eff_build_call_chain_avoiding(hir, start_idx, -1, direct, direct_reasons, fwd_head, fwd_next, fwd_dst, edge_via)
     return chain
+}
+
+fn eff_build_call_chain_and_span(hir: TypedHir, start_idx: i64, f_span: AstSpan,
+                                 direct: DomainVec[bool], direct_reasons: DomainVec[String],
+                                 direct_spans: DomainVec[AstSpan], propagated: DomainVec[bool],
+                                 fwd_head: DomainVec[i64], fwd_next: DomainVec[i64],
+                                 fwd_dst: DomainVec[i64], fwd_span: DomainVec[AstSpan],
+                                 edge_via: DomainMap[i64, String]) -> (String, AstSpan) {
+    let n = hir.funcs.len()
+    if start_idx < 0 || start_idx >= n { return ("<unknown>", f_span) }
+    let mut best_is_direct = direct.index_get(start_idx)
+    let mut best_span = if best_is_direct { direct_spans.index_get(start_idx) } else { eff_empty_span() }
+    let mut best_sub_chain = ""
+    let mut has_best_edge = false
+    let mut e = fwd_head.index_get(start_idx)
+    while e >= 0 {
+        let v = fwd_dst.index_get(e)
+        if v >= 0 && v < n && v != start_idx && propagated.index_get(v) {
+            let esp = fwd_span.index_get(e)
+            let cur_valid = eff_span_valid_in_file(best_span, f_span.file_id)
+            let cand_valid = eff_span_valid_in_file(esp, f_span.file_id)
+            let prefer = (!best_is_direct && !has_best_edge) ||
+                (cand_valid && (!cur_valid || esp.tok_start < best_span.tok_start))
+            if prefer {
+                let (ok_sub, sub_chain) = eff_build_call_chain_avoiding(
+                    hir, v, start_idx, direct, direct_reasons, fwd_head, fwd_next, fwd_dst, edge_via)
+                if ok_sub {
+                    best_is_direct = false
+                    has_best_edge = true
+                    best_sub_chain = sub_chain
+                    if let Some(via) = edge_via.get((start_idx << 32) | v) {
+                        if !str_eq(via, "") { best_sub_chain = via + " -> " + sub_chain }
+                    }
+                    best_span = esp
+                }
+            }
+        }
+        e = fwd_next.index_get(e)
+    }
+    let diag_span = if eff_span_valid_in_file(best_span, f_span.file_id) { best_span } else { f_span }
+    if has_best_edge {
+        return (eff_display_fn_name(hir, start_idx) + " -> " + best_sub_chain, diag_span)
+    }
+    return (eff_build_call_chain(hir, start_idx, direct, direct_reasons, fwd_head, fwd_next, fwd_dst, edge_via), diag_span)
 }
 
 fn eff_expr_may_early_exit(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
@@ -2393,35 +2515,49 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     if n == 0 { return hir }
 
     let st = EffScanState {
+        fn_file_id: DomainVec[u16].with_capacity(n + 1),
         direct_io: DomainVec[bool].with_capacity(n + 1),
         direct_io_reason: DomainVec[String].with_capacity(n + 1),
+        direct_io_span: DomainVec[AstSpan].with_capacity(n + 1),
         direct_alloc: DomainVec[bool].with_capacity(n + 1),
         direct_alloc_reason: DomainVec[String].with_capacity(n + 1),
+        direct_alloc_span: DomainVec[AstSpan].with_capacity(n + 1),
         direct_impure: DomainVec[bool].with_capacity(n + 1),
         direct_impure_reason: DomainVec[String].with_capacity(n + 1),
+        direct_impure_span: DomainVec[AstSpan].with_capacity(n + 1),
         direct_suspend: DomainVec[bool].with_capacity(n + 1),
         direct_suspend_reason: DomainVec[String].with_capacity(n + 1),
+        direct_suspend_span: DomainVec[AstSpan].with_capacity(n + 1),
         direct_panic: DomainVec[bool].with_capacity(n + 1),
         direct_panic_reason: DomainVec[String].with_capacity(n + 1),
+        direct_panic_span: DomainVec[AstSpan].with_capacity(n + 1),
         edge_from: DomainVec[i64].with_capacity(n * 2 + 16),
         edge_to: DomainVec[i64].with_capacity(n * 2 + 16),
-        edge_seen: DomainMap[i64, bool].with_capacity(n * 2 + 16),
+        edge_span: DomainVec[AstSpan].with_capacity(n * 2 + 16),
+        edge_seen: DomainMap[i64, i64].with_capacity(n * 2 + 16),
         edge_via: DomainMap[i64, String].with_capacity(16),
         cb_checks: DomainVec[EffCbExpectation].with_capacity(16),
     }
 
+    let empty_sp = eff_empty_span()
     let mut i: i64 = 0
     while i < n {
+        st.fn_file_id.push(hir.funcs.index_get(i).span.file_id)
         st.direct_io.push(false)
         st.direct_io_reason.push("")
+        st.direct_io_span.push(empty_sp)
         st.direct_alloc.push(false)
         st.direct_alloc_reason.push("")
+        st.direct_alloc_span.push(empty_sp)
         st.direct_impure.push(false)
         st.direct_impure_reason.push("")
+        st.direct_impure_span.push(empty_sp)
         st.direct_suspend.push(false)
         st.direct_suspend_reason.push("")
+        st.direct_suspend_span.push(empty_sp)
         st.direct_panic.push(false)
         st.direct_panic_reason.push("")
+        st.direct_panic_span.push(empty_sp)
         i += 1
     }
 
@@ -2457,75 +2593,75 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             let trusted_pure = (f.effect_flags & (HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) == 0 &&
                 eff_is_trusted_pure_ffi(hir, fname)
             if eff_is_known_alloc_extern(fname) {
-                eff_mark_alloc(st, i, fname)
+                eff_mark_alloc(st, i, fname, empty_sp)
             } else if (f.effect_flags & HIR_EFF_NO_ALLOC) == 0 && !eff_is_known_non_alloc_intrinsic(fname) {
-                eff_mark_alloc(st, i, "extern \"" + fname + "\"")
+                eff_mark_alloc(st, i, "extern \"" + fname + "\"", empty_sp)
             }
             if eff_is_known_io_extern(fname) {
-                eff_mark_io(st, i, fname)
+                eff_mark_io(st, i, fname, empty_sp)
             } else if (f.effect_flags & HIR_EFF_IO) != 0 {
-                eff_mark_io(st, i, "@io extern \"" + fname + "\"")
+                eff_mark_io(st, i, "@io extern \"" + fname + "\"", empty_sp)
             } else if (f.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) == 0 && !trusted_pure &&
                       !eff_is_known_pure_math_extern(fname) && !eff_is_known_non_alloc_intrinsic(fname) &&
                       !eff_is_known_alloc_extern(fname) {
-                eff_mark_io(st, i, "extern \"" + fname + "\"")
+                eff_mark_io(st, i, "extern \"" + fname + "\"", empty_sp)
             }
             if eff_is_known_impure_extern(fname) {
-                eff_mark_impure(st, i, fname)
+                eff_mark_impure(st, i, fname, empty_sp)
             } else if (f.effect_flags & HIR_EFF_MUT_GLOBAL) != 0 {
-                eff_mark_impure(st, i, "@mut_global extern \"" + fname + "\"")
+                eff_mark_impure(st, i, "@mut_global extern \"" + fname + "\"", empty_sp)
             } else if (f.effect_flags & HIR_EFF_PURE) == 0 && !trusted_pure && !eff_is_known_pure_math_extern(fname) {
-                eff_mark_impure(st, i, "extern \"" + fname + "\"")
+                eff_mark_impure(st, i, "extern \"" + fname + "\"", empty_sp)
             }
             if eff_is_suspend_extern(fname) {
-                eff_mark_suspend(st, i, fname)
+                eff_mark_suspend(st, i, fname, empty_sp)
             }
             if eff_is_known_panic_extern(fname) {
-                eff_mark_panic(st, i, fname)
+                eff_mark_panic(st, i, fname, empty_sp)
             } else if (f.effect_flags & HIR_EFF_NO_PANIC) == 0 &&
                       !eff_is_known_pure_math_extern(fname) && !eff_is_known_non_alloc_intrinsic(fname) &&
                       !eff_is_known_alloc_extern(fname) {
-                eff_mark_panic(st, i, "extern \"" + fname + "\"")
+                eff_mark_panic(st, i, "extern \"" + fname + "\"", empty_sp)
             }
         } else if f.is_imported {
             let dname = eff_display_fn_name(hir, i)
             if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
-                eff_mark_alloc(st, i, dname)
+                eff_mark_alloc(st, i, dname, empty_sp)
             }
             if (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0 {
-                eff_mark_io(st, i, dname)
+                eff_mark_io(st, i, dname, empty_sp)
             }
             if (f.effect_flags & (HIR_EFF_IMPURE | HIR_EFF_MAY_IO | HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) != 0 {
-                eff_mark_impure(st, i, dname)
+                eff_mark_impure(st, i, dname, empty_sp)
             }
             if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
-                eff_mark_suspend(st, i, dname)
+                eff_mark_suspend(st, i, dname, empty_sp)
             }
             if (f.effect_flags & HIR_EFF_MAY_PANIC) != 0 {
-                eff_mark_panic(st, i, dname)
+                eff_mark_panic(st, i, dname, empty_sp)
             }
         } else {
             if eff_is_unsafe_cell_fn(hir, i) {
-                eff_mark_impure(st, i, eff_display_fn_name(hir, i))
+                eff_mark_impure(st, i, eff_display_fn_name(hir, i), empty_sp)
             }
             if (f.effect_flags & HIR_EFF_IO) != 0 {
-                eff_mark_io(st, i, "@io function `" + fname + "`")
+                eff_mark_io(st, i, "@io function `" + fname + "`", empty_sp)
             }
             if (f.effect_flags & HIR_EFF_MUT_GLOBAL) != 0 {
-                eff_mark_impure(st, i, "@mut_global function `" + fname + "`")
+                eff_mark_impure(st, i, "@mut_global function `" + fname + "`", empty_sp)
             }
             if eff_is_closure_fn(hir, i) {
                 if (f.effect_flags & HIR_EFF_MAY_ALLOC) != 0 {
-                    eff_mark_alloc(st, i, "closure body allocation")
+                    eff_mark_alloc(st, i, "closure body allocation", empty_sp)
                 }
                 if (f.effect_flags & HIR_EFF_IMPURE) != 0 {
-                    eff_mark_impure(st, i, "mutable capture")
+                    eff_mark_impure(st, i, "mutable capture", empty_sp)
                 }
                 if (f.effect_flags & HIR_EFF_MAY_IO) != 0 {
-                    eff_mark_io(st, i, "closure body I/O")
+                    eff_mark_io(st, i, "closure body I/O", empty_sp)
                 }
                 if (f.effect_flags & HIR_EFF_MAY_PANIC) != 0 {
-                    eff_mark_panic(st, i, "closure body panic")
+                    eff_mark_panic(st, i, "closure body panic", empty_sp)
                 }
             }
         }
@@ -2549,7 +2685,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let moved_out = !pm.is_mut && pm.local_id != HIR_NONE &&
                         eff_block_unconditionally_moves_local(hir, bd.root_block, pm.local_id, f.ret_type != HIR_TID_VOID, 0)
                     if !moved_out {
-                        eff_add_type_drop_edges(hir, st, i, pm.type_id, drop_by_type_key, owner_seen_tys)
+                        eff_add_type_drop_edges(hir, st, i, pm.type_id, f.span, drop_by_type_key, owner_seen_tys)
                     }
                 }
                 pi += 1
@@ -2580,7 +2716,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                         let moved_out = !pm.is_mut && pm.local_id != HIR_NONE &&
                             eff_expr_unconditionally_moves_local(hir, e.data1, pm.local_id, lf.ret_type != HIR_TID_VOID, 0)
                         if !moved_out {
-                            eff_add_type_drop_edges(hir, st, lfid, pm.type_id, drop_by_type_key, owner_seen_tys)
+                            eff_add_type_drop_edges(hir, st, lfid, pm.type_id, lf.span, drop_by_type_key, owner_seen_tys)
                         }
                     }
                     pi += 1
@@ -2597,6 +2733,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     let fwd_head = DomainVec[i64].with_capacity(n)
     let fwd_next = DomainVec[i64].with_capacity(m + 1)
     let fwd_dst = DomainVec[i64].with_capacity(m + 1)
+    let fwd_span = DomainVec[AstSpan].with_capacity(m + 1)
     let rev_head = DomainVec[i64].with_capacity(n)
     let rev_next = DomainVec[i64].with_capacity(m + 1)
     let rev_src = DomainVec[i64].with_capacity(m + 1)
@@ -2612,6 +2749,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         let u = st.edge_from.index_get(e_idx)
         let v = st.edge_to.index_get(e_idx)
         fwd_dst.push(v)
+        fwd_span.push(st.edge_span.index_get(e_idx))
         fwd_next.push(fwd_head.index_get(u))
         let mut fh = fwd_head
         fh.index_set(u, e_idx)
@@ -2719,12 +2857,14 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 }
             }
             if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 && may_alloc.index_get(i) && !orig_alloc_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
+                let (chain, diag_span) = eff_build_call_chain_and_span(
+                    hir, i, f.span, st.direct_alloc, st.direct_alloc_reason, st.direct_alloc_span,
+                    may_alloc, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0219", f.span,
+                    hir.diags.error("E0219", diag_span,
                         "allocating closure passed where `@no_alloc fn` is required (call chain: " + chain + ")")
                 } else {
-                    hir.diags.error("E0219", f.span,
+                    hir.diags.error("E0219", diag_span,
                         "`@no_alloc` function `" + eff_display_fn_name(hir, i) +
                         "` may allocate (call chain: " + chain + ")")
                 }
@@ -2732,12 +2872,14 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 ra.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(i) && !orig_impure_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
+                let (chain, diag_span) = eff_build_call_chain_and_span(
+                    hir, i, f.span, st.direct_impure, st.direct_impure_reason, st.direct_impure_span,
+                    impure, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0209", f.span,
+                    hir.diags.error("E0209", diag_span,
                         "impure closure passed where `@pure fn` is required (call chain: " + chain + ")")
                 } else {
-                    hir.diags.error("E0209", f.span,
+                    hir.diags.error("E0209", diag_span,
                         "`@pure` function `" + eff_display_fn_name(hir, i) +
                         "` is impure (call chain: " + chain + ")")
                 }
@@ -2745,12 +2887,14 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 ri.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_NO_IO) != 0 && may_io.index_get(i) && !orig_io_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
+                let (chain, diag_span) = eff_build_call_chain_and_span(
+                    hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
+                    may_io, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0238", f.span,
+                    hir.diags.error("E0238", diag_span,
                         "I/O closure passed where `@no_io fn` is required (call chain: " + chain + ")")
                 } else {
-                    hir.diags.error("E0238", f.span,
+                    hir.diags.error("E0238", diag_span,
                         "`@no_io` function `" + eff_display_fn_name(hir, i) +
                         "` may perform I/O (call chain: " + chain + ")")
                 }
@@ -2758,12 +2902,14 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 rio.index_set(i, true)
             }
             if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 && may_panic.index_get(i) && !orig_panic_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
+                let (chain, diag_span) = eff_build_call_chain_and_span(
+                    hir, i, f.span, st.direct_panic, st.direct_panic_reason, st.direct_panic_span,
+                    may_panic, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0239", f.span,
+                    hir.diags.error("E0239", diag_span,
                         "panicking closure passed where `@no_panic fn` is required (call chain: " + chain + ")")
                 } else {
-                    hir.diags.error("E0239", f.span,
+                    hir.diags.error("E0239", diag_span,
                         "`@no_panic` function `" + eff_display_fn_name(hir, i) +
                         "` may panic (call chain: " + chain + ")")
                 }
@@ -2783,12 +2929,14 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             }
             if !is_rt_pkg && explicit_no_susp_contract && may_suspend.index_get(i) &&
                !reported_susp.index_get(i) && !orig_susp_reported {
-                let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
+                let (chain, diag_span) = eff_build_call_chain_and_span(
+                    hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
+                    may_suspend, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
                 if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0971", f.span,
+                    hir.diags.error("E0971", diag_span,
                         "suspending closure passed where `@no_suspend fn` is required (call chain: " + chain + ")")
                 } else {
-                    hir.diags.error("E0971", f.span,
+                    hir.diags.error("E0971", diag_span,
                         "`@no_suspend` function `" + eff_display_fn_name(hir, i) +
                         "` may suspend (call chain: " + chain + ")")
                 }
@@ -2802,31 +2950,41 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let fname_disp = eff_display_fn_name(hir, i)
                     let mut violated = false
                     if may_alloc.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_alloc, st.direct_alloc_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
-                        hir.diags.error("E0724", f.span,
+                        let (chain, diag_span) = eff_build_call_chain_and_span(
+                            hir, i, f.span, st.direct_alloc, st.direct_alloc_reason, st.direct_alloc_span,
+                            may_alloc, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                        hir.diags.error("E0724", diag_span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not allocate beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_io.index_get(i) && (tm_eff & HIR_EFF_IO) == 0 {
-                        let chain = eff_build_call_chain(hir, i, st.direct_io, st.direct_io_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
-                        hir.diags.error("E0724", f.span,
+                        let (chain, diag_span) = eff_build_call_chain_and_span(
+                            hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
+                            may_io, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                        hir.diags.error("E0724", diag_span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not perform I/O beyond its callback (call chain: " + chain + ")")
                         violated = true
                     } else if impure.index_get(i) && (tm_eff & (HIR_EFF_IO | HIR_EFF_MUT_GLOBAL)) == 0 {
-                        let chain = eff_build_call_chain(hir, i, st.direct_impure, st.direct_impure_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
-                        hir.diags.error("E0724", f.span,
+                        let (chain, diag_span) = eff_build_call_chain_and_span(
+                            hir, i, f.span, st.direct_impure, st.direct_impure_reason, st.direct_impure_span,
+                            impure, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                        hir.diags.error("E0724", diag_span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not mutate external state beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_suspend.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
-                        hir.diags.error("E0724", f.span,
+                        let (chain, diag_span) = eff_build_call_chain_and_span(
+                            hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
+                            may_suspend, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                        hir.diags.error("E0724", diag_span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not suspend beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
                     if may_panic.index_get(i) {
-                        let chain = eff_build_call_chain(hir, i, st.direct_panic, st.direct_panic_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
-                        hir.diags.error("E0724", f.span,
+                        let (chain, diag_span) = eff_build_call_chain_and_span(
+                            hir, i, f.span, st.direct_panic, st.direct_panic_reason, st.direct_panic_span,
+                            may_panic, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                        hir.diags.error("E0724", diag_span,
                             "`impl` method `" + fname_disp + "` for `@effects_of` trait method must not panic beyond its callback (call chain: " + chain + ")")
                         violated = true
                     }
@@ -2915,21 +3073,29 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
     fwd_head.destroy()
     fwd_next.destroy()
     fwd_dst.destroy()
+    fwd_span.destroy()
     rev_head.destroy()
     rev_next.destroy()
     rev_src.destroy()
+    st.fn_file_id.destroy()
     st.direct_io.destroy()
     st.direct_io_reason.destroy()
+    st.direct_io_span.destroy()
     st.direct_alloc.destroy()
     st.direct_alloc_reason.destroy()
+    st.direct_alloc_span.destroy()
     st.direct_impure.destroy()
     st.direct_impure_reason.destroy()
+    st.direct_impure_span.destroy()
     st.direct_suspend.destroy()
     st.direct_suspend_reason.destroy()
+    st.direct_suspend_span.destroy()
     st.direct_panic.destroy()
     st.direct_panic_reason.destroy()
+    st.direct_panic_span.destroy()
     st.edge_from.destroy()
     st.edge_to.destroy()
+    st.edge_span.destroy()
     st.edge_seen.destroy()
     st.edge_via.destroy()
     st.cb_checks.destroy()
