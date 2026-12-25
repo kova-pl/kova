@@ -30,13 +30,39 @@ pub struct H2ServerConn {
 
 pub fn backend_name() -> String { return h2_backend_name() }
 
+@inline(always)
+@no_alloc
+@no_suspend
+fn is_h2_token_byte(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+        c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 ||
+        c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+}
+
 fn valid_field(text: String, name: bool) -> bool {
-    if name && text == "" { return false }
+    let len = byte_len(text)
+    if name {
+        if len == 0 { return false }
+        let mut i = 0
+        if byte_at(text, 0) == 58 {
+            if len == 1 { return false }
+            i = 1
+        }
+        while i < len {
+            if !is_h2_token_byte(byte_at(text, i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if len > 0 {
+        let first = byte_at(text, 0)
+        let last = byte_at(text, len - 1)
+        if first == 32 || first == 9 || last == 32 || last == 9 { return false }
+    }
     let mut i = 0
-    while i < byte_len(text) {
+    while i < len {
         let c = byte_at(text, i)
-        if c == 0 || c == 10 || c == 13 { return false }
-        if name && (c <= 32 || c >= 127 || (c >= 65 && c <= 90) || (c == 58 && i != 0)) { return false }
+        if (c < 32 && c != 9) || c == 127 { return false }
         i += 1
     }
     return true
@@ -67,15 +93,20 @@ pub fn decode_h2_header_block(block: Bytes) -> Result[Vec[H2Header], H2Err] {
     if block.len() > 65536 { return Err(H2Err.Limit(65536)) }
     let mut fields = Vec[H2Header].new()
     let mut pos = 0
+    let mut regular = false
     while pos < block.len() {
         let Some(k) = block.index_of_byte(0, pos) else { return Err(H2Err.Invalid) }
         let Some(v) = block.index_of_byte(0, k + 1) else { return Err(H2Err.Invalid) }
         let name = Bytes.from_slice(block.as_slice()[pos..k]).to_str() catch { return Err(H2Err.Invalid) }
         let value = Bytes.from_slice(block.as_slice()[k + 1..v]).to_str() catch { return Err(H2Err.Invalid) }
         if !valid_field(name, true) || !valid_field(value, false) || fields.len() == 128 { return Err(H2Err.Invalid) }
+        if byte_at(name, 0) == 58 {
+            if regular || byte_len(name) == 1 { return Err(H2Err.Invalid) }
+        } else { regular = true }
         fields.push(H2Header { name: name, value: value })
         pos = v + 1
     }
+    if fields.len() == 0 { return Err(H2Err.Invalid) }
     return Ok(move fields)
 }
 

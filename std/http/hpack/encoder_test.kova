@@ -4,6 +4,7 @@ package std.http.hpack
 import encoder
 import types
 import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
 import std.encoding.{ByteString, hex_encode_bytes}
 import std.mem.{QuotaArenaMgr}
 
@@ -26,7 +27,7 @@ fn check_encoder_rollback(policy: Option[HeaderIndexing]) -> Result[void, HpackE
 
     // Permit both size updates and the first insertion, then deny growth.
     // Bytes allocates directly through its manager, outside the runtime audit hooks.
-    let quota = QuotaArenaMgr.new(200)
+    let quota = QuotaArenaMgr.new(ByteSize.b(200))
     defer { unsafe { quota.destroy() } }
     let mut output = Bytes.with_capacity_in(48, quota)
     assert(encoder.write_block(mut output, fields, policy) == Err(HpackErr.BufferError))
@@ -53,4 +54,45 @@ fn check_encoder_rollback(policy: Option[HeaderIndexing]) -> Result[void, HpackE
 fn encoder_rollback() {
     assert(check_encoder_rollback(None).is_ok())
     assert(check_encoder_rollback(Some(HeaderIndexing.Incremental)).is_ok())
+}
+
+fn check_oversized_clear_rollback(policy: Option[HeaderIndexing]) -> Result[void, HpackErr] {
+    let original: []HeaderField = [
+        HeaderField.new("x-old", "keep"),
+        HeaderField.new("x-survive", ""),
+    ]
+    let mut encoder = HpackEncoder.create(128, false)
+    let seed = encoder.encode(original)?
+    seed.drop()
+    assert_eq(encoder.table_len(), 2)
+    assert_eq(encoder.table_size(), 82)
+
+    // First field exceeds max_table_size (128), triggering clear() inside the transaction;
+    // second field exhausts the output quota and forces rollback.
+    let huge_val = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let fields: []HeaderField = [
+        HeaderField.new("x-oversized-clear", huge_val),
+        HeaderField.new("x-oom-trigger", huge_val),
+    ]
+    let quota = QuotaArenaMgr.new(ByteSize.b(300))
+    defer { unsafe { quota.destroy() } }
+    let mut output = Bytes.with_capacity_in(128, quota)
+    assert(encoder.write_block(mut output, fields, policy) == Err(HpackErr.BufferError))
+    assert(quota.quota_exceeded_count() >= 1)
+    output.drop()
+
+    // Original entries and byte size must be completely restored.
+    assert_eq(encoder.table_len(), 2)
+    assert_eq(encoder.table_size(), 82)
+    let retry = encoder.encode(original)?
+    assert_eq(hex_encode_bytes(ByteString.from_slice(retry.as_slice())), "bfbe")
+    retry.drop()
+    encoder.drop()
+    return Ok(void)
+}
+
+@test("HPACK rollback restores live table after oversized clear and output OOM")
+fn encoder_oversized_clear_rollback() {
+    assert(check_oversized_clear_rollback(None).is_ok())
+    assert(check_oversized_clear_rollback(Some(HeaderIndexing.Incremental)).is_ok())
 }
