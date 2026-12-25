@@ -8,6 +8,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include "kova/runtime/rt_collections.h"
 #include "kova/runtime/rt_os_crypto.h"
 #include "kova/runtime/rt_internal.h"
 #include "rt_atomic.h"
@@ -217,4 +218,72 @@ fail:
     kova_pal_crypto_wipe(out, len);
     return KEEL_CRYPTO_SYSTEM;
 #endif
+}
+
+static _Atomic(uint64_t) collection_seed_secret;
+static _Atomic(uint64_t) collection_seed_nonce;
+
+static uint64_t collection_seed_mix_u64(uint64_t bits) {
+    bits = (bits ^ (bits >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    bits = (bits ^ (bits >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return bits ^ (bits >> 31);
+}
+
+static int64_t collection_seed_signed(uint64_t bits) {
+    int64_t out = 0;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static bool collection_csprng_u64(uint64_t* out) {
+    uint8_t raw[sizeof(uint64_t)];
+    if (keel_crypto_random_bytes(raw, sizeof(raw)) != 0) {
+        kova_pal_crypto_wipe(raw, sizeof(raw));
+        return false;
+    }
+    uint64_t bits = 0;
+    memcpy(&bits, raw, sizeof(bits));
+    kova_pal_crypto_wipe(raw, sizeof(raw));
+    *out = bits;
+    return true;
+}
+
+static uint64_t collection_process_seed_secret(void) {
+    uint64_t secret = atomic_load_explicit(&collection_seed_secret, memory_order_acquire);
+    if (secret != 0) return secret;
+
+    uint64_t candidate = 0;
+    for (int attempt = 0; attempt < 4 && candidate == 0; ++attempt) {
+        if (!collection_csprng_u64(&candidate)) {
+            keel_trap("hash map seed entropy unavailable");
+            return 0;
+        }
+    }
+    if (candidate == 0) {
+        keel_trap("hash map seed entropy unavailable");
+        return 0;
+    }
+
+    uint64_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &collection_seed_secret, &expected, candidate,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return candidate;
+    }
+    return expected;
+}
+
+int64_t keel_collection_default_seed(void) {
+    const uint64_t secret = collection_process_seed_secret();
+    if (secret == 0) {
+        keel_trap("hash map seed entropy unavailable");
+        return 0;
+    }
+    for (;;) {
+        const uint64_t seq =
+            atomic_fetch_add_explicit(&collection_seed_nonce, UINT64_C(1), memory_order_relaxed) + 1U;
+        const uint64_t mixed = collection_seed_mix_u64(
+            secret ^ (seq * UINT64_C(0x9e3779b97f4a7c15)));
+        if (mixed != 0) return collection_seed_signed(mixed);
+    }
 }
