@@ -361,5 +361,144 @@ fn main() -> i64 { return 0 }
                 )
 
 
+    def test_while_let_borrowed_move_and_owned_drop_safety(self):
+        source = self.kova.source("while_let_drop_safety.kova", """
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn consume(move c: DropCounter) -> i64 {
+    return c.id
+}
+
+fn next_owned(state: *mut i64, drops: *mut i64) -> Option[DropCounter] {
+    unsafe {
+        let cur = *state
+        if cur >= 3 {
+            return None
+        }
+        *state = cur + 1
+        return Some(DropCounter { id: cur + 1, drops: drops })
+    }
+}
+
+fn check_borrowed_while_let() -> i64 {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let mut sum: i64 = 0
+    {
+        let opt_local = Some(DropCounter { id: 42, drops: dptr })
+        while let Some(x) = opt_local {
+            sum += x.id
+            break
+        }
+    }
+    assert_eq(sum, 42)
+    return unsafe { *dptr }
+}
+
+fn check_move_while_let() -> i64 {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let mut sum: i64 = 0
+    {
+        let opt_local = Some(DropCounter { id: 99, drops: dptr })
+        while let Some(move x) = opt_local {
+            sum += consume(move x)
+            break
+        }
+    }
+    assert_eq(sum, 99)
+    return unsafe { *dptr }
+}
+
+fn check_owned_temp_while_let() -> i64 {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let mut state = out_i64()
+    let sptr = state.as_mut_ptr()
+    let mut sum: i64 = 0
+    while let Some(x) = next_owned(sptr, dptr) {
+        sum += x.id
+    }
+    assert_eq(sum, 6)
+    return unsafe { *dptr }
+}
+
+fn main() -> i64 {
+    assert_eq(check_borrowed_while_let(), 1)
+    assert_eq(check_move_while_let(), 1)
+    assert_eq(check_owned_temp_while_let(), 3)
+    println("while-let-drop-ok")
+    return 0
+}
+""")
+        result = self.kova.run("run", source, status=0)
+        self.assertEqual(result.stdout.strip(), b"while-let-drop-ok")
+
+    def test_while_let_borrowed_payload_move_rejected_e0713(self):
+        cases = (
+            ("consume_borrowed_while_let_payload", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt_local: Option[DropCounter]) -> i64 {
+    while let Some(x) = opt_local {
+        let _ = consume(x)
+        break
+    }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("consume_local_borrowed_while_let_payload", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let opt_local = Some(DropCounter { id: 1 })
+    while let Some(x) = opt_local {
+        let _ = consume(x)
+        break
+    }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+            ("move_pat_on_borrowed_while_let_param", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad(opt_param: Option[DropCounter]) -> i64 {
+    while let Some(move x) = opt_param {
+        let _ = consume(move x)
+        break
+    }
+    return 0
+}
+fn main() -> i64 { return 0 }
+"""),
+        )
+        for name, body in cases:
+            with self.subTest(case=name):
+                source = self.kova.source(f"{name}.kova", body)
+                diags = self.kova.diagnostics(source)
+                self.assertTrue(
+                    any(d["code"] == "E0713" for d in diags),
+                    f"expected E0713 for {name}, got: {diags}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

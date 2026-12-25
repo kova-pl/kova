@@ -1203,5 +1203,348 @@ fn main() -> void {
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
+    def run_program(self, source: str, name: str = "case.kova"):
+        with tempfile.TemporaryDirectory(prefix="w19-hir-run-") as tmp:
+            src = Path(tmp) / name
+            src.write_text(source, encoding="utf-8")
+            out_bin = Path(tmp) / "case_bin"
+            env = dict(os.environ)
+            env["KOVA_NO_CACHE"] = "1"
+            build = subprocess.run(
+                [str(compiler_bin()), "build", str(src), "-o", str(out_bin)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            return subprocess.run(
+                [str(out_bin)],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    # ── w19 FINDING-2: closure borrowed @unique parameter enforcement ──
+
+    def test_w19_f2_closure_borrowed_unique_param_rejected_e0713(self):
+        cases = (
+            ("closure_consume_param", """
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let f = |x: DropCounter| -> i64 { return consume(x) }
+    let d = DropCounter { id: 1 }
+    return f(d)
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("closure_return_param", """
+@unique
+struct DropCounter { id: i64 }
+fn bad() -> i64 {
+    let f = |x: DropCounter| -> DropCounter { return x }
+    let d = DropCounter { id: 2 }
+    let out = f(d)
+    return out.id
+}
+fn main() -> i64 { return bad() }
+"""),
+            ("closure_consume_param_field", """
+@unique
+struct DropCounter { id: i64 }
+@unique
+struct Wrapper { inner: DropCounter }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let f = |x: Wrapper| -> i64 { return consume(x.inner) }
+    let w = Wrapper { inner: DropCounter { id: 3 } }
+    return f(w)
+}
+fn main() -> i64 { return bad() }
+"""),
+        )
+        for name, src in cases:
+            with self.subTest(case=name):
+                res = self.run_check(src, f"{name}.kova")
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("E0713", res.stdout + res.stderr)
+
+    def test_w19_f2_closure_borrowing_unique_param_drops_once(self):
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn main() -> i64 {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+    let mut got: i64 = 0
+    {
+        let f = |x: DropCounter| -> i64 { return x.id }
+        let d = DropCounter { id: 17, drops: dptr }
+        got = f(d)
+    }
+    assert_eq(got, 17)
+    assert_eq(unsafe { *dptr }, 1)
+    println("closure-borrow-ok")
+    return 0
+}
+""", "closure_borrow_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "closure-borrow-ok")
+
+    # ── w19 FINDING-3: && / || short-circuit ownership join & divergence isolation ──
+
+    def test_w19_f3_logical_rhs_diverge_does_not_skip_subsequent_checks(self):
+        res = self.run_check("""
+@unique
+struct U { id: i64 }
+fn consume(move u: U) -> i64 { return u.id }
+fn bad(cond: bool) -> bool {
+    let u = U { id: 1 }
+    let _ = cond && { return true; false }
+    let _ = consume(move u)
+    let _ = consume(move u)
+    return false
+}
+fn main() -> i64 { return 0 }
+""", "short_circuit_diverge_e0208.kova")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("E0208", res.stdout + res.stderr)
+
+    def test_w19_f3_logical_or_conditional_move_sets_maybe_moved(self):
+        res = self.run_check("""
+@unique
+struct U { id: i64 }
+fn consume(move u: U) -> i64 { return u.id }
+fn use_u(u: U) -> i64 { return u.id }
+fn bad(cond: bool) -> i64 {
+    let u = U { id: 1 }
+    let _ = cond || { let _ = consume(move u); true }
+    return use_u(u)
+}
+fn main() -> i64 { return 0 }
+""", "short_circuit_or_maybe_moved.kova")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("E0208", res.stdout + res.stderr)
+
+    def test_w19_f3_logical_rhs_diverge_move_does_not_poison_fallthrough(self):
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn consume(move c: DropCounter) -> i64 { return c.id }
+
+fn run_case(cond: bool, drops: *mut i64) -> bool {
+    let u = DropCounter { id: 5, drops: drops }
+    let _ = cond && {
+        let _ = consume(move u)
+        return true
+        false
+    }
+    let _ = consume(move u)
+    return false
+}
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    assert_eq(run_case(false, p1), false)
+    assert_eq(unsafe { *p1 }, 1)
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    assert_eq(run_case(true, p2), true)
+    assert_eq(unsafe { *p2 }, 1)
+    println("short-circuit-ok")
+    return 0
+}
+""", "short_circuit_fallthrough_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "short-circuit-ok")
+
+    # ── w19 FINDING-4: ? and catch precise @unique error payload ownership ──
+
+    def test_w19_f4_try_unique_err_consumes_and_drops_once(self):
+        res_bad = self.run_check("""
+@unique
+struct DropCounter { id: i64 }
+fn bad() -> Result[i64, DropCounter] {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 1 })
+    if r? == 1 {}
+    let _ = r?
+    return Ok(0)
+}
+fn main() -> i64 { return 0 }
+""", "try_unique_err_reuse.kova")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0208", res_bad.stdout + res_bad.stderr)
+
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn propagate_err(drops: *mut i64) -> Result[i64, DropCounter] {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 11, drops: drops })
+    if r? == 1 {
+        return Ok(1)
+    }
+    return Ok(0)
+}
+
+fn borrow_ok_copy_err(r: Result[DropCounter, i64]) -> Result[i64, i64] {
+    return Ok(r?.id)
+}
+
+fn borrow_orelse_unique(opt: Option[DropCounter], fallback: DropCounter) -> i64 {
+    return (opt orelse fallback).id
+}
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    {
+        let res = propagate_err(p1)
+        match res {
+            Ok(_) => assert(false),
+            Err(e) => assert_eq(e.id, 11),
+        }
+    }
+    assert_eq(unsafe { *p1 }, 1)
+
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let ok_r: Result[DropCounter, i64] = Ok(DropCounter { id: 23, drops: p2 })
+        match borrow_ok_copy_err(ok_r) {
+            Ok(v) => assert_eq(v, 23),
+            Err(_) => assert(false),
+        }
+    }
+    assert_eq(unsafe { *p2 }, 1)
+
+    let mut d3 = out_i64()
+    let p3 = d3.as_mut_ptr()
+    let mut d4 = out_i64()
+    let p4 = d4.as_mut_ptr()
+    {
+        let o: Option[DropCounter] = Some(DropCounter { id: 1, drops: p3 })
+        let fb = DropCounter { id: 2, drops: p4 }
+        assert_eq(borrow_orelse_unique(o, fb), 1)
+    }
+    assert_eq(unsafe { *p3 }, 1)
+    assert_eq(unsafe { *p4 }, 1)
+    println("try-unique-ok")
+    return 0
+}
+""", "try_unique_err_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "try-unique-ok")
+
+    def test_w19_f4_catch_borrowed_vs_owned_unique_err(self):
+        res_bad = self.run_check("""
+@unique
+struct DropCounter { id: i64 }
+fn consume(move c: DropCounter) -> i64 { return c.id }
+fn bad() -> i64 {
+    let r: Result[i64, DropCounter] = Err(DropCounter { id: 9 })
+    r catch |e| {
+        let _ = consume(e)
+        0
+    }
+    return 0
+}
+fn main() -> i64 { return bad() }
+""", "catch_borrowed_err_e0713.kova")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertIn("E0713", res_bad.stdout + res_bad.stderr)
+
+        run = self.run_program("""
+import std.ffi.{out_i64}
+import std.io.{println}
+
+@unique
+struct DropCounter {
+    id: i64,
+    drops: *mut i64,
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn consume(move c: DropCounter) -> i64 { return c.id }
+
+fn main() -> i64 {
+    let mut d1 = out_i64()
+    let p1 = d1.as_mut_ptr()
+    let mut v1: i64 = 0
+    {
+        let r: Result[i64, DropCounter] = Err(DropCounter { id: 31, drops: p1 })
+        let out = r catch |e| { consume(move e) }
+        v1 = out
+    }
+    assert_eq(v1, 31)
+    assert_eq(unsafe { *p1 }, 1)
+
+    let mut d2 = out_i64()
+    let p2 = d2.as_mut_ptr()
+    {
+        let r2: Result[i64, DropCounter] = Err(DropCounter { id: 41, drops: p2 })
+        move r2 catch |e| {
+            assert_eq(consume(move e), 41)
+            0
+        }
+    }
+    assert_eq(unsafe { *p2 }, 1)
+    println("catch-unique-ok")
+    return 0
+}
+""", "catch_owned_err_ok.kova")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.strip(), "catch-unique-ok")
+
+
 if __name__ == "__main__":
     unittest.main()
