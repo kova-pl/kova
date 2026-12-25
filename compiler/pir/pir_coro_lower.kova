@@ -32,14 +32,17 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SHR, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN,
     CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE,
     CBPIR_OP_STRING_SUB, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB,
+    CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_UNREACHABLE,
     CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN,
     CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_ERRUNION, CBPIR_PAT_NONE,
     CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
     CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION,
-    CBPIR_TY_FNPTR, CBPIR_TY_I128, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
-    CBPIR_TY_RES, CBPIR_TY_STRING, CBPIR_TY_U8, CBPIR_TY_U128, CBPIR_WRAP_ERR,
+    CBPIR_TY_FNPTR, CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I128,
+    CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TY_RES, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32,
+    CBPIR_TY_U64, CBPIR_TY_U128, CBPIR_TY_USIZE, CBPIR_WRAP_ERR,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
     CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
     CbpirInst, CbpirInternPool, CbpirPod,
@@ -723,6 +726,39 @@ fn emit_child_out_ptr(pool: CbpirInternPool, abi: CoroAbiTypes, plan: PirCoroPla
     return b.c_scalar(pool, 0, abi.t_ptr_void)
 }
 
+fn coro_is_scalar_int_or_ptr_kind(kind: u8) -> bool {
+    return kind == CBPIR_TY_I8 || kind == CBPIR_TY_I16 || kind == CBPIR_TY_I32 ||
+        kind == CBPIR_TY_I64 || kind == CBPIR_TY_ISIZE || kind == CBPIR_TY_U8 ||
+        kind == CBPIR_TY_U16 || kind == CBPIR_TY_U32 || kind == CBPIR_TY_U64 ||
+        kind == CBPIR_TY_USIZE || kind == CBPIR_TY_PTR || kind == CBPIR_TY_PTR_MUT ||
+        kind == CBPIR_TY_REF
+}
+
+fn coerce_suspend_i64_arg(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodBuilder,
+                          val: u32, tid: u32) -> Result[u32, String] {
+    let mut cur = val
+    let mut cur_tid = tid
+    let mut depth: i64 = 0
+    while depth < 8 && cur_tid != CBPIR_NONE && cf_i64(cur_tid) < pool.types.len() {
+        let t = pool.types.index_get(cf_i64(cur_tid))
+        if t.kind != CBPIR_TY_STRUCT || t.extra_len != 1 || cf_i64(t.extra_start) >= pool.fields.len() { break }
+        let f0 = pool.fields.index_get(cf_i64(t.extra_start))
+        if f0.type_id == CBPIR_NONE || coro_is_void_ty(pool, f0.type_id) { break }
+        cur = b.emit(CBPIR_OP_EXTRACT, 0, f0.type_id, cur, 0, 0)
+        cur_tid = f0.type_id
+        depth += 1
+    }
+    if cur_tid != abi.t_i64 {
+        if cur_tid != CBPIR_NONE && cf_i64(cur_tid) < pool.types.len() &&
+            coro_is_scalar_int_or_ptr_kind(pool.types.index_get(cf_i64(cur_tid)).kind) {
+            cur = b.emit(CBPIR_OP_CAST, 0, abi.t_i64, cur, 0, 0)
+        } else {
+            cur = b.c_scalar(pool, 0, abi.t_i64)?
+        }
+    }
+    return Ok(cur)
+}
+
 fn lower_suspend_op(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                     plan: PirCoroPlan, mut rctx: ResumeLowerCtx, mut b: RawPodBuilder,
                     local: u32, ins: CbpirInst) -> Result[u32, String] {
@@ -860,44 +896,96 @@ fn lower_suspend_op(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         raw_arg_tys.push(if coro_is_void_ty(pool, aty) { abi.t_i64 } else { aty })
     }
     if b.is_term() { return Ok(CBPIR_NONE) }
-    let call_args = DomainVec[u32].with_capacity(argc + 2); defer call_args.drop()
-    call_args.push(rctx.p_ctx)
+    let user_args = DomainVec[u32].with_capacity(argc + 1); defer user_args.drop()
     for i in 0..argc {
         if coro_callee_param_is_mut(pool, ins, i) {
             if eval_sites.index_get(i) != rctx.next_site {
                 if let Some(mslot) = plan.mut_arg_addr_slot.get((cf_i64(local) << 20) | i) {
                     let raw_p = b.load_field(rctx.fp, mslot, abi.t_ptr_void)
-                    call_args.push(b.emit(CBPIR_OP_BITCAST, 0, raw_arg_tys.index_get(i), raw_p, 0, 0))
+                    user_args.push(b.emit(CBPIR_OP_BITCAST, 0, raw_arg_tys.index_get(i), raw_p, 0, 0))
                 } else {
-                    call_args.push(eval_vals.index_get(i))
+                    user_args.push(eval_vals.index_get(i))
                 }
             } else {
-                call_args.push(eval_vals.index_get(i))
+                user_args.push(eval_vals.index_get(i))
             }
         } else if eval_sites.index_get(i) != rctx.next_site {
-            call_args.push(reload_if_moved(pool, plan, rctx, b, orig_aids.index_get(i), eval_vals.index_get(i), eval_blks.index_get(i)))
+            user_args.push(reload_if_moved(pool, plan, rctx, b, orig_aids.index_get(i), eval_vals.index_get(i), eval_blks.index_get(i)))
         } else {
-            call_args.push(eval_vals.index_get(i))
+            user_args.push(eval_vals.index_get(i))
         }
     }
-    call_args.push(emit_child_out_ptr(pool, abi, plan, rctx, b, child_slot)?)
+    let out_ptr = emit_child_out_ptr(pool, abi, plan, rctx, b, child_slot)?
+    let call_args = DomainVec[u32].with_capacity(argc + 4); defer call_args.drop()
+    let norm_arg_tys = DomainVec[u32].with_capacity(argc + 2); defer norm_arg_tys.drop()
+    call_args.push(rctx.p_ctx)
 
     let mut target_fn: u32 = CBPIR_NONE
     let op_rt_name = coro_suspend_opcode_init_name(op)
     if op_rt_name != "" {
-        target_fn = coro_get_or_declare_rt_init(pool, abi, rt, op_rt_name, raw_arg_tys)?
-    } else if (ins.flags & CBPIR_IF_AUX_A) != 0 {
-        target_fn = coro_get_or_declare_rt_init(pool, abi, rt, coro_runtime_sl_init_name(pool.sym_str(ins.op2)), raw_arg_tys)?
-    } else {
-        let cid = cf_i64(ins.op2)
-        if cid >= 0 && cid < rctx.sl_init_map.len() && rctx.sl_init_map.index_get(cid) != CBPIR_NONE {
-            target_fn = rctx.sl_init_map.index_get(cid)
+        if op == CBPIR_OP_SUSPEND_YIELD {
+            // keel_sl_yield_init(ctx, out) takes 0 user arguments.
+        } else if op == CBPIR_OP_SUSPEND_SLEEP {
+            // keel_sl_io_reactor_sleep_init(ctx, reactor: i64, ns: i64, out) requires
+            // exactly 2 i64 user arguments; 1-arg `sleep(dur)` uses default reactor 0.
+            let reactor_v = if user_args.len() >= 2 {
+                coerce_suspend_i64_arg(pool, abi, b, user_args.index_get(0), raw_arg_tys.index_get(0))?
+            } else {
+                b.c_scalar(pool, 0, abi.t_i64)?
+            }
+            let ns_v = if user_args.len() >= 2 {
+                coerce_suspend_i64_arg(pool, abi, b, user_args.index_get(1), raw_arg_tys.index_get(1))?
+            } else if user_args.len() == 1 {
+                coerce_suspend_i64_arg(pool, abi, b, user_args.index_get(0), raw_arg_tys.index_get(0))?
+            } else {
+                b.c_scalar(pool, 0, abi.t_i64)?
+            }
+            call_args.push(reactor_v)
+            call_args.push(ns_v)
+            norm_arg_tys.push(abi.t_i64)
+            norm_arg_tys.push(abi.t_i64)
+        } else if op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND {
+            // keel_sl_chan_{recv,send}_init(ctx, channel: i64, arg: i64, out) requires 2 i64 args.
+            let a0 = if user_args.len() >= 1 {
+                coerce_suspend_i64_arg(pool, abi, b, user_args.index_get(0), raw_arg_tys.index_get(0))?
+            } else {
+                b.c_scalar(pool, 0, abi.t_i64)?
+            }
+            let a1 = if user_args.len() >= 2 {
+                coerce_suspend_i64_arg(pool, abi, b, user_args.index_get(1), raw_arg_tys.index_get(1))?
+            } else {
+                b.c_scalar(pool, 0, abi.t_i64)?
+            }
+            call_args.push(a0)
+            call_args.push(a1)
+            norm_arg_tys.push(abi.t_i64)
+            norm_arg_tys.push(abi.t_i64)
         } else {
-            let cf = pool.funcs.index_get(cid)
-            let mut rname = coro_runtime_sl_init_name(pool.sym_str(cf.name_sym))
-            if rname == "" { rname = coro_runtime_sl_init_name(pool.sym_str(cf.link_sym)) }
-            if rname == "" { rname = pool.sym_str(cf.link_sym) + "$sl_init" }
-            target_fn = coro_get_or_declare_rt_init(pool, abi, rt, rname, raw_arg_tys)?
+            for i in 0..user_args.len() {
+                call_args.push(user_args.index_get(i))
+                norm_arg_tys.push(raw_arg_tys.index_get(i))
+            }
+        }
+        call_args.push(out_ptr)
+        target_fn = coro_get_or_declare_rt_init(pool, abi, rt, op_rt_name, norm_arg_tys)?
+    } else {
+        for i in 0..user_args.len() {
+            call_args.push(user_args.index_get(i))
+        }
+        call_args.push(out_ptr)
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            target_fn = coro_get_or_declare_rt_init(pool, abi, rt, coro_runtime_sl_init_name(pool.sym_str(ins.op2)), raw_arg_tys)?
+        } else {
+            let cid = cf_i64(ins.op2)
+            if cid >= 0 && cid < rctx.sl_init_map.len() && rctx.sl_init_map.index_get(cid) != CBPIR_NONE {
+                target_fn = rctx.sl_init_map.index_get(cid)
+            } else {
+                let cf = pool.funcs.index_get(cid)
+                let mut rname = coro_runtime_sl_init_name(pool.sym_str(cf.name_sym))
+                if rname == "" { rname = coro_runtime_sl_init_name(pool.sym_str(cf.link_sym)) }
+                if rname == "" { rname = pool.sym_str(cf.link_sym) + "$sl_init" }
+                target_fn = coro_get_or_declare_rt_init(pool, abi, rt, rname, raw_arg_tys)?
+            }
         }
     }
     let child = b.call_fn(pool, target_fn, call_args, abi.t_ptr_void, false)?
