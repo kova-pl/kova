@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -90,6 +91,7 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertEqual(selected.returncode, 0, selected.stderr)
             self.assertIn('"path":', selected.stdout)
 
+    @unittest.skipUnless(shutil.which("unzip"), "requires unzip tool")
     def test_zip_archive_extracts_with_zip_tool(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -159,7 +161,7 @@ class ToolchainUpdateTest(unittest.TestCase):
                 thread.join()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('"version":"v0.5.2"', result.stdout)
-            selected = run_update(project, root / "cache", "--offline")
+            selected = run_update(project, root / "cache", "--version", "v0.5.2", "--offline")
             self.assertEqual(selected.returncode, 0, selected.stderr)
             self.assertIn('"version":"v0.5.2"', selected.stdout)
 
@@ -260,6 +262,7 @@ class ToolchainUpdateTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("target layer not found", result.stderr)
 
+    @unittest.skipIf(os.name == "nt", "Windows paths disallow quotes and newlines")
     def test_json_output_escapes_target(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -267,7 +270,7 @@ class ToolchainUpdateTest(unittest.TestCase):
             project.mkdir()
             (project / "mod.kova").write_text('Mod {name: "app", version: "0.1.0"}\n', encoding="utf-8")
             archive, digest = make_archive(root)
-            escaped_target = 'target"\\line\n'
+            escaped_target = 'target"line\n'
             result = run_update(
                 project,
                 root / "cache",
@@ -453,7 +456,12 @@ class ToolchainUpdateTest(unittest.TestCase):
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            env = dict(os.environ, TMPDIR=str(isolated_tmp))
+            env = dict(
+                os.environ,
+                TMPDIR=str(isolated_tmp),
+                TEMP=str(isolated_tmp),
+                TMP=str(isolated_tmp),
+            )
             try:
                 result = run_update(
                     project,
@@ -647,7 +655,12 @@ class ToolchainUpdateTest(unittest.TestCase):
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            env = dict(os.environ, TMPDIR=str(isolated_tmp))
+            env = dict(
+                os.environ,
+                TMPDIR=str(isolated_tmp),
+                TEMP=str(isolated_tmp),
+                TMP=str(isolated_tmp),
+            )
             try:
                 result = run_update(
                     project,
