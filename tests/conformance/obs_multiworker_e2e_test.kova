@@ -21,7 +21,7 @@ import stage1.diagnostics.live_causal_diag.{
     BehaviorFingerprint, ObsBuildTier, ObsDiffThresholds, ObsOnlineIntensity,
     ObsOperationKind, ObsPermissionLevel, QuiescenceCheckInput, RetentionFact,
     SlowSpanNode, WaitChainFact, WorkerIpcIngestStats, check_obs_permission, compute_obs_diff,
-    ingest_worker_ipc_output, run_why_not_quiescent, run_why_retained,
+    compute_obs_diff_versioned, ingest_worker_ipc_output, run_why_not_quiescent, run_why_retained,
     run_why_slow, run_why_waiting,
 }
 import stage1.obs_capture_session.{
@@ -874,4 +874,122 @@ fn test_hindsight_rotating_workers_dropped_ranges_bounded() -> void {
     let snap = hr.trigger_snapshot("bounded_check", 100000000000)
     check(byte_len(snap.snapshot_json) < 65536, "snapshot_json must remain strictly bounded (< 65536 bytes)")
     hr.destroy()
+}
+
+@io
+@test("KOV-1888 live_causal_diag: clock drift, broken edge candidate/unknown, traceable evidence_refs, and incompatible diff refusal")
+fn test_live_causal_diag_honesty_and_versioned_diff() -> void {
+    let perm = ObsPermissionLevel.ReadOnlyQuery
+    let tier = ObsBuildTier.ReleaseTier
+    let intensity = ObsOnlineIntensity.AlwaysOnLight
+    let empty_drops = Vec[DroppedRange].new()
+
+    // 1a. Healthy lock convoy (upstream owner parked earlier: 300 < 500) must NOT false-positive as clock drift!
+    let mut convoy_facts = Vec[WaitChainFact].new()
+    convoy_facts.push(WaitChainFact {
+        fact_id: "wf-convoy-1",
+        waiter_id: "task-1",
+        target_resource_id: "mutex-9",
+        owner_id: "task-2",
+        wait_category: "mutex_lock",
+        worker_id: 0,
+        worker_pid: 4001,
+        since_mono_ns: 500,
+        recovery_condition: "task-2 releases mutex-9",
+    })
+    convoy_facts.push(WaitChainFact {
+        fact_id: "wf-convoy-2",
+        waiter_id: "task-2",
+        target_resource_id: "mutex-10",
+        owner_id: "task-3",
+        wait_category: "mutex_lock",
+        worker_id: 1,
+        worker_pid: 4002,
+        since_mono_ns: 300,
+        recovery_condition: "task-3 releases mutex-10",
+    })
+    let cv = run_why_waiting(perm, tier, intensity, "b-convoy", "e-1", 1, "task-1", convoy_facts.as_slice(), empty_drops.as_slice())
+    check(result_status_name(cv.status) == "ok", "healthy lock convoy must succeed as Ok")
+    check(contains(cv.report_json, "confirmed_causal"), "healthy lock convoy must classify as confirmed_causal")
+    check(contains(cv.report_json, "clock_drift_detected\\\":false"), "healthy lock convoy must not flag clock_drift_detected")
+    check(contains(cv.report_json, "evidence_refs") && contains(cv.report_json, "wf-convoy-1"), "must carry traceable evidence_refs")
+    convoy_facts.drop()
+
+    // 1b. True clock anomaly (negative monotonic timestamp) -> clock_drift_degraded + low confidence + Partial.
+    let mut drift_facts = Vec[WaitChainFact].new()
+    drift_facts.push(WaitChainFact {
+        fact_id: "wf-drift-1",
+        waiter_id: "task-1",
+        target_resource_id: "mutex-9",
+        owner_id: "task-2",
+        wait_category: "mutex_lock",
+        worker_id: 0,
+        worker_pid: 4001,
+        since_mono_ns: -50,
+        recovery_condition: "task-2 releases mutex-9",
+    })
+    let dr = run_why_waiting(perm, tier, intensity, "b-drift", "e-1", 1, "task-1", drift_facts.as_slice(), empty_drops.as_slice())
+    check(result_status_name(dr.status) == "partial", "clock drift must downgrade why_waiting to Partial")
+    check(contains(dr.report_json, "clock_drift_degraded"), "clock drift must classify as clock_drift_degraded")
+    check(contains(dr.report_json, "clock_drift_detected\\\":true"), "clock drift must set clock_drift_detected=true")
+    check(contains(dr.report_json, "evidence_refs"), "must carry structured traceable evidence_refs")
+    check(contains(dr.report_json, "wf-drift-1"), "evidence_refs must jump back to wf-drift-1")
+    drift_facts.drop()
+
+    // 2. Missing owner edge -> candidate (never confirmed_causal).
+    let mut broken_facts = Vec[WaitChainFact].new()
+    broken_facts.push(WaitChainFact {
+        fact_id: "wf-broken-1",
+        waiter_id: "task-9",
+        target_resource_id: "chan-4",
+        owner_id: "",
+        wait_category: "channel_recv",
+        worker_id: 0,
+        worker_pid: 4001,
+        since_mono_ns: 100,
+        recovery_condition: "sender pushes to chan-4",
+    })
+    let br = run_why_waiting(perm, tier, intensity, "b-broken", "e-1", 1, "task-9", broken_facts.as_slice(), empty_drops.as_slice())
+    check(result_status_name(br.status) == "partial", "missing owner edge must make why_waiting Partial")
+    check(contains(br.report_json, "candidate"), "missing owner edge must classify as candidate")
+    check(!contains(br.report_json, "confirmed_causal"), "missing owner edge must never claim confirmed_causal")
+    broken_facts.drop()
+
+    // 3. Incompatible schema / build versions in compute_obs_diff_versioned -> refused, delta:null!
+    let stable = BehaviorFingerprint {
+        build_id: "build-a",
+        code_epoch: "epoch-1",
+        sample_requests: 100,
+        alloc_bytes_per_req: 1024,
+        alloc_count_per_req: 2,
+        suspends_per_req: 1,
+        implicit_copies_per_req: 0,
+        quiescence_p95_us: 50,
+        p99_latency_us: 200,
+    }
+    let canary_other = BehaviorFingerprint {
+        build_id: "build-b",
+        code_epoch: "epoch-2",
+        sample_requests: 100,
+        alloc_bytes_per_req: 8192,
+        alloc_count_per_req: 9,
+        suspends_per_req: 5,
+        implicit_copies_per_req: 4,
+        quiescence_p95_us: 900,
+        p99_latency_us: 3000,
+    }
+    let thr = ObsDiffThresholds.default_ci_v1()
+    let bad_schema = compute_obs_diff_versioned(perm, tier, ObsOnlineIntensity.Off, stable, stable, 2, 3, true, thr)
+    check(result_status_name(bad_schema.status) == "unsupported", "schema mismatch must be refused as Unsupported")
+    check(bad_schema.error_code == "INCOMPATIBLE_SCHEMA_VERSION", "must report INCOMPATIBLE_SCHEMA_VERSION")
+    check(contains(bad_schema.diff_json, "\"refused\":true"), "must mark refused=true")
+    check(contains(bad_schema.diff_json, "\"delta\":null"), "must forbid deterministic numeric delta")
+
+    let bad_build = compute_obs_diff_versioned(perm, tier, ObsOnlineIntensity.Off, stable, canary_other, 2, 2, true, thr)
+    check(result_status_name(bad_build.status) == "unsupported", "build mismatch must be refused when require_same_build=true")
+    check(bad_build.error_code == "INCOMPATIBLE_BUILD_VERSION", "must report INCOMPATIBLE_BUILD_VERSION")
+    check(contains(bad_build.diff_json, "\"delta\":null"), "must forbid deterministic numeric delta on build mismatch")
+
+    empty_drops.drop()
+    println("[PASS] Test 10: KOV-1888 live_causal_diag honesty & versioned diff refusal")
 }
