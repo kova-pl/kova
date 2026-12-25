@@ -663,12 +663,14 @@ fn fetch_write_named_lock(root: String, name: String, lock: FetchLock) -> Result
     fs.write_atomic(name, text) catch { return Err("cannot atomically write " + name) }; return Ok(void)
 }
 
+struct FetchImportEdge { importer: String, alias: String, package: String, }
 struct FetchState {
     root: String, cache: String, global: bool, options: FetchOptions, prior: FetchLock,
     result: FetchLock, sources: DomainVec[DependencySource], candidate_sources: DomainVec[DependencySource], candidate_entries: DomainVec[FetchLockEntry], visiting: DomainVec[String], selected: DomainVec[String], links: DomainVec[ManifestEntry],
     solver_requirements: DomainVec[solver.SolverRequirement], solver_candidates: DomainVec[solver.SolverCandidate],
     solver_candidate_identities: DomainVec[String],
     grant_chain: DomainVec[String],
+    import_edges: DomainVec[FetchImportEdge],
     root_package: String = "", root_links_native: String = "",
     candidate_identity_error: String = "",
     load_manifest: Option[fn(String) -> Result[FetchManifest, String]] = None,
@@ -683,7 +685,7 @@ pub fn loaded_dependency_sources_destroy(value: LoadedDependencySources) {
 fn fetch_state_destroy(state: FetchState) {
     let result = state.result; let sources = state.sources; let candidate_sources = state.candidate_sources; let candidate_entries = state.candidate_entries; let visiting = state.visiting; let selected = state.selected; let links = state.links
     let requirements = state.solver_requirements; let candidates = state.solver_candidates; let identities = state.solver_candidate_identities
-    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); let mut s = 0; while s < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(s).staging); s += 1 }; dependency_sources_destroy(candidate_sources); let mut j = 0; while j < candidate_entries.len() { fetch_lock_entry_destroy(candidate_entries.index_get(j)); j += 1 }; candidate_entries.drop(); visiting.drop(); selected.drop(); requirements.drop(); identities.drop(); state.grant_chain.drop()
+    links.drop(); fetch_lock_destroy(result); dependency_sources_destroy(sources); let mut s = 0; while s < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(s).staging); s += 1 }; dependency_sources_destroy(candidate_sources); let mut j = 0; while j < candidate_entries.len() { fetch_lock_entry_destroy(candidate_entries.index_get(j)); j += 1 }; candidate_entries.drop(); visiting.drop(); selected.drop(); requirements.drop(); identities.drop(); state.grant_chain.drop(); state.import_edges.drop()
     let mut i = 0; while i < candidates.len() { candidates.index_get(i).dependencies.drop(); i += 1 }; candidates.drop()
 }
 fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[FetchState, String] {
@@ -705,7 +707,7 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
     } else { build_cache_root_path(host_path_join(root, ".kova-cache"))? }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), candidate_sources: DomainVec[DependencySource].new(), candidate_entries: DomainVec[FetchLockEntry].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new(),
-        solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new(), solver_candidate_identities: DomainVec[String].new(), grant_chain: DomainVec[String].new() })
+        solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new(), solver_candidate_identities: DomainVec[String].new(), grant_chain: DomainVec[String].new(), import_edges: DomainVec[FetchImportEdge].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch {
@@ -889,8 +891,7 @@ fn fetch_requester(manifest: DomainBuildManifest, dep: DomainDependency) -> Stri
 }
 
 fn fetch_dependency_selection_key(dep: DomainDependency) -> String {
-    let workspace_alias = match dep.workspace_alias { Some(value) => value, None => "" }
-    return dep.package + "|" + dep.version + "|" + f"{dep.fingerprint}" + "|" + dep.path + "|" + dep.url + "|" + dep.git + "|" + dep.rev + "|" + dep.git_tag + "|" + dep.git_branch + "|" + dep.subdir + "|" + dep.hash + "|" + (if dep.lazy { "true" } else { "false" }) + "|" + workspace_alias + "|" + fetch_options_json(dep.options)
+    return (if dep.lazy { "true" } else { "false" }) + "|" + fetch_options_json(dep.options)
 }
 
 fn fetch_solver_add_requirement(mut state: FetchState, dep: DomainDependency) -> Result[void, String] {
@@ -988,14 +989,14 @@ fn fetch_solver_apply(mut state: FetchState) -> Result[void, String] {
         entry.version = version
         let mut dependency_index = 0
         while dependency_index < entry.dependencies.len() {
-            let dep = entry.dependencies.index_get(dependency_index); let mut source_index = 0
-            while source_index < state.sources.len() {
-                let source = state.sources.index_get(source_index)
-                if source.importer == entry.name && source.alias == dep.name {
-                    let Some(selected) = fetch_solver_selected(result, source.package) else { return Err("solver omitted package " + source.package) }
+            let dep = entry.dependencies.index_get(dependency_index); let mut edge_index = 0
+            while edge_index < state.import_edges.len() {
+                let edge = state.import_edges.index_get(edge_index)
+                if edge.importer == entry.name && edge.alias == dep.name {
+                    let Some(selected) = fetch_solver_selected(result, edge.package) else { return Err("solver omitted package " + edge.package) }
                     entry.dependencies.set(dependency_index, ManifestEntry { name: dep.name, value: selected }); break
                 }
-                source_index += 1
+                edge_index += 1
             }
             dependency_index += 1
         }
@@ -1086,6 +1087,7 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
             if prior.selection_metadata != selection_metadata {
                 return Err(fetch_version_conflict(package.name, prior.manifest.version, prior.requester, package.version, requester))
             }
+            state.import_edges.push(FetchImportEdge { importer: importer.name, alias: dep.alias, package: package.name })
             return Ok(package.version)
         }
         existing += 1
@@ -1096,6 +1098,7 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
     retain_staging = true
     state.candidate_entries.push(move entry)
     owned = false
+    state.import_edges.push(FetchImportEdge { importer: importer.name, alias: dep.alias, package: package.name })
     state.candidate_sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package,
         importer: importer.name, requester: requester, selection_metadata: selection_metadata, candidate_identity: candidate_identity, staging: staging }); package_owned = false
     return Ok(package.version)
@@ -1181,7 +1184,7 @@ pub fn load_dependency_sources(project: String) -> Result[LoadedDependencySource
     defer { let result = state.result; let visiting = state.visiting; let selected = state.selected; let links = state.links; let identities = state.solver_candidate_identities
         let requirements = state.solver_requirements; let candidates = state.solver_candidates
         let candidate_sources = state.candidate_sources; let candidate_entries = state.candidate_entries
-        links.drop(); fetch_lock_destroy(result); visiting.drop(); selected.drop(); requirements.drop(); identities.drop(); state.grant_chain.drop(); if !transfer { dependency_sources_destroy(state.sources) }; let mut staged = 0; while staged < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(staged).staging); staged += 1 }; dependency_sources_destroy(candidate_sources)
+        links.drop(); fetch_lock_destroy(result); visiting.drop(); selected.drop(); requirements.drop(); identities.drop(); state.grant_chain.drop(); state.import_edges.drop(); if !transfer { dependency_sources_destroy(state.sources) }; let mut staged = 0; while staged < candidate_sources.len() { fetch_discard_staging(state, candidate_sources.index_get(staged).staging); staged += 1 }; dependency_sources_destroy(candidate_sources)
         let mut candidate_index = 0; while candidate_index < candidates.len() { candidates.index_get(candidate_index).dependencies.drop(); candidate_index += 1 }; candidates.drop()
         let mut i = 0; while i < candidate_entries.len() { fetch_lock_entry_destroy(candidate_entries.index_get(i)); i += 1 }; candidate_entries.drop() }
     let deps = fetch_visit(state, root, manifest, selections, "")?; deps.drop(); fetch_solver_apply(state)?

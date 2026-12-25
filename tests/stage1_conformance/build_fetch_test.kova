@@ -119,6 +119,7 @@ fn main() -> i64 {
         test_fetch_git_sha256(root, fs)
         test_fetch_checkout_failures(root, fs)
         test_fetch_cache_parent_resolution(root, fs)
+        test_fetch_diamond_dependencies(root, fs)
     }
     test_fetch_heap_ownership_roundtrip()
     println("build fetch conformance PASS"); return 0
@@ -732,4 +733,59 @@ fn test_fetch_heap_ownership_roundtrip() {
     let loaded = fetch_must(load_dependency_sources(root + "/app"))
     defer loaded_dependency_sources_destroy(loaded)
     assert_eq(loaded.sources.len(), 2)
+}
+
+fn test_fetch_diamond_dependencies(root: String, fs: BuildCacheFs) {
+    let handle = unsafe { keel_fs_os_open(root) }; defer { unsafe { keel_fs_os_destroy(handle) } }
+    defer { fetch_remove_tree(root, fs, handle, "diamond", 0) }
+    fetch_fixture_dir(fs, "diamond/app")
+    fetch_fixture_dir(fs, "diamond/lib_a")
+    fetch_fixture_dir(fs, "diamond/sub/lib_b")
+    fetch_fixture_dir(fs, "diamond/shared")
+    fetch_write(fs, "diamond/shared/mod.kova", "Mod {name: \"shared\", version: \"1.2.0\"}")
+    fetch_write(fs, "diamond/shared/lib.kova", "pub fn id() -> i64 { return 120 }")
+    fetch_write(fs, "diamond/lib_a/mod.kova", "Mod {name: \"lib_a\", version: \"1.0.0\", deps: {shared: {path: \"../shared\", version: \">=1.0.0\"}}}")
+    fetch_write(fs, "diamond/sub/lib_b/mod.kova", "Mod {name: \"lib_b\", version: \"1.0.0\", deps: {shared: {path: \"../../shared\", version: \"^1.2.0\"}}}")
+    fetch_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {lib_a: {path: \"../lib_a\"}, lib_b: {path: \"../sub/lib_b\"}}}")
+    let online = FetchOptions { update: false, offline: false }
+    fetch_ok(fetch_dependencies(root + "/diamond/app", online))
+    let h_a = fetch_must(fetch_package_digest(root + "/diamond/lib_a", false))
+    let h_b = fetch_must(fetch_package_digest(root + "/diamond/sub/lib_b", false))
+    let h_s = fetch_must(fetch_package_digest(root + "/diamond/shared", false))
+    let expected = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"lib_a\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_a) + ",\"url\":\"path:../lib_a\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"shared\":\"1.2.0\"}},\n" +
+        "    {\"name\":\"lib_b\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_b) + ",\"url\":\"path:../sub/lib_b\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"shared\":\"1.2.0\"}},\n" +
+        "    {\"name\":\"shared\",\"vers\":\"1.2.0\",\"hash\":" + build_quote(h_s) + ",\"url\":\"path:../shared\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n" +
+        "  ]\n}\n"
+    assert_eq(fetch_fixture_read(fs, "diamond/app/kova.lock"), expected)
+    let loaded = fetch_must(load_dependency_sources(root + "/diamond/app"))
+    defer loaded_dependency_sources_destroy(loaded)
+    assert_eq(loaded.sources.len(), 3)
+
+    // Multi-candidate diamond upgrade: lib_a (alias sh_a) and lib_b (alias sh_b) both point at shared@1.2.0
+    // with range >=1.0.0 <3.0.0, while lib_c introduces shared@2.0.0 selected by PubGrub.
+    fetch_fixture_dir(fs, "diamond/shared_v2")
+    fetch_fixture_dir(fs, "diamond/lib_c")
+    fetch_write(fs, "diamond/shared_v2/mod.kova", "Mod {name: \"shared\", version: \"2.0.0\"}")
+    fetch_write(fs, "diamond/shared_v2/lib.kova", "pub fn id() -> i64 { return 200 }")
+    fetch_write(fs, "diamond/lib_a/mod.kova", "Mod {name: \"lib_a\", version: \"1.0.0\", deps: {sh_a: {package: \"shared\", path: \"../shared\", version: \">=1.0.0 <3.0.0\"}}}")
+    fetch_write(fs, "diamond/sub/lib_b/mod.kova", "Mod {name: \"lib_b\", version: \"1.0.0\", deps: {sh_b: {package: \"shared\", path: \"../../shared\", version: \">=1.0.0 <3.0.0\"}}}")
+    fetch_write(fs, "diamond/lib_c/mod.kova", "Mod {name: \"lib_c\", version: \"1.0.0\", deps: {sh_c: {package: \"shared\", path: \"../shared_v2\", version: \">=2.0.0 <3.0.0\"}}}")
+    fetch_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {lib_a: {path: \"../lib_a\"}, lib_b: {path: \"../sub/lib_b\"}, lib_c: {path: \"../lib_c\"}}}")
+    fetch_ok(fetch_dependencies(root + "/diamond/app", online))
+    let h_a2 = fetch_must(fetch_package_digest(root + "/diamond/lib_a", false))
+    let h_b2 = fetch_must(fetch_package_digest(root + "/diamond/sub/lib_b", false))
+    let h_c2 = fetch_must(fetch_package_digest(root + "/diamond/lib_c", false))
+    let h_s2 = fetch_must(fetch_package_digest(root + "/diamond/shared_v2", false))
+    let expected_up = "{\n  \"lock_version\": 1,\n  \"packages\": [\n" +
+        "    {\"name\":\"lib_a\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_a2) + ",\"url\":\"path:../lib_a\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_a\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"lib_b\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_b2) + ",\"url\":\"path:../sub/lib_b\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_b\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"lib_c\",\"vers\":\"1.0.0\",\"hash\":" + build_quote(h_c2) + ",\"url\":\"path:../lib_c\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{\"sh_c\":\"2.0.0\"}},\n" +
+        "    {\"name\":\"shared\",\"vers\":\"2.0.0\",\"hash\":" + build_quote(h_s2) + ",\"url\":\"path:../shared_v2\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n" +
+        "  ]\n}\n"
+    assert_eq(fetch_fixture_read(fs, "diamond/app/kova.lock"), expected_up)
+
+    // Conflicting lazy flags on the same candidate must still fail.
+    fetch_write(fs, "diamond/app/mod.kova", "Mod {name: \"dapp\", version: \"0.1.0\", deps: {one: {package: \"shared\", path: \"../shared\", lazy: true}, two: {package: \"shared\", path: \"../shared\", lazy: false}}}")
+    fetch_bad(fetch_dependencies(root + "/diamond/app", online), "conflicting dependency selections")
 }
