@@ -1,24 +1,15 @@
 package compiler_opt_hpb_probe_cache
 
+import stage1.driver_environment.{DriverSavedEnv, driver_env_set, driver_env_restore}
 import stage1.host_project_build_manifest.{HpbLink}
 import stage1.host_project_build_link.{hpb_new_link, hpb_link_destroy, hpb_compile_c}
 import stage1.storage.vec.{DomainVec}
+import std.fs.{OsFs}
+import std.mem.{ByteSize}
+import std.os.{host_os, temp_dir}
 import std.process.{Cmd}
 import std.text.{byte_len, find_byte_offset}
 import std.time.{Duration}
-
-extern "C" fn keel_rt_host_os() -> String
-extern "C" fn keel_make_temp_dir(prefix: String) -> String
-extern "C" fn keel_remove_dir(path: String) -> i64
-extern "C" fn keel_fs_os_open(path: String) -> i64
-extern "C" fn keel_fs_os_destroy(fs: i64)
-extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
-extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
-extern "C" fn kova_rt_fs_os_remove_all(fs: i64, path: String) -> i64
-extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
-extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
-extern "C" fn keel_env_get(key: String) -> String
 
 fn count_substr(haystack: String, needle: String) -> i64 {
     let nlen = byte_len(needle)
@@ -50,26 +41,22 @@ fn chmod_exec(path: String) -> Result[void, String] {
 
 @test("hpb_compile_c caches tool --version and cxx library probes per HpbLink session while keeping -E preprocessing")
 fn test_hpb_session_probe_cache() -> Result[void, String] {
-    let host_os = unsafe { keel_rt_host_os() }
-    if host_os == "windows" { return Ok(void) }
+    let os_name = host_os()
+    if os_name == "windows" { return Ok(void) }
 
-    let root = unsafe { keel_make_temp_dir("kova-hpb-probe-cache.") }
-    if root == "" { return Err("failed to create temp dir") }
-    defer { let _ = unsafe { keel_remove_dir(root) } }
+    let base_root = temp_dir()
+    let base_fs = OsFs.open(base_root) catch { return Err("failed to open temp root") }
+    defer base_fs.destroy()
+    let sub = base_fs.temp_dir() catch { return Err("failed to create temp dir") }
+    defer { let _ = base_fs.remove_all(sub) }
 
-    let fs = unsafe { keel_fs_os_open(root) }
-    if fs == 0 { return Err("failed to open temp dir") }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    defer {
-        let _ = unsafe { kova_rt_fs_os_remove_all(fs, "cache") }
-        let _ = unsafe { kova_rt_fs_os_remove_all(fs, "src") }
-        let _ = unsafe { kova_rt_fs_os_remove_all(fs, "fake_cxx.sh") }
-        let _ = unsafe { kova_rt_fs_os_remove_all(fs, "probe.log") }
-    }
+    let root = base_root + "/" + sub
+    let fs = OsFs.open(root) catch { return Err("failed to open temp dir") }
+    defer fs.destroy()
 
-    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "cache") }, 0)
-    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "cache/scratch") }, 0)
-    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "src") }, 0)
+    fs.mkdir_all("cache") catch { return Err("failed to create cache dir") }
+    fs.mkdir_all("cache/scratch") catch { return Err("failed to create scratch dir") }
+    fs.mkdir_all("src") catch { return Err("failed to create src dir") }
 
     let log_path = root + "/probe.log"
     let wrapper_path = root + "/fake_cxx.sh"
@@ -96,17 +83,17 @@ fn test_hpb_session_probe_cache() -> Result[void, String] {
         "  if [ \"$a\" != \"-Qunused-arguments\" ]; then args=\"$args '$a'\"; fi\n" +
         "done\n" +
         "eval exec \"$real_cxx\" $args\n"
-    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "fake_cxx.sh", wrapper) }, 0)
+    fs.write_atomic("fake_cxx.sh", wrapper) catch { return Err("failed to write fake_cxx.sh") }
     chmod_exec(wrapper_path)?
 
     for i in 0..5 {
         let code = f"extern \"C\" int hpb_unit_{i}(int x) {{ return x + {i}; }}\n"
-        assert_eq(unsafe { keel_fs_os_write_atomic(fs, f"src/u{i}.cpp", code) }, 0)
+        fs.write_atomic(f"src/u{i}.cpp", code) catch { return Err("failed to write cpp unit") }
     }
 
-    let prev_cxx = unsafe { keel_env_get("KOVA_CXX") }
-    assert_eq(unsafe { keel_rt_host_setenv("KOVA_CXX", wrapper_path) }, 0)
-    defer { if prev_cxx == "" { let _ = unsafe { keel_rt_host_unsetenv("KOVA_CXX") } } else { let _ = unsafe { keel_rt_host_setenv("KOVA_CXX", prev_cxx) } } }
+    let saved_env = DomainVec[DriverSavedEnv].new()
+    defer driver_env_restore(saved_env)
+    driver_env_set(saved_env, "KOVA_CXX", wrapper_path)?
 
     let link = hpb_new_link()
     defer hpb_link_destroy(link)
@@ -129,7 +116,7 @@ fn test_hpb_session_probe_cache() -> Result[void, String] {
 
     assert_eq(link.objects.len(), 5)
 
-    let log_text = unsafe { keel_fs_os_read_string(fs, "probe.log", 1048576) }
+    let log_text = fs.read_to_string("probe.log", ByteSize.b(1048576)) catch { return Err("failed to read probe.log") }
     let version_calls = count_substr(log_text, "--version")
     let print_file_calls = count_substr(log_text, "-print-file-name=")
     let preprocess_calls = count_substr(log_text, " -E ")
@@ -138,7 +125,7 @@ fn test_hpb_session_probe_cache() -> Result[void, String] {
     // Session-level probe caching: --version called once (not 5x), -print-file-name= called at most 2x (not 10x).
     assert_eq(version_calls, 1)
     assert_msg(print_file_calls <= 2, f"expected <= 2 library probes, got {print_file_calls}")
-    if host_os == "macos" {
+    if os_name == "macos" {
         let no_typed_probe_calls = count_substr(log_text, "-fno-typed-cxx-new-delete -x c++ -fsyntax-only")
         assert_msg(no_typed_probe_calls <= 1, f"expected <= 1 no-typed-new-delete probes, got {no_typed_probe_calls}")
     }

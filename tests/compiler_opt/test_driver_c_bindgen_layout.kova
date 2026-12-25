@@ -4,17 +4,11 @@ import stage1.driver_c_bindgen.{
     CHeaderExport, CHeaderField, CHeaderRecord, driver_emit_c_header,
 }
 import stage1.storage.vec.{DomainVec}
+import std.fs.{OsFs}
+import std.os.{host_os, temp_dir}
 import std.process.{Cmd}
 import std.text.{contains}
 import std.time.{Duration}
-
-extern "C" fn keel_rt_host_os() -> String
-extern "C" fn keel_make_temp_dir(prefix: String) -> String
-extern "C" fn keel_remove_dir(path: String) -> i64
-extern "C" fn keel_fs_os_open(path: String) -> i64
-extern "C" fn keel_fs_os_destroy(fs: i64)
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
-extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 
 fn destroy_records(records: DomainVec[CHeaderRecord]) {
     for r in records {
@@ -52,20 +46,18 @@ fn find_c11_compiler() -> Option[String] {
 }
 
 fn run_c11_syntax_check(compiler: String, header: String) -> Result[i64, String] {
-    let dir = unsafe { keel_make_temp_dir("kova-c-bindgen-layout.") }
-    if dir == "" { return Err("failed to create temp dir") }
-    defer { let _ = unsafe { keel_remove_dir(dir) } }
-    let fs = unsafe { keel_fs_os_open(dir) }
-    if fs == 0 { return Err("failed to open temp dir") }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let base_root = temp_dir()
+    let base_fs = OsFs.open(base_root) catch { return Err("failed to open temp root") }
+    defer base_fs.destroy()
+    let sub = base_fs.temp_dir() catch { return Err("failed to create temp dir") }
+    defer { let _ = base_fs.remove_all(sub) }
 
-    let rc1 = unsafe { keel_fs_os_write_atomic(fs, "test.h", header) }
-    let rc2 = unsafe { keel_fs_os_write_atomic(fs, "check.c", "#include \"test.h\"\nint ok = 0;\n") }
-    defer {
-        let _ = unsafe { keel_fs_os_remove(fs, "check.c") }
-        let _ = unsafe { keel_fs_os_remove(fs, "test.h") }
-    }
-    if rc1 != 0 || rc2 != 0 { return Err("failed to write C11 check files") }
+    let dir = base_root + "/" + sub
+    let fs = OsFs.open(dir) catch { return Err("failed to open temp dir") }
+    defer fs.destroy()
+
+    fs.write_atomic("test.h", header) catch { return Err("failed to write test.h") }
+    fs.write_atomic("check.c", "#include \"test.h\"\nint ok = 0;\n") catch { return Err("failed to write check.c") }
 
     let mut args = Vec[String].new()
     defer args.drop()
@@ -195,7 +187,7 @@ fn test_numeric_layout_asserts_and_c11_compiler_check() -> Result[void, String] 
     let compiler = match find_c11_compiler() {
         Some(c) => c,
         None => {
-            if unsafe { keel_rt_host_os() } == "windows" { return Ok(void) }
+            if host_os() == "windows" { return Ok(void) }
             return Err("no C11 compiler (cc/clang/gcc) available")
         },
     }
