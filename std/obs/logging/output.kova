@@ -11,6 +11,10 @@ import std.internal.sync.{CoMutex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.obs.logging.fields.{LogFieldView, LogFields}
 import std.obs.logging.types.{LogLevel, LogValue, level_name, level_rank}
+import std.obs.redaction.{
+    OBS_DEFAULT_MAX_ATTR_DEPTH, OBS_REDACTED_MARKER, OBS_REJECTED_DEPTH_MARKER,
+    RedactionPolicy, is_sensitive_key, key_nesting_depth, sanitize_attr, sanitize_message,
+}
 import std.text.{byte_at, byte_len, is_valid_utf8}
 
 pub enum LogSinkErr {
@@ -701,7 +705,22 @@ fn is_valid_logfmt_key(key: String) -> bool {
     return true
 }
 
+fn sanitize_log_entry_value(key: String, value: LogValue) -> LogValue {
+    let policy = RedactionPolicy.default()
+    if is_sensitive_key(key) {
+        return LogValue.Text(OBS_REDACTED_MARKER)
+    }
+    if key_nesting_depth(key) > OBS_DEFAULT_MAX_ATTR_DEPTH {
+        return LogValue.Text(OBS_REJECTED_DEPTH_MARKER)
+    }
+    return match value {
+        LogValue.Text(text) => LogValue.Text(sanitize_attr(key, text, policy).value),
+        _ => value,
+    }
+}
+
 fn write_json_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
+    let safe_msg = sanitize_message(record.message, RedactionPolicy.default()).value
     push_text(mut buffer, "{\"level\":")?
     write_json_string(mut buffer, level_name(record.level))?
     push_text(mut buffer, ",\"target\":")?
@@ -709,7 +728,7 @@ fn write_json_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[v
     push_text(mut buffer, ",\"callsite_id\":")?
     push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
     push_text(mut buffer, ",\"msg\":")?
-    write_json_string(mut buffer, record.message)?
+    write_json_string(mut buffer, safe_msg)?
     push_text(mut buffer, ",\"fields\":{")?
     let mut index = 0
     while index < record.field_count() {
@@ -719,7 +738,7 @@ fn write_json_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[v
         }
         write_json_string(mut buffer, entry.key)?
         push_byte(mut buffer, builtin.truncate[u8](58))?
-        write_json_value(mut buffer, entry.value)?
+        write_json_value(mut buffer, sanitize_log_entry_value(entry.key, entry.value))?
         index += 1
     }
     push_text(mut buffer, "}}\n")?
@@ -736,20 +755,21 @@ fn level_upper(level: LogLevel) -> String {
 }
 
 fn write_human_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
+    let safe_msg = sanitize_message(record.message, RedactionPolicy.default()).value
     push_text(mut buffer, level_upper(record.level))?
     push_byte(mut buffer, builtin.truncate[u8](32))?
     write_human_token(mut buffer, record.target)?
     push_byte(mut buffer, builtin.truncate[u8](35))?
     push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
     push_text(mut buffer, " msg=")?
-    write_quoted_text(mut buffer, record.message)?
+    write_quoted_text(mut buffer, safe_msg)?
     let mut index = 0
     while index < record.field_count() {
         let Some(entry) = record.field_at(index) else { break }
         push_byte(mut buffer, builtin.truncate[u8](32))?
         write_human_token(mut buffer, entry.key)?
         push_byte(mut buffer, builtin.truncate[u8](61))?
-        write_logfmt_value(mut buffer, entry.value)?
+        write_logfmt_value(mut buffer, sanitize_log_entry_value(entry.key, entry.value))?
         index += 1
     }
     push_byte(mut buffer, builtin.truncate[u8](10))?
@@ -757,6 +777,7 @@ fn write_human_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[
 }
 
 fn write_logfmt_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
+    let safe_msg = sanitize_message(record.message, RedactionPolicy.default()).value
     push_text(mut buffer, "level=")?
     push_text(mut buffer, level_name(record.level))?
     push_text(mut buffer, " target=")?
@@ -764,7 +785,7 @@ fn write_logfmt_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result
     push_text(mut buffer, " callsite=")?
     push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
     push_text(mut buffer, " msg=")?
-    write_quoted_text(mut buffer, record.message)?
+    write_quoted_text(mut buffer, safe_msg)?
     let mut index = 0
     while index < record.field_count() {
         let Some(entry) = record.field_at(index) else { return Err(LogErr.InvalidFieldKey) }
@@ -773,7 +794,7 @@ fn write_logfmt_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result
         push_byte(mut buffer, builtin.truncate[u8](32))?
         push_text(mut buffer, entry.key)?
         push_byte(mut buffer, builtin.truncate[u8](61))?
-        write_logfmt_value(mut buffer, entry.value)?
+        write_logfmt_value(mut buffer, sanitize_log_entry_value(entry.key, entry.value))?
         index += 1
     }
     push_byte(mut buffer, builtin.truncate[u8](10))?
@@ -825,10 +846,11 @@ fn push_counted_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogE
 }
 
 fn write_binary_payload(mut payload: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
+    let safe_msg = sanitize_message(record.message, RedactionPolicy.default()).value
     push_byte(mut payload, builtin.truncate[u8](level_rank(record.level)))?
     push_u32_le(mut payload, record.callsite_id)?
     push_counted_text(mut payload, record.target)?
-    push_counted_text(mut payload, record.message)?
+    push_counted_text(mut payload, safe_msg)?
     let field_count = record.field_count()
     if field_count < 0 || field_count > 65535 {
         return Err(LogErr.PayloadTooLarge)
@@ -838,7 +860,8 @@ fn write_binary_payload(mut payload: FrameBuffer, mut record: LogRecord) -> Resu
     while index < field_count {
         let Some(entry) = record.field_at(index) else { return Err(LogErr.PayloadTooLarge) }
         push_counted_text(mut payload, entry.key)?
-        match entry.value {
+        let safe_val = sanitize_log_entry_value(entry.key, entry.value)
+        match safe_val {
             LogValue.Text(text) => {
                 push_byte(mut payload, builtin.truncate[u8](1))?
                 push_counted_text(mut payload, text)?

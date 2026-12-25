@@ -17,6 +17,7 @@ import std.obs.causal_graph.{
     event_kind_name, event_op_name, severity_name,
 }
 import std.obs.exporter.{ObsExportErr, ObsExporter}
+import std.obs.redaction.{RedactionPolicy, sanitize_event_record, sanitize_message}
 import std.text.{byte_len}
 
 /// Optional callback invoked when a `.kova-capsule` payload is serialized (e.g., write to file/object store).
@@ -43,7 +44,8 @@ impl Drop for SliceSinkState {
     }
 }
 
-fn encode_event_record(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
+fn encode_event_record(mut b: JsonBuilder, raw_rec: ObsEventRecord) -> void {
+    let (rec, _audit) = sanitize_event_record(raw_rec, RedactionPolicy.default())
     b.begin_object()
     b.field_u64("seq", rec.seq)
     b.field_u64("mono_ns", rec.mono_ns)
@@ -59,6 +61,7 @@ fn encode_event_record(mut b: JsonBuilder, rec: ObsEventRecord) -> void {
     b.field_u64("span_id", rec.span_id)
     b.field_u64("parent_span_id", rec.parent_span_id)
     b.field_u64("flags", builtin.to[u64](rec.flags))
+    if rec.has_truncated_attrs() { b.field_bool("attrs_truncated", true) }
     b.field_u64("arg0", rec.arg0)
     b.field_u64("arg1", rec.arg1)
     b.field_i64("value_i64", rec.value_i64)
@@ -121,7 +124,8 @@ pub fn encode_causal_slice_capsule(slice: CausalSliceView) -> String {
     b.field_str("artifact_ext", ".kova-capsule")
     b.begin_field_object("header")
     b.field_u64("slice_id", slice.header.slice_id)
-    b.field_str("trigger_reason", slice.header.trigger_reason)
+    let safe_reason = sanitize_message(slice.header.trigger_reason, RedactionPolicy.default()).value
+    b.field_str("trigger_reason", safe_reason)
     b.field_u64("trigger_site_id", builtin.to[u64](slice.header.trigger_site_id))
     b.field_u64("trigger_task_id", slice.header.trigger_task.raw)
     b.field_u64("frozen_ns", slice.header.frozen_ns)
