@@ -232,21 +232,139 @@ pub fn read_verify_source_file(file_path: String) -> String {
     return fs.read_to_string(base, ByteSize.new(8388608)) catch { "" }
 }
 
+fn strip_line_comments_single(line: String) -> String {
+    let n = byte_len(line)
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut in_str = false
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(line, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if c == 34 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < n && byte_at(line, i + 1) == 47 {
+            out = out + byte_slice(line, seg_start, i)
+            return out
+        }
+        if c == 47 && i + 1 < n && byte_at(line, i + 1) == 42 {
+            out = out + byte_slice(line, seg_start, i) + " "
+            i += 2
+            while i + 1 < n && !(byte_at(line, i) == 42 && byte_at(line, i + 1) == 47) {
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+                seg_start = i
+                continue
+            }
+            return out
+        }
+        i += 1
+    }
+    if seg_start == 0 { return line }
+    return out + byte_slice(line, seg_start, n)
+}
+
+fn is_decl_kw_at(text: String, pos: i64, kw: String) -> bool {
+    let n = byte_len(text)
+    let klen = byte_len(kw)
+    if pos + klen > n { return false }
+    if byte_slice(text, pos, pos + klen) != kw { return false }
+    if pos > 0 && mp_is_ident_cont(byte_at(text, pos - 1)) { return false }
+    if pos + klen < n && mp_is_ident_cont(byte_at(text, pos + klen)) { return false }
+    return true
+}
+
+fn trim_header_at_decl_kw(text: String) -> String {
+    let n = byte_len(text)
+    let mut depth: i64 = 0
+    let mut in_str = false
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(text, i)
+        if in_str {
+            if c == 92 && i + 1 < n { i += 2; continue }
+            if c == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if c == 34 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == 40 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if c == 41 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 0 {
+            if c == 123 || is_decl_kw_at(text, i, "pub") || is_decl_kw_at(text, i, "fn") || is_decl_kw_at(text, i, "while") {
+                return byte_slice(text, 0, i)
+            }
+        }
+        i += 1
+    }
+    return text
+}
+
 fn find_decreases_in_text(text: String) -> DecreasesScanResult {
     let n = byte_len(text)
     let needle = "@decreases"
     let nlen = byte_len(needle)
     let mut found_expr = ""
     let mut count: i64 = 0
+    let mut in_str_outer = false
     let mut i: i64 = 0
-    while i + nlen <= n {
-        if byte_slice(text, i, i + nlen) == needle {
+    while i < n {
+        let c0 = byte_at(text, i)
+        if in_str_outer {
+            if c0 == 92 && i + 1 < n { i += 2; continue }
+            if c0 == 34 { in_str_outer = false }
+            i += 1
+            continue
+        }
+        if c0 == 34 {
+            in_str_outer = true
+            i += 1
+            continue
+        }
+        if c0 == 47 && i + 1 < n && byte_at(text, i + 1) == 47 {
+            i += 2
+            while i < n && byte_at(text, i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if c0 == 47 && i + 1 < n && byte_at(text, i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(byte_at(text, i) == 42 && byte_at(text, i + 1) == 47) {
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { break }
+            continue
+        }
+        if i + nlen <= n && byte_slice(text, i, i + nlen) == needle {
             let mut j = i + nlen
             while j < n && (byte_at(text, j) == 32 || byte_at(text, j) == 9) {
                 j += 1
             }
             if j < n && byte_at(text, j) == 40 {
-                // Balanced parentheses extraction (respecting string literals).
+                // Balanced parentheses extraction (respecting string literals and comments).
                 let start = j + 1
                 j = start
                 let mut depth: i64 = 1
@@ -257,6 +375,17 @@ fn find_decreases_in_text(text: String) -> DecreasesScanResult {
                         if c == 92 && j + 1 < n { j += 2; continue }
                         if c == 34 { in_str = false }
                     } else {
+                        if c == 47 && j + 1 < n && byte_at(text, j + 1) == 47 {
+                            j += 2
+                            while j < n && byte_at(text, j) != 10 { j += 1 }
+                            continue
+                        }
+                        if c == 47 && j + 1 < n && byte_at(text, j + 1) == 42 {
+                            j += 2
+                            while j + 1 < n && !(byte_at(text, j) == 42 && byte_at(text, j + 1) == 47) { j += 1 }
+                            if j + 1 < n { j += 2 } else { break }
+                            continue
+                        }
                         if c == 34 { in_str = true }
                         else if c == 40 { depth += 1 }
                         else if c == 41 { depth -= 1 }
@@ -309,15 +438,13 @@ fn find_decreases_in_text(text: String) -> DecreasesScanResult {
 }
 
 fn line_paren_delta(line: String) -> i64 {
-    let n = byte_len(line)
+    let clean = strip_line_comments_single(line)
+    let n = byte_len(clean)
     let mut delta: i64 = 0
     let mut in_str = false
     let mut i: i64 = 0
     while i < n {
-        let c = byte_at(line, i)
-        if !in_str && c == 47 && i + 1 < n && byte_at(line, i + 1) == 47 {
-            break
-        }
+        let c = byte_at(clean, i)
         if in_str {
             if c == 92 && i + 1 < n { i += 2; continue }
             if c == 34 { in_str = false }
@@ -332,6 +459,10 @@ fn line_paren_delta(line: String) -> i64 {
 }
 
 pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) -> DecreasesScanResult {
+    return extract_decreases_for_span(source_text, target_line_1based, 1)
+}
+
+pub fn extract_decreases_for_span(source_text: String, target_line_1based: i64, target_col_1based: i64) -> DecreasesScanResult {
     if source_text == "" || target_line_1based <= 0 {
         return DecreasesScanResult { found: false, expr_text: "", error: "" }
     }
@@ -342,18 +473,32 @@ pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) 
         return DecreasesScanResult { found: false, expr_text: "", error: "" }
     }
 
-    // Collect the annotation header immediately preceding `target_idx` (and inline prefix on `target_idx`).
+    let raw_target_clean = strip_line_comments_single(lines.index_get(target_idx))
+    let col_idx = if target_col_1based > 1 { target_col_1based - 1 } else { 0 }
+    let mut inline_from_col = false
+    let mut target_clean = raw_target_clean
+    if col_idx > 0 && col_idx < byte_len(raw_target_clean) {
+        let from_col = trim(byte_slice(raw_target_clean, col_idx, byte_len(raw_target_clean)))
+        let before_col = trim(byte_slice(raw_target_clean, 0, col_idx))
+        if starts_with(from_col, "@") && before_col != "" && !starts_with(before_col, "@") {
+            inline_from_col = true
+            target_clean = byte_slice(raw_target_clean, col_idx, byte_len(raw_target_clean))
+        }
+    }
+
+    // Collect the annotation header immediately preceding `target_idx` (unless `target_idx`
+    // starts mid-line after another statement on the same line).
     let mut start_idx = target_idx
     let mut open_close_balance: i64 = 0
-    let mut cur = target_idx - 1
+    let mut cur = if inline_from_col { -1 } else { target_idx - 1 }
     while cur >= 0 {
-        let raw = lines.index_get(cur)
-        let t = trim(raw)
-        if t == "" || starts_with(t, "//") {
+        let clean = strip_line_comments_single(lines.index_get(cur))
+        let t = trim(clean)
+        if t == "" {
             cur -= 1
             continue
         }
-        let d = line_paren_delta(raw)
+        let d = line_paren_delta(clean)
         if open_close_balance > 0 {
             open_close_balance -= d
             start_idx = cur
@@ -366,7 +511,7 @@ pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) 
             continue
         }
         if d < 0 {
-            // Closing line of a multi-line `@requires(...)` / `@ensures(...)` block above.
+            // Closing line of a multi-line `@requires(...)` / `@ensures(...)` / `@decreases(...)` block above.
             open_close_balance = -d
             start_idx = cur
             cur -= 1
@@ -382,13 +527,13 @@ pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) 
     let mut fwd_balance: i64 = 0
     let mut fi = target_idx
     while fi < lines.len() {
-        let raw = lines.index_get(fi)
-        let t = trim(raw)
-        if t == "" || starts_with(t, "//") {
+        let clean = if fi == target_idx { target_clean } else { strip_line_comments_single(lines.index_get(fi)) }
+        let t = trim(clean)
+        if t == "" {
             fi += 1
             continue
         }
-        let d = line_paren_delta(raw)
+        let d = line_paren_delta(clean)
         if fwd_balance > 0 {
             fwd_balance += d
             end_idx = fi
@@ -401,8 +546,9 @@ pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) 
             fi += 1
             continue
         }
-        if fi == target_idx && contains(raw, "@decreases") {
+        if fi == target_idx && contains(clean, "@decreases") {
             end_idx = fi
+            if d > 0 { fwd_balance = d }
         }
         break
     }
@@ -410,14 +556,12 @@ pub fn extract_decreases_for_line(source_text: String, target_line_1based: i64) 
     let mut header = ""
     let mut li = start_idx
     while li <= end_idx && li < lines.len() {
-        let raw = lines.index_get(li)
-        let t = trim(raw)
-        if li < target_idx || starts_with(t, "@") || contains(raw, "@decreases") {
-            header = header + raw + "\n"
-        }
+        let clean = if li == target_idx { target_clean } else { strip_line_comments_single(lines.index_get(li)) }
+        header = header + clean + "\n"
         li += 1
     }
-    return find_decreases_in_text(header)
+    let trimmed_header = trim_header_at_decl_kw(header)
+    return find_decreases_in_text(trimmed_header)
 }
 
 // ── Pure Measure Expression Parser (`@decreases(expr) -> BV64 + Well-Defined`) ─
@@ -428,6 +572,7 @@ pub struct MeasureEnv {
     pub is_bools: DomainVec[bool],
     pub slice_names: DomainVec[String],
     pub slice_lens: DomainVec[String],
+    pub ambiguous_names: DomainVec[String],
 }
 
 impl MeasureEnv {
@@ -438,6 +583,7 @@ impl MeasureEnv {
             is_bools: DomainVec[bool].with_capacity(16),
             slice_names: DomainVec[String].with_capacity(4),
             slice_lens: DomainVec[String].with_capacity(4),
+            ambiguous_names: DomainVec[String].with_capacity(4),
         }
     }
 
@@ -447,6 +593,25 @@ impl MeasureEnv {
         self.is_bools.destroy()
         self.slice_names.destroy()
         self.slice_lens.destroy()
+        self.ambiguous_names.destroy()
+    }
+
+    pub fn mark_ambiguous(self, name: String) -> void {
+        let mut i: i64 = 0
+        while i < self.ambiguous_names.len() {
+            if self.ambiguous_names.index_get(i) == name { return }
+            i += 1
+        }
+        self.ambiguous_names.push(name)
+    }
+
+    pub fn is_ambiguous(self, name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.ambiguous_names.len() {
+            if self.ambiguous_names.index_get(i) == name { return true }
+            i += 1
+        }
+        return false
     }
 
     pub fn bind(self, name: String, smt_expr: String, is_bool: bool) -> void {
@@ -806,9 +971,13 @@ fn mp_parse_atom(mut p: MeasureParser) -> (String, bool, MeasureParser) {
         while p.pos < p.len && mp_is_ident_cont(byte_at(p.src, p.pos)) {
             p.pos += 1
         }
-        let mut path = byte_slice(p.src, start, p.pos)
+        let root_ident = byte_slice(p.src, start, p.pos)
+        let mut path = root_ident
         if path == "true" { return ("true", true, p) }
         if path == "false" { return ("false", true, p) }
+        if p.env.is_ambiguous(root_ident) {
+            return ("(_ bv0 64)", false, p.fail("ambiguous shadowed local `" + root_ident + "` in `@decreases` expression"))
+        }
         while true {
             p = p.skip_ws()
             if p.peek() != 46 { break }

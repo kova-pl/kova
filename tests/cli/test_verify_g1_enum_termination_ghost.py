@@ -25,7 +25,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -36,19 +35,25 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def find_kova_bin() -> Path:
+    exe = "kova.exe" if os.name == "nt" else "kova"
     env_bin = os.environ.get("KOVA_BIN")
     if env_bin:
         p = Path(env_bin)
         if p.is_file():
             return p
+        if os.name == "nt":
+            for cand in (p.with_suffix(".exe"), Path(f"{p}.exe")):
+                if cand.is_file():
+                    return cand
     for rel in (
-        "build/local-dev/kova",
-        "build/macos-arm64-release/stage1-bin/kova",
-        "build/macos-arm64-release/kova",
-        "build/linux-x64-release/stage1-bin/kova",
-        "build/linux-x64-release/kova",
-        "build/kova",
-        "build/kova.exe",
+        f"build/local-dev/{exe}",
+        f"build/macos-arm64-release/stage1-bin/{exe}",
+        f"build/macos-arm64-release/{exe}",
+        f"build/linux-x64-release/stage1-bin/{exe}",
+        f"build/linux-x64-release/{exe}",
+        f"build/windows-x64-release/stage1-bin/{exe}",
+        f"build/windows-x64-release/{exe}",
+        f"build/{exe}",
     ):
         cand = ROOT / rel
         if cand.is_file():
@@ -392,15 +397,22 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 self.assertTrue(term_failed[0]["counterexample"], f"Expected CE for {fn_name}: {term_failed[0]}")
 
     def test_kov1870_solver_timeout_never_claims_non_termination(self) -> None:
-        # Cross-OS mock solver that outputs `timeout` (simulating Z3 `-t:<ms>` expiration).
+        # Cross-OS native mock solver executable that prints `timeout` (simulating Z3 `-t:<ms>`
+        # expiration) so CreateProcessW on Windows and execve on POSIX both execute cleanly.
         with tempfile.TemporaryDirectory() as tmp:
-            if os.name == "nt":
-                mock_solver = Path(tmp) / "timeout_solver.cmd"
-                mock_solver.write_text("@echo off\r\necho timeout\r\n", encoding="utf-8")
-            else:
-                mock_solver = Path(tmp) / "timeout_solver.sh"
-                mock_solver.write_text("#!/bin/sh\necho timeout\n", encoding="utf-8")
-                mock_solver.chmod(mock_solver.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            mock_src = Path(tmp) / "timeout_solver.kova"
+            mock_src.write_text(
+                'package main\n\nimport std.io.{println}\n\npub fn main() -> void {\n    println("timeout")\n}\n',
+                encoding="utf-8",
+            )
+            exe_suffix = ".exe" if os.name == "nt" else ""
+            mock_solver = Path(tmp) / f"timeout_solver{exe_suffix}"
+            build_res = self.run_kova(["build", "-o", str(mock_solver), str(mock_src)])
+            self.assertEqual(
+                build_res.returncode,
+                0,
+                f"Failed to compile cross-OS mock timeout solver: stdout={build_res.stdout}\nstderr={build_res.stderr}",
+            )
 
             for fn_name in ("rec_well_founded", "loop_well_founded"):
                 with self.subTest(timeout_fn=fn_name):
@@ -585,6 +597,231 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             self.assertEqual(payload["status"], "proved")
             rr = self.run_kova(["run", "--release", str(cross_src)])
             self.assertEqual(rr.returncode, 0, f"Runtime cross-check failed: stdout={rr.stdout}\nstderr={rr.stderr}")
+
+    def test_soundness_and_parser_regressions(self) -> None:
+        if not self.z3:
+            self.skipTest("z3 not installed in environment")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1. KOV-1867: MaybeUninit.write() inside inductive @loop_invariant loop MUST be havoced.
+            mu_loop = tdir / "mu_loop_havoc.kova"
+            mu_loop.write_text(
+                "package mu_loop_havoc\n"
+                "@requires(n >= 1 && n <= 10)\n"
+                "@ensures(res => res == 1)\n"
+                "pub fn bug_mu_write_in_loop(n: i64) -> i64 {\n"
+                "    let mut slot: MaybeUninit[i64] = builtin.uninit[MaybeUninit[i64]]()\n"
+                "    let _ = slot.write(1)\n"
+                "    let mut i: i64 = 0\n"
+                "    @loop_invariant(i >= 0 && i <= n)\n"
+                "    while i < n {\n"
+                "        let _ = slot.write(999)\n"
+                "        i += 1\n"
+                "    }\n"
+                "    return unsafe { slot.assume_init() }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r1, p1 = self.verify_fn(mu_loop, "bug_mu_write_in_loop")
+            self.assertEqual(r1.returncode, 10, f"MaybeUninit write in loop MUST NOT prove: {r1.stdout}\n{r1.stderr}")
+            self.assertEqual(p1["status"], "failed")
+
+            # 2. KOV-1869: Arrays/slices of payload enums MUST fail-closed with NOT_CHECKED (never drop payloads).
+            enum_arr = tdir / "enum_array_not_checked.kova"
+            enum_arr.write_text(
+                "package enum_array_not_checked\n"
+                "pub enum Frame { Empty, Data(i64, i64) }\n"
+                "@ensures(res => res == true)\n"
+                "pub fn bug_payload_enum_array_eq() -> bool {\n"
+                "    let arr: [2]Frame = [Frame.Data(1, 2), Frame.Data(999, 888)]\n"
+                "    return arr[0] == arr[1]\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r2, p2 = self.verify_fn(enum_arr, "bug_payload_enum_array_eq")
+            self.assertEqual(r2.returncode, 10, f"Payload enum array MUST fail-closed: {r2.stdout}\n{r2.stderr}")
+            self.assertEqual(p2["status"], "unknown")
+            self.assertTrue(
+                any(r["kind"] == "unsupported" and "NOT_CHECKED" in r["detail"] for r in p2["results"]),
+                f"Expected NOT_CHECKED for payload enum array: {p2}",
+            )
+
+            # 3. KOV-1870: Non-mutual recursive calls, local shadowing, comment stripping, multi-line & bounded @decreases.
+            term_reg = tdir / "term_regressions.kova"
+            term_reg.write_text(
+                "package term_regressions\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "@decreases(n)\n"
+                "pub fn wf_rec(n: i64) -> i64 {\n"
+                "    if n == 0 { return 0 }\n"
+                "    return wf_rec(n - 1)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn nonrec_wrapper_calls_wf(n: i64) -> i64 {\n"
+                "    return wf_rec(n)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn unannotated_rec(n: i64) -> i64 {\n"
+                "    if n == 0 { return 0 }\n"
+                "    return unannotated_rec(n - 1)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn wrapper_calls_unannotated(n: i64) -> i64 {\n"
+                "    return unannotated_rec(n)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "@decreases(n)\n"
+                "pub fn infinite_rec(n: i64) -> i64 {\n"
+                "    return infinite_rec(n)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res >= 0)\n"
+                "@decreases(1000)\n"
+                "pub fn bypass_wrapper(n: i64) -> i64 {\n"
+                "    return infinite_rec(n)\n"
+                "}\n"
+                "@requires(n >= 1 && n <= 10)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn bug_loop_shadow_decreases(n: i64) -> i64 {\n"
+                "    let mut k: i64 = n\n"
+                "    @loop_invariant(true)\n"
+                "    @decreases(k)\n"
+                "    while k > 0 {\n"
+                "        let k: i64 = 0\n"
+                "        let _ = k\n"
+                "    }\n"
+                "    return 0\n"
+                "}\n"
+                "@requires(n >= 1 && n <= 10)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn bug_loop_shadow_singleline(n: i64) -> i64 { let mut k: i64 = n; @loop_invariant(true) @decreases(k) while k > 0 { let k: i64 = 0; let _ = k }; return 0 }\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res == n)\n"
+                "pub fn helper_loop_with_decreases(n: i64) -> i64 {\n"
+                "    let mut i: i64 = 0\n"
+                "    @loop_invariant(i >= 0 && i <= n)\n"
+                "    @decreases(\n"
+                "        n - i\n"
+                "    )\n"
+                "    while i < n {\n"
+                "        i += 1\n"
+                "    }\n"
+                "    return i\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "@ensures(res => res == n)\n"
+                "pub fn caller_of_inlined_loop_helper(n: i64) -> i64 {\n"
+                "    return helper_loop_with_decreases(n)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "// TODO: formerly @decreases(n)\n"
+                "pub fn bug_comment_above_decreases(n: i64) -> i64 {\n"
+                "    if n == 0 { return 0 }\n"
+                "    return bug_comment_above_decreases(n - 1)\n"
+                "}\n"
+                "@requires(n >= 0 && n <= 100)\n"
+                "pub fn bug_comment_inline_decreases(n: i64) -> i64 { // @decreases(n)\n"
+                "    if n == 0 { return 0 }\n"
+                "    return bug_comment_inline_decreases(n - 1)\n"
+                "}\n"
+                "@requires(n >= 1 && n <= 3)\n"
+                "@ensures(res => res >= 0)\n"
+                "pub fn bug_bounded_loop_stalled_decreases(n: i64) -> i64 {\n"
+                "    let mut k: i64 = n\n"
+                "    @decreases(k)\n"
+                "    while k > 0 {\n"
+                "        k = k\n"
+                "    }\n"
+                "    return k\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Non-recursive wrapper calling well-founded recursive fn -> PROVED.
+            r3a, p3a = self.verify_fn(term_reg, "nonrec_wrapper_calls_wf")
+            self.assertEqual(r3a.returncode, 0, f"nonrec_wrapper_calls_wf: {r3a.stdout}\n{r3a.stderr}")
+            self.assertEqual(p3a["status"], "proved")
+            # Wrapper calling unannotated recursive fn -> FAILS termination_missing_measure.
+            r3b, p3b = self.verify_fn(term_reg, "wrapper_calls_unannotated")
+            self.assertEqual(r3b.returncode, 10, f"wrapper_calls_unannotated: {r3b.stdout}\n{r3b.stderr}")
+            self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in p3b["results"]), p3b)
+            # `infinite_rec` itself FAILS termination_decreases (and `bypass_wrapper` does NOT inline it).
+            r3c, p3c = self.verify_fn(term_reg, "infinite_rec")
+            self.assertEqual(r3c.returncode, 10, f"infinite_rec: {r3c.stdout}\n{r3c.stderr}")
+            self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in p3c["results"]), p3c)
+            # Inner `let k: i64 = 0` shadowing MUST NOT spoof `@decreases(k)` (both multi-line & single-line)!
+            for sh_fn in ("bug_loop_shadow_decreases", "bug_loop_shadow_singleline"):
+                r4a, p4a = self.verify_fn(term_reg, sh_fn)
+                self.assertEqual(r4a.returncode, 10, f"{sh_fn} MUST fail: {r4a.stdout}\n{r4a.stderr}")
+                self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in p4a["results"]), p4a)
+            # Multi-line `@decreases` on `while` loop + calling it from an inlined helper -> PROVED!
+            for ok_fn in ("helper_loop_with_decreases", "caller_of_inlined_loop_helper"):
+                rok, pok = self.verify_fn(term_reg, ok_fn)
+                self.assertEqual(rok.returncode, 0, f"{ok_fn}: {rok.stdout}\n{rok.stderr}")
+                self.assertEqual(pok["status"], "proved")
+            # Commented-out `@decreases` MUST NOT satisfy termination!
+            for cmt_fn in ("bug_comment_above_decreases", "bug_comment_inline_decreases"):
+                rcmt, pcmt = self.verify_fn(term_reg, cmt_fn)
+                self.assertEqual(rcmt.returncode, 10, f"{cmt_fn} MUST fail: {rcmt.stdout}\n{rcmt.stderr}")
+                self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in pcmt["results"]), pcmt)
+            # Bounded `while` loop with `@decreases` (no `@loop_invariant`) MUST check decrease!
+            rbnd, pbnd = self.verify_fn(term_reg, "bug_bounded_loop_stalled_decreases")
+            self.assertEqual(rbnd.returncode, 10, f"bug_bounded_loop_stalled_decreases MUST fail: {rbnd.stdout}\n{rbnd.stderr}")
+            self.assertTrue(any(r["kind"] == "termination" and r["status"] == "failed" for r in pbnd["results"]), pbnd)
+
+            # 4. KOV-1872: Imported `package std_contracts_axioms` (both non-generic AND generic)
+            #    MUST NOT hijack `std.contracts.axioms`!
+            ng_dir = tdir / "spoof_ng"
+            ng_dir.mkdir()
+            (ng_dir / "kova.toml").write_text('[package]\nname = "victim_ng"\n', encoding="utf-8")
+            (ng_dir / "std_contracts_axioms.kova").write_text(
+                "package std_contracts_axioms\n"
+                "@pure @no_suspend\n"
+                "pub fn axiom_rc_is_unique(rc: u64) -> bool { return false }\n",
+                encoding="utf-8",
+            )
+            victim_ng = ng_dir / "victim_ng.kova"
+            victim_ng.write_text(
+                "package victim_ng\n"
+                "import std_contracts_axioms.{axiom_rc_is_unique}\n"
+                "@ensures(res => res == true)\n"
+                "pub fn spoof_imported_nongeneric() -> bool {\n"
+                "    return axiom_rc_is_unique(1)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_ng, p_ng = self.verify_fn(victim_ng, "spoof_imported_nongeneric")
+            self.assertEqual(r_ng.returncode, 10, f"spoof_imported_nongeneric MUST NOT prove: {r_ng.stdout}\n{r_ng.stderr}")
+            self.assertNotEqual(p_ng["status"], "proved", p_ng)
+
+            g_dir = tdir / "spoof_g"
+            g_dir.mkdir()
+            (g_dir / "kova.toml").write_text('[package]\nname = "victim_g"\n', encoding="utf-8")
+            (g_dir / "std_contracts_axioms.kova").write_text(
+                "package std_contracts_axioms\n"
+                "@pure @no_suspend\n"
+                "pub fn axiom_rc_is_unique[T](rc: u64) -> bool { return false }\n",
+                encoding="utf-8",
+            )
+            victim_g = g_dir / "victim_g.kova"
+            victim_g.write_text(
+                "package victim_g\n"
+                "import std_contracts_axioms.{axiom_rc_is_unique}\n"
+                "@ensures(res => res == true)\n"
+                "pub fn spoof_imported_generic() -> bool {\n"
+                "    return axiom_rc_is_unique[i64](1)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            r_g, p_g = self.verify_fn(victim_g, "spoof_imported_generic")
+            self.assertEqual(r_g.returncode, 10, f"spoof_imported_generic MUST NOT prove: {r_g.stdout}\n{r_g.stderr}")
+            self.assertEqual(p_g["status"], "failed", p_g)
 
 
 if __name__ == "__main__":
