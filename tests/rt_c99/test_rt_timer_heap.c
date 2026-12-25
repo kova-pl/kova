@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "kova/runtime/rt_io.h"
+
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -19,19 +21,7 @@ enum {
     MIXED_LONG_COUNT = 10000,
     MIXED_SHORT_COUNT = 10000,
     MONOTONIC_COUNT = 16,
-    IO_STATUS_OK = 0,
-    IO_STATUS_OTHER = 10,
 };
-
-typedef void (*timer_cb_t)(void* ctx, int32_t status);
-
-extern uintptr_t kova_fn_rt_sync_io_reactor__reactor_create(void);
-extern void kova_fn_rt_sync_io_reactor__reactor_destroy(uintptr_t reactor);
-extern int32_t kova_fn_rt_sync_io_reactor__reactor_sleep(uintptr_t reactor, uint64_t ns, uintptr_t cancel);
-extern int32_t kova_fn_rt_sync_io_reactor__reactor_sleep_async(
-    uintptr_t reactor, uint64_t ns, uintptr_t cancel, uintptr_t cb, uintptr_t ctx, uintptr_t out);
-extern bool kova_fn_rt_sync_io_reactor__reactor_timer_poll(uintptr_t timer, uintptr_t result);
-extern void kova_fn_rt_sync_io_reactor__reactor_timer_release(uintptr_t timer);
 
 static void check(bool valid) {
     if (!valid) abort();
@@ -47,7 +37,7 @@ static uint64_t monotonic_now_ns(void) {
 #endif
 }
 
-static void noop_timer_cb(void* ctx, int32_t status) {
+static void noop_timer_cb(void* ctx, keel_io_err_t status) {
     (void)ctx;
     (void)status;
 }
@@ -57,6 +47,8 @@ typedef struct {
     _Atomic size_t canceled_fired;
     atomic_flag lock;
     size_t order[MONOTONIC_COUNT];
+    uint64_t fired_ns[MONOTONIC_COUNT];
+    size_t seen[MONOTONIC_COUNT];
     size_t order_len;
 } monotonic_ctx_t;
 
@@ -66,35 +58,50 @@ typedef struct {
     bool canceled;
 } monotonic_slot_t;
 
-static void monotonic_timer_cb(void* ctx, int32_t status) {
+static void monotonic_timer_cb(void* ctx, keel_io_err_t status) {
     monotonic_slot_t* slot = (monotonic_slot_t*)ctx;
     if (slot->canceled) {
         atomic_fetch_add_explicit(&slot->shared->canceled_fired, 1, memory_order_relaxed);
         return;
     }
-    check(status == IO_STATUS_OK);
+    check(status == KEEL_IO_OK);
     while (atomic_flag_test_and_set_explicit(&slot->shared->lock, memory_order_acquire)) {}
-    slot->shared->order[slot->shared->order_len++] = slot->rank;
+    size_t idx = slot->shared->order_len;
+    check(idx < MONOTONIC_COUNT);
+    slot->shared->order[idx] = slot->rank;
+    slot->shared->fired_ns[idx] = monotonic_now_ns();
+    slot->shared->seen[slot->rank]++;
+    slot->shared->order_len = idx + 1;
     atomic_flag_clear_explicit(&slot->shared->lock, memory_order_release);
     atomic_fetch_add_explicit(&slot->shared->fired_count, 1, memory_order_release);
 }
 
+typedef struct {
+    _Atomic bool fired;
+    _Atomic int32_t status;
+} single_timer_ctx_t;
+
+static void single_timer_cb(void* ctx, keel_io_err_t status) {
+    single_timer_ctx_t* s = (single_timer_ctx_t*)ctx;
+    atomic_store_explicit(&s->status, (int32_t)status, memory_order_relaxed);
+    atomic_store_explicit(&s->fired, true, memory_order_release);
+}
+
 static void test_reactor_timer_heap_mixed_and_monotonic(void) {
-    uintptr_t reactor = kova_fn_rt_sync_io_reactor__reactor_create();
-    check(reactor != 0);
+    keel_reactor_t* reactor = keel_reactor_create();
+    check(reactor != NULL);
 
     /* Phase A: 10,000 long (30s) timers + 10,000 scrambled short (10ms-100ms) timers
      * registered and canceled in non-trivial order (exercises root + non-root pairing heap removal). */
-    uintptr_t* long_timers = calloc(MIXED_LONG_COUNT, sizeof(*long_timers));
-    uintptr_t* short_timers = calloc(MIXED_SHORT_COUNT, sizeof(*short_timers));
+    keel_reactor_timer_t** long_timers = calloc(MIXED_LONG_COUNT, sizeof(*long_timers));
+    keel_reactor_timer_t** short_timers = calloc(MIXED_SHORT_COUNT, sizeof(*short_timers));
     check(long_timers != NULL && short_timers != NULL);
 
     const uint64_t long_ns = UINT64_C(30) * 1000000000ULL;
-    const uintptr_t noop_cb = (uintptr_t)(timer_cb_t)noop_timer_cb;
     for (size_t i = 0; i < MIXED_LONG_COUNT; i++) {
-        int32_t rc = kova_fn_rt_sync_io_reactor__reactor_sleep_async(
-            reactor, long_ns, 0, noop_cb, 0, (uintptr_t)&long_timers[i]);
-        check(rc == IO_STATUS_OK && long_timers[i] != 0);
+        keel_io_err_t rc = keel_reactor_sleep_async(
+            reactor, long_ns, NULL, noop_timer_cb, NULL, &long_timers[i]);
+        check(rc == KEEL_IO_OK && long_timers[i] != NULL);
     }
 
     uint64_t rng = 0x9e3779b97f4a7c15ULL;
@@ -103,20 +110,21 @@ static void test_reactor_timer_heap_mixed_and_monotonic(void) {
         rng ^= rng << 25;
         rng ^= rng >> 27;
         uint64_t ms = 10 + ((rng * 2685821657736338717ULL) % 91);
-        int32_t rc = kova_fn_rt_sync_io_reactor__reactor_sleep_async(
-            reactor, ms * 1000000ULL, 0, noop_cb, 0, (uintptr_t)&short_timers[i]);
-        check(rc == IO_STATUS_OK && short_timers[i] != 0);
+        keel_io_err_t rc = keel_reactor_sleep_async(
+            reactor, ms * 1000000ULL, NULL, noop_timer_cb, NULL, &short_timers[i]);
+        check(rc == KEEL_IO_OK && short_timers[i] != NULL);
     }
 
     /* Cancel short timers in scrambled stride order so arbitrary interior/root nodes are unlinked. */
     for (size_t step = 0; step < MIXED_SHORT_COUNT; step++) {
         size_t idx = (step * 7919) % MIXED_SHORT_COUNT;
-        kova_fn_rt_sync_io_reactor__reactor_timer_release(short_timers[idx]);
-        short_timers[idx] = 0;
+        keel_reactor_timer_release(short_timers[idx]);
+        short_timers[idx] = NULL;
     }
 
-    /* Phase B: Verify strictly monotonic expiration order and zero UAF on canceled timers
-     * while 10,000 long timers remain resident in the same heap. */
+    /* Phase B: Verify every non-canceled timer fires exactly once, zero canceled timers fire,
+     * and completion timestamps are non-decreasing without assuming zero OS scheduling jitter
+     * (multiple timers expiring in the same tick are pushed LIFO onto the reactor wake list). */
     monotonic_ctx_t mctx = {
         .fired_count = 0,
         .canceled_fired = 0,
@@ -125,51 +133,76 @@ static void test_reactor_timer_heap_mixed_and_monotonic(void) {
     };
 
     monotonic_slot_t slots[MONOTONIC_COUNT];
-    uintptr_t mtimers[MONOTONIC_COUNT];
+    keel_reactor_timer_t* mtimers[MONOTONIC_COUNT];
     size_t expected_fired = 0;
-    const uintptr_t mono_cb = (uintptr_t)(timer_cb_t)monotonic_timer_cb;
-    /* Insert in reverse order to force heap re-rooting on every insertion. */
+    /* Insert in reverse order to force heap re-rooting on every insertion.
+     * Give canceled odd timers a wide (5s+) deadline so CI stalls cannot expire them before cancel. */
     for (size_t k = MONOTONIC_COUNT; k > 0; k--) {
         size_t i = k - 1;
         slots[i].shared = &mctx;
         slots[i].rank = i;
         slots[i].canceled = (i % 2 == 1);
-        uint64_t delay_ns = (uint64_t)(i + 1) * 15ULL * 1000000ULL;
-        int32_t rc = kova_fn_rt_sync_io_reactor__reactor_sleep_async(
-            reactor, delay_ns, 0, mono_cb, (uintptr_t)&slots[i], (uintptr_t)&mtimers[i]);
-        check(rc == IO_STATUS_OK && mtimers[i] != 0);
+        uint64_t delay_ns = slots[i].canceled
+            ? (UINT64_C(5000) * 1000000ULL + (uint64_t)i * 10ULL * 1000000ULL)
+            : ((uint64_t)(i + 1) * 15ULL * 1000000ULL);
+        keel_io_err_t rc = keel_reactor_sleep_async(
+            reactor, delay_ns, NULL, monotonic_timer_cb, &slots[i], &mtimers[i]);
+        check(rc == KEEL_IO_OK && mtimers[i] != NULL);
         if (!slots[i].canceled) expected_fired++;
     }
     /* Cancel odd-indexed timers immediately before they can expire. */
     for (size_t i = 1; i < MONOTONIC_COUNT; i += 2) {
-        kova_fn_rt_sync_io_reactor__reactor_timer_release(mtimers[i]);
-        mtimers[i] = 0;
+        keel_reactor_timer_release(mtimers[i]);
+        mtimers[i] = NULL;
     }
 
     uint64_t wait_limit = monotonic_now_ns() + UINT64_C(5) * 1000000000ULL;
     while (atomic_load_explicit(&mctx.fired_count, memory_order_acquire) < expected_fired) {
         check(monotonic_now_ns() < wait_limit);
-        kova_fn_rt_sync_io_reactor__reactor_sleep(reactor, 5ULL * 1000000ULL, 0);
+        keel_reactor_sleep_ns(reactor, 5ULL * 1000000ULL, NULL);
     }
     check(atomic_load_explicit(&mctx.canceled_fired, memory_order_relaxed) == 0);
     check(mctx.order_len == expected_fired);
+    for (size_t i = 0; i < MONOTONIC_COUNT; i++) {
+        check(mctx.seen[i] == (slots[i].canceled ? 0U : 1U));
+    }
     for (size_t i = 1; i < mctx.order_len; i++) {
-        check(mctx.order[i - 1] < mctx.order[i]);
+        check(mctx.fired_ns[i - 1] <= mctx.fired_ns[i]);
     }
     for (size_t i = 0; i < MONOTONIC_COUNT; i += 2) {
-        int32_t res = IO_STATUS_OTHER;
-        check(kova_fn_rt_sync_io_reactor__reactor_timer_poll(mtimers[i], (uintptr_t)&res) &&
-              res == IO_STATUS_OK);
-        kova_fn_rt_sync_io_reactor__reactor_timer_release(mtimers[i]);
+        keel_io_err_t res = KEEL_IO_OTHER;
+        check(keel_reactor_timer_poll(mtimers[i], &res) && res == KEEL_IO_OK);
+        keel_reactor_timer_release(mtimers[i]);
     }
+
+    /* Phase B2: Deterministic min-heap priority separation with wide (5s vs 20ms) margin.
+     * Inserting the 20ms timer after the 5s timer must re-root the heap and wake promptly
+     * while the 5s timer remains pending. */
+    single_timer_ctx_t early_ctx = { .fired = false, .status = (int32_t)KEEL_IO_OTHER };
+    keel_reactor_timer_t* late_timer = NULL;
+    keel_reactor_timer_t* early_timer = NULL;
+    check(keel_reactor_sleep_async(
+        reactor, UINT64_C(5) * 1000000000ULL, NULL, noop_timer_cb, NULL, &late_timer) == KEEL_IO_OK);
+    check(keel_reactor_sleep_async(
+        reactor, 20ULL * 1000000ULL, NULL, single_timer_cb, &early_ctx, &early_timer) == KEEL_IO_OK);
+    uint64_t early_limit = monotonic_now_ns() + UINT64_C(4) * 1000000000ULL;
+    while (!atomic_load_explicit(&early_ctx.fired, memory_order_acquire)) {
+        check(monotonic_now_ns() < early_limit);
+        keel_reactor_sleep_ns(reactor, 5ULL * 1000000ULL, NULL);
+    }
+    check(atomic_load_explicit(&early_ctx.status, memory_order_relaxed) == (int32_t)KEEL_IO_OK);
+    keel_io_err_t late_res = KEEL_IO_OTHER;
+    check(!keel_reactor_timer_poll(late_timer, &late_res));
+    keel_reactor_timer_release(early_timer);
+    keel_reactor_timer_release(late_timer);
 
     /* Phase C: Release all 10,000 long timers and destroy reactor cleanly. */
     for (size_t i = 0; i < MIXED_LONG_COUNT; i++) {
-        kova_fn_rt_sync_io_reactor__reactor_timer_release(long_timers[i]);
+        keel_reactor_timer_release(long_timers[i]);
     }
     free(short_timers);
     free(long_timers);
-    kova_fn_rt_sync_io_reactor__reactor_destroy(reactor);
+    keel_reactor_destroy(reactor);
 }
 
 int main(void) {

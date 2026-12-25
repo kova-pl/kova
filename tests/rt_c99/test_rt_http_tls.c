@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
@@ -1171,7 +1172,8 @@ static void scratch_path(char* path, size_t capacity, const char* name) {
 static void cleanup_scratch(void) {
     const char* files[] = {
         "ca.pem", "ca.key", "other.pem", "other.key", "server.pem", "server.key",
-        "server.csr", "server.ext", "openssl.log"
+        "server.csr", "server.ext", "multi.ext", "multi.key", "multi.csr",
+        "multi.pem", "openssl.log"
     };
     char path[PATH_CAPACITY];
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
@@ -3313,12 +3315,12 @@ int main(void) {
         test_idle_https_shutdown(&certs);
         test_relative_tls_paths();
         test_prepared_alpn(&certs);
-        test_prepared_tls(&certs);
         test_https_moving_write_buffer(&certs);
         test_https_default_trust_cache_multi_host_isolation(&certs);
 #if !defined(_WIN32)
         test_https_timeout_debug_logging_dynamic(&certs);
 #endif
+        test_prepared_tls(&certs);
     } else {
         puts("HTTPS skipped because the dynamic OpenSSL 3 backend is unavailable");
     }

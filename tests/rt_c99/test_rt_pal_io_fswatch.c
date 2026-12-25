@@ -32,6 +32,7 @@
 #include <sys/inotify.h>
 #endif
 
+#if !defined(_WIN32)
 static void check_cond(bool cond, const char* expr, int line) {
     if (!cond) {
         fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, line, expr);
@@ -41,7 +42,6 @@ static void check_cond(bool cond, const char* expr, int line) {
 
 #define CHECK(cond) check_cond((cond), #cond, __LINE__)
 
-#if !defined(_WIN32)
 extern char** environ;
 extern int64_t kova_pal_socket_open(bool udp);
 extern int64_t kova_pal_socket_accept(int64_t fd);

@@ -1166,6 +1166,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_wasm_json_tests
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests
+        kova_rt_timer_heap_tests
+        kova_rt_pal_io_fswatch_tests
         kova_rt_http_tls_tests
         kova_rt_select_cancel
         kova_rt_select_budget

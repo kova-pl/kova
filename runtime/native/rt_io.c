@@ -599,7 +599,9 @@ void keel_io_offload_destroy(int64_t pool) { keel_offload_pool_destroy((keel_off
 #if !defined(_WIN32)
 static ssize_t stdio_write(int fd, const void* data, size_t size) {
     struct sigaction sa;
-    if (sigaction(SIGPIPE, NULL, &sa) == 0 && sa.sa_handler == SIG_IGN) {
+    if (sigaction(SIGPIPE, NULL, &sa) == 0 &&
+        (sa.sa_flags & SA_SIGINFO) == 0 &&
+        sa.sa_handler == SIG_IGN) {
         return write(fd, data, size);
     }
     sigset_t blocked, previous, pending;
