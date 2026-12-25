@@ -626,7 +626,8 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
     handles.reserve(shards.len())
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
-    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
+    let keep_archive = unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
+    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "") && !keep_archive
 
     let mut si: i64 = 0
     let owner_digest = qbuild_body_neutral_owner_digest(cbpir_bytes)
@@ -702,7 +703,8 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: S
 
         if str_eq(stored_path, "") {
             cas_misses += 1
-            let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
+            let fallback_name = "pkg-" + blake3_hex(pkg_name + "\n" + i64_text(qdb_i64(sh.shard_id))) + ".o"
+            let fallback_path = host_path_join(cfg.fallback_obj_dir, fallback_name)
             let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path, key)
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
@@ -2367,6 +2369,12 @@ fn qbuild_sort_shard_tasks_lpt(mut tasks: DomainVec[QbuildShardTask]) -> void {
     }
 }
 
+fn qbuild_fallback_slot_name(slot: i64) -> String {
+    let raw = i64_text(slot)
+    let pad = if slot < 10 { "00000" } else if slot < 100 { "0000" } else if slot < 1000 { "000" } else if slot < 10000 { "00" } else if slot < 100000 { "0" } else { "" }
+    return "cgu-" + pad + raw + ".o"
+}
+
 fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask) -> Result[String, String] {
     let shard_fns: Option[DomainVec[u32]] = if task.use_shard_filter { Some(task.fn_ids) } else { None }
     if task.use_cas {
@@ -2415,7 +2423,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
             return Ok(full_obj)
         }
     }
-    let fallback_path = host_path_join(cfg.fallback_obj_dir, task.key + ".o")
+    let fallback_path = host_path_join(cfg.fallback_obj_dir, qbuild_fallback_slot_name(task.out_slot))
     qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)?
     return Ok(fallback_path)
 }
@@ -2677,7 +2685,8 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         )
     }
 
-    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
+    let keep_archive = unsafe { keel_env_get("KOVA_KEEP_SELF_LINK_ARCHIVE") } == "1"
+    let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "") && !keep_archive
     let mut all_paths = DomainVec[String].new()
     all_paths.reserve(pkgs.len() * 2 + 8)
     defer all_paths.destroy()
