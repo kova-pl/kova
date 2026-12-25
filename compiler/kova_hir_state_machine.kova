@@ -5,7 +5,8 @@
 //! - `E0292`: Malformed `@state_machine` specification (wrong target, missing/non-enum field,
 //!   unknown variant, duplicate transition, or syntax error).
 //! - `E0293`: Static transition safety violation across `impl` methods (unguarded illegal
-//!   transition, disallowed state jump, dynamic unverifiable write, or terminal state escape).
+//!   transition, disallowed state jump, whole-`self` overwrite, closure escape, dynamic
+//!   unverifiable write, or terminal state escape).
 //! - `E0294`: Structural state-machine model error (outgoing edge from terminal state,
 //!   conflicting initial/terminal spec, duplicate `@state_machine`, or SMIR export I/O error).
 package kova_stage1
@@ -41,6 +42,7 @@ struct SmSpec {
     enum_name: String,
     enum_type_id: TypeId,
     field_name: String,
+    field_index: i64,
     ann_span: AstSpan,
     state_names: Vec[String],
     initial_idx: i64,
@@ -349,11 +351,13 @@ fn sm_parse_and_validate_spec(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let td = hir.types.index_get(hir_i64(td_id))
 
     let mut field_ty = HIR_NONE
+    let mut field_idx: i64 = -1
     let mut fi: i64 = 0
     while fi < hir_i64(td.field_len) {
         let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
         if str_eq(hir.pool.sym_text(fd.name_sym), field_name) {
             field_ty = fd.type_id
+            field_idx = fi
             break
         }
         fi += 1
@@ -465,6 +469,7 @@ fn sm_parse_and_validate_spec(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         enum_name: enum_name,
         enum_type_id: field_ty,
         field_name: field_name,
+        field_index: field_idx,
         ann_span: ann.span,
         state_names: state_names,
         initial_idx: init_idx,
@@ -489,12 +494,200 @@ fn sm_is_self_expr(hir: TypedHir, self_lid: LocalId, expr_id: ExprId) -> bool {
     return false
 }
 
+fn sm_expr_roots_at_self(hir: TypedHir, self_lid: LocalId, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_LOCAL { return e.data0 == self_lid }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_CAST {
+        return sm_expr_roots_at_self(hir, self_lid, e.data0)
+    }
+    if e.kind == HIR_EXPR_UNARY && (hir_i64(e.data0) == TOK_STAR || hir_i64(e.data0) == TOK_AMP) {
+        return sm_expr_roots_at_self(hir, self_lid, e.data1)
+    }
+    return false
+}
+
 fn sm_is_self_state_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, expr_id: ExprId) -> bool {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind != HIR_EXPR_FIELD { return false }
     if !str_eq(hir.pool.sym_text(e.data1), spec.field_name) { return false }
     return sm_is_self_expr(hir, self_lid, e.data0)
+}
+
+fn sm_call_mutates_self(hir: TypedHir, self_lid: LocalId, e: HirExpr) -> bool {
+    let k = e.kind
+    if k == HIR_EXPR_INDIRECT_CALL {
+        // Any indirect call can invoke a closure capturing `mut self` or pass `mut self`.
+        return true
+    }
+    if k != HIR_EXPR_CALL && k != HIR_EXPR_METHOD_CALL { return false }
+    let argc = hir_i64(e.data2)
+    let mut ai: i64 = 0
+    while ai < argc {
+        let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + ai)
+        if arg_id != HIR_NONE && hir_i64(arg_id) < hir.exprs.len() {
+            let ae = hir.exprs.index_get(hir_i64(arg_id))
+            if sm_expr_roots_at_self(hir, self_lid, arg_id) {
+                if (ae.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_DEFERRED_MUT_ARG)) != 0 {
+                    return true
+                }
+                let arow = hir.pool.type_row(ae.type_id)
+                if arow.kind == HIR_TY_PTR_MUT ||
+                   (arow.kind == HIR_TY_REF &&
+                    (arow.tag_bits == HIR_REF_MUT || arow.tag_bits == HIR_REF_SCOPED_MUT)) {
+                    return true
+                }
+                if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
+                    if hir_i64(e.data3) < hir.trait_methods.len() {
+                        let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+                        if ai == 0 && tm.is_mut_self { return true }
+                        if ai < hir_i64(tm.param_len) &&
+                           hir.params.index_get(hir_i64(tm.param_start) + ai).is_mut {
+                            return true
+                        }
+                    } else {
+                        return true
+                    }
+                } else if (e.flags & HIR_EFLAG_BUILTIN) == 0 &&
+                          e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+                    let callee = hir.funcs.index_get(hir_i64(e.data0))
+                    if ai < hir_i64(callee.param_len) &&
+                       hir.params.index_get(hir_i64(callee.param_start) + ai).is_mut {
+                        return true
+                    }
+                }
+            }
+        }
+        ai += 1
+    }
+    return false
+}
+
+fn sm_exprs_may_mutate_self(hir: TypedHir, self_lid: LocalId, start: u32, count: u32) -> bool {
+    let mut i: i64 = 0
+    while i < hir_i64(count) {
+        if sm_expr_may_mutate_self(hir, self_lid, hir.extra_u32.index_get(hir_i64(start) + i)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn sm_block_may_mutate_self(hir: TypedHir, self_lid: LocalId, blk_id: u32) -> bool {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_ASSIGN {
+            if sm_expr_roots_at_self(hir, self_lid, st.data1) { return true }
+            if sm_expr_may_mutate_self(hir, self_lid, st.data1) ||
+               sm_expr_may_mutate_self(hir, self_lid, st.data2) {
+                return true
+            }
+        } else if st.kind == HIR_STMT_LET {
+            if sm_expr_may_mutate_self(hir, self_lid, st.data1) ||
+               sm_block_may_mutate_self(hir, self_lid, st.data3) {
+                return true
+            }
+        } else if st.kind == HIR_STMT_WHILE {
+            if sm_expr_may_mutate_self(hir, self_lid, st.data0) ||
+               sm_block_may_mutate_self(hir, self_lid, st.data1) {
+                return true
+            }
+        } else if st.kind == HIR_STMT_FOR {
+            if sm_expr_may_mutate_self(hir, self_lid, st.data0) ||
+               sm_expr_may_mutate_self(hir, self_lid, st.data2) ||
+               sm_block_may_mutate_self(hir, self_lid, st.data1) {
+                return true
+            }
+        } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
+                  st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
+            if sm_expr_may_mutate_self(hir, self_lid, st.data0) { return true }
+        }
+        i += 1
+    }
+    return sm_expr_may_mutate_self(hir, self_lid, blk.tail_expr)
+}
+
+fn sm_expr_may_mutate_self(hir: TypedHir, self_lid: LocalId, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    let k = e.kind
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
+        if sm_call_mutates_self(hir, self_lid, e) { return true }
+        if k == HIR_EXPR_INDIRECT_CALL && sm_expr_may_mutate_self(hir, self_lid, e.data0) { return true }
+        return sm_exprs_may_mutate_self(hir, self_lid, e.data1, e.data2)
+    }
+    if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
+        return sm_block_may_mutate_self(hir, self_lid, e.data0)
+    }
+    if k == HIR_EXPR_IF {
+        return sm_expr_may_mutate_self(hir, self_lid, e.data0) ||
+               sm_block_may_mutate_self(hir, self_lid, e.data1) ||
+               sm_expr_may_mutate_self(hir, self_lid, e.data2)
+    }
+    if k == HIR_EXPR_MATCH {
+        if sm_expr_may_mutate_self(hir, self_lid, e.data0) { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            if sm_expr_may_mutate_self(hir, self_lid, hir.extra_u32.index_get(arm + 1)) ||
+               sm_expr_may_mutate_self(hir, self_lid, hir.extra_u32.index_get(arm + 2)) {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        return sm_expr_may_mutate_self(hir, self_lid, e.data1) ||
+               sm_expr_may_mutate_self(hir, self_lid, e.data2)
+    }
+    if k == HIR_EXPR_INDEX || k == HIR_EXPR_ORELSE || k == HIR_EXPR_CATCH {
+        if sm_expr_may_mutate_self(hir, self_lid, e.data0) ||
+           sm_expr_may_mutate_self(hir, self_lid, e.data1) {
+            return true
+        }
+        if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return sm_expr_may_mutate_self(hir, self_lid, e.data2)
+        }
+        return false
+    }
+    if k == HIR_EXPR_CAST || k == HIR_EXPR_TRY || k == HIR_EXPR_FIELD || k == HIR_EXPR_NEW {
+        return sm_expr_may_mutate_self(hir, self_lid, e.data0)
+    }
+    if k == HIR_EXPR_UNARY {
+        return sm_expr_may_mutate_self(hir, self_lid, e.data1)
+    }
+    if k == HIR_EXPR_STRUCT_LIT {
+        return sm_exprs_may_mutate_self(hir, self_lid, e.data1, e.data2)
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 { return sm_exprs_may_mutate_self(hir, self_lid, e.data1, e.data2) }
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
+               (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
+                return sm_expr_may_mutate_self(hir, self_lid, e.data1)
+            }
+        }
+        return false
+    }
+    if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+        return sm_expr_may_mutate_self(hir, self_lid, e.data2)
+    }
+    if k == HIR_EXPR_ARRAY_LIT || k == HIR_EXPR_TUPLE_LIT || k == HIR_EXPR_TEMPLATE {
+        return sm_exprs_may_mutate_self(hir, self_lid, e.data0, e.data1)
+    }
+    if k == HIR_EXPR_SUSPEND {
+        return sm_exprs_may_mutate_self(hir, self_lid, e.data1, e.data2)
+    }
+    return false
 }
 
 fn sm_find_variant_idx(spec: SmSpec, vname: String) -> i64 {
@@ -513,6 +706,61 @@ fn sm_extract_variant_idx(hir: TypedHir, spec: SmSpec, expr_id: ExprId) -> i64 {
         return sm_find_variant_idx(spec, hir.pool.sym_text(e.data0))
     }
     return -1
+}
+
+fn sm_pat_is_irrefutable_subpat(hir: TypedHir, pat_id: PatId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return true }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND { return true }
+    if p.kind == HIR_PAT_TUPLE {
+        let mut i: i64 = 0
+        while i < hir_i64(p.data1) {
+            if !sm_pat_is_irrefutable_subpat(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_STRUCT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let sub = hir.extra_u32.index_get(hir_i64(p.data0) + i * 2 + 1)
+            if !sm_pat_is_irrefutable_subpat(hir, sub) { return false }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+// Returns true iff `pat_id` exhaustively matches every payload value of the variant(s) it names.
+fn sm_pat_is_irrefutable_for_variant(hir: TypedHir, pat_id: PatId) -> bool {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return false }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind == HIR_PAT_WILDCARD || p.kind == HIR_PAT_BIND { return true }
+    if p.kind == HIR_PAT_VARIANT {
+        let cnt = builtin.to[i64](p.flags)
+        let mut i: i64 = 0
+        while i < cnt {
+            let sub = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+            if !sm_pat_is_irrefutable_subpat(hir, sub) { return false }
+            i += 1
+        }
+        return true
+    }
+    if p.kind == HIR_PAT_OR {
+        let mut i: i64 = 0
+        while i < hir_i64(p.data1) {
+            if !sm_pat_is_irrefutable_for_variant(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i)) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    return false
 }
 
 fn sm_pat_mask(hir: TypedHir, spec: SmSpec, pat_id: PatId, remaining: u64) -> u64 {
@@ -546,12 +794,19 @@ fn sm_refine_cond(hir: TypedHir, spec: SmSpec, self_lid: LocalId,
     }
     let e = hir.exprs.index_get(hir_i64(cond_id))
     if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_BANG {
+        if sm_expr_may_mutate_self(hir, self_lid, e.data1) {
+            return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+        }
         let inner = sm_refine_cond(hir, spec, self_lid, e.data1, possible)
         return SmCondSplit { then_mask: inner.else_mask, else_mask: inner.then_mask }
     }
     if e.kind == HIR_EXPR_BINARY {
         let op = hir_i64(e.data0)
         if op == TOK_EQEQ || op == TOK_NE {
+            if sm_expr_may_mutate_self(hir, self_lid, e.data1) ||
+               sm_expr_may_mutate_self(hir, self_lid, e.data2) {
+                return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+            }
             let mut vidx: i64 = -1
             if sm_is_self_state_expr(hir, spec, self_lid, e.data1) {
                 vidx = sm_extract_variant_idx(hir, spec, e.data2)
@@ -566,14 +821,26 @@ fn sm_refine_cond(hir: TypedHir, spec: SmSpec, self_lid: LocalId,
                 return SmCondSplit { then_mask: possible & ~bit, else_mask: possible & bit }
             }
         } else if op == TOK_ANDAND {
+            if sm_expr_may_mutate_self(hir, self_lid, e.data1) {
+                return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+            }
             let lhs = sm_refine_cond(hir, spec, self_lid, e.data1, possible)
+            if sm_expr_may_mutate_self(hir, self_lid, e.data2) {
+                return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+            }
             let rhs = sm_refine_cond(hir, spec, self_lid, e.data2, lhs.then_mask)
             return SmCondSplit {
                 then_mask: rhs.then_mask,
                 else_mask: lhs.else_mask | rhs.else_mask,
             }
         } else if op == TOK_OROR {
+            if sm_expr_may_mutate_self(hir, self_lid, e.data1) {
+                return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+            }
             let lhs = sm_refine_cond(hir, spec, self_lid, e.data1, possible)
+            if sm_expr_may_mutate_self(hir, self_lid, e.data2) {
+                return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+            }
             let rhs = sm_refine_cond(hir, spec, self_lid, e.data2, lhs.else_mask)
             return SmCondSplit {
                 then_mask: lhs.then_mask | rhs.then_mask,
@@ -581,7 +848,59 @@ fn sm_refine_cond(hir: TypedHir, spec: SmSpec, self_lid: LocalId,
             }
         }
     }
+    if sm_expr_may_mutate_self(hir, self_lid, cond_id) {
+        return SmCondSplit { then_mask: spec.all_mask, else_mask: spec.all_mask }
+    }
     return SmCondSplit { then_mask: possible, else_mask: possible }
+}
+
+fn sm_block_has_break(hir: TypedHir, blk_id: u32) -> bool {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
+    let blk = hir.blocks.index_get(hir_i64(blk_id))
+    let mut i: i64 = 0
+    while i < hir_i64(blk.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
+        let st = hir.stmts.index_get(hir_i64(sid))
+        if st.kind == HIR_STMT_BREAK { return true }
+        if st.kind == HIR_STMT_EXPR {
+            if sm_expr_has_break(hir, st.data0) { return true }
+        } else if st.kind == HIR_STMT_LET {
+            if sm_expr_has_break(hir, st.data1) || sm_block_has_break(hir, st.data3) { return true }
+        }
+        i += 1
+    }
+    return sm_expr_has_break(hir, blk.tail_expr)
+}
+
+fn sm_expr_has_break(hir: TypedHir, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+        return sm_block_has_break(hir, e.data0)
+    }
+    if e.kind == HIR_EXPR_IF {
+        return sm_block_has_break(hir, e.data1) || sm_expr_has_break(hir, e.data2)
+    }
+    if e.kind == HIR_EXPR_MATCH {
+        let mut i: i64 = 0
+        while i < hir_i64(e.data2) {
+            let arm = hir_i64(e.data1) + 3 * i
+            if sm_expr_has_break(hir, hir.extra_u32.index_get(arm + 2)) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn sm_collect_written_mask_exprs(hir: TypedHir, spec: SmSpec, self_lid: LocalId,
+                                 start: u32, count: u32) -> u64 {
+    let mut m: u64 = 0
+    let mut i: i64 = 0
+    while i < hir_i64(count) {
+        m = m | sm_collect_written_mask_expr(hir, spec, self_lid, hir.extra_u32.index_get(hir_i64(start) + i))
+        i += 1
+    }
+    return m
 }
 
 fn sm_collect_written_mask_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, expr_id: ExprId) -> u64 {
@@ -592,24 +911,40 @@ fn sm_collect_written_mask_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, 
         return sm_collect_written_mask_block(hir, spec, self_lid, e.data0)
     }
     if k == HIR_EXPR_IF {
-        return sm_collect_written_mask_block(hir, spec, self_lid, e.data1) |
+        return sm_collect_written_mask_expr(hir, spec, self_lid, e.data0) |
+               sm_collect_written_mask_block(hir, spec, self_lid, e.data1) |
                sm_collect_written_mask_expr(hir, spec, self_lid, e.data2)
     }
     if k == HIR_EXPR_MATCH {
-        let mut m: u64 = 0
+        let mut m = sm_collect_written_mask_expr(hir, spec, self_lid, e.data0)
         let mut i: i64 = 0
         while i < hir_i64(e.data2) {
             let arm = hir_i64(e.data1) + 3 * i
+            m = m | sm_collect_written_mask_expr(hir, spec, self_lid, hir.extra_u32.index_get(arm + 1))
             m = m | sm_collect_written_mask_expr(hir, spec, self_lid, hir.extra_u32.index_get(arm + 2))
             i += 1
         }
         return m
     }
-    if k == HIR_EXPR_METHOD_CALL && e.data2 > 0 {
-        let recv = hir.extra_u32.index_get(hir_i64(e.data1))
-        if sm_is_self_expr(hir, self_lid, recv) {
-            return spec.all_mask
+    if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
+        if sm_call_mutates_self(hir, self_lid, e) { return spec.all_mask }
+        return sm_collect_written_mask_exprs(hir, spec, self_lid, e.data1, e.data2)
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 { return sm_collect_written_mask_exprs(hir, spec, self_lid, e.data1, e.data2) }
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
+               (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
+                return sm_collect_written_mask_expr(hir, spec, self_lid, e.data1)
+            }
         }
+        return 0
+    }
+    if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
+        return sm_collect_written_mask_expr(hir, spec, self_lid, e.data1) |
+               sm_collect_written_mask_expr(hir, spec, self_lid, e.data2)
     }
     return 0
 }
@@ -622,10 +957,16 @@ fn sm_collect_written_mask_block(hir: TypedHir, spec: SmSpec, self_lid: LocalId,
     while i < hir_i64(blk.stmt_len) {
         let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + i)
         let st = hir.stmts.index_get(hir_i64(sid))
-        if st.kind == HIR_STMT_ASSIGN && sm_is_self_state_expr(hir, spec, self_lid, st.data1) {
-            let tidx = sm_extract_variant_idx(hir, spec, st.data2)
-            if tidx >= 0 { m = m | sm_bit(tidx) } else { m = spec.all_mask }
+        if st.kind == HIR_STMT_ASSIGN {
+            m = m | sm_collect_written_mask_expr(hir, spec, self_lid, st.data2)
+            if sm_is_self_state_expr(hir, spec, self_lid, st.data1) {
+                let tidx = sm_extract_variant_idx(hir, spec, st.data2)
+                if tidx >= 0 { m = m | sm_bit(tidx) } else { m = spec.all_mask }
+            } else if sm_is_self_expr(hir, self_lid, st.data1) {
+                m = spec.all_mask
+            }
         } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
+            m = m | sm_collect_written_mask_expr(hir, spec, self_lid, st.data0)
             m = m | sm_collect_written_mask_block(hir, spec, self_lid, st.data1)
         } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
             m = m | sm_collect_written_mask_expr(hir, spec, self_lid, st.data0)
@@ -676,6 +1017,22 @@ fn sm_check_transition_write(hir: TypedHir, spec: SmSpec, fn_name: String,
     return sm_bit(target_idx)
 }
 
+fn sm_check_whole_self_overwrite(hir: TypedHir, spec: SmSpec, fn_name: String,
+                                 possible: u64, rhs_id: ExprId, span: AstSpan) -> u64 {
+    if rhs_id != HIR_NONE && hir_i64(rhs_id) < hir.exprs.len() {
+        let re = hir.exprs.index_get(hir_i64(rhs_id))
+        if re.kind == HIR_EXPR_STRUCT_LIT && re.type_id == spec.struct_type_id &&
+           spec.field_index >= 0 && spec.field_index < hir_i64(re.data2) {
+            let field_init = hir.extra_u32.index_get(hir_i64(re.data1) + spec.field_index)
+            return sm_check_transition_write(hir, spec, fn_name, possible, field_init, span)
+        }
+    }
+    hir.diags.error("E0293", span,
+        "cannot overwrite whole `self` on @state_machine `" + spec.struct_name +
+        "` in `" + spec.struct_name + "." + fn_name + "` without a statically verified legal state transition")
+    return spec.all_mask
+}
+
 fn sm_check_exprs(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: String,
                   start: u32, count: u32, mut possible: u64) -> SmFlowResult {
     let mut i: i64 = 0
@@ -698,10 +1055,15 @@ fn sm_check_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: String
     if k == HIR_EXPR_BLOCK || k == HIR_EXPR_UNSAFE || k == HIR_EXPR_WITH {
         return sm_check_block(hir, spec, self_lid, fn_name, e.data0, possible)
     }
+    if k == HIR_EXPR_CLOSURE {
+        // Check closure bodies conservatively from `all_mask` because closures can be invoked in any state.
+        let _ = sm_check_expr(hir, spec, self_lid, fn_name, e.data1, spec.all_mask)
+        return SmFlowResult { possible: possible, diverges: false }
+    }
     if k == HIR_EXPR_IF {
         let rc = sm_check_expr(hir, spec, self_lid, fn_name, e.data0, possible)
         if rc.diverges { return rc }
-        let split = sm_refine_cond(hir, spec, self_lid, e.data0, rc.possible)
+        let split = sm_refine_cond(hir, spec, self_lid, e.data0, possible)
         let rt = sm_check_block(hir, spec, self_lid, fn_name, e.data1, split.then_mask)
         let re = if e.data2 != HIR_NONE {
             sm_check_expr(hir, spec, self_lid, fn_name, e.data2, split.else_mask)
@@ -729,12 +1091,12 @@ fn sm_check_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: String
             let arm_in = if is_sm_match { sm_pat_mask(hir, spec, pat_id, remaining) } else { rs.possible }
             let mut body_in = arm_in
             if guard_id != HIR_NONE {
-                let rg = sm_check_expr(hir, spec, self_lid, fn_name, guard_id, arm_in)
-                let split = sm_refine_cond(hir, spec, self_lid, guard_id, rg.possible)
+                let _ = sm_check_expr(hir, spec, self_lid, fn_name, guard_id, arm_in)
+                let split = sm_refine_cond(hir, spec, self_lid, guard_id, arm_in)
                 body_in = split.then_mask
             }
             let rb = sm_check_expr(hir, spec, self_lid, fn_name, body_id, body_in)
-            if is_sm_match && guard_id == HIR_NONE {
+            if is_sm_match && guard_id == HIR_NONE && sm_pat_is_irrefutable_for_variant(hir, pat_id) {
                 remaining = remaining & ~arm_in
             }
             if !rb.diverges {
@@ -751,23 +1113,17 @@ fn sm_check_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: String
     if k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_CALL {
         let ra = sm_check_exprs(hir, spec, self_lid, fn_name, e.data1, e.data2, possible)
         if ra.diverges { return ra }
-        if k == HIR_EXPR_METHOD_CALL && e.data2 > 0 &&
-           (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) == 0 &&
-           e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
-            let recv = hir.extra_u32.index_get(hir_i64(e.data1))
-            if sm_is_self_expr(hir, self_lid, recv) {
-                let callee = hir.funcs.index_get(hir_i64(e.data0))
-                if callee.param_len > 0 && hir.params.index_get(hir_i64(callee.param_start)).is_mut {
-                    return SmFlowResult { possible: spec.all_mask, diverges: false }
-                }
-            }
+        if sm_call_mutates_self(hir, self_lid, e) {
+            return SmFlowResult { possible: spec.all_mask, diverges: false }
         }
         return ra
     }
     if k == HIR_EXPR_INDIRECT_CALL {
         let r0 = sm_check_expr(hir, spec, self_lid, fn_name, e.data0, possible)
         if r0.diverges { return r0 }
-        return sm_check_exprs(hir, spec, self_lid, fn_name, e.data1, e.data2, r0.possible)
+        let ra = sm_check_exprs(hir, spec, self_lid, fn_name, e.data1, e.data2, r0.possible)
+        if ra.diverges { return ra }
+        return SmFlowResult { possible: spec.all_mask, diverges: false }
     }
     if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
         let r1 = sm_check_expr(hir, spec, self_lid, fn_name, e.data1, possible)
@@ -791,6 +1147,20 @@ fn sm_check_expr(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: String
     }
     if k == HIR_EXPR_STRUCT_LIT {
         return sm_check_exprs(hir, spec, self_lid, fn_name, e.data1, e.data2, possible)
+    }
+    if k == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            return sm_check_exprs(hir, spec, self_lid, fn_name, e.data1, e.data2, possible)
+        }
+        if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if e.data2 == 1 || (ek == HIR_TY_OPT && str_eq(tag, "Some")) ||
+               (ek == HIR_TY_RES && (str_eq(tag, "Ok") || str_eq(tag, "Err"))) {
+                return sm_check_expr(hir, spec, self_lid, fn_name, e.data1, possible)
+            }
+        }
+        return SmFlowResult { possible: possible, diverges: false }
     }
     if k == HIR_EXPR_ARRAY_LIT && (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
         return sm_check_expr(hir, spec, self_lid, fn_name, e.data2, possible)
@@ -820,6 +1190,8 @@ fn sm_check_block(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: Strin
             possible = rr.possible
             if sm_is_self_state_expr(hir, spec, self_lid, st.data1) {
                 possible = sm_check_transition_write(hir, spec, fn_name, possible, st.data2, st.span)
+            } else if sm_is_self_expr(hir, self_lid, st.data1) {
+                possible = sm_check_whole_self_overwrite(hir, spec, fn_name, possible, st.data2, st.span)
             } else {
                 let rl = sm_check_expr(hir, spec, self_lid, fn_name, st.data1, possible)
                 if rl.diverges { return rl }
@@ -842,11 +1214,17 @@ fn sm_check_block(hir: TypedHir, spec: SmSpec, self_lid: LocalId, fn_name: Strin
         } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
             return SmFlowResult { possible: 0, diverges: true }
         } else if st.kind == HIR_STMT_WHILE {
-            let loop_entry = possible | sm_collect_written_mask_block(hir, spec, self_lid, st.data1)
-            let rc = sm_check_expr(hir, spec, self_lid, fn_name, st.data0, loop_entry)
-            let split = sm_refine_cond(hir, spec, self_lid, st.data0, rc.possible)
+            let loop_entry = possible |
+                sm_collect_written_mask_expr(hir, spec, self_lid, st.data0) |
+                sm_collect_written_mask_block(hir, spec, self_lid, st.data1)
+            let _ = sm_check_expr(hir, spec, self_lid, fn_name, st.data0, loop_entry)
+            let split = sm_refine_cond(hir, spec, self_lid, st.data0, loop_entry)
             let _ = sm_check_block(hir, spec, self_lid, fn_name, st.data1, split.then_mask)
-            possible = split.else_mask | loop_entry
+            if sm_block_has_break(hir, st.data1) {
+                possible = split.else_mask | loop_entry
+            } else {
+                possible = split.else_mask
+            }
         } else if st.kind == HIR_STMT_FOR {
             let r0 = sm_check_expr(hir, spec, self_lid, fn_name, st.data0, possible)
             if r0.diverges { return r0 }
@@ -1006,6 +1384,22 @@ fn sm_decl_ann_list(arena: AstArena, decl: AstNode) -> u32 {
     return AST_NONE
 }
 
+fn sm_reject_on_ann_list(arena: AstArena, hir: TypedHir, ann_list: u32) -> void {
+    if ann_list == AST_NONE { return }
+    let list_node = arena.node(ann_list)
+    if list_node.kind != AST_LIST { return }
+    let a_start = hir_i64(list_node.data0)
+    let a_cnt = hir_i64(list_node.data1)
+    let mut ai: i64 = 0
+    while ai < a_cnt {
+        let ann = arena.node(arena.extra_at(hir_u32(a_start + ai)))
+        if ann.kind == AST_ANNOTATION && str_eq(arena.str_at(ann.data0), "state_machine") {
+            hir.diags.error("E0292", ann.span, "@state_machine is only valid on struct declarations")
+        }
+        ai += 1
+    }
+}
+
 // ── Public HIR Post-Check Pass Entrypoint ─────────────────────────────────────
 
 pub fn hir_run_state_machine_pass(asts: HirAstList, streams: HirStreamList,
@@ -1014,7 +1408,7 @@ pub fn hir_run_state_machine_pass(asts: HirAstList, streams: HirStreamList,
     let mut sm_jsons = Vec[String].with_capacity(4)
     let mut first_span = AstSpan { file_id: 0, tok_start: 0, tok_end: 0 }
 
-    // 1. Scan all top-level declarations, validate specs, and check impl transitions.
+    // 1. Scan all top-level declarations (and impl methods), validate specs, and check impl transitions.
     let mut fi: i64 = 0
     while fi < asts.len() {
         let arena = asts.index_get(fi)
@@ -1063,6 +1457,19 @@ pub fn hir_run_state_machine_pass(asts: HirAstList, streams: HirStreamList,
                         }
                         ai += 1
                     }
+                }
+            }
+            if decl.kind == AST_IMPL_DECL {
+                let ihdr = hir_i64(decl.data0)
+                let m_start = hir_i64(arena.extra_at(hir_u32(ihdr + 4)))
+                let m_len = hir_i64(arena.extra_at(hir_u32(ihdr + 5)))
+                let mut mi: i64 = 0
+                while mi < m_len {
+                    let mnode = arena.node(arena.extra_at(hir_u32(m_start + mi)))
+                    if mnode.kind == AST_FN_DECL {
+                        sm_reject_on_ann_list(arena, hir, arena.extra_at(hir_u32(hir_i64(mnode.data1))))
+                    }
+                    mi += 1
                 }
             }
             i += 1

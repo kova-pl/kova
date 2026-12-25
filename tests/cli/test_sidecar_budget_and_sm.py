@@ -599,6 +599,604 @@ fn main() -> void {
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertIn(code, res.stdout)
 
+    # ── Round 2 Hardening Regressions ─────────────────────────────────────────
+
+    def test_budget_zero_heap_allocs_rejects_imported_extern_and_capturing_closure(self):
+        cases = [
+            (
+                "imported_std_text_to_upper",
+                """
+import std.text.{to_upper}
+
+@budget(max_heap_allocs: 0)
+pub fn shout(s: String) -> String {
+    return to_upper(s)
+}
+
+fn main() -> void { let _ = shout("hi") }
+""",
+            ),
+            (
+                "extern_c_alloc",
+                """
+extern "C" fn strdup(s: *u8) -> *u8
+
+@budget(max_heap_allocs: 0)
+pub fn dup_raw(p: *u8) -> *u8 {
+    return unsafe { strdup(p) }
+}
+
+fn main() -> void {}
+""",
+            ),
+            (
+                "capturing_closure",
+                """
+@budget(max_heap_allocs: 0)
+pub fn make_adder(x: i64) -> fn(i64) -> i64 {
+    return |y: i64| -> i64 { return x + y }
+}
+
+fn main() -> void {
+    let f = make_adder(5)
+    let _ = f(2)
+}
+""",
+            ),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0290", res.stderr)
+
+    def test_budget_nonzero_heap_allocs_early_return_errdefer_and_short_circuit(self):
+        self.source.write_text("""
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 1)
+pub fn early_return_branches(flag: bool) -> i64 {
+    if flag {
+        let a = Vec[i64].with_capacity(2)
+        let n = a.len()
+        a.drop()
+        return n + 1
+    }
+    let b = Vec[i64].with_capacity(2)
+    let m = b.len()
+    b.drop()
+    return m + 2
+}
+
+@budget(max_heap_allocs: 1)
+pub fn with_errdefer_path(fail: bool) -> Result[i64, String] {
+    errdefer {
+        let e = Vec[i64].with_capacity(1)
+        e.drop()
+    }
+    if fail {
+        return Err("boom")
+    }
+    let ok = Vec[i64].with_capacity(1)
+    let n = ok.len()
+    ok.drop()
+    return Ok(n + 10)
+}
+
+@budget(max_heap_allocs: 1)
+pub fn short_circuit_alloc(cond: bool) -> bool {
+    let a = Vec[i64].with_capacity(1)
+    a.drop()
+    let hit = cond && {
+        let b = Vec[i64].with_capacity(1)
+        b.drop()
+        true
+    }
+    return hit
+}
+
+fn main() -> void {
+    assert(early_return_branches(true) == 1)
+    assert(early_return_branches(false) == 2)
+    let r1 = with_errdefer_path(false) catch { assert(false) return }
+    assert(r1 == 10)
+    match with_errdefer_path(true) {
+        Ok(_) => { assert(false) }
+        Err(_) => {}
+    }
+    assert(!short_circuit_alloc(false))
+    println("branch_ok")
+}
+""")
+        res = self.cli("run", self.source)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "branch_ok")
+
+    def test_budget_nonzero_heap_allocs_capacity_tracking_and_unbounded_callee_rejection(self):
+        # 1. Local with_capacity inside an `if` block must not false-trap on its first push.
+        self.source.write_text("""
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 2)
+pub fn guarded_with_cap(extra: bool) -> i64 {
+    let mut v = Vec[i64].with_capacity(4)
+    v.push(1)
+    if extra {
+        let mut tmp = Vec[i64].with_capacity(2)
+        tmp.push(2)
+        tmp.drop()
+    }
+    let n = v.len()
+    v.drop()
+    return n
+}
+
+fn main() -> void {
+    println(guarded_with_cap(true))
+}
+""")
+        ok = self.cli("run", self.source)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "1")
+
+        # 2. Exceeding initial Vec.with_capacity(1) in a loop must trigger runtime BudgetExceeded trap.
+        self.source.write_text("""
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 2)
+pub fn grow_past_cap() -> i64 {
+    let mut v = Vec[i64].with_capacity(1)
+    let mut i: i64 = 0
+    while i < 16 {
+        v.push(i)
+        i += 1
+    }
+    let n = v.len()
+    v.drop()
+    return n
+}
+
+fn main() -> void {
+    println(grow_past_cap())
+}
+""")
+        trap = self.cli("run", self.source)
+        self.assertNotEqual(trap.returncode, 0, "growing past Vec capacity must trap")
+        self.assertIn("BudgetExceeded", trap.stderr)
+
+        # 3. Dynamic allocating callee & recursive allocating fn under max_heap_allocs > 0 must fail closed (E0290).
+        unbounded_cases = [
+            (
+                "dynamic_callee",
+                """
+import std.collections.{Vec}
+
+fn helper_alloc_many(n: i64) -> i64 {
+    let mut s: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let v = Vec[i64].with_capacity(2)
+        s = s + v.len()
+        v.drop()
+        i += 1
+    }
+    return s
+}
+
+@budget(max_heap_allocs: 2)
+pub fn bypass_callee() -> i64 {
+    return helper_alloc_many(10)
+}
+
+fn main() -> void { let _ = bypass_callee() }
+""",
+            ),
+            (
+                "recursive_alloc",
+                """
+import std.collections.{Vec}
+
+@budget(max_heap_allocs: 2)
+pub fn rec_alloc(n: i64) -> i64 {
+    let v = Vec[i64].with_capacity(1)
+    let k = v.len()
+    v.drop()
+    if n <= 0 { return k }
+    return k + rec_alloc(n - 1)
+}
+
+fn main() -> void { let _ = rec_alloc(5) }
+""",
+            ),
+        ]
+        for label, code in unbounded_cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0290", res.stderr)
+
+    def test_budget_stack_bytes_generic_substitution_and_no_struct_double_count(self):
+        # Generic struct instantiated with large array must reflect substituted size (E0291).
+        self.source.write_text("""
+pub struct Holder[T] {
+    pub data: T,
+}
+
+@budget(max_stack_bytes: 256)
+pub fn big_generic() -> u8 {
+    let h: Holder[[u8; 4096]] = Holder { data: [0; 4096] }
+    return h.data[0]
+}
+
+fn main() -> void { let _ = big_generic() }
+""")
+        big = self.cli("check", self.source)
+        self.assertNotEqual(big.returncode, 0)
+        self.assertIn("E0291", big.stderr)
+
+        # Struct literal bound directly to local must NOT double-count its 200-byte array field.
+        self.source.write_text("""
+pub struct SmallBuf {
+    pub buf: [u8; 200],
+}
+
+@budget(max_stack_bytes: 256)
+pub fn small_struct_init() -> u8 {
+    let s = SmallBuf { buf: [0; 200] }
+    return s.buf[0]
+}
+
+fn main() -> void {
+    println(small_struct_init())
+}
+""")
+        small = self.cli("run", self.source)
+        self.assertEqual(small.returncode, 0, small.stderr)
+        self.assertEqual(small.stdout.strip(), "0")
+
+    def test_state_machine_rejects_mutating_condition_and_guard_bypasses(self):
+        cases = [
+            (
+                "if_short_circuit_mutates_self",
+                CONN_SM_BASE + """
+impl Connection {
+    fn close_and_true(mut self) -> bool {
+        if self.state == ConnState.Connected {
+            self.state = ConnState.Closed
+        }
+        return true
+    }
+
+    pub fn sneaky(mut self) -> void {
+        if self.state == ConnState.Connected && self.close_and_true() {
+            self.state = ConnState.Authed
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "while_cond_mutates_self",
+                CONN_SM_BASE + """
+impl Connection {
+    fn close_and_true(mut self) -> bool {
+        if self.state == ConnState.Connected {
+            self.state = ConnState.Closed
+        }
+        return true
+    }
+
+    pub fn sneaky_loop(mut self) -> void {
+        while self.state == ConnState.Connected && self.close_and_true() {
+            self.state = ConnState.Authed
+            break
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "match_guard_mutates_self",
+                CONN_SM_BASE + """
+impl Connection {
+    fn close_and_true(mut self) -> bool {
+        if self.state == ConnState.Connected {
+            self.state = ConnState.Closed
+        }
+        return true
+    }
+
+    pub fn sneaky_match(mut self) -> void {
+        match self.state {
+            ConnState.Connected if self.close_and_true() => {
+                self.state = ConnState.Authed
+            }
+            _ => {}
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0293", res.stderr)
+
+    def test_state_machine_rejects_whole_self_overwrite_ufcs_closure_and_payload_mutation(self):
+        cases = [
+            (
+                "whole_self_overwrite",
+                CONN_SM_BASE + """
+impl Connection {
+    pub fn overwrite_self(mut self) -> void {
+        self = Connection { state: ConnState.Authed, fd: 0 }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "free_fn_mutates_self",
+                CONN_SM_BASE + """
+fn sneaky_close(mut c: Connection) -> void {
+    c.close()
+}
+
+impl Connection {
+    pub fn close(mut self) -> void {
+        if self.state == ConnState.Connected {
+            self.state = ConnState.Closed
+        }
+    }
+
+    pub fn sneaky(mut self) -> void {
+        if self.state == ConnState.Connected {
+            sneaky_close(mut self)
+            self.state = ConnState.Authed
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "closure_mutates_self_state",
+                CONN_SM_BASE + """
+impl Connection {
+    pub fn sneaky_closure(mut self) -> void {
+        let f = || -> void {
+            self.state = ConnState.Authed
+        }
+        f()
+    }
+}
+fn main() -> void {}
+""",
+            ),
+            (
+                "enum_payload_mutates_self",
+                """
+pub enum PState {
+    Init(i64),
+    Connected(i64),
+    Authed(i64),
+    Closed,
+}
+
+@state_machine(
+    field: state,
+    initial: PState.Init,
+    terminal: [PState.Closed],
+    transitions: [
+        (Init, Connected),
+        (Connected, Authed),
+        (Connected, Closed),
+        (Authed, Closed),
+    ]
+)
+pub struct PConn {
+    pub state: PState,
+}
+
+impl PConn {
+    fn force_close_val(mut self) -> i64 {
+        match self.state {
+            PState.Connected(_) => { self.state = PState.Closed }
+            _ => {}
+        }
+        return 1
+    }
+
+    pub fn sneaky_payload(mut self) -> void {
+        match self.state {
+            PState.Connected(_) => {
+                self.state = PState.Authed(self.force_close_val())
+            }
+            _ => {}
+        }
+    }
+}
+fn main() -> void {}
+""",
+            ),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                self.source.write_text(code)
+                res = self.cli("check", self.source)
+                self.assertNotEqual(res.returncode, 0, f"{label} unexpectedly passed")
+                self.assertIn("E0293", res.stderr)
+
+    def test_state_machine_refutable_payload_pattern_does_not_exclude_variant(self):
+        self.source.write_text("""
+pub enum PState {
+    Init(i64),
+    Connected(i64),
+    Closed,
+}
+
+@state_machine(
+    field: state,
+    initial: PState.Init,
+    terminal: [PState.Closed],
+    transitions: [
+        (Init, Connected),
+        (Connected, Closed),
+    ]
+)
+pub struct PConn {
+    pub state: PState,
+}
+
+impl PConn {
+    pub fn sneaky(mut self) -> void {
+        match self.state {
+            PState.Init(0) => { return }
+            _ => {
+                self.state = PState.Closed
+            }
+        }
+    }
+}
+
+fn main() -> void {}
+""")
+        res = self.cli("check", self.source)
+        self.assertNotEqual(res.returncode, 0, "refutable Init(0) must not exclude Init from wildcard arm")
+        self.assertIn("E0293", res.stderr)
+
+    def test_state_machine_sim_self_loop_terminal_escape_and_strict_json(self):
+        self.source.write_text("""
+import std.testing.sim.{SimUniverse}
+import std.testing.sim.state_machine.{StateMachineModel}
+import std.time.{Duration}
+
+fn init_loop() -> i64 { return 0 }
+fn code_loop(s: i64) -> i64 { return s }
+fn step_loop(s: i64, target: i64) -> i64 {
+    if s == 0 && (target == 0 || target == 1) { return target }
+    return s
+}
+
+fn step_escape(s: i64, target: i64) -> i64 {
+    if s == 0 && target == 1 { return 1 }
+    if s == 1 { return 0 }
+    return s
+}
+
+fn main() -> void {
+    // 1. Self-loop (Active, Active) must be counted in edge coverage.
+    let mut m_loop = StateMachineModel.new("LoopSM", 0)
+    let s_active = m_loop.add_state("Active")
+    let s_done = m_loop.add_state("Done")
+    m_loop.add_terminal(s_done)
+    m_loop.add_transition(s_active, s_active)
+    m_loop.add_transition(s_active, s_done)
+
+    let sim1 = SimUniverse.new(7, Duration.from_ms(1))
+    let r_loop = m_loop.explore_driver(sim1, 8, 12, init_loop, code_loop, step_loop)
+    assert(r_loop.full_edge_coverage)
+    assert(r_loop.covered_edges == 2)
+    assert(r_loop.illegal_transitions == 0)
+    assert(r_loop.terminal_escapes == 0)
+    sim1.destroy()
+    m_loop.destroy()
+
+    // 2. Terminal escape must be detected by explore_driver when step_fn leaves terminal state.
+    let mut m_esc = StateMachineModel.new("EscSM", 0)
+    let e0 = m_esc.add_state("Init")
+    let e1 = m_esc.add_state("Closed")
+    m_esc.add_terminal(e1)
+    m_esc.add_transition(e0, e1)
+
+    let sim2 = SimUniverse.new(11, Duration.from_ms(1))
+    let r_esc = m_esc.explore_driver(sim2, 4, 8, init_loop, code_loop, step_escape)
+    assert(r_esc.terminal_escapes > 0)
+    sim2.destroy()
+    m_esc.destroy()
+
+    // 3. Strict SMIR JSON parsing rejects truncated object, unknown terminal, unknown transition.
+    let truncated = "{\\"schema\\":\\"kova.smir.state_machine.v1\\",\\"machines\\":[{\\"struct\\":\\"M\\",\\"field\\":\\"s\\",\\"enum\\":\\"E\\",\\"states\\":[\\"A\\"],\\"initial\\":\\"A\\",\\"terminal\\":[],\\"transitions\\":[]"
+    match StateMachineModel.from_smir_json(truncated) {
+        Ok(_) => { assert_msg(false, "truncated json must fail") }
+        Err(_) => {}
+    }
+
+    let bad_term = "{\\"schema\\":\\"kova.smir.state_machine.v1\\",\\"machines\\":[{\\"struct\\":\\"M\\",\\"field\\":\\"s\\",\\"enum\\":\\"E\\",\\"states\\":[\\"A\\"],\\"initial\\":\\"A\\",\\"terminal\\":[\\"Ghost\\"],\\"transitions\\":[]}]}"
+    match StateMachineModel.from_smir_json(bad_term) {
+        Ok(_) => { assert_msg(false, "unknown terminal must fail") }
+        Err(_) => {}
+    }
+
+    let bad_trans = "{\\"schema\\":\\"kova.smir.state_machine.v1\\",\\"machines\\":[{\\"struct\\":\\"M\\",\\"field\\":\\"s\\",\\"enum\\":\\"E\\",\\"states\\":[\\"A\\"],\\"initial\\":\\"A\\",\\"terminal\\":[],\\"transitions\\":[{\\"from\\":\\"A\\",\\"to\\":\\"Ghost\\"}]}]}"
+    match StateMachineModel.from_smir_json(bad_trans) {
+        Ok(_) => { assert_msg(false, "unknown transition state must fail") }
+        Err(_) => {}
+    }
+
+    println("sim_hardening_ok")
+}
+""")
+        res = self.cli("run", self.source)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "sim_hardening_ok")
+
+    def test_state_machine_while_exit_narrowing_and_invalid_annotation_targets(self):
+        # Nit 1: while-loop without break narrows post-loop state to loop-exit condition.
+        self.source.write_text(CONN_SM_BASE + """
+impl Connection {
+    pub fn ensure_connected_then_auth(mut self) -> void {
+        while self.state != ConnState.Connected {
+            match self.state {
+                ConnState.Init => { self.state = ConnState.Connected }
+                _ => { return }
+            }
+        }
+        self.state = ConnState.Authed
+    }
+}
+
+fn main() -> void {
+    let mut c = Connection { state: ConnState.Init, fd: 1 }
+    c.ensure_connected_then_auth()
+    println("while_ok")
+}
+""")
+        ok = self.cli("run", self.source)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "while_ok")
+
+        # Nit 2a: @state_machine on impl method -> E0292.
+        self.source.write_text("""
+pub struct Boxed { pub v: i64 }
+impl Boxed {
+    @state_machine(field: v, initial: A, transitions: [(A, B)])
+    pub fn bad(self) -> void {}
+}
+fn main() -> void {}
+""")
+        bad_sm = self.cli("check", self.source)
+        self.assertNotEqual(bad_sm.returncode, 0)
+        self.assertIn("E0292", bad_sm.stderr)
+
+        # Nit 2b: @budget on struct -> E0290.
+        self.source.write_text("""
+@budget(max_heap_allocs: 0)
+pub struct NotAFn { pub v: i64 }
+fn main() -> void {}
+""")
+        bad_budget = self.cli("check", self.source)
+        self.assertNotEqual(bad_budget.returncode, 0)
+        self.assertIn("E0290", bad_budget.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

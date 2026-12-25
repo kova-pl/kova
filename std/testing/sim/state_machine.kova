@@ -375,9 +375,13 @@ impl StateMachineModel {
         defer trans_from.drop()
         defer trans_to.drop()
 
+        let mut closed_machine = false
         while cur < bytes.len() {
             cur = sm_json_skip_ws(bytes, cur)
-            if cur < bytes.len() && bytes[cur] == 125 { break }
+            if cur < bytes.len() && bytes[cur] == 125 {
+                closed_machine = true
+                break
+            }
             let (key, after_key) = sm_parse_json_string(json, cur)?
             cur = sm_json_skip_ws(bytes, after_key)
             if cur >= bytes.len() || bytes[cur] != 58 {
@@ -404,6 +408,9 @@ impl StateMachineModel {
             cur = sm_json_skip_ws(bytes, cur)
             if cur < bytes.len() && bytes[cur] == 44 { cur += 1 }
         }
+        if !closed_machine {
+            return Err("unterminated SMIR machine object (missing '}')")
+        }
 
         if state_names.len() == 0 {
             return Err("SMIR JSON missing states")
@@ -420,17 +427,24 @@ impl StateMachineModel {
         }
         i = 0
         while i < term_names.len() {
-            let tidx = sm_find_name_in_vec(state_names, term_names.get_or(i, ""))
-            if tidx >= 0 { model.add_terminal(tidx) }
+            let tname = term_names.get_or(i, "")
+            let tidx = sm_find_name_in_vec(state_names, tname)
+            if tidx < 0 {
+                return Err("SMIR JSON terminal state not found in states: " + tname)
+            }
+            model.add_terminal(tidx)
             i += 1
         }
         i = 0
         while i < trans_from.len() {
-            let fidx = sm_find_name_in_vec(state_names, trans_from.get_or(i, ""))
-            let tidx = sm_find_name_in_vec(state_names, trans_to.get_or(i, ""))
-            if fidx >= 0 && tidx >= 0 {
-                model.add_transition(fidx, tidx)
+            let fname = trans_from.get_or(i, "")
+            let tname = trans_to.get_or(i, "")
+            let fidx = sm_find_name_in_vec(state_names, fname)
+            let tidx = sm_find_name_in_vec(state_names, tname)
+            if fidx < 0 || tidx < 0 {
+                return Err("SMIR JSON transition references unknown state: " + fname + " -> " + tname)
             }
+            model.add_transition(fidx, tidx)
             i += 1
         }
         return Ok(model)
@@ -666,17 +680,11 @@ impl StateMachineModel {
 
                 inst = step_fn(inst, target_state)
                 let next_state = state_of(inst)
-                if next_state != cur_state {
-                    if self.is_terminal(cur_state) {
-                        terminal_escapes += 1
-                    } else {
-                        let eidx = self.find_edge(cur_state, next_state)
-                        if eidx < 0 {
-                            illegal_transitions += 1
-                        } else {
-                            let _ = edge_hits.set(eidx, true)
-                        }
-                    }
+                let eidx = self.find_edge(cur_state, next_state)
+                if eidx >= 0 {
+                    let _ = edge_hits.set(eidx, true)
+                } else if next_state != cur_state {
+                    illegal_transitions += 1
                 }
                 cur_state = next_state
                 hash = sm_mix_hash(hash, cur_state)
@@ -685,6 +693,16 @@ impl StateMachineModel {
             }
             if self.is_terminal(cur_state) {
                 terminal_reached_runs += 1
+                // Actively probe terminal absorption under SimUniverse.
+                if self.states.len() > 1 {
+                    let probe_target = builtin.lossy_to[i64](
+                        sim.next_u64() % builtin.lossy_to[u64](self.states.len())
+                    )
+                    let probed = step_fn(inst, probe_target)
+                    if state_of(probed) != cur_state {
+                        terminal_escapes += 1
+                    }
+                }
             }
             run += 1
         }
