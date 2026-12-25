@@ -543,48 +543,87 @@ fn ob_env_add_fact(env: ObEnv, lhs: ObTerm, rhs: ObTerm, delta: i64) {
     env.facts.push(ObFact { lhs: lhs, rhs: rhs, delta: d, active: true })
 }
 
-fn ob_prove_slack_depth(env: ObEnv, cur: ObTerm, target: ObTerm, depth: i64) -> i64 {
-    if cur.kind == OB_TERM_NONE || target.kind == OB_TERM_NONE { return -1 }
-    if ob_term_eq(cur, target) { return 0 }
+fn ob_term_visited(t: ObTerm, count: i64, v0: ObTerm, v1: ObTerm, v2: ObTerm, v3: ObTerm) -> bool {
+    if count > 0 && ob_term_eq(t, v0) { return true }
+    if count > 1 && ob_term_eq(t, v1) { return true }
+    if count > 2 && ob_term_eq(t, v2) { return true }
+    if count > 3 && ob_term_eq(t, v3) { return true }
+    return false
+}
+
+fn ob_prove_slack_depth(env: ObEnv, cur: ObTerm, target: ObTerm, min_need: i64, depth: i64,
+                        v0: ObTerm, v1: ObTerm, v2: ObTerm, v3: ObTerm, budget: i64) -> (i64, i64) {
+    if cur.kind == OB_TERM_NONE || target.kind == OB_TERM_NONE { return (-1, budget) }
+    if ob_term_eq(cur, target) { return (0, budget) }
     if cur.kind == OB_TERM_CONST && target.kind == OB_TERM_CONST {
         if cur.cval >= 0 && cur.cval <= target.cval {
-            return target.cval - cur.cval
+            return (target.cval - cur.cval, budget)
         }
-        return -1
+        return (-1, budget)
     }
     if cur.kind == OB_TERM_CONST && cur.cval == 0 && target.kind == OB_TERM_SLICE_LEN {
-        return 0
+        return (0, budget)
     }
-    if depth >= 4 { return -1 }
+    if depth >= 4 || budget <= 0 { return (-1, budget) }
+    let nv0 = if depth == 0 { cur } else { v0 }
+    let nv1 = if depth == 1 { cur } else { v1 }
+    let nv2 = if depth == 2 { cur } else { v2 }
+    let nv3 = if depth == 3 { cur } else { v3 }
+    let mut rem = budget - 1
     let mut best: i64 = -1
     let n = env.facts.len()
     let mut i: i64 = 0
     while i < n {
         let f = env.facts.index_get(i)
+        if rem <= 0 {
+            if f.active && ob_term_eq(f.lhs, cur) && ob_term_eq(f.rhs, target) {
+                if f.delta > best { best = f.delta }
+                if best >= min_need { return (best, rem) }
+            }
+            i += 1
+            continue
+        }
         if f.active {
             if ob_term_eq(f.lhs, cur) {
-                let sub = ob_prove_slack_depth(env, f.rhs, target, depth + 1)
-                if sub >= 0 {
-                    let tot = ob_add_clamped(f.delta, sub)
-                    if tot > best { best = tot }
+                if !ob_term_visited(f.rhs, depth + 1, nv0, nv1, nv2, nv3) {
+                    let sub_need = if min_need > f.delta { min_need - f.delta } else { 0 }
+                    let (sub, rem2) = ob_prove_slack_depth(env, f.rhs, target, sub_need, depth + 1, nv0, nv1, nv2, nv3, rem)
+                    rem = rem2
+                    if sub >= 0 {
+                        let tot = ob_add_clamped(f.delta, sub)
+                        if tot > best { best = tot }
+                        if best >= min_need { return (best, rem) }
+                    }
                 }
             } else if cur.kind == OB_TERM_CONST && cur.cval >= 0 &&
                       f.lhs.kind == OB_TERM_CONST && f.lhs.cval > cur.cval {
-                let sub = ob_prove_slack_depth(env, f.rhs, target, depth + 1)
-                if sub >= 0 {
+                if !ob_term_visited(f.rhs, depth + 1, nv0, nv1, nv2, nv3) {
                     let gap = f.lhs.cval - cur.cval
-                    let tot = ob_add_clamped(ob_add_clamped(gap, f.delta), sub)
-                    if tot > best { best = tot }
+                    let edge_d = ob_add_clamped(gap, f.delta)
+                    let sub_need = if min_need > edge_d { min_need - edge_d } else { 0 }
+                    let (sub, rem2) = ob_prove_slack_depth(env, f.rhs, target, sub_need, depth + 1, nv0, nv1, nv2, nv3, rem)
+                    rem = rem2
+                    if sub >= 0 {
+                        let tot = ob_add_clamped(edge_d, sub)
+                        if tot > best { best = tot }
+                        if best >= min_need { return (best, rem) }
+                    }
                 }
             }
         }
         i += 1
     }
-    return best
+    return (best, rem)
+}
+
+fn ob_prove_slack_need(env: ObEnv, lhs: ObTerm, rhs: ObTerm, min_need: i64) -> i64 {
+    let none = ob_term_none()
+    let (slack, _) = ob_prove_slack_depth(env, lhs, rhs, min_need, 0, none, none, none, none, 256)
+    return slack
 }
 
 fn ob_prove_slack(env: ObEnv, lhs: ObTerm, rhs: ObTerm) -> i64 {
-    return ob_prove_slack_depth(env, lhs, rhs, 0)
+    return ob_prove_slack_need(env, lhs, rhs, 0)
 }
 
 fn ob_term_is_nonneg(env: ObEnv, pool: CbpirInternPool, term: ObTerm, tid: u32) -> bool {
@@ -1329,14 +1368,11 @@ fn ob_expr_writes_sym(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32
 }
 
 fn ob_prescan_pod_escapes(pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
-                          escaped: DomainMap[u32, bool]) {
-    let mut gi: i64 = 0
-    while gi < pool.globals.len() {
-        let g = pool.globals.index_get(gi)
-        if g.kind == CBPIR_GLOBAL_TLS && g.name_sym != CBPIR_NONE {
-            let _ = escaped.insert(g.name_sym, true)
-        }
-        gi += 1
+                          tls_syms: DomainVec[u32], escaped: DomainMap[u32, bool]) {
+    let mut ti: i64 = 0
+    while ti < tls_syms.len() {
+        let _ = escaped.insert(tls_syms.index_get(ti), true)
+        ti += 1
     }
     let start = ob_i64(pod.insts_start)
     let end = start + ob_i64(pod.insts_len)
@@ -1989,8 +2025,9 @@ fn ob_try_stamp_access(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     }
     if !ob_term_is_nonneg(env, pool, iaff.term, iaff.tid) { return }
 
-    let slack = ob_prove_slack(env, iaff.term, target_len)
-    if slack >= iaff.offset + required_lanes {
+    let need = iaff.offset + required_lanes
+    let slack = ob_prove_slack_need(env, iaff.term, target_len, need)
+    if slack >= need {
         ob_mark_flag(pool, gi, CBPIR_FLAG_INBOUNDS)
         let _ = env.marked_insts.insert(gi, true)
         if iaff.offset > 0 {
@@ -2609,23 +2646,39 @@ fn ob_walk_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         }
         let then_exits = ins.op1 != CBPIR_NONE && ob_block_always_exits(pool, pod, index, ins.op1, 0)
         let else_exits = ins.op2 != CBPIR_NONE && ob_block_always_exits(pool, pod, index, ins.op2, 0)
+        let mut teff_opt: Option[ObEffects] = None
+        let mut eeff_opt: Option[ObEffects] = None
         if ins.op1 != CBPIR_NONE && !then_exits {
             let teff = ob_collect_block_effects(pool, pod, index, ins.op1)
             if teff.has_impure { ob_env_invalidate_all(env) } else { ob_env_invalidate_map(env, teff.mutated) }
-            teff.mutated.drop()
+            teff_opt = Some(teff)
         }
         if ins.op2 != CBPIR_NONE && !else_exits {
             let eeff = ob_collect_block_effects(pool, pod, index, ins.op2)
             if eeff.has_impure { ob_env_invalidate_all(env) } else { ob_env_invalidate_map(env, eeff.mutated) }
-            eeff.mutated.drop()
+            eeff_opt = Some(eeff)
         }
         if cond_pure {
             if then_exits && !else_exits {
-                ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0)
+                if let Some(eeff) = eeff_opt {
+                    if !eeff.has_impure {
+                        ob_add_cond_facts(env, pool, pod, index, ins.op0, false, Some(eeff.mutated), 0)
+                    }
+                } else {
+                    ob_add_cond_facts(env, pool, pod, index, ins.op0, false, None, 0)
+                }
             } else if else_exits && !then_exits {
-                ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0)
+                if let Some(teff) = teff_opt {
+                    if !teff.has_impure {
+                        ob_add_cond_facts(env, pool, pod, index, ins.op0, true, Some(teff.mutated), 0)
+                    }
+                } else {
+                    ob_add_cond_facts(env, pool, pod, index, ins.op0, true, None, 0)
+                }
             }
         }
+        if let Some(teff) = teff_opt { teff.mutated.drop() }
+        if let Some(eeff) = eeff_opt { eeff.mutated.drop() }
         return
     }
     if op == CBPIR_OP_LET {
@@ -2742,7 +2795,7 @@ fn ob_walk_block(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
     }
 }
 
-fn ob_pass_pod(pool: CbpirInternPool, pod: CbpirPod) {
+fn ob_pass_pod(pool: CbpirInternPool, pod: CbpirPod, tls_syms: DomainVec[u32]) {
     if pod.insts_len == 0 || pod.blocks_len == 0 || pod.entry_block == CBPIR_NONE { return }
     let (index, has_ssa_ctrl) = ob_inst_index(pool, pod)
     defer index.drop()
@@ -2760,15 +2813,25 @@ fn ob_pass_pod(pool: CbpirInternPool, pod: CbpirPod) {
         env.escaped.drop()
         env.marked_insts.drop()
     }
-    ob_prescan_pod_escapes(pool, pod, index, env.escaped)
+    ob_prescan_pod_escapes(pool, pod, index, tls_syms, env.escaped)
     ob_walk_block(env, pool, pod, index, pod.entry_block, 0)
 }
 
 pub fn cbpir_opt_bce_pool(pool: CbpirInternPool) -> Result[void, String] {
+    let tls_syms = DomainVec[u32].with_capacity(4)
+    defer tls_syms.drop()
+    let mut gi: i64 = 0
+    while gi < pool.globals.len() {
+        let g = pool.globals.index_get(gi)
+        if g.kind == CBPIR_GLOBAL_TLS && g.name_sym != CBPIR_NONE {
+            tls_syms.push(g.name_sym)
+        }
+        gi += 1
+    }
     let mut fi: i64 = 0
     while fi < pool.pods.len() {
         let pod = pool.pods.index_get(fi)
-        ob_pass_pod(pool, pod)
+        ob_pass_pod(pool, pod, tls_syms)
         fi += 1
     }
     return Ok(void)
