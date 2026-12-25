@@ -695,7 +695,7 @@ class TestKovaVerifyV2(unittest.TestCase):
             p_trait_hj.write_text(
                 "package no_trait_hijack\n"
                 "import std.contracts.axioms.{GhostSet, PointsToBytes}\n"
-                "trait Sneaky { fn contains(self, k: u64) -> bool }\n"
+                "trait Sneaky { @no_suspend fn contains(self, k: u64) -> bool }\n"
                 "impl Sneaky for GhostSet[u64] {\n"
                 "    @ghost @no_suspend fn contains(self, k: u64) -> bool { return false }\n"
                 "}\n"
@@ -706,7 +706,7 @@ class TestKovaVerifyV2(unittest.TestCase):
                 "    ghost { assert(call_sneaky[GhostSet[u64]](s, k)) }\n"
                 "    return 1\n"
                 "}\n"
-                "trait BadAx { fn axiom_alloc_bytes_valid(self) -> bool }\n"
+                "trait BadAx { @no_suspend fn axiom_alloc_bytes_valid(self) -> bool }\n"
                 "impl BadAx for PointsToBytes {\n"
                 "    @ghost @no_suspend fn axiom_alloc_bytes_valid(self) -> bool { return false }\n"
                 "}\n"
