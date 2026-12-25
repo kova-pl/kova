@@ -3641,6 +3641,128 @@ static void test_pinned_task_woken_into_scheduler_destroy(void) {
 }
 #endif
 
+
+#if !defined(_WIN32)
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    int remaining;
+    bool pin;
+    uint64_t pinned_tid;
+    int* completed;
+} mixed_pin_coro;
+
+static void mixed_pin_coro_resume(void* handle) {
+    mixed_pin_coro* task = handle;
+    if (task->pin && task->pinned_tid == 0) {
+        keel_sl_pin_current();
+        task->pinned_tid = kova_core_os_thread_id();
+    } else if (task->pin) {
+        require(kova_core_os_thread_id() == task->pinned_tid,
+                "pinned task resumed on different worker thread");
+    }
+    if (task->remaining > 0) {
+        task->remaining -= 1;
+        return;
+    }
+    __atomic_fetch_add(task->completed, 1, __ATOMIC_RELEASE);
+    task->resume = NULL;
+}
+
+static void mixed_pin_coro_destroy(void* handle) {
+    free(handle);
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_mpmc_chan_t* chan;
+    int64_t received;
+    bool waiting;
+    int* armed_count;
+    int* destroyed;
+} park_shutdown_coro;
+
+static void park_shutdown_coro_resume(void* handle) {
+    park_shutdown_coro* task = handle;
+    if (task->waiting) {
+        task->resume = NULL;
+        return;
+    }
+    int32_t st = keel_sl_chan_recv_try((intptr_t)task->chan, (intptr_t)&task->received);
+    if (st == KEEL_SL_PENDING) {
+        int32_t armed = keel_sl_chan_recv_arm((intptr_t)task->chan, (intptr_t)&task->received);
+        if (armed == KEEL_SL_PENDING) {
+            task->waiting = true;
+            __atomic_fetch_add(task->armed_count, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    task->resume = NULL;
+}
+
+static void park_shutdown_coro_destroy(void* handle) {
+    park_shutdown_coro* task = handle;
+    __atomic_fetch_add(task->destroyed, 1, __ATOMIC_RELEASE);
+    free(task);
+}
+
+static void test_mixed_pinned_and_unpinned_multiworker_and_parked_shutdown(void) {
+    // 1) Mixed pinned and unpinned tasks across 4 workers
+    keel_sl_sched_t* sched = keel_sl_sched_create(4, 128);
+    require(sched != NULL, "mixed pin scheduler creation failed");
+    int completed = 0;
+    const int total = 48;
+    for (int i = 0; i < total; ++i) {
+        mixed_pin_coro* task = malloc(sizeof(*task));
+        require(task != NULL, "mixed pin task allocation failed");
+        *task = (mixed_pin_coro){
+            mixed_pin_coro_resume, mixed_pin_coro_destroy,
+            16, (i % 2) == 0, 0, &completed
+        };
+        require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
+                "mixed pin task spawn failed");
+    }
+    const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(5000000000);
+    require(keel_sl_sched_wait_idle(sched, deadline) == 1,
+            "mixed pinned/unpinned scheduler did not drain");
+    require(__atomic_load_n(&completed, __ATOMIC_ACQUIRE) == total,
+            "not all mixed pinned/unpinned tasks completed");
+    keel_sl_sched_destroy(sched);
+
+    // 2) Concurrent keel_sl_sched_destroy while tasks transition into pure PARKED state
+    for (int round = 0; round < 16; ++round) {
+        keel_sl_sched_t* s2 = keel_sl_sched_create(4, 64);
+        require(s2 != NULL, "park shutdown scheduler creation failed");
+        keel_mpmc_chan_t* ch = keel_mpmc_chan_create(0);
+        require(ch != NULL, "park shutdown channel creation failed");
+        int armed_count = 0;
+        int destroyed = 0;
+        const int n = 8;
+        for (int i = 0; i < n; ++i) {
+            park_shutdown_coro* t = malloc(sizeof(*t));
+            require(t != NULL, "park shutdown task allocation failed");
+            *t = (park_shutdown_coro){
+                park_shutdown_coro_resume, park_shutdown_coro_destroy,
+                ch, 0, false, &armed_count, &destroyed
+            };
+            require(keel_sl_sched_spawn(s2, coro_entry, t) == KEEL_SPAWN_OK,
+                    "park shutdown task spawn failed");
+        }
+        // Wait until all tasks have armed their wait and are transitioning into PARKED
+        while (__atomic_load_n(&armed_count, __ATOMIC_ACQUIRE) < n) {
+            struct timespec ts = { 0, 50000 };
+            nanosleep(&ts, NULL);
+        }
+        // Destroy concurrently while tasks finish entering/settling in PARKED (exercises S_SHUTDOWN guard)
+        keel_sl_sched_destroy(s2);
+        require(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == n,
+                "parked tasks were not all destroyed on concurrent shutdown");
+        keel_mpmc_chan_destroy(ch);
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
@@ -3704,6 +3826,7 @@ int main(int argc, char** argv) {
     test_scope_cancel_concurrent_with_child_init();
 #if !defined(_WIN32)
     test_pinned_task_woken_into_scheduler_destroy();
+    test_mixed_pinned_and_unpinned_multiworker_and_parked_shutdown();
 #endif
     puts("stackless coroutine tests passed");
     return 0;

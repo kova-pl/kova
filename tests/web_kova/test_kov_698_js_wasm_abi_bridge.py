@@ -969,5 +969,106 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(out["retainedHandle"], "retained")
         self.assertEqual(out["retainedCallback"], "retained-callback")
 
+    def test_deferred_revision_disposal_after_inflight_scopes_exit(self) -> None:
+        bridge_url = json.dumps((ROOT / "runtime/wasm/loader/kova-wasm-abi-bridge.mjs").as_uri())
+        js = f"""
+import assert from "node:assert/strict";
+import {{ RevisionFencedBridge }} from {bridge_url};
+
+// (a) rev 1 committed handle/callback + concurrent in-flight scope -> bumpRevision -> rollback flushes rev 1
+{{
+  const disposed = [];
+  const bridge = new RevisionFencedBridge({{ instanceId: 101, abiVersion: 1 }});
+  const s1 = bridge.createCallScope();
+  s1.insertOwned("committed_h1", () => disposed.push("h1"));
+  const cb1 = s1.registerCallback(() => "cb1");
+  s1.commit();
+
+  const s2 = bridge.createCallScope();
+  s2.insertOwned("inflight_h2", () => disposed.push("h2"));
+
+  bridge.bumpRevision();
+  assert.deepEqual(disposed, [], "rev 1 must not dispose while s2 is still active");
+  assert.equal(bridge.handles.slots.size, 2);
+  assert.equal(bridge.handles.callbacks.size, 1);
+
+  s2.rollback();
+  assert.deepEqual(disposed, ["h2", "h1"]);
+  assert.equal(bridge.handles.slots.size, 0);
+  assert.equal(bridge.handles.callbacks.size, 0);
+  assert.throws(() => bridge.handles.invokeCallback(cb1), /deregistered_callback/);
+}}
+
+// (b) multi-revision consecutive bumps (1 -> 2 -> 3) with two in-flight scopes on rev 1:
+// rev 1 frees only when its last scope exits, without touching rev 2/3 resources.
+{{
+  const disposed = [];
+  const bridge = new RevisionFencedBridge({{ instanceId: 102, abiVersion: 1 }});
+  const s1Commit = bridge.createCallScope();
+  s1Commit.insertOwned("r1_committed", () => disposed.push("r1_committed"));
+  s1Commit.registerCallback(() => "r1_cb");
+  s1Commit.commit();
+
+  const s1a = bridge.createCallScope();
+  s1a.insertOwned("r1_a", () => disposed.push("r1_a"));
+  const s1b = bridge.createCallScope();
+  s1b.insertOwned("r1_b", () => disposed.push("r1_b"));
+
+  bridge.bumpRevision(); // -> rev 2
+  const s2 = bridge.createCallScope();
+  s2.insertOwned("r2_committed", () => disposed.push("r2_committed"));
+  s2.commit();
+
+  bridge.bumpRevision(); // -> rev 3 (rev 2 has no active scopes, so rev 2 disposes immediately)
+  assert.deepEqual(disposed, ["r2_committed"]);
+  const h3 = bridge.handles.insertOwned("r3_live", () => disposed.push("r3_live"));
+  const cb3 = bridge.handles.registerCallback(() => "r3_cb");
+
+  s1a.rollback();
+  assert.deepEqual(disposed, ["r2_committed", "r1_a"], "rev 1 committed must wait for s1b");
+  assert.equal(bridge.handles.resolve(h3), "r3_live");
+
+  s1b.rollback();
+  assert.deepEqual(disposed, ["r2_committed", "r1_a", "r1_b", "r1_committed"]);
+  assert.equal(bridge.handles.resolve(h3), "r3_live");
+  assert.equal(bridge.handles.invokeCallback(cb3), "r3_cb");
+  assert.equal(bridge.handles.slots.size, 1);
+  assert.equal(bridge.handles.callbacks.size, 1);
+}}
+
+// (c) throwing disposer in rollback still flushes pending rev 1 and preserves both errors
+{{
+  const disposed = [];
+  const bridge = new RevisionFencedBridge({{ instanceId: 103, abiVersion: 1 }});
+  const s1 = bridge.createCallScope();
+  s1.insertOwned("r1_ok", () => disposed.push("r1_ok"));
+  s1.insertOwned("r1_throw", () => {{
+    disposed.push("r1_throw");
+    throw new Error("flush_rev1_failed");
+  }});
+  s1.commit();
+
+  const s2 = bridge.createCallScope();
+  s2.insertOwned("s2_throw", () => {{
+    disposed.push("s2_throw");
+    throw new Error("scope_rollback_failed");
+  }});
+
+  bridge.bumpRevision();
+  let caught = null;
+  try {{
+    s2.rollback();
+  }} catch (err) {{
+    caught = err;
+  }}
+  assert.ok(caught instanceof AggregateError, "must combine scope rollback error and revision flush error");
+  assert.match(caught.message, /scope_rollback_failed/);
+  assert.match(caught.message, /flush_rev1_failed/);
+  assert.deepEqual(disposed, ["s2_throw", "r1_throw", "r1_ok"]);
+  assert.equal(bridge.handles.slots.size, 0);
+}}
+"""
+        subprocess.run(["node", "--input-type=module", "-e", js], check=True)
+
 if __name__ == "__main__":
     unittest.main()
