@@ -1,0 +1,185 @@
+//! KOV-1699 conformance tests: independent `String` snapshots vs borrowed views.
+package tests.conformance.kov_1699_string_snapshot
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.fmt.{BoundedWriter, Buf}
+import std.io.{MemoryWriter, Writer}
+import std.mem.{ArenaMgr, ScopeArena}
+
+fn build_step_snapshot() -> String {
+    let mut buf = Buf.new()
+    buf.push_str("step-1")
+    let snap = buf.as_str()
+    buf.clear()
+    buf.push_str("step-2")
+    return snap + ":" + buf.into_string()
+}
+
+fn direct_return_as_str() -> String {
+    let mut buf = Buf.new()
+    buf.push_str("direct-snapshot-longer-than-inline-sso-threshold-0123456789")
+    return buf.as_str()
+}
+
+fn make_filled_buf(text: String) -> Buf {
+    let mut buf = Buf.new()
+    buf.push_str(text)
+    return buf
+}
+
+fn snapshot_from_borrowed_buf(buf: Buf) -> String {
+    return buf.as_str()
+}
+
+fn snapshot_and_replace_mut_buf(mut buf: Buf, replacement: String) -> String {
+    let snap = buf.as_str()
+    buf.clear()
+    buf.push_str(replacement)
+    return snap
+}
+
+fn combine_snap_with_mut_buf(snap: String, mut buf: Buf) -> String {
+    buf.clear()
+    buf.push_str("mutated-in-callee-longer-than-22-bytes-9876543210")
+    return snap + "|" + buf.as_str()
+}
+
+@test("Buf.as_str snapshot survives clear, mutation, and into_string")
+fn buf_as_str_survives_clear_and_into_string() {
+    let combined = build_step_snapshot()
+    assert_eq(combined, "step-1:step-2")
+
+    let mut buf = Buf.new()
+    buf.push_str("first-long-snapshot-beyond-22-byte-sso-limit-0123456789")
+    let snap = buf.as_str()
+    buf.clear()
+    buf.push_str("second-long-buffer-content-beyond-22-byte-sso-9876543210")
+    let finish_snap = buf.finish()
+    let owned = buf.into_string()
+    assert_eq(snap, "first-long-snapshot-beyond-22-byte-sso-limit-0123456789")
+    assert_eq(finish_snap, "second-long-buffer-content-beyond-22-byte-sso-9876543210")
+    assert_eq(owned, "second-long-buffer-content-beyond-22-byte-sso-9876543210")
+
+    // STR_INLINE_CAP == 23 boundary checks (22B, 23B inline SSO vs 24B heap/arena)
+    let mut b22 = Buf.new()
+    b22.push_str("0123456789012345678901")
+    let s22 = b22.as_str()
+    b22.clear()
+    b22.push_str("01234567890123456789012")
+    let s23 = b22.as_str()
+    b22.clear()
+    b22.push_str("012345678901234567890123")
+    let s24 = b22.as_str()
+    b22.clear()
+    b22.drop()
+    assert_eq(s22, "0123456789012345678901")
+    assert_eq(s23, "01234567890123456789012")
+    assert_eq(s24, "012345678901234567890123")
+}
+
+@test("Buf.as_str direct return, rvalue call, drop, and same-call mutation")
+fn buf_as_str_direct_rvalue_and_drop() {
+    assert_eq(direct_return_as_str(), "direct-snapshot-longer-than-inline-sso-threshold-0123456789")
+    assert_eq(Buf.new().as_str(), "")
+    assert_eq(Buf.with_capacity(64).as_str(), "")
+    assert_eq(
+        make_filled_buf("rvalue-buf-snapshot-longer-than-22-bytes-0123456789").as_str(),
+        "rvalue-buf-snapshot-longer-than-22-bytes-0123456789",
+    )
+    assert_eq(
+        make_filled_buf("rvalue-buf-finish-longer-than-22-bytes-9876543210").finish(),
+        "rvalue-buf-finish-longer-than-22-bytes-9876543210",
+    )
+
+    let mut buf = Buf.new()
+    buf.push_str("before-drop-snapshot-longer-than-22-bytes-0123456789")
+    let snap = buf.as_str()
+    buf.push_str(buf.as_str())
+    let doubled = snapshot_from_borrowed_buf(buf)
+    let before_replace = snapshot_and_replace_mut_buf(mut buf, "after-replace-longer-than-22-bytes-9876543210")
+    let combined = combine_snap_with_mut_buf(buf.as_str(), mut buf)
+    buf.drop()
+
+    assert_eq(snap, "before-drop-snapshot-longer-than-22-bytes-0123456789")
+    assert_eq(
+        doubled,
+        "before-drop-snapshot-longer-than-22-bytes-0123456789before-drop-snapshot-longer-than-22-bytes-0123456789",
+    )
+    assert_eq(before_replace, doubled)
+    assert_eq(
+        combined,
+        "after-replace-longer-than-22-bytes-9876543210|mutated-in-callee-longer-than-22-bytes-9876543210",
+    )
+}
+
+@test("Scoped-Arena Buf.as_str snapshots remain valid after clear, drop, and arena exit")
+fn buf_as_str_scoped_arena_snapshots() {
+    let arena = ScopeArena.new("kov1699", ByteSize.kb(64) catch { assert(false); return }) catch {
+        assert(false)
+        return
+    }
+    let escaped: String = with (mem: arena) {
+        let mut buf = Buf.new()
+        buf.push_str("scope-arena-snap-1-longer-than-22-bytes-0123456789")
+        let snap1 = buf.as_str()
+        buf.clear()
+        buf.push_str("scope-arena-snap-2-longer-than-22-bytes-9876543210")
+        let snap2 = buf.finish()
+        buf.drop()
+        assert_eq(snap1, "scope-arena-snap-1-longer-than-22-bytes-0123456789")
+        assert_eq(snap2, "scope-arena-snap-2-longer-than-22-bytes-9876543210")
+        snap1 + "::" + snap2
+    }
+    arena.drop()
+    assert_eq(
+        escaped,
+        "scope-arena-snap-1-longer-than-22-bytes-0123456789::scope-arena-snap-2-longer-than-22-bytes-9876543210",
+    )
+
+    let mgr = ArenaMgr.create(ByteSize.kb(64) catch { assert(false); return })
+    defer mgr.destroy()
+    let mgr_len = with (mem: mgr) {
+        let mut buf = Buf.new()
+        buf.push_str("arena-mgr-snap-longer-than-22-bytes-0123456789")
+        let snap = buf.as_str()
+        buf.clear()
+        buf.push_str("arena-mgr-mutated-longer-than-22-bytes-9876543210")
+        buf.drop()
+        assert_eq(snap, "arena-mgr-snap-longer-than-22-bytes-0123456789")
+        snap.len()
+    }
+    assert_eq(mgr_len, 46)
+}
+
+@test("BoundedWriter.finish, MemoryWriter.to_str, Bytes.to_str, and non-escaping views")
+fn sibling_snapshots_and_non_escaping_views() {
+    let mut bw = BoundedWriter.new(ByteSize.b(128))
+    let _ = bw.write_str("bounded-writer-snapshot-longer-than-22-bytes-0123456789")
+    let bw_snap = bw.finish()
+    bw.close()
+    assert_eq(bw_snap, "bounded-writer-snapshot-longer-than-22-bytes-0123456789")
+
+    let mut mw = MemoryWriter.new()
+    let _ = mw.write("memory-writer-snapshot-longer-than-22-bytes-0123456789".as_bytes())
+    let mw_snap = mw.to_str() catch { assert(false); return }
+    assert_eq(mw.as_slice().len(), 54)
+    mw.clear()
+    let _ = mw.write("bytes-snapshot-longer-than-22-bytes-9876543210".as_bytes())
+    let mut b = mw.into_bytes()
+    let b_snap = b.to_str() catch { assert(false); return }
+    assert_eq(b.as_slice().len(), 46)
+    b.clear()
+    b.drop()
+    assert_eq(mw_snap, "memory-writer-snapshot-longer-than-22-bytes-0123456789")
+    assert_eq(b_snap, "bytes-snapshot-longer-than-22-bytes-9876543210")
+
+    let mut v = Vec[i64].new()
+    v.push(10)
+    v.push(20)
+    let sum = v.as_slice()[0] + v.as_slice()[1]
+    v.push(30)
+    assert_eq(sum, 30)
+    assert_eq(v.len(), 3)
+}

@@ -593,3 +593,18 @@ set_tests_properties(kova_verify_honesty_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 180)
+
+keel_source_path(_kova_kov1699_snapshot_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/kov_1699_string_snapshot_test")
+add_test(NAME kova_kov1699_string_snapshot_conformance COMMAND "${_keel_public_exe}" test --sanitize=mem
+    "${_kova_kov1699_snapshot_test}")
+set_tests_properties(kova_kov1699_string_snapshot_conformance PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 180)
+
+add_test(NAME kova_kov1699_string_snapshot_vs_borrowed_view
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1699_string_snapshot_vs_borrowed_view.py)
+set_tests_properties(kova_kov1699_string_snapshot_vs_borrowed_view PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_native_test_runtime_env};KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+    TIMEOUT 240)
