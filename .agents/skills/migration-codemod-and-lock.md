@@ -10,10 +10,9 @@ Renaming syntax or modules across many files, editing `bootstrap.lock` or GitHub
 
 ## CANONICAL_COMMANDS
 
-Set `base` to the review base and `migration_path` to the file or subtree for a BC-04 report.
+Set `base` to the review base before running the lock and deliverable checks.
 
 ```sh
-python3 scripts/migrate_bc04_as.py report "$migration_path"
 python3 scripts/bootstrap_lock.py validate bootstrap.lock
 python3 scripts/pre_merge_deliverable_gate.py --base "$base" --head HEAD --json
 ```

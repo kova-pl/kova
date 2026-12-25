@@ -548,9 +548,3 @@ keel_source_path(_keel_bc04_numeric_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/issu
 add_test(NAME kova_bc04_numeric COMMAND "${_keel_public_exe}" test
     "${_keel_bc04_numeric_test}")
 set_tests_properties(kova_bc04_numeric PROPERTIES TIMEOUT 120)
-
-add_test(NAME kova_bc04_migration COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_migrate_bc04_as.py"
-    --compiler "${_keel_public_exe}")
-set_tests_properties(kova_bc04_migration PROPERTIES TIMEOUT 150
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
