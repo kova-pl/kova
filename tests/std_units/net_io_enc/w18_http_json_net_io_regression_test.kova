@@ -1,0 +1,524 @@
+package tests.std_units.net_io_enc.w18_http_json_net_io_regression_test
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.{
+    HttpClientConn,
+    HttpErr,
+    HttpLimits,
+    HttpPeerHandler,
+    HttpRequest,
+    HttpResponse,
+    HttpServer,
+    HttpTimeouts,
+    RequestScope,
+    ServerShutdown,
+    WsErr,
+    WsFrame,
+    WsOpcode,
+    parse_http_response,
+    ws_decode_frame,
+    ws_encode_frame,
+}
+import std.io.{BufWriter, IoErr, Writer, WriteBuf}
+import std.json.{JsonDecodeErr, json_minify, json_pretty}
+import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
+import std.net.{
+    NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED,
+    NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE,
+    NET_DIAG_CLASS_OTHER_SOCKET_ERR,
+    TcpSlowpathInfo,
+    classify_tcp_slowpath_evidence,
+}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+
+// ---------------------------------------------------------------------------
+// FINDING-1: http_dispatch TaskScope cleanup on handler Err
+// ---------------------------------------------------------------------------
+
+struct AlwaysFailHandler {}
+
+impl HttpPeerHandler for AlwaysFailHandler {
+    @no_suspend
+    fn handle(self, move req: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        return Err(HttpErr.Malformed)
+    }
+}
+
+fn send_http_and_read_status_500(port: u16, count: i64) -> Result[void, HttpErr] {
+    let client = HttpClientConn.connect_loopback(port)?
+    defer client.close()
+    for _i in 0..count {
+        let mut resp = client.get("/fail")?
+        assert_eq(resp.status, 500)
+        assert_eq(resp.body_text()?, "Internal Server Error")
+        resp.body.drop()
+    }
+    return Ok(void)
+}
+
+@test("http_dispatch destroys TaskScope on handler error without leaking handles")
+fn test_http_dispatch_err_cleanup() {
+    let server = (HttpServer.bind_loopback() catch {
+        assert_msg(false, "bind loopback")
+        return
+    }).with_limits(HttpLimits { body_bytes: 1024 })
+    let port = server.port()
+    let shutdown = ServerShutdown.create() catch {
+        assert_msg(false, "shutdown create")
+        return
+    }
+    defer shutdown.close()
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(2, 16)
+    defer workers.destroy()
+    assert(runner.spawn(move || {
+        let timeouts = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+        assert(server.serve_with_shutdown(shutdown, workers, timeouts, AlwaysFailHandler {}).is_ok())
+    }).is_ok())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+    assert_msg(send_http_and_read_status_500(port, 200).is_ok(), "200 error responses")
+    let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
+    shutdown.signal(end)
+    assert(runner.join(end))
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-2: json_minify / json_pretty exact formatting, chunked indent & arena isolation
+// ---------------------------------------------------------------------------
+
+fn repeat_spaces(n: i64) -> String {
+    let mut b = Bytes.try_with_capacity(n) catch { return "" }
+    defer b.drop()
+    for _i in 0..n {
+        let _ = b.push_byte(32)
+    }
+    return b.to_str() catch { return "" }
+}
+
+@test("json_minify and json_pretty exact equality across edge cases and indent bounds")
+fn test_json_format_exact_edge_cases() {
+    assert_eq(json_minify("  {  }  ") catch { "" }, "{}")
+    assert_eq(json_minify("  [  ]  ") catch { "" }, "[]")
+    assert_eq(json_pretty("{}", 2) catch { "" }, "{}\n")
+    assert_eq(json_pretty("[]", 2) catch { "" }, "[]\n")
+
+    let sample = "{ \"a\" : [ 1 , \"x\\\"y\\\\z\\n\" ] , \"b\" : { \"c\" : true } }"
+    assert_eq(json_minify(sample) catch { "" }, "{\"a\":[1,\"x\\\"y\\\\z\\n\"],\"b\":{\"c\":true}}")
+
+    let expected_indent_0 = "{\n\"a\": [\n1,\n\"x\\\"y\\\\z\\n\"\n],\n\"b\": {\n\"c\": true\n}\n}\n"
+    assert_eq(json_pretty(sample, 0) catch { "" }, expected_indent_0)
+    assert_eq(json_pretty(sample, -1) catch { "" }, expected_indent_0)
+
+    let expected_indent_2 = "{\n  \"a\": [\n    1,\n    \"x\\\"y\\\\z\\n\"\n  ],\n  \"b\": {\n    \"c\": true\n  }\n}\n"
+    assert_eq(json_pretty(sample, 2) catch { "" }, expected_indent_2)
+
+    let expected_indent_4 = "{\n    \"a\": [\n        1,\n        \"x\\\"y\\\\z\\n\"\n    ],\n    \"b\": {\n        \"c\": true\n    }\n}\n"
+    assert_eq(json_pretty(sample, 4) catch { "" }, expected_indent_4)
+
+    // Exercise multi-chunk indentation (> 64 spaces: depth 3 * 64 = 192 spaces).
+    let s64 = repeat_spaces(64)
+    let s128 = repeat_spaces(128)
+    let s192 = repeat_spaces(192)
+    let deep = "[[[1]]]"
+    let expected_64 = "[\n" + s64 + "[\n" + s128 + "[\n" + s192 + "1\n" + s128 + "]\n" + s64 + "]\n]\n"
+    assert_eq(json_pretty(deep, 64) catch { "" }, expected_64)
+
+    // indent_spaces > 64 must return Err(InvalidSyntax).
+    let over = json_pretty("{\"a\":1}", 65)
+    assert(match over {
+        Err(JsonDecodeErr.InvalidSyntax) => true,
+        _ => false,
+    })
+
+    // Duplicate keys must still be rejected.
+    let dup_min = json_minify("{\"k\":1,\"k\":2}")
+    assert(match dup_min {
+        Err(JsonDecodeErr.InvalidSyntax) => true,
+        _ => false,
+    })
+    let dup_pretty = json_pretty("{\"k\":1,\"k\":2}", 2)
+    assert(match dup_pretty {
+        Err(JsonDecodeErr.InvalidSyntax) => true,
+        _ => false,
+    })
+}
+
+fn build_50_elem_json() -> String {
+    let mut b = Bytes.try_with_capacity(8192) catch { return "[]" }
+    defer b.drop()
+    let _ = b.append_str("[")
+    for i in 0..50 {
+        if i > 0 { let _ = b.append_str(",") }
+        let _ = b.append_str("{\"id\":")
+        let _ = b.append_str(fmt_i64(i))
+        let _ = b.append_str(",\"name\":\"item_")
+        let _ = b.append_str(fmt_i64(i))
+        let _ = b.append_str("\",\"nested\":{\"a\":1,\"b\":[true,false,null,\"esc\\n\"]}}")
+    }
+    let _ = b.append_str("]")
+    return b.to_str() catch { return "[]" }
+}
+
+@test("json_pretty and json_minify isolate scratch DOM and return caller-owned String")
+fn test_json_format_arena_budget_and_ownership() {
+    let doc = build_50_elem_json()
+    let first_pretty = json_pretty(doc, 4) catch {
+        assert_msg(false, "initial json_pretty failed")
+        return
+    }
+    let first_min = json_minify(first_pretty) catch {
+        assert_msg(false, "initial json_minify failed")
+        return
+    }
+    assert_eq(first_min, doc)
+
+    // 220 iterations must not exhaust caller MemManager budget and every returned String must stay valid.
+    for _i in 0..220 {
+        let p = json_pretty(doc, 4) catch {
+            assert_msg(false, "loop json_pretty failed")
+            return
+        }
+        assert_eq(p, first_pretty)
+        let m = json_minify(p) catch {
+            assert_msg(false, "loop json_minify failed")
+            return
+        }
+        assert_eq(m, doc)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-3: classify_tcp_slowpath_evidence cross-platform errno constants
+// ---------------------------------------------------------------------------
+
+@cfg(target_os: "linux")
+fn test_platform_eaddrnotavail() -> i32 { return 99 }
+@cfg(target_os: "macos")
+fn test_platform_eaddrnotavail() -> i32 { return 49 }
+@cfg(target_os: "windows")
+fn test_platform_eaddrnotavail() -> i32 { return 10049 }
+@cfg(target_os: "unknown")
+fn test_platform_eaddrnotavail() -> i32 { return -1 }
+
+@cfg(target_os: "linux")
+fn test_platform_econnreset() -> i32 { return 104 }
+@cfg(target_os: "macos")
+fn test_platform_econnreset() -> i32 { return 54 }
+@cfg(target_os: "windows")
+fn test_platform_econnreset() -> i32 { return 10054 }
+@cfg(target_os: "unknown")
+fn test_platform_econnreset() -> i32 { return -1 }
+
+@cfg(target_os: "linux")
+fn test_foreign_eaddrnotavail() -> i32 { return 49 }
+@cfg(target_os: "macos")
+fn test_foreign_eaddrnotavail() -> i32 { return 99 }
+@cfg(target_os: "windows")
+fn test_foreign_eaddrnotavail() -> i32 { return 99 }
+@cfg(target_os: "unknown")
+fn test_foreign_eaddrnotavail() -> i32 { return 99 }
+
+@cfg(target_os: "linux")
+fn test_foreign_econnreset() -> i32 { return 54 }
+@cfg(target_os: "macos")
+fn test_foreign_econnreset() -> i32 { return 104 }
+@cfg(target_os: "windows")
+fn test_foreign_econnreset() -> i32 { return 104 }
+@cfg(target_os: "unknown")
+fn test_foreign_econnreset() -> i32 { return 104 }
+
+fn make_diag_info(os_errno: i32, reuse_count: u64) -> TcpSlowpathInfo {
+    return TcpSlowpathInfo {
+        trigger_kind: 0,
+        os_errno: os_errno,
+        conn_idle_ms: 0,
+        reuse_count: reuse_count,
+        tcp_state: 0,
+        rtt_us: 0,
+        rttvar_us: 0,
+        snd_cwnd: 0,
+        total_retrans: 0,
+        lost_packets: 0,
+        local_port: 0,
+        classification: 0,
+    }
+}
+
+@test("classify_tcp_slowpath_evidence matches native errno and rejects foreign errno")
+fn test_slowpath_diag_platform_errno() {
+    let native_eaddr = test_platform_eaddrnotavail()
+    let native_ereset = test_platform_econnreset()
+    if native_eaddr > 0 {
+        assert_eq(
+            classify_tcp_slowpath_evidence(make_diag_info(native_eaddr, 0)),
+            NET_DIAG_CLASS_EPHEMERAL_PORT_EXHAUSTED
+        )
+    }
+    if native_ereset > 0 {
+        assert_eq(
+            classify_tcp_slowpath_evidence(make_diag_info(native_ereset, 3)),
+            NET_DIAG_CLASS_KEEPALIVE_LATE_FIN_RACE
+        )
+    }
+    assert_eq(
+        classify_tcp_slowpath_evidence(make_diag_info(test_foreign_eaddrnotavail(), 0)),
+        NET_DIAG_CLASS_OTHER_SOCKET_ERR
+    )
+    assert_eq(
+        classify_tcp_slowpath_evidence(make_diag_info(test_foreign_econnreset(), 3)),
+        NET_DIAG_CLASS_OTHER_SOCKET_ERR
+    )
+    assert_eq(
+        classify_tcp_slowpath_evidence(make_diag_info(-1, 3)),
+        NET_DIAG_CLASS_OTHER_SOCKET_ERR
+    )
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-4: additional_response_headers linear assembly exact equality
+// ---------------------------------------------------------------------------
+
+@test("parse_http_response additional headers exact equality for managed, mixed, and duplicate headers")
+fn test_http_additional_response_headers() {
+    let only_managed = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+    let r1 = parse_http_response(only_managed) catch {
+        assert_msg(false, "only_managed parse failed")
+        return
+    }
+    assert_eq(r1.headers, "")
+
+    let mixed = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Req-Id: abc-123\r\nSet-Cookie: a=1\r\nContent-Length: 2\r\nSet-Cookie: b=2\r\nX-Trace: xyz\r\n\r\n{}"
+    let r2 = parse_http_response(mixed) catch {
+        assert_msg(false, "mixed parse failed")
+        return
+    }
+    assert_eq(r2.headers, "X-Req-Id: abc-123\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Trace: xyz\r\n")
+
+    // Many unmanaged headers (64)
+    let mut raw_buf = Bytes.try_with_capacity(4096) catch { return }
+    defer raw_buf.drop()
+    let mut exp_buf = Bytes.try_with_capacity(4096) catch { return }
+    defer exp_buf.drop()
+    let _ = raw_buf.append_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")
+    for i in 0..64 {
+        let line = "X-Hdr-" + fmt_i64(i) + ": val-" + fmt_i64(i) + "\r\n"
+        let _ = raw_buf.append_str(line)
+        let _ = exp_buf.append_str(line)
+    }
+    let _ = raw_buf.append_str("\r\n")
+    let raw_many = raw_buf.to_str() catch { return }
+    let exp_many = exp_buf.to_str() catch { return }
+    let r3 = parse_http_response(raw_many) catch {
+        assert_msg(false, "many headers parse failed")
+        return
+    }
+    assert_eq(r3.headers, exp_many)
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-5: WebSocket bulk encode/decode and 4/8-byte masking XOR
+// ---------------------------------------------------------------------------
+
+fn verify_ws_roundtrip(size: i64, masked: bool, mask_key: u32) -> void {
+    let mut orig = Bytes.try_with_capacity(size) catch {
+        assert_msg(false, "orig alloc")
+        return
+    }
+    defer orig.drop()
+    let mut payload = Bytes.try_with_capacity(size) catch {
+        assert_msg(false, "payload alloc")
+        return
+    }
+    for i in 0..size {
+        let b = builtin.truncate[u8]((i * 37 + 13) & 255)
+        let _ = orig.push_byte(b)
+        let _ = payload.push_byte(b)
+    }
+    let mut frame = WsFrame {
+        fin: true,
+        opcode: WsOpcode.Binary,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+    let mut wire = ws_encode_frame(mut frame) catch {
+        assert_msg(false, "ws_encode_frame failed")
+        return
+    }
+    defer wire.drop()
+    let mut decoded = ws_decode_frame(mut wire, 0) catch {
+        assert_msg(false, "ws_decode_frame failed")
+        return
+    }
+    defer decoded.frame.payload.drop()
+    assert_eq(decoded.consumed, wire.len())
+    assert_eq(decoded.frame.masked, masked)
+    assert_eq(decoded.frame.payload.len(), size)
+    let got = decoded.frame.payload.as_slice()
+    let want = orig.as_slice()
+    for i in 0..size {
+        assert_eq(got[i], want[i])
+    }
+}
+
+@test("ws_encode_frame and ws_decode_frame roundtrip all edge lengths and negative paths")
+fn test_ws_bulk_codec_and_masking() {
+    let sizes: [16]i64 = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 125, 126, 127, 65535, 65536]
+    for i in 0..16 {
+        verify_ws_roundtrip(sizes[i], false, 0)
+        verify_ws_roundtrip(sizes[i], true, 0x12345678)
+        verify_ws_roundtrip(sizes[i], true, 0xdeadbeef)
+    }
+
+    // Negative path 1: truncated frame
+    let mut trunc = Bytes.try_with_capacity(4) catch { return }
+    defer trunc.drop()
+    let _ = trunc.push_byte(0x82)
+    let _ = trunc.push_byte(0x05)
+    let _ = trunc.push_byte(0x01)
+    assert(match ws_decode_frame(mut trunc, 0) {
+        Err(WsErr.IncompleteFrame) => true,
+        _ => false,
+    })
+
+    // Negative path 2: invalid 1-byte Close payload
+    let mut bad_close = Bytes.try_with_capacity(4) catch { return }
+    defer bad_close.drop()
+    let _ = bad_close.push_byte(0x88)
+    let _ = bad_close.push_byte(0x01)
+    let _ = bad_close.push_byte(0x03)
+    assert(match ws_decode_frame(mut bad_close, 0) {
+        Err(WsErr.InvalidClosePayload) => true,
+        _ => false,
+    })
+
+    // Negative path 3: invalid UTF-8 Text frame
+    let mut bad_utf8 = Bytes.try_with_capacity(6) catch { return }
+    defer bad_utf8.drop()
+    let _ = bad_utf8.push_byte(0x81)
+    let _ = bad_utf8.push_byte(0x02)
+    let _ = bad_utf8.push_byte(0xff)
+    let _ = bad_utf8.push_byte(0xfe)
+    assert(match ws_decode_frame(mut bad_utf8, 0) {
+        Err(WsErr.InvalidUtf8) => true,
+        _ => false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// FINDING-6b: io_buffered_drain overlapping copy_within & WriteBuf memmove/memset
+// ---------------------------------------------------------------------------
+
+struct ShortFailWriter {
+    out: []mut u8,
+    meta: []mut i64,
+    step: i64,
+    fail_on_call: i64,
+}
+
+impl Writer for ShortFailWriter {
+    fn write(mut self, data: []u8) -> Result[usize, IoErr] {
+        self.meta[1] += 1
+        if self.meta[1] == self.fail_on_call {
+            return Err(IoErr.TimedOut)
+        }
+        let avail = data.len()
+        let take = if avail < self.step { avail } else { self.step }
+        let start = self.meta[0]
+        for i in 0..take {
+            self.out[start + i] = data[i]
+        }
+        self.meta[0] = start + take
+        return Ok(builtin.lossy_to[usize](take))
+    }
+
+    fn flush(mut self) -> Result[void, IoErr] {
+        return Ok(void)
+    }
+}
+
+@test("BufWriter io_buffered_drain preserves overlapping unwritten suffix across short write errors")
+fn test_bufwriter_overlapping_drain_and_write_buf_bulk_ops() {
+    let mut out_buf = Bytes.try_with_capacity(128) catch { return }
+    defer out_buf.drop()
+    for _i in 0..128 {
+        let _ = out_buf.push_byte(0)
+    }
+    let mut meta_vec = Vec[i64].with_capacity(2)
+    meta_vec.push(0)
+    meta_vec.push(0)
+    let mut payload: [24]u8 = [0; 24]
+    for i in 0..24 {
+        payload[i] = builtin.truncate[u8](65 + i)
+    }
+    {
+        let sink = ShortFailWriter {
+            out: out_buf.as_mut_slice(),
+            meta: meta_vec.as_mut_slice(),
+            step: 3,
+            fail_on_call: 2,
+        }
+        let mut bw = BufWriter[ShortFailWriter].new(sink, 32)
+        assert_eq(bw.write(payload[0..24]) catch { 0 }, 24)
+        // First flush writes 3 bytes (offset=3 < total-offset=21 -> overlapping copy_within), then fails on call 2.
+        assert(match bw.flush() {
+            Err(IoErr.TimedOut) => true,
+            _ => false,
+        })
+        assert_eq(bw.buffered(), 21)
+        // Finish drains the remaining 21 bytes cleanly and drops internal Bytes buffer.
+        assert((move bw).finish().is_ok())
+    }
+    assert_eq(meta_vec.index_get(0), 24)
+    let got_out = out_buf.as_slice()
+    for i in 0..24 {
+        assert_eq(got_out[i], payload[i])
+    }
+
+    // WriteBuf.append (empty, partial, capped) + unfilled_mut zeroing only uninitialized suffix.
+    let mut raw: [16]MaybeUninit[u8] = uninit_array[u8, 16]()
+    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 16](mut raw))
+    let empty: [0]u8 = []
+    assert_eq(wb.append(empty[0..0]), 0)
+    assert_eq(wb.filled_len(), 0)
+    assert_eq(wb.initialized_len(), 0)
+
+    let part: [5]u8 = [10, 20, 30, 40, 50]
+    assert_eq(wb.append(part[0..5]), 5)
+    assert_eq(wb.filled_len(), 5)
+    assert_eq(wb.initialized_len(), 5)
+
+    // unfilled_mut must zero only bytes 5..16 while preserving 0..5.
+    {
+        let tail = wb.unfilled_mut()
+        assert_eq(tail.len(), 11)
+        for i in 0..11 {
+            assert_eq(tail[i], 0)
+        }
+    }
+    assert_eq(wb.initialized_len(), 16)
+    {
+        let filled = wb.filled()
+        assert_eq(filled.len(), 5)
+        for i in 0..5 {
+            assert_eq(filled[i], part[i])
+        }
+    }
+
+    // Capped append beyond remaining capacity (11 bytes left, 16 bytes input).
+    let extra: [16]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    assert_eq(wb.append(extra[0..16]), 11)
+    assert_eq(wb.filled_len(), 16)
+    let all = wb.filled()
+    for i in 0..5 {
+        assert_eq(all[i], part[i])
+    }
+    for i in 0..11 {
+        assert_eq(all[5 + i], extra[i])
+    }
+}
